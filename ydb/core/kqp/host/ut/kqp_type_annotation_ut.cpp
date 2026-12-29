@@ -66,6 +66,52 @@ struct TFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlTypeAnnotation) {
+    Y_UNIT_TEST(ComputedAsTableNullFieldsFallBack) {
+        for (const TString input : {
+                "ListMap(ListFromRange(1, 3), ($i) -> { RETURN AsStruct($i AS i, NULL AS v); })",
+                "ListMap(ListFromRange(1, 1), ($i) -> { RETURN AsStruct(NULL AS v); })",
+                "AsList(AsStruct(NULL AS v), AsStruct(NULL AS v))"}) {
+            TFixture f;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run("SELECT * FROM AS_TABLE(" + input + ");"),
+                TNewYqlParserFallback, "AS_TABLE fields with Null type");
+        }
+        TFixture typed;
+        typed.Ok("SELECT v FROM AS_TABLE(ListMap([1, 2], "
+            "($i) -> { RETURN AsStruct(CAST(NULL AS Int64) AS v); }));");
+        UNIT_ASSERT_VALUES_EQUAL(typed.Output(0), "Optional<Int64>");
+        TFixture common;
+        common.Ok("SELECT v FROM AS_TABLE([AsStruct(NULL AS v), AsStruct(1 AS v)]);");
+        UNIT_ASSERT_VALUES_EQUAL(common.Output(0), "Optional<Int32>");
+        TFixture optionalList;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(optionalList.Run("SELECT v FROM AS_TABLE(ListMap(Just([1]), "
+            "($i) -> { RETURN AsStruct($i AS v); }));"), TNewYqlParserFallback, "without a list type");
+    }
+
+    Y_UNIT_TEST(ComputedAsTableLists) {
+        for (const TString end : {"1u", "5001u"}) {
+            TFixture f;
+            f.Ok("SELECT i, CAST('2026-04-30T00:00:00Z' AS Timestamp64) AS _period, "
+                "IF(i <= 665575u, 'SYNTH-DOC-000001', 'SYNBG-' || CAST(1000000000u + (i - 1u) / 100u AS String)) AS doc, "
+                "CAST(IF(i <= 665575u, i, 1u + (i - 1u) % 100u) AS Decimal(9,0)) AS lineno "
+                "FROM AS_TABLE(ListMap(ListFromRange(1u, " + end + "), ($i) -> { RETURN AsStruct($i AS i); }));");
+            UNIT_ASSERT_VALUES_EQUAL(f.Output(0), "Uint32");
+            UNIT_ASSERT_VALUES_EQUAL(f.Output(1), "Optional<Timestamp64>");
+            UNIT_ASSERT_VALUES_EQUAL(f.Output(3), "Optional<Decimal(9,0)>");
+        }
+        TFixture bound;
+        bound.Ok("$mapper = ($i) -> { $row = AsStruct($i AS i, 'x' AS v); RETURN $row; }; "
+            "$rows = ListMap(ListFromRange(1u, 3u), $mapper); "
+            "SELECT r.v, r.i FROM AS_TABLE($rows) AS r;");
+        UNIT_ASSERT_VALUES_EQUAL(bound.Output(0, 2), "String");
+        UNIT_ASSERT_VALUES_EQUAL(bound.Output(1, 2), "Uint32");
+        TFixture mixed;
+        mixed.Ok("SELECT a, b FROM AS_TABLE(AsList(AsStruct(1 AS a, 'x' AS b), AsStruct('y' AS b, 2l AS a)));");
+        UNIT_ASSERT_VALUES_EQUAL(mixed.Output(0), "Int64");
+        TFixture invalid;
+        invalid.Run("SELECT i FROM AS_TABLE(ListMap(1u, ($i) -> { RETURN AsStruct($i AS i); }));");
+        UNIT_ASSERT(!invalid.Result);
+    }
+
     Y_UNIT_TEST(NamedScalarQueriesUseSubqueryInputs) {
         TFixture f;
         f.Ok("$max_key = (SELECT id FROM t ORDER BY id DESC LIMIT 1); SELECT $max_key ?? 0;");

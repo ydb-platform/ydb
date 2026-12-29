@@ -18,12 +18,14 @@ public:
                            NPersQueue::TTopicConverterPtr& fullConverter,
                            const TString& sourceId,
                            std::optional<ui32> preferedPartition,
+                           bool isServerless,
                            NWilson::TTraceId traceId)
         : TAbstractPartitionChooserActor<TPartitionChooserActor<TPipeCreator>, TPipeCreator>(
-                parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
+                parentId, chooser, fullConverter, sourceId, preferedPartition, isServerless, std::move(traceId),
                 config.GetPQTabletConfig().HasReplicatedTopicId()
                     ? &config.GetPQTabletConfig().GetReplicatedTopicId()
-                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr))
+                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr),
+                config.GetPQTabletConfig().GetYdbDatabasePath())
         , PQRBHelper(config.GetBalancerTabletID()) {
     }
 
@@ -61,6 +63,7 @@ private:
 
         if (PQRBHelper.PartitionId()) {
             PartitionId = PQRBHelper.PartitionId();
+            TThis::Partition = TThis::Chooser->GetPartition(PartitionId.value());
             OnPartitionChosen(ctx);
         } else {
             PQRBHelper.SendRequest(ctx);

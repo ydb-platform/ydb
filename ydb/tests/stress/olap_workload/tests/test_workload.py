@@ -14,6 +14,7 @@ class TestYdbWorkload(StressFixture):
             erasure=Erasure.NONE,
             extra_feature_flags={
                 "enable_move_column_table": True,
+                "enable_truncate_column_table": True,
                 "enable_columnshard_bool": True,
                 "enable_cs_dictionary_encoding": True,
                 "enable_columnshard_interval": True,

@@ -142,12 +142,12 @@ void TPartitionWriterCacheActorFixture::SendTxWriteRequest(const TActorId& recip
                                                            const TSendTxWriteRequestParams& params)
 {
     auto write =
-        std::make_unique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
+        NActors::MakeEventUnique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
                                                                      MakeHolder<NPQ::TEvPartitionWriter::TEvWriteRequest>(params.Cookie));
     auto* w = write->Request->Record.MutablePartitionRequest()->AddCmdWrite();
     Y_UNUSED(w);
 
-    Ctx->Runtime->Send(new IEventHandle(
+    Ctx->Runtime->Send(IEventHandle::Create(
         recipient,
         Ctx->Edge,
         write.release(),

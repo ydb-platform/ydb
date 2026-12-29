@@ -1595,6 +1595,7 @@ void ToProto(
     if (query.IsIndexed) {
         protoQuery->set_is_indexed(*query.IsIndexed);
     }
+    YT_OPTIONAL_TO_PROTO(protoQuery, issues, query.Issues);
 }
 
 void FromProto(
@@ -1632,6 +1633,7 @@ void FromProto(
     if (protoQuery.has_is_indexed()) {
         query->IsIndexed = protoQuery.is_indexed();
     }
+    query->Issues = YT_APPLY_PROTO_OPTIONAL(protoQuery, issues, FromProto<TError>);
 }
 
 void FromProto(

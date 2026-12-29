@@ -2,6 +2,8 @@ LIBRARY(commands)
 
 SRCS(
     generate.cpp
+    scheme_workload/client.cpp
+    scheme_workload/scheme_workload.cpp
     udf_package.cpp
     ydb_root.cpp
     ydb_service_experimental.cpp
@@ -17,8 +19,9 @@ PEERDIR(
     library/cpp/digest/old_crc
     library/cpp/json
     library/cpp/threading/future
-    ydb/apps/ydb/commands
+    library/cpp/time_provider
     ydb/library/workload/imdb
+    ydb/library/workload/scheme
     ydb/public/api/protos
     ydb/public/lib/json_value
     ydb/public/lib/operation_id

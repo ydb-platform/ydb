@@ -423,9 +423,7 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
         Y_ABORT_UNLESS(IsQuorumReached());
     }
 
-    Bundle->Reply(
-        std::move(error),
-        DescribeHosts(RequestedDirectWrites.Union(RequestedIndirectWrites)));
+    Bundle->Reply(std::move(error), GetHostsState());
 }
 
 void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
@@ -436,7 +434,7 @@ void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
         return;
     }
 
-    const auto hosts = DescribeHosts(fullyAnsweredNow);
+    const auto hosts = GetHostsState().Filter(fullyAnsweredNow);
 
     LOG_DEBUG(
         *ActorSystem,
@@ -578,14 +576,13 @@ THostMask TWriteRequestExecutor::GetFullyAnsweredHosts() const
         .Exclude(unansweredIndirect);
 }
 
-TWriteHostsState TWriteRequestExecutor::DescribeHosts(THostMask hosts) const
+TWriteHostsState TWriteRequestExecutor::GetHostsState() const
 {
-    const auto requested = RequestedDirectWrites.Union(RequestedIndirectWrites);
-    const auto fullyAnswered = hosts.LogicalAnd(GetFullyAnsweredHosts());
+    const auto fullyAnswered = GetFullyAnsweredHosts();
 
     return {
-        .Requested = hosts.LogicalAnd(requested),
-        .WithCopy = hosts.LogicalAnd(CompletedWrites),
+        .Requested = RequestedDirectWrites.Union(RequestedIndirectWrites),
+        .WithCopy = CompletedWrites,
         .Confirmed = fullyAnswered.Exclude(UncertainWrites),
         .Uncertain = fullyAnswered.LogicalAnd(UncertainWrites)};
 }

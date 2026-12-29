@@ -8,13 +8,18 @@ resource "yandex_lockbox_secret" "github-secrets" {
   description = "Lockbox for GitHub Tokens and keys. All versions are updated by hands."
 }
 
-data "yandex_lockbox_secret" "github-secrets-version" {
-  secret_id = yandex_lockbox_secret.github-secrets.id
+resource "yandex_lockbox_secret" "github-webhook-secret" {
+  name        = "gh-runner-secrets-github-webhook"
+  description = "GitHub webhook HMAC secret. The payload is managed outside Terraform."
+}
+
+data "yandex_lockbox_secret" "github-webhook-version" {
+  secret_id = yandex_lockbox_secret.github-webhook-secret.id
 
   lifecycle {
     postcondition {
-      condition     = contains(self.current_version[0].payload_entry_keys, "GH_WEBHOOK_SECRET")
-      error_message = "You must add GH_WEBHOOK_SECRET to the gh-runner-secrets-github-secrets lockbox"
+      condition     = try(toset(self.current_version[0].payload_entry_keys) == toset(["GH_WEBHOOK_SECRET"]), false)
+      error_message = "The gh-runner-secrets-github-webhook Lockbox must have a current version containing only GH_WEBHOOK_SECRET."
     }
   }
 }

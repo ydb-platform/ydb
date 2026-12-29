@@ -4,6 +4,7 @@ import pytest
 import random
 import string
 import time
+from operator import add
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -63,6 +64,14 @@ class TestStreamingInYdb(StreamingTestBase):
                 END DO
             """)
             self.wait_completed_checkpoints(kikimr, query_name=name)
+
+            if not replace:
+                (started,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
+                assert "READ_FROM = EARLIEST" in started.CreateQuery
+                assert f"OUTPUT_FROM = {output_from}" in started.CreateQuery
+                query(f"ALTER STREAMING QUERY `{name}` SET (RUN = FALSE)")
+                query(f"ALTER STREAMING QUERY `{name}` SET (RUN = TRUE)")
+                self.wait_completed_checkpoints(kikimr, query_name=name)
 
             (row,) = query(f"SHOW CREATE STREAMING QUERY `{path}`")[0].rows
             assert row.Path == name
@@ -2431,7 +2440,8 @@ FROM `{table_name}`"""
                 ;
                 $in = SELECT foo.bar AS bar, foo.baz AS baz, foo.bat AS bat, foo.bet AS bet, foo.bum AS bum, test FROM $in;
                 -- $in = SELECT * FROM $in FLATTEN LIST BY baz; -- prevents pushdown
-                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+                INSERT INTO {out}
+                SELECT "{query_name}:" || ToBytes(UNWRAP(Yson::SerializeJson(Yson::From(TableRow())))) FROM $in;
             END DO;'''
 
         query_name1 = f"test_structured_json1_{local_topics!s:.1}"
@@ -2449,7 +2459,10 @@ FROM `{table_name}`"""
 
         longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
         data = [
+            # Only the second query accepts six elements. Neither accepts exactly five.
             '{"foo":{"bar":"before lunch", "bat":[0]}}',
+            '{"foo":{"bar":"before lunch", "bat":[0], "baz":[1,2,3,4,5]}}',
+            '{"foo":{"bar":"before lunch", "bat":[0,"x"], "baz":[1,2,3,4,5,6], "bet":{}, "bum":{}},"test":"list-only"}',
             '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',
             '{"foo":{"bar":"after lunch", "baz":[], "bat":[2,"t{longstr}a"],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false}},"test":"x{longstr}yz"}',
         ]
@@ -2457,8 +2470,17 @@ FROM `{table_name}`"""
         expected_data = [
             '{"bar":"lunch time","bat":[1,"{longstr}"],"baz":[1,2],"bet":{"a":1,"b{longstr}c":2},"bum":{"обед":true,"полдник":null},"test":"xy{longstr}z"}',
             '{"bar":"after lunch","bat":[2,"t{longstr}a"],"baz":[],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false},"test":"x{longstr}yz"}',
-        ] * 2
-        expected_data = [*map(lambda x: x.replace('{longstr}', longstr), expected_data)]
+        ]
+        # Both readers write to the same topic. Identify the producer of each result.
+        expected_data = [
+            f"{query}:{row.replace('{longstr}', longstr)}"
+            for query in (query_name1, query_name2)
+            for row in expected_data
+        ]
+        expected_data.append(
+            query_name2
+            + ':{"bar":"before lunch","bat":[0,"x"],"baz":[1,2,3,4,5,6],"bet":{},"bum":{},"test":"list-only"}'
+        )
 
         self.write_stream(data, endpoint=endpoint)
         assert sorted(self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
@@ -3954,76 +3976,192 @@ FROM `{table_name}`"""
                 reader.commit_with_ack(message, timeout=timeout)
             future.result(timeout=timeout)
 
+    @pytest.mark.parametrize("skip1, skip2", [(True, False), (False, True)])
     def test_streamlookup_join_with_token(
-        self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool = True
+        self: StreamingTestBase,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        skip1: bool,
+        skip2: bool,
+        local_topics: bool = True,
     ) -> None:
-        base = f"test_slj_local_with_token{local_topics!s:.1}"
+        assert not (skip1 and skip2)
+        timeout = plain_or_under_sanitizer(plain=60, sanitized=300)
+        base = f"test_slj_local_with_token{local_topics!s:.1}{skip1!s:.1}{skip2!s:.1}"
+        # Use two overly long user name that triggered protobuf parsing error
         usernames = [*map(lambda x: (x * 128) + "@builtin", "ab")]
         inp, out, endpoint = self.get_io_names(kikimr, base, local_topics, entity_name)
         database = kikimr.get_database_name()
 
         join_table = f"{base}_table"
+        join_table2 = f"{base}_table2"
         kikimr.ydb_client.query(f"""
             CREATE TABLE `{join_table}` (
                 Data String NOT NULL,
                 Value String NOT NULL,
                 PRIMARY KEY (Data)
             );
+            CREATE TABLE `{join_table2}` (
+                Data String NOT NULL,
+                Value String NOT NULL,
+                PRIMARY KEY (Data)
+            );
         """)
 
-        def modify_permissions(username: str, action: str, dir: str) -> None:
+        def grant_permissions(username: str) -> None:
             kikimr.ydb_client.query(f"""
-                {action} SELECT ROW ON {inp} {dir} `{username}`;
-                {action} UPDATE ROW ON {out} {dir} `{username}`;
-                {action} SELECT ROW ON {join_table} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {inp} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {out} {dir} `{username}`;
-                {action} DESCRIBE SCHEMA ON {join_table} {dir} `{username}`;
-                {action} CREATE TABLE ON `{database}` {dir} `{username}`;
-                {action} 'ydb.database.connect' ON `{database}` {dir} `{username}`;
+                GRANT SELECT ROW ON {inp} TO `{username}`;
+                GRANT UPDATE ROW ON {out} TO `{username}`;
+                GRANT SELECT ROW ON {join_table} TO `{username}`;
+                GRANT SELECT ROW ON {join_table2} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {inp} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {out} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table} TO `{username}`;
+                GRANT DESCRIBE SCHEMA ON {join_table2} TO `{username}`;
+                GRANT CREATE TABLE ON `{database}` TO `{username}`;
+                GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
             """)
 
-        def grant_permissions(username: str) -> None:
-            modify_permissions(username, 'GRANT', 'TO')
+        def revoke_permissions(username: str, what: str, skip1: bool = False, skip2: bool = False) -> None:
+            if not skip1:
+                # Note: revoking only SELECT ROW results in Retrievable error;
+                # Eventually, it fails query, but it takes too much time to complete test
+                kikimr.ydb_client.query(f"""
+                    REVOKE {what} ON {join_table} FROM `{username}`;
+                """)
+            if not skip2:
+                kikimr.ydb_client.query(f"""
+                    REVOKE {what} ON {join_table2} FROM `{username}`;
+                """)
 
-        def revoke_permissions(username: str) -> None:
-            modify_permissions(username, 'REVOKE', 'FROM')
+        def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> Callable[[], bool]:
+            def inner() -> bool:
+                if not skip1:
+                    try:
+                        client.query(f"SELECT * FROM {join_table}")
+                        return False
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
+                if not skip2:
+                    try:
+                        client.query(f"SELECT * FROM {join_table2}")
+                        return False
+                    except (ydb.issues.Unauthorized, ydb.issues.SchemeError, ydb.issues.Aborted) as ex:
+                        logger.debug("expected error: %r", ex)
+                # Note that ACL propagation wait is still racy and impossible to perform properly
+                # (e.g. SELECT check may pass on one node, but still ACL remain cached on other, and lookup will be performed by other node)
+                # (and this `sleep` is also insufficient)
+                time.sleep(1)
+                return True
+
+            return inner
 
         grant_permissions(usernames[0])
         kikimr.ydb_client.query(f"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
             VALUES
+                ("test_data4", "-Value-j"),
                 ("test_data2", "-value-j");
+            UPSERT INTO `{join_table2}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA4", "-vALUE-J"),
+                ("TEST_DATA2", "-VALUE-J");
         """)
 
-        # this part validates access with long user name (that triggered protobuf parsing error)
         query_name = f"{base}_q"
+        query_path = f"{database}/{query_name}"
         client = YdbClient.from_driver_config(endpoint=kikimr.endpoint.endpoint, database=database, token=usernames[0])
+        # Two JOIN, because one may land in Sink stage; validate token updated for intermediate stage too
         client.query(f"""
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
                 PRAGMA ydb.CostBasedOptimizationLevel="0"; -- TODO YQ-5898
                 INSERT INTO {out}
-                SELECT i.Data || (db.Value ?? "NULL") FROM {inp} AS i
-                  LEFT JOIN /*+streamlookup()*/ {join_table} AS db
+                SELECT i.Data || (db.Value ?? "NULL") || (db2.Value ?? "NULL")
+                  FROM {inp} AS i
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ {join_table} AS db
                          ON i.Data = db.Data
+                  LEFT JOIN /*+streamlookup(MaxCachedRows 0)*/ ANY {join_table2} AS db2
+                         ON String::AsciiToUpper(i.Data) = db2.Data
             END DO;
         """)
+
+        def query_state():
+            rows = kikimr.ydb_client.query(statement=f"""
+                SELECT Status, Issues, RetryCount, LastExecutionId
+                FROM `.sys/streaming_queries`
+                WHERE Path = "{query_path}";
+            """)[0].rows
+            assert len(rows) == 1, rows
+            return rows[0]
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
         self.write_stream(["test_data2"], endpoint=endpoint)
-        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j"]
 
-        client.query(f"""
-            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
-        """)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j-VALUE-J"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Validate internal retries and Retries counter
+        # Potentially unstable:
+        # Relies on revoking SELECT ROW premission result in retriable errors
+        def get_retries():
+            return sum(
+                get_sensors(kikimr.cluster, node_id, "kqp")
+                .find_sensors(
+                    labels={"subsystem": "DqLookup", "component": "LookupSrc"},
+                    key_label="sensor",
+                    combine=add,
+                )
+                .get("Retries", 0)
+                for node_id in kikimr.cluster.slots
+            )
+
+        before = get_retries()
+        logger.debug("Retries before: %r", before)  # informational only, cannot assert
+
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data4"], endpoint=endpoint)
+
+        assert wait_for(lambda: get_retries() > before, timeout_seconds=timeout, step_seconds=1)
+        logger.debug("Retries after: %r", get_retries())
+        grant_permissions(usernames[0])
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-j-vALUE-J"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[0], 'DESCRIBE SCHEMA', skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
-        # this parts validate that query is executed under user that invoked ALTER
-        revoke_permissions(usernames[0])
+        self.write_stream(["test_data3"], endpoint=endpoint)
 
+        # Validate that query is fails after revoke
+        def query_is_suspended() -> bool:
+            state = query_state()
+            logger.debug(state)
+            if state['Status'] != 'SUSPENDED':
+                return False
+            assert 'because it does not exist or you do not have access permissions.' in state['Issues']
+            return True
+
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
+
+        kikimr.ydb_client.query(f"""
+            ALTER STREAMING QUERY `{query_name}` SET(RUN=FALSE)
+        """)
+        assert wait_for(lambda: query_state()['Status'] == 'STOPPED', timeout_seconds=timeout, step_seconds=1)
+
+        # Validate that query is executed under the user that invoked ALTER
         grant_permissions(usernames[1])
         kikimr.ydb_client.query(f"""
             GRANT ALL ON `{database}/{query_name}` TO `{usernames[1]}`;
@@ -4038,12 +4176,43 @@ FROM `{table_name}`"""
         client.query(f"""
             ALTER STREAMING QUERY `{query_name}` SET(RUN=TRUE)
         """)
-        client.stop()
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
 
         self.wait_completed_checkpoints(kikimr, query_name)
 
-        self.write_stream(["test_data3"], endpoint=endpoint)
-        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-J"]
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data3-value-JNULL"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        # Revoke permission and (somewhat) ensure ACL change propagated
+        revoke_permissions(usernames[1], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[1], 'DESCRIBE SCHEMA', skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        client.stop()
+
+        # Validate that query fails after revoke
+        # (query won't notice anything before it has something to lookup)
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table}`
+                (Data, Value)
+            VALUES
+                ("test_data4", "-Value-J");
+        """)
+        self.write_stream(["test_data4"], endpoint=endpoint)
+
+        assert wait_for(query_is_suspended, timeout_seconds=timeout, step_seconds=1)
+
+        # Validate query was resumed (and processed request) after re-grant
+        kikimr.ydb_client.query(f"""
+            UPSERT INTO `{join_table2}`
+                (Data, Value)
+            VALUES
+                ("TEST_DATA4", "-VALUE-j");
+        """)
+        grant_permissions(usernames[1])
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-J-VALUE-j"]
 
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;

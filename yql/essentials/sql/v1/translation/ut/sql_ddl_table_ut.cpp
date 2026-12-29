@@ -828,15 +828,12 @@ Y_UNIT_TEST(AlterColumnSetDefaultWithOtherActions) {
 
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
-        if (word == "Write") {
-            UNIT_ASSERT_STRING_CONTAINS(line, "setDefaultValue");
-            UNIT_ASSERT_STRING_CONTAINS(line, "dropDefault");
-        }
-    };
+    const TString program = res.Root->ToString();
+    UNIT_ASSERT_STRING_CONTAINS(program, "setDefaultValue");
+    UNIT_ASSERT_STRING_CONTAINS(program, "dropDefault");
 
     TWordCountHive elementStat = {{TString("Write"), 0}};
-    VerifyProgram(res, elementStat, verifyLine);
+    VerifyProgram(res, elementStat);
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
 }
 

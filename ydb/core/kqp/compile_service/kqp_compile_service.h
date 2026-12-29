@@ -1,17 +1,20 @@
 #pragma once
 
+#include "kqp_generic_plan_build.h"
+
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
-
-#include <variant>
+#include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 
 #include <util/generic/function_ref.h>
+#include <util/generic/variant.h>
 #include <util/system/spinlock.h>
 
 #include <optional>
+#include <utility>
 
 namespace NKikimr {
 namespace NPathAliasing {
@@ -105,8 +108,9 @@ struct TQueryCacheReadOptions {
 
 struct TQueryCacheRead {
     TQueryCacheRecord Record;
-    size_t Entries;
-    ui64 Bytes;
+    // V1 returns a size snapshot. V2 publishes its gauges on mutation.
+    size_t Entries = 0;
+    ui64 Bytes = 0;
     bool CountWarmup = false;
 };
 
@@ -144,7 +148,8 @@ struct TQueryCacheWrite {
 struct TQueryCachePublication {
     TQueryCacheRecord Record;
     bool Inserted = false;
-    bool Evicted = false;
+    size_t Evicted = 0;
+    bool BudgetRejected = false;
 };
 
 class TQueryCacheView {
@@ -205,11 +210,21 @@ public:
     static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
 
     virtual bool SupportsPreCboCache() const { return false; }
+    virtual bool SupportsGenericPlans() const = 0;
 
-    // V2 counts AccessCount itself; for V1 the session counts, as before.
+    // V2 owns per-entry access counts and cache metrics. V1 leaves both to its callers.
     virtual bool CountsAccesses() const { return false; }
 
+    // Only completed lookups are reported. A session probe may be retried by the compile service.
+    virtual void ReportLookup(const TKqpDbCountersPtr&, bool /*hit*/) const {}
+
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
+
+    // A candidate or a future of the current build. Empty sizes defer the statistics check to the caller.
+    // An empty future elects the caller to build.
+    virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
+    virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
+    virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
 
     virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
@@ -251,9 +266,16 @@ class TKqpQueryCacheV1: public TKqpQueryCache {
 public:
     TKqpQueryCacheV1(size_t size, TDuration ttl)
         : List(size)
-        , Ttl(ttl) {}
+        , Ttl(ttl)
+        , GenericPlansEnabled(size != 0) {}
+
+    bool SupportsGenericPlans() const override { return GenericPlansEnabled; }
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
+
+    TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) override;
+    bool PublishGenericPlan(const TGenericPlanPtr& plan) override;
+    void EraseIfCurrent(const TGenericPlan& candidate) override;
 
     // Idempotent; no-op once the window is closed.
     void MarkWarmupInsert(const TString& uid) override;
@@ -314,7 +336,6 @@ private:
     }
 
     void EraseQueryIndex(const TKqpCompileResult& compileResult);
-    bool InsertLocked(const TKqpCompileResult::TConstPtr& compileResult);
     void InsertQuery(const TKqpCompileResult::TConstPtr& compileResult);
 
     void DecBytes(ui64 bytes) {
@@ -331,26 +352,31 @@ private:
 
 private:
     struct TCacheEntry {
-        TKqpCompileResult::TConstPtr CompileResult;
+        std::variant<TKqpCompileResult::TConstPtr, TGenericPlanPtr> Body;
         TInstant ExpiredAt;
         TString ReplayMessage = "";
         TInstant LastReplayTime = TInstant::Zero();
     };
 
-    using TList = TLRUList<TString, TCacheEntry>;
+    using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
+    using TList = TLRUList<TQueryCacheKey, TCacheEntry>;
     using TItem = TList::TItem;
 
+    bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry, TInstant touchedAt = {});
+    void ForgetLocked(const TItem& unlinked);
     void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
 
 private:
     TList List;
-    THashSet<TItem, TItem::THash> Index;
+    THashSet<TItem, TItem::THash, TItem::TEqualTo> Index;
     THashMap<TKqpQueryId, TString, THash<TKqpQueryId>> QueryIndex;
     ui64 ByteSize = 0;
     TDuration Ttl;
 
     TQueryCacheView CacheView;
     TAdaptiveLock Lock;
+    const bool GenericPlansEnabled;
+    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
 
     // Guarded by Lock (except the two atomics below).
     THashSet<TString> WarmupPendingHitUids;
@@ -389,7 +415,7 @@ TQueryCacheRecord LookupCachedQuery(TKqpQueryCache& cache, const TMaybe<TString>
 
 // `compileCacheV2` selects the implementation (the EnableCompileCacheV2 feature flag, read once at
 // node start); `size` is a number of entries, `ttl == Zero` disables expiry.
-TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl);
+TKqpQueryCachePtr CreateKqpQueryCache(bool compileCacheV2, size_t size, TDuration ttl, TIntrusivePtr<TKqpCounters> counters = {});
 
 bool HasTempTablesNameClashes(
     TKqpCompileResult::TConstPtr compileResult,
@@ -423,7 +449,8 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     bool collectFullDiagnostics = false,
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
-    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {});
+    bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
+    std::shared_ptr<const TGenericPlanSettings> genericPlan = {});
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

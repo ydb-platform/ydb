@@ -111,7 +111,7 @@ class TMirror3dcGetStrategy : public IStrategy {
                 return EStrategyOutcome::IN_PROGRESS;
             }
             const auto outcome = TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::TacticMaxThroughput,
-                false, AcceleratePut).Process(*logCtx, *state, info, *blackboard, *groupDiskRequests,
+                {}, AcceleratePut).Process(*logCtx, *state, info, *blackboard, *groupDiskRequests,
                     accelerationParams);
             if (outcome == EStrategyOutcome::ERROR) {
                 // An outstanding read can still confirm the existing layout when repair cannot write.
@@ -152,9 +152,6 @@ public:
     EStrategyOutcome Process(TLogContext& logCtx, TBlobState& state, const TBlobStorageGroupInfo& info,
             TBlackboard& blackboard, TGroupDiskRequests& groupDiskRequests,
             const TAccelerationParams& accelerationParams) override {
-        if (state.WholeSituation == TBlobState::ESituation::Present) {
-            return EStrategyOutcome::DONE;
-        }
         const auto quorum = info.TryPrepareBlobQuorum(state.Id.Hash());
         if (!quorum || state.Disks.size() != 9) {
             return EStrategyOutcome::Error("Invalid mirror-3-dc read state");
@@ -172,6 +169,8 @@ public:
         }
 
         readState.Missing = readState.Needed - state.Whole.Here();
+        // While a restoring Get waits for incarnation confirmations, a late reply can change the layout
+        // even though the whole blob is already present. Recheck the quorum in ProcessRestore.
         if (!MustRestoreFirst && !readState.Missing) {
             state.WholeSituation = TBlobState::ESituation::Present;
             return EStrategyOutcome::DONE;

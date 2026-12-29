@@ -4,6 +4,10 @@
 #include "consumer.h"
 #include "token_writer.h"
 
+#include <util/generic/size_literals.h>
+
+#include <initializer_list>
+
 namespace NYT::NYson {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -136,10 +140,12 @@ private:
 
 //! An optimized version of YSON stream writer.
 /*!
- *  This writer buffers its output so don't forget to call #Flush.
+ *  Output reaches the underlying stream only when the buffer fills up or on #Flush().
+ *  Call #Flush() before observing or bypassing the underlying stream, and to observe errors.
+ *  Destruction performs a best-effort flush.
  *  Only binary YSON format is supported.
  */
-class TBufferedBinaryYsonWriter
+class TBufferedBinaryYsonWriter final
     : public TYsonConsumerBase
     , public virtual IFlushableYsonConsumer
     , private TNonCopyable
@@ -156,6 +162,8 @@ public:
         EYsonType type = EYsonType::Node,
         bool enableRaw = true,
         std::optional<int> nestingLevelLimit = std::nullopt);
+
+    ~TBufferedBinaryYsonWriter() override;
 
     // IYsonConsumer overrides.
     void OnStringScalar(TStringBuf value) override;
@@ -185,19 +193,52 @@ public:
 
     ui64 GetTotalWrittenSize() const;
 
-protected:
-    const EYsonType Type_;
+private:
+    static constexpr size_t MaxDirectWriteSize = 96;
+    static constexpr size_t BufferThreshold = 416;
+    static constexpr size_t BufferCapacity = BufferThreshold + MaxDirectWriteSize;
+    static constexpr size_t MinRegionSize = BufferCapacity;
+    // Data of at least this size that does not fit goes to #Stream_ with #Write() instead of through the buffer or
+    // a new region; copying smaller data is cheaper than a stream call.
+    static constexpr size_t LargeDataSize = 4_KB;
+
+    // Each operation starts with #Current_ < #Limit_; [#Current_, #Limit_ + #MaxDirectWriteSize) is writable.
+    char* Current_;
+    char* Limit_;
+    // Depth plus one for non-node streams: a separator follows an item iff it is non-zero.
+    int SeparatorDepth_;
+
+    const int SeparatorDepthLimit_;
+    IZeroCopyOutput* const Stream_;
+
+    // Non-null while writing directly to a region of #Stream_; the region ends at #TailEnd_.
+    char* RegionStart_ = nullptr;
+    // While writing to #Buffer_: the reserved unwritten rest of the last region.
+    char* TailBegin_ = nullptr;
+    // Null iff #Flush() only needs to write #Buffer_.
+    char* TailEnd_ = nullptr;
+    ui64 CommittedSize_ = 0;
+    bool Overflowed_ = false;
+
     const bool EnableRaw_;
+    const bool TopLevelSeparator_;
 
-    std::optional<TUncheckedYsonTokenWriter> TokenWriter_;
+    alignas(8) char Buffer_[BufferCapacity];
 
-    int NestingLevelLimit_;
-    int Depth_ = 0;
+    Y_FORCE_INLINE void Commit(char* current, char* limit);
+    Y_FORCE_INLINE char* WriteString(char* current, char** limit, TStringBuf value);
+    Y_FORCE_INLINE void WriteData(TStringBuf data);
+    Y_FORCE_INLINE void BeginCollection(char symbol);
+    Y_FORCE_INLINE void EndCollection(char symbol);
 
-    void WriteStringScalar(TStringBuf value);
-    void BeginCollection();
-    void EndNode();
-
+    Y_NO_INLINE void Refill();
+    Y_NO_INLINE char* WriteStringSlow(char* current, TStringBuf value);
+    Y_NO_INLINE void WriteDataSlow(TStringBuf data);
+    Y_NO_INLINE void ThrowDepthLimitExceeded();
+    Y_NO_INLINE void ThrowStringTooLong(size_t length);
+    Y_NO_INLINE void FlushSlow();
+    void LeaveRegion();
+    void WriteToRegions(std::initializer_list<TStringBuf> parts);
 };
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -4,7 +4,7 @@ from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.compatibility.fixtures import RestartToAnotherVersionFixture
 from ydb.tests.oss.ydb_sdk_import import ydb
 
-FLAG_SINCE = (27, 1)
+FLAG_SINCE = (26, 4, 1)
 FIRST, SECOND = 0, 1
 ROWS_PER_WRITE = 100
 

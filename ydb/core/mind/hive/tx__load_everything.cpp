@@ -606,6 +606,11 @@ public:
                 tablet.TabletStorageInfo->Version = tabletRowset.GetValueOrDefault<Schema::Tablet::TabletStorageVersion>();
                 tablet.ConfirmedStorageVersion =
                     tabletRowset.GetValueOrDefault<Schema::Tablet::ConfirmedStorageVersion>();
+                if (tablet.State == ETabletState::ReadyToWork && tablet.HasUnconfirmedStorage()) {
+                    // Older Hives could persist ReadyToWork while the storage block was still outstanding.
+                    tablet.State = ETabletState::BlockStorage;
+                    db.Table<Schema::Tablet>().Key(tabletId).Update<Schema::Tablet::State>(tablet.State);
+                }
                 tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
 
                 if (!tabletRowset.Next())
@@ -629,10 +634,8 @@ public:
                 TLeaderTabletInfo* tablet = Self->FindTabletEvenInDeleting(tabletId);
                 if (tablet) {
                     ui32 channelId = tabletChannelRowset.GetValue<Schema::TabletChannel::Channel>();
-                    TString storagePool = tabletChannelRowset.GetValue<Schema::TabletChannel::StoragePool>();
-                    if (storagePool.empty()) {
-                        storagePool = TLeaderTabletInfo::DEFAULT_STORAGE_POOL_NAME;
-                    }
+                    TString storagePool = TLeaderTabletInfo::NormalizeStoragePoolName(
+                        tabletChannelRowset.GetValue<Schema::TabletChannel::StoragePool>());
                     Y_ABORT_UNLESS(tablet->BoundChannels.size() == channelId);
                     tablet->BoundChannels.emplace_back();
                     NKikimrStoragePool::TChannelBind& bind = tablet->BoundChannels.back();
@@ -1062,10 +1065,10 @@ public:
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
         SideEffects.Complete(ctx, Self->Requests);
-        ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
+        ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvBootTablets>());
 
         if (!Self->PendingFollowerUpdates.Empty()) {
-            ctx.Send(Self->SelfId(), new TEvPrivate::TEvUpdateFollowers);
+            ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateFollowers>());
             Self->ProcessFollowerUpdatesScheduled = true;
         }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "hive.h"
 #include "tablet_info.h"
 #include "follower_tablet_info.h"
@@ -25,6 +27,10 @@ struct TStoragePoolInfo;
 struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
+
+    static TString NormalizeStoragePoolName(const TString& storagePool) {
+        return storagePool.empty() ? DEFAULT_STORAGE_POOL_NAME : storagePool;
+    }
 
     struct TChannel {
         TTabletId TabletId;
@@ -71,6 +77,9 @@ public:
     TIntrusivePtr<TTabletStorageInfo> TabletStorageInfo;
     TChannelsBindings BoundChannels;
     std::bitset<MAX_TABLET_CHANNELS> ChannelProfileNewGroup;
+    // A channel can have an applied target awaiting a storage block and a newer pending target.
+    std::map<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> ForcedGroupTargets;
+    std::map<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> UnconfirmedForcedGroupTargets;
     std::queue<TChannelHistoryEntry> DeletedHistory;
     bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;
@@ -147,6 +156,11 @@ public:
 
     bool IsReadyToReassignTablet() const {
         return !SeizedByChild && State == ETabletState::ReadyToWork;
+    }
+
+    bool CanParticipateInReassign() const {
+        return !SeizedByChild && (State == ETabletState::ReadyToWork
+            || State == ETabletState::BlockStorage || State == ETabletState::GroupAssignment);
     }
 
     ui32 GetFollowersAliveOnDataCenter(TDataCenterId dataCenterId) const;
@@ -340,6 +354,7 @@ public:
     TString GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const;
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
+    void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
     void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);

@@ -199,6 +199,9 @@ struct TBuildConfig {
     // production the RM board delivers the snapshot in arbitrary order, so reversing it here is a legitimate
     // scenario - and the only way to make that difference observable.
     bool ReverseSnapshotNodeOrder = false;
+
+    // Simulate an executer distinct from the node that owns a pruned shard.
+    TPlacementParams Placement = {};
 };
 
 namespace {
@@ -300,6 +303,9 @@ public:
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
+        if (Config.Placement.ExecuterNodeId) {
+            Graph->GetMeta().ExecuterId = NActors::TActorId(Config.Placement.ExecuterNodeId, 0, 1, 0);
+        }
         Graph->GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>(
             "test-build-tasks", "/Root", "test-session");
 
@@ -395,7 +401,7 @@ public:
             std::reverse(snapshot.begin(), snapshot.end());
         }
 
-        Graph->BuildAllTasks({}, snapshot, nullptr);
+        Graph->BuildAllTasks({}, snapshot, nullptr, Config.Placement);
 
         // Mirror the executer's placement phase. On revisions where BuildAllTasks() does not assign nodes itself,
         // TKqpPlanner stamps Meta.ExpectedNodeId here; on revisions where BuildAllTasks() already placed every task
@@ -406,7 +412,7 @@ public:
         YDB_LOG_DEBUG("Tasks graph after BuildAllTasks",
             {"tasksGraphDump", Graph->DumpToString()});
 
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = THolder(NActors::NewEvent<TEvBuildTasksDone>());
         reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
@@ -641,9 +647,9 @@ private:
     }
 
     void ReplyError(const NActors::TActorContext& ctx, TString msg) {
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = NActors::MakeEventUnique<TEvBuildTasksDone>();
         reply->ErrorMessage = std::move(msg);
-        ctx.Send(Owner, reply.Release());
+        ctx.Send(Owner, reply.release());
         Die(ctx);
     }
 
@@ -675,7 +681,7 @@ private:
 // Usage:
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<8>) { ... }
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<>)  { ... }
-template<ui32 N = 0>
+template<ui32 N = 0, bool BroadPrograms = false>
 class TKqpTasksGraphBuildFixture : public NUnitTest::TBaseFixture {
 public:
     void SetUp(NUnitTest::TTestContext& /* unused */) override {
@@ -684,6 +690,9 @@ public:
             .SetUseRealThreads(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        if constexpr (BroadPrograms) {
+            settings.AppConfig.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(true);
+        }
 
         if constexpr (N > 0) {
             using TExecutor = NKikimrConfig::TActorSystemConfig::TExecutor;
@@ -781,8 +790,8 @@ private:
         TIntrusiveConstPtr<NACLib::TUserToken> anonToken =
             new NACLib::TUserToken(TVector<NACLib::TSID>{});
 
-        Runtime->Send(new IEventHandle(compileService, edgeActor,
-            new TEvKqp::TEvCompileRequest(
+        Runtime->Send(IEventHandle::Create(compileService, edgeActor,
+            NActors::NewEvent<TEvKqp::TEvCompileRequest>(
                 anonToken, /*clientAddress*/ "", /*uid*/ Nothing(),
                 TMaybe<TKqpQueryId>(std::move(queryId)),
                 /*keepInCache*/          true,
@@ -917,6 +926,61 @@ inline void AssertShuffleEliminationHashMapping(const TTaskDistribution& dist, u
 // ============================================================================
 
 Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
+
+    // SPI-243286: the only pruned shard is assigned to node 1. Node 2 owns no
+    // shards and runs the executer. Check the source itself, not just the result stage.
+    template<bool BroadPrograms>
+    void CheckPointLookupPlacement(TKqpTasksGraphBuildFixture<4, BroadPrograms>& fixture) {
+        fixture.Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.ExtraNodeCount = 1;
+        config.CollectReadRangesSources = true;
+        config.Placement.ExecuterNodeId = 2;
+        config.Placement.LocalMemory = config.MemoryBytesPerNode;
+        config.Placement.LocalExecutionUnits = 8;
+
+        auto check = [&](TStringBuf projection) {
+            const TString sql = TStringBuilder() << "SELECT " << projection << " FROM `/Root/Lookup` WHERE Key = 42ul;";
+            const auto dist = fixture.BuildTasks(sql, config);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.ReadRangesSources.size(), 1, sql);
+            const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+            UNIT_ASSERT_VALUES_EQUAL_C(sources.size(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.Total(), 1, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.TasksPerStageNode.at(stage).at(2), 1, sql);
+        };
+        check("Key");
+        check("Key AS exist");
+        check("1 AS exist");
+    }
+
+    Y_UNIT_TEST_F(PointLookupPlacement, TKqpTasksGraphBuildFixture<4>) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    using TBroadProgramsFixture = TKqpTasksGraphBuildFixture<4, true>;
+    Y_UNIT_TEST_F(PointLookupPlacementBroadPrograms, TBroadProgramsFixture) {
+        CheckPointLookupPlacement(*this);
+    }
+
+    Y_UNIT_TEST_F(ProjectionPreservesDistributedRead, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Lookup` (Key Uint64 NOT NULL, Value String, PRIMARY KEY (Key))
+            WITH (STORE = ROW, UNIFORM_PARTITIONS = 4);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 4;
+        config.ExtraNodeCount = 1;
+        config.Placement.ExecuterNodeId = 5;
+        config.CollectReadRangesSources = true;
+        const auto dist = BuildTasks("SELECT 1 AS exist FROM `/Root/Lookup`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(dist.ReadRangesSources.size(), 1);
+        const auto& [stage, sources] = *dist.ReadRangesSources.begin();
+        UNIT_ASSERT_VALUES_EQUAL(sources.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStageNode.at(stage).size(), 4);
+    }
 
     Y_UNIT_TEST_F(ReadRangesSourceScanTaskOverride, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(
@@ -1556,15 +1620,16 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 11u);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 285);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 930);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 2);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 2);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 285);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 356);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 356);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 7);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 9);
+        // Stage 8 reuses the 256 customer partitions from stage 7.
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 232);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 10), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
@@ -1572,15 +1637,15 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
         AssertNodeDistribution(dist, 0, {
             /* stage 0 */ { {2, 104}, {3, 16} },
-            /* stage 1 */ { {2, 75}, {3, 45} },
+            /* stage 1 */ { {7, 30}, {8, 90} },
             /* stage 2 */ { {2, 104}, {3, 16} },
             /* stage 3 */ { {2, 104}, {3, 16} },
             /* stage 4 */ { {2, 104}, {3, 16} },
-            /* stage 5 */ { {2, 1} },
-            /* stage 6 */ { {2, 1} },
-            /* stage 7 */ { {2, 75}, {3, 45} },
-            /* stage 8 */ { {1, 1}, {3, 117}, {4, 1} },
-            /* stage 9 */ { {2, 4}, {3, 116} },
+            /* stage 5 */ { {7, 1} },
+            /* stage 6 */ { {9, 1} },
+            /* stage 7 */ { {2, 104}, {3, 16} },
+            /* stage 8 */ { {2, 104}, {3, 16} },
+            /* stage 9 */ { {1, 30}, {2, 8}, {3, 62} },
             /* stage 10 */ { {1, 1} },
         });
     }
@@ -1932,36 +1997,37 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         AssertNoCrossNodeCopyChannels(dist);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 13u);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 318);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 318);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 600);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 600);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 318);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 600);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 127);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 446);
+        // Stage 8 joins lineitem using stage 7's partitioning by supplier.
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 240);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 240);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 10), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 11), 127);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 11), 240);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 12), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
 
         AssertNodeDistribution(dist, 0, {
-            /* stage 0 */ { {2, 42}, {3, 78} },
-            /* stage 1 */ { {2, 42}, {3, 78} },
+            /* stage 0 */ { {5, 120} },
+            /* stage 1 */ { {5, 120} },
             /* stage 2 */ { {2, 104}, {3, 16} },
             /* stage 3 */ { {2, 104}, {3, 16} },
             /* stage 4 */ { {1, 1} },
-            /* stage 5 */ { {2, 42}, {3, 78} },
+            /* stage 5 */ { {5, 120} },
             /* stage 6 */ { {1, 1} },
-            /* stage 7 */ { {1, 61}, {2, 33} },
-            /* stage 8 */ { {3, 34}, {4, 86} },
+            /* stage 7 */ { {1, 16}, {2, 88}, {3, 16} },
+            /* stage 8 */ { {1, 16}, {2, 88}, {3, 16} },
             /* stage 9 */ { {2, 104}, {3, 16} },
             /* stage 10 */ { {2, 104}, {3, 16} },
-            /* stage 11 */ { {1, 113}, {2, 7} },
+            /* stage 11 */ { {1, 33}, {2, 54}, {3, 33} },
             /* stage 12 */ { {1, 1} },
         });
     }

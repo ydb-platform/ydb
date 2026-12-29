@@ -1,0 +1,5 @@
+SELECT
+    IF(Opaque(TRUE), EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))), item) AS value
+FROM
+    Input
+;

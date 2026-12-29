@@ -1447,6 +1447,25 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(messages[1].GetData(), "");
         }
 
+        Y_UNIT_TEST_F(TestSendMessageZeroDelayOverridesConsumerDelay, TFixture) {
+            auto driver = MakeDriver(*this);
+            const TSqsTopicPaths path;
+
+            NYdb::NTopic::TCreateTopicSettings settings;
+            settings.BeginAddSharedConsumer(path.ConsumerName)
+                .KeepMessagesOrder(false)
+                .ReceiveMessageDelay(TDuration::Minutes(10))
+                .EndAddConsumer();
+            UNIT_ASSERT(CreateTopic(driver, path.TopicName, settings));
+
+            SendMessage({{"QueueUrl", path.QueueUrl}, {"MessageBody", "consumer-delay"}});
+            SendMessage({{"QueueUrl", path.QueueUrl}, {"MessageBody", "zero-delay"}, {"DelaySeconds", 0}});
+
+            auto json = ReceiveMessage({{"QueueUrl", path.QueueUrl}, {"WaitTimeSeconds", 10}, {"MaxNumberOfMessages", 10}});
+            UNIT_ASSERT_VALUES_EQUAL(json["Messages"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"].GetString(), "zero-delay");
+        }
+
         TString FormatCounterLabels(const TVector<std::pair<TString, TString>>& labels) {
             TStringBuilder out;
             for (size_t i = 0; i < labels.size(); ++i) {
@@ -1616,6 +1635,49 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(GetByPath<TString>(mismatchJson, "__type"), "AccessDeniedException");
             UNIT_ASSERT_VALUES_EQUAL(
                 GetByPath<TString>(mismatchJson, "message"),
+                "Queue url database  /Other doesn't belong to /Root");
+        }
+
+        // Some SDKs collapse "//" in the QueueUrl, in the body as well as in the request path.
+        Y_UNIT_TEST_F(TestQueueUrlWithCollapsedSlashes, TFixture) {
+            const TString queueName = "CollapsedQueueUrlJson";
+            CreateQueue({{"QueueName", queueName}});
+
+            // An absolute topic name gives a QueueUrl with two "//".
+            for (const TString& name : {queueName, "/Root/" + queueName, "/Root//" + queueName}) {
+                auto json = GetQueueUrl({{"QueueName", name}});
+                const TString queuePath = GetPathFromFullQueueUrl(GetByPath<TString>(json, "QueueUrl"));
+                UNIT_ASSERT_C(queuePath.Contains("//"), queuePath);
+                const TString collapsedPath = CollapseQueueUrlPath(queuePath);
+                UNIT_ASSERT_C(!collapsedPath.Contains("//"), collapsedPath);
+                const TString collapsedUrl = "http://example.amazonaws.com" + collapsedPath;
+
+                for (const TString& requestPath : {TString("/Root"), queuePath, collapsedPath}) {
+                    const TString body = TStringBuilder() << name << " via " << requestPath;
+                    auto res = SendHttpRequest(
+                        requestPath,
+                        "AmazonSQS.SendMessage",
+                        NJson::TJsonMap{{"QueueUrl", collapsedUrl}, {"MessageBody", body}},
+                        FormAuthorizationStr("ru-central1"));
+                    UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, requestPath << ": " << res.Body);
+
+                    json = ReceiveMessage({{"QueueUrl", collapsedUrl}, {"WaitTimeSeconds", 20}});
+                    UNIT_ASSERT_VALUES_EQUAL(json["Messages"].GetArray().size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"].GetString(), body);
+                    DeleteMessage({
+                        {"QueueUrl", collapsedUrl},
+                        {"ReceiptHandle", json["Messages"][0]["ReceiptHandle"].GetString()},
+                    });
+                }
+            }
+
+            // The database check works on the restored name.
+            auto mismatch = SendMessage({
+                {"QueueUrl", "http://example.amazonaws.com/v1/6/Other/4/name/16/ydb-sqs-consumer"},
+                {"MessageBody", "other-database"},
+            }, 400);
+            UNIT_ASSERT_VALUES_EQUAL(
+                GetByPath<TString>(mismatch, "message"),
                 "Queue url database  /Other doesn't belong to /Root");
         }
 
@@ -1933,7 +1995,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
                     UNIT_ASSERT_C(receivedCount < expectedFills.size(), LabeledOutput(receivedCount));
                     UNIT_ASSERT_VALUES_EQUAL(
                         message["Attributes"]["BodyEncoding"].GetString(),
-                        ToString(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH)));
+                        ToString(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA)));
                     NKafka::NTest::AssertKafkaBatchPayload(
                         Base64Decode(message["Body"].GetString()),
                         3,

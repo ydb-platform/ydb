@@ -8,6 +8,7 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/interconnect/interconnect.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 namespace NKikimr {
 
@@ -54,13 +55,18 @@ struct TEvDiscovery {
         TString CachedMessage;
         TString CachedMessageSsl;
 
+        // The selected compute database, which can be a shared resources database.
+        TString Database;
         TMap<TActorId, TEvStateStorage::TBoardInfoEntry> InfoEntries; // OwnerId -> Payload
         TBridgeInfo::TPtr BridgeInfo;
         TEvStateStorage::TEvBoardInfo::EStatus Status;
+        ui32 LocalNodeId = 0;
     };
 };
 
 namespace NDiscovery {
+
+Ydb::StatusIds::StatusCode ErrorToStatusCode(TEvDiscovery::TEvError::EStatus status);
 
 struct TDiscoveryPoll {
     TString SnapshotHash;
@@ -121,7 +127,7 @@ public:
 using TLookupPathFunc = std::function<TString(const TString&)>;
 
 // Reply with:
-// - in case of success: TEvStateStorage::TEvBoardInfo
+// - in case of success: TEvDiscovery::TEvDiscoveryData
 // - otherwise: TEvDiscovery::TEvError
 IActor* CreateDiscoverer(
     TLookupPathFunc f,
@@ -129,6 +135,17 @@ IActor* CreateDiscoverer(
     bool returnSerializedMessage,
     const TActorId& replyTo,
     const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll = {});
+
+// One-shot node lookup using the same board mode as a discovery cache snapshot.
+// Legacy subdomains use their own board to preserve database settings and require
+// local publishers for remote delivery. An unavailable board returns retryable
+// RESOLVE_ERROR naming the selected database.
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo);
+
+// Prefer a local service when its tenant is the compute database for a serverless request.
+// The local route returns LocalNodeId and the compute database in TEvDiscoveryData.
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo,
+    const TActorId& preferredLocalService);
 
 bool IsDiscoveryLongPollingEnabled();
 

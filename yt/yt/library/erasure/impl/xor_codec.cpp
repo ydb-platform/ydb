@@ -74,10 +74,10 @@ public:
         return Params_;
     }
 
-    std::vector<TSharedRef> Encode(const std::vector<TSharedRef>& blocks) const override
+    std::vector<TSharedRef> Encode(TRange<TSharedRef> blocks) const override
     {
         YT_VERIFY(std::ssize(blocks) == Params_.DataPartCount);
-        auto size = std::ssize(blocks.front());
+        auto size = std::ssize(blocks.Front());
         for (const auto& block : blocks) {
             YT_VERIFY(std::ssize(block) == size);
         }
@@ -232,7 +232,7 @@ private:
     template <bool EvenOdd>
     __attribute__((target("avx2")))
     static ssize_t EncodeAvx2(
-        const std::vector<TSharedRef>& blocks,
+        TRange<TSharedRef> blocks,
         const std::vector<TSharedMutableRef>& parity,
         ssize_t size)
     {

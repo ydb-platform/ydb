@@ -2,7 +2,9 @@ PY3_LIBRARY(dstool_lib)
 
 PY_SRCS(
     arg_parser.py
+    auth.py
     bs_layout.py
+    client_cert.py
     cluster_workload_config.py
     commands.py
     common.py
@@ -34,6 +36,7 @@ PY_SRCS(
     dstool_cmd_group_add.py
     dstool_cmd_group_check.py
     dstool_cmd_group_decommit.py
+    dstool_cmd_group_recommission.py
     dstool_cmd_group_resize.py
     dstool_cmd_group_list.py
     dstool_cmd_group_show_blob_info.py
@@ -65,6 +68,7 @@ PY_SRCS(
 
 PEERDIR(
     contrib/python/PyYAML
+    contrib/python/cryptography
     ydb/apps/dstool/protos
     ydb/core/protos
     ydb/public/api/protos

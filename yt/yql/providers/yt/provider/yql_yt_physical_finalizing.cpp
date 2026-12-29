@@ -620,7 +620,9 @@ private:
                     bool modified = false;
                     TVector<TYtOutput> outs;
                     for (auto out: publish.Input()) {
-                        if (!IsUnorderedOutput(out) && TYqlRowSpecInfo(GetOutTable(out).Cast<TYtOutTable>().RowSpec()).IsSorted()) {
+                        const auto persist = out.Operation().Maybe<TYtPersist>();
+                        const bool unorderedPersist = persist && NYql::HasSetting(persist.Cast().Settings().Ref(), EYtSettingType::Unordered);
+                        if (!unorderedPersist && !IsUnorderedOutput(out) && TYqlRowSpecInfo(GetOutTable(out).Cast<TYtOutTable>().RowSpec()).IsSorted()) {
                             outs.push_back(Build<TYtOutput>(ctx, out.Pos())
                                 .InitFrom(out)
                                 .Mode()
@@ -950,10 +952,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 newOp = Build<TYtMerge>(ctx, merge.Pos())
@@ -984,10 +985,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 auto persistInput = Build<TYtPath>(ctx, persist.Pos())

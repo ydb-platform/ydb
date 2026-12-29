@@ -147,7 +147,7 @@ public:
         IHTTPGateway::TPtr s3Gateway, NYql::NConnector::IClient::TPtr connectorClient,
         ::NPq::NConfigurationManager::IConnections::TPtr pqCmConnections, const ::NMonitoring::TDynamicCounterPtr& clientCounters,
         const TString& tenantName, NActors::TMon* monitoring, std::shared_ptr<NYql::NDq::IS3ActorsFactory> s3ActorsFactory,
-        NYql::IPqGatewayFactory::TPtr pqGatewayFactory)
+        NYql::IPqGatewayFactory::TPtr pqGatewayFactory, std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules)
         : YqSharedResources(yqSharedResources)
         , CredentialsProviderFactory(credentialsProviderFactory)
         , Config(config)
@@ -172,6 +172,7 @@ public:
         , ComputeConfig(config.GetCompute())
         , S3ActorsFactory(std::move(s3ActorsFactory))
         , PqGatewayFactory(std::move(pqGatewayFactory))
+        , WasmModules(std::move(wasmModules))
     {
         Y_ENSURE(GetYqlDefaultModuleResolverWithContext(ModuleResolver));
     }
@@ -444,7 +445,7 @@ private:
 
         auto runActorId = ComputeConfig.GetComputeType(task.query_type(), task.scope()) == NConfig::EComputeType::YDB
                               ? Register(CreateYdbRunActor(std::move(params), queryCounters))
-                              : Register(CreateRunActor(SelfId(), queryCounters, std::move(params)));
+                              : Register(CreateRunActor(SelfId(), queryCounters, std::move(params), WasmModules));
 
         RunActorMap[runActorId] = TRunActorInfo{ .QueryId = queryId, .QueryName = task.query_name() };
         CountersMap[queryId] = { rootCountersParent, publicCountersParent, runActorId };
@@ -516,6 +517,7 @@ private:
     TComputeConfig ComputeConfig;
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> S3ActorsFactory;
     NYql::IPqGatewayFactory::TPtr PqGatewayFactory;
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> WasmModules;
 };
 
 NActors::IActor* CreatePendingFetcher(const NFq::TYqSharedResources::TPtr& yqSharedResources,
@@ -526,11 +528,11 @@ NActors::IActor* CreatePendingFetcher(const NFq::TYqSharedResources::TPtr& yqSha
     IHTTPGateway::TPtr s3Gateway, NYql::NConnector::IClient::TPtr connectorClient,
     ::NPq::NConfigurationManager::IConnections::TPtr pqCmConnections, const ::NMonitoring::TDynamicCounterPtr& clientCounters,
     const TString& tenantName, NActors::TMon* monitoring, std::shared_ptr<NYql::NDq::IS3ActorsFactory> s3ActorsFactory,
-    NYql::IPqGatewayFactory::TPtr pqGatewayFactory)
+    NYql::IPqGatewayFactory::TPtr pqGatewayFactory, std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules)
 {
     return new TPendingFetcher(yqSharedResources, credentialsProviderFactory, config, functionRegistry, timeProvider, randomProvider,
         dqCompFactory, serviceCounters, credentialsFactory, s3Gateway, connectorClient, std::move(pqCmConnections), clientCounters, tenantName,
-        monitoring, std::move(s3ActorsFactory), std::move(pqGatewayFactory));
+        monitoring, std::move(s3ActorsFactory), std::move(pqGatewayFactory), std::move(wasmModules));
 }
 
 TActorId MakePendingFetcherId(ui32 nodeId) {

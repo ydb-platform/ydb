@@ -188,7 +188,7 @@ protected:
     void Retry(TFileUpload& upload) {
         Delay = Min(Delay * ++upload.Attempt, MaxDelay);
         const TDuration random = TDuration::FromValue(TAppData::RandomProvider->GenRand64() % Delay.MicroSeconds());
-        this->Schedule(Delay + random, new TEvents::TEvWakeup());
+        this->Schedule(Delay + random, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STATEFN(UploadStateFunc) {
@@ -280,7 +280,7 @@ private:
                 return;
             }
             if constexpr (std::is_same_v<TSettings, Ydb::Export::ExportToS3Settings>) {
-                const TString marker(ItemIdx == Max<ui32>() ? ExportCompleteFileName : ExportDataCompleteFileName);
+                const TString marker(ItemIdx == Max<ui32>() ? NBackup::ExportCompleteFileName : ExportDataCompleteFileName);
                 NJson::TJsonValue content(NJson::JSON_MAP);
                 content["version"] = 1;
                 content["export_id"] = ToString(ExportId);
@@ -374,7 +374,7 @@ public:
 
     void Bootstrap() {
         Deadline = Now() + TDuration::Minutes(1);
-        Schedule(TDuration::Minutes(1), new TEvPrivate::TEvExportKesusTimeout());
+        Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvPrivate::TEvExportKesusTimeout>());
         DescribeResources();
     }
 
@@ -481,7 +481,7 @@ private:
             {"delay", delay},
         );
         Become(&TKesusResourcesDescriber::StateWaitRetry);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
         RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
     }
 
@@ -513,7 +513,7 @@ private:
             result->Error = std::move(error);
             Send(Owner, result.Release());
         } else {
-            Send(Owner, new TEvPrivate::TEvKesusResourcesDescribeResult(success, std::move(resources), std::move(error)));
+            Send(Owner, NActors::NewEvent<TEvPrivate::TEvKesusResourcesDescribeResult>(success, std::move(resources), std::move(error)));
         }
         PassAway();
     }
@@ -743,7 +743,7 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportSchemeUploadResult>(ExportId, ItemIdx, success, error));
         this->PassAway();
     }
 
@@ -908,6 +908,12 @@ private:
                 .ObjectPath = item.GetSourcePath(),
                 .IV = item.HasIV() ? TMaybe<NBackup::TEncryptionIV>(NBackup::TEncryptionIV::FromBinaryString(item.GetIV())) : Nothing()
             });
+            for (const auto& [path, indexIV] : item.GetIndexIVs().GetIVs()) {
+                schemaMapping.Items.back().IndexIVs.emplace(path, NBackup::TEncryptionIV::FromBinaryString(indexIV));
+            }
+            for (const auto& index : item.GetIndexExportPrefixes().GetIndexes()) {
+                schemaMapping.Items.back().IndexExportPrefixes.emplace(index.GetImplTablePrefix(), index.GetExportPrefix());
+            }
         }
 
         TMaybe<NBackup::TEncryptionIV> iv;
@@ -927,7 +933,7 @@ private:
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportUploadMetadataResult>(ExportId, success, error));
         this->PassAway();
     }
 

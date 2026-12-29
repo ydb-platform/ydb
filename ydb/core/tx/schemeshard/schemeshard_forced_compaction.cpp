@@ -296,7 +296,7 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressForcedCompaction::TPtr&, const 
 void TSchemeShard::ScheduleForcedCompactionProgress(const TActorContext& ctx) {
     if (!ForcedCompactionProgressScheduled) {
         ForcedCompactionProgressScheduled = true;
-        ctx.Send(SelfId(), new TEvPrivate::TEvProgressForcedCompaction());
+        ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProgressForcedCompaction>());
     }
 }
 

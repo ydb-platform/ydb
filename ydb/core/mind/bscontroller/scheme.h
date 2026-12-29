@@ -145,6 +145,8 @@ struct Schema : NIceDb::Schema {
         struct BridgeSyncTotalRate : Column<33, NScheme::NTypeIds::Uint64> { static constexpr Type Default = 0; };
         struct BridgeSyncMaxSyncers : Column<34, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 64; };
         struct AppliedPileOverrides : Column<35, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TStoragePoolPileOverrides; };
+        struct BridgeSyncVerticalSlots : Column<36, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
+        struct EnableSeparateDatabaseSpaceErrors : Column<37, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
 
         using TKey = TableKey<FixedKey>;
         using TColumns = TableColumns<FixedKey, NextGroupID, SchemaVersion, NextOperationLogIndex, DefaultMaxSlots,
@@ -153,7 +155,7 @@ struct Schema : NIceDb::Schema {
               GroupLayoutSanitizer, NextVirtualGroupId, AllowMultipleRealmsOccupation, CompatibilityInfo,
               UseSelfHealLocalPolicy, TryToRelocateBrokenDisksLocallyFirst, YamlConfig, ShredState, StorageYamlConfig,
               ExpectedStorageYamlConfigVersion, EnableConfigV2, DatabaseSpaceBlockColor, DatabaseSpaceUnblockColor, DataCenterStates,
-              BridgeSyncTotalRate, BridgeSyncMaxSyncers, AppliedPileOverrides>;
+              BridgeSyncTotalRate, BridgeSyncMaxSyncers, AppliedPileOverrides, BridgeSyncVerticalSlots, EnableSeparateDatabaseSpaceErrors>;
     };
 
     struct VSlot : Table<5> {
@@ -537,8 +539,8 @@ struct Schema : NIceDb::Schema {
     struct BoxStoragePoolPDiskFilterV2 : Table<136> {
         using BoxId = BoxStoragePoolPDiskFilter::BoxId;
         using StoragePoolId = BoxStoragePoolPDiskFilter::StoragePoolId;
-        // A protobuf key allows adding filter properties without extending the table key.
-        struct Filter : Column<3, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TPDiskFilter; };
+        // Keep the exact protobuf bytes: parsing and serializing can change a key, including unknown fields.
+        struct Filter : Column<3, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<BoxId, StoragePoolId, Filter>;
         using TColumns = TableColumns<BoxId, StoragePoolId, Filter>;

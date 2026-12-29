@@ -124,7 +124,7 @@ public:
             return Client;
         }
 
-        NYT::ITransactionPtr GetSnapshotTx(bool createTx);
+        NYT::ITransactionPtr GetSnapshotTx(bool createTx, bool passiveExecution);
         NYT::ITransactionPtr GetSnapshotTx(const NYT::TTransactionId& id) const;
 
         NYT::ITransactionPtr GetCheckpointTx(const TString& tablePath) const;

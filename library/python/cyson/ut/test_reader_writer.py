@@ -12,7 +12,7 @@ from functools import partial
 
 from cyson import (
     dumps, loads, YsonInt64, YsonUInt64, UInt, Writer, OutputStream,
-    UnicodeReader,
+    Reader, UnicodeReader,
 )
 
 
@@ -142,6 +142,7 @@ def test_readwrite_uint64(value, format):
 
     assert type(value) is NativeUInt
     assert type(loaded_uint64) is NativeUInt
+    assert loaded_uint64 == value
     assert dumps(value, format=format) == dumped_uint64
 
 
@@ -154,6 +155,13 @@ def test_readwrite_int64(value, format):
     assert type(value) is int
     assert type(loaded_int64) is int
     assert dumps(value, format=format) == dumped_int64
+
+
+# No dumps() here: on Python 2 with a 32-bit C long it does not write these values as int64
+@pytest.mark.parametrize('reader', [Reader, UnicodeReader])
+@pytest.mark.parametrize('value', [-2 ** 63, -2 ** 31 - 1, 2 ** 31, 2 ** 63 - 1])
+def test_read_int64_beyond_32_bits(value, reader):
+    assert loads(str(value).encode('ascii'), reader) == value
 
 
 @SKIP_PY3

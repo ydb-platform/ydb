@@ -1,0 +1,6 @@
+{"key"="75";"subkey"="";"value"=""};
+{"key"="-2";"subkey"="";"value"=""};
+{"key"="100";"subkey"="";"value"=""};
+{"key"="bad";"subkey"="";"value"=""};
+{"key"="0";"subkey"="";"value"=""};
+{"key"="2";"subkey"="";"value"=""};

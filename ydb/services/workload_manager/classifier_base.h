@@ -2,9 +2,8 @@
 
 #include "classifier.h"
 
+#include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/object.h>
-
-#include <util/string/builder.h>
 
 #include <utility>
 
@@ -44,8 +43,7 @@ protected:
             if (mandatoryPool) {
                 store = TReject{
                     .Code = Ydb::StatusIds::NOT_FOUND,
-                    .Message = TStringBuilder() << "Resource pool: " << poolId << " not found"
-                                                << ", resolved by: " << resolver.ToLogString(),
+                    .Message = ResourcePoolNotFoundMessage(poolId),
                     .Resolver = resolver.ToLogString(),
                 };
                 return true;
@@ -55,17 +53,13 @@ protected:
         }
 
         if (!UserHasAccess(*poolInfo, NACLib::DescribeSchema)) {
-            store = TReject{ .Code = Ydb::StatusIds::NOT_FOUND,
-                .Message = TStringBuilder() << "Resource pool: " << poolId << " not found or you don't have describe permissions"
-                                            << ", resolved by: " << resolver.ToLogString(),
-                .Resolver = resolver.ToLogString() };
+            store =
+                TReject{ .Code = Ydb::StatusIds::NOT_FOUND, .Message = ResourcePoolNotFoundMessage(poolId), .Resolver = resolver.ToLogString() };
             return false;
         }
 
         if (!UserHasAccess(*poolInfo, NACLib::SelectRow)) {
-            store = TReject{ .Code = Ydb::StatusIds::UNAUTHORIZED,
-                .Message = TStringBuilder() << "No access permissions for resource pool: " << poolId
-                                            << ", resolved by: " << resolver.ToLogString(),
+            store = TReject{ .Code = Ydb::StatusIds::UNAUTHORIZED, .Message = ResourcePoolAccessDeniedMessage(poolId),
                 .Resolver = resolver.ToLogString() };
             return false;
         }

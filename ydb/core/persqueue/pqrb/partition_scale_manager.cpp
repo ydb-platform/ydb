@@ -320,27 +320,14 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
         }
     }
     if (node->DirectChildren.empty()) {
-        auto from = node->From;
-        auto to = node->To;
-        auto mid = splitParameters.SplitBoundary ? *splitParameters.SplitBoundary : MiddleOf(from, to);
-        if (mid.empty()) {
-            LOG_E("Wrong partition key range. Can't get mid", {"partition", partitionId});
-            return {.Split = Nothing(), .Remove = true};
-        }
-
         if (splitParameters.PartitionScaleParticipants.Defined() && splitParameters.PartitionScaleParticipants->AdjacentPartitionIdsSize() != 0) {
             LOG_E("Split request cannot have adjacent partitions", {"partition", partitionId});
             return {.Split = Nothing(), .Remove = true};
         }
 
-        LOG_D("Partition split ranges", {"fromHex", ToHex(from)},
-            {"toHex", ToHex(to)},
-            {"midHex", ToHex(mid)},
-            {"partition", partitionId});
-
         TPartitionSplit split;
         split.set_partition(partitionId);
-        split.set_splitboundary(mid);
+        size_t existingChildren = 0;
         if (splitParameters.PartitionScaleParticipants.Defined()) {
             for (const auto& childPartitionId : splitParameters.PartitionScaleParticipants->GetChildPartitionIds()) {
                 split.add_childpartitionids(childPartitionId);
@@ -348,9 +335,25 @@ TPartitionScaleManager::TBuildSplitScaleRequestResult TPartitionScaleManager::Bu
                     LOG_N("Child partition already exists. Performing unordered split", {"childPartition", childPartitionId},
                         {"partition", partitionId});
                     split.set_createrootlevelsibling(true);
+                    ++existingChildren;
                 }
             }
         }
+
+        // With partial overlap SchemeShard creates a new root, but still validates
+        // the split boundary against the local parent, whose range may differ.
+        const bool createSibling = existingChildren > 0 && existingChildren < split.ChildPartitionIdsSize();
+        const auto mid = splitParameters.SplitBoundary && !createSibling
+            ? *splitParameters.SplitBoundary : MiddleOf(node->From, node->To);
+        if (mid.empty()) {
+            LOG_E("Wrong partition key range. Can't get mid", {"partition", partitionId});
+            return {.Split = Nothing(), .Remove = true};
+        }
+        LOG_D("Partition split ranges", {"fromHex", ToHex(node->From)},
+            {"toHex", ToHex(node->To)},
+            {"midHex", ToHex(mid)},
+            {"partition", partitionId});
+        split.set_splitboundary(mid);
         return {.Split = std::move(split), .Remove = false};
     } else {
         if (splitParameters.PartitionScaleParticipants.Defined()) {

@@ -1,0 +1,5 @@
+SELECT
+    WeakField(field, Timestamp) AS result
+FROM
+    Input
+;

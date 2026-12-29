@@ -562,6 +562,10 @@ namespace NUnifiedAgent::NPrivate {
     }
 
     void TClientSession::Send(TClientMessage&& message) {
+        TrySend(std::move(message));
+    }
+
+    bool TClientSession::TrySend(TClientMessage&& message) {
         const size_t messageSize = SizeOf(message);
         ++Counters->ReceivedMessages;
         Counters->ReceivedBytes += messageSize;
@@ -571,14 +575,14 @@ namespace NUnifiedAgent::NPrivate {
             ++Counters->DroppedMessages;
             Counters->DroppedBytes += messageSize;
             ++Counters->ErrorsCount;
-            return;
+            return false;
         }
         if (message.Meta.Defined() && !IsUtf8(*message.Meta)) {
             YLOG_ERR("message meta contains non UTF-8 characters, message dropped");
             ++Counters->DroppedMessages;
             Counters->DroppedBytes += messageSize;
             ++Counters->ErrorsCount;
-            return;
+            return false;
         }
         if (!message.Timestamp.Defined()) {
             message.Timestamp = TInstant::Now();
@@ -600,7 +604,7 @@ namespace NUnifiedAgent::NPrivate {
                 ++Counters->DroppedMessages;
                 Counters->DroppedBytes += messageSize;
                 ++Counters->ErrorsCount;
-                return;
+                return false;
             }
             if (InflightBytes.load() + messageSize > MaxInflightBytes) {
                 g.Release();
@@ -624,7 +628,7 @@ namespace NUnifiedAgent::NPrivate {
                     }
                 }
 
-                return;
+                return false;
             }
             InflightBytes.fetch_add(messageSize);
             EventsBatch.push_back(TMessageReceivedEvent{std::move(message), messageSize});
@@ -637,6 +641,7 @@ namespace NUnifiedAgent::NPrivate {
                 EventNotification->Trigger();
             }
         }
+        return true;
     }
 
     TFuture<void> TClientSession::CloseAsync(TInstant deadline) {

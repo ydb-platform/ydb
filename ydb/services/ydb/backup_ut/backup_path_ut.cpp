@@ -306,7 +306,6 @@ void ExportKesusImpl(TBackupTestFixture& f, bool throughDirectory) {
     TBackupTraits<TExportSettings> traits;
     auto& runtime = *f.Server().GetRuntime();
     runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-    NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
 
     auto status = f.YdbSchemeClient().MakeDirectory("/Root/KesusExport").GetValueSync();
     UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
@@ -435,7 +434,8 @@ void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
         ? "Coordination/create_coordination_node.pb" : "create_coordination_node.pb";
 
     auto& control = runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
-    UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+    NKikimr::TControlBoard::SetValue(0, control);
     const auto disabled = traits.Export(f, settings);
     if (throughDirectory) {
         // RPC must exclude Kesus before sending the expanded item list to SchemeShard.
@@ -2694,6 +2694,19 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         UNIT_ASSERT_VALUES_EQUAL(items.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(items[0].Src, "/Root/RecursiveFolderProcessing/Table0");
         UNIT_ASSERT_VALUES_EQUAL(items[0].Dst, "Prefix/Selected");
+    }
+
+    Y_UNIT_TEST(ExportRegionIsReturnedInMetadata) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings.Region("ru-central1").AppendItem({.Src = "Table0", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(operation.Metadata().Settings.Region_.value_or(""), "ru-central1");
     }
 
     Y_UNIT_TEST(EquivalentSourcePathsWithDifferentDestinationsAreRejected) {

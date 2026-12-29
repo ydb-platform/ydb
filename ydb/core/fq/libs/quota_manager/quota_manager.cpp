@@ -172,7 +172,7 @@ public:
         YdbConnection = NewYdbConnection(StorageConfig, CredProviderFactory, YqSharedResources->CoreYdbDriver);
         TablePathPrefix = YdbConnection->TablePathPrefix;
         DbPool = YqSharedResources->DbPoolHolder->GetOrCreate(static_cast<ui32>(EDbPoolId::MAIN));
-        Send(NActors::GetNameserviceActorId(), new NActors::TEvInterconnect::TEvListNodes());
+        Send(NActors::GetNameserviceActorId(), NActors::NewEvent<NActors::TEvInterconnect::TEvListNodes>());
         Become(&TQuotaManagementService::StateFunc);
         YDB_LOG_INFO("STARTED");
     }
@@ -215,7 +215,7 @@ private:
                 {"nodeIds", ToString(NodeIds)});
         }
         NActors::TActivationContext::Schedule(TDuration::Seconds(NodeIds.empty() ? 1 : 5),
-            new IEventHandle(NActors::GetNameserviceActorId(), SelfId(), new NActors::TEvInterconnect::TEvListNodes()));
+            IEventHandle::Create(NActors::GetNameserviceActorId(), SelfId(), NActors::NewEvent<NActors::TEvInterconnect::TEvListNodes>()));
     }
 
     void Handle(TEvQuotaService::TQuotaGetRequest::TPtr& ev) {
@@ -477,7 +477,7 @@ private:
 
         Exec(DbPool, executable, TablePathPrefix).Apply([this, executable, actorSystem = NActors::TActivationContext::ActorSystem(), subjectType,
                                                             subjectId, callback, selfId = SelfId()](const auto& future) {
-            actorSystem->Send(selfId, new TEvents::TEvCallback([this, executable, subjectType, subjectId, callback, future]() {
+            actorSystem->Send(selfId, NActors::NewEvent<TEvents::TEvCallback>([this, executable, subjectType, subjectId, callback, future]() {
                 auto issues = GetIssuesFromYdbStatus(executable, future);
                 if (issues) {
                     YDB_LOG_ERROR("ReadQuota finished with",
@@ -656,7 +656,7 @@ private:
         Exec(DbPool, executable, TablePathPrefix).Apply([this, executable, subjectId, subjectType, metricName,
                                                             actorSystem = NActors::TActivationContext::ActorSystem(),
                                                             selfId = SelfId()](const auto& future) {
-            actorSystem->Send(selfId, new TEvents::TEvCallback([this, executable, subjectId, subjectType, metricName, future]() {
+            actorSystem->Send(selfId, NActors::NewEvent<TEvents::TEvCallback>([this, executable, subjectId, subjectType, metricName, future]() {
                 auto issues = GetIssuesFromYdbStatus(executable, future);
                 if (issues) {
                     YDB_LOG_ERROR("SyncQuota finished with",
@@ -775,7 +775,7 @@ private:
         }
         html << "</tbody></table>";
 
-        Send(HttpMonId, new NActors::NMon::TEvHttpInfoRes(html.Str()));
+        Send(HttpMonId, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(html.Str()));
         HttpMonId = NActors::TActorId();
     }
 
@@ -816,7 +816,7 @@ private:
         }
         html << "</tbody></table>";
 
-        Send(HttpMonId, new NActors::NMon::TEvHttpInfoRes(html.Str()));
+        Send(HttpMonId, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(html.Str()));
         HttpMonId = NActors::TActorId();
     }
 
@@ -885,7 +885,7 @@ private:
         }
         html << "</tbody></table>";
 
-        Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(html.Str()));
+        Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(html.Str()));
     }
 
     NConfig::TQuotasManagerConfig Config;

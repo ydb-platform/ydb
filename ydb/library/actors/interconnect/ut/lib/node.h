@@ -18,8 +18,11 @@
 
 #include <library/cpp/logger/backend.h>
 
+#include <util/generic/maybe.h>
+#include <util/generic/yexception.h>
 #include <util/string/cast.h>
 #include <util/system/env.h>
+#include <util/system/event.h>
 #include <util/system/sanitizers.h>
 
 #include "tls/tls.h"
@@ -27,8 +30,8 @@
 using namespace NActors;
 
 class TNode {
+    TMaybe<TTempFile> CaFile;
     THolder<TActorSystem> ActorSystem;
-    TString CaPath;
     TInterconnectProxyCommon::TPtr Common;
 
 public:
@@ -64,6 +67,12 @@ public:
 
         Common = MakeIntrusive<TInterconnectProxyCommon>();
         auto& common = Common;
+        // Start() returns before the listener actor has bound its socket.
+        // A one-shot send during this window can fail the initial handshake.
+        TManualEvent listenerReady;
+        common->InitWhiteboard = [listenerReady](ui16, TActorSystem*) mutable {
+            listenerReady.Signal();
+        };
         common->NameserviceId = GetNameserviceActorId();
         common->MonCounters = counters->GetSubgroup("nodeId", ToString(nodeId));
         common->ChannelsConfig = channelsSettings;
@@ -118,8 +127,8 @@ public:
         if (withTls) {
             common->Settings.Certificate = NInterconnect::GetCertificateForTest();
             common->Settings.PrivateKey = NInterconnect::GetPrivateKeyForTest();
-            CaPath = NInterconnect::GetTempCaPathForTest();
-            common->Settings.CaFilePath = CaPath;
+            CaFile = NInterconnect::MakeTempCaFileForTest();
+            common->Settings.CaFilePath = CaFile->Name();
             common->Settings.EncryptionMode = EEncryptionMode::REQUIRED;
         }
 
@@ -211,6 +220,10 @@ public:
         auto sp = MakeHolder<TActorSystemSetup>(std::move(setup));
         ActorSystem.Reset(new TActorSystem(sp, nullptr, loggerSettings));
         ActorSystem->Start();
+        if (!listenerReady.WaitT(TDuration::Seconds(10))) {
+            Stop();
+            ythrow yexception() << "Interconnect listener did not start on node " << nodeId;
+        }
         // The v2 io_uring engine (shared, off-actor, with its own reaper threads) was created above and
         // published in Common; the interconnect proxy binds it to the actor system on start and it is
         // stopped via the actor system's DeferPreStop hook.
@@ -218,7 +231,6 @@ public:
 
     ~TNode() {
         Stop();
-        unlink(CaPath.c_str());
     }
 
     void Stop() {

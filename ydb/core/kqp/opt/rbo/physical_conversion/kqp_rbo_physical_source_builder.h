@@ -18,12 +18,13 @@ public:
     };
 
     TPhysicalSourceBuilder(TOpRead& read, TExprContext& ctx, TPositionHandle pos, const TPhysicalNames& names,
-        const TInfoUnitRegistry& registry, bool isSysView = false, TString carrierColumn = {})
+        const TInfoUnitRegistry& registry, bool isSysView = false, TString carrierColumn = {}, TMaybe<ui32> maxSequentialReadsInFlight = {})
         : TPhysicalNullaryOpBuilder(ctx, pos, names)
         , Read(read)
         , Registry(registry)
         , IsSysView(isSysView)
-        , CarrierColumn(std::move(carrierColumn)) {}
+        , CarrierColumn(std::move(carrierColumn))
+        , MaxSequentialReadsInFlight(maxSequentialReadsInFlight) {}
 
     // Compute an aggregate pushed to column shards in the read program. The
     // source then yields the rows of the aggregate instead of the read.
@@ -86,6 +87,7 @@ private:
     const TInfoUnitRegistry& Registry;
     bool IsSysView;
     TString CarrierColumn;
+    TMaybe<ui32> MaxSequentialReadsInFlight;
     const TOlapAggregate* OlapAggregate = nullptr;
     const TOlapDistinct* OlapDistinct = nullptr;
     ui64 OlapDistinctLimit = 0;

@@ -253,6 +253,20 @@ def test_reenable_and_disable_do_not_require_layout_migration(tmp_path):
     assert disabled.exit_code == 0, disabled.stderr
     assert output_config(disabled)["self_management_config"]["enabled"] is False
 
+    # Clean up the V2 candidate, keeping a rollback configuration with the original topology.
+    output = tmp_path / "candidate.yaml"
+    cleaned = run_migration_toggle(tmp_path, yaml.safe_load(reenabled.stdout), "cleanup-v2", "--output", str(output))
+    assert cleaned.exit_code == 0, cleaned.stderr
+    candidate = output.read_text(encoding="utf-8")
+    settings = yaml.safe_load(candidate)["config"]
+    assert "groups" not in settings["blob_storage_config"]["service_set"]
+    assert settings["hosts"] == config["config"]["hosts"]
+
+    rejected = run_migration_toggle(tmp_path, yaml.safe_load(disabled.stdout), "cleanup-v2", "--output", str(output))
+    assert rejected.exit_code != 0
+    assert "self_management_config.enabled: true" in rejected.stderr
+    assert output.read_text(encoding="utf-8") == candidate
+
 
 def test_merge_config_for_migration(tmp_path):
     static = tmp_path / "static.yaml"
@@ -347,6 +361,11 @@ selector_config:
         assert generated["config"]["nameservice_config"] == nameservice
         topology, = nameservice["node"]
         version = cluster_config + ["version", "--list-nodes"]
+        report = [line.strip() for line in execute(version).stdout.splitlines()]
+        assert "V1 nodes: 1" in report
+        assert report[report.index("V1 node list:") + 1] == (
+            f"- {topology['host']}:{topology['port']} (node_id: {topology['node_id']})"
+        )
         versions = json.loads(execute(version + ["--format", "json"]).stdout)
         assert versions == {
             "v1_nodes_count": 1,
@@ -407,10 +426,50 @@ selector_config:
         live = yaml.safe_load(execute(resolve + ["--from-cluster", "--remote-resolve"]).stdout)
         assert local == live
         assert live["config"]["log_config"]["default_level"] == 7
+
+        # Check the scope of the temporary change, including nodes outside the canary tenant.
+        review = tmp_path / "live"
+        execute(cluster_config + [
+            "resolve", "--from-cluster", "--remote-resolve", "--all", "--output-directory", str(review),
+        ])
+        previews = [yaml.safe_load(path.read_text()) for path in review.glob("config_*.yaml")]
+        default, canary = sorted(previews, key=lambda doc: doc["config"]["log_config"]["default_level"])
+        assert canary == live
+        assert default["config"] == overrides
+        assert {"tenant": {"type": "NOT_SET"}} in default["label_sets"]
+
+        # Preview a rollback from the snapshot before touching the live configuration.
+        rollback = yaml.safe_load(execute(resolve + ["--directory", str(saved), "--skip-volatile"]).stdout)
+        assert rollback == {"label_sets": live["label_sets"], "config": overrides}
+        rejected = execute(volatile + ["drop", "--filename", str(saved / "dynconfig.yaml")], check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "is not volatile config" in rejected.stderr
+        assert yaml.safe_load(execute(volatile + ["fetch", "--id", "1", "--strip-metadata"]).stdout) == {
+            "selector_config": [selector],
+        }
         execute(volatile + ["drop", "--directory", str(saved)])
         assert not execute(volatile + ["fetch", "--id", "1"]).stdout
         restored = yaml.safe_load(execute(resolve + ["--from-cluster"]).stdout)
+        assert restored == rollback
         assert restored["config"]["log_config"] == overrides["log_config"]
+
+
+def test_node_config_init_preserves_split_config(tmp_path):
+    main = tmp_path / "config.yaml"
+    storage = tmp_path / "storage.yaml"
+    candidate = tmp_path / "candidate.yaml"
+    main.write_text("config: {}")
+    storage.write_text("config: {domain_name: StorageRoot}")
+    candidate.write_text("config: {domain_name: NewRoot}")
+    rejected = yatest.common.execute(
+        [ydb_bin(), "-y", "admin", "node", "config", "init", "--config-dir", str(tmp_path),
+         "--from-config", str(candidate)],
+        check_exit_code=False,
+    )
+    assert rejected.exit_code != 0
+    assert b"storage.yaml" in rejected.std_err
+    assert main.read_text() == "config: {}"
+    assert storage.read_text() == "config: {domain_name: StorageRoot}"
 
 
 class TestNodeConfigBootstrap(BaseCliTestWithDatabase):
@@ -420,7 +479,12 @@ class TestNodeConfigBootstrap(BaseCliTestWithDatabase):
 
     def test_prepare_config_for_replacement_node(self, tmp_path):
         execute = self.execute_ydb_cli_command
-        fetch = ["-y", "admin", "storage", "fetch", "--dedicated-cluster-section"]
+        # Confirm that the existing node is running in self-managed mode before preparing its replacement.
+        summary = execute(["admin", "cluster", "config", "version", "--format", "csv"]).stdout.splitlines()
+        assert {row["config_version"]: int(row["nodes_count"]) for row in csv.DictReader(summary)} == {
+            "v1": 0, "v2": 1, "unknown": 0,
+        }
+        fetch = ["-y", "admin", "storage", "fetch"]
         original = yaml.safe_load(execute(fetch).stdout)
         config = yaml.safe_load(execute(["admin", "cluster", "config", "fetch"]).stdout)
         assert config["config"] == original["config"]

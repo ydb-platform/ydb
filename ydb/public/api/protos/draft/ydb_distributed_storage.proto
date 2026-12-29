@@ -403,6 +403,9 @@ message StoragePool {
     uint64 config_generation = 12;
     // At most one list per purpose. A disk must match the configured pdisk_filters and an alternative in every list.
     repeated PDiskFilterList additional_pdisk_filters = 13;
+    // Set when this API omits unsupported branches from pdisk_filters or additional_pdisk_filters.
+    // Those branches match no disk. An additional list with no remaining branches still matches no disk.
+    bool has_unsupported_pdisk_filters = 14;
 }
 
 // A cluster node as known to the storage controller.

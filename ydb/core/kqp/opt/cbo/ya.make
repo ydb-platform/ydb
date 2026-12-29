@@ -11,6 +11,7 @@ SRCS(
 GENERATE_ENUM_SERIALIZATION(cbo_optimizer_new.h)
 
 PEERDIR(
+    library/cpp/containers/stack_vector
     library/cpp/disjoint_sets
     library/cpp/iterator
     library/cpp/json

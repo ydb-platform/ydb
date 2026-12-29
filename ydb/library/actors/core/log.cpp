@@ -1,5 +1,7 @@
 #include "log.h"
 
+#include <cerrno>
+
 static_assert(int(NActors::NLog::PRI_EMERG) == int(::TLOG_EMERG), "expect int(NActors::NLog::PRI_EMERG) == int(::TLOG_EMERG)");
 static_assert(int(NActors::NLog::PRI_ALERT) == int(::TLOG_ALERT), "expect int(NActors::NLog::PRI_ALERT) == int(::TLOG_ALERT)");
 static_assert(int(NActors::NLog::PRI_CRIT) == int(::TLOG_CRIT), "expect int(NActors::NLog::PRI_CRIT) == int(::TLOG_CRIT)");
@@ -252,7 +254,7 @@ namespace NActors {
         if (Settings->AllowDrop) {
             if (PassedCount > 10 && delayMillisec > (i64)Settings->TimeThresholdMs || !LogBuffer.IsEmpty() || LogBuffer.CheckLogIgnoring()) {
                 if (LogBuffer.IsEmpty() && !LogBuffer.CheckLogIgnoring()) {
-                    ctx.Send(ctx.SelfID, new TFlushLogBuffer());
+                    ctx.Send(ctx.SelfID, NActors::NewEvent<TFlushLogBuffer>());
                 }
                 LogBuffer.AddLog(ev->Release().Release());
                 PassedCount = 0;
@@ -273,14 +275,14 @@ namespace NActors {
 
     void TLoggerActor::BecomeDefunct() {
         Become(&TThis::StateDefunct);
-        Schedule(WakeupInterval, new TEvents::TEvWakeup);
+        Schedule(WakeupInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void TLoggerActor::HandleLogComponentLevelRequest(TLogComponentLevelRequest::TPtr& ev, const NActors::TActorContext& ctx) {
         Metrics->IncLevelRequests();
         TString explanation;
         int code = Settings->SetLevel(ev->Get()->Priority, ev->Get()->Component, explanation);
-        ctx.Send(ev->Sender, new TLogComponentLevelResponse(code, explanation));
+        ctx.Send(ev->Sender, NActors::NewEvent<TLogComponentLevelResponse>(code, explanation));
     }
 
     void TLoggerActor::RenderComponentPriorities(IOutputStream& str) {
@@ -543,7 +545,7 @@ namespace NActors {
             }
         }
 
-        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     constexpr size_t TimeBufSize = 512;
@@ -779,17 +781,20 @@ namespace NActors {
                 OutputDebugString(x.c_str());
             }
 #endif
-            bool isOk = false;
-            do {
+            TNewLineProcessor r(rec);
+            while (true) {
                 try {
-                    TNewLineProcessor r(rec);
                     Cerr.Write(r.Buf.Data(), r.Buf.Filled());
-                    isOk = true;
-                } catch (TSystemError err) {
-                    // Interrupted system call
-                    Y_UNUSED(err);
+                    return;
+                } catch (const TSystemError& error) {
+#if defined(_unix_)
+                    if (error.Status() == EINTR) {
+                        continue;
+                    }
+#endif
+                    throw;
                 }
-            } while (!isOk);
+            }
         }
 
         void ReopenLog() override {

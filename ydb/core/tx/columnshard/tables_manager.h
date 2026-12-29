@@ -555,8 +555,9 @@ public:
     void CopyTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId srcSchemeShardLocalPathId,
         const TSchemeShardLocalPathId dstSchemeShardLocalPathId);
 
-    void TruncateTablePropose(const TSchemeShardLocalPathId schemeShardLocalPathId);
-    void TruncateTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId);
+    void TruncateTableOnExecute(NTable::TDatabase& db, const NOlap::TSnapshot& version, TSchemeShardLocalPathId schemeShardLocalPathId);
+    void TruncateTableOnComplete(
+        TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& version, const TTabletCountersHandle& counters);
 
     void AddTableInfo(const NKikimr::NColumnShard::TUnifiedPathId unifiedPathId, TTableInfo&& tableInfo);
 
@@ -636,7 +637,7 @@ public:
     bool HasTable(const TInternalPathId pathId, const bool withDeleted = false,
         const std::optional<NOlap::TSnapshot> minReadSnapshot = std::nullopt) const;
     bool IsReadyForStartWrite(const TInternalPathId pathId, const bool withDeleted) const;
-    bool IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const;
+    bool IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const;
     bool HasPreset(const ui32 presetId) const;
 
     void DropTable(const TSchemeShardLocalPathId schemeShardLocalPathId, const TInternalPathId pathId, const NOlap::TSnapshot& version,

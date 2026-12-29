@@ -304,7 +304,7 @@ public:
         }
 
         Result.MutableMeta()->SetAlgorithm(Settings.Algorithm);
-        Schedule(Settings.Deadline - now, new TEvents::TEvWakeup());
+        Schedule(Settings.Deadline - now, NActors::NewEvent<TEvents::TEvWakeup>());
         NavigateTable();
     }
 

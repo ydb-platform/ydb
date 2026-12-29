@@ -1,5 +1,7 @@
 #include "dsproxy.h"
 
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+
 namespace NKikimr {
 
 class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor {
@@ -142,7 +144,7 @@ class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor 
 
         std::variant<TBlock*, TBarrier*, TBlob*, TFinished> Next;
 
-        void PushDataFromMessage(const NKikimrBlobStorage::TEvVAssimilateResult& msg,
+        bool PushDataFromMessage(const NKikimrBlobStorage::TEvVAssimilateResult& msg,
                 const TBlobStorageGroupAssimilateRequest& self, TBlobStorageGroupType gtype,
                 bool reverse, ui32 orderNumber) {
             Y_ABORT_UNLESS(Blocks.empty() && Barriers.empty() && Blobs.empty());
@@ -183,7 +185,9 @@ class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor 
                 for (const auto& item : items) {
                     const auto key = getKey(item);
                     const auto expected = [&](const auto& opt) { return !opt || (reverse ? key < *opt : *opt < key); };
-                    Y_ABORT_UNLESS(expected(lastProcessed));
+                    if (!expected(lastProcessed)) {
+                        return false;
+                    }
                     lastProcessed.emplace(key);
                     if (expected(skipUpTo)) {
                         field.emplace_back(key, item, gtype);
@@ -203,13 +207,26 @@ class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor 
                         }
                     }
                 }
+                return true;
             };
 
-            processItems(msg.GetBlocks(), LastProcessedBlock, Blocks, self.SkipBlocksUpTo);
-            processItems(msg.GetBarriers(), LastProcessedBarrier, Barriers, self.SkipBarriersUpTo);
-            processItems(msg.GetBlobs(), LastProcessedBlob, Blobs, self.SkipBlobsUpTo);
-
+            auto block = LastProcessedBlock;
+            auto barrier = LastProcessedBarrier;
+            auto blob = LastProcessedBlob;
+            if (!processItems(msg.GetBlocks(), block, Blocks, self.SkipBlocksUpTo) ||
+                    !processItems(msg.GetBarriers(), barrier, Barriers, self.SkipBarriersUpTo) ||
+                    !processItems(msg.GetBlobs(), blob, Blobs, self.SkipBlobsUpTo)) {
+                // A partial page must not count towards the merge quorum.
+                Blocks.clear();
+                Barriers.clear();
+                Blobs.clear();
+                return false;
+            }
+            LastProcessedBlock = block;
+            LastProcessedBarrier = barrier;
+            LastProcessedBlob = blob;
             AdjustNext();
+            return true;
         }
 
         void Consume() {
@@ -317,7 +334,7 @@ public:
         , ExpectedGeneration(params.Common.Event->ExpectedGeneration)
         , IncludePartPlacement(params.Common.Event->IncludePartPlacement)
         , PerVDiskInfo(Info->GetTotalVDisksNum())
-        , Result(new TEvBlobStorage::TEvAssimilateResult(NKikimrProto::OK, {}))
+        , Result(NActors::NewEvent<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::OK))
     {
         Heap.reserve(PerVDiskInfo.size());
     }
@@ -328,7 +345,7 @@ public:
             << " Group# " << Info->GroupID
             << " RestartCounter# " << RestartCounter);
 
-        Become(&TBlobStorageGroupAssimilateRequest::StateWork, TDuration::Seconds(10), new TEvents::TEvWakeup);
+        Become(&TBlobStorageGroupAssimilateRequest::StateWork, TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
         if (ExpectedGeneration && *ExpectedGeneration != Info->GroupGeneration) {
             return ReplyAndDie(NKikimrProto::RACE);
@@ -382,7 +399,7 @@ public:
             pickCursor(SkipBlocksUpTo, info.LastProcessedBlock),
             pickCursor(SkipBarriersUpTo, info.LastProcessedBarrier),
             pickCursor(SkipBlobsUpTo, info.LastProcessedBlob),
-            IgnoreDecommitState, Reverse), 0);
+            IgnoreDecommitState, Reverse), orderNumber);
 
         DSP_LOG_DEBUG_S("BPA03", "Request orderNumber# " << orderNumber << " VDiskId# " << Info->GetVDiskId(orderNumber));
 
@@ -396,7 +413,10 @@ public:
         Result->ReplyBytes += record.ByteSizeLong();
         const TVDiskID vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
         const ui32 orderNumber = Info->GetTopology().GetOrderNumber(vdiskId);
-        Y_ABORT_UNLESS(orderNumber < PerVDiskInfo.size());
+        if (orderNumber != ev->Cookie) {
+            ErrorReason = "Unexpected VDisk in TEvVAssimilateResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_DEBUG_S("BPA02", "Handle TEvVAssimilateResult"
                 << " Status# " << NKikimrProto::EReplyStatus_Name(record.GetStatus())
@@ -413,8 +433,9 @@ public:
         auto& info = PerVDiskInfo[orderNumber];
         Y_ABORT_UNLESS(!info.HasItemsToMerge());
         if (record.GetStatus() == NKikimrProto::OK) {
-            info.PushDataFromMessage(record, *this, Info->Type, Reverse, orderNumber);
-            if (info.HasItemsToMerge()) {
+            if (!info.PushDataFromMessage(record, *this, Info->Type, Reverse, orderNumber)) {
+                info.ErrorReason = TStringBuilder() << vdiskId << ": out-of-order items in TEvVAssimilateResult";
+            } else if (info.HasItemsToMerge()) {
                 Heap.push_back(&info);
                 std::push_heap(Heap.begin(), Heap.end(), TPerVDiskInfo::TCompare{Reverse});
             } else if (!info.Finished()) {
@@ -430,6 +451,22 @@ public:
         if (!RequestsInFlight) {
             Merge();
         }
+    }
+
+    bool IsComplete(const TBlob& blob) const {
+        if (!Info->IsInNormalState()) {
+            return false; // the scan reads the realms that index queries don't count on
+        }
+        TSubgroupPartLayout layout;
+        for (ui32 part = 0; part < blob.PartDisks.size(); ++part) {
+            for (ui32 disk = 0; disk < Info->Type.BlobSubgroupSize(); ++disk) {
+                if (blob.PartDisks[part] & (1u << disk) && Info->Type.PartFits(part + 1, disk)) {
+                    layout.AddItem(disk, part, Info->Type);
+                }
+            }
+        }
+        return Info->GetBlobState(blob.Id.Hash(), layout, TBlobStorageGroupInfo::TSubgroupVDisks(&Info->GetTopology())) ==
+            TBlobStorageGroupInfo::EBS_FULL;
     }
 
     void Merge() {
@@ -497,6 +534,7 @@ public:
                 },
                 [&](TBlob& blob) {
                     SkipBlobsUpTo.emplace(blob.Id);
+                    blob.Complete = IncludePartPlacement && IsComplete(blob);
                     Result->Blobs.push_back(blob);
                 }
             }, item);
@@ -514,7 +552,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartAssimilate;
-        auto ev = std::make_unique<TEvBlobStorage::TEvAssimilate>(OriginalSkipBlocksUpTo, OriginalSkipBarriersUpTo,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(OriginalSkipBlocksUpTo, OriginalSkipBarriersUpTo,
             OriginalSkipBlobsUpTo, IgnoreDecommitState, Reverse);
         ev->ExpectedGeneration = ExpectedGeneration;
         ev->IncludePartPlacement = IncludePartPlacement;
@@ -532,7 +570,7 @@ public:
                 ErrorReason += *item.ErrorReason;
             }
         }
-        SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvAssimilateResult>(status, ErrorReason));
+        SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilateResult>(status, ErrorReason));
     }
 };
 

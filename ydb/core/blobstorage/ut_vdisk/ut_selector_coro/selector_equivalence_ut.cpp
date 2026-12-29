@@ -275,7 +275,7 @@ void CheckSuspendedCleanup(bool poison) {
     UNIT_ASSERT(input.Index->CurSlice.RefCount() > refs);
 
     if (poison) {
-        env.System->Send(new IEventHandle(id, {}, new TEvents::TEvPoisonPill));
+        env.System->Send(IEventHandle::New(id, {}, new TEvents::TEvPoisonPill));
     } else {
         env.System->Cleanup();
     }
@@ -283,7 +283,7 @@ void CheckSuspendedCleanup(bool poison) {
         "suspended selector was not destroyed");
     UNIT_ASSERT_VALUES_EQUAL(input.Index->CurSlice.RefCount(), refs);
     if (poison) {
-        env.System->Send(new IEventHandle(recipient, {}, new TEvents::TEvWakeup));
+        env.System->Send(IEventHandle::New(recipient, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         UNIT_ASSERT(result.wait_for(std::chrono::seconds(60)) == std::future_status::ready);
         UNIT_ASSERT_C(!result.get().Task, "cancelled selector returned a compaction task");
     }
@@ -298,6 +298,30 @@ Y_UNIT_TEST_SUITE(SelectorEquivalence) {
         }, ActNothing, ESelectStrategy::None);
         UNIT_ASSERT_VALUES_EQUAL(result.Ratios.at(0)->IndexItemsTotal, records);
         UNIT_ASSERT_VALUES_EQUAL(result.Ratios.at(0)->IndexItemsKeep, records);
+    }
+
+    Y_UNIT_TEST(RecalculateFullBatchStorageRatioAfterYield) {
+        constexpr ui32 records = 256;
+        auto result = CheckEquivalent<TKeyLogoBlob, TMemRecLogoBlob>([](auto& input) {
+            input.HullCtx->VCfg->HullCompEmergencyMaxSsts = 0;
+            input.HullCtx->VCfg->FeatureFlags.SetEnableHullCompStorageRatioOptimization(true);
+            input.HullCtx->StorageRatioFullBatchNextCalculationTime = TInstant::Zero();
+            input.AddSst(LastLevel - 1, 1, records, 10);
+            input.AddSst(LastLevel, 1, records, 11);
+            for (const auto& sst : input.Ssts) {
+                sst->StorageRatio.Get()->Time = TInstant::Zero();
+            }
+        }, ActNothing, ESelectStrategy::None, [](auto& input) {
+            // Suspend inside the batch scan, before publishing any ratios.
+            for (const auto& sst : input.Ssts) {
+                UNIT_ASSERT_VALUES_EQUAL(sst->StorageRatio.Get()->Time, TInstant::Zero());
+            }
+        }, MakeHolder<TManualScheduler>(), TDuration::Zero());
+        for (const auto& ratio : result.Ratios) {
+            UNIT_ASSERT(ratio->Time != TInstant::Zero());
+            UNIT_ASSERT_VALUES_EQUAL(ratio->IndexItemsTotal, records);
+            UNIT_ASSERT_VALUES_EQUAL(ratio->IndexItemsKeep, records);
+        }
     }
 
     Y_UNIT_TEST(GarbageCollectionAfterYield) {

@@ -125,13 +125,13 @@ namespace NKikimr {
 
             if (hasNotYet && ReplSchedulerId) {
                 // send reply event to repl scheduler to possibly fix NOT_YET replies
-                ctx.Send(ReplSchedulerId, new TEvBlobStorage::TEvEnrichNotYet(BatcherCtx->OrigEv, std::move(Result)));
+                ctx.Send(ReplSchedulerId, NActors::NewEvent<TEvBlobStorage::TEvEnrichNotYet>(BatcherCtx->OrigEv, std::move(Result)));
             } else {
                 // send reply event to sender
                 SendVDiskResponse(ctx, BatcherCtx->OrigEv->Sender, Result.release(), BatcherCtx->OrigEv->Cookie, QueryCtx->HullCtx->VCtx, Record.GetHandleClass());
             }
 
-            ctx.Send(ParentId, new TEvents::TEvGone);
+            ctx.Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             self->Die(ctx);
         }
     };

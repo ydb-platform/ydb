@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/opt/kqp_column_statistics_requester.h>
 #include <ydb/core/kqp/opt/kqp_constant_folding_transformer.h>
+#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/kqp_opt_hash_func_propagate_transformer.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
@@ -302,6 +303,8 @@ public:
             }
         }
         TransformCtx->Reset();
+        // Native lowering has already checked each table's provider and identity.
+        TGenericPlanner::CheckOptimizerInput(*OptimizeCtx, TypesCtx);
         TransformCtx->NativeQuery = std::move(query);
         BuildQueryCtx->Reset();
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
@@ -352,6 +355,7 @@ private:
         const TKiDataQueryBlocks& dataQueryBlocks, TExprContext& ctx,
         const IKikimrQueryExecutor::TExecuteSettings& settings)
     {
+        TGenericPlanner::CheckOptimizerInput(*OptimizeCtx, TypesCtx);
         CreateGraphTransformer(&TypesCtx, SessionCtx, FunctionRegistry);
 
         YQL_ENSURE(cluster == Cluster);
@@ -456,6 +460,7 @@ private:
                 .AddCommonOptimization()
                 .Add(CreateKqpConstantFoldingTransformer(OptimizeCtx, *typesCtx, Config), "ConstantFolding")
                 .Add(CreateKqpColumnStatisticsRequester(Config, *typesCtx, SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, getTrace), "ColumnStatisticsRequester")
+                .Add(CreateKqpJoinKeyCastsTransformer(OptimizeCtx, *typesCtx), "CastJoinKeys")
                 .Add(CreateKqpStatisticsTransformer(OptimizeCtx, *typesCtx, Config, Pctx), "Statistics")
                 .Add(CreateKqpLogOptTransformer(OptimizeCtx, *typesCtx, Config), "LogicalOptimize")
                 .Add(CreateLogicalDataProposalsInspector(*typesCtx), "ProvidersLogicalOptimize")

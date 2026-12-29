@@ -27,8 +27,7 @@ public:
         , Tokenizer_(Path_)
         , UnderlyingConsumer_(underlyingConsumer)
     {
-        InitTokenizer();
-        ForwardIfPathIsExhausted();
+        PrepareForNextNode();
     }
 
     void Flush() override
@@ -40,14 +39,12 @@ public:
         {
             UnderlyingConsumer_->OnEntity();
         }
-        // Drop any pending forwarding state from the base class and reset our
-        // own state so the consumer can be reused for the next YSON document.
-        SetState({});
-        State_ = EConsumerState::FollowingPath;
-        CurrentListItemIndex_ = -1;
-        Tokenizer_.Reset(Path_);
-        InitTokenizer();
-        ForwardIfPathIsExhausted();
+        if (!Path_.empty()) {
+            SetState({});
+            CurrentListItemIndex_ = -1;
+            Tokenizer_.Reset(Path_);
+        }
+        PrepareForNextNode();
     }
 
     void OnMyStringScalar(TStringBuf /*value*/) override
@@ -206,9 +203,20 @@ private:
     EConsumerState State_ = EConsumerState::FollowingPath;
     int CurrentListItemIndex_ = -1;
 
-    void InitTokenizer()
+    void PrepareForNextNode()
     {
+        State_ = EConsumerState::FollowingPath;
+        if (Path_.empty()) {
+            // Reuse the forwarding buffer across documents, including empty ones.
+            auto& forwarding = TForwardingYsonConsumer::State_;
+            forwarding.ForwardingDepth = 0;
+            forwarding.ForwardingType = EYsonType::Node;
+            forwarding.ForwardingConsumers.assign(1, UnderlyingConsumer_);
+            forwarding.OnFinished = [this] { State_ = EConsumerState::ValueForwarded; };
+            return;
+        }
         Tokenizer_.Skip(NYPath::ETokenType::StartOfStream);
+        ForwardIfPathIsExhausted();
     }
 
     void ThrowResolveError()

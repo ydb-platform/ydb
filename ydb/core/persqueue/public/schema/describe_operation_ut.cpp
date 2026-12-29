@@ -89,7 +89,7 @@ private:
             self->Info.SetPathType(NKikimrSchemeOp::EPathTypePersQueueGroup);
             entry.Self = self;
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
     }
 
     EFakeNavigateKind Kind;
@@ -127,7 +127,7 @@ private:
                 return;
             }
             if (Config.Location == TIsolatedPipeConfig::ELocation::FailOnce && Stats->LocationForwards == 1) {
-                Send(ev->Sender, new TEvPipeCache::TEvDeliveryProblem(tabletId, true), 0, subscribeCookie);
+                Send(ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true), 0, subscribeCookie);
                 return;
             }
             auto* response = new TEvPersQueue::TEvGetPartitionsLocationResponse();

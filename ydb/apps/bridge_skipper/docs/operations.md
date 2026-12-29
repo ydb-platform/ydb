@@ -103,8 +103,12 @@ The service account must protect its configuration and credential files.
 
 Use local durable storage supporting `flock`, atomic rename and file/directory
 fsync. Startup creates the state directory's final component (mode 0700) if
-its parent exists; keep the directory private to the service account, Skipper
-does not check its owner or mode. `skipper.lock` excludes another process using
+its parent exists. Before initializing `state.json`, Skipper synchronizes the
+state directory's entry. On Linux, if the parent is searchable but unreadable,
+Skipper synchronizes the filesystem containing the state directory. If that
+directory is a mount point, provision the mount point durably before startup.
+Keep the state directory private to the service account; Skipper does not
+check its owner or mode. `skipper.lock` excludes another process using
 that directory only. A corrupt state file (including a pending generation above
 `generation_high_water`), lock failure or mismatched `cluster_id` fails
 startup; preserve the files for diagnosis. The `startup_failed` record on stderr
@@ -175,7 +179,11 @@ alternate.
 A two-pile takedown leaves no alternate; rejoining a pile does not count it as
 synchronized before YDB observes that transition.
 
-A review expires after 120 seconds. Execute reevaluates the inputs. Manual
+A review expires after 120 seconds. Skipper retains the most recent 256 review
+IDs, so newer reviews can evict an older review before it expires. Execute
+returns `409 PLAN_UNKNOWN` for an ID Skipper no longer knows and
+`409 PLAN_CONSUMED` for a retained ID whose review was consumed.
+Execute reevaluates the inputs. Manual
 failover, switchover and take-offline also reread storage status and reevaluate
 the plan when the response arrives. If a concurrent execute returns
 `409 DATABASE_RECHECK_IN_PROGRESS`, wait for the in-flight recheck to finish,

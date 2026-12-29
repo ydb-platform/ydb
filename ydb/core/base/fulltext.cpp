@@ -978,14 +978,12 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
     const bool startsWithAny = mode == "ENDS_WITH" || contains;
     const bool endsWithAny = mode == "STARTS_WITH" || contains;
     Y_ENSURE(like || mode == "EXACT" || startsWithAny || endsWithAny, "Unknown string match mode: " << mode);
-    // Preserve legacy Re2::PatternFromLike's ignored escapes and avoid unsafe
-    // terms from its escaped-backslash and NUL quoting bugs.
+    // Preserve the escapes ignored by Re2::PatternFromLike and avoid unsafe
+    // terms when the escape character occurs in its \x00 encoding of NUL.
     if (like && escape) {
         if (*escape == '\0' || *escape == '%' || *escape == '_' || *escape == '\\') {
             escape.reset();
-        } else if (text.find(TString(1, *escape) + '\\') != TStringBuf::npos ||
-            ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos))
-        {
+        } else if ((*escape == 'x' || *escape == '0') && text.find('\0') != TStringBuf::npos) {
             return {};
         }
     }
@@ -1125,12 +1123,16 @@ TVector<TString> BuildStringMatchTerms(TStringBuf text, TStringBuf mode, std::op
         literal = TString(text);
         appendLiteral(endsWithAny);
     } else {
-        for (size_t i = 0; i < text.size(); ++i) {
-            const char c = text[i];
-            if (escape && c == *escape) {
-                if (i + 1 < text.size()) {
-                    literal.push_back(text[++i]);
-                }
+        bool escapeOn = false;
+        for (const char c : text) {
+            if (escapeOn) {
+                literal.push_back(c);
+                // FIXME: Re2::PatternFromLike incorrectly keeps ESCAPE active
+                // across backslashes. Once the UDF is fixed, clear escapeOn
+                // unconditionally here and update the corresponding tests.
+                escapeOn = c == '\\';
+            } else if (escape && c == *escape) {
+                escapeOn = true;
             } else if (c == '%' || c == '_') {
                 appendLiteral(true);
                 followsWildcard = true;

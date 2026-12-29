@@ -14,6 +14,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/testlib/cs_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -3805,6 +3806,47 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             "Partition at keys has 2 key values while there are only 1 key columns", "Unexpected error message");
     }
 
+    Y_UNIT_TEST(CreateTableWithNullPartitionAtKeys) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto query = TStringBuilder() << R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/TableWithNullPartitionAtKeys` (
+                Key Uint64 NOT NULL,
+                Value String,
+                PRIMARY KEY (Key)
+            )
+            WITH (
+                PARTITION_AT_KEYS = (NULL)
+            );)";
+        auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(),
+            "Partition at keys boundary can't be NULL", "Unexpected error message");
+    }
+
+    Y_UNIT_TEST(CreateTableWithNullBoundaryComponentInCompositePartitionAtKeys) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        auto query = TStringBuilder() << R"(
+            --!syntax_v1
+            CREATE TABLE `/Root/TableWithNullBoundaryComponentPartitionAtKeys` (
+                Key Uint64,
+                SubKey Uint64,
+                Value String,
+                PRIMARY KEY (Key, SubKey)
+            )
+            WITH (
+                PARTITION_AT_KEYS = ((10, 20), (NULL, 30))
+            );)";
+        auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToString(),
+            "Partition at keys boundary can't be NULL", "Unexpected error message");
+    }
+
     struct testData {
         TString condition;
         ui64 resultRows;
@@ -5649,6 +5691,140 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
     Y_UNIT_TEST_TWIN(BuildingUniqIndexAllowsTableModificationsSql, EnableIndexStreamWrite) {
         BuildingUniqIndexAllowsTableModifications(true, true, EnableIndexStreamWrite);
+    }
+
+    void CheckOnlineUniqueIndexUpsertBeforeValidation(bool pagedLookup) {
+        using NYdb::NQuery::TTxControl;
+        TKikimrRunner kikimr(TKikimrRunnerWithPauseIndexBuild::MakeSettings(
+            true /* onlineUnique */, true /* enableIndexStreamWrite */));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        auto execute = [&](const TString& query, const TTxControl& tx) {
+            return kikimr.RunCall([&] { return client.ExecuteQuery(query, tx).ExtractValueSync(); });
+        };
+
+        AssertSuccessResult(execute(R"sql(
+            CREATE TABLE `/Root/TestTable` (
+                id Int64 NOT NULL,
+                c2 Int64,
+                c5 Bool NOT NULL DEFAULT True,
+                PRIMARY KEY (id)
+            );
+        )sql", TTxControl::NoTx()));
+        AssertSuccessResult(execute(R"sql(
+            INSERT INTO `/Root/TestTable` (id, c2, c5) VALUES (1, 10, True), (2, 20, True);
+        )sql", TTxControl::BeginTx().CommitTx()));
+
+        // Pause after the index exposes both (True, 1) and (True, 2), before validation rejects it.
+        NActors::TBlockEvents<TEvDataShard::TEvValidateUniqueIndexRequest> validation(runtime);
+        auto build = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery(R"sql(
+                ALTER TABLE `/Root/TestTable`
+                ADD INDEX uniq_c5 GLOBAL UNIQUE SYNC ON (c5) COVER (c2);
+            )sql", TTxControl::NoTx());
+        });
+        runtime.WaitFor("unique index validation", [&] {
+            return !validation.empty() || build.HasValue() || build.HasException();
+        }, TDuration::Seconds(30));
+        if (validation.empty()) {
+            const auto result = runtime.WaitFuture(build);
+            UNIT_FAIL("Index build finished before validation: " << result.GetStatus() << " " << result.GetIssues().ToString());
+        }
+
+        // Only the index lookup reads a range. Leave the main-table point lookup unchanged.
+        NActors::TActorId reader;
+        ui64 readId = 0;
+        bool sawLastProcessedKey = false;
+        auto reads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            if (pagedLookup && !ev->Get()->Ranges.empty()) {
+                reader = ev->Sender;
+                readId = ev->Get()->Record.GetReadId();
+                ev->Get()->Record.SetMaxRows(1);
+            }
+        });
+        auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->GetRecipientRewrite() == reader && record.GetReadId() == readId && record.HasContinuationToken()) {
+                NKikimrTxDataShard::TReadContinuationToken token;
+                UNIT_ASSERT(token.ParseFromString(record.GetContinuationToken()));
+                sawLastProcessedKey |= token.HasLastProcessedKey();
+            }
+        });
+
+        const auto upsert = execute(R"sql(
+            UPSERT INTO `/Root/TestTable` (id, c2) VALUES (3, 30);
+        )sql", TTxControl::BeginTx().CommitTx());
+        reads.Remove();
+        results.Remove();
+        validation.Stop().Unblock();
+        const auto result = runtime.WaitFuture(build);
+
+        if (pagedLookup) {
+            UNIT_ASSERT_C(sawLastProcessedKey, "Expected the index lookup to stop inside the c5=True range");
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::PRECONDITION_FAILED, upsert.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(upsert.GetIssues().ToString(), "Conflict with existing key.");
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate key found");
+    }
+
+    Y_UNIT_TEST(OnlineUniqueIndexUpsertWithDuplicateDefaultBeforeValidation) {
+        CheckOnlineUniqueIndexUpsertBeforeValidation(false);
+    }
+
+    Y_UNIT_TEST(OnlineUniqueIndexUpsertWithPagedLookupBeforeValidation) {
+        CheckOnlineUniqueIndexUpsertBeforeValidation(true);
+    }
+
+    Y_UNIT_TEST_TWIN(UpsertAbortsWhenIndexMetadataDisappears, MissingImplTable) {
+        using NYdb::NQuery::TTxControl;
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
+        TKikimrRunner kikimr(TKikimrRunnerWithPauseIndexBuild::MakeSettings(
+            true /* onlineUnique */, true /* enableIndexStreamWrite */));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+
+        auto sessionResult = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+        AssertSuccessResult(sessionResult);
+        auto session = sessionResult.GetSession();
+        auto execute = [&](const TString& query, const TTxControl& tx) {
+            return kikimr.RunCall([&] { return session.ExecuteQuery(query, tx).ExtractValueSync(); });
+        };
+
+        AssertSuccessResult(execute(R"sql(
+            CREATE TABLE `/Root/TestTable` (
+                id Int64 NOT NULL,
+                value Int64,
+                PRIMARY KEY (id),
+                INDEX idx GLOBAL UNIQUE SYNC ON (value)
+            );
+        )sql", TTxControl::NoTx()));
+
+        const auto missingPath = SplitPath(MissingImplTable
+            ? "/Root/TestTable/idx/indexImplTable" : "/Root/TestTable/idx");
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            auto& result = *ev->Get()->Request;
+            for (auto& entry : result.ResultSet) {
+                if (entry.Status == TNavigate::EStatus::Ok && entry.Path == missingPath) {
+                    entry.Status = TNavigate::EStatus::PathErrorUnknown;
+                    entry.Kind = TNavigate::KindUnknown;
+                    ++result.ErrorCount;
+                    injected = true;
+                }
+            }
+        });
+
+        const TString upsert = "UPSERT INTO `/Root/TestTable` (id, value) VALUES (1, 10);";
+        const auto result = execute(upsert, TTxControl::BeginTx().CommitTx());
+        observer.Remove();
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Index implementation table disappeared");
+
+        AssertSuccessResult(execute("ALTER TABLE `/Root/TestTable` DROP INDEX idx;", TTxControl::NoTx()));
+        AssertSuccessResult(execute(upsert, TTxControl::BeginTx().CommitTx()));
     }
 
     Y_UNIT_TEST(OnlineUniqueValidationFailureCleansUpAndAllowsRetry) {
@@ -11373,6 +11549,21 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToOneLineString(), "Ambiguous consistency level", result.GetIssues().ToOneLineString());
         }
 
+        for (const auto* consumer : {"TRUE", "123"}) {
+            const auto query = Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/replication` FOR
+                    `/Root/table` AS `/Root/replica`
+                WITH (
+                    CONNECTION_STRING = "grpc://localhost:2135/?database=/Root",
+                    CONSUMER = %s
+                );
+            )", consumer);
+
+            const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), "Non-empty literal of String type is expected for CONSUMER");
+        }
+
         // positive
         {
             auto query = R"(
@@ -11438,7 +11629,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_QUAD(AsyncReplicationYson, Global, BinaryInitial) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(Global));
         auto& runtime = *kikimr.GetTestServer().GetRuntime();
         const auto service = runtime.Register(NReplication::CreateReplicationService());
         runtime.RegisterService(NReplication::MakeReplicationServiceId(runtime.GetNodeId(0)), service);
@@ -11952,7 +12143,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_TWIN(AsyncReplicationCommitInterval, UseQueryService) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(true));
         auto queryClient = kikimr.GetQueryClient();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -11999,7 +12190,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
     }
 
     Y_UNIT_TEST_TWIN(AsyncReplicationCommitIntervalBoundary, UseQueryService) {
-        TKikimrRunner kikimr;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableCdcKeyRangePartitioning(true));
         auto queryClient = kikimr.GetQueryClient();
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -12037,6 +12228,55 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         const auto desc = repl.DescribeReplication("/Root/replication").ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetStatus(), EStatus::SUCCESS, desc.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetReplicationDescription().GetGlobalConsistency().GetCommitInterval(), TDuration::Seconds(1));
+    }
+
+    Y_UNIT_TEST_TWIN(AlterAsyncReplicationOAuthToIam, EnableTls) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute(R"(
+            CREATE ASYNC REPLICATION `replication` FOR `/Root/table` AS `/Root/replica`
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root', TOKEN_SECRET_PATH = '/Root/old-token');
+        )");
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'PAUSED');");
+
+        // The public DescribeReplication result does not expose IAM credentials.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto check = [&] {
+            UNIT_ASSERT(params.HasIamCredentials());
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetServiceAccountId(), "service-account-id");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetIamCredentials().GetInitialToken().GetTokenSecretName(), "/Root/initial-token-secret");
+            UNIT_ASSERT_VALUES_EQUAL(params.GetEnableSsl(), EnableTls);
+            UNIT_ASSERT_VALUES_EQUAL(params.GetCaCert(), EnableTls ? "new-ca" : "");
+            params.Clear();
+        };
+        execute(Sprintf(R"(
+            ALTER ASYNC REPLICATION `replication` SET (
+                %s
+                SERVICE_ACCOUNT_ID = 'service-account-id',
+                INITIAL_TOKEN_SECRET_PATH = '/Root/initial-token-secret'
+            );
+        )", EnableTls ? "CONNECTION_STRING = 'grpcs://localhost:2135/?database=/Root', CA_CERT = 'new-ca'," : ""));
+        check();
+        for (const auto* setting : {"SERVICE_ACCOUNT_ID", "INITIAL_TOKEN", "INITIAL_TOKEN_SECRET_NAME", "RESOURCE_ID"}) {
+            const auto query = Sprintf("ALTER ASYNC REPLICATION `replication` SET (%s = '');", setting);
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), TStringBuilder() << setting << " must not be empty");
+            UNIT_ASSERT(!params.HasIamCredentials());
+        }
+        execute("ALTER ASYNC REPLICATION `replication` SET (STATE = 'STANDBY');");
+        check();
     }
 
     Y_UNIT_TEST(AlterAsyncReplication) {
@@ -13306,6 +13546,53 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
+    }
+
+    Y_UNIT_TEST(AlterTransferRejectsPartialIamRotation) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto execute = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).GetValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        execute("CREATE TABLE `/Root/table` (id Uint64, PRIMARY KEY (id));");
+        execute(R"(
+            CREATE TRANSFER `/Root/transfer`
+                FROM `/Root/topic` TO `/Root/table` USING ($x) -> { RETURN <| id:$x._offset |> }
+            WITH (ENDPOINT = 'localhost:2135', DATABASE = '/Root',
+                  SERVICE_ACCOUNT_ID = 'original-account', INITIAL_TOKEN_SECRET_PATH = '/Root/initial');
+        )");
+
+        // A state change forwards the full stored configuration to the controller.
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        NKikimrReplication::TConnectionParams params;
+        auto observer = runtime.AddObserver<NKikimr::NReplication::TEvController::TEvAlterReplication>([&](const auto& ev) {
+            params = ev->Get()->Record.GetConfig().GetSrcConnectionParams();
+        });
+        const auto checkOriginalCredentials = [&] {
+            const auto& iam = params.GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetServiceAccountId(), "original-account");
+            UNIT_ASSERT_VALUES_EQUAL(iam.GetInitialToken().GetTokenSecretName(), "/Root/initial");
+            UNIT_ASSERT(!iam.GetInitialToken().HasToken());
+            params.Clear();
+        };
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'PAUSED');");
+        checkOriginalCredentials();
+
+        const auto result = kikimr.RunCall([&] {
+            return session.ExecuteSchemeQuery(R"(
+                ALTER TRANSFER `/Root/transfer` SET (SERVICE_ACCOUNT_ID = 'new-account', INITIAL_TOKEN = '');
+            )").GetValueSync();
+        });
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "INITIAL_TOKEN must not be empty");
+        UNIT_ASSERT(!params.HasIamCredentials());
+
+        execute("ALTER TRANSFER `/Root/transfer` SET (STATE = 'STANDBY');");
+        checkOriginalCredentials();
     }
 
     Y_UNIT_TEST(AlterTransfer) {
@@ -16694,6 +16981,48 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 }
 
 Y_UNIT_TEST_SUITE(KqpOlapScheme) {
+
+    Y_UNIT_TEST(CreateTableWithLocalIndexAndDuplicateColumns) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomFilterIndex(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto description = TTableBuilder()
+            .SetStoreType(EStoreType::Column)
+            .AddNonNullableColumn("Key", EPrimitiveType::Uint64)
+            .AddNullableColumn("Value", EPrimitiveType::Utf8)
+            .AddNullableColumn("Value", EPrimitiveType::Utf8)
+            .SetPrimaryKeyColumn("Key")
+            .AddSecondaryIndex("bloom", EIndexType::LocalBloomFilter, "Value")
+            .Build();
+        const auto result = session.CreateTable("/Root/Table", std::move(description)).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate column 'Value'");
+    }
+
+    Y_UNIT_TEST(CreateTableWithInvalidLocalIndexColumnType) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto description = TTableBuilder()
+            .SetStoreType(EStoreType::Column)
+            .AddNonNullableColumn("Key", EPrimitiveType::Uint64)
+            .AddNullableColumn("Value", EPrimitiveType::Uint64)
+            .SetPrimaryKeyColumn("Key")
+            .AddSecondaryIndex("ngram", EIndexType::LocalBloomNgramFilter, "Value")
+            .Build();
+        const auto result = session.CreateTable("/Root/Table", std::move(description)).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Invalid index 'ngram'");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "inappropriate column type");
+    }
 
     Y_UNIT_TEST(DropTable) {
         TKikimrSettings runnerSettings;

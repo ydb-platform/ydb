@@ -4,15 +4,23 @@
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/core/yql_library_compiler.h>
 #include <yql/essentials/core/yql_module_helpers.h>
+#include <yql/essentials/core/qplayer/storage/memory/yql_qstorage_memory.h>
+#include <yql/essentials/core/facade/yql_facade.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/ast/yql_ast_annotation.h>
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
+#include <yql/essentials/minikql/mkql_function_registry.h>
+#include <yql/essentials/providers/pure/yql_pure_provider.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/string/cast.h>
+#include <util/stream/str.h>
 
+#include <array>
 #include <functional>
+#include <utility>
 
 namespace NYql {
 
@@ -114,7 +122,123 @@ void CheckCommonTypeBothCastable(TCommonTypeFn commonTypeFn, const TString& pipe
     }
 }
 
+using TOperationOption = TMaybe<TString> TYqlOperationOptions::*;
+
+struct TOperationFunctionTestCase {
+    TStringBuf Callable;
+    TOperationOption Option;
+};
+
+constexpr std::array<TOperationFunctionTestCase, 3> OperationFunctions = {{
+    {.Callable = "CurrentAuthenticatedUser", .Option = &TYqlOperationOptions::AuthenticatedUser},
+    {.Callable = "CurrentOperationId", .Option = &TYqlOperationOptions::Id},
+    {.Callable = "CurrentOperationSharedId", .Option = &TYqlOperationOptions::SharedId},
+}};
+
+TString AnnotateOperationFunction(TStringBuf callable, TTypeAnnotationContext& types) {
+    TExprContext ctx;
+    auto expression = ctx.NewCallable(TPositionHandle{}, callable, {});
+    UNIT_ASSERT_C(InstantAnnotateTypes(expression, ctx, /*wholeProgram=*/false, types),
+                  ctx.IssueManager.GetIssues().ToString());
+    UNIT_ASSERT(expression->IsCallable("String"));
+    return TString(expression->Head().Content());
+}
+
+void CheckOperationFunctionsReplay(EQPlayerCaptureMode mode, const TYqlOperationOptions& options) {
+    const auto storage = MakeMemoryQStorage();
+    const auto writer = storage->MakeWriter("operation-context", {});
+    TTypeAnnotationContext capture;
+    capture.QContext = TQContext(writer, mode);
+    capture.OperationOptions = options;
+    for (const auto& testCase : OperationFunctions) {
+        const auto expected = (options.*testCase.Option).GetOrElse("");
+        UNIT_ASSERT_VALUES_EQUAL_C(AnnotateOperationFunction(testCase.Callable, capture), expected, testCase.Callable);
+        capture.Reset();
+        UNIT_ASSERT_VALUES_EQUAL_C(AnnotateOperationFunction(testCase.Callable, capture), expected, testCase.Callable);
+    }
+    writer->Commit().GetValueSync();
+
+    TTypeAnnotationContext replay;
+    replay.QContext = TQContext(storage->MakeReader("operation-context", {}), mode);
+    for (const auto& testCase : OperationFunctions) {
+        const auto expected = (options.*testCase.Option).GetOrElse("");
+        replay.OperationOptions.*testCase.Option = "replay-local-value";
+        UNIT_ASSERT_VALUES_EQUAL_C(AnnotateOperationFunction(testCase.Callable, replay), expected, testCase.Callable);
+        (replay.OperationOptions.*testCase.Option).Clear();
+        UNIT_ASSERT_VALUES_EQUAL_C(AnnotateOperationFunction(testCase.Callable, replay), expected, testCase.Callable);
+    }
+}
+
+TString RunOperationFunctionsLineage(const TQContext& context, const TString& value) {
+    static const auto Registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, Registry.Get(), 0, {GetPureDataProviderInitializer()}, "ut");
+    const TString query = "SELECT CurrentAuthenticatedUser(), CurrentOperationId(), CurrentOperationSharedId();";
+    const auto program = factory.Create("operation-context", query, {}, EHiddenMode::Disable, context);
+    program->SetAuthenticatedUser(value);
+    program->SetOperationId(value);
+    program->SetSharedOperationId(value);
+    UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
+    UNIT_ASSERT_C(program->Compile("ut"), program->Issues().ToString());
+    TStringStream expression;
+    const auto status = program->Lineage("ut", /*traceOut=*/nullptr, &expression);
+    UNIT_ASSERT_C(status == TProgram::TStatus::Ok, program->Issues().ToString());
+    return expression.Str();
+}
+
 } // namespace
+
+Y_UNIT_TEST_SUITE(TOperationFunctionQPlayer) {
+
+Y_UNIT_TEST(LineageReplay) {
+    for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
+        const auto storage = MakeMemoryQStorage();
+        const auto writer = storage->MakeWriter("lineage", {});
+        const auto captured = RunOperationFunctionsLineage(TQContext(writer, mode), "recorded-value");
+        writer->Commit().GetValueSync();
+        const auto replayed = RunOperationFunctionsLineage(TQContext(storage->MakeReader("lineage", {}), mode), "replay-local-value");
+        UNIT_ASSERT_VALUES_EQUAL(replayed, captured);
+    }
+}
+
+Y_UNIT_TEST(ValuesRoundTrip) {
+    for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
+        CheckOperationFunctionsReplay(mode, {.AuthenticatedUser = "recorded-user", .Id = "recorded-operation", .SharedId = "recorded-shared-operation"});
+        CheckOperationFunctionsReplay(mode, {.AuthenticatedUser = "", .Id = "", .SharedId = ""});
+        CheckOperationFunctionsReplay(mode, {});
+    }
+}
+
+Y_UNIT_TEST(WithoutCapture) {
+    const std::array<TMaybe<TString>, 3> localValues = {Nothing(), TString(), TString("local-value")};
+    for (const auto& testCase : OperationFunctions) {
+        for (const auto& value : localValues) {
+            TTypeAnnotationContext types;
+            types.OperationOptions.*testCase.Option = value;
+            UNIT_ASSERT_VALUES_EQUAL_C(AnnotateOperationFunction(testCase.Callable, types), value.GetOrElse(""), testCase.Callable);
+        }
+    }
+}
+
+Y_UNIT_TEST(MissingReplayData) {
+    const auto storage = MakeMemoryQStorage();
+    storage->MakeWriter("missing-operation-context", {})->Commit().GetValueSync();
+    const std::array<TMaybe<TString>, 3> localValues = {Nothing(), TString(), TString("local-value")};
+    for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
+        for (const auto& testCase : OperationFunctions) {
+            for (const auto& value : localValues) {
+                TTypeAnnotationContext types;
+                types.QContext = TQContext(storage->MakeReader("missing-operation-context", {}), mode);
+                types.OperationOptions.*testCase.Option = value;
+                TExprContext ctx;
+                auto expression = ctx.NewCallable(TPositionHandle{}, testCase.Callable, {});
+                UNIT_ASSERT_C(!InstantAnnotateTypes(expression, ctx, /*wholeProgram=*/false, types), testCase.Callable);
+                UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "Missing replay data");
+            }
+        }
+    }
+}
+
+} // Y_UNIT_TEST_SUITE(TOperationFunctionQPlayer)
 
 Y_UNIT_TEST_SUITE(TYqlTryConvertToDecimal) {
 

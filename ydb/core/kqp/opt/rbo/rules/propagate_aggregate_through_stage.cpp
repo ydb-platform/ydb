@@ -21,7 +21,7 @@ bool CanPushAggregateToStage(const TIntrusivePtr<TOpAggregate>& aggregate, const
         return false;
     }
 
-    // A port qualifies even over a row-storage read: its aggregate lowers
+    // An output qualifies even over a row-storage read: its aggregate lowers
     // inside the Switch branch, which BuildSwitch places into that read's
     // stage program.
     return (input->GetKind() != EOperator::Source || CastOperator<TOpRead>(input)->GetTableStorageType() == NYql::EStorageType::ColumnStorage);

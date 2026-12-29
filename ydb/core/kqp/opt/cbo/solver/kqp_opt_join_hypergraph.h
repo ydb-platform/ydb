@@ -1,5 +1,6 @@
 #pragma once
 
+#include <util/generic/map.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 #include <util/string/builder.h>
@@ -18,11 +19,14 @@
 
 namespace NKikimr::NKqp {
 
-/*
- * JoinHypergraph - a graph, whose edge connects two sets of nodes.
- * It represents relation between tables and ordering constraints.
- * Graph is directed, so it stores each edge twice (original and reversed) for DPHyp algorithm.
- */
+// Each vertex represents a relation. An edge connects two sets of vertices.
+// MakeHyperedge splits the total eligibility set (TES) between the endpoints.
+// AB -> C can bridge a cut only if A and B are on one side and C is on
+// the other. The predicate itself may mention only B and C. See Section 5.7
+// of Moerkotte and Neumann, "Dynamic Programming Strikes Back".
+//
+// DPHyp can discover the edge from either side. Each edge has a reversed
+// copy for traversal, even when only the original join order is legal.
 template <typename TNodeSet>
 class TJoinHypergraph {
 public:
@@ -68,12 +72,13 @@ public:
         TVector<TJoinColumn> LeftJoinKeys;
         TVector<TJoinColumn> RightJoinKeys;
 
-        // for interesting orderings framework
+        // Ordering IDs describe possible exchanges. FDs describe the
+        // equalities that can make those partitions reusable after a join.
         TOrderingsStateMachine::TFDSet FDs;
-        std::int64_t LeftJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
-        std::int64_t RightJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
+        std::int64_t LeftJoinKeysShuffleOrderingIdx = -1;
+        std::int64_t RightJoinKeysShuffleOrderingIdx = -1;
 
-        // JoinKind may not be commutative, so we need to know which edge is original and which is reversed.
+        // For a noncommutative edge only the forward copy can supply the join.
         bool IsReversed;
         int64_t ReversedEdgeId = -1;
 
@@ -230,6 +235,14 @@ public:
         return Nodes_;
     }
 
+    size_t GetNodeId(const TString& relation) const {
+        return NodeIdByRelationName_.at(relation);
+    }
+
+    const TVector<TEdge>& GetEdges() const {
+        return Edges_;
+    }
+
     inline TVector<TEdge>& GetEdges() {
         return Edges_;
     }
@@ -243,36 +256,6 @@ public:
         }
 
         return nullptr;
-    }
-
-    /*
-     * This functions returns all conditions without redundancy between lhs and rhs
-     * Many conditions can cause in a graph with cycles, but transitive closure conditions in one eq. class
-     * will be redudant, so we consider only one of condition from eq. class.
-     */
-    void FindAllConditionsBetween(
-        const TNodeSet& lhs,
-        const TNodeSet& rhs,
-        TVector<TJoinColumn>& resLeftJoinKeys,
-        TVector<TJoinColumn>& resRightJoinKeys
-    ) {
-        for (const auto& edge: Edges_) {
-            if (edge.Bridges(lhs, rhs)) {
-                for (const auto& [lhsEdgeCond, rhsEdgeCond]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                    bool hasSameEquivClass = false;
-                    for (const auto& lhsResJoinKey: resLeftJoinKeys) {
-                        if (lhsEdgeCond.EquivalenceClass.has_value() && lhsEdgeCond.EquivalenceClass == lhsResJoinKey.EquivalenceClass || lhsEdgeCond == lhsResJoinKey) {
-                            hasSameEquivClass = true; break;
-                        }
-                    }
-
-                    if (!hasSameEquivClass) {
-                        resLeftJoinKeys.push_back(lhsEdgeCond);
-                        resRightJoinKeys.push_back(rhsEdgeCond);
-                    }
-                }
-            }
-        }
     }
 
     /*
@@ -319,11 +302,9 @@ private:
     TVector<TEdge> Edges_;
 };
 
-/*
- * This class applies join order hints to a hypergraph.
- * It traverses a hints tree and modifies the edges to restrict the join order in the subgraph, which has all the nodes from the hints tree.
- * Then, it restricts the join order of the edges, which connect the subgraph with the all graph.
- */
+// Encode a hint by fixing the direction of each hinted join and widening
+// its endpoints. On A-B-C-D, JoinOrder((A B) C) turns B-C into AB -> C.
+// The external edge C-D then needs all of ABC on the C side.
 template <typename TNodeSet>
 class TJoinOrderHintsApplier {
 public:
@@ -365,16 +346,8 @@ private:
             TVector<TString> lhsLabels = ApplyHintsToSubgraph(join->Lhs);
             TVector<TString> rhsLabels = ApplyHintsToSubgraph(join->Rhs);
 
-            // Construct hint name for error name, e.g. ({A B C} {D E}), i.e.
-            // this particular "level" of this particular hint implies that
-            // subtree containing {A B C} and subtree containing {D E} should
-            // be joined together, which is not satisfiable.
-
-            // Possible reasons include:
-            // 1. The edge that represents this join is absent, creating
-            //    it requires inserting a cross join, which is usually not desirable
-            // 2. There exits an edge that is the reverse of what is hinted
-            //    and it's not commutative -> hint contradicts semantics
+            // Report the exact split that would need a new cross join or
+            // reverse a noncommutative operator.
             auto describeHintedPart = [&]() {
                 return Sprintf(
                     "({{%s}} {{%s}})",
@@ -393,8 +366,6 @@ private:
                     continue;
                 }
 
-                // A non-commutative reversed edge bridges (lhs, rhs) but its canonical
-                // direction is (rhs, lhs) — the hint contradicts a mandatory edge.
                 if (!edges[i].IsCommutative && edges[i].IsReversed) {
                     Y_ENSURE(false,
                         Sprintf("Hinted join %s breaks semantics by contradicting"
@@ -422,8 +393,7 @@ private:
                 edge.IsReversed = false;
                 revEdge.IsReversed = true;
 
-                // Hint selects a certain direction, therefore
-                // now edge is no longer commutative
+                // Keep both copies for traversal and permit only the hinted order.
                 edge.IsCommutative = revEdge.IsCommutative = false;
 
                 Graph_.UpdateEdgeSides(edgeIdx, lhs, rhs);
@@ -447,16 +417,10 @@ private:
     TJoinHypergraph<TNodeSet>& Graph_;
 };
 
-/*
- *  This class construct transitive closure between nodes in hypergraph.
- *  Transitive closure means that if we have an edge from (1,2) with join
- *  condition R.Z = S.A and we have an edge from (2,3) with join condition
- *  S.A = T.V, we will find out that the join conditions form an equivalence set
- *  and add an edge (1,3) with join condition R.Z = T.V.
- *  Algorithm works as follows:
- *      1) We leave only inner-join simple edges
- *      2) We build connected components (by join conditions) and in each components we add missing edges.
- */
+// Build equivalence classes of columns using ordinary equalities between
+// matching key types on simple inner edges without ANY. For A.x = B.y
+// and B.y = C.z, infer A.x = C.z so DPHyp can join A and C first.
+// The cut decides separately which of these comparisons are still needed.
 template <typename TNodeSet>
 class TTransitiveClosureConstructor {
 private:
@@ -468,117 +432,121 @@ public:
     {}
 
     void Construct() {
-        auto edges = Graph_.GetEdges();
-
-        EraseIf(
-            edges,
-            [](const THyperedge& edge) {
-                return edge.IsReversed || !edge.IsSimple() || edge.JoinKind != InnerJoin || edge.LeftAny || edge.RightAny;
-            }
-        );
-
-        ConstructImpl(edges);
+        InferEdges();
+        AssignEqualityIds();
     }
 
 private:
-    void ConstructImpl(const TVector<THyperedge>& edges) {
-        std::vector<TJoinColumn> joinCondById;
-        for (const auto& edge: edges) {
-            for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (IsEqualNullsKey(lhs, rhs)) {
-                    continue;
-                }
-                joinCondById.push_back(lhs);
-                joinCondById.push_back(rhs);
+    static bool IsInnerEquality(const THyperedge& edge) {
+        return edge.JoinKind == InnerJoin && !edge.LeftAny && !edge.RightAny;
+    }
+
+    bool SameType(const TJoinColumn& lhs, const TJoinColumn& rhs) const {
+        const auto& left = *Graph_.GetNodes()[Graph_.GetNodeId(lhs.RelName)].RelationOptimizerNode;
+        const auto& right = *Graph_.GetNodes()[Graph_.GetNodeId(rhs.RelName)].RelationOptimizerNode;
+        return left.Kind == RelNodeType && right.Kind == RelNodeType &&
+            HaveSameKeyType(static_cast<const TRelOptimizerNode&>(left), lhs,
+                            static_cast<const TRelOptimizerNode&>(right), rhs);
+    }
+
+    void InferEdges() {
+        // Visit pairs in column order so inferred edges have a stable order.
+        TMap<TJoinColumn, size_t> columns;
+        auto id = [&](const TJoinColumn& column) {
+            return columns.try_emplace(column, columns.size()).first->second;
+        };
+        TDisjointSets components(0);
+        for (const auto& edge : Graph_.GetEdges()) {
+            if (edge.IsReversed || !edge.IsSimple() || !IsInnerEquality(edge)) {
+                continue;
             }
-        }
-        std::sort(joinCondById.begin(), joinCondById.end());
-        joinCondById.erase(std::unique(joinCondById.begin(), joinCondById.end()), joinCondById.end());
-
-        THashMap<TJoinColumn, size_t, TJoinColumn::THashFunction> idByJoinCond;
-        for (size_t i = 0; i < joinCondById.size(); ++i) {
-            idByJoinCond[joinCondById[i]] = i;
-        }
-
-        TDisjointSets connectedComponents(joinCondById.size());
-        for (const auto& edge: edges) {
-            const auto& left = Relation(edge.Left);
-            const auto& right = Relation(edge.Right);
-            for (const auto& [lhs, rhs]: Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
-                if (IsEqualNullsKey(lhs, rhs) || !HaveSameKeyType(left, lhs, right, rhs)) {
-                    continue;
-                }
-                connectedComponents.UnionSets(idByJoinCond[lhs], idByJoinCond[rhs]);
-            }
-        }
-
-        for (auto& edge: Graph_.GetEdges()) {
-            for (auto& lhs : edge.LeftJoinKeys) {
-                if (idByJoinCond.contains(lhs)) {
-                    lhs.EquivalenceClass = connectedComponents.CanonicSetElement(idByJoinCond[lhs]);
-                }
-            }
-
-            for (auto& rhs : edge.RightJoinKeys) {
-                if (idByJoinCond.contains(rhs)) {
-                    rhs.EquivalenceClass = connectedComponents.CanonicSetElement(idByJoinCond[rhs]);
+            for (const auto& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (!IsEqualNullsKey(lhs, rhs) && SameType(lhs, rhs)) {
+                    const auto l = id(lhs);
+                    const auto r = id(rhs);
+                    components.Expand(columns.size());
+                    components.UnionSets(l, r);
                 }
             }
         }
 
-        for (size_t i = 0; i < joinCondById.size(); ++i) {
-            joinCondById[i].EquivalenceClass = connectedComponents.CanonicSetElement(i);
-        }
-
-        for (size_t i = 0; i < joinCondById.size(); ++i) {
-            for (size_t j = 0; j < i; ++j) {
-                if (joinCondById[i].EquivalenceClass == joinCondById[j].EquivalenceClass && joinCondById[i].RelName != joinCondById[j].RelName) {
-                    auto iNode = Graph_.GetNodesByRelNames({joinCondById[i].RelName});
-                    auto jNode = Graph_.GetNodesByRelNames({joinCondById[j].RelName});
-
-                    if (auto* maybeEdge = Graph_.FindEdgeBetween(iNode, jNode)) {
-                        auto contains = [](auto& conditions, TJoinColumn& condition) {
-                            return std::find(conditions.begin(), conditions.end(), condition) != conditions.end();
-                        };
-
-                        THyperedge& revEdge = Graph_.GetEdge(maybeEdge->ReversedEdgeId);
-                        THyperedge& edge = Graph_.GetEdge(revEdge.ReversedEdgeId);
-
-                        if (!contains(edge.LeftJoinKeys, joinCondById[i]) ||
-                            !contains(edge.RightJoinKeys, joinCondById[j])) {
-
-                            edge.LeftJoinKeys.push_back(joinCondById[i]);
-                            edge.RightJoinKeys.push_back(joinCondById[j]);
-
-                            revEdge.LeftJoinKeys.push_back(joinCondById[j]);
-                            revEdge.RightJoinKeys.push_back(joinCondById[i]);
-                        }
-
-                        Y_ENSURE(edge.LeftJoinKeys.size() == edge.RightJoinKeys.size());
-                        Y_ENSURE(revEdge.LeftJoinKeys.size() == revEdge.RightJoinKeys.size());
-
-                        Y_ENSURE(edge.LeftJoinKeys.size() == revEdge.RightJoinKeys.size());
-                        continue;
-                    }
-
-                    Graph_.AddEdge(THyperedge(iNode, jNode, InnerJoin, false, false, true, {joinCondById[i]}, {joinCondById[j]}));
+        for (auto i = columns.begin(); i != columns.end(); ++i) {
+            for (auto j = columns.begin(); j != i; ++j) {
+                if (components.CanonicSetElement(i->second) == components.CanonicSetElement(j->second) &&
+                    i->first.RelName != j->first.RelName) {
+                    Connect(i->first, j->first);
                 }
             }
         }
     }
 
-private:
-    const TRelOptimizerNode& Relation(const TNodeSet& side) const {
-        return static_cast<const TRelOptimizerNode&>(*Graph_.GetNodes()[GetLowestSetBit(side)].RelationOptimizerNode);
+    // A complex edge cannot justify inferring a new edge, but once its
+    // comparison is enforced it participates in the same local proof.
+    // Only repeated columns can be part of a cycle of equalities. Count
+    // each predicate once, ignoring its reversed copy used by traversal.
+    void AssignEqualityIds() {
+        THashMap<TJoinColumn, std::optional<ui32>, TJoinColumn::THashFunction> ids;
+        ui32 next = 0;
+        auto count = [&](const TJoinColumn& column) {
+            auto [it, first] = ids.try_emplace(column);
+            if (!first && !it->second) {
+                it->second = next++;
+            }
+        };
+        for (const auto& edge : Graph_.GetEdges()) {
+            if (edge.IsReversed || !IsInnerEquality(edge)) {
+                continue;
+            }
+            for (const auto& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                if (!IsEqualNullsKey(lhs, rhs)) {
+                    count(lhs);
+                    count(rhs);
+                }
+            }
+        }
+        for (auto& edge : Graph_.GetEdges()) {
+            for (auto&& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
+                lhs.EqualityId.reset();
+                rhs.EqualityId.reset();
+                if (!IsInnerEquality(edge) || IsEqualNullsKey(lhs, rhs)) {
+                    continue;
+                }
+                const auto l = ids.at(lhs);
+                const auto r = ids.at(rhs);
+                if (l && r && SameType(lhs, rhs)) {
+                    lhs.EqualityId = l;
+                    rhs.EqualityId = r;
+                }
+            }
+        }
+    }
+
+    void Connect(const TJoinColumn& lhs, const TJoinColumn& rhs) {
+        const auto left = Graph_.GetNodesByRelNames({lhs.RelName});
+        const auto right = Graph_.GetNodesByRelNames({rhs.RelName});
+        const auto* existing = Graph_.FindEdgeBetween(left, right);
+        if (!existing) {
+            Graph_.AddEdge(THyperedge(left, right, InnerJoin, false, false, true, {lhs}, {rhs}));
+            return;
+        }
+
+        auto& reverse = Graph_.GetEdge(existing->ReversedEdgeId);
+        auto& edge = Graph_.GetEdge(reverse.ReversedEdgeId);
+        if (Find(edge.LeftJoinKeys, lhs) == edge.LeftJoinKeys.end() ||
+            Find(edge.RightJoinKeys, rhs) == edge.RightJoinKeys.end()) {
+            edge.LeftJoinKeys.push_back(lhs);
+            edge.RightJoinKeys.push_back(rhs);
+            reverse.LeftJoinKeys.push_back(rhs);
+            reverse.RightJoinKeys.push_back(lhs);
+        }
     }
 
     TJoinHypergraph<TNodeSet>& Graph_;
 };
 
 
-/*
- * Assigns inner representation of the orderings (orderingIdx) and FD sets to edges of the hypergraph and to their nodes.
- */
+// Resolve each edge's shuffle keys and equivalences once. During search
+// the distribution rules can use ordering IDs and FD sets directly.
 template <typename TNodeSet>
 class TOrderingStatesAssigner {
 public:

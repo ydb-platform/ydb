@@ -32,6 +32,7 @@ from ydb.public.api.grpc.draft import ydb_bridge_v1_pb2_grpc as bridge_grpc_serv
 from ydb.public.api.grpc.draft import ydb_distributed_storage_v1_pb2_grpc as distributed_storage_grpc_server
 from ydb.public.api.grpc.draft import ydb_nbs_v1_pb2_grpc as nbs_grpc_server
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+from ydb.apps.dstool.lib import auth
 from ydb.apps.dstool.lib.arg_parser import print_error_with_usage
 import ydb.apps.dstool.lib.table as table
 import typing
@@ -93,6 +94,12 @@ class ConnectionParams:
     ENDPOINT_HELP = 'Endpoint is specified as PROTOCOL://HOST[:PORT]. Can be specified multiple times with different protocols.'
 
     def __init__(self):
+        self.parser = None
+        self.printed_warning_about_not_assigned_http_protocol = False
+        self.printed_warning_about_not_assigned_grpc_protocol = False
+        self._reset_connection()
+
+    def _reset_connection(self):
         self.hosts = set()
         self.endpoints = dict()
         self.grpc_port = 2135
@@ -108,12 +115,12 @@ class ConnectionParams:
         self.cafile = None
         self.cadata = None
         self.insecure = None
-        self.parser = None
+        self.client_cert = None
+        self.require_tls = False
+        self._http_context = None
         self.http_endpoints = dict()
         self.grpc_endpoints = dict()
         self.args = None
-        self.printed_warning_about_not_assigned_http_protocol = False
-        self.printed_warning_about_not_assigned_grpc_protocol = False
 
     def make_endpoint_info(self, endpoint: str):
         protocol, host, port = self.get_protocol_host_port(endpoint)
@@ -140,6 +147,29 @@ class ConnectionParams:
                 self.cadata = f.read()
         return self.cadata
 
+    def grpc_credentials(self):
+        if self.client_cert is None:
+            return grpc.ssl_channel_credentials(self.get_cafile_data())
+        return grpc.ssl_channel_credentials(
+            self.get_cafile_data(), self.client_cert.private_key, self.client_cert.certificate_chain)
+
+    def grpc_channel(self, endpoint):
+        options = [('grpc.max_receive_message_length', 256 << 20)]  # 256 MiB
+        if endpoint.protocol == 'grpcs' or self.require_tls:
+            return grpc.secure_channel(endpoint.host_with_grpc_port, self.grpc_credentials(), options)
+        return grpc.insecure_channel(endpoint.host_with_grpc_port, options)
+
+    def http_context(self):
+        if self._http_context is None:
+            ctx = ssl.create_default_context(cafile=self.cafile)
+            if self.insecure:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            if self.client_cert is not None:
+                self.client_cert.load_into(ctx)
+            self._http_context = ctx
+        return self._http_context
+
     def make_url(self, endpoint, path, params):
         return urllib.parse.urlunsplit(
             (endpoint.protocol, endpoint.host_with_port, path, urllib.parse.urlencode(params), '')
@@ -150,28 +180,39 @@ class ConnectionParams:
         if self.token and self.token.endswith('@builtin'):
             self.token_type = None
 
-    def parse_token(self, token_file, iam_token_file=None):
+    def parse_token(self, token_file, iam_token_file=None, *, token=None, user=None, password_file=None,
+                    no_password=False, profile=None):
+        if (password_file is not None or no_password) and (token is not None or token_file or iam_token_file):
+            raise auth.AuthenticationError('Password options cannot be combined with a token')
+        if token is not None:
+            self.assign_token(self.parse_token_value(token, 'OAuth'))
+            return
+
         if token_file:
-            self.assign_token(self.read_token_from_file(token_file, 'OAuth'))
-            token_file.close()
+            with token_file:
+                self.assign_token(self.read_token_from_file(token_file, 'OAuth'))
             return
 
         if iam_token_file:
-            self.assign_token(self.read_token_from_file(iam_token_file, 'Bearer'))
-            iam_token_file.close()
+            with iam_token_file:
+                self.assign_token(self.read_token_from_file(iam_token_file, 'Bearer'))
             return
 
-        token_value = os.getenv('YDB_TOKEN')
-        if token_value is not None:
-            self.assign_token(self.parse_token_value(token_value, 'OAuth'))
-            return
+        explicit_login = user is not None or password_file is not None or no_password
+        if not explicit_login:
+            for name, scheme in [('YDB_TOKEN', 'OAuth'), ('IAM_TOKEN', 'Bearer')]:
+                if name in os.environ:
+                    self.assign_token(self.parse_token_value(os.environ[name], scheme))
+                    return
 
-        token_value = os.getenv('IAM_TOKEN')
-        if token_value is not None:
-            self.assign_token(self.parse_token_value(token_value, 'Bearer'))
+        if user is None:
+            user = os.getenv('YDB_USER')
+        if explicit_login or user:
+            self.assign_token(('Login', auth.login(self, user, password_file, no_password)))
             return
 
         default_token_paths = [
+            ('OAuth', auth.profile_token_path(profile)),
             ('OAuth', os.path.expanduser(os.path.join('~', '.ydb', 'token'))),
             ('Bearer', os.path.expanduser(os.path.join('~', '.ydb', 'iam_token'))),
         ]
@@ -183,7 +224,10 @@ class ConnectionParams:
     def read_token_from_file(self, token_file, default_token_type):
         if token_file is None:
             return default_token_type, None
-        token_value = token_file.readline().rstrip('\r\n')
+        try:
+            token_value = token_file.readline().rstrip('\r\n')
+        except UnicodeError:
+            raise auth.AuthenticationError('Cannot decode token file') from None
         return self.parse_token_value(token_value, default_token_type)
 
     def read_token_file(self, token_file_path, default_token_type):
@@ -205,6 +249,8 @@ class ConnectionParams:
             return default_token_type, token_value
 
     def apply_args(self, args, with_localhost=True):
+        # Multiple calls to main() must never send credentials to a previous endpoint.
+        self._reset_connection()
         self.args = args
         self.grpc_port = args.grpc_port
         self.mon_port = args.mon_port
@@ -230,14 +276,25 @@ class ConnectionParams:
         if 'http' not in protocols and 'https' in protocols:
             self.mon_protocol = 'https'
 
-        self.parse_token(args.token_file, args.iam_token_file)
         self.domain = 1
         self.verbose = args.verbose or args.debug
         self.debug = args.debug
         self.quiet = args.quiet
         self.http_timeout = args.http_timeout
-        self.cafile = args.cafile
         self.insecure = args.insecure
+        tls = 'grpcs' in protocols or 'https' in protocols
+        self.cafile = args.cafile or (os.getenv('YDB_CA_FILE') if tls else None)
+        self.client_cert = auth.client_certificate(args, tls)
+        tls_only = tls and 'grpc' not in protocols and 'http' not in protocols
+        if self.client_cert and not tls_only:
+            raise auth.AuthenticationError('Client certificates require TLS for every endpoint')
+        self.parse_token(args.token_file, args.iam_token_file, token=args.token, user=args.user,
+                         password_file=args.password_file, no_password=args.no_password, profile=args.profile)
+        if tls_only and (self.client_cert or self.token_type == 'Login'):
+            # Keep TLS when a command needs the other protocol on the same host.
+            self.require_tls = True
+            self.mon_protocol = 'https'
+            self.grpc_protocol = 'grpcs'
 
     def add_host_access_options(self, parser, with_endpoint=True):
         self.parser = parser
@@ -249,9 +306,18 @@ class ConnectionParams:
             g.add_argument('--endpoint', '-e', metavar='[PROTOCOL://]HOST[:PORT]', type=str, required=True, action='append', help=ConnectionParams.ENDPOINT_HELP)
         g.add_argument('--grpc-port', type=int, default=2135, metavar='PORT', help='GRPC port to use for procedure invocation')
         g.add_argument('--mon-port', type=int, default=8765, metavar='PORT', help='HTTP monitoring port for viewer JSON access')
-        token_group = g.add_mutually_exclusive_group()
-        token_group.add_argument('--token-file', type=FileType(encoding='ascii'), metavar='PATH', help='Path to token file')
-        token_group.add_argument('--iam-token-file', type=FileType(encoding='ascii'), metavar='PATH', help='Path to IAM token file')
+        credentials = g.add_mutually_exclusive_group()
+        credentials.add_argument('--token', '-k', help='Security token (prefer --token-file)')
+        credentials.add_argument('--token-file', '-f', type=FileType(encoding='ascii'), metavar='PATH', help='Path to token file')
+        credentials.add_argument('--iam-token-file', type=FileType(encoding='ascii'), metavar='PATH', help='Path to IAM token file')
+        credentials.add_argument('--user', metavar='NAME', help='Login name (default YDB_USER)')
+        password = g.add_mutually_exclusive_group()
+        password.add_argument('--password-file', metavar='PATH', help='Password file (overrides YDB_PASSWORD)')
+        password.add_argument('--no-password', action='store_true', help='Use an empty password without prompting')
+        g.add_argument('--profile', metavar='NAME', help='Look for a token in ~/.ydb/NAME/token')
+        g.add_argument('--client-cert-file', metavar='PATH', help='TLS client certificate (PEM or PKCS#12)')
+        g.add_argument('--client-cert-key-file', metavar='PATH', help='Separate PEM private key')
+        g.add_argument('--client-cert-key-password-file', metavar='PATH', help='Password file for the TLS private key')
         g.add_argument('--ca-file', metavar='PATH', dest='cafile', type=str, help='File containing PEM encoded root certificates for SSL/TLS connections. '
                                                                                   'If this parameter is empty, the default roots will be used.')
         g.add_argument('--http-timeout', type=int, default=5, help='Timeout for blocking socket I/O operations during HTTP(s) queries')
@@ -557,11 +623,7 @@ def fetch(path, params={}, explicit_host=None, fmt='json', host=None, cache=True
         request.add_header('Content-Type', content_type)
     if accept is not None:
         request.add_header('Accept', accept)
-    ctx = ssl.create_default_context(cafile=connection_params.cafile)
-    if connection_params.insecure:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    with urllib.request.urlopen(request, timeout=connection_params.http_timeout, context=ctx) as stream:
+    with urllib.request.urlopen(request, timeout=connection_params.http_timeout, context=connection_params.http_context()) as stream:
         if fmt == 'json':
             return json.load(stream)
         elif fmt == 'raw':
@@ -582,9 +644,6 @@ def invoke_grpc(
     result_handler=None,
     report_unimplemented=False,
 ):
-    options = [
-        ('grpc.max_receive_message_length', 256 << 20),  # 256 MiB
-    ]
     if connection_params.debug:
         p = ', '.join('<<< %s >>>' % text_format.MessageToString(_bsc_request_for_display(param), as_one_line=True) for param in params)
         print('INFO: issuing %s(%s) @%s:%d protocol %s' % (func, p, endpoint.host, endpoint.grpc_port,
@@ -615,16 +674,8 @@ def invoke_grpc(
                 print('ERROR: exception %s' % e, file=sys.stderr)
             raise ConnectionError("Can't connect to specified addresses by gRPC protocol")
 
-    hostport = endpoint.host_with_grpc_port
-    retval = None
-    if endpoint.protocol == 'grpcs':
-        creds = grpc.ssl_channel_credentials(connection_params.get_cafile_data())
-        with grpc.secure_channel(hostport, creds, options) as channel:
-            retval = work(channel)
-    else:
-        with grpc.insecure_channel(hostport, options) as channel:
-            retval = work(channel)
-    return retval
+    with connection_params.grpc_channel(endpoint) as channel:
+        return work(channel)
 
 
 def invoke_distributed_storage_request(request_type, request, result_handler=None):
@@ -674,7 +725,7 @@ def fetch_storage_state(storage_pools=False, groups=False, vdisks=False, pdisks=
 
 
 def _bsc_request_for_display(request):
-    if not isinstance(request, (kikimr_msgbus.TBlobStorageConfigRequest, kikimr_bsconfig.TConfigRequest)):
+    if not isinstance(request, kikimr_bsconfig.TConfigRequest) and not hasattr(request, 'SecurityToken'):
         return request
 
     def clear_sensitive(msg):
@@ -927,7 +978,12 @@ def invoke_wipe_request(request):
 
 
 def invoke_nbs_request(request_type, request):
-    return invoke_grpc(request_type, request, stub_factory=nbs_grpc_server.NbsServiceStub)
+    return invoke_grpc(
+        request_type,
+        request,
+        stub_factory=nbs_grpc_server.NbsServiceStub,
+        metadata=_auth_metadata(),
+    )
 
 
 def get_status(response):
@@ -1072,11 +1128,38 @@ def deserialize_fail_domain(s):
     return res
 
 
+PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind', 'Location')
+PDISK_FILTER_LEGACY_LOCATION_FIELDS = ('DataCenterNum', 'RoomNum', 'RackNum', 'BodyNum', 'Body')
+
+
+def pdisk_filter_is_supported(pdisk_filter, *, require_type=True):
+    # Mirror the controller: a branch is usable only when every required property is fully understood, no property
+    # repeats and Location uses the current string fields. Only the configured filters require Type.
+    seen = set()
+    for prop in pdisk_filter.Property:
+        known = type(prop)()
+        known.CopyFrom(prop)
+        known.DiscardUnknownFields()  # Recursive, including unknown Location subfields.
+        if known != prop:
+            return False
+        name = prop.WhichOneof('Property')
+        if name not in PDISK_FILTER_PROPERTIES or name in seen:
+            return False
+        seen.add(name)
+        if name == 'Type' and prop.Type not in EPDiskType.values():
+            return False  # A device type from a newer version; proto3 keeps it in the field, not in unknown fields.
+        if name == 'Location' and any(prop.Location.HasField(field) for field in PDISK_FILTER_LEGACY_LOCATION_FIELDS):
+            return False
+    return not require_type or 'Type' in seen
+
+
 def pdisk_matches_storage_pool(pdisk, sp, location=None):
     if pdisk.BoxId != sp.BoxId:
         return False
 
-    def matches(pdisk_filter):
+    def matches(pdisk_filter, *, require_type):
+        if not pdisk_filter_is_supported(pdisk_filter, require_type=require_type):
+            return False
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
@@ -1096,14 +1179,11 @@ def pdisk_matches_storage_pool(pdisk, sp, location=None):
                     for field, value in prop.Location.ListFields()
                 ):
                     return False
-            else:
-                print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
-                sys.exit(1)
         return True
 
-    if not any(matches(f) for f in sp.PDiskFilter):
+    if not any(matches(f, require_type=True) for f in sp.PDiskFilter):
         return False
-    return all(any(matches(f) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
+    return all(any(matches(f, require_type=False) for f in group.Filters) for group in sp.AdditionalPDiskFilters)
 
 
 def select_groups(base_config, group_ids=None):
@@ -1414,6 +1494,8 @@ def fetch_node_to_endpoint_map(nodes=None):
         grpc_port = None
         mon_port = None
         for ep in sysinfo.get('Endpoints', []):
+            if connection_params.require_tls and ep['Name'] == 'grpc':
+                continue
             if ep['Name'] in ('grpc', 'grpcs') and (grpc_protocol is None or ep['Name'] == 'grpc'):
                 address_host, separator, address_port = ep['Address'].rpartition(':')
                 if separator and address_port.isdigit():
@@ -1547,6 +1629,8 @@ def add_ignore_group_layout_check_option(p):
 
 
 def apply_args(args):
+    cache.clear()
+    bad_hosts.clear()
     connection_params.apply_args(args)
 
 

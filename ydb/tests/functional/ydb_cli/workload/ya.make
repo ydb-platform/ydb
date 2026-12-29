@@ -27,3 +27,5 @@ PEERDIR(ydb/tests/functional/tpc/lib)
 DATA(arcadia/ydb/tests/functional/clickbench/data/hits.csv)
 
 END()
+
+RECURSE_FOR_TESTS(external_s3)

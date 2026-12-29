@@ -134,7 +134,7 @@ struct TEnvironmentSetup {
         });
 
         auto res = Runtime->WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerConfigResponse>(edge)->Get()->Record.GetResponse();
-        Runtime->Send(new IEventHandle(clientId, edge, new NKikimr::TEvTabletPipe::TEvShutdown()), edge.NodeId());
+        Runtime->Send(IEventHandle::New(clientId, edge, NActors::NewEvent<NKikimr::TEvTabletPipe::TEvShutdown>()), edge.NodeId());
         return res;
     }
 

@@ -787,7 +787,8 @@ class TestCompareIndexPerformance:
                 if self.flamegraph:
                     self._flamegraph_diff("vector", i)
 
-        self._report("vector", "vector select", self._summarize(main_values, current_values))
+        workload_name = "vector select (HNSW)" if self.index_type.lower() == "hnsw" else "vector select"
+        self._report("vector", workload_name, self._summarize(main_values, current_values))
 
     def test_fulltext(self):
         if self.workload != "fulltext":

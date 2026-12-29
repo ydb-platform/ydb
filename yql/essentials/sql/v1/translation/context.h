@@ -276,7 +276,9 @@ public:
         return MatchRecognizeAggregations_;
     }
 
-    bool IsAnyUnusedHintForToken(NYql::TPosition tokenPos, std::function<bool(NSQLTranslation::TSQLHint)> pred);
+    bool IsAnyUnusedHintForToken(
+        NYql::TPosition tokenPos,
+        std::function<bool(NSQLTranslation::TSQLHint)> pred = [](const auto&) { return true; });
 
     TVector<NSQLTranslation::TSQLHint> PullHintForToken(NYql::TPosition tokenPos);
 
@@ -306,7 +308,7 @@ public:
     }
 
     void SetYqlSelectMode(EYqlSelect mode) {
-        YqlSelectMode_ = mode;
+        YqlSelectMode_ = DisableYqlSelectForTests ? EYqlSelect::Disable : mode;
         if (YqlSelectMode_ != EYqlSelect::Disable) {
             DeriveColumnOrder = true;
         }
@@ -358,6 +360,7 @@ public:
     THashMap<TString, std::pair<TPosition, TNodePtr>> Variables;
     THashSet<TString> WeakVariables;
     NSQLTranslation::TTranslationSettings Settings;
+    const bool DisableYqlSelectForTests = Settings.Flags.contains("DisableYqlSelectForTests");
     const TString Query;
     std::unique_ptr<TMemoryPool> Pool;
     NYql::TIssues& Issues;
@@ -384,6 +387,7 @@ public:
     bool SimpleColumns = true;
     bool CoalesceJoinKeysOnQualifiedAll = false;
     bool PragmaDirectRead = false;
+    bool StrictSqlPragmaArgsValidation = false;
     bool PragmaYsonFast = true;
     bool PragmaYsonAutoConvert = false;
     bool PragmaYsonStrict = true;

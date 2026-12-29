@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(DsProxyLwTrace) {
         TString data("qweryy");
         const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
         const TActorId sender = env.Runtime->AllocateEdgeActor(vDiskActorId.NodeId(), __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
             blobId, 0, data.size(), TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::FastRead);
         env.Runtime->WrapInActorContext(sender, [&] () {

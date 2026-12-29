@@ -156,7 +156,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
 
     void DelayedLeave() {
         static constexpr TDuration delay = TDuration::MilliSeconds(50);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Leave(bool hardError = false) {
@@ -538,6 +538,20 @@ class TLocalTableWriter
                 break;
             }
 
+            if (Mode != EWriteMode::Consistent && IndexBuild
+                && record->GetKind() == NChangeExchange::IChangeRecord::EKind::CdcHeartbeat)
+            {
+                // ROW: the first heartbeat of a partition ends its initial scan.
+                BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
+                TRowVersion(record->GetStep(), record->GetTxId()).ToProto(BuildProgress.MutableHeartbeat());
+                if (!BuildProgress.HasSwitchOffset()) {
+                    BuildProgress.SetSwitchOffset(BuildProgress.GetOffset());
+                    break;
+                }
+
+                continue;
+            }
+
             if (Mode == EWriteMode::Consistent) {
                 const auto version = TRowVersion(record->GetStep(), record->GetTxId());
 
@@ -862,7 +876,7 @@ class TLocalTableWriter
     }
 
     void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     template <typename... Args>

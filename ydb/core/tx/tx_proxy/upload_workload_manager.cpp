@@ -60,12 +60,6 @@ std::optional<TUploadStatus> TUploadWorkloadManager::StartBulkUpsert(const NActo
         return std::nullopt;
     }
 
-    TString error;
-    if (!params.CheckAccess(error)) {
-        State = EState::Rejected;
-        return TUploadStatus(Ydb::StatusIds::UNAUTHORIZED, error);
-    }
-
     SessionId = NWorkloadManager::CreateSessionId("bulk-upsert");
     params.Span && params.Span.Event("WorkloadManagerAdmission", { { "pool_id", Context.PoolId } });
     ctx.Send(NWorkloadManager::MakeServiceId(ctx.SelfID.NodeId()),

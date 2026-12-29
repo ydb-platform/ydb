@@ -16,6 +16,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <map>
+#include <ranges>
+
 namespace NKikimr {
 namespace NBlobStorageProxySequenceTest {
 
@@ -261,7 +264,7 @@ void SendVGetResult(ui32 vDiskIdx, NKikimrProto::EReplyStatus status, ui32 partI
     }
     result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(subgroup[vDiskIdx].MsgId);
     result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(subgroup[vDiskIdx].SequenceId);
-    runtime.Send(new IEventHandle(from->Sender, from->ActorId, result.release(), 0, from->LastCookie));
+    runtime.Send(IEventHandle::New(from->Sender, from->ActorId, result.release(), 0, from->LastCookie));
 }
 
 void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus status,
@@ -285,7 +288,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::New(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else if (status == NKikimrProto::NODATA) {
         std::unique_ptr<TEvBlobStorage::TEvVGetResult> result(new TEvBlobStorage::TEvVGetResult(
@@ -299,7 +302,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::New(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else if (status == NKikimrProto::OK) {
         std::unique_ptr<TEvBlobStorage::TEvVGetResult> result(new TEvBlobStorage::TEvVGetResult(
@@ -329,7 +332,7 @@ void SendVGetResult(ui32 blobIdx, ui32 vDiskIdx, NKikimrProto::EReplyStatus stat
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
         result->Record.SetCookie(request.RecordCookie);
-        runtime.Send(new IEventHandle(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
+        runtime.Send(IEventHandle::New(request.Sender, request.ActorId, result.release(), 0, request.Cookie));
         return;
     } else {
         Y_ABORT();
@@ -359,7 +362,7 @@ void SendVPutResultEvent(TTestActorRuntime &runtime, TVDiskState &vdisk, NKikimr
     vPutResult->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(vdisk.MsgId);
     vPutResult->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(vdisk.SequenceId);
     SetPredictedDelaysForAllQueues({});
-    runtime.Send(new IEventHandle(vdisk.Sender, vdisk.ActorId, vPutResult.release(), 0, vdisk.LastCookie));
+    runtime.Send(IEventHandle::New(vdisk.Sender, vdisk.ActorId, vPutResult.release(), 0, vdisk.LastCookie));
 }
 
 void PrepareBlobSubgroup(TLogoBlobID logoblobid, TString data, TVector<TVDiskState> &subgroup,
@@ -367,7 +370,7 @@ void PrepareBlobSubgroup(TLogoBlobID logoblobid, TString data, TVector<TVDiskSta
     TActorId proxy = MakeBlobStorageProxyID(GROUP_ID);
     TActorId sender = runtime.AllocateEdgeActor(0);
 
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvPut(logoblobid, data, TInstant::Max())));
+    runtime.Send(IEventHandle::New(proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoblobid, data, TInstant::Max())));
     subgroup.resize(type.BlobSubgroupSize());
 
     ui32 partCount = type.TotalPartCount();
@@ -592,9 +595,8 @@ struct TDyingDecorator : public TTestDecorator {
 
     virtual ~TDyingDecorator() {
         if (NActors::TlsActivationContext) {
-            std::unique_ptr<IEventBase> ev = std::make_unique<TEvRequestEnd>();
-            std::unique_ptr<IEventHandle> handle = std::make_unique<IEventHandle>(ParentId, ParentId, ev.release());
-            TActivationContext::Send(handle.release());
+            std::unique_ptr<IEventBase> ev = NActors::MakeEventUnique<TEvRequestEnd>();
+            TActivationContext::Send(IEventHandle::New(ParentId, ParentId, ev.release()));
         }
     }
 };
@@ -633,7 +635,7 @@ public:
     }
 
     std::unique_ptr<IEventBase> RestartQuery(ui32) override {
-        return std::make_unique<TEvBlobStorage::TEvGet>(
+        return NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
             TLogoBlobID(1, 1, 1, 0, 1, 0), 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
     }
 
@@ -711,7 +713,7 @@ private:
     }
 
     void SendProbeResult(TAutoPtr<IEventHandle>& ev, bool processed, ui64 cookie, const char *name) {
-        auto result = std::make_unique<TEvGenerationRaceProbeResult>();
+        auto result = NActors::MakeEventUnique<TEvGenerationRaceProbeResult>();
         result->Name = name;
         result->Processed = processed;
         result->Replied = Replied;
@@ -734,7 +736,7 @@ private:
 
 template <typename TEvent>
 std::unique_ptr<TEvent> MakeOldGenerationRaceResult(const TVDiskID& vdiskId) {
-    auto event = std::make_unique<TEvent>();
+    auto event = NActors::MakeEventUnique<TEvent>();
     event->Record.SetStatus(NKikimrProto::RACE);
     VDiskIDFromVDiskID(vdiskId, event->Record.MutableVDiskID());
     return event;
@@ -743,7 +745,7 @@ std::unique_ptr<TEvent> MakeOldGenerationRaceResult(const TVDiskID& vdiskId) {
 template <typename TEvent, typename TVerify>
 void CheckOldGenerationRaceResult(TTestBasicRuntime& runtime, const TActorId& actorId, const TActorId& edgeActor,
         const char *name, std::unique_ptr<TEvent> event, TVerify verify) {
-    runtime.Send(new IEventHandle(actorId, edgeActor, event.release()));
+    runtime.Send(IEventHandle::New(actorId, edgeActor, event.release()));
 
     TAutoPtr<IEventHandle> handle;
     auto *result = runtime.GrabEdgeEventRethrow<TEvGenerationRaceProbeResult>(handle);
@@ -764,13 +766,134 @@ void CheckOldGenerationRaceResult(TTestBasicRuntime& runtime, const TActorId& ac
         [](const TEvGenerationRaceProbeResult&) {});
 }
 
+Y_UNIT_TEST(InvalidAssimilationPageIsDiscarded) {
+    for (bool reverse : {false, true}) {
+        for (auto erasure : {TErasureType::ErasureNone, TErasureType::Erasure4Plus2Block}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, erasure, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt, true, reverse)));
+
+            for (ui32 i = 0; i < env.Info->GetTotalVDisksNum(); ++i) {
+                auto request = state.GrabEventPtr<TEvBlobStorage::TEvVAssimilate>();
+                auto reply = NActors::MakeEventUnique<TEvBlobStorage::TEvVAssimilateResult>(NKikimrProto::OK,
+                    TString(), VDiskIDFromVDiskID(request->Get()->Record.GetVDiskID()));
+                if (!i) {
+                    for (ui64 tablet : {2, reverse ? 3 : 1}) {
+                        auto* block = reply->Record.AddBlocks();
+                        block->SetTabletId(tablet);
+                        block->SetBlockedGeneration(1);
+                    }
+                }
+                runtime.Send(IEventHandle::New(request->Sender, request->Recipient, reply.release(), 0, request->Cookie));
+            }
+            auto reply = state.GrabEventPtr<TEvBlobStorage::TEvAssimilateResult>();
+            UNIT_ASSERT(reply->Get()->Blocks.empty());
+            if (erasure == TErasureType::ErasureNone) {
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(reply->Get()->ErrorReason, "out-of-order");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+            }
+        }
+    }
+}
+
+// Blobs are reported complete by the same rules an index query restores them by.
+void CheckCompleteBlobs(TErasureType::EErasureSpecies erasure, EMirror3dcGroupState groupState, bool includePartPlacement,
+        const std::vector<std::pair<std::vector<std::pair<ui32, ui32>>, bool>>& layouts) {
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    const auto realms = *GetMirror3dcRealmStates(groupState);
+    env.Configure(runtime, erasure, 0, 0, TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
+        erasure == TErasureType::ErasureMirror3dc
+            ? TVector<EMirror3dcFailRealmState>(realms.begin(), realms.end())
+            : TVector<EMirror3dcFailRealmState>(), groupState);
+    TTestState state(runtime, env.Info);
+
+    // every layout is a list of (disk in the subgroup, part) for a blob of its own
+    auto getId = [](size_t index) { return TLogoBlobID(100500, 1, index + 1, 0, 100, 0); };
+    std::map<TVDiskID, std::map<TLogoBlobID, TIngress>> disks;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+        for (const auto& [disk, part] : layouts[i].first) {
+            const TVDiskID vdiskId = env.Info->GetVDiskInSubgroup(disk, getId(i).Hash());
+            disks[vdiskId][getId(i)].Merge(*TIngress::CreateIngressWithLocal(&env.Info->GetTopology(), vdiskId,
+                TLogoBlobID(getId(i), part + 1)));
+        }
+    }
+
+    auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt, true, true);
+    request->IncludePartPlacement = includePartPlacement;
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, request.release()));
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        const auto [scan, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVAssimilate,
+            TEvBlobStorage::TEvAssimilateResult>(handle);
+        if (scan) {
+            const TVDiskID vdiskId = VDiskIDFromVDiskID(scan->Record.GetVDiskID());
+            auto reply = NActors::MakeEventUnique<TEvBlobStorage::TEvVAssimilateResult>(NKikimrProto::OK, TString(), vdiskId);
+            if (!scan->Record.HasSkipBlobsUpTo()) {
+                for (const auto& [id, ingress] : disks[vdiskId] | std::views::reverse) {
+                    auto *blob = reply->Record.AddBlobs();
+                    blob->SetRawX1(id.GetRaw()[0]);
+                    blob->SetRawX2(id.GetRaw()[1]);
+                    blob->SetRawX3(id.GetRaw()[2]);
+                    blob->SetIngress(ingress.Raw());
+                }
+            }
+            runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+            continue;
+        }
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Blobs.size(), layouts.size());
+        for (const auto& blob : result->Blobs) {
+            UNIT_ASSERT(blob.HasData);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Complete, layouts[blob.Id.Step() - 1].second, blob.Id);
+        }
+        break;
+    }
+}
+
+Y_UNIT_TEST(PlacementScanReportsCompleteBlobs) {
+    using TGroupState = NKikimrBlobStorage::TGroupState;
+    CheckCompleteBlobs(TErasureType::Erasure4Plus2Block, TGroupState::NORMAL, true, {
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}, true},
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {6, 5}}, true}, // the last part is on a handoff disk
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}}, false},
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {6, 4}, {6, 5}}, false}, // two parts share a disk
+        {{{0, 0}}, false},
+    });
+    const std::vector<std::pair<ui32, ui32>> threeRealms{{0, 0}, {1, 1}, {2, 2}};
+    const std::vector<std::pair<ui32, ui32>> twoRealms{{0, 0}, {3, 0}, {1, 1}, {4, 1}};
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::NORMAL, true, {
+        {threeRealms, true},
+        {twoRealms, true},
+        {{{0, 0}, {3, 0}, {1, 1}}, false},
+        {{{0, 0}, {3, 0}, {6, 0}}, false},
+    });
+    // an index query counts copies by other rules here, so it has to be made
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::DC_FAILURE_INV1, true, {{twoRealms, false}});
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::DC_RECOVERY_INV1, true, {{threeRealms, false}});
+}
+
+Y_UNIT_TEST(OrdinaryScanReportsNoCompleteBlobs) {
+    CheckCompleteBlobs(TErasureType::Erasure4Plus2Block, NKikimrBlobStorage::TGroupState::NORMAL, false, {
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}, false},
+    });
+}
+
 Y_UNIT_TEST(TestOldVDiskGenerationRaceIsHandledForAllCommonResultTypes) {
     TBlobStorageGroupType type = {TErasureType::Erasure4Plus2Block};
     TTestBasicRuntime runtime(1, false);
     Setup(runtime, type);
     DSProxyEnv.SetGroupGeneration(2);
 
-    auto request = std::make_unique<TEvBlobStorage::TEvGet>(
+    auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
         TLogoBlobID(1, 1, 1, 0, 1, 0), 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
 
     const TActorId edgeActor = runtime.AllocateEdgeActor(0);
@@ -917,7 +1040,7 @@ Y_UNIT_TEST(TestGivenBlock42GetThenVGetResponseParts2523Nodata4ThenGetOk) {
     TVector<TVDiskState> subgroup;
     PrepareBlobSubgroup(logoblobid, data, subgroup, runtime, type);
 
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+    runtime.Send(IEventHandle::New(proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::FastRead)));
     for (ui32 i = 0; i < 6; ++i) {
         TAutoPtr<IEventHandle> handle;
@@ -1022,7 +1145,7 @@ void MakeTestProtobufSizeWithMultiGet(const TVector<TBlobPack> &packs, TVector<u
         q.Shift = 0;
         q.Size = q.Id.BlobSize();
     }
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(
+    runtime.Send(IEventHandle::New(proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvGet>(
         queries, blobCount, TInstant::Max(),
         NKikimrBlobStorage::EGetHandleClass::AsyncRead, false)));
 
@@ -1163,7 +1286,7 @@ Y_UNIT_TEST(TestGivenBlock42IntersectingPutWhenNodataOkThenOk) {
         q.Shift = offsets[i];
         q.Size = sizes[i];
     }
-    runtime.Send(new IEventHandle(proxy, sender, new TEvBlobStorage::TEvGet(
+    runtime.Send(IEventHandle::New(proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvGet>(
         queries, (ui32)logoblobids.size(), TInstant::Max(),
         NKikimrBlobStorage::EGetHandleClass::AsyncRead, false)));
 
@@ -1224,8 +1347,8 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                 }
                 SetPredictedDelaysForAllQueues({});
                 runtime.Send(
-                    new IEventHandle(
-                        proxy, sender, new TEvBlobStorage::TEvGet(
+                    IEventHandle::New(
+                        proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvGet>(
                         queries, 1, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead, false)));
 
@@ -1264,7 +1387,7 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                 result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(sequenceId);
                 result->Record.SetCookie(theRequest.RecordCookie);
                 runtime.Send(
-                    new IEventHandle(theRequest.Sender, theRequest.ActorId, result.release(), 0, theRequest.Cookie));
+                    IEventHandle::New(theRequest.Sender, theRequest.ActorId, result.release(), 0, theRequest.Cookie));
 
                 // Receive GetResult
                 auto getResult = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(handle);
@@ -1289,7 +1412,7 @@ Y_UNIT_TEST(TestGivenBlock42PutWhenPartialGetThenSingleDiskRequestOk) {
                     result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(request.MsgId);
                     result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(request.SequenceId);
                     result->Record.SetCookie(request.RecordCookie);
-                    runtime.Send(new IEventHandle(
+                    runtime.Send(IEventHandle::New(
                         request.Sender, request.ActorId, result.release(), 0, request.Cookie));
                 }
 
@@ -1311,7 +1434,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
     for (ui64 i = 0; i < data.size(); ++i) {
         *const_cast<char *>(data.data() + i) = (char)(i / 1024);
     }
-    TLogoBlobID logoblobid(1, 2, 3, 4, (ui32)data.size(), 5);
+    TLogoBlobID logoblobid(1, 2, 3, 0, (ui32)data.size(), 5);
     TVector<TVector<TVDiskState>> blobSubgroups;
     blobSubgroups.resize(1);
     PrepareBlobSubgroup(logoblobid, data, blobSubgroups[0], runtime, type);
@@ -1320,8 +1443,8 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
     const ui64 tabletId = 1;
     const ui32 minGeneration = 0;
     // Send Discover
-    runtime.Send(new IEventHandle(
-        proxy, sender, new TEvBlobStorage::TEvDiscover(tabletId, minGeneration, true, false, TInstant::Max(), 0, true)));
+    runtime.Send(IEventHandle::New(
+        proxy, sender, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, minGeneration, true, false, TInstant::Max(), 0, true)));
 
     // Receive VGet
     TMap<TActorId, TGetRequest> lastRequest;
@@ -1356,7 +1479,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->AddResult(NKikimrProto::OK, logoblobid, 0, 0u, &query.QueryCookie, &ingressRaw);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
-        runtime.Send(new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+        runtime.Send(IEventHandle::New(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
 
     for (auto iter = lastRequest.begin(); iter != lastRequest.end(); ++iter) {
@@ -1372,7 +1495,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
         runtime.Send(
-            new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+            IEventHandle::New(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
 
     lastRequest.clear();
@@ -1403,7 +1526,7 @@ Y_UNIT_TEST(TestGivenBlock42Put6PartsOnOneVDiskWhenDiscoverThenRecoverFirst) {
         result->Record.MutableMsgQoS()->MutableMsgId()->SetMsgId(req.MsgId);
         result->Record.MutableMsgQoS()->MutableMsgId()->SetSequenceId(req.SequenceId);
         runtime.Send(
-            new IEventHandle(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
+            IEventHandle::New(req.Sender, req.ActorId, result.release(), 0, req.Cookie));
     }
     */
 
@@ -1438,11 +1561,11 @@ Y_UNIT_TEST(TestBlock42CheckLwtrack) {
     TVector<TVDiskState> subgroup;
     PrepareBlobSubgroup(logoblobid, data, subgroup, runtime, type);
 
-    auto ev = new TEvBlobStorage::TEvGet(logoblobid, 0, 0, TInstant::Max(),
+    auto ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(logoblobid, 0, 0, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::FastRead);
     ev->Orbit = std::move(orbit);
 
-    runtime.Send(new IEventHandle(proxy, sender, ev));
+    runtime.Send(IEventHandle::New(proxy, sender, ev));
     for (ui32 i = 0; i < 6; ++i) {
         TAutoPtr<IEventHandle> handle;
         auto vget = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(handle);

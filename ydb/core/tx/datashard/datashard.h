@@ -410,8 +410,8 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
-        EvDatabaseFreeze,
-        EvDatabaseFreezeResult,
+        EvDatabaseFreeze_DEPRECATED,
+        EvDatabaseFreezeResult_DEPRECATED,
 
         EvDeltaKMeansRequest,
         EvDeltaKMeansResponse,
@@ -419,16 +419,13 @@ namespace TEvDataShard {
         EvPublishChecksumResult,
         EvPublishChecksumResultResponse,
 
+        EvGetLockChangeRecords,
+        EvLockChangeRecords,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
-    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
-        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
-
-    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
-        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
-
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {
         TEvGetShardState()
@@ -563,6 +560,22 @@ namespace TEvDataShard {
             : TEvProposeTransaction(txKind, source, txId, txBody, flags)
         {
             Y_ENSURE(txKind == NKikimrTxDataShard::TX_KIND_SCHEME);
+            Record.SetSchemeShardId(ssId);
+            Record.MutableProcessingParams()->CopyFrom(processingParams);
+        }
+
+        // Same envelope without a TxBody: for callers that compose the body
+        // separately (e.g. staged pipe-message fragments appending serialized
+        // pieces after the envelope).
+        TEvProposeTransaction(NKikimrTxDataShard::ETransactionKind txKind, ui64 ssId, const TActorId& source, ui64 txId,
+            const NKikimrSubDomains::TProcessingParams &processingParams, ui32 flags = NDataShard::TTxFlags::Default)
+        {
+            Y_ENSURE(txKind == NKikimrTxDataShard::TX_KIND_SCHEME);
+            Record.SetTxKind(txKind);
+            ActorIdToProto(source, Record.MutableSourceDeprecated());
+            Record.SetTxId(txId);
+            Record.SetExecLevel(0);
+            Record.SetFlags(flags);
             Record.SetSchemeShardId(ssId);
             Record.MutableProcessingParams()->CopyFrom(processingParams);
         }
@@ -2074,6 +2087,12 @@ namespace TEvDataShard {
             }
         }
     };
+
+    struct TEvGetLockChangeRecords : TEventPB<TEvGetLockChangeRecords,
+        NKikimrTxDataShard::TEvGetLockChangeRecords, EvGetLockChangeRecords> {};
+
+    struct TEvLockChangeRecords : TEventPB<TEvLockChangeRecords,
+        NKikimrTxDataShard::TEvLockChangeRecords, EvLockChangeRecords> {};
 
     struct TEvGetReplicationSourceOffsets
         : public TEventPB<TEvGetReplicationSourceOffsets,

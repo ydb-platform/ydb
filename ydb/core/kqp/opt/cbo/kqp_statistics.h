@@ -103,8 +103,37 @@ private:
 
 struct TOptimizerStatistics {
     struct TKeyColumns : public TSimpleRefCount<TKeyColumns> {
+        // An inner join can give a key component another name. Keep the
+        // original key intact for consumers that need the storage columns.
+        struct TEquivalent {
+            size_t Index;
+            TString RelName;
+            TString AttributeName;
+            bool OtherRelation; // Unqualified column IDs can still match by name.
+
+            bool Matches(size_t index, const TJoinColumn& column) const {
+                return Index == index && RelName == column.RelName && AttributeName == column.AttributeName;
+            }
+        };
+
         TVector<TString> Data;
+        TVector<TEquivalent> Equivalents;
         explicit TKeyColumns(TVector<TString> data) : Data(std::move(data)) {}
+
+        bool Matches(size_t index, const TJoinColumn& column) const {
+            // After PS.supp = S.id, S.id can stand for PS.supp, but S.part
+            // cannot stand for PS.part just because their names coincide.
+            bool byName = Data[index] == column.AttributeName;
+            for (const auto& eq : Equivalents) {
+                if (eq.Matches(index, column)) {
+                    return true;
+                }
+                if (eq.RelName == column.RelName && (eq.OtherRelation || eq.AttributeName == column.AttributeName)) {
+                    byName = false;
+                }
+            }
+            return byName;
+        }
 
         TVector<TJoinColumn> ToJoinColumns(const TString& alias) {
             TVector<TJoinColumn> columns;

@@ -5,6 +5,7 @@
 import allure
 import json
 import re
+import subprocess
 import time
 import logging
 import ydb
@@ -204,7 +205,18 @@ def wait_column_compaction(tables, execute_query, *, timeout=None, interval=1, s
         remaining = None if deadline is None else deadline - poll_started
         if remaining is not None and remaining <= 0:
             raise TimeoutError(f'Compaction timed out for {", ".join(pending_tables)}')
-        rows = {row['table_path']: row for row in execute_query(query, remaining)}
+        try:
+            rows = {row['table_path']: row for row in execute_query(query, remaining)}
+        except subprocess.TimeoutExpired:
+            if deadline is None:
+                raise
+            # A missed poll cannot confirm stability for any table in the batch.
+            stable_since.clear()
+            pending_tables = tables
+            logging.warning('Compaction statistics poll timed out for %s', ', '.join(tables))
+            next_poll = min(deadline, poll_started + interval)
+            time.sleep(max(0, next_poll - time.monotonic()))
+            continue
         now = time.monotonic()
         pending_tables = []
         next_poll = now + interval

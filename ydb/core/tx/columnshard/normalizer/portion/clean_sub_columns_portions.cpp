@@ -21,7 +21,6 @@ public:
     }
 
     bool ApplyOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TNormalizationController& normController) const override {
-        NOlap::TBlobManagerDb blobManagerDb(txc.DB);
         TDbWrapper db(txc.DB, nullptr);
         for (auto&& portionInfo : SubColumnsPortions) {
             auto copy = portionInfo.GetPortionInfo().MakeCopy();
@@ -54,20 +53,12 @@ public:
     }
 };
 
-bool TCleanSubColumnsPortionsNormalizer::CheckPortion(
-    const NColumnShard::TTablesManager& /*tablesManager*/, const TPortionDataAccessor& /*portionInfo*/) const {
-    return false;
-}
-
 INormalizerTask::TPtr TCleanSubColumnsPortionsNormalizer::BuildTask(
     std::vector<TPortionDataAccessor>&& portions, std::shared_ptr<THashMap<ui64, ISnapshotSchema::TPtr>> schemas) const {
     std::vector<TPortionDataAccessor> subColumnsPortions;
     YDB_LOG_VERIFY(schemas);
 
     for (auto&& portion : portions) {
-        if (portion.GetPortionInfo().HasRemoveSnapshot()) {
-            continue;
-        }
         auto it = schemas->find(portion.GetPortionInfo().GetPortionId());
         YDB_LOG_VERIFY(it != schemas->end());
         const auto& indexInfo = it->second->GetIndexInfo();
@@ -87,10 +78,6 @@ INormalizerTask::TPtr TCleanSubColumnsPortionsNormalizer::BuildTask(
         {"normalizer", "TCleanSubColumnsPortionsNormalizer"},
         {"allPortions", portions.size()});
     return std::make_shared<TTrivialNormalizerTask>(taskResult);
-}
-
-TConclusion<bool> TCleanSubColumnsPortionsNormalizer::DoInitImpl(const TNormalizationController&, NTabletFlatExecutor::TTransactionContext&) {
-    return true;
 }
 
 }   // namespace NKikimr::NOlap::NNormalizer::NCleanSubColumnsPortions

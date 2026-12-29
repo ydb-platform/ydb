@@ -24,6 +24,12 @@ enum ESimpleCounters {
     COUNTER_TABLE_CHECKSUM_MISMATCH = 13 [(CounterOpts) = {Name: "TableChecksumMismatch"}];
     COUNTER_TABLE_CHECKSUM_IN_PROGRESS = 14 [(CounterOpts) = {Name: "TableChecksumInProgress"}];
     COUNTER_TABLE_CHECKSUM_OK = 15 [(CounterOpts) = {Name: "TableChecksumOk"}];
+    // Targets of schema-sync replications whose destination or source stream is in error.
+    COUNTER_SCHEMA_SYNC_FAILED_TARGETS = 16 [(CounterOpts) = {Name: "SchemaSyncFailedTargets"}];
+    // Source paths in scope that are not replicated (indexes and other kinds).
+    COUNTER_SCHEMA_SYNC_NOT_REPLICATED_OBJECTS = 17 [(CounterOpts) = {Name: "SchemaSyncNotReplicatedObjects"}];
+    COUNTER_SCHEMA_SYNC_BLOCKED_OBJECTS = 18 [(CounterOpts) = {Name: "SchemaSyncBlockedObjects"}];
+    COUNTER_SCHEMA_SYNC_PENDING_OBJECTS = 19 [(CounterOpts) = {Name: "SchemaSyncPendingObjects"}];
 }
 
 enum ECumulativeCounters {
@@ -34,6 +40,7 @@ enum ECumulativeCounters {
     COUNTER_TX_IDS_EXHAUSTED = 4 [(CounterOpts) = {Name: "TxIdsExhausted"}];
     COUNTER_ERROR_COMMITTING_CHANGES = 5 [(CounterOpts) = {Name: "ErrorCommittingChanges"}];
     COUNTER_TABLE_CHECKSUM_FAILURES = 6 [(CounterOpts) = {Name: "TableChecksumFailures"}];
+    COUNTER_SCHEMA_SYNC_ROUND_FAILURES = 7 [(CounterOpts) = {Name: "SchemaSyncRoundFailures"}];
 }
 
 enum EPercentileCounters {

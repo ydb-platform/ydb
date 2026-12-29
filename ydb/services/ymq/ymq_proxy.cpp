@@ -147,7 +147,7 @@ namespace NKikimr::NYmq::V1 {
                 request->MutableCredentials()->SetOAuthToken(SecurityToken);
             }
 
-            auto actor = NSQS::CreateProxyActionActor(sqsRequest, CreateReplyCallback(), true);
+            auto actor = NSQS::CreateActionActor(sqsRequest, CreateReplyCallback());
             ctx.RegisterWithSameMailbox(actor);
 
             TBase::Die(ctx);

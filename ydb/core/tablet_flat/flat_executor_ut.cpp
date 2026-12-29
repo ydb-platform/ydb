@@ -51,7 +51,7 @@ namespace NTabletFlatExecutor {
 
             void Complete(const TActorContext &ctx) override
             {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
             TIntrusiveConstPtr<TCompactionPolicy> Policy;
@@ -86,7 +86,7 @@ namespace NTabletFlatExecutor {
 
                     ctx.Send(ctx.SelfID, new NFake::TEvExecute{ next });
                 } else {
-                    ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                 }
             }
 
@@ -121,7 +121,7 @@ namespace NTabletFlatExecutor {
 
                     ctx.Send(ctx.SelfID, new NFake::TEvExecute{ next });
                 } else {
-                    ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                 }
             }
 
@@ -235,7 +235,7 @@ namespace NTabletFlatExecutor {
 
             void Complete(const TActorContext &ctx) override
             {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
         private:
@@ -295,7 +295,7 @@ private:
         ctx.RegisterWithSameMailbox(this);
 
         if (Postponed) {
-            ctx.Send(Tablet, new NFake::TEvReturn);
+            ctx.Send(Tablet, NActors::NewEvent<NFake::TEvReturn>());
             return { EScan::Sleep, { } };
         } else {
             return { EScan::Feed, { } };
@@ -455,15 +455,15 @@ private:
     TActorId Sender;
 
     void SnapshotComplete(TIntrusivePtr<TTableSnapshotContext> snapContext, const TActorContext&) override {
-        Send(Sender, new TEvTestFlatTablet::TEvSnapshotComplete(std::move(snapContext)));
+        Send(Sender, NActors::NewEvent<TEvTestFlatTablet::TEvSnapshotComplete>(std::move(snapContext)));
     }
 
     void CompactionComplete(ui32 table, const TActorContext&) override {
-        Send(Sender, new NFake::TEvCompacted(table));
+        Send(Sender, NActors::NewEvent<NFake::TEvCompacted>(table));
     }
 
     void VacuumComplete(ui64 vacuumComplete, const TActorContext&) override {
-        Send(Sender, new NFake::TEvDataCleaned(vacuumComplete));
+        Send(Sender, NActors::NewEvent<NFake::TEvDataCleaned>(vacuumComplete));
     }
 
     void ScanComplete(NTable::EStatus, TAutoPtr<IDestructable>, ui64 cookie, const TActorContext&) override
@@ -473,18 +473,18 @@ private:
             return;
         }
         UNIT_ASSERT_VALUES_EQUAL(cookie, ScanCookie);
-        Send(Sender, new TEvTestFlatTablet::TEvScanFinished);
+        Send(Sender, NActors::NewEvent<TEvTestFlatTablet::TEvScanFinished>());
     }
 
     void Handle(TEvTestFlatTablet::TEvMakeScanSnapshot::TPtr&) {
         SnapshotId = Executor()->MakeScanSnapshot(TRowsModel::TableId);
         UNIT_ASSERT(SnapshotId);
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvTestFlatTablet::TEvCancelScan::TPtr &/*ev*/, const TActorContext &ctx) {
         Executor()->CancelScan(TRowsModel::TableId, ScanTaskId);
-        ctx.Send(Sender, new TEvents::TEvWakeup);
+        ctx.Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvTestFlatTablet::TEvQueueScan::TPtr &ev) {
@@ -510,7 +510,7 @@ private:
     }
 
     void Handle(TEvTestFlatTablet::TEvStartQueuedScan::TPtr &/*ev*/, const TActorContext &ctx) {
-        ctx.Send(Scan->SelfId(), new TEvents::TEvWakeup);
+        ctx.Send(Scan->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(NFake::TEvExecute::TPtr &ev, const TActorContext &ctx) {
@@ -531,17 +531,17 @@ private:
         } else {
             Executor()->CompactTable(ev->Get()->Table);
         }
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(NFake::TEvReturn::TPtr&, const TActorContext&) {
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvPoison::TPtr &, const TActorContext &ctx) {
         Become(&TThis::StateBroken);
         Executor()->DetachTablet(), Detach(ctx); /* see TDummy tablet */
-        ctx.Send(Sender, new TEvents::TEvGone);
+        ctx.Send(Sender, NActors::NewEvent<TEvents::TEvGone>());
     }
 
     void DefaultSignalTabletActive(const TActorContext&) override {
@@ -551,7 +551,7 @@ private:
     void OnActivateExecutor(const TActorContext&) override {
         Become(&TThis::StateWork);
         SignalTabletActive(SelfId());
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void OnDetach(const TActorContext &ctx) override {
@@ -778,7 +778,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ExecutorTxLimit) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(Owner, new NFake::TEvResult);
+            ctx.Send(Owner, NActors::NewEvent<NFake::TEvResult>());
         }
 
         const TActorId Owner;
@@ -794,7 +794,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ExecutorTxLimit) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(Owner, new NFake::TEvResult);
+            ctx.Send(Owner, NActors::NewEvent<NFake::TEvResult>());
         }
 
         const TActorId Owner;
@@ -856,7 +856,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Reschedule) {
 
         void Complete(const TActorContext& ctx) override {
             Y_ENSURE(Done);
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -1380,7 +1380,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -1395,7 +1395,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -1496,7 +1496,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
             if (ReqNo)
                 UNIT_ASSERT(!Requests[ReqNo - 1].OutOfMemoryResult);
             if (ReqNo == Requests.size())
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             else
                 ctx.Send(ctx.SelfID, new NFake::TEvExecute{ new TTxRequestMemory(Requests, ReqNo, std::move(Token), Cfg) });
         }
@@ -1506,7 +1506,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
             UNIT_ASSERT(ReqNo);
             UNIT_ASSERT(Requests[ReqNo - 1].OutOfMemoryResult);
 
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
         void ReleaseTxData(TTxMemoryProvider &provider, const TActorContext &/*ctx*/) override {
@@ -2028,7 +2028,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ColumnGroups) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -2093,7 +2093,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CachePressure) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2121,7 +2121,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CachePressure) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2172,7 +2172,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CompressedSelectRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2201,7 +2201,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CompressedSelectRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2274,7 +2274,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2334,7 +2334,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2377,7 +2377,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2435,7 +2435,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2457,7 +2457,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2483,7 +2483,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -2505,7 +2505,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -2679,7 +2679,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -2710,7 +2710,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -2744,7 +2744,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -2792,7 +2792,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
             }
 
             void Complete(const TActorContext& ctx) override {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
             const ui32 Versions;
@@ -2888,7 +2888,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
             }
 
             void Complete(const TActorContext& ctx) override {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
             const ui32 Shared;
@@ -3105,7 +3105,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3163,7 +3163,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3202,7 +3202,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3296,7 +3296,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3335,7 +3335,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3412,7 +3412,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
 
             void Complete(const TActorContext &ctx) override
             {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
         private:
@@ -3463,7 +3463,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3584,7 +3584,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3597,7 +3597,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             Step = txc.Step;
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -3700,7 +3700,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             Step = txc.Step;
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -3728,7 +3728,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             NTable::TUpdateOp ops{ TRowsModel::ColumnValueId, NTable::ECellOp::Set, val };
 
             txc.DB.Update(TRowsModel::TableId, NTable::ERowOp::Upsert, { key }, { ops });
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -3776,7 +3776,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -3788,7 +3788,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
                 return true;
             }
             void Complete(const TActorContext& ctx) override {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
         };
 
@@ -3801,13 +3801,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(new NFake::TEvExecute{new TTxWriteRow(1, step)});
         env.SendSync(new NFake::TEvCall{[&](auto* executor, const auto& ctx) {
             checkpoint = executor->CreateFollowerSnapshotCheckpoint();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }});
         UNIT_ASSERT_GE(checkpoint, step);
         env.SendSync(new NFake::TEvExecute{new TTxWriteRow(2, step)});
         env.SendSync(new NFake::TEvCall{[&](auto* executor, const auto& ctx) {
             nextCheckpoint = executor->CreateFollowerSnapshotCheckpoint();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }});
         UNIT_ASSERT_GT(nextCheckpoint, checkpoint);
     }
@@ -3879,7 +3879,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(rows.MakeScheme(std::move(policy)));
         UNIT_ASSERT(leaderSys && followerSys);
 
-        env->Send(new IEventHandle(leaderSys, env.Edge, new TEvTablet::TEvFollowerListRefresh({followerSys})));
+        env->Send(IEventHandle::Create(leaderSys, env.Edge, NActors::NewEvent<TEvTablet::TEvFollowerListRefresh>(TVector<TActorId>{followerSys})));
         env->SimulateSleep(TDuration::MilliSeconds(100));
 
         // the next update for the follower is answered as if the follower is gone
@@ -3927,7 +3927,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         TActorId leaderActor;
         env.SendSync(new NFake::TEvCall{[&](auto*, const auto& ctx) {
             leaderActor = ctx.SelfID;
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }});
         ui32 appliedOnLeader = 0;
         auto applied = env->AddObserver<TEvTablet::TEvFollowerGcApplied>([&](auto& ev) {
@@ -3938,7 +3938,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         TBlockEvents<TEvTablet::TEvFGcAck> delayedFollowerGc(env.Env);
         env.SendSync(new NFake::TEvCall{[](auto* executor, const auto& ctx) {
             executor->StartVacuum(234ull);
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }});
         env->WaitFor("follower GC acknowledgement", [&] { return !delayedFollowerGc.empty(); });
         UNIT_ASSERT_C(!env.GrabEdgeEvent<NFake::TEvDataCleaned>(TDuration::Seconds(1)),
@@ -4030,7 +4030,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             if (Debug) {
                 Cerr << "See follower detach, waking up" << Endl;
             }
-            ctx.Send(new IEventHandle(Edge, Edge, new TEvents::TEvWakeup()), 0, true);
+            ctx.Send(IEventHandle::Create(Edge, Edge, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
             Detached = true;
         }
 
@@ -4156,7 +4156,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4174,7 +4174,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -4190,7 +4190,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             txc.Env.LoanTable(TRowsModel::TableId, SnapBody);
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -4234,7 +4234,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
                 new TEmptyScan(),
                 /* cookie */ 12345,
                 TScanOptions().DisableResourceBroker());
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -4416,18 +4416,33 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             followerSysActor = ev->Sender;
             Cerr << "... observed TEvTablet::TEvFBoot" << Endl;
         });
-        TBlockEvents<NSharedCache::TEvRequest> blockedFollowerRequests(env.Env);
+        TBlockEvents<NSharedCache::TEvResult> blockedFollowerReplies(env.Env, [](const auto& ev) {
+            return ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::BootLogic)
+                && !ev->Get()->SharedCollections.empty();
+        });
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
             return new TTestFlatTablet(env.Edge, tablet, info);
         }, /* followerId */ 1);
-        env->WaitFor("follower shared cache requests", [&]{ return blockedFollowerRequests.size() > 0; });
+        env->WaitFor("follower metadata registration", [&] {
+            return !blockedFollowerReplies.empty();
+        });
+        const auto followerExecutor = blockedFollowerReplies.front()->GetRecipientRewrite();
+        const auto registeredMetadata = blockedFollowerReplies.front()->Get()->PageCollection->Label();
+        const auto abandonedAttempt = blockedFollowerReplies.front()->Get()->Cookie;
+        bool retiredMetadata = false;
+        auto metadataCleanup = env->AddObserver<NSharedCache::TEvDetach>([&](const auto& ev) {
+            if (ev->Sender == followerExecutor && ev->Get()->PageCollectionId == registeredMetadata) {
+                retiredMetadata = true;
+            }
+        });
 
         Cerr << "... stopping leader" << Endl;
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.WaitForGone();
 
-        blockedFollowerRequests.Stop();
-        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env);
+        TBlockEvents<NSharedCache::TEvRequest> blockedLeaderRequests(env.Env, [&](const auto& ev) {
+            return ev->Sender == followerExecutor;
+        });
 
         TActorId leaderSysActor;
         auto leaderBootObserver = env->AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
@@ -4438,19 +4453,28 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         {
             NFake::TStarter starter;
             auto* info = starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount);
-            auto* promote = new TEvTablet::TEvPromoteToLeader(0, info);
-            env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
+            auto* promote = NActors::NewEvent<TEvTablet::TEvPromoteToLeader>(0, info);
+            env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
         }
         env->WaitFor("promoted shared cache requests", [&]{ return blockedLeaderRequests.size() > 0; });
+        UNIT_ASSERT(retiredMetadata);
+        UNIT_ASSERT_VALUES_EQUAL(GetSharedPageCounters(env)->PageCollectionOwners->Val(), 0);
+
+        // Dispatch the abandoned reply while the replacement boot is still waiting for its own request
+        Cerr << "... unblocking earlier replies" << Endl;
+        TWaitForFirstEvent<NSharedCache::TEvResult> staleReply(*env, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == followerExecutor
+                && ev->Get()->Cookie == abandonedAttempt
+                && !ev->Get()->SharedCollections.empty();
+        });
+        blockedFollowerReplies.Stop().Unblock();
+        staleReply.Wait(TDuration::Seconds(5));
 
         Cerr << "... unblocking promoted requests" << Endl;
         blockedLeaderRequests.Stop().Unblock();
-        env->SimulateSleep(TDuration::MilliSeconds(10));
-
-        // Simulate reordering replies by reordering requests
-        Cerr << "... unblocking earlier requests" << Endl;
-        blockedFollowerRequests.Unblock();
-        env->SimulateSleep(TDuration::MilliSeconds(10));
+        env.WaitForWakeUp();
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
+        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
     }
 
 }
@@ -4478,7 +4502,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4534,7 +4558,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
                 executor->Execute(new TTxWrite8MB(key), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         } });
 
         UNIT_ASSERT_C(rejectProbability >= 1.0f, "unexpected reject probability: " << rejectProbability);
@@ -4564,7 +4588,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
                 executor->Execute(new TTxWrite8MB(key, TRowsModel::TableId, &allocatedSize), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         } });
 
         UNIT_ASSERT_C(allocatedSize > lowWatermark && allocatedSize < highWatermark,
@@ -4597,7 +4621,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
                 executor->Execute(new TTxWrite8MB(key, TRowsModel::TableId, &allocatedSize), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         } });
 
         UNIT_ASSERT_C(allocatedSize >= targetSize && allocatedSize < lowWatermark,
@@ -4625,7 +4649,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
                 executor->Execute(new TTxWrite8MB(key, ui32(200 + key)), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         } });
 
         UNIT_ASSERT_C(rejectProbability <= 0.0f,
@@ -4642,7 +4666,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4655,7 +4679,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4673,7 +4697,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -4705,7 +4729,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
         TIntrusiveConstPtr<TCompactionPolicy> Policy;
@@ -4722,7 +4746,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -4739,7 +4763,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4751,9 +4775,137 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
+
+    TActorId BootMoveDataBorrower(TMyEnvBase& env, TString& snapBody) {
+        struct TDestinationStarter : NFake::TStarter {
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = TStarter::MakeTabletInfo(tablet, channels);
+                // The lender uses group 1. The borrower writes channel 1 to group 3.
+                info->Channels[1].History.back().GroupID = 3;
+                return info;
+            }
+        } destination;
+
+        TRowsModel rows;
+        auto fire = [&](NFake::TStarter* starter) {
+            env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TTestFlatTablet(env.Edge, tablet, info);
+            }, 0, starter);
+            return env.GrabEdgeEvent<TEvents::TEvWakeup>()->Sender;
+        };
+
+        fire(nullptr);
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(rows.MakeRows(1));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{new TTxMakeSnapshot});
+        auto snapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
+        env.SendSync(new NFake::TEvExecute{new TTxBorrowSnapshot(snapBody, snapshot->Get()->SnapContext, env.Tablet + 1)});
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+
+        ++env.Tablet;
+        return fire(&destination);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataAfterLoan) {
+        TMyEnvBase env;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        env.SendSync(new NFake::TEvExecute{new TTxInitColdSchema(new TCompactionPolicy)});
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+        env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env.SendSync(new NFake::TEvExecute{new TTxCheckOnlyColdParts});
+        const auto second = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, second, new TEvTablet::TEvMoveData({1})));
+        env.SendEv(tablet, new NFake::TEvExecute{new TTxDummy});
+        env.WaitForWakeUp();
+        gcAck.Stop().Unblock();
+
+        for (const auto subscriber : {env.Edge, second}) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(subscriber);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        }
+        env.SendSync(new NFake::TEvExecute{new TTxCheckNoColdParts});
+    }
+
+    void CheckMoveDataDuringHotLoanLoad(bool repeat) {
+        TMyEnvBase env;
+        const ui64 lender = env.Tablet;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        TRowsModel rows;
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(new NFake::TEvExecute{[](auto* executor, const auto& ctx) {
+            executor->SetPreloadTablesData({TRowsModel::TableId});
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        if (repeat) {
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+            env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+        }
+        TBlockEvents<NSharedCache::TEvRequest> cacheRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->PageCollection->Label().TabletID() == lender;
+        });
+        TBlockEvents<TEvBlobStorage::TEvGet> blobRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->QuerySize && ev->Get()->Queries[0].Id.TabletID() == lender;
+        });
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env->WaitFor("committed loan is still loading", [&] { return !cacheRead.empty() || !blobRead.empty(); });
+
+        const auto requester = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, requester, new TEvTablet::TEvMoveData({1})));
+        // A direct callback runs even while database transactions wait for the switch.
+        env.SendEv(tablet, new NFake::TEvExecute{[](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+        env.WaitForWakeUp();
+        if (!repeat) {
+            // Allow a prematurely scheduled compaction to run on the empty table.
+            env->SimulateSleep(TDuration::MilliSeconds(10));
+        }
+        cacheRead.Stop().Unblock();
+        blobRead.Stop().Unblock();
+        if (repeat) {
+            env.SendSync(new NFake::TEvExecute{new TTxDummy});
+            env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+                UNIT_ASSERT(executor->HasBorrowed(TRowsModel::TableId, env.Tablet));
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }});
+        }
+        gcAck.Stop().Unblock();
+
+        auto checkSuccess = [&](const TActorId& recipient) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(recipient);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        };
+        if (repeat) {
+            checkSuccess(env.Edge);
+        }
+        checkSuccess(requester);
+        env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+            UNIT_ASSERT_C(!executor->HasBorrowed(TRowsModel::TableId, env.Tablet),
+                "MoveData completed with a lender-owned part still in group 1");
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+    }
+
+    Y_UNIT_TEST(MoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(false);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(true);
+    }
 
     Y_UNIT_TEST(ColdBorrowScan) {
         TMyEnvBase env;
@@ -4819,8 +4971,90 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
 
         // We must see all 100 rows
         Cerr << "...starting scan" << Endl;
-        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
-        env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+        for (bool cancel : { true, false }) {
+            WakeupSharedCache(env);
+            const auto counters = GetSharedPageCounters(env);
+            const auto ownersBefore = counters->Owners->Val();
+            THashMap<TActorId, THashSet<TLogoBlobID>> metadataRequests;
+            THashSet<TLogoBlobID> ownershipRequests;
+            THashSet<TActorId> unregistered;
+            TActorId driver;
+            auto observeMetadata = env->AddObserver<NSharedCache::TEvRequest>([&](const auto& event) {
+                for (const auto& collection : event->Get()->MetadataCollections) {
+                    const auto& id = collection->Label();
+                    if (event->Sender == driver) {
+                        ownershipRequests.insert(id);
+                    } else {
+                        metadataRequests[event->Sender].insert(id);
+                    }
+                }
+            });
+            auto observeUnregister = env->AddObserver<NSharedCache::TEvUnregister>([&](const auto& event) {
+                if (!cancel) {
+                    if (const auto* collections = metadataRequests.FindPtr(event->Sender)) {
+                        for (const auto& id : *collections) {
+                            UNIT_ASSERT_C(ownershipRequests.contains(id),
+                                "Cold loader released " << id << " before scan ownership was registered");
+                        }
+                    }
+                }
+                unregistered.insert(event->Sender);
+            });
+            TBlockEvents<IEventHandle> completions(*env, [&](const auto& event) {
+                return metadataRequests.contains(event->Sender) &&
+                       event->GetTypeRewrite() >= EventSpaceBegin(TKikimrEvents::ES_PRIVATE) &&
+                       event->GetTypeRewrite() < EventSpaceEnd(TKikimrEvents::ES_PRIVATE);
+            });
+            TBlockEvents<NSharedCache::TEvResult> metadataReplies(*env, [&](const auto& event) {
+                return !event->Get()->SharedCollections.empty()
+                    && metadataRequests.contains(event->GetRecipientRewrite());
+            });
+            const auto sendCacheUpdate = [&](const TActorId& loader) {
+                TWaitForFirstEvent<NSharedCache::TEvUpdated> updated(*env, [&](const auto& event) {
+                    return event->GetRecipientRewrite() == loader;
+                });
+                env->Send(loader, env.Edge, new NSharedCache::TEvUpdated(), 0, true);
+                updated.Wait(TDuration::Seconds(5));
+            };
+
+            const auto expectedStatus = cancel ? NTable::EStatus::Term : NTable::EStatus::Done;
+            env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows(), false, false, expectedStatus));
+            env->WaitFor("cold loader awaiting a metadata reply", [&] {
+                return !metadataReplies.empty();
+            }, TDuration::Seconds(5));
+            sendCacheUpdate(metadataReplies.front()->GetRecipientRewrite());
+            metadataReplies.Stop().Unblock();
+            env->WaitFor("cold part completion awaiting scan ownership", [&] {
+                return !completions.empty();
+            }, TDuration::Seconds(5));
+            const auto loader = completions.front()->Sender;
+            driver = completions.front()->GetRecipientRewrite();
+            env->SimulateSleep(TDuration::MilliSeconds(1));
+            UNIT_ASSERT(!unregistered.contains(loader));
+
+            // The loader remains a cache owner while its parent has not accepted the part
+            sendCacheUpdate(loader);
+
+            if (cancel) {
+                env.SendSync(new TEvTestFlatTablet::TEvCancelScan());
+            } else {
+                completions.Stop().Unblock();
+                env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
+            }
+            env->WaitFor("cold loader and scan ownership released", [&] {
+                return unregistered.contains(driver) && AllOf(metadataRequests, [&](const auto& item) {
+                    return unregistered.contains(item.first);
+                });
+            }, TDuration::Seconds(5));
+
+            if (cancel) {
+                // A late completion must not register ownership for an already cancelled scan
+                completions.Stop().Unblock();
+                WakeupSharedCache(env);
+                UNIT_ASSERT(ownershipRequests.empty());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(counters->Owners->Val(), ownersBefore);
+        }
 
         for (ui32 attempt = 1; attempt <= 3; ++attempt) {
             // Restart tablet, so cold tables are loaded at boot time
@@ -4924,7 +5158,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
         const TIntrusiveConstPtr<TCompactionPolicy> Policy;
@@ -4938,7 +5172,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -4953,7 +5187,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             txc.DB.CommitTx(TableId, TxId, RowVersion);
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -4973,7 +5207,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             Result = txc.DB.HasTxData(TableId, TxId);
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -5007,7 +5241,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             } else {
                 txc.DB.UpdateTx(TableId, NTable::ERowOp::Upsert, { key }, { ops }, TxId, SavepointSeqNum);
             }
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -5060,7 +5294,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -5112,7 +5346,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -5181,7 +5415,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -5194,7 +5428,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -5212,7 +5446,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -5232,7 +5466,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -6182,7 +6416,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTxAndBlobs) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
         const TIntrusiveConstPtr<TCompactionPolicy> Policy;
@@ -6197,7 +6431,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTxAndBlobs) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -6224,7 +6458,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTxAndBlobs) {
                 txc.DB.UpdateTx(TableId, NTable::ERowOp::Upsert, { key }, { ops }, txId);
             }
 
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -6252,7 +6486,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTxAndBlobs) {
                 txc.DB.CommitTx(TableId, txId, rowVersion);
             }
 
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             return true;
         }
 
@@ -6337,7 +6571,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SnapshotWithCommits) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -6355,7 +6589,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SnapshotWithCommits) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -6391,7 +6625,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SnapshotWithCommits) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -6479,7 +6713,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -6520,7 +6754,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -7208,7 +7442,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -7230,7 +7464,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -7248,7 +7482,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -7280,7 +7514,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -7985,6 +8219,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         env->SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT(followerExecutor);
 
+        for (const auto& [collectionId, seeds] : originalSeeds) {
+            for (const auto& seed : seeds) {
+                const auto& peer = collectionId == seed.DataCollectionId ? seed.IndexCollectionId
+                                                                         : seed.DataCollectionId;
+                const auto& peerSeeds = originalSeeds.at(peer);
+                UNIT_ASSERT(std::find(peerSeeds.begin(), peerSeeds.end(), seed) != peerSeeds.end());
+            }
+        }
+
         THashMap<TLogoBlobID, THashSet<NTable::NPage::TPageOffset>> missingPages;
         bool hasIndexPages = false;
         bool hasDataPages = false;
@@ -8004,8 +8247,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         });
         promoted = true;
         NFake::TStarter starter;
-        auto* promote = new TEvTablet::TEvPromoteToLeader(0, starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount));
-        env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, true);
+        auto* promote = NActors::NewEvent<TEvTablet::TEvPromoteToLeader>(0, starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount));
+        env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, true);
         env->WaitFor("promotion boot reads", [&] {
             return !blockedBootReads.empty();
         }, TDuration::Seconds(5));
@@ -8211,7 +8454,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8235,7 +8478,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8327,7 +8570,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8350,7 +8593,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8368,7 +8611,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8903,8 +9146,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         {
             NFake::TStarter starter;
             auto* info = starter.MakeTabletInfo(env.Tablet, env.StorageGroupCount);
-            auto* promote = new TEvTablet::TEvPromoteToLeader(0, info);
-            env->Send(new IEventHandle(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
+            auto* promote = NActors::NewEvent<TEvTablet::TEvPromoteToLeader>(0, info);
+            env->Send(IEventHandle::Create(followerSysActor, followerSysActor, promote), 0, /* viaActorSystem */ true);
         }
 
         Cerr << "... wait secont follower EvAttach" << Endl;
@@ -8949,7 +9192,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -8965,7 +9208,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
         const NSharedCache::ECacheMode CacheMode;
@@ -9391,7 +9634,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -9773,7 +10016,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
             }
 
             void Complete(const TActorContext& ctx) override {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
 
             const ui32 ExpectedRows;
@@ -10071,7 +10314,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
             ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 UNIT_ASSERT_VALUES_EQUAL(third.Executed, 1);
                 UNIT_ASSERT(!x->TryExecuteReadyTransaction());
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }});
         }});
     }
@@ -10108,7 +10351,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                     UNIT_ASSERT_VALUES_EQUAL(fourth.Executed, 0);
                     ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                         UNIT_ASSERT_VALUES_EQUAL(fourth.Executed, 1);
-                        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                        ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                     }});
                 }});
             }});
@@ -10161,7 +10404,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
             }});
             ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                 ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
-                    ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                 }});
             }});
         }});
@@ -10191,7 +10434,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                         Y_ENSURE(tx2.Executed == 1);
                         Y_ENSURE(tx2.Completed == 1);
                         Y_ENSURE(tx2.Destroyed == 1);
-                        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                        ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                     }});
                 }});
             }});
@@ -10225,7 +10468,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                     Y_ENSURE(tx2.Executed == 0);
                     Y_ENSURE(tx2.Destroyed == 1);
                     ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
-                        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                        ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                     }});
                 }});
             }});
@@ -10271,7 +10514,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                         Y_ENSURE(tx1.Executed == 1);
                         Y_ENSURE(tx1.Completed == 0);
                         Y_ENSURE(tx1.Destroyed == 1);
-                        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                        ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                     }});
                 }});
             }});
@@ -10363,7 +10606,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -10403,7 +10646,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -10969,14 +11212,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
             bool commit = Lambda(txc);
             if (commit && !WaitForCommit) {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
             return commit;
         }
 
         void Complete(const TActorContext& ctx) override {
             if (WaitForCommit) {
-                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             }
         }
     };
@@ -11319,7 +11562,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SensitiveColumns) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11338,7 +11581,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SensitiveColumns) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11379,7 +11622,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SensitiveColumns) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11422,7 +11665,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CorruptedBlobs) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11443,7 +11686,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CorruptedBlobs) {
         }
 
         void Complete(const TActorContext &ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11624,7 +11867,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -11647,7 +11890,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
 
         void Complete(const TActorContext &ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 

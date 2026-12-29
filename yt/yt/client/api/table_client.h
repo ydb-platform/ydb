@@ -376,6 +376,9 @@ struct TPartitionTablesOptions
     bool EnableKeyGuarantee = false;
 
     //! Whether to return cookies that can be fed to CreateTablePartitionReader.
+    //! If #EnableCookies is true and both #DataWeightPerPartition and #CompressedDataSizePerPartition are std::nullopt,
+    //! return one cookie per static table row range in input path and range order.
+    //! An omitted range list selects the whole table.
     bool EnableCookies = false;
     //! Whether to include node descriptors in the cookie (effective only when EnableCookies is true).
     //! Increases cookie size but likely reduces read latency with ReadTablePartition.

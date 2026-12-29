@@ -64,8 +64,9 @@ jobs:
               > "$RUNNER_TEMP/changed.txt"
             sdk_root="$(mktemp -d "$RUNNER_TEMP/cpp-sdk-peerdirs.XXXXXX")/sdk"
             mkdir -p "$sdk_root/scripts"
-            cp ydb/public/sdk/cpp/scripts/check_peerdirs.py "$sdk_root/scripts/"
-            cp ydb/public/sdk/cpp/allowed_peerdirs.txt "$sdk_root/"
+            # Read from git: the shared runner checkout may be incomplete.
+            git show "$BASE_SHA:ydb/public/sdk/cpp/scripts/check_peerdirs.py" > "$sdk_root/scripts/check_peerdirs.py"
+            git show "$BASE_SHA:ydb/public/sdk/cpp/allowed_peerdirs.txt" > "$sdk_root/allowed_peerdirs.txt"
             while IFS= read -r -d '' path; do
               rel="${path#ydb/public/sdk/cpp/}"
               case "$rel" in

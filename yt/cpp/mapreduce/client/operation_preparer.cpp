@@ -99,6 +99,11 @@ public:
         Underlying_->NotifyNewAttempt();
     }
 
+    void DiscountLastAttempt() override
+    {
+        Underlying_->DiscountLastAttempt();
+    }
+
     TMaybe<TDuration> OnGenericError(const std::exception& e) override
     {
         UpdateOperationStatus(e.what());

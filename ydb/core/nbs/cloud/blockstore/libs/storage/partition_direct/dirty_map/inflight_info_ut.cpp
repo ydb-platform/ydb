@@ -570,6 +570,48 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
         UNIT_ASSERT_VALUES_EQUAL("[]", eraseNeeded.Print());
     }
 
+    Y_UNIT_TEST(ShouldReachErasedFromWriteWithoutQuorum)
+    {
+        TTestReadyQueue readyQueue;
+        TInflightInfo inflightInfo(
+            &readyQueue,
+            MakeDDisks(),
+            THostMask::MakeEmpty());
+
+        // The quorum was not reached and the client got an error: H0 holds a
+        // copy, H1 and H2 responded with an error.
+        inflightInfo.OnWriteWithoutQuorum(MakeAnsweredHosts(
+            MakePrimaryHosts(),
+            THostMask::MakeOne(THostIndex{0})));
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+
+        // The client got an error, so reads go to DDisk.
+        UNIT_ASSERT_VALUES_EQUAL(true, inflightInfo.ReadMask().OnlyDDisk());
+
+        // Only the host that confirmed the write is erased. H1 and H2
+        // responded with an error, so their copies are left to the barrier.
+        UNIT_ASSERT_VALUES_EQUAL("[H0]", inflightInfo.GetEraseNeeded().Print());
+
+        inflightInfo.RequestErase(THostIndex{0});
+        inflightInfo.ConfirmErase(THostIndex{0});
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferDiscarded,
+            inflightInfo.GetState());
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.CanBeCoveredByRestoreBarrier());
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            TInflightInfo::EState::PBufferErased,
+            inflightInfo.GetState());
+    }
+
     Y_UNIT_TEST(ShouldReturnEraseNeededAfterEraseFailed)
     {
         TTestReadyQueue readyQueue;
@@ -954,7 +996,13 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        // A barrier below the key does not cover the record.
+        UNIT_ASSERT_VALUES_EQUAL(
+            false,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(122)));
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1119,7 +1167,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1154,7 +1204,7 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
         // Host 2 is enabled again before the restore barrier is persisted: its
-        // copy is erased by address after all.
+        // copy is erased by lsn after all.
         inflightInfo.UpdateHosts(
             THostMask::MakeEmpty(),
             THostMask::MakeEmpty(),
@@ -1210,7 +1260,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());
@@ -1442,7 +1494,9 @@ Y_UNIT_TEST_SUITE(TInflightInfoTests)
             true,
             inflightInfo.CanBeCoveredByRestoreBarrier());
 
-        inflightInfo.MarkCoveredByRestoreBarrier();
+        UNIT_ASSERT_VALUES_EQUAL(
+            true,
+            inflightInfo.TryCoverByRestoreBarrier(MakeKey(123)));
         UNIT_ASSERT_VALUES_EQUAL(
             TInflightInfo::EState::PBufferErased,
             inflightInfo.GetState());

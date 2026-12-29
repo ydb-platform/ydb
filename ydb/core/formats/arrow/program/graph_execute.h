@@ -4,6 +4,7 @@
 #include <library/cpp/json/writer/json_value.h>
 #include <library/cpp/string_utils/quote/quote.h>
 #include <util/string/join.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 class TCalculationProcessor;
@@ -31,17 +32,21 @@ public:
 
         void CalcWeight(const IColumnResolver& resolver, const ui64 sumChildren);
 
-        void ConnectTo(TNode* to) {
+        // false: the edge is registered on one side only (inconsistent graph).
+        [[nodiscard]] bool ConnectTo(TNode* to) {
             for (auto&& i : to->InputEdges) {
                 if (i->GetIdentifier() == GetIdentifier()) {
-                    return;
+                    return true;
                 }
             }
             for (auto&& i : OutputEdges) {
-                YDB_LOG_VERIFY(i->GetIdentifier() != to->GetIdentifier());
+                if (i->GetIdentifier() == to->GetIdentifier()) {
+                    return false;
+                }
             }
             to->InputEdges.emplace_back(this);
             OutputEdges.emplace_back(to);
+            return true;
         }
 
         void SortInputs() {
@@ -57,7 +62,7 @@ public:
         }
 
         void SetSequentialIdx(const ui32 idx) {
-            YDB_LOG_VERIFY(!SequentialIdx);
+            YDB_LOG_VERIFY_OR_THROW(!SequentialIdx);
             SequentialIdx = idx;
         }
 
@@ -67,7 +72,7 @@ public:
             } else if (!!defValue) {
                 return *defValue;
             } else {
-                YDB_LOG_VERIFY(false);
+                YDB_LOG_VERIFY_OR_THROW(false);
                 return 0;
             }
         }
@@ -81,7 +86,7 @@ public:
         }
 
         ui64 GetWeight() const {
-            YDB_LOG_VERIFY(!!Weight);
+            YDB_LOG_VERIFY_OR_THROW(!!Weight);
             return *Weight;
         }
 
@@ -120,17 +125,8 @@ public:
             return Executed;
         }
         [[nodiscard]] TConclusion<EVisitStatus> OnExit(const TCompiledGraph::TNode& node);
-        [[nodiscard]] TConclusionStatus OnEnter(const TCompiledGraph::TNode& node) {
-            YDB_LOG_VERIFY(node.GetProcessor());
-            YDB_LOG_VERIFY(Visited.emplace(node.GetIdentifier()).second);
-            YDB_LOG_VERIFY(Current.emplace(node.GetIdentifier()).second);
-            return DoOnEnter(node);
-        }
-        [[nodiscard]] TConclusionStatus OnComeback(const TCompiledGraph::TNode& node, const std::vector<TColumnChainInfo>& readyInputs) {
-            YDB_LOG_VERIFY(node.GetProcessor());
-            YDB_LOG_VERIFY(Current.contains(node.GetIdentifier()));
-            return DoOnComeback(node, readyInputs);
-        }
+        [[nodiscard]] TConclusionStatus OnEnter(const TCompiledGraph::TNode& node);
+        [[nodiscard]] TConclusionStatus OnComeback(const TCompiledGraph::TNode& node, const std::vector<TColumnChainInfo>& readyInputs);
     };
 
 private:
@@ -211,17 +207,17 @@ public:
         }
 
         const std::shared_ptr<TCompiledGraph::TNode>& GetCurrentGraphNode() const {
-            YDB_LOG_VERIFY(CurrentGraphNode);
+            YDB_LOG_VERIFY_OR_THROW(CurrentGraphNode);
             return CurrentGraphNode;
         }
 
         const TCompiledGraph::TNode& GetCurrentNode() const {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return *CurrentNode;
         }
 
         TCompiledGraph::TNode& MutableCurrentNode() {
-            YDB_LOG_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             return *CurrentNode;
         }
 
@@ -232,16 +228,25 @@ public:
         }
 
         const std::shared_ptr<IResourceProcessor>& GetProcessorVerified() const {
-            YDB_LOG_VERIFY(!!CurrentNode);
+            YDB_LOG_VERIFY_OR_THROW(!!CurrentNode);
             return CurrentNode->GetProcessor();
         }
 
-        TConclusion<bool> Next();
+        [[nodiscard]] TConclusion<bool> Next();
     };
 
-    std::shared_ptr<TIterator> BuildIterator(const std::shared_ptr<IVisitor>& visitor) const;
+    [[nodiscard]] TConclusion<std::shared_ptr<TIterator>> BuildIterator(const std::shared_ptr<IVisitor>& visitor) const;
 
-    TCompiledGraph(const NOptimization::TGraph& original, const IColumnResolver& resolver);
+    // Compiles the optimized graph. A malformed graph (a cycle, several result projections, an unreachable node) is
+    // reported as a failed conclusion: the request fails instead of the process (debug builds still abort).
+    [[nodiscard]] static TConclusion<std::shared_ptr<TCompiledGraph>> Build(
+        const NOptimization::TGraph& original, const IColumnResolver& resolver);
+
+private:
+    TCompiledGraph() = default;
+    [[nodiscard]] TConclusionStatus Initialize(const NOptimization::TGraph& original, const IColumnResolver& resolver);
+
+public:
 
     TConclusion<std::unique_ptr<TAccessorsCollection>> Apply(
         IDataSource& source, std::unique_ptr<TAccessorsCollection>&& resources) const;

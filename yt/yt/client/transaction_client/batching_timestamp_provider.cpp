@@ -180,12 +180,18 @@ public:
         const TRemoteTimestampProviderConfigPtr& config)
         : Underlying_(std::move(underlying))
         , NativeRequestBatcher_(New<TRequestBatcher>(Underlying_, config->BatchPeriod, InvalidCellTag))
+        , MaxTimestampsPerRequest_(config->MaxTimestampsPerRequest)
         , BatchPeriod_(config->BatchPeriod)
     { }
 
     TFuture<TTimestamp> GenerateTimestamps(int count, TCellTag clockClusterTag) override
     {
         YT_ASSERT_THREAD_AFFINITY_ANY();
+
+        if (count <= 0 || count > MaxTimestampsPerRequest_) {
+            return MakeFuture<TTimestamp>(TError("Timestamp count must be between 1 and %v", MaxTimestampsPerRequest_)
+                .With("count", count));
+        }
 
         if (clockClusterTag == InvalidCellTag) {
             return NativeRequestBatcher_->GenerateTimestamps(count);
@@ -212,6 +218,7 @@ public:
 private:
     const ITimestampProviderPtr Underlying_;
     const TRequestBatcherPtr NativeRequestBatcher_;
+    const int MaxTimestampsPerRequest_;
 
     std::atomic<TDuration> BatchPeriod_;
     YT_DECLARE_SPIN_LOCK(TReaderWriterSpinLock, SpinLock_);

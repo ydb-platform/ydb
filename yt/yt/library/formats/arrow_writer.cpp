@@ -1,5 +1,4 @@
 #include "arrow_writer.h"
-#include "arrow_metadata_constants.h"
 
 #include "schemaless_writer_adapter.h"
 
@@ -11,6 +10,8 @@
 #include <yt/yt/client/table_client/public.h>
 #include <yt/yt/client/table_client/row_batch.h>
 #include <yt/yt/client/table_client/schema.h>
+
+#include <yt/yt/library/arrow_metadata/constants.h>
 
 #include <yt/yt/library/column_converters/column_converter.h>
 
@@ -38,6 +39,7 @@
 
 namespace NYT::NFormats {
 
+using namespace NArrow;
 using namespace NColumnConverters;
 using namespace NComplexTypes;
 using namespace NTableClient;

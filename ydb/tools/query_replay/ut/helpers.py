@@ -213,19 +213,9 @@ def assert_local_plan_ok(query):
     return output
 
 
-def assert_local_retry_ok(query):
-    """Local retry: two opt-in GUC dumps (NewRBO then legacy StartCompilation)."""
-    output = assert_local_compile_ok(query, env=DUMP_GUC_ENV)
-    dumps = guc_dump_bodies(output)
-    assert len(dumps) >= 2, _msg(
-        query, f'expected >=2 Replay GUC dumps (retry), got {len(dumps)}\n{output}',
-    )
-    return output
-
-
-def assert_yt_ok(query, *options):
+def assert_yt_ok(query, *options, env=None):
     """YT --query always exits 0; success is fail_reason line `unspecified`."""
-    result = run_replay(YT_BINARY, query, *options)
+    result = run_replay(YT_BINARY, query, *options, env=env)
     output = result.stdout
     assert result.returncode == 0, _msg(query, output)
     if PLAN_MISMATCH_MARKER in output:
@@ -243,24 +233,15 @@ def assert_legacy_retry(output, fallback_marker, query):
     return retry_output
 
 
-def assert_yt_legacy_retry_ok(query, fallback_marker, *, env=None):
-    result = run_replay(YT_BINARY, query, '--log-level', 'TRACE', env=env)
-    output = result.stdout
-    assert result.returncode == 0, _msg(query, output)
-    retry_output = assert_legacy_retry(output, fallback_marker, query)
-    assert 'unspecified' in retry_output.splitlines(), _msg(query, output)
-    return output, retry_output
-
-
-def assert_guc_on_retry_dump(output, query):
-    """Last Replay GUC dump (legacy retry) still has all three GUC maps."""
+def assert_guc_on_last_compile(output, query):
+    """The final compilation must import all three GUC maps."""
     dumps = guc_dump_bodies(output)
-    assert len(dumps) >= 2, _msg(query, output)
+    assert dumps, _msg(query, output)
     actual = parse_guc_dump(dumps[-1])
     expected = GUC_SETTINGS['guc_settings']
     for key in ('settings', 'session_settings', 'rollback_settings'):
         assert actual.get(key) == expected[key], _msg(
-            query, f'{key} mismatch on retry dump:\n{dumps[-1]}',
+            query, f'{key} mismatch on final dump:\n{dumps[-1]}',
         )
 
 
@@ -299,13 +280,6 @@ def assert_sql_compile_error(kind, query):
     if kind == 'local':
         return assert_local_sql_compile_error(query)
     return assert_yt_sql_compile_error(query, '--log-level', 'ERROR')
-
-
-def assert_retry_ok(kind, query, fallback_marker, *, env=None):
-    if kind == 'local':
-        return assert_local_retry_ok(query)
-    output, _ = assert_yt_legacy_retry_ok(query, fallback_marker, env=env)
-    return output
 
 
 def assert_no_guc_dump(kind, query):

@@ -1203,8 +1203,6 @@ protected:
         using namespace ::fmt::literals;
 
         auto& runtime = *Server().GetRuntime();
-        NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
-        NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusImport);
         THolder<TTempDir> tempDirHolder;
         TString basePath;
         if (isFsBackup) {

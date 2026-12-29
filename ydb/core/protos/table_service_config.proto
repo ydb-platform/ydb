@@ -78,13 +78,14 @@ message TTableServiceConfig {
         // As with every field of this section, a dynamic config item that carries the section without the field
         // resets it to the default. Disabled with FeatureFlags.EnableComputeSchedulerMemory.
         optional bool EnableMemoryArena = 35 [default = true];
-        // Bytes charged to the arena per execution unit in use: the compute actor footprint outside the MKQL quota,
-        // which is prepaid as ExternalMemory. A task the node service starts charges MkqlLightProgramMemoryLimit
-        // twice, for its program and its channels, plus this: 3 MiB with the defaults. The kqp queue limit
+        // Bytes charged to the arena per execution unit in use: the compute actor footprint outside the MKQL quota.
+        // A task the node service starts charges MkqlLightProgramMemoryLimit twice, for its program and its channels,
+        // plus this: 3 MiB with the defaults. The kqp queue limit
         // (QueryExecutionLimitPercent of the hard limit) should hold the expected concurrency times that, plus
         // MemoryArenaMaxFreeSize and the Memory the tasks acquire as they grow. Past it the demand is a charged
         // deficit: extra Memory requests are refused and the spilling cookies report the pressure, RM/ArenaDeficit.
-        // With FeatureFlags.EnableComputeSchedulerMemory it's charged to the compute scheduler instead of the arena.
+        // Only the arena charges it: with FeatureFlags.EnableComputeSchedulerMemory the arena is off and the compute
+        // scheduler does not charge the execution units for memory at all - it accounts only the external memory.
         optional uint64 ExecutionUnitMemory = 36 [default = 1048576];       // 1 MiB
         // Once a second the arena is resized to Used + (Min + Max) / 2 whenever its free part leaves the band; a max
         // below the min is raised to it. A usage that overruns the arena by more than the max grows it right away,
@@ -638,7 +639,7 @@ message TTableServiceConfig {
     optional bool EnableFallbackOnDML = 150 [default = true, (InvalidateCompileCache) = true];
 
     // Fallback to legacy optimizer on multiple statements in a query
-    optional bool EnableFallbackOnMultipleStatements = 151 [default = false, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnMultipleStatements = 151 [default = true, (InvalidateCompileCache) = true];
 
     optional uint32 DqHashAggregationDescriptorVersion = 152 [default = 0, (InvalidateCompileCache) = true];
 
@@ -659,7 +660,7 @@ message TTableServiceConfig {
 
     // Reject row-table reads in the new RBO to trigger fallback to the YQL optimizer.
     // Implicitly enables EnableFallbackToYqlOptimizer.
-    optional bool EnableFallbackOnRowTables = 157 [default = true, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnRowTables = 157 [default = false, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
 
@@ -679,4 +680,16 @@ message TTableServiceConfig {
     optional bool EnableNewYqlParser = 162 [default = false, (InvalidateCompileCache) = true];
     // Enable optional compiler initialization, allocation and plan-finalization optimizations.
     optional bool EnableCompilerOptimizations = 163 [default = false, (InvalidateCompileCache) = true];
+    // Validation limits independent of tenant DDL limits. Reloads affect new admissions.
+    message TColumnExpressionValidationConfig {
+        optional uint64 MaxRequestBytes = 1 [default = 4194304]; // 4 MiB serialized per request.
+        optional uint32 MaxColumns = 2 [default = 16384]; // 16,384 columns per request.
+        optional uint64 MaxQueuedBytes = 3 [default = 33554432]; // 32 MiB decoded across queued requests.
+        optional uint32 MaxActiveRequests = 4 [default = 1]; // Active validations per node.
+        optional uint32 MaxQueuedRequests = 5 [default = 1000]; // Waiting validations per node.
+    }
+    optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
+
+    // Let the legacy optimizer execute ANY inside block and scalar hash joins.
+    optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
 };

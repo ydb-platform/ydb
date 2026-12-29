@@ -19,6 +19,17 @@ namespace {
 constexpr size_t MaxRows = 100;
 constexpr size_t MaxCellSize = 4096;
 
+TString MakeTargetIssue(const TReplication::ITarget& target, const TString* topicIssue) {
+    const auto& issue = target.GetIssue();
+    if (!topicIssue || *topicIssue == issue) {
+        return issue;
+    }
+    if (!issue) {
+        return *topicIssue;
+    }
+    return TStringBuilder() << issue << "; " << *topicIssue;
+}
+
 TString Text(const TString& value) {
     if (value.size() > MaxCellSize) {
         return EncodeHtmlPcdata(TStringBuf(value).Head(MaxCellSize)) + " [truncated]";
@@ -280,6 +291,9 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
     if (worker->second.HasSession()) {
         return "already assigned";
     }
+    if (const auto* reason = BootSkipReasons.FindPtr(id)) {
+        return *reason;
+    }
 
     // Inspect the same prerequisites as ProcessBootQueue without choosing a node.
     const auto replication = Find(id.ReplicationId());
@@ -305,18 +319,27 @@ TStringBuf TController::GetMonitoringBootStatus(const TWorkerId& id) const {
         return "waiting for tenant nodes";
     }
     const bool needsSourceOffsets = TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id);
+    const bool needsHeartbeats = NeedsRowIndexHeartbeats(id);
     bool hasReadySession = false;
+    bool hasSourceOffsets = false;
     for (auto node : NodesManager.GetNodes(tenant)) {
         const auto session = Sessions.find(node);
         if (session == Sessions.end() || !session->second.IsReady()) {
             continue;
         }
         hasReadySession = true;
-        if (!needsSourceOffsets || session->second.SupportsSourceOffsets) {
+        if (needsSourceOffsets && !session->second.SupportsSourceOffsets) {
+            continue;
+        }
+        hasSourceOffsets = true;
+        if (!needsHeartbeats || session->second.SupportsRowIndexHeartbeats) {
             return "eligible nodes available";
         }
     }
-    return hasReadySession ? "waiting for source-offset support" : "waiting for ready session";
+    if (!hasReadySession) {
+        return "waiting for ready session";
+    }
+    return hasSourceOffsets ? "waiting for ROW index heartbeat support" : "waiting for source-offset support";
 }
 
 bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 page) const {
@@ -387,7 +410,9 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             if (!matches(rid)) {
                 continue;
             }
-            auto targets = Replications.at(rid)->GetTargets();
+            const auto& replication = *Replications.at(rid);
+            const auto topicIssues = replication.GetSchemaSync().CollectTopicIssues();
+            auto targets = replication.GetTargets();
             Sort(targets, [](const auto* a, const auto* b) { return a->GetId() < b->GetId(); });
             for (const auto* target : targets) {
                 const auto schemaChanges = target->GetStreamSchemaChanges();
@@ -395,7 +420,8 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
                     target->GetDstState(), target->GetDstPathId(), target->GetStreamName(),
                     target->GetStreamState(), target->GetStreamConsumerName(),
                     schemaChanges ? (*schemaChanges ? "enabled" : "disabled") : "unknown", Lag(target->GetLag()),
-                    target->GetWorkers().size(), CompleteWorkerSets.contains(std::make_pair(rid, target->GetId())), target->GetIssue());
+                    target->GetWorkers().size(), CompleteWorkerSets.contains(std::make_pair(rid, target->GetId())),
+                    MakeTargetIssue(*target, topicIssues.FindPtr(target->GetId())));
             }
         }
     }
@@ -623,9 +649,10 @@ public:
                 S::Replications::PathLocalId, S::Replications::Database, S::Replications::State,
                 S::Replications::DesiredState, S::Replications::Issue, S::Replications::NextTargetId,
                 S::Replications::DeferredAlter, S::Replications::CommittedStep, S::Replications::CommittedTxId,
-                S::Replications::SourceOffsetMismatch>(db,
+                S::Replications::SourceOffsetMismatch, S::Replications::FirstCommitProposed>(db,
                 {"ID", "Path owner", "Path local ID", "Database", "State", "Desired state", "Issue", "Next target ID",
-                    "Deferred alter", "Committed step", "Committed tx ID", "Source offset mismatch"});
+                    "Deferred alter", "Committed step", "Committed tx ID", "Source offset mismatch",
+                    "First commit proposed"});
         } else if (TableName == "Targets") {
             return ReadTable<S::Targets, S::Targets::ReplicationId, S::Targets::Id, S::Targets::Kind,
                 S::Targets::SrcPath, S::Targets::DstPath, S::Targets::DstState, S::Targets::DstPathOwnerId,

@@ -1,13 +1,4 @@
 #include <ydb/apps/ydb/experimental/ydb/commands/ydb_root.h>
-#include <ydb/public/lib/ydb_cli/commands/ydb_service_topic.h>
-
-TVector<NYdb::NTopic::ECodec> NYdb::NConsoleClient::InitAllowedCodecs() {
-    return TVector<NYdb::NTopic::ECodec>{
-        NYdb::NTopic::ECodec::RAW,
-        NYdb::NTopic::ECodec::ZSTD,
-        NYdb::NTopic::ECodec::GZIP,
-    };
-}
 
 int main(int argc, char **argv) {
     try {

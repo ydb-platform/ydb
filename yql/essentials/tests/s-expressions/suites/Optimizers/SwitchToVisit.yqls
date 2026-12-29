@@ -60,6 +60,14 @@
 (let world (Write! world res_sink (Key) (Collect (Switch (Iterator vlist (DependsOn (String 'D1))) '1 '('0) justVarHandler1 '('1) justVarHandler2)) '('('type))))
 (let world (Write! world res_sink (Key) (Collect (Switch (Iterator vlist (DependsOn (String 'D2))) '1 '('0) justHandler1 '('1) justVarHandler2)) '('('type))))
 
+# The identity handler returns a variant whose alternatives are flattened by Switch.
+(let nestedType (VariantType (TupleType structType vt)))
+(let nested (AsList
+    (Variant (AsStruct '('key (String 'aaa)) '('value (String '0))) '0 nestedType)
+    (Variant (Variant (AsStruct '('key (String 'bbb)) '('value (String '1))) '1 vt) '1 nestedType)
+))
+(let world (Write! world res_sink (Key) (Collect (Switch (Iterator nested) '1 '('0) pureExtractMembersHandler '('1) trivialLambda)) '('('type))))
+
 # Replicating Switch
 (let world (Write! world res_sink (Key) (Collect (Switch (Iterator list (DependsOn (String 'E1))) '1 '('0) trivialLambda)) '('('type))))
 (let world (Write! world res_sink (Key) (Collect (Switch (Iterator list (DependsOn (String 'E2))) '1 '('0) justVarHandler1)) '('('type))))

@@ -63,6 +63,20 @@ void CheckType(const TString& expression, TStringBuf expected) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpNewYqlExpressionLowering) {
+    Y_UNIT_TEST(StructConstructors) {
+        CheckType("AsStruct(1u AS id, 'one' AS `display name`)", "Struct<'display name':String,'id':Uint32>");
+        CheckType("AsStruct()", "Struct<>");
+        TFixture unnamed;
+        unnamed.Parse("SELECT AsStruct(1, 2 AS id);");
+        UNIT_ASSERT(!unnamed.Lower());
+        UNIT_ASSERT_STRING_CONTAINS(unnamed.Ctx.IssueManager.GetIssues().ToString(), "all arguments to be named");
+        TFixture duplicate;
+        duplicate.Parse("SELECT AsStruct(1 AS id, 2 AS id);");
+        auto value = duplicate.Lower();
+        UNIT_ASSERT(value);
+        UNIT_ASSERT(!InstantAnnotateTypes(value, duplicate.Ctx, false, duplicate.Types));
+    }
+
     Y_UNIT_TEST(ScalarConstructorsAndJsonShapes) {
         CheckType("Int8('12')", "Int8");
         CheckType("Int16('-17')", "Int16");

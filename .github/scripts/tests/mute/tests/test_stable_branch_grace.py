@@ -1,28 +1,17 @@
-#!/usr/bin/env python3
 """Tests for the stable-branch-grace feature in ``create_new_muted_ya.py``: git-history
 date lookup, ``*_debug`` list parity with their raw counterparts, and the on-disk files.
 
-Run from ``.github/scripts/tests/mute``: ``python3 -m unittest discover -s tests``
-(running from the repo root shadows the installed ``ydb`` package).
+Run from the repository root: ./ya make -t .github/scripts/tests/mute/tests
 """
 import datetime
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_MUTE_DIR = _HERE.parent
-_TESTS_DIR = _MUTE_DIR.parent
-_SCRIPTS_DIR = _TESTS_DIR.parent
-for _p in (str(_MUTE_DIR), str(_TESTS_DIR), str(_SCRIPTS_DIR), str(_SCRIPTS_DIR / 'analytics')):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-import create_new_muted_ya as cnm  # noqa: E402
+import create_new_muted_ya as cnm
 
 
 def _git(args, cwd, env=None):
@@ -266,7 +255,3 @@ class ApplyAndAddMutesEndToEndTest(_GitConfigRepoMixin, unittest.TestCase):
         # must stay 1:1 with their .txt counterparts.
         self.assertEqual(len(to_delete), len(to_delete_debug))
         self.assertEqual(len(muted_ya), len(muted_ya_debug))
-
-
-if __name__ == '__main__':
-    unittest.main()

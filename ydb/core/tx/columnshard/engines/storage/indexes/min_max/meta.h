@@ -24,7 +24,7 @@ protected:
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
     virtual TString DoBuildAbsentColumnIndexData(const ui32 columnId, const TIndexInfo& indexInfo) const override;
 
-    virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
 
     virtual bool DoCheckValue(const TString& data, const std::optional<ui64> cat, const std::shared_ptr<arrow::Scalar>& requestValue,
         const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const override;
@@ -43,6 +43,8 @@ public:
     }
 
     static bool IsAvailableType(const NScheme::TTypeInfo type);
+
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
 
     virtual TString GetClassName() const override {
         return GetClassNameStatic();

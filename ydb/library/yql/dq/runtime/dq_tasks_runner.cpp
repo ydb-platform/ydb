@@ -687,6 +687,7 @@ public:
                         .DatumValidationMode = RuntimeSettings->DatumValidation.Get(),
                         .MaxStoredBytes = memoryLimits.ChannelBufferSize,
                         .ChannelQuotaManager = memoryLimits.ChannelQuotaManager,
+                        .EnableArrowQuotedAllocator = memoryLimits.EnableArrowQuotedAllocator,
                     };
 
                     IDqInputChannel::TPtr inputChannel;
@@ -863,6 +864,7 @@ public:
                         .DatumValidationMode = RuntimeSettings->DatumValidation.Get(),
                         .MaxStoredBytes = memoryLimits.ChannelBufferSize,
                         .ChannelQuotaManager = memoryLimits.ChannelQuotaManager,
+                        .EnableArrowQuotedAllocator = memoryLimits.EnableArrowQuotedAllocator,
                         .MaxChunkBytes = memoryLimits.OutputChunkMaxSize,
                         .ChunkSizeLimit = memoryLimits.ChunkSizeLimit,
                         .ChannelStorage = outputChannelDesc.GetInMemory() ? nullptr

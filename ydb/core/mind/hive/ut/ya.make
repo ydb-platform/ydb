@@ -21,6 +21,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     event_history_ut.cpp
+    monitoring_tablets_count_ut.cpp
     object_distribution_ut.cpp
     scale_recommender_policy_ut.cpp
     sequencer_ut.cpp
@@ -28,6 +29,7 @@ SRCS(
     tenants_ut.cpp
     hive_ut.cpp
     hive_impl_ut.cpp
+    ut/reassign_tablets_ut.cpp
     ut_common.cpp
     ut_common.h
 )

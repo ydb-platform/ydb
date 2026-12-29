@@ -61,7 +61,9 @@ bool TTargetCdcTopic::ActivateOnDetach() const {
 void TTargetCdcTopic::SaveCreateIntent(const TCdc& prepared) {
     *Cdc->MutableTablePathId() = prepared.GetTablePathId();
     Cdc->SetActivateOnDetach(prepared.GetActivateOnDetach());
-    Cdc->SetInitialCreateTxId(prepared.GetInitialCreateTxId());
+    // Older controllers recover a present id but reject zero before issuing CREATE.
+    const bool attachOnly = IsSwitchover(GetReplication()->GetConfig());
+    Cdc->SetInitialCreateTxId(attachOnly ? 0 : prepared.GetInitialCreateTxId());
     *Cdc->MutableDefinition() = prepared.GetDefinition();
     *Cdc->MutableTopicSetup() = prepared.GetTopicSetup();
 }

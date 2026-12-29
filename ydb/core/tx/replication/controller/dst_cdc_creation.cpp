@@ -228,7 +228,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
 }
 
 bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error)
+        const TString& owner, TString& error, ECdcCreateFailure& failure)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -243,8 +243,20 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         return false;
     }
 
-    if (config.GetPartitionConfig().HasMirrorFrom()
-        || std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
+    if (self.GetOwner() != owner || !self.GetACL().empty()) {
+        error = "CDC destination requires inherited owner and ACL";
+        return false;
+    }
+    if (config.GetPartitionConfig().HasMirrorFrom()) {
+        error = "CDC destination topic configuration changed";
+        return false;
+    }
+
+    // An enabled feed still publishes locally. FORCE and DROP can leave it untouched.
+    if (NeedsDisable) {
+        failure = ECdcCreateFailure::IncompatibleStream;
+    }
+    if (std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
         || topic.GetTotalGroupCount() != Definition.GetTopicPartitions())
     {
         error = "CDC destination topic configuration changed";
@@ -268,10 +280,6 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
     }
     Settings.TopicPathId = id;
 
-    if (self.GetOwner() != owner || !self.GetACL().empty()) {
-        error = "CDC destination requires inherited owner and ACL";
-        return false;
-    }
     if (!AttachExisting && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;

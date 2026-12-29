@@ -102,6 +102,8 @@ struct TDsProxyNodeMon : public TThrRefBase {
     // wipe monitoring counters
     ::NMonitoring::TDynamicCounters::TCounterPtr PutStatusQueries;
     ::NMonitoring::TDynamicCounters::TCounterPtr IncarnationChanges;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RecoveryEpochMismatches;
+    ::NMonitoring::TDynamicCounters::TCounterPtr RecoveryEpochUnknown;
 
     TDsProxyNodeMon(TIntrusivePtr<::NMonitoring::TDynamicCounters> &counters, bool initForAllDeviceTypes);
     void CountPutPesponseTime(NPDisk::EDeviceType type, NKikimrBlobStorage::EPutHandleClass cls, ui32 size,

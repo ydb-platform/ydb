@@ -6,6 +6,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/service/service.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
 
@@ -140,6 +141,42 @@ ui64 ReadSchemaObjectId(TSchemaSyncEnv& env, ui64 rid) {
     return objects.GetList(0).GetStruct(0).GetOptional().GetUint64();
 }
 
+// Forwards everything to the source tx proxy; holds path describes and listings while closed, so no round completes.
+class TNavigateHold: public TActor<TNavigateHold> {
+public:
+    static constexpr ui64 ReleaseTag = 0x4e41;
+
+    TNavigateHold(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed, std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Proxy);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Closed->load()) {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
+};
+
 void WaitForNotReplicatedIndex(TSchemaSyncEnv& env) {
     env.WaitFor([&] {
         const auto record = env.Describe();
@@ -163,7 +200,7 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
             .SrcIdentity = "200", .State = ESchemaObjectState::Blocked, .Issue = "occupied",
             .Kind = TReplication::ETargetKind::Topic};
         state.Objects[3] = TSchemaObject{.Id = 3, .SrcPath = "/Root/src/c", .State = ESchemaObjectState::Pending};
-        state.NotReplicatedObjects.push_back({"/Root/src/topic", "Topics are not followed", true});
+        state.NotReplicatedObjects.push_back({"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic});
 
         UNIT_ASSERT_VALUES_EQUAL(state.FindBySrcPath("/Root/src/b")->Id, 2);
         UNIT_ASSERT_VALUES_EQUAL(state.FindByDstPath("/Root/dst/a")->Id, 1);
@@ -234,9 +271,28 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT(object.NotReplicatedIndexes.empty());
     }
 
+    // A kept row and a not-replicated entry at its path are different generations unless their creations match.
+    Y_UNIT_TEST(KeptRowMatchesEntryOfItsGeneration) {
+        using EKind = TReplication::ETargetKind;
+        TKeptObjects kept;
+        kept.Add("/Root/src/t", EKind::Table, "5");
+        UNIT_ASSERT(kept.Contains({"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Cannot describe table: UNAUTHORIZED", EKind::Table, "9"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Topics are not followed", EKind::Topic, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/u", "Cannot describe table: UNAUTHORIZED", EKind::Table, "5"}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "Nested database is not entered"}));
+        UNIT_ASSERT(kept.Contains({"/Root/src/t", "stored by an earlier version", EKind::Table}));
+        UNIT_ASSERT(!kept.Contains({"/Root/src/t", "stored by an earlier version", EKind::Topic}));
+
+        // A row kept without an identity is another generation than any entry that has one.
+        kept.Add("/Root/src/v", EKind::Table, "");
+        UNIT_ASSERT(!kept.Contains({"/Root/src/v", "Cannot describe table: UNAUTHORIZED", EKind::Table, "7"}));
+        UNIT_ASSERT(kept.Contains({"/Root/src/v", "stored by an earlier version", EKind::Table}));
+    }
+
     Y_UNIT_TEST(NotReplicatedObjectsOrderIsCanonical) {
         TSchemaSyncState state;
-        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", true}, {"/Root/src/b", "rb", false}};
+        const TVector<TNotReplicatedObject> sorted = {{"/Root/src/a", "ra", TReplication::ETargetKind::Topic}, {"/Root/src/b", "rb"}};
         UNIT_ASSERT(SetNotReplicatedObjects(state, {sorted[1], sorted[0]}));
         UNIT_ASSERT_VALUES_EQUAL(state.NotReplicatedObjects, sorted);
         UNIT_ASSERT(!SetNotReplicatedObjects(state, sorted));
@@ -289,11 +345,21 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         };
 
         run([&] { db.Materialize<Schema>(); });
-        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", true}, {"/Root/src/db", "", false}};
+        const TVector<TNotReplicatedObject> entries = {{"/Root/src/topic", "Topics are not followed", TReplication::ETargetKind::Topic, "20"},
+            {"/Root/src/db", ""}, {"/Root/src/t", "Cannot describe table: UNAUTHORIZED", TReplication::ETargetKind::Table, "9"}};
         run([&] { PersistNotReplicatedObjects(db, 7, entries); });
         UNIT_ASSERT_VALUES_EQUAL(load(), entries);
         run([&] { PersistNotReplicatedObjects(db, 7, {}); });
         UNIT_ASSERT(load().empty());
+
+        // An entry stored by an earlier controller with the removed bool field 3 has no kind now.
+        NKikimrReplication::TSchemaSyncState::TNotReplicatedObject legacy;
+        legacy.SetSrcPath("/Root/src/topic");
+        legacy.SetReason("Topics are not followed");
+        NKikimrReplication::TSchemaSyncState earlier;
+        UNIT_ASSERT(earlier.AddNotReplicatedObjects()->ParseFromString(legacy.SerializeAsString() + TString("\x18\x01", 2)));
+        UNIT_ASSERT_VALUES_EQUAL(ParseNotReplicatedObjects(earlier.SerializeAsString()),
+            (TVector<TNotReplicatedObject>{{"/Root/src/topic", "Topics are not followed"}}));
     }
 
     Y_UNIT_TEST(PersistAndErase) {
@@ -624,6 +690,48 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].SourcePath, "/Root/src/table/by_async");
         UNIT_ASSERT_VALUES_EQUAL(sync->NotReplicatedObjects[0].Reason, "Async index replication is not enabled");
+    }
+
+    // YDBBUGS-1549: an excluded topic carries its reason in the public describe across rounds and a reboot.
+    Y_UNIT_TEST_TWIN(ExcludedTopicReasonInPublicDescribe, FlagOffAtRuntime) {
+        auto flags = FlagOffAtRuntime ? TSchemaSyncEnv::TopicFlags() : TSchemaSyncEnv::DefaultFlags();
+        TSchemaSyncEnv env(true, flags);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        if (FlagOffAtRuntime) {
+            env.Destination.GetRuntime().GetAppData().FeatureFlags.SetEnableTopicReplication(false);
+        }
+        const TString reason = FlagOffAtRuntime ? "Topic replication is not enabled" : "Topics are not followed";
+        env.CreateTopic(env.Source, "/Root/src/topic");
+        const auto hasReason = [&] {
+            const auto result = PublicDescribe(env);
+            const auto& schemaSync = result.GetReplicationDescription().GetSchemaSync();
+            UNIT_ASSERT_C(schemaSync, "no schema_sync in the public describe");
+            const auto& notReplicated = schemaSync->NotReplicatedObjects;
+            return notReplicated.size() == 1 && notReplicated[0].SourcePath == "/Root/src/topic"
+                && notReplicated[0].Reason == reason;
+        };
+        env.WaitFor(hasReason, "topic listed with its reason");
+        auto& source = env.Source.GetRuntime();
+        auto closed = std::make_shared<std::atomic<bool>>(false);
+        auto held = std::make_shared<std::atomic<ui32>>(0);
+        const auto hold = source.Register(new TNavigateHold(source.GetLocalServiceId(MakeTxProxyID()), closed, held));
+        source.RegisterService(MakeTxProxyID(), hold);
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                closed->store(true);
+                env.RebootController();
+                // The reason must come from the persisted state: the first round after the boot is held.
+                env.WaitFor([&] { return held->load() > 0; }, "a held round");
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+                closed->store(false);
+                source.Send(IEventHandle::New(hold, env.Source.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>(TNavigateHold::ReleaseTag)));
+            }
+            for (int i = 0; i < 3; ++i) {
+                env.WaitRound();
+                UNIT_ASSERT_C(hasReason(), env.Describe().ShortDebugString());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 0);
     }
 
     Y_UNIT_TEST(ShouldWarnFromSchemaObjectWhenTargetHasNoNotReplicatedIndexes) {

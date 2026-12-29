@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/library/accessor/accessor.h>
+#include <ydb/library/conclusion/status.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
@@ -60,7 +61,18 @@ class TUpdateInitializationContext: public TUpdateRestoreContext {
 private:
     using TBase = TUpdateRestoreContext;
     const NKikimrSchemeOp::TModifyScheme* Modification = nullptr;
+    // Keep the scheme status across initialization APIs returning string-only TConclusionStatus.
+    mutable NKikimrScheme::EStatus ErrorStatus = NKikimrScheme::StatusSchemeError;
 public:
+    NKikimrScheme::EStatus GetErrorStatus() const {
+        return ErrorStatus;
+    }
+
+    [[nodiscard]] TConclusionStatus MakeError(NKikimrScheme::EStatus status, const TString& message) const {
+        ErrorStatus = status;
+        return TConclusionStatus::Fail(message);
+    }
+
     const NKikimrSchemeOp::TModifyScheme* GetModification() const {
         return Modification;
     }

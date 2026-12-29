@@ -239,13 +239,21 @@ class Slice:
         blobstorage_init.run_blobstorage_config_init_with_retry(self.nodes, host, cmd)
 
     def __cluster_bootstrap(self):
-        try:
-            self.__config_client.bootstrap_cluster(str(uuid4()))
-        except config_client.ConfigClientError as e:
-            raise RuntimeError(f"Failed to bootstrap cluster: {e}")
+        if self.v2:
+            try:
+                self.__config_client.bootstrap_cluster(str(uuid4()))
+            except config_client.ConfigClientError as e:
+                raise RuntimeError(f"Failed to bootstrap cluster: {e}") from e
+        else:
+            self.__init_blobstorage_kikimr()
+
+        endpoint = f"{self.nodes.nodes_list[0]}:{self.cluster_details.grpc_config['port']}"
+        storage_hosts = set(self._storage_hosts())
+        drives = [(host, path) for host, path in self._get_all_drives() if host in storage_hosts]
+        blobstorage_init.wait_pdisks_ready(endpoint, drives)
 
     def _dynamic_provision(self):
-        self.__init_blobstorage_kikimr()
+        self.__cluster_bootstrap()
         self.__create_databases()
 
         return
@@ -277,13 +285,7 @@ class Slice:
                 self._deploy_secrets()
 
             self._start_static()
-            if self.v2:
-                self.__cluster_bootstrap()
-            else:
-                self.__init_blobstorage_kikimr()
-                # Old bootstrap via proto files
-                # self._dynamic_configure()
-
+            self.__cluster_bootstrap()
             self.__create_databases()
 
         self._deploy_slot_configs()

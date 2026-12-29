@@ -1,11 +1,12 @@
 PY3TEST()
 
+PY_SRCS(
+    ${ARCADIA_ROOT}/ydb/udfs/wasm/sdk/services/generate.py=ydb.udfs.wasm.sdk.services.generate
+)
+
 TEST_SRCS(test_generate.py)
 
-PEERDIR(
-    ydb/udfs/wasm/sdk/services
-    library/python/testing/yatest_common
-)
+PEERDIR(library/python/testing/yatest_common)
 
 DATA(
     arcadia/ydb/udfs/wasm/profile/manifest.json

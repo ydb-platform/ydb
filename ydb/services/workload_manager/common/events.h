@@ -45,6 +45,7 @@ struct TEvPrivate {
         EvCleanupRequestsResponse,
 
         EvRetryPoolSubscription,
+        EvResourcePoolsEnabled,
 
         EvEnd
     };
@@ -92,6 +93,17 @@ struct TEvPrivate {
         const NResourcePool::TPoolSettings PoolConfig;
         const TPathId PathId;
         const NYql::TIssues Issues;
+    };
+
+    struct TEvResourcePoolsEnabled: public NActors::TEventLocal<TEvResourcePoolsEnabled, EvResourcePoolsEnabled> {
+        TEvResourcePoolsEnabled(bool enabled, bool enabledOnServerless)
+            : Enabled(enabled)
+            , EnabledOnServerless(enabledOnServerless)
+        {
+        }
+
+        const bool Enabled;
+        const bool EnabledOnServerless;
     };
 
     struct TEvRetryPoolSubscription: public NActors::TEventLocal<TEvRetryPoolSubscription, EvRetryPoolSubscription> {

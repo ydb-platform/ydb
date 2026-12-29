@@ -38,14 +38,6 @@ std::shared_ptr<arrow::Field> ISnapshotSchema::GetFieldByColumnIdOptional(const 
     return GetFieldByIndex(GetFieldIndex(columnId));
 }
 
-std::set<ui32> ISnapshotSchema::GetPkColumnsIds() const {
-    std::set<ui32> result;
-    for (auto&& field : GetIndexInfo().GetReplaceKey()->fields()) {
-        result.emplace(GetColumnId(field->name()));
-    }
-    return result;
-}
-
 TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> ISnapshotSchema::NormalizeBatch(
     const ISnapshotSchema& dataSchema, const std::shared_ptr<NArrow::TGeneralContainer>& batch, const std::set<ui32>& restoreColumnIds) const {
     YDB_LOG_VERIFY(dataSchema.GetSnapshot() <= GetSnapshot());
@@ -475,7 +467,7 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
         inplaceChunks = secondaryResult.DetachSecondaryInplaceData();
         TGeneralSerializedSlice sliceWithIndexes(secondaryResult.GetExternalData(), schemaDetails, splitterCounters);
         const ui64 indexedPackedSize = sliceWithIndexes.GetPackedSize();
-        const bool grouped = sliceWithIndexes.GroupBlobs(blobs, groups);
+        const TConclusionStatus grouped = sliceWithIndexes.GroupBlobs(blobs, groups);
         if (prepareStats) {
             prepareStats->IndexDuration = TMonotonic::Now() - indexStart;
             prepareStats->IndexBytes = indexedPackedSize > totalBlobBytes ? indexedPackedSize - totalBlobBytes : 0;
@@ -483,17 +475,17 @@ TConclusion<TWritePortionInfoWithBlobsResult> ISnapshotSchema::PrepareForWrite(c
                 prepareStats->IndexBytes += chunk->GetPackedSize();
             }
         }
-        if (!grouped) {
-            return TConclusionStatus::Fail("cannot split data for appropriate blobs size");
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
         }
     } else {
-        const bool grouped = slice.GroupBlobs(blobs, groups);
+        const TConclusionStatus grouped = slice.GroupBlobs(blobs, groups);
         if (prepareStats) {
             prepareStats->DataDuration = TMonotonic::Now() - dataStart;
             prepareStats->DataBytes = totalBlobBytes;
         }
-        if (!grouped) {
-            return TConclusionStatus::Fail("cannot split data for appropriate blobs size");
+        if (grouped.IsFail()) {
+            return TConclusionStatus::Fail("cannot split data for appropriate blobs size: " + grouped.GetErrorMessage());
         }
     }
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(

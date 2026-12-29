@@ -3579,7 +3579,7 @@ class TTestBlobStorageProxyBatchedPutRequestDoesNotContainAHugeBlob : public TTe
     TEvBlobStorage::TEvPut::TPtr GetPut(TLogoBlobID id, const TString &data) {
         std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, data,
                 TInstant::Max(), HandleClass, Tactic);
-        return static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(IEventHandle::Create(SelfId(), SelfId(), put.release()));
+        return static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(IEventHandle::New(SelfId(), SelfId(), put.release()));
     }
 
     TEvBlobStorage::TEvPut::ETactic Tactic = TEvBlobStorage::TEvPut::TacticDefault;

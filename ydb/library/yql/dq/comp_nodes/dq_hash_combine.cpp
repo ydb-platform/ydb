@@ -21,8 +21,11 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_codegen.h>  // Y_IGNORE
 #include <yql/essentials/minikql/computation/mkql_llvm_base.h>  // Y_IGNORE
+#include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/minikql/mkql_utils.h>
 #include <yql/essentials/minikql/defs.h>
 
 #include <util/generic/scope.h>
@@ -242,7 +245,7 @@ void FillWithRefs(TUnboxedValuePod* values, size_t count, TGetValue&& getValue) 
 std::optional<size_t> EstimateUvPackSize(const TArrayRef<const TUnboxedValuePod> items, const TArrayRef<TType* const> types) {
     size_t sizeSum = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        const auto size = TDqHashCombineTupleLayout::EstimateValueMemorySize(items[i], types[i]);
+        const auto size = TDqHashCombineTupleLayout::EstimateValueMemorySize(items[i], types[i], true);
         if (!size) {
             return {};
         }
@@ -1306,6 +1309,43 @@ protected:
 
     ISpiller::TPtr Spiller;
 
+    struct TSetSpillFunctions {
+        size_t Column;
+        TUnboxedValue Serialize;
+        TUnboxedValue Deserialize;
+    };
+    std::vector<TSetSpillFunctions> SetSpillFunctions;
+
+    void PrepareSetSpilling(std::vector<TType*>& spillTypes) {
+        const TTypeBuilder types(Ctx.TypeEnv);
+        for (const auto& state : Nodes.SetStates) {
+            const size_t column = KeyTypes.size() + state.Index;
+            auto*& type = spillTypes[column];
+            const bool optional = type->IsOptional();
+            auto* stateType = optional ? AS_TYPE(TOptionalType, type)->GetItemType() : type;
+            // The cached pattern and the task can intern resource tags in different type environments
+            auto* resource = types.NewResourceType(AS_TYPE(TResourceType, stateType)->GetTag());
+            const auto resolve = [&](TStringBuf name, TType* argument) {
+                auto* userType = types.NewTupleType({types.NewTupleType({argument}), types.NewEmptyStructType(), state.ItemType});
+                TFunctionTypeInfo info;
+                const auto status = Ctx.HolderFactory.GetFunctionRegistry()->FindFunctionTypeInfo(
+                    Ctx.LangVer, Ctx.RuntimeSettings, Ctx.TypeEnv, Ctx.TypeInfoHelper, Ctx.CountersProvider,
+                    name, userType, {}, 0, NUdf::TSourcePosition{}, Ctx.SecureParamsProvider, Ctx.LogProvider, &info);
+                MKQL_ENSURE(status.IsOk(), "Failed to resolve " << name << ": " << status.GetError());
+                MKQL_ENSURE(info.Implementation && info.FunctionType->GetArgumentsCount() == 1 &&
+                    info.FunctionType->GetArgumentType(0)->IsSameType(*argument), "Invalid spill function " << name);
+                return info;
+            };
+            auto serialize = resolve("Set.Serialize", resource);
+            auto* serialized = serialize.FunctionType->GetReturnType();
+            auto deserialize = resolve("Set.Deserialize", serialized);
+            MKQL_ENSURE(deserialize.FunctionType->GetReturnType()->IsSameType(*resource), "Set spill type mismatch");
+            type = optional ? types.NewOptionalType(serialized) : serialized;
+            SetSpillFunctions.push_back({column, TUnboxedValuePod(serialize.Implementation.Release()),
+                TUnboxedValuePod(deserialize.Implementation.Release())});
+        }
+    }
+
     size_t GetSpillRowSize() const noexcept {
         return sizeof(TUnboxedValuePod) * InputUnpackedWidth;
     }
@@ -1348,6 +1388,12 @@ protected:
                     RecordLayout.GetStateLayout().UnpackMove(
                         item + StatesOffset,
                         TArrayRef<TUnboxedValue>(logicalTuple.data() + KeyTypes.size(), logicalTuple.size() - KeyTypes.size()));
+                    for (const auto& set : SetSpillFunctions) {
+                        auto& value = logicalTuple[set.Column];
+                        if (value) {
+                            value = set.Serialize.Run(Ctx.Builder, &value);
+                        }
+                    }
                     ++totalWritten;
                     ++bucketEntries;
                     auto pageFuture = spiller.WriteWideItem(logicalPods);
@@ -1491,6 +1537,12 @@ protected:
                 }
                 ++readStateItems;
 
+                for (const auto& set : SetSpillFunctions) {
+                    auto& value = logicalTuple[set.Column];
+                    if (value) {
+                        value = set.Deserialize.Run(Ctx.Builder, &value);
+                    }
+                }
                 const ui64 hash = Hasher(reinterpret_cast<TUnboxedValuePod*>(logicalTuple.data()));
                 Store->Alloc(0, [&](char* record) {
                     RecordLayout.PackAndInsert(keyAndStateArr, record, [&] {
@@ -1870,7 +1922,20 @@ protected:
         return PrefetchPos;
     }
 
-    EFillState ProcessInputRow(TUnboxedValue* const* input) {
+    void ProcessKeylessRow(TUnboxedValue* const* input) {
+        ++InputRows;
+        if (!AllStatesNative) {
+            LoadItem(input);
+        }
+        if (KeylessState) {
+            GenericAggregation->UpdateState(KeylessState, input);
+        } else {
+            KeylessState = CreateRecord({}, 0, {}) + StatesOffset;
+            GenericAggregation->InitState(KeylessState, input);
+        }
+    }
+
+    EFillState ProcessKeyedRow(TUnboxedValue* const* input) {
         ++InputRows;
         if (CanPrefetch()) {
             CollectPrefetchRow(input);
@@ -1913,7 +1978,10 @@ public:
         , MemoryLimit(memoryLimit)
         , ForLLVM(forLLVM)
         , IsAggregation(isAggregator)
-        , EnableSpilling(enableSpilling && ctx.SpillerFactory)
+        , Keyless(keyTypes.empty())
+        , AllStatesNative(!nodes.NativeAggregations.empty() && nodes.NativeAggregations.size() == nodes.StateNodes.size())
+        , EnableSpilling(!Keyless && enableSpilling && ctx.SpillerFactory &&
+            (nodes.SetStates.empty() || ctx.BridgeMode == NUdf::EBridgeMode::None))
         , InputUnpackedWidth(inputUnpackedWidth)
         , Nodes(nodes)
         , WideFieldsIndex(wideFieldsIndex)
@@ -1921,11 +1989,11 @@ public:
         , RecordLayout(keyItemTypes, stateItemTypes,
             nativeStrings && isAggregator && !testParams.DisableKeyPassthrough ? nodes.NativeStringKeys : std::vector<bool>{},
             nodes.GetNativeAvgStates(), &ctx.HolderFactory)
-        , Hasher(THashFunc(KeyTypes, GetInstanceSeed(this)))
+        , Hasher(THashFunc(KeyTypes, Keyless ? 0 : GetInstanceSeed(this)))
         , Equals(TEqualsFunc(&RecordLayout.GetKeyLayout()))
         , Draining(false)
         , SourceEmpty(false)
-        , CanBypass(!isAggregator && supportsBypass)
+        , CanBypass(!Keyless && !isAggregator && supportsBypass)
         , TestParams(testParams)
     {
         TempKeyBuffer.resize(KeyTypes.size(), {});
@@ -1938,22 +2006,11 @@ public:
             }
         }
 
-        if (!IsAggregation) {
-            const auto staticMemorySize = RecordLayout.GetStaticMemorySize();
-            IsEstimating = !staticMemorySize;
-            if (IsEstimating) {
-                MaxRowCount = CombineMemorySampleRowCount;
-            } else {
-                MaxRowCount = GetStaticMaxRowCount(*staticMemorySize, MemoryLimit);
-            }
-        } else {
-            MaxRowCount = 64ULL * 1024;
-            MapAutoGrowEnabled = true;
+        if (!Keyless) {
+            InitMap();
         }
 
-        MaxRowCount = TryAllocMapForRowCount(MaxRowCount);
-
-        if (IsAggregation && !TestParams.DisableKeyPassthrough) {
+        if (!Keyless && IsAggregation && !TestParams.DisableKeyPassthrough) {
             std::vector<ui32> keySourceItems;
             for (const auto& node : Nodes.KeyResultNodes) {
 
@@ -1976,12 +2033,17 @@ public:
 
         GenericAggregation = MakeGenericAggregation(Ctx, Nodes, RecordLayout.GetStateLayout());
         if (!Nodes.NativeAggregations.empty()) {
-            NativeBypassState.resize((RecordLayout.GetStateLayout().GetSize() + sizeof(TUnboxedValuePod) - 1) / sizeof(TUnboxedValuePod));
+            if (CanBypass) {
+                NativeBypassState.resize((RecordLayout.GetStateLayout().GetSize() + sizeof(TUnboxedValuePod) - 1) / sizeof(TUnboxedValuePod));
+            }
             UDF_LOG(Logger, LogComponent, NUdf::ELogLevel::Debug, TStringBuilder()
                 << "DqHash native aggregates=" << Nodes.NativeAggregations.size()
                 << " residual states=" << Nodes.StateNodes.size() - Nodes.NativeAggregations.size());
         }
         keyAndStateTypesVec.insert(keyAndStateTypesVec.end(), stateItemTypes.begin(), stateItemTypes.end());
+        if (EnableSpilling && !Nodes.SetStates.empty()) {
+            PrepareSetSpilling(keyAndStateTypesVec);
+        }
 
         // v1 native accumulators preserve the logical layout used by direct projections
         if (!Nodes.FastFinalize.empty() && Nodes.GetNativeAvgStates().empty()) {
@@ -2084,6 +2146,18 @@ protected:
         }
     }
 
+    void InitMap() {
+        if (IsAggregation) {
+            MaxRowCount = 64ULL * 1024;
+            MapAutoGrowEnabled = true;
+        } else {
+            const auto staticMemorySize = RecordLayout.GetStaticMemorySize();
+            IsEstimating = !staticMemorySize;
+            MaxRowCount = IsEstimating ? CombineMemorySampleRowCount : GetStaticMaxRowCount(*staticMemorySize, MemoryLimit);
+        }
+        MaxRowCount = TryAllocMapForRowCount(MaxRowCount);
+    }
+
     size_t TryAllocMapForRowCount(size_t rowCount)
     {
         // Avoid reallocating the map
@@ -2173,7 +2247,7 @@ protected:
             return;
         }
 
-        if (Map->GetSize() != 0) {
+        if (!Keyless && Map->GetSize() != 0) {
             if (IsEstimating && !SourceEmpty) {
                 IsEstimating = false;
                 MaxRowCount = TryAllocMapForRowCount(MaxRowCount);
@@ -2199,6 +2273,7 @@ protected:
             UpdateRowLimitFromSample();
         }
         Draining = true;
+        KeylessState = nullptr;
         if (!IsAggregation || SpillingStack.empty()) {
             DrainArenaIterator = Store->Iterator();
         } else {
@@ -2261,6 +2336,8 @@ protected:
     size_t MemoryLimit;
     const bool ForLLVM;
     const bool IsAggregation;
+    const bool Keyless;
+    const bool AllStatesNative;
     const bool EnableSpilling;
 
     bool BypassActivated = false;
@@ -2291,6 +2368,7 @@ protected:
     std::unique_ptr<TStore> Store;
     bool StoreContainsPackedRecords = true;
     TSegmentedArena::TIterator DrainArenaIterator;
+    char* KeylessState = nullptr;
     THolder<TMap> Map;
     std::vector<TUnboxedValuePod> TempKeyBuffer;
     std::vector<std::optional<ui32>> NativeInputKeys;
@@ -2304,7 +2382,7 @@ protected:
     size_t SampledInputRealMemoryUsage = 0;
     std::optional<double> InputRowMemoryUsageMultiplier;
 
-    size_t InputRows = 0;
+    ui64 InputRows = 0;
     size_t OutputRows = 0;
 
     TCoroTask CurrentAsyncTask;
@@ -2404,13 +2482,17 @@ public:
             return ProcessInputFinished();
         }
 
+        if (Keyless) {
+            ProcessKeylessRow(Ctx.WideFields.data() + WideFieldsIndex);
+            return EFillState::ContinueFilling;
+        }
         if (BypassActivated) {
             ++InputRows;
             ++OutputRows;
             PassthroughFetchedRow(Ctx.WideFields.data() + WideFieldsIndex, output);
             return EFillState::ImmediateOutput;
         } else {
-            return ProcessInputRow(Ctx.WideFields.data() + WideFieldsIndex);
+            return ProcessKeyedRow(Ctx.WideFields.data() + WideFieldsIndex);
         }
     }
 
@@ -2471,6 +2553,17 @@ private:
             return false;
         }
 
+        if (CountRowsOnly) {
+            if (!KeylessState) {
+                KeylessState = CreateRecord({}, 0, {}) + StatesOffset;
+            }
+            InputRows += batchLength;
+            for (const auto& item : RecordLayout.GetStateLayout().GetItems()) {
+                WriteUnaligned<ui64>(KeylessState + item.Offset, InputRows);
+            }
+            return false;
+        }
+
         CurrentInputBatchSize = batchLength;
         CurrentInputBatchPtr = 0;
 
@@ -2508,14 +2601,11 @@ public:
         , InputColumns(inputTypes.size() - 1)
         , OutputColumns(outputTypes.size() - 1)
         , MaxOutputBlockLen(maxOutputBlockLen)
+        , CountRowsOnly(Keyless && AllStatesNative && std::all_of(nodes.NativeAggregations.begin(), nodes.NativeAggregations.end(),
+            [](const auto& plan) { return plan.Aggregation == NDqHashOperatorCommon::ENativeAggregation::CountRows; }))
     {
         InputBuffer.resize(InputColumns + 1, TUnboxedValuePod());
         std::transform(InputBuffer.begin(), InputBuffer.end(), Ctx.WideFields.data() + WideFieldsIndex, [&](TUnboxedValue& val) {
-            return &val;
-        });
-
-        RowBuffer.resize(InputColumns, TUnboxedValuePod());
-        std::transform(RowBuffer.begin(), RowBuffer.end(), std::back_inserter(RowBufferPointers), [&](TUnboxedValue& val) {
             return &val;
         });
 
@@ -2546,10 +2636,17 @@ public:
         const auto& pgBuilder = ctx.Builder->GetPgBuilder();
         TTypeInfoHelper typeInfoHelper;
 
-        // TODO: don't really need the i/o converter for the last input/output column
-        for (auto type : InputTypes) {
-            InputReaders.push_back(MakeBlockReader(typeInfoHelper, type));
-            InputItemConverters.push_back(MakeBlockItemConverter(typeInfoHelper, type, pgBuilder));
+        if (!CountRowsOnly) {
+            RowBuffer.resize(InputColumns, TUnboxedValuePod());
+            std::transform(RowBuffer.begin(), RowBuffer.end(), std::back_inserter(RowBufferPointers), [&](TUnboxedValue& val) {
+                return &val;
+            });
+
+            // TODO: don't really need the i/o converter for the last input/output column
+            for (auto type : InputTypes) {
+                InputReaders.push_back(MakeBlockReader(typeInfoHelper, type));
+                InputItemConverters.push_back(MakeBlockItemConverter(typeInfoHelper, type, pgBuilder));
+            }
         }
 
         for (auto type : OutputTypes) {
@@ -2726,12 +2823,19 @@ public:
         if (!BypassActivated) {
             MKQL_ENSURE(!Draining && !SourceEmpty, "Can't fill while draining or when the source is exhausted");
 
+            if (Keyless) {
+                while (CurrentInputBatchPtr < CurrentInputBatchSize) {
+                    UnpackNextRowFromCurrentInputBlock();
+                    ProcessKeylessRow(RowBufferPointers.data());
+                }
+                return EFillState::ContinueFilling;
+            }
             if (!PrefetchStringKeys.empty() && CanPrefetch()) {
                 return ProcessNativeStringBlock();
             }
             while (CurrentInputBatchPtr < CurrentInputBatchSize) {
                 UnpackNextRowFromCurrentInputBlock();
-                const EFillState result = ProcessInputRow(RowBufferPointers.data());
+                const EFillState result = ProcessKeyedRow(RowBufferPointers.data());
                 if (result != EFillState::ContinueFilling) {
                     return result;
                 }
@@ -2972,6 +3076,7 @@ private:
     size_t OutputColumns;
 
     const size_t MaxOutputBlockLen;
+    const bool CountRowsOnly;
 
     std::vector<std::unique_ptr<IBlockReader>> InputReaders;
     std::vector<std::unique_ptr<IBlockItemConverter>> InputItemConverters;
@@ -3591,7 +3696,7 @@ IComputationNode* WrapDqHashOperator(TCallable& callable, const TComputationNode
         }
     } else {
         isAggregator = true;
-        enableSpilling = AS_VALUE(TDataLiteral, operatorParams->GetValue(NDqHashOperatorParams::CombineParamMemLimit))->AsValue().Get<bool>();
+        enableSpilling = params.EnableSpilling;
     }
 
     size_t maxOutputBlockLen = 0;

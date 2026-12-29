@@ -7,6 +7,8 @@ items:
     href: commands.md
   - name: Service commands
     href: commands/service.md
+  - name: Command completion
+    href: commands/config-completion.md
   - name: Global options
     href: commands/global-options.md
   - name: YDB CLI commands
@@ -15,12 +17,28 @@ items:
       href: table-attribute-add.md
     - name: table attribute drop
       href: table-attribute-drop.md
+    - name: Database attributes
+      href: commands/database-attribute.md
+    - name: Cluster initialization
+      href: commands/cluster-bootstrap.md
+    - name: Cluster maintenance (admin cluster maintenance)
+      href: commands/maintenance.md
+    - name: Databases (admin database)
+      href: commands/admin-database.md
+    - name: Nodes (admin node)
+      href: commands/admin-node.md
+    - name: Tablets (admin tablet)
+      href: commands/admin-tablet.md
   - name: Working with the DB schema
     items:
     - name: List of objects
       href: commands/scheme-ls.md
     - name: Information about the object
       href: commands/scheme-describe.md
+    - name: Copying objects (scheme cp)
+      href: commands/scheme-cp.md
+    - name: Removing objects (scheme rm)
+      href: commands/scheme-rm.md
     - name: Permissions
       href: commands/scheme-permissions.md
     - name: Directories
@@ -59,10 +77,14 @@ items:
       href: topic-drop.md
     - name: Adding a topic consumer
       href: topic-consumer-add.md
+    - name: Topic consumer information
+      href: topic-consumer-describe.md
     - name: Deleting a topic consumer
       href: topic-consumer-drop.md
     - name: Saving a consumer offset
       href: topic-consumer-offset-commit.md
+    - name: Resetting consumer offsets
+      href: topic-consumer-offset-reset.md
     - name: Reading messages from a topic
       href: topic-read.md
     - name: Writing messages to a topic
@@ -114,18 +136,24 @@ items:
       href: commands/discovery-list.md
     - name: Authentication
       href: commands/discovery-whoami.md
+    - name: Getting an authentication token
+      href: auth-get-token.md
     - name: Displaying connection parameters
       href: commands/config-info.md
     - name: Getting the YDB CLI version
       href: version.md
     - name: Health check
       href: commands/monitoring-healthcheck.md
+    - name: Connection diagnostics
+      href: commands/debug.md
   - name: Load testing
     items:
     - name: Overview
       href: commands/workload/index.md
     - name: Stock load
       href: commands/workload/stock.md
+    - name: Log workload
+      href: workload-log.md
     - name: ClickBench load
       href: workload-click-bench.md
     - name: Key-Value load

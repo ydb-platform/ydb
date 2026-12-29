@@ -3,6 +3,8 @@
 #include "datashard_txs.h"
 
 #include <ydb/core/base/statestorage.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
@@ -222,10 +224,6 @@ static void OutOfSpace(TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::DISK_GROUP_OUT_OF_SPACE);
 }
 
-static void DiskSpaceExhausted(TEvDataShard::TEvUploadRowsResponse& response) {
-    response.Record.SetStatus(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-}
-
 static void WrongShardState(TEvDataShard::TEvUploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
 }
@@ -249,10 +247,6 @@ static bool TryDelayS3UploadRows(TDataShard*, TEvDataShard::TEvUploadRowsRequest
 
 static void OutOfSpace(TEvDataShard::TEvS3UploadRowsResponse& response) {
     response.Record.SetStatus(NKikimrTxDataShard::TError::DISK_GROUP_OUT_OF_SPACE);
-}
-
-static void DiskSpaceExhausted(TEvDataShard::TEvS3UploadRowsResponse& response) {
-    response.Record.SetStatus(NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
 }
 
 static void WrongShardState(TEvDataShard::TEvS3UploadRowsResponse& response) {
@@ -313,13 +307,10 @@ static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvS3Upload
     return self->IsImportingReplica();
 }
 
-template <typename TEvResponse>
-using TSetStatusFunc = void(*)(TEvResponse&);
-
-template <typename TEvResponse, typename TEvRequest>
+template <typename TEvResponse, typename TEvRequest, typename TSetStatusFunc = void(*)(TEvResponse&)>
 static void Reject(TDataShard* self, TEvRequest& ev, const TString& txDesc,
         ERejectReasons rejectReasons, const TString& rejectDescription,
-        TSetStatusFunc<TEvResponse> setStatusFunc, const TActorContext& ctx,
+        TSetStatusFunc setStatusFunc, const TActorContext& ctx,
         TDataShard::ELogThrottlerType logThrottlerType)
 {
     if (self->GetLogThrottler(logThrottlerType).Kick()) {
@@ -383,10 +374,18 @@ static bool MaybeReject(TDataShard* self, TEvRequest& ev, const TActorContext& c
             Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, &OutOfSpace, ctx, logThrottlerType);
             return true;
         } else if (self->IsSubDomainOutOfSpace()) {
-            self->IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-            rejectReasons = ERejectReasons::DiskSpace;
-            rejectDescription = "Cannot perform writes: database is out of disk space";
-            Reject<TEvResponse, TEvRequest>(self, ev, txDesc, rejectReasons, rejectDescription, &DiskSpaceExhausted, ctx, logThrottlerType);
+            const bool quota = self->IsSubDomainDiskQuotaExceeded();
+            const bool storage = self->IsSubDomainStorageSpaceExhausted();
+            const auto setStatus = [quota, storage](TEvResponse& response) {
+                response.Record.SetStatus(storage && !quota
+                    ? NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED
+                    : NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+                if (quota || storage) {
+                    NYql::IssuesToMessage(NKikimr::NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage), response.Record.MutableIssues());
+                }
+            };
+            Reject<TEvResponse, TEvRequest>(self, ev, txDesc, ERejectReasons::DiskSpace,
+                self->RecordSubDomainSpaceRejection(), setStatus, ctx, logThrottlerType);
             return true;
         }
     }

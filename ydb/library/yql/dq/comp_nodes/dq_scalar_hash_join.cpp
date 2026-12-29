@@ -30,6 +30,7 @@ struct TDqScalarJoinMetadata {
     TDqJoinImplRenames Renames;
     EJoinKind Kind;
     TBlockHashJoinSettings Settings;
+    bool NeedsBuildKeyNullCheck = false;
     TSides<TVector<TType*>> UserTypes;
     TSides<TVector<int>> ColumnPermutation;
     TType* MarkType = nullptr;
@@ -254,7 +255,7 @@ private:
                                                               .Probe = Converters_.Probe->GetTupleLayout()},
                     SidesForLeftBuild(meta->Settings.LeftIsBuild(), IsAnyJoinLeft(meta->Settings.Any),
                                       IsAnyJoinRight(meta->Settings.Any)),
-                    std::move(markKeys))
+                    meta->NeedsBuildKeyNullCheck, std::move(markKeys))
             , Output_(meta, {.Build = MarkConverter_ ? MarkConverter_.get() : Converters_.Build.get(),
                              .Probe = Converters_.Probe.get()})
             , PairFilter_(std::move(pairFilter))
@@ -418,10 +419,14 @@ private:
                 Meta_->UserTypes);
         }
 
+        const TSides<const NPackedTuple::TTupleLayout*> tupleLayouts{
+            .Build = converters.Build->GetTupleLayout(),
+            .Probe = converters.Probe->GetTupleLayout(),
+        };
         state = ctx.HolderFactory.Create<TStreamState>(
             ctx, Flows_, std::move(converters), std::move(markConverter), std::move(markKeys), Meta_.get(),
             TPackedTuplePairFilter::TryCreate(ctx, Filters_, Meta_->UserTypes, Meta_->KeyColumns,
-                                              Meta_->ColumnPermutation));
+                                              Meta_->ColumnPermutation, tupleLayouts));
     }
 
     void RegisterDependencies() const final {
@@ -513,6 +518,8 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }
+    meta.NeedsBuildKeyNullCheck =
+        NeedsBuildKeyNullCheck(meta.InputTypes.Build, meta.KeyColumns.Build, meta.Settings.EqualNullsKeys);
 
     const auto flows = SidesForLeftBuild(leftIsBuild, leftFlow, rightFlow);
     TJoinFilters filters = ParseJoinFiltersForBuildSide(ctx, callable, filterStart, leftIsBuild);

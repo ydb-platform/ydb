@@ -4234,6 +4234,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         runtime.SetLogPriority(NKikimrServices::PERSQUEUE_READ_BALANCER, NLog::PRI_TRACE);
 
         runtime.GetAppData().PQConfig.SetBalancerWakeupIntervalSec(1);
+        runtime.GetAppData().PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
         runtime.GetAppData().FeatureFlags.SetEnableSeparateDiskSpaceQuotas(false);
 
         ui64 txId = 100;
@@ -4316,20 +4317,66 @@ Y_UNIT_TEST_SUITE(TSchemeShardSubDomainTest) {
         checkReporting(false);
         checkReporting(true);
 
+        const auto partitionId = topic.GetPartitions(0).GetPartitionId();
+        TActorId partitionActor;
+        const auto initObserver = runtime.AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+            if (ev->Get()->Partition == NPQ::TPartitionId(partitionId)) {
+                partitionActor = ev->Sender;
+            }
+        });
+        bool reportedQuota = false;
         bool reportedStorage = false;
         const auto observer = runtime.AddObserver<TEvPQ::TEvSubDomainStatus>([&](auto& ev) {
             const auto& status = ev->Get()->Record;
-            if (status.GetSubDomainDiskQuotaExceeded()) {
+            if (ev->Recipient == partitionActor && status.GetSpaceStatusKnown()) {
+                reportedQuota = status.GetSubDomainDiskQuotaExceeded();
                 reportedStorage = status.GetSubDomainStorageSpaceExhausted();
             }
         });
         RebootTablet(runtime, tabletId, sender);
-        runtime.WaitFor("read balancer resends both causes on reconnect", [&] { return reportedStorage; }, TDuration::Seconds(10));
+        runtime.WaitFor("read balancer resends both causes on reconnect",
+            [&] { return reportedQuota && reportedStorage; }, TDuration::Seconds(10));
 
         checkReporting(false);
-        runtime.WaitFor("read balancer returns to combined reporting", [&] { return !reportedStorage; }, TDuration::Seconds(10));
+        runtime.WaitFor("read balancer returns to combined reporting",
+            [&] { return reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
         checkReporting(true);
 
+        // Lift the quota while the nonempty partition is still blocked by storage exhaustion.
+        const auto setQuota = [&](ui64 bytes) {
+            TestAlterSubDomain(runtime, ++txId, "/MyRoot", TStringBuilder()
+                << R"(Name: "USER_1" DatabaseQuotas { data_size_hard_quota: )" << bytes << " }");
+            env.TestWaitNotification(runtime, txId);
+        };
+        setQuota(0);
+        runtime.WaitFor("storage alone blocks writes", [&] { return !reportedQuota && reportedStorage; }, TDuration::Seconds(10));
+
+        const auto write = [&] {
+            auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+            auto* partition = request->Record.MutablePartitionRequest();
+            partition->SetPartition(partitionId);
+            partition->SetIsDirectWrite(true);
+            auto* cmd = partition->AddCmdWrite();
+            cmd->SetData("message");
+            cmd->SetDisableDeduplication(true);
+            runtime.SendToPipe(tabletId, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(sender, TDuration::Seconds(5));
+        };
+        const auto blocked = write();
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT_EQUAL(blocked->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Record.GetErrorReason(), "database storage space exhausted");
+
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(scope, false));
+        runtime.WaitFor("read balancer clears both causes", [&] { return !reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
+        const auto accepted = write();
+        UNIT_ASSERT(accepted);
+        UNIT_ASSERT_EQUAL(accepted->Get()->Record.GetErrorCode(), NPersQueue::NErrorCode::OK);
+        UNIT_ASSERT_VALUES_EQUAL(accepted->Get()->Record.GetPartitionResponse().CmdWriteResultSize(), 1);
+
+        setQuota(1);
+        runtime.WaitFor("quota blocks writes again", [&] { return reportedQuota && !reportedStorage; }, TDuration::Seconds(10));
         TestDropPQGroup(runtime, ++txId, "/MyRoot/USER_1", "Topic1");
         env.TestWaitNotification(runtime, txId);
         env.SimulateSleep(runtime, TDuration::Seconds(1));

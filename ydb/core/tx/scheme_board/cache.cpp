@@ -3043,9 +3043,9 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
     void ShrinkCache() {
         if (Cache.Shrink()) {
-            Send(SelfId(), new TEvents::TEvWakeup());
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

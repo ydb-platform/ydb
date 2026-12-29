@@ -60,7 +60,7 @@ namespace {
                 const TLogoBlobID id(1000, 1, first + i + 1, 0, PayloadBytes, 0, 1);
                 request->AddVPut(id, TRcBuf(payload), nullptr, false, false, false, nullptr, {}, false);
             }
-            env.Runtime->Send(IEventHandle::Create(queue, test.Edge, request.release()), queue.NodeId());
+            env.Runtime->Send(IEventHandle::New(queue, test.Edge, request.release()), queue.NodeId());
             auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(
                 test.Edge, false, env.Runtime->GetClock() + TDuration::Seconds(10));
             Y_ABORT_UNLESS(reply);
@@ -168,7 +168,7 @@ namespace {
                 if (samples) {
                     sent[slot] = TClock::now();
                 }
-                runtime.Send(IEventHandle::Create(queue, edge, event.release()), queue.NodeId());
+                runtime.Send(IEventHandle::New(queue, edge, event.release()), queue.NodeId());
             };
             const ui32 depth = Min(count, QueueDepth);
             for (ui32 slot = 0; slot < depth; ++slot) {

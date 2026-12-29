@@ -527,6 +527,30 @@ Y_UNIT_TEST(KillSession) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(ModuleOperations) {
+    TCases cases = {
+        {"create module `/Root/app/udfs/geo` from `module_storage`.`geo/v3/geo.tar` with(TYPE='wasm')",
+         "CREATE MODULE `/Root/app/udfs/geo` FROM `module_storage`.`geo/v3/geo.tar` WITH (TYPE = 'wasm');\n"},
+        {"create module geo from `/Root/app/geo_package` with(type='wasm')",
+         "CREATE MODULE geo FROM `/Root/app/geo_package` WITH (type = 'wasm');\n"},
+        {"create module mOdUlE from MoDuLe.moDule with(TyPe='wasm',mOdUlE='value')",
+         "CREATE MODULE mOdUlE FROM MoDuLe.moDule WITH (\n\tTyPe = 'wasm',\n\tmOdUlE = 'value'\n);\n"},
+        {"create module geo from mOdUlE with(TYPE='wasm')",
+         "CREATE MODULE geo FROM mOdUlE WITH (TYPE = 'wasm');\n"},
+        {"create module geo from List with(TYPE='wasm')",
+         "CREATE MODULE geo FROM List WITH (TYPE = 'wasm');\n"},
+        {"create module geo from List.file with(TYPE='wasm')",
+         "CREATE MODULE geo FROM List.file WITH (TYPE = 'wasm');\n"},
+        {"create module geo from storage.List with(TYPE='wasm')",
+         "CREATE MODULE geo FROM storage.List WITH (TYPE = 'wasm');\n"},
+        {"drop module mOdUlE", "DROP MODULE mOdUlE;\n"},
+        {"drop module `/Root/app/udfs/geo`", "DROP MODULE `/Root/app/udfs/geo`;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(ObjectOperations) {
     TCases cases = {
         {"alter oBject usEr (TYpe abcde) Set (a = b)",
@@ -2007,6 +2031,21 @@ Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
         SubstGlobal(query, "{skip}", keyword);
         cases.emplace_back(query, expected);
     }
+    cases.emplace_back(
+        "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO aCtIoN PATTERN (aCtIoN fIrSt) DEFINE fIrSt AS TRUE);",
+        TrimIndent(R"sql(
+            SELECT
+                *
+            FROM
+                plato.Input MATCH_RECOGNIZE (
+                    AFTER MATCH SKIP TO aCtIoN
+                    PATTERN (aCtIoN fIrSt)
+                    DEFINE
+                        fIrSt AS TRUE
+                )
+            ;
+
+        )sql"));
     for (bool ansiLexer : {false, true}) {
         TSetup setup(ansiLexer);
         setup.Run(cases);

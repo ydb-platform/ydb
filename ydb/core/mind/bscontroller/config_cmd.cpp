@@ -140,7 +140,7 @@ namespace NKikimr::NBsController {
                         for (bool value : settings.GetEnableDonorMode()) {
                             Self->DonorMode = value;
                             db.Table<T>().Key(true).Update<T::DonorModeEnable>(Self->DonorMode);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->DonorMode = Self->DonorMode;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -172,16 +172,25 @@ namespace NKikimr::NBsController {
                             Self->PDiskSpaceColorBorder = static_cast<T::PDiskSpaceColorBorder::Type>(value);
                             db.Table<T>().Key(true).Update<T::PDiskSpaceColorBorder>(Self->PDiskSpaceColorBorder);
                         }
-                        if (settings.DatabaseSpaceBlockColorSize() || settings.DatabaseSpaceUnblockColorSize()) {
+                        const bool updateThresholds = settings.DatabaseSpaceBlockColorSize() || settings.DatabaseSpaceUnblockColorSize();
+                        if (updateThresholds) {
                             db.Table<T>().Key(true).Update<T::DatabaseSpaceBlockColor, T::DatabaseSpaceUnblockColor>(
                                 databaseSpaceBlockColor, databaseSpaceUnblockColor);
                             Self->DatabaseSpace.SetThresholds(databaseSpaceBlockColor, databaseSpaceUnblockColor);
+                        }
+                        const auto& separateErrors = settings.GetEnableSeparateDatabaseSpaceErrors();
+                        if (!separateErrors.empty()) {
+                            const bool enabled = *separateErrors.rbegin();
+                            db.Table<T>().Key(true).Update<T::EnableSeparateDatabaseSpaceErrors>(enabled);
+                            Self->DatabaseSpace.SetSeparateErrors(enabled);
+                        }
+                        if (updateThresholds || !separateErrors.empty()) {
                             Self->CommitDatabaseSpaceChanges(db);
                         }
                         for (bool value : settings.GetEnableGroupLayoutSanitizer()) {
                             Self->GroupLayoutSanitizerEnabled = value;
                             db.Table<T>().Key(true).Update<T::GroupLayoutSanitizer>(Self->GroupLayoutSanitizerEnabled);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->GroupLayoutSanitizerEnabled = Self->GroupLayoutSanitizerEnabled;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -189,21 +198,21 @@ namespace NKikimr::NBsController {
                             GroupLayoutPolicyChanged |= Self->AllowMultipleRealmsOccupation != value;
                             Self->AllowMultipleRealmsOccupation = value;
                             db.Table<T>().Key(true).Update<T::AllowMultipleRealmsOccupation>(Self->AllowMultipleRealmsOccupation);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->AllowMultipleRealmsOccupation = Self->AllowMultipleRealmsOccupation;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
                         for (bool value : settings.GetUseSelfHealLocalPolicy()) {
                             Self->UseSelfHealLocalPolicy = value;
                             db.Table<T>().Key(true).Update<T::UseSelfHealLocalPolicy>(Self->UseSelfHealLocalPolicy);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->UseSelfHealLocalPolicy = Self->UseSelfHealLocalPolicy;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
                         for (bool value : settings.GetTryToRelocateBrokenDisksLocallyFirst()) {
                             Self->TryToRelocateBrokenDisksLocallyFirst = value;
                             db.Table<T>().Key(true).Update<T::TryToRelocateBrokenDisksLocallyFirst>(Self->TryToRelocateBrokenDisksLocallyFirst);
-                            auto ev = std::make_unique<TEvControllerUpdateSelfHealInfo>();
+                            auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                             ev->TryToRelocateBrokenDisksLocallyFirst = Self->TryToRelocateBrokenDisksLocallyFirst;
                             Self->Send(Self->SelfHealId, ev.release());
                         }
@@ -218,6 +227,12 @@ namespace NKikimr::NBsController {
                             db.Table<T>().Key(true).Update<T::BridgeSyncMaxSyncers>(Self->BridgeSyncMaxSyncers);
                             Self->ScheduleSyncers();
                         }
+                        for (ui32 value : settings.GetBridgeSyncVerticalSlots()) {
+                            Self->BridgeSyncVerticalSlots = value;
+                            db.Table<T>().Key(true).Update<T::BridgeSyncVerticalSlots>(Self->BridgeSyncVerticalSlots);
+                            Self->ScheduleSyncers();
+                        }
+                        Self->TrimVerticalSyncTargets();
                         return;
                     }
 
@@ -491,7 +506,7 @@ namespace NKikimr::NBsController {
                 }
                 *Ev->Record.MutableResponse()->MutableAppliedDataCenterStates() = SerializeDataCenterStates(Self->DataCenterStates);
                 if (NotifyId == Self->GroupStateActorId) {
-                    Self->Send(NotifyId, new NGroupSyncer::TEvGroupState::TEvProposalResult, 0, Cookie);
+                    Self->Send(NotifyId, NActors::NewEvent<NGroupSyncer::TEvGroupState::TEvProposalResult>(), 0, Cookie);
                 } else {
                     TActivationContext::Send(new IEventHandle(NotifyId, Self->SelfId(), Ev.Release(), 0, Cookie));
                 }

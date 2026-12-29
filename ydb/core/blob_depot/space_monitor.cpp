@@ -87,7 +87,7 @@ namespace NKikimr::NBlobDepot {
         for (auto& [groupId, group] : Groups) {
             if (!group.StatusRequestInFlight) {
                 group.StatusRequestInFlight = true;
-                SendToBSProxy(Self->SelfId(), groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()), groupId);
+                SendToBSProxy(Self->SelfId(), groupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()), groupId);
             }
         }
 

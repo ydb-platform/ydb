@@ -36,7 +36,7 @@ void TBaseQuotaRequester::Bootstrap(const NActors::TActorContext&) {
 }
 
 void TBaseQuotaRequester::PassAway() {
-    Send(Parent, new TEvents::TEvWakeup());
+    Send(Parent, NActors::NewEvent<TEvents::TEvWakeup>());
     TActorBootstrapped::PassAway();
 }
 
@@ -73,7 +73,7 @@ void TBaseQuotaRequester::Handle(TEvents::TEvWakeup::TPtr&) {
             PassAway();
         } else {
             WaitingForDeadlinedRequests = true;
-            Schedule(Opts.QuotaRequestDeadline, new TEvents::TEvWakeup());
+            Schedule(Opts.QuotaRequestDeadline, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 }
@@ -85,7 +85,7 @@ void TBaseQuotaRequester::RequestQuota() {
 }
 
 void TBaseQuotaRequester::SleepUntilNextRequest(TDuration duration) {
-    Schedule(duration, new TEvents::TEvWakeup());
+    Schedule(duration, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 TKesusQuotaRequester::TKesusQuotaRequester(const NKikimr::TOptions& opts, NKikimr::TRequestStats& stats, TActorId parent, size_t kesusIndex, size_t resourceIndex)

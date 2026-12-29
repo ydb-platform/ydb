@@ -26,6 +26,10 @@ public:
     // Library code calls this function before any request attempt.
     virtual void NotifyNewAttempt() = 0;
 
+    // Exclude the last attempt from the retry budget.
+    // Called when a request completes without retriable errors.
+    virtual void DiscountLastAttempt() = 0;
+
     // OnRetriableError is called whenever client gets YT error that can be retried (e.g. operation limit exceeded).
     // OnGenericError is called whenever request failed due to generic error like network error.
     //
@@ -62,6 +66,7 @@ public:
     explicit TAttemptLimitedRetryPolicy(ui32 attemptLimit, const TConfigPtr& config);
 
     void NotifyNewAttempt() override;
+    void DiscountLastAttempt() override;
 
     TMaybe<TDuration> OnGenericError(const std::exception& e) override;
     TMaybe<TDuration> OnRetriableError(const TErrorResponse& e) override;

@@ -2,6 +2,7 @@
 
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/charset/utf8.h>
@@ -172,6 +173,45 @@ TWorkerId WaitReplicatingIndexWorker(TSchemaSyncEnv& env) {
     return TWorkerId(0, 0, 0);
 }
 
+// Forwards everything to the source tx proxy; holds topic alters while closed, released in order.
+class TTopicAlterGate: public TActor<TTopicAlterGate> {
+public:
+    static constexpr ui64 ReleaseOneTag = 0x7a12;
+
+    TTopicAlterGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed, std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseOneTag) {
+            if (!Held.empty()) {
+                TActivationContext::Forward(Held.front(), Proxy);
+                Held.pop_front();
+            }
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction && Closed->load()
+            && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme().GetOperationType()
+                == NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup)
+        {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TDeque<TAutoPtr<IEventHandle>> Held;
+};
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncStates) {
@@ -262,6 +302,43 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 0);
+    }
+
+    // PAUSE stops a stream creator with a topic alter in flight. It commits after the replacement
+    // creator's alter was described: that ApplyIf fails on a stale path version and must be retried.
+    Y_UNIT_TEST(PauseDuringTopicAlterReachesPaused) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        auto& runtime = env.Source.GetRuntime();
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto held = std::make_shared<std::atomic<ui32>>(0);
+        const auto gate = runtime.Register(new TTopicAlterGate(runtime.GetLocalServiceId(MakeTxProxyID()), closed, held));
+        runtime.RegisterService(MakeTxProxyID(), gate);
+        auto releaseOne = [&] {
+            runtime.Send(IEventHandle::New(gate, env.Source.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>(TTopicAlterGate::ReleaseOneTag)));
+        };
+
+        env.Exec(env.Source, CreateT);
+        env.WaitFor([&] { return held->load() == 1; }, "first creator's consumer add held");
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return held->load() == 2; }, "replacement creator's consumer add held");
+
+        releaseOne();
+        const auto feed = env.Source.GetDescription("/Root/src/t").GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t/" + feed + "/streamImpl")
+                .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().ConsumersSize() == 1;
+        }, "first creator's consumer committed");
+        closed->store(false);
+        releaseOne();
+
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return desc.GetState().HasPaused() && env.StreamState(tid) == ui32(TReplication::EStreamState::Ready);
+        }, "paused with the stream ready");
     }
 
     Y_UNIT_TEST(DoneWaitsForRemoval) {
@@ -463,6 +540,109 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         UNIT_ASSERT_VALUES_EQUAL(env.SchemaObjectRows(), 1);
         env.Exec(env.Destination, TStringBuilder() << "DROP ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath << "`;");
         env.WaitFor([&] { return !DstExists(env, TSchemaSyncEnv::ReplicationPath); }, "replication dropped");
+    }
+
+    // DONE keeps the last walk's table that the account cannot describe as a row with the reason, across a reboot.
+    Y_UNIT_TEST_TWIN(DoneKeepsUndescribableTable, RebootBeforeDone) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        // Without inheritance the list right on /Root/src does not reach the table.
+        NYdb::NScheme::TSchemeClient client(env.Source.GetDriver());
+        const auto status = client.ModifyPermissions("/Root/src/t",
+            NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        auto listed = [&] {
+            const auto desc = env.Describe();
+            return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
+                return entry.GetSrcPath() == "/Root/src/t" && entry.GetReason().StartsWith("Cannot describe table: UNAUTHORIZED");
+            });
+        };
+        env.WaitFor(listed, "table listed with its reason");
+        if (RebootBeforeDone) {
+            SetState(env, "STATE = 'PAUSED'");
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            env.RebootController();
+            UNIT_ASSERT_C(listed(), env.Describe().ShortDebugString());
+        }
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        for (bool reboot : {false, true}) {
+            if (reboot) {
+                env.RebootController();
+            }
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(desc.GetState().HasDone(), desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            const auto object = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_BLOCKED);
+            UNIT_ASSERT_C(object.has_value(), desc.ShortDebugString());
+            UNIT_ASSERT(!object->HasTargetId());
+            UNIT_ASSERT_VALUES_EQUAL((int)object->GetKind(), (int)TObject::OBJECT_KIND_TABLE);
+            UNIT_ASSERT_STRING_CONTAINS(object->GetIssue(), "Not replicated: Cannot describe table: UNAUTHORIZED");
+        }
+    }
+
+    // A followed table kept at DONE for its skipped index does not hide the reason its undescribable replacement is skipped.
+    Y_UNIT_TEST_TWIN(DoneKeepsUndescribableReplacementOfKeptTable, RebootAfterDone) {
+        using TObject = NKikimrReplication::TSchemaSyncState;
+        const TString user = "replicator@builtin";
+        auto flags = TSchemaSyncEnv::DefaultFlags();
+        flags.SetEnableAsyncIndexReplication(false);
+        const TString create = "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key), INDEX by_async GLOBAL ASYNC ON (value));";
+        TSchemaSyncEnv env(true, flags, {
+            create,
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().NotReplicatedObjectsSize() == 1 && env.SyncDoneTargets() == 1;
+        }, "index listed, scan confirmed");
+
+        // Re-created while paused: the first round after the resume sees only the replacement.
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
+        env.Exec(env.Source, create);
+        NYdb::NScheme::TSchemeClient client(env.Source.GetDriver());
+        const auto status = client.ModifyPermissions("/Root/src/t",
+            NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+        // No later round applies: a second missing round would retire the old row.
+        auto seen = std::make_shared<std::atomic<bool>>(false);
+        InstallControllerGate(env, [seen](THolder<IActor> controller) -> IActor* {
+            return new TRoundsAfterSkipGate(std::move(controller), "/Root/src/t", "Cannot describe table: UNAUTHORIZED", seen);
+        });
+        SetState(env, "STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return seen->load() && AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [](const auto& entry) {
+                return entry.GetSrcPath() == "/Root/src/t" && entry.GetReason().StartsWith("Cannot describe table: UNAUTHORIZED");
+            });
+        }, "replacement listed with its reason", TDuration::Seconds(30));
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused again");
+        // The old row waits for a second missing round.
+        UNIT_ASSERT_VALUES_EQUAL_C(env.Describe().GetSchemaSync().GetObjectCount(), 1, env.Describe().ShortDebugString());
+
+        SetState(env, "STATE = 'DONE', FAILOVER_MODE = 'FORCE'");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        if (RebootAfterDone) {
+            env.RebootController();
+        }
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 2, desc.ShortDebugString());
+        const auto old = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_ACTIVE);
+        UNIT_ASSERT_C(old.has_value(), desc.ShortDebugString());
+        const auto replacement = FindObject(env, "/Root/src/t", TObject::OBJECT_STATE_BLOCKED);
+        UNIT_ASSERT_C(replacement.has_value(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL((int)replacement->GetKind(), (int)TObject::OBJECT_KIND_TABLE);
+        UNIT_ASSERT_STRING_CONTAINS(replacement->GetIssue(), "Not replicated: Cannot describe table: UNAUTHORIZED");
     }
 
     // A table kept at DONE for its skipped index does not hide a skipped topic that the last walk saw at its path.

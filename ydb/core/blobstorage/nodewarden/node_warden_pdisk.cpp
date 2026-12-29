@@ -125,10 +125,24 @@ namespace NKikimr::NStorage {
         } else {
             pdiskConfig->SpaceColorBorder = NKikimrBlobStorage::TPDiskSpaceColor::CYAN;
         }
+        auto apply = [&](const NKikimrBlobStorage::TPDiskConfig& cfg, TStringBuf source) {
+            if (auto error = pdiskConfig->Apply(&cfg)) {
+                YDB_LOG_WARN("Ignoring invalid PDisk scheduler weights",
+                    {"marker", "NW129"},
+                    {"PDiskId", pdiskID},
+                    {"path", path},
+                    {"source", source},
+                    {"error", *error});
+                if (configWarning && configWarning->empty()) {
+                    *configWarning = TStringBuilder() << "Ignoring scheduler weights from " << source
+                        << " because " << *error;
+                }
+            }
+        };
         if (pdisk.HasPDiskConfig()) {
-            pdiskConfig->Apply(&pdisk.GetPDiskConfig());
+            apply(pdisk.GetPDiskConfig(), "PDiskConfig");
         }
-        pdiskConfig->Apply(&Cfg->PDiskConfigOverlay);
+        apply(Cfg->PDiskConfigOverlay, "PDiskConfigOverlay");
         if (pdisk.HasExpectedSerial()) {
             pdiskConfig->ExpectedSerial = pdisk.GetExpectedSerial();
         }
@@ -163,19 +177,23 @@ namespace NKikimr::NStorage {
                     diskMode = NPDisk::NSectorMap::DiskModeFromString(splitted[3]);
                 }
 
-                auto& maps = Cfg->SectorMaps;
-                if (auto it = maps.find(path); it == maps.end()) {
-                    const auto compression = NPDisk::NSectorMap::TryGetCompressionFromPath(path);
+                const auto [it, inserted] = Cfg->SectorMaps.try_emplace(path);
+                TIntrusivePtr<NPDisk::TSectorMap>& map = it->second;
+                if (inserted) {
+                    const std::optional<NPDisk::NSectorMap::ECompression> compression =
+                        NPDisk::NSectorMap::TryGetCompressionFromPath(path);
                     Y_ABORT_UNLESS(compression, "Invalid SectorMap compression in path: %s", path.c_str());
-                    maps[path] = new NPDisk::TSectorMap(size, diskMode, *compression);
-                    maps[path]->ZeroInit(1000); // Format PDisk
+                    map = MakeIntrusive<NPDisk::TSectorMap>(size, diskMode, *compression);
+                    map->ZeroInit(1000); // Format PDisk
                 }
 
-                const auto& map = maps[path];
                 bool found = false;
                 for (const auto& drive : MockDevicesConfig.GetDevices()) {
                     if (drive.GetPath() == path) {
-                        map->Serial = drive.GetSerialNumber();
+                        // PDisk may already be reading the serial of an existing map during startup.
+                        if (inserted) {
+                            map->Serial = drive.GetSerialNumber();
+                        }
                         found = true;
                         break;
                     }
@@ -1198,7 +1216,7 @@ namespace NKikimr::NStorage {
                 PendingRecord.emplace(std::move(record));
                 return WritePendingRecord(std::move(msg->Metadata));
             }
-            Forward = IEventHandle::CreateUnique(OriginalEv->Sender, SelfId(),
+            Forward = IEventHandle::MakeUnique(OriginalEv->Sender, SelfId(),
                 NActors::NewEvent<TEvNodeWardenReadMetadataResult>(msg->PDiskGuid, msg->Outcome, std::move(record)),
                 0, OriginalEv->Cookie);
             PassAway();
@@ -1341,7 +1359,7 @@ namespace NKikimr::NStorage {
             result->CheckpointRetry = retry;
             result->EmptyVoter = EmptyVoter && request.Vote;
             result->HigherRound = higherRound;
-            Forward = IEventHandle::CreateUnique(OriginalEv->Sender, SelfId(), result.release(), 0, OriginalEv->Cookie);
+            Forward = IEventHandle::MakeUnique(OriginalEv->Sender, SelfId(), result.release(), 0, OriginalEv->Cookie);
             PassAway();
         }
 
@@ -1537,12 +1555,12 @@ namespace NKikimr::NStorage {
         } else if (msg.Forward) {
             switch (msg.Forward->GetTypeRewrite()) {
                 case TEvNodeWardenReadMetadata::EventType:
-                    msg.Forward = IEventHandle::CreateUnique(msg.Forward->Sender, SelfId(),
+                    msg.Forward = IEventHandle::MakeUnique(msg.Forward->Sender, SelfId(),
                         NActors::NewEvent<TEvNodeWardenReadMetadataResult>(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR, NKikimrBlobStorage::TPDiskMetadataRecord{}),
                         0, msg.Forward->Cookie);
                     break;
                 case TEvNodeWardenWriteMetadata::EventType:
-                    msg.Forward = IEventHandle::CreateUnique(msg.Forward->Sender, SelfId(),
+                    msg.Forward = IEventHandle::MakeUnique(msg.Forward->Sender, SelfId(),
                         NActors::NewEvent<TEvNodeWardenWriteMetadataResult>(*msg.Forward->Get<TEvNodeWardenWriteMetadata>(), std::nullopt,
                             NPDisk::EPDiskMetadataOutcome::ERROR),
                         0, msg.Forward->Cookie);

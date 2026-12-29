@@ -48,32 +48,7 @@ void TWorkloadCommandBuildIndex::DoConfig(TConfig& config) {
 }
 
 int TWorkloadCommandBuildIndex::DoRun() {
-    if (Params.IndexType == "None") {
-        return EXIT_SUCCESS;
-    }
-
-    TStringBuilder ddlQuery;
-    ddlQuery << "ALTER TABLE `" << Params.DbPath << "/" << Params.TableOpts.Name << "`\n";
-    ddlQuery << "ADD INDEX `" << Params.IndexName << "`\n";
-    ddlQuery << "GLOBAL USING vector_kmeans_tree\n";
-    ddlQuery << "ON (embedding)\n";
-    ddlQuery << "WITH (\n";
-    ddlQuery << "    " << Params.GetDistanceDDL();
-    // When VectorDimension is 0, omit vector_type/vector_dimension so the server
-    // autodetects them from the table data. This is used for datasets imported
-    // from an external source (e.g. S3) whose dimension is not known in advance.
-    if (Params.VectorOpts.VectorDimension) {
-        ddlQuery << ",\n    vector_type=" << Params.VectorOpts.VectorType;
-        ddlQuery << ",\n    vector_dimension=" << Params.VectorOpts.VectorDimension;
-    }
-    if (Params.KmeansTreeLevels) {
-        ddlQuery << ",\n    levels=" << Params.KmeansTreeLevels;
-    }
-    if (Params.KmeansTreeClusters) {
-        ddlQuery << ",\n    clusters=" << Params.KmeansTreeClusters;
-    }
-    ddlQuery << "\n);";
-
+    const auto ddlQuery = Params.GetBuildIndexQuery();
     if (!ddlQuery.empty()) {
         Cout << "Build vector index ..."  << Endl;
         HandleQuery(ddlQuery);

@@ -319,7 +319,7 @@ namespace NKikimr::NBlobDepot {
                         Self->MoveData.BlobLocator.HasBlobSeqId() && mappingChanged) {
                     Self->MoveData.RecordTouched = true;
                     if (Self->CancelInternalHotWriteWait(Self->MoveData.GetCopyBytes(), Self->SelfId())) {
-                        Self->Send(Self->SelfId(), new TEvMoveDataContinue);
+                        Self->Send(Self->SelfId(), NActors::NewEvent<TEvMoveDataContinue>());
                     }
                 }
                 if (outcome != EUpdateOutcome::DROP && !Self->MoveData.NeedsAnotherPass &&

@@ -1,4 +1,14 @@
+## v3.32.0
+
+* Fixed a deadlock when a Topic ACK handler releases the last producer reference. Write session event handlers and `WaitEvent` subscribers can now release the session during notification.
+
+* Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
+
+* Fixed `ExecuteQuery` losing the Arrow schema, record batches and truncation flag when combining result parts.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
+
+* Added `TExportToS3Settings::Region`, sent as the export's S3 signing region and filled from the export metadata.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.
 
@@ -15,6 +25,8 @@
 * Added two UpDownCounters and one ObservableGauge for named Topic readers: `ydb.topic.reader.local_buffer.messages`, `ydb.topic.reader.credit_balance_bytes` and `ydb.topic.reader.local_buffer.message_age.max`.
 
 * Added `NMetrics::IObservableGaugeRegistry` and `NMetrics::IObservableGauge`. A metric registry that also implements `IObservableGaugeRegistry` gets the Topic Reader observable gauges `ydb.topic.reader.partition_session.count` and `ydb.topic.reader.commit_offset.lag.max` per topic. `ObservableGauge()` returns null when the registry cannot observe gauges, and the SDK does not ask it again; it throws on a transient failure, which the SDK retries. The OpenTelemetry plugin and the buffered registry implement the interface. The SDK observes points only for topics with active partition assignments; the OpenTelemetry plugin reports one 0 when such a series stops. With cumulative temporality opentelemetry-cpp 1.30.0 keeps exporting a stopped series (as 0) for the lifetime of the meter provider, so reader names or topics that change within a process add series up to the cardinality limit (2000 per gauge by default), beyond which the stopped series fold into one `otel.metric.overflow` point; delta temporality exports only current points.
+
+* Added draft `NMaintenance::TMaintenanceClient` to list cluster nodes and manage maintenance tasks, including locks, drain and cordon actions.
 
 * Added `TReadSessionEvent::TEndPartitionSessionEvent::GetChildPartitionKeyRanges()` to expose child key ranges after a split or merge.
 

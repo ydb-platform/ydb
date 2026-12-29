@@ -1,5 +1,6 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -155,21 +156,18 @@ void PreparePgTablesToUnpack(TSession session) {
 
 Y_UNIT_TEST_SUITE(KqpExtractPredicateLookup) {
 
-void Test(
+TDataQueryResult Test(
     const TString& query,
     const TString& answer,
-    THashSet<TString> allowScans = {},
-    NYdb::TParams params = TParamsBuilder().Build(),
-    bool withPgTypes = false,
-    std::optional<bool> newRbo = std::nullopt)
+    THashSet<TString> allowScans,
+    NYdb::TParams params,
+    bool withPgTypes,
+    bool newRbo)
 {
-    TKikimrSettings settings;
+    TKikimrSettings settings(RowTablePlanConfig(newRbo));
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
     settings.SetDisablePgCompatibility(!withPgTypes);
-    if (newRbo.has_value()) {
-        settings.SetWithSampleTables(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-    }
+    settings.SetWithSampleTables(false);
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();
@@ -178,9 +176,7 @@ void Test(
     if (withPgTypes) {
         PreparePgTablesToUnpack(session);
     }
-    if (newRbo.value_or(false)) {
-        EnableNewRbo(kikimr);
-    }
+    const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
 
     TExecDataQuerySettings execSettings;
     execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
@@ -194,7 +190,10 @@ void Test(
     auto explain = session.ExplainDataQuery(query).ExtractValueSync();
     UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
     UNIT_ASSERT(explain.GetPlan().contains("Lookup"));
-    if (newRbo.value_or(false)) {
+    if (newRbo) {
+        const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first > before.first);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
         // A base-table lookup after an index scan alone would also satisfy the plan check.
         UNIT_ASSERT_C(explain.GetAst().contains("KqpIndexLookupJoin"), explain.GetAst());
     }
@@ -213,6 +212,8 @@ void Test(
             UNIT_ASSERT(!read.GetMap().at("type").GetString().Contains("Scan"));
         }
     }
+
+    return result;
 }
 
 void TestRange(const TString& query, const TString& answer, ui64 rowsRead, int stagesCount = 1) {
@@ -484,7 +485,7 @@ Y_UNIT_TEST_TWIN(PointJoin, NewRbo) {
         {"/Root/SimpleKey", "/Root/UintComplexKeyWithIndex/Index/indexImplTable"},
         TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), /*withPgTypes=*/false, NewRbo);
 
-    // Keep the pgint4 query on its original optimizer settings.
+    // Keep the pgint4 query on the legacy optimizer.
     if (NewRbo) {
         return;
     }
@@ -503,11 +504,21 @@ Y_UNIT_TEST_TWIN(PointJoin, NewRbo) {
             ["2";"103";["Value3"];"103";["Value23"]]
         ])",
         {"/Root/PgKey"},
-        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /* withPgTypes */ true);
+        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /*withPgTypes=*/true, NewRbo);
 }
 
-Y_UNIT_TEST(SqlInJoin) {
-    Test(
+Y_UNIT_TEST_TWIN(SqlInJoin, NewRbo) {
+    // Old RBO scans SimpleKey and probes the composite key. New RBO reads one
+    // composite-key prefix and probes SimpleKey for each matching row.
+    auto testIn = [&](const TString& query, const TString& answer, i32 key, const TString& prefixTable, ui64 rows) {
+        auto result = Test(query, answer, {NewRbo ? prefixTable : "/Root/SimpleKey"},
+            TParamsBuilder().AddParam("$p").Int32(key).Build().Build(), /*withPgTypes=*/false, NewRbo);
+        AssertTableReads(result, prefixTable, rows);
+        AssertTableReads(result, "/Root/SimpleKey", NewRbo ? rows : 4);
+        return result;
+    };
+
+    testIn(
         R"(
             DECLARE $p AS Int32;
             $rows = (SELECT Key FROM `/Root/SimpleKey`);
@@ -519,10 +530,9 @@ Y_UNIT_TEST(SqlInJoin) {
             [[2];[102];["Value1"]];
             [[2];[103];["Value3"]]
         ])",
-        {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(1).Build().Build());
+        1, "/Root/ComplexKey", 2);
 
-    Test(
+    testIn(
         R"(
             DECLARE $p AS Int32;
             $rows = (SELECT Key FROM `/Root/SimpleKey`);
@@ -532,10 +542,9 @@ Y_UNIT_TEST(SqlInJoin) {
         R"([
             [[3u];[103];["Value2"]]
         ])",
-        {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(3).Build().Build());
+        3, "/Root/UintComplexKey", 1);
 
-    Test(
+    testIn(
         R"(
             DECLARE $p AS Int32;
             $rows = (SELECT Key FROM `/Root/SimpleKey`);
@@ -544,10 +553,9 @@ Y_UNIT_TEST(SqlInJoin) {
         )",
         R"([
         ])",
-        {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(-2).Build().Build());
+        -2, "/Root/UintComplexKey", 0);
 
-    Test(
+    auto indexed = testIn(
         R"(
             DECLARE $p AS Int32;
             $rows = (SELECT Key FROM `/Root/SimpleKey`);
@@ -557,8 +565,13 @@ Y_UNIT_TEST(SqlInJoin) {
         R"([
             [[3u];[103];["Value2"];["103-2"]]
         ])",
-        {"/Root/SimpleKey", "/Root/UintComplexKeyWithIndex/Index/indexImplTable"},
-        TParamsBuilder().AddParam("$p").Int32(3).Build().Build());
+        3, "/Root/UintComplexKeyWithIndex/Index/indexImplTable", 1);
+    AssertTableReads(indexed, "/Root/UintComplexKeyWithIndex", 1);
+
+    // Keep the pgint4 query on the legacy optimizer, as in PointJoin.
+    if (NewRbo) {
+        return;
+    }
 
     Test(
         R"(
@@ -573,7 +586,7 @@ Y_UNIT_TEST(SqlInJoin) {
             ["2";"103";["Value3"]]
         ])",
         {"/Root/PgKey"},
-        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /* withPgTypes */ true);
+        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /*withPgTypes=*/true, NewRbo);
 }
 
 } // suite

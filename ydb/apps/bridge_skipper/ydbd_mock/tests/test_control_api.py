@@ -110,6 +110,7 @@ class ControlOpsTest(ApiCase):
     async def test_targets_by_node_id_label_and_all(self):
         state = await self.post("pile1", "/control", {"node": 3, "op": "unavailable"})
         self.assertEqual(self.node_faults(state, "mock-pile1-3"), {"unavailable": True})
+        self.assertEqual({n["id"]: n["faults"] for n in state["nodes"]}, {1: {}, 2: {}, 3: {"unavailable": True}})
         state = await self.post("pile1", "/control", {"all": True, "op": "unavailable", "on": True})
         self.assertTrue(all(n["faults"] == {"unavailable": True} for n in state["nodes"]))
         state = await self.post("pile1", "/control", {"all": True, "op": "clear"})
@@ -420,13 +421,19 @@ class PeerApiTest(ApiCase):
         self.assertEqual(refused[-1]["reason"], "generation")
 
     async def test_prepared_state_expires(self):
-        snapshot = self.c.inst("pile1").replica.state.copy()
+        replica = self.c.inst("pile1").replica
+        snapshot = replica.state.copy()
         snapshot.generation += 1
         snapshot.revision += 1
-        await self.post("pile1", "/peer/prepare", {
-            "from": "pile2", "proposal_id": "p1", "snapshot": snapshot.to_json()})
+        # Keep the reservation alive until we have observed it, then let the heartbeat expire it.
+        with mock.patch.object(replica, "_clock", return_value=time.monotonic()):
+            reply = await self.post("pile1", "/peer/prepare", {
+                "from": "pile2", "proposal_id": "p1", "snapshot": snapshot.to_json()})
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual((await self.get("pile1", "/state"))["prepared"],
+                             {"proposal_id": "p1", "generation": snapshot.generation})
         started = time.monotonic()
-        await wait_until(lambda: self.c.inst("pile1").replica.prepared is None, timeout=3.0,
+        await wait_until(lambda: replica.prepared is None, timeout=3.0,
                          message="prepared state to expire")
         self.assertLess(time.monotonic() - started, 3.0)
 

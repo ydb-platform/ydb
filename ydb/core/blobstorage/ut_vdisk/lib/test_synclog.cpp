@@ -235,7 +235,8 @@ class TSyncLogTestWriteActor : public TActorBootstrapped<TSyncLogTestWriteActor>
                 false,
                 TControlWrapper(20'000'000, 1, 100'000'000'000),
                 TControlWrapper(1'000'000, 1, 10'000'000));
-        TestCtx->SyncLogId = ctx.Register(CreateSyncLogActor(slCtx, Conf->GroupInfo, TestCtx->SelfVDiskId, std::move(repaired)));
+        TestCtx->SyncLogId = ctx.Register(CreateSyncLogActor(slCtx, Conf->GroupInfo, TestCtx->SelfVDiskId,
+            TestCtx->LsnMngr->GetLastAllocatedLsnForSyncLog(), std::move(repaired)));
         // Send Db birth lsn
         ui64 dbBirthLsn = 0;
         ctx.Send(TestCtx->SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(dbBirthLsn));

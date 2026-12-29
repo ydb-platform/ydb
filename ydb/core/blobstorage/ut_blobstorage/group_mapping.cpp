@@ -95,7 +95,7 @@ Y_UNIT_TEST_SUITE(GroupReconfiguration) {
             auto edge = env.Runtime->AllocateEdgeActor(nodeId);
 
             env.Runtime->WrapInActorContext(edge, [&] {
-                env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+                env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
                         new TEvNodeWardenQueryGroupInfo(groupId), nodeId));
             });
             auto res = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(edge, true, TInstant::Max());

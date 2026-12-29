@@ -692,7 +692,7 @@ std::pair<i128, i128> GetUniformReshardColumnBounds(const TColumnSchema& column)
 std::vector<TLegacyOwningKey> ComputeUniformPivotKeys(const TTableSchema& schema, int tabletCount)
 {
     if (tabletCount <= 0) {
-        THROW_ERROR_EXCEPTION("Tablet count must be positive, got %v", tabletCount);
+        THROW_ERROR_EXCEPTION("Tablet count %v must be positive", tabletCount);
     }
 
     if (tabletCount > NTabletClient::MaxTabletCount) {

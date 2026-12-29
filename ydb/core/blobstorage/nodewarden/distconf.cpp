@@ -83,7 +83,7 @@ namespace NKikimr::NStorage {
         CancelConfigRefill();
         CancelBindingLiveness();
         for (const auto& item : InvokeQ) {
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, item.ActorId, SelfId(), nullptr, 0));
         }
         TActorBootstrapped::PassAway();
     }
@@ -95,7 +95,7 @@ namespace NKikimr::NStorage {
         YDB_LOG_CRIT("distconf halted, the node takes no part in it until restart",
             {"marker", "NWDC89"});
         // the fence is put up out of the current call, as its caller may go on using the state of the root
-        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::New(TEvPrivate::EvHalt, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TDistributedConfigKeeper::HandleHalt() {
@@ -212,6 +212,7 @@ namespace NKikimr::NStorage {
             OnPileLeaseConfigApplied(prevGeneration);
 
             if (IsSelfStatic) {
+                DisconnectConfigSessions.clear();
                 ApplyConfigUpdateToDynamicNodes(false);
                 ConnectToConsole();
                 SendConfigProposeRequest();
@@ -263,7 +264,10 @@ namespace NKikimr::NStorage {
         }
         FanOutReversePush(&config); // send this configuration to all direct bound nodes (before they get possibly unbound)
         ApplyStorageConfig(config);
+        StoreCommittedStorageConfig(config);
+    }
 
+    void TDistributedConfigKeeper::StoreCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (!CommittedStorageConfig || CommittedStorageConfig->GetGeneration() < config.GetGeneration()) {
             if (!LocalCommittedStorageConfig) {
                 // we don't have locally committed storage config yet
@@ -332,6 +336,12 @@ namespace NKikimr::NStorage {
 
         // apply volatile config locally
         ApplyStorageConfig(msg.Config);
+        if (IsSelfStatic && Binding && IsBridged() && msg.CommittedConfig && !Halted &&
+                BridgeInfo->SelfNodePile->State == NKikimrBridge::TClusterState::DISCONNECTED &&
+                TStorageConfigMeta(*msg.CommittedConfig) == TStorageConfigMeta(*StorageConfig) && CheckFingerprint(*msg.CommittedConfig)) {
+            // The root may already see our applied generation and skip this branch on the reverse push.
+            StoreCommittedStorageConfig(*msg.CommittedConfig);
+        }
 
         if (IsBridged() && IsSelfStatic && Binding && Binding->SessionId && StorageConfig->GetGeneration()
             && (!LocalCommittedStorageConfig
@@ -348,7 +358,7 @@ namespace NKikimr::NStorage {
 
     void TDistributedConfigKeeper::SendEvent(ui32 nodeId, ui64 cookie, TActorId sessionId, std::unique_ptr<IEventBase> ev) {
         Y_ABORT_UNLESS(nodeId != SelfId().NodeId());
-        auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
+        auto handle = IEventHandle::MakeUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
         Y_ABORT_UNLESS(sessionId);
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
         TActivationContext::Send(std::move(handle));
@@ -535,7 +545,7 @@ namespace NKikimr::NStorage {
             if (PendingEvents.empty()) {
                 Become(&TThis::StateFunc);
             } else {
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
             }
         };
 

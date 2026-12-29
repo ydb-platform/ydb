@@ -59,7 +59,7 @@ namespace NKikimr::NPDisk {
         // A message from a bidder. The caller has checked that its owner and round are the current ones.
         void Handle(const TEvCompactionBidder& ev, const TActorId& sender, const ISpace& space, TOutbox& out);
 
-        // The free space or the colour may have changed.
+        // The free space or the colour has changed. Not to be called otherwise: under pressure this opens a round.
         void OnSpaceChanged(const ISpace& space, TOutbox& out);
 
         // The owner re-inits or goes away: all its bidders and whatever they hold are gone.

@@ -249,7 +249,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -540,7 +539,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void OnTxIdAllocated() {
         if (AttachTx.HasOperationType()) {
-            ExecuteSchemeTx(AttachTx);
+            ExecuteSchemeTx(AttachTx, Owner);
         } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
@@ -549,7 +548,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void CreateDst() {
-        ExecuteSchemeTx(TxBody);
+        ExecuteSchemeTx(TxBody, Owner);
     }
 
     void PrepareSwitchover(const NKikimrScheme::TEvDescribeSchemeResult& desc) {
@@ -657,7 +656,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"actorState", "StateDescribeDstPath"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -1016,6 +1014,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
+            if (column.HasDefaultFromSequence() != it->second->HasDefaultFromSequence()) {
+                error = TStringBuilder() << "Column sequence default mismatch"
+                    << ": name: " << column.GetName()
+                    << ", expected: " << (column.HasDefaultFromSequence() ? "sequence" : "none")
+                    << ", got: " << (it->second->HasDefaultFromSequence() ? "sequence" : "none");
+                return false;
+            }
+
             const auto expectedFamily = GetColumnFamilyName(column);
             const auto name = gotFamilyNames.find(it->second->GetFamily());
             const TStringBuf actualFamily = name == gotFamilyNames.end() ? TStringBuf("<unknown>") : name->second;
@@ -1213,7 +1219,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"actorState", "StateDescribeIndexParent"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleIndexParent);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -1298,7 +1303,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             {"actorState", "StateProbeOwnDst"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleProbe);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -1339,7 +1343,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(RetryGeneration));
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -1498,7 +1502,6 @@ public:
             {"actorState", "StateDescribeStream"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
-            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
@@ -1514,7 +1517,7 @@ public:
             const auto& createdAt = result.GetEntry().CreatedAt;
             StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
         } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
+            return Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
         } else {
             // Left unset: the check refuses rather than guesses.
             YDB_LOG_WARN("Cannot describe changefeed",
@@ -1549,6 +1552,7 @@ public:
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
             hFunc(TEvPrivate::TEvUpdateYdbProxy, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }

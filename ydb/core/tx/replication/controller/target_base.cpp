@@ -147,6 +147,10 @@ const TPathId& TTargetBase::GetDstPathId() const {
     return DstPathId;
 }
 
+bool TTargetBase::HasDstCreator() const {
+    return bool(DstCreator);
+}
+
 bool TTargetBase::IsExpectedDstCreator(const TActorId& actorId) const {
     return DstCreator && DstCreator == actorId;
 }
@@ -266,7 +270,7 @@ void TTargetBase::RemoveWorkers(const TActorContext& ctx) {
     if (!PendingRemoveWorkers) {
         PendingRemoveWorkers = true;
         for (const auto& [id, _] : Workers) {
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvRemoveWorker(Replication->GetId(), Id, id));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(Replication->GetId(), Id, id));
         }
     }
 }
@@ -377,7 +381,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
 
     if (DstCreator && Replication->GetYdbProxy()) {
         // A config-only ALTER can replace the proxy while the creator is running.
-        ctx.Send(DstCreator, new TEvPrivate::TEvUpdateYdbProxy(Replication->GetYdbProxy()));
+        ctx.Send(DstCreator, NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(Replication->GetYdbProxy()));
     }
 }
 

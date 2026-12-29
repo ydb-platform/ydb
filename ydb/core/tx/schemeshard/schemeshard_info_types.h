@@ -1487,6 +1487,9 @@ public:
     bool IsShardsStatsDetached() const {
         return ShardsStatsDetached;
     }
+    // One-way latch: detached tables keep their in-memory stats (possibly
+    // populated after a mid-move restart) but are excluded from subdomain disk
+    // usage accounting; check IsShardsStatsDetached() before using them there.
     void DetachShardsStats() {
         ShardsStatsDetached = true;
     }
@@ -3382,16 +3385,13 @@ struct TBlockStoreVolumeInfo : public TSimpleRefCount<TBlockStoreVolumeInfo> {
                     space.SSDSystem += blockCount * blockSize; // merged blobs
                 } else {
                     space.SSD += blockCount * blockSize; // merged blobs
-                    space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 }
                 break;
             case 2: // STORAGE_MEDIA_HYBRID
                 space.HDD += blockCount * blockSize; // merged blobs
-                space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 break;
             case 3: // STORAGE_MEDIA_HDD
                 space.HDD += blockCount * blockSize; // merged blobs
-                space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 break;
             case 4: // STORAGE_MEDIA_SSD_NONREPLICATED
                 space.SSDNonrepl += blockCount * blockSize; // blocks are stored directly
@@ -4973,15 +4973,23 @@ struct TFullBackupInfo : public TSimpleRefCount<TFullBackupInfo> {
 struct TSecretInfo : TSimpleRefCount<TSecretInfo> {
     using TPtr = TIntrusivePtr<TSecretInfo>;
 
-    TSecretInfo(const ui64 alterVersion)
+    TSecretInfo(const ui64 alterVersion, NKikimrSchemeOp::TSecretDescription::EMode mode)
         : AlterVersion(alterVersion)
     {
+        Description.SetMode(mode);
     }
 
     TSecretInfo(const ui64 alterVersion, NKikimrSchemeOp::TSecretDescription&& desc)
         : AlterVersion(alterVersion)
         , Description(std::move(desc))
     {
+        if (!Description.HasMode()) {
+            Description.SetMode(NKikimrSchemeOp::TSecretDescription::NONE);
+        }
+    }
+
+    NKikimrSchemeOp::TSecretDescription::EMode GetMode() const {
+        return Description.HasMode() ? Description.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE;
     }
 
     TPtr CreateNextVersion() {
@@ -4994,12 +5002,10 @@ struct TSecretInfo : TSimpleRefCount<TSecretInfo> {
         return result;
     }
 
-    static TPtr New() {
-        return new TSecretInfo(0);
-    }
-
     static TPtr Create(NKikimrSchemeOp::TSecretDescription&& desc) {
-        TPtr result = New();
+        const auto mode = desc.HasMode() ? desc.GetMode() : NKikimrSchemeOp::TSecretDescription::NONE;
+
+        TPtr result = new TSecretInfo(0, mode);
         TPtr alterData = result->CreateNextVersion();
         alterData->Description = std::move(desc);
 

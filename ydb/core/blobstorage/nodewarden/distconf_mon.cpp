@@ -56,7 +56,7 @@ namespace NKikimr::NStorage {
 
                 // send it to the actor
                 const TActorId nondeliveryId = SelfId();
-                TActivationContext::Send(IEventHandle::Create(parentId, SelfId(), ev.release(),
+                TActivationContext::Send(IEventHandle::New(parentId, SelfId(), ev.release(),
                     IEventHandle::FlagForwardOnNondelivery, 0, &nondeliveryId));
             }
 

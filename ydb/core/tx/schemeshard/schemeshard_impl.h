@@ -254,6 +254,7 @@ public:
     TControlWrapper FillAllocatePQ;
     TControlWrapper TolerateOrphanedPaths;
     bool HasOrphanPlaceholders = false; // in-memory, set by TTxInit
+    bool IsUnderOrphanPlaceholder(TPathElement::TPtr path) const;
 
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;
@@ -368,19 +369,6 @@ public:
     THashMap<TTxId, TOperation::TPtr> Operations;
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
-    // One entry per database domain path; a SchemeShard may serve multiple databases.
-    THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
-    THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
-    // Pending progress is rebuilt by the worker after a restart, unlike the
-    // durable result in DatabaseFreezeStates.
-    THashMap<TPathId, TString> DatabaseFreezeProgress;
-    bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
-    bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
-    bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
-    void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
-    struct TTxDatabaseFreeze;
-    struct TTxDatabaseFreezeDone;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.
@@ -534,6 +522,7 @@ public:
     bool LocalIndexMigrationStarted = false;
     TActorId LocalIndexMigratorId;
     TActorId IndexShadowDataRepairerId;
+    TActorId OrphanedIndexesDropperId;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;
@@ -1185,6 +1174,7 @@ public:
         TVector<TPathId> CdcStreamScans;
         TVector<TPathId> TablesToClean;
         TVector<TPathId> TablesWithShadowData;
+        TVector<TPathId> TablesWithOrphanedIndexes;
         TDeque<TPathId> BlockStoreVolumesToClean;
         TVector<TPathId> RestoreTablesToUnmark;
         TVector<ui64> IncrementalBackupIds;
@@ -1197,8 +1187,13 @@ public:
     void CollectSysViewUpdates(const TActorContext& ctx);
 
     void CollectLocalIndexMigrations(const TActorContext& ctx);
+    // Invalid index without impl tables: a prefix Bloom index whose prefix cannot be identified
+    bool IsUnresolvedLocalIndex(const TPathId& pathId) const;
 
     void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
+
+    void StartOrphanedIndexesDrop(const TActorContext& ctx, TVector<TPathId>&& tables);
+    void CleanDroppedTable(const TPathId& tableId, const TActorContext& ctx);
 
     void ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts);
 

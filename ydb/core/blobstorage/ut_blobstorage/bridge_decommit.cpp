@@ -466,7 +466,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         const auto proxy = env.Runtime->GetNode(1)->ActorSystem->LookupLocalService(service);
         const auto group = GetGroupInfo(env, groupId);
         auto configure = [&](const NKikimrBlobStorage::TGroupInfo& info) {
-            env.Runtime->Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(
+            env.Runtime->Send(IEventHandle::New(proxy, edge, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(
                 TBlobStorageGroupInfo::Parse(info, nullptr, nullptr), nullptr)), 1);
         };
         auto ahead = group;
@@ -794,7 +794,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
             UNIT_ASSERT(bridgeProxyId);
             const TActorId edge = env.Runtime->AllocateEdgeActor(bridgeProxyId->NodeId(), __FILE__, __LINE__);
             auto send = [&](IEventBase *ev) {
-                env.Runtime->Send(IEventHandle::Create(*bridgeProxyId, edge, ev), edge.NodeId());
+                env.Runtime->Send(IEventHandle::New(*bridgeProxyId, edge, ev), edge.NodeId());
             };
             auto checkBlocked = [&](const auto& res) {
                 UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::ERROR, res->Get()->ToString());
@@ -858,7 +858,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
                     } else if (ev->GetRecipientRewrite() == bridgeProxy && info && !state->GetSent) {
                         // bridge proxy gets new configuration, so the request issued right after it races
                         state->GetSent = true;
-                        env.Runtime->Send(IEventHandle::Create(bridgeProxy, edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
+                        env.Runtime->Send(IEventHandle::New(bridgeProxy, edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
                             TInstant::Max(), NKikimrBlobStorage::FastRead)), nodeId);
                     }
                 } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult && state->GetSent &&
@@ -994,7 +994,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
                 edge.emplace(env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__));
 
                 auto send = [&](const TLogoBlobID& id) {
-                    env.Runtime->Send(IEventHandle::Create(bridgeProxy, *edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
+                    env.Runtime->Send(IEventHandle::New(bridgeProxy, *edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
                         TInstant::Max(), NKikimrBlobStorage::FastRead)), nodeId);
                 };
                 auto isResultFor = [bridgeProxy](IEventHandle& ev, const TLogoBlobID& id) {
@@ -1060,6 +1060,82 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         });
     }
 
+    // the request the bridge proxy restarts itself, as it races with the pile proxy lagging behind, is answered as well
+    // when the agent has already told the bridge proxy to stop by that moment
+    Y_UNIT_TEST(RestartedRequestAnsweredWhenDone) {
+        TEnvironmentSetup env(MakeBridgedSettings());
+        TDataChecker checker(env);
+        const ui32 groupId = PrepareBridgedCluster(env, checker);
+        const auto pileGroupIds = GetPileGroupIds(env, groupId);
+
+        std::unique_ptr<IEventHandle> raceResult;
+        std::unique_ptr<IEventHandle> reply;
+        bool stopping = false;
+
+        TFilterChain chain(env);
+        std::optional<TActorId> bridgeProxyId;
+        CaptureBridgeProxyBehindAgent(chain, bridgeProxyId);
+
+        RunDecommission(env, chain, checker, groupId, {}, {
+            .InProgress = [&] {
+                UNIT_ASSERT(bridgeProxyId);
+                const TActorId bridgeProxy = *bridgeProxyId;
+                const ui32 nodeId = bridgeProxy.NodeId();
+                const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
+                const TLogoBlobID id = std::get<1>(checker.GetWritten().front());
+
+                // pile state change spins group generation, and the pile proxies of this node don't get it
+                std::set<TActorId> pileProxies;
+                for (ui32 pileGroupId : pileGroupIds) {
+                    pileProxies.insert(env.Runtime->GetNode(nodeId)->ActorSystem->LookupLocalService(
+                        MakeBlobStorageProxyID(pileGroupId)));
+                }
+                chain.AddHold([=](IEventHandle& ev) {
+                    return ev.GetTypeRewrite() == TEvBlobStorage::EvConfigureProxy &&
+                        pileProxies.contains(ev.GetRecipientRewrite());
+                });
+                SwitchPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+                env.Sim(TDuration::Seconds(5));
+
+                chain.Add([&, bridgeProxy, edge, id](ui32, std::unique_ptr<IEventHandle>& ev) {
+                    if (ev->GetRecipientRewrite() == edge) {
+                        UNIT_ASSERT_C(!reply, "duplicate response");
+                        reply = std::move(ev);
+                        return false;
+                    } else if (ev->GetRecipientRewrite() != bridgeProxy || stopping) {
+                        return true;
+                    } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult && ev->HasEvent()) {
+                        const auto& msg = *ev->Get<TEvBlobStorage::TEvGetResult>();
+                        if (msg.Status == NKikimrProto::RACE && msg.ResponseSz == 1 && msg.Responses[0].Id == id) {
+                            raceResult = std::move(ev);
+                            return false;
+                        }
+                    } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvConfigureProxy) {
+                        const auto& info = ev->Get<TEvBlobStorage::TEvConfigureProxy>()->Info;
+                        if (info && info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) {
+                            // the agent sends poison along with this configuration, which the bridge proxy ignores; the
+                            // result handled instead of it makes the bridge proxy restart the request with poison queued
+                            UNIT_ASSERT(raceResult);
+                            ev = std::move(raceResult);
+                            stopping = true;
+                        }
+                    }
+                    return true;
+                });
+                env.Runtime->Send(IEventHandle::New(bridgeProxy, edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
+                    TInstant::Max(), NKikimrBlobStorage::FastRead)), nodeId);
+                WaitUntil(env, [&] { return !!raceResult; }, "racing read", TDuration::MilliSeconds(100), 100);
+            },
+            .Done = [&] {
+                WaitUntil(env, [&] { return !!reply; }, "response from stopped bridge proxy", TDuration::Seconds(1), 60);
+                UNIT_ASSERT(stopping);
+                const auto& msg = *reply->Get<TEvBlobStorage::TEvGetResult>();
+                UNIT_ASSERT_VALUES_EQUAL_C(msg.Status, NKikimrProto::ERROR, msg.ToString());
+                UNIT_ASSERT_STRING_CONTAINS(msg.ErrorReason, "stopped");
+            },
+        });
+    }
+
     // Removing a group during decommission stops both the agent and its owned physical bridge proxy.
     Y_UNIT_TEST(OwnedProxyStopsWhenGroupIsRemoved) {
         TEnvironmentSetup env(MakeBridgedSettings());
@@ -1106,7 +1182,7 @@ Y_UNIT_TEST_SUITE(BridgeDecommit) {
         TEventHold& replies = chain.AddHold([=](IEventHandle& ev) {
             return ev.GetTypeRewrite() == TEvBlobStorage::EvGetResult && ev.GetRecipientRewrite() == proxy;
         });
-        env.Runtime->Send(IEventHandle::Create(proxy, edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
+        env.Runtime->Send(IEventHandle::New(proxy, edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0,
             TInstant::Max(), NKikimrBlobStorage::FastRead)), proxy.NodeId());
         replies.WaitForHeld();
 

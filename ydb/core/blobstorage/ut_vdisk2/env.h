@@ -76,8 +76,10 @@ namespace NKikimr {
         };
 
     public:
+        enum class EStartMode { WaitForQueues, BeforeRecovery };
+
         TTestEnv(TIntrusivePtr<TPDiskMockState> state = nullptr, bool enableHeapAllocator = false,
-                ui32 maxResponseSize = 0)
+                ui32 maxResponseSize = 0, EStartMode startMode = EStartMode::WaitForQueues)
             : Runtime(std::make_unique<TTestActorSystem>(
                 1, NLog::PRI_ERROR, nullptr, MakeFeatureFlags(enableHeapAllocator)))
             , Counters(new ::NMonitoring::TDynamicCounters)
@@ -91,7 +93,9 @@ namespace NKikimr {
             CreatePDisk();
             CreateConfigDispatcher();
             CreateVDisk();
-            CreateQueues();
+            if (startMode == EStartMode::WaitForQueues) {
+                CreateQueues();
+            }
         }
 
         ~TTestEnv() {
@@ -128,7 +132,7 @@ namespace NKikimr {
                 db,
                 freshOnly ? TEvCompactVDisk::EMode::FRESH_ONLY : TEvCompactVDisk::EMode::FULL,
                 true);
-            Runtime->Send(IEventHandle::Create(VDiskServiceId, edge, ev), NodeId);
+            Runtime->Send(IEventHandle::New(VDiskServiceId, edge, ev), NodeId);
             auto res = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             Y_VERIFY(res->GetTypeRewrite() == TEvBlobStorage::EvCompactVDiskResult);
@@ -193,7 +197,7 @@ namespace NKikimr {
             auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
             vdiskTypes->Add(std::move(perfConfig));
 
-            Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.release()), NodeId);
+            Runtime->Send(IEventHandle::New(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>();
@@ -205,7 +209,7 @@ namespace NKikimr {
         decltype(std::declval<TEvVResult>().Record) ExecuteQuery(std::unique_ptr<IEventBase> query,
                 NKikimrBlobStorage::EVDiskQueueId queueId, std::unique_ptr<TEvVResult> *rp = nullptr) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            Runtime->Send(IEventHandle::Create(QueueIds.at(queueId), edge, query.release()), NodeId);
+            Runtime->Send(IEventHandle::New(QueueIds.at(queueId), edge, query.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<TEvVResult>();

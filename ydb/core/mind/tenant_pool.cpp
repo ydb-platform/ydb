@@ -292,9 +292,8 @@ public:
                 {"tenantName", tenant->Name},
                 {"resourceLimit", tenant->ResourceLimit.ShortDebugString()});
 
-            auto event = MakeHolder<TEvLocal::TEvAddTenant>(tenant->Name,
-                                                            tenant->ResourceLimit);
-            ctx.Send(LocalID, event.Release());
+            ctx.Send(LocalID, NActors::NewEvent<TEvLocal::TEvAddTenant>(tenant->Name,
+                                                            tenant->ResourceLimit));
         } else if (tenant->LastStatus == TEvLocal::TEvTenantStatus::STARTED) {
             if (tenant->HasStaticSlot || tenant->AssignedSlots) {
                 YDB_LOG_DEBUG_CTX(ctx, "TDomainTenantPool::UpdateTenant: send request to alter tenant with resources",
@@ -302,16 +301,14 @@ public:
                     {"tenantName", tenant->Name},
                     {"resourceLimit", tenant->ResourceLimit.ShortDebugString()});
 
-                auto event = MakeHolder<TEvLocal::TEvAlterTenant>(tenant->Name,
-                                                                  tenant->ResourceLimit);
-                ctx.Send(LocalID, event.Release());
+                ctx.Send(LocalID, NActors::NewEvent<TEvLocal::TEvAlterTenant>(tenant->Name,
+                                                                  tenant->ResourceLimit));
             } else {
                 YDB_LOG_DEBUG_CTX(ctx, "TDomainTenantPool::UpdateTenant: send request to remove tenant",
                     {"logPrefix", LogPrefix},
                     {"tenantName", tenant->Name});
 
-                auto event = MakeHolder<TEvLocal::TEvRemoveTenant>(tenant->Name);
-                ctx.Send(LocalID, event.Release());
+                ctx.Send(LocalID, NActors::NewEvent<TEvLocal::TEvRemoveTenant>(tenant->Name));
             }
         } else {
             Y_ABORT("unexpected tenant status");
@@ -449,7 +446,7 @@ public:
     {
         auto kind = (ui32)NKikimrConsole::TConfigItem::MonitoringConfigItem;
         ctx.Send(MakeConfigsDispatcherID(ctx.SelfID.NodeId()),
-                 new TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(kind));
+                 NActors::NewEvent<TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(kind));
     }
 
     void ApplyConfig(const NKikimrConfig::TMonitoringConfig &config,
@@ -731,7 +728,7 @@ public:
             }
         }
 
-        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), 0,
+        ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0,
                                                       NMon::IEvHttpInfoRes::EContentType::Custom));
     }
 
@@ -803,18 +800,18 @@ public:
                         << pr.first << "</a>";
                 }
             }
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), 0,
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0,
                                                           NMon::IEvHttpInfoRes::EContentType::Html));
         } else if (msg->Request.GetPathInfo().StartsWith(DomainPrefix)) {
             TString domain{msg->Request.GetPathInfo().substr(DomainPrefix.size())};
             if (!DomainTenantPools.contains(domain)) {
-                ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("Unknown domain " + domain, 0,
+                ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("Unknown domain " + domain, 0,
                                                               NMon::IEvHttpInfoRes::EContentType::Html));
             } else {
                 ctx.Send(ev->Forward(DomainTenantPools.find(domain)->second));
             }
         } else {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes("Bad link", 0,
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>("Bad link", 0,
                                                           NMon::IEvHttpInfoRes::EContentType::Html));
         }
     }
@@ -829,12 +826,12 @@ public:
 
     void Handle(TEvents::TEvSubscribe::TPtr &ev, const TActorContext &ctx) {
         for (auto &pr : DomainTenantPools)
-            ctx.Send(new IEventHandle(pr.second, ev->Sender, new TEvents::TEvSubscribe()));
+            ctx.Send(IEventHandle::Create(pr.second, ev->Sender, NActors::NewEvent<TEvents::TEvSubscribe>()));
     }
 
     void Handle(TEvents::TEvUnsubscribe::TPtr &ev, const TActorContext &ctx) {
         for (auto &pr : DomainTenantPools)
-            ctx.Send(new IEventHandle(pr.second, ev->Sender, new TEvents::TEvUnsubscribe()));
+            ctx.Send(IEventHandle::Create(pr.second, ev->Sender, NActors::NewEvent<TEvents::TEvUnsubscribe>()));
     }
 
     void Handle(TEvLocal::TEvLocalDrainNode::TPtr &ev, const TActorContext &ctx) {

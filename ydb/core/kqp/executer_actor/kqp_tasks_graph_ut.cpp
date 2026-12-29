@@ -412,7 +412,7 @@ public:
         YDB_LOG_DEBUG("Tasks graph after BuildAllTasks",
             {"tasksGraphDump", Graph->DumpToString()});
 
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = THolder(NActors::NewEvent<TEvBuildTasksDone>());
         reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
@@ -647,9 +647,9 @@ private:
     }
 
     void ReplyError(const NActors::TActorContext& ctx, TString msg) {
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = NActors::MakeEventUnique<TEvBuildTasksDone>();
         reply->ErrorMessage = std::move(msg);
-        ctx.Send(Owner, reply.Release());
+        ctx.Send(Owner, reply.release());
         Die(ctx);
     }
 
@@ -790,8 +790,8 @@ private:
         TIntrusiveConstPtr<NACLib::TUserToken> anonToken =
             new NACLib::TUserToken(TVector<NACLib::TSID>{});
 
-        Runtime->Send(new IEventHandle(compileService, edgeActor,
-            new TEvKqp::TEvCompileRequest(
+        Runtime->Send(IEventHandle::Create(compileService, edgeActor,
+            NActors::NewEvent<TEvKqp::TEvCompileRequest>(
                 anonToken, /*clientAddress*/ "", /*uid*/ Nothing(),
                 TMaybe<TKqpQueryId>(std::move(queryId)),
                 /*keepInCache*/          true,
@@ -1620,15 +1620,16 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 11u);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 285);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 930);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 2);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 2);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 285);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 356);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 356);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 7);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 9);
+        // Stage 8 reuses the 256 customer partitions from stage 7.
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 256);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 232);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 10), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
@@ -1636,15 +1637,15 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
 
         AssertNodeDistribution(dist, 0, {
             /* stage 0 */ { {2, 104}, {3, 16} },
-            /* stage 1 */ { {2, 75}, {3, 45} },
+            /* stage 1 */ { {7, 30}, {8, 90} },
             /* stage 2 */ { {2, 104}, {3, 16} },
             /* stage 3 */ { {2, 104}, {3, 16} },
             /* stage 4 */ { {2, 104}, {3, 16} },
-            /* stage 5 */ { {2, 1} },
-            /* stage 6 */ { {2, 1} },
-            /* stage 7 */ { {2, 75}, {3, 45} },
-            /* stage 8 */ { {1, 1}, {3, 117}, {4, 1} },
-            /* stage 9 */ { {2, 4}, {3, 116} },
+            /* stage 5 */ { {7, 1} },
+            /* stage 6 */ { {9, 1} },
+            /* stage 7 */ { {2, 104}, {3, 16} },
+            /* stage 8 */ { {2, 104}, {3, 16} },
+            /* stage 9 */ { {1, 30}, {2, 8}, {3, 62} },
             /* stage 10 */ { {1, 1} },
         });
     }
@@ -1996,36 +1997,37 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         AssertNoCrossNodeCopyChannels(dist);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.size(), 13u);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 318);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 318);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  0), 600);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  1), 600);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  2), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  3), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  4), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 318);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  5), 600);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  6), 1);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 127);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 446);
+        // Stage 8 joins lineitem using stage 7's partitioning by supplier.
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  7), 240);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  8), 240);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0,  9), 256);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 10), 256);
-        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 11), 127);
+        UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 11), 240);
         UNIT_ASSERT_VALUES_EQUAL(dist.Count(0, 12), 1);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.NodesUsed(), NODE_COUNT);
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
 
         AssertNodeDistribution(dist, 0, {
-            /* stage 0 */ { {2, 42}, {3, 78} },
-            /* stage 1 */ { {2, 42}, {3, 78} },
+            /* stage 0 */ { {5, 120} },
+            /* stage 1 */ { {5, 120} },
             /* stage 2 */ { {2, 104}, {3, 16} },
             /* stage 3 */ { {2, 104}, {3, 16} },
             /* stage 4 */ { {1, 1} },
-            /* stage 5 */ { {2, 42}, {3, 78} },
+            /* stage 5 */ { {5, 120} },
             /* stage 6 */ { {1, 1} },
-            /* stage 7 */ { {1, 61}, {2, 33} },
-            /* stage 8 */ { {3, 34}, {4, 86} },
+            /* stage 7 */ { {1, 16}, {2, 88}, {3, 16} },
+            /* stage 8 */ { {1, 16}, {2, 88}, {3, 16} },
             /* stage 9 */ { {2, 104}, {3, 16} },
             /* stage 10 */ { {2, 104}, {3, 16} },
-            /* stage 11 */ { {1, 113}, {2, 7} },
+            /* stage 11 */ { {1, 33}, {2, 54}, {3, 33} },
             /* stage 12 */ { {1, 1} },
         });
     }

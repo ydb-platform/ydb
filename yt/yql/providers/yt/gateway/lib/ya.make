@@ -49,6 +49,7 @@ PEERDIR(
     yql/essentials/providers/common/metrics
     yt/yql/providers/yt/provider
     yt/yql/providers/yt/common
+    yt/yql/providers/yt/codec/format
     yt/yql/providers/yt/lib/hash
     yt/yql/providers/yt/lib/qlfilter
     yt/yql/providers/yt/lib/res_pull

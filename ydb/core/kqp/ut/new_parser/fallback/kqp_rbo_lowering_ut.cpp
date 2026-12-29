@@ -163,8 +163,8 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
                     if (element.IsColumnAccess()) { originals[output] = element.GetColumnAccess(); }
                 }
             } else if (item.Current->Kind == EOperator::Replicate) {
-                auto* port = static_cast<TOpReplicate*>(item.Current);
-                for (const auto& [input, output] : port->GetRebindings().Items()) { originals[output] = input; }
+                auto* replicateOutput = static_cast<TOpReplicate*>(item.Current);
+                for (const auto& [input, output] : replicateOutput->GetRebindings().Items()) { originals[output] = input; }
             }
         }
         TVector<TString> sourceColumns;
@@ -536,17 +536,17 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
     }
 
     // Shared computation and independent consumer identity are separate invariants:
-    // one read should feed two ports with disjoint IU sets.
+    // one read should feed two Replicate outputs with disjoint IU sets.
     Y_UNIT_TEST(CteReferencesShareProducerAndHaveDisjointIds) {
         TFixture f;
         auto root = f.Run("WITH c(k) AS (SELECT id + 1 FROM t) "
             "SELECT l.k AS a, r.k AS b FROM c AS l JOIN c AS r ON l.k = r.k;");
         UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Source).size(), 1);
-        auto ports = f.Find(*root, EOperator::Replicate);
-        UNIT_ASSERT_VALUES_EQUAL(ports.size(), 2);
-        UNIT_ASSERT(!ports[0]->GetOutputIUs().HasAny(ports[1]->GetOutputIUs()));
-        auto* a = static_cast<TOpReplicate*>(ports[0]);
-        auto* b = static_cast<TOpReplicate*>(ports[1]);
+        auto replicateOutputs = f.Find(*root, EOperator::Replicate);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutputs.size(), 2);
+        UNIT_ASSERT(!replicateOutputs[0]->GetOutputIUs().HasAny(replicateOutputs[1]->GetOutputIUs()));
+        auto* a = static_cast<TOpReplicate*>(replicateOutputs[0]);
+        auto* b = static_cast<TOpReplicate*>(replicateOutputs[1]);
         UNIT_ASSERT_EQUAL(&a->GetReplicate(), &b->GetReplicate());
     }
 
@@ -607,7 +607,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
-    // Named query aliases must share a producer while their self-join ports
+    // Named query aliases must share a producer while their Replicate outputs
     // define disjoint IUs. Reimport also checks annotation/AST immutability.
     Y_UNIT_TEST(PreambleLambdasAndNamedQueriesLowerDirectly) {
         TFixture f;
@@ -615,9 +615,9 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
             "$q = (SELECT $inc(id) AS k FROM t); $alias = $q; "
             "$offset = 100; SELECT l.k, r.k FROM $q AS l JOIN $alias AS r ON l.k = r.k ORDER BY l.k LIMIT 2;");
         UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Source).size(), 1);
-        const auto ports = f.Find(*root, EOperator::Replicate);
-        UNIT_ASSERT_VALUES_EQUAL(ports.size(), 2);
-        UNIT_ASSERT(!ports[0]->GetOutputIUs().HasAny(ports[1]->GetOutputIUs()));
+        const auto replicateOutputs = f.Find(*root, EOperator::Replicate);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutputs.size(), 2);
+        UNIT_ASSERT(!replicateOutputs[0]->GetOutputIUs().HasAny(replicateOutputs[1]->GetOutputIUs()));
         auto annotator = CreateTypeAnnotationTransformer(CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
         TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
         UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());

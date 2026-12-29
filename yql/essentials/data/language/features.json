@@ -1,14 +1,14 @@
 {
     "DynamicLibrary": {
         "description": "PRAGMA DynamicLibrary and DynamicImport",
-        "min_langver": "max"
+        "min_langver": "2026.03"
     },
     "Experiments": {
         "min_langver": "max",
         "is_backport_allowed": true
     },
     "SparkTranslator": {
-        "min_langver": "max"
+        "min_langver": "2026.03"
     },
     "SparkMathFuncs": {
         "min_langver": "2026.03",
@@ -44,6 +44,10 @@
     },
     "FixSqlAggregateAllEmptyStruct": {
         "description": "Preserve empty input when deduplicating rows without columns",
+        "min_langver": "2026.03"
+    },
+    "StructMergeFix": {
+        "description": "Keep the left field type and value in StructUnion and StructIntersection",
         "min_langver": "2026.03"
     },
     "FixLibraryTranslationLangver": {

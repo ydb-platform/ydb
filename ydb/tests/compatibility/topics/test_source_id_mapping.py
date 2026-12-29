@@ -303,7 +303,10 @@ class TestSourceIdMappingByIdFederation(RestartToAnotherVersionFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
         if self.all_binary_paths[1] != current_binary_path:
-            pytest.skip("EnableTopicSourceIdMappingById is available only on current")
+            pytest.skip("This scenario only enables mapping on the target binary")
+        # A release compatibility run can use an older stable branch as its target.
+        if self.versions[1] < (26, 4):
+            pytest.skip("EnableTopicSourceIdMappingById requires YDB 26.4 or newer")
         yield from self.setup_cluster(
             use_legacy_pq=True,
             lb_user_database_root=FED_LB_ROOT,

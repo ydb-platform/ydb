@@ -5,8 +5,10 @@
 #include "kqp_host_impl.h"
 #include "lazy_provider/kqp_lazy_provider.h"
 #include "kqp_native_metadata.h"
+#include "kqp_table_parameters.h"
 
 #include <ydb/core/kqp/common/pg_policy/pg_policy.h>
+#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include "new_parser/kqp_new_parser.h"
 #include "new_parser/kqp_name_resolver.h"
 #include "new_parser/kqp_pragma.h"
@@ -464,6 +466,14 @@ public:
 
         YQL_ENSURE(ExecuteCtx.QueryResults.size() == 1);
         queryResult = std::move(ExecuteCtx.QueryResults[0]);
+        const auto& tables = SessionCtx->Tables();
+        if (tables.HasTableArguments()) {
+            auto& query = *queryResult.PreparingQuery->MutablePhysicalQuery();
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query, bindings);
+            YQL_ENSURE(parameters.Bind(query, bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
+        }
         queryResult.QueryPlan = queryResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
 
         FillColumnMeta(queryResult.PreparingQuery->GetPhysicalQuery(), queryResult);
@@ -509,6 +519,19 @@ public:
         YQL_ENSURE(QueryCtx->PrepareOnly);
         YQL_ENSURE(QueryCtx->PreparingQuery);
 
+        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
+        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
+        const auto& tables = *TransformCtx->Tables;
+        if (tables.HasTableArguments()) {
+            auto& query = *QueryCtx->PreparingQuery;
+            const auto& bindings = *tables.GetBindings();
+            const TTableParameters parameters(query.GetPhysicalQuery(), bindings);
+            if (const auto& planner = QueryCtx->GenericPlanner) {
+                planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
+            }
+            YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),
+                "Cannot bind physical query table parameters");
+        }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
         // TODO: it's a const function, why do we move from class members?
@@ -524,8 +547,6 @@ public:
         }
 
         prepareResult.NeedToSplit = false;
-        prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
-        prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
     }
 
 private:
@@ -1358,6 +1379,10 @@ private:
 
 class TKqpHost : public IKqpHost {
 public:
+    bool HasTableBindings() const override {
+        return SessionCtx->Tables().GetBindings() != nullptr;
+    }
+
     TOptimizerCacheOutput TakeOptimizerCacheOutput() override {
         return TransformCtx ? std::exchange(TransformCtx->CacheOutput, {}) : TOptimizerCacheOutput{};
     }
@@ -1658,6 +1683,9 @@ private:
                         LegacyFrontendRequested = true;
                         NativeFrontendActive = false;
                         auto result = CompileYqlQuery(TKqpQueryRef(text, parameters), true, context, version, builder);
+                        if (auto& planner = SessionCtx->Query().GenericPlanner) {
+                            planner->SetProgram(result.QueryExpr);
+                        }
                         TransformCtx->FrontendKeepInCache = result.KeepInCache;
                         TransformCtx->FrontendCommandTag = result.CommandTagName;
                         return result.QueryExpr;
@@ -2003,6 +2031,7 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
+            SessionCtx->Query().GenericPlanner = settings.GenericPlanner;
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -2010,6 +2039,9 @@ private:
             } else {
                 if (!compileResult.QueryExpr) {
                     return nullptr;
+                }
+                if (auto& planner = SessionCtx->Query().GenericPlanner) {
+                    planner->SetProgram(compileResult.QueryExpr);
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
@@ -2366,6 +2398,8 @@ private:
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();
         state->StreamingTopicsReadByDefault = false;
+        // CREATE/ALTER STREAMING QUERY validates the body before IsStreamingQuery is set.
+        state->EnableConsumerHint = Config->FeatureFlags.GetEnableStreamingQueryConsumerHint();
         state->EnableTopicsPredicatePushdown = Config->FeatureFlags.GetEnableTopicsPredicatePushdown();
         state->ForbidYqlSysColumnsAndSystemMetadata = QueryServiceConfig.GetStreamingQueries().GetForbidYqlSysColumnsAndSystemMetadata();
         state->EnablePqConstraintsTransformer = Config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false);
@@ -3073,6 +3107,8 @@ private:
                 // Literal provider settings apply to the whole compilation.
                 // The legacy configuration pass replays them in source order,
                 // including any configuration emitted by SQL translation.
+                // Frontends report different positions. Loaded metadata still needs its table arguments.
+                SessionCtx->Tables().ResetBindingPosition();
                 input = LegacyCompile(ctx);
                 if (!input) { return {nullptr, false}; }
                 return {&GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO()), false};

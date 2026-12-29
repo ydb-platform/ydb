@@ -741,7 +741,7 @@ IConsumerClientPtr CreateConsumerClient(
             .With("consumer_path", consumerPath);
     }
 
-    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), std::nullopt, consumerSchema == *YTConsumerTableSchema ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
+    return New<TYTConsumerClient>(consumerClusterClient, consumerPath.GetPath(), /*queueConsumerName*/ std::nullopt, consumerSchema == *YTConsumerTableSchema ? YTConsumerTableSchema : YTConsumerWithoutMetaTableSchema);
 }
 
 IConsumerClientPtr CreateConsumerClient(

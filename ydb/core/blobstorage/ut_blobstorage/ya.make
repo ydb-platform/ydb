@@ -38,6 +38,7 @@ SRCS(
     heap_allocator.cpp
     incorrect_queries.cpp
     index_restore_get.cpp
+    late_reply.cpp
     main.cpp
     mirror3dc.cpp
     mirror3of4.cpp

@@ -1,4 +1,6 @@
 #include "import.h"
+#include "csv_batch.h"
+#include "csv_job.h"
 #include "parquet_progress.h"
 
 #include <util/stream/format.h>
@@ -1123,7 +1125,10 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
 
     TString line;
     std::vector<TAsyncStatus> inFlightRequests;
-    std::vector<TString> buffer;
+    const bool sendAsArrow = Settings.SendFormat_ == ESendFormat::ApacheArrow;
+    const TString* arrowHeader = Settings.Header_ ? &parser.GetHeaderRow() : nullptr;
+    const size_t reserveBytes = Min(Settings.BytesPerRequest_, inputSizeHint.value_or(Settings.BytesPerRequest_));
+    NPrivate::TCsvBatch buffer;
     std::list<std::shared_ptr<TImportBatchStatus>> batchStatuses;
 
     auto createStatus = [&, progressFile](ui64 lastRowInBatch, ui64 bytesInBatch) {
@@ -1177,12 +1182,12 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
     constexpr auto codecType = arrow::Compression::type::ZSTD;
     writeOptions.codec = *arrow::util::Codec::Create(codecType);
 
-    auto upsertCsvFunc = [&](std::vector<TString>&& buffer, ui64 row, std::shared_ptr<TImportBatchStatus> batchStatus) {
+    auto upsertCsvFunc = [&](NPrivate::TCsvBatch&& buffer, ui64 row, std::shared_ptr<TImportBatchStatus> batchStatus) {
         switch (Settings.SendFormat_) {
             case ESendFormat::Default:
             case ESendFormat::TValue:
                 {
-                    auto buildOnArenaFunc = [&, buffer = std::move(buffer), row, this] (google::protobuf::Arena* arena) mutable {
+                    auto buildOnArenaFunc = [&, buffer = std::move(buffer.Rows), row, this] (google::protobuf::Arena* arena) mutable {
                         try {
                             return parser.BuildListOnArena(buffer, filePath, arena, row);
                         } catch (const std::exception& e) {
@@ -1210,20 +1215,10 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
                 break;
             case ESendFormat::ApacheArrow:
                 {
-                    const i64 estimatedCsvLineLength = (!buffer.empty() ? 2 * buffer.front().size() : 10'000);
-                    TStringBuilder data;
-                    data.reserve((buffer.size() + (Settings.Header_ ? 1 : 0)) * estimatedCsvLineLength);
-                    // insert header if it is present in the given csv file
-                    if (Settings.Header_) {
-                        data << parser.GetHeaderRow() << Endl;
-                    }
-                    data << JoinSeq("\n", buffer) << Endl;
-
-                    // if header is present, it is expected to be the first line of the data
                     TString error;
                     auto arrowCsv = NKikimr::NFormats::TArrowCSVTable::Create(columns, Settings.Header_);
                     if (arrowCsv.ok()) {
-                        if (auto batch = arrowCsv->ReadSingleBatch(data, csvSettings, error)) {
+                        if (auto batch = arrowCsv->ReadSingleBatch(buffer.ArrowInput, csvSettings, error)) {
                             if (!error) {
                                 // batch was read successfully, sending data via Apache Arrow
                                 UpsertTValueBufferParquet(dbPath, std::move(batch), writeOptions)
@@ -1296,7 +1291,11 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
             line.erase(line.size() - Settings.Delimiter_.size());
         }
 
-        buffer.push_back(std::move(line));
+        if (sendAsArrow) {
+            buffer.AppendArrowRecord(line, arrowHeader, reserveBytes);
+        } else {
+            buffer.Rows.push_back(std::move(line));
+        }
 
         if (readBytes >= nextReadBorder && Settings.Verbose_) {
             nextReadBorder += VerboseModeStepSize;
@@ -1319,13 +1318,9 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
         row += batchRows;
         batchRows = 0;
         batchBytes = 0;
-        buffer.clear();
+        buffer = {};
 
-        jobInflightManager->AcquireJob();
-
-        if (!ProcessingPool->AddFunc(workerFunc)) {
-            return MakeStatus(EStatus::INTERNAL_ERROR, "Couldn't add worker func");
-        }
+        NPrivate::SubmitCsvJob(*ProcessingPool, *jobInflightManager, std::move(workerFunc), Failed, ErrorStatus);
 
         if (Failed) {
             break;
@@ -1333,7 +1328,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
     }
 
     // Send the rest if buffer is not empty
-    if (!buffer.empty() && countInput.Counter() > 0 && !Failed) {
+    if (!buffer.Empty() && countInput.Counter() > 0 && !Failed) {
         jobInflightManager->AcquireJob();
         upsertCsvFunc(std::move(buffer), row, createStatus(row + batchRows, batchBytes));
     }
@@ -1463,7 +1458,7 @@ TStatus TImportFileClient::TImpl::UpsertCsvByBlocks(const TString& filePath,
                     }
                     line.erase(line.size() - Settings.Delimiter_.size());
                 }
-                buffer.push_back(line);
+                buffer.push_back(std::move(line));
                 ++idx;
                 if (readBytes >= nextBorder && Settings.Verbose_) {
                     nextBorder += VerboseModeStepSize;

@@ -345,14 +345,14 @@ private:
     void ScheduleWakeup() {
         if (!WakeupScheduled) {
             WakeupScheduled = true;
-            Schedule(WAKEUP_PERIOD, new TEvents::TEvWakeup(static_cast<ui64>(EWakeup::Periodic)));
+            Schedule(WAKEUP_PERIOD, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeup::Periodic)));
         }
 
         if (const auto sharedController = Controller.lock(); sharedController && !SubscribedOnUpdate) {
             SubscribedOnUpdate = true;
             sharedController->SubscribeOnUpdate().Subscribe(
                 [self = SelfId(), actorSystem = ActorContext().ActorSystem()](const NThreading::TFuture<void>&) {
-                    actorSystem->Send(self, new TEvents::TEvWakeup(static_cast<ui64>(EWakeup::SubscribeOnUpdate)));
+                    actorSystem->Send(self, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeup::SubscribeOnUpdate)));
                 });
         }
     }

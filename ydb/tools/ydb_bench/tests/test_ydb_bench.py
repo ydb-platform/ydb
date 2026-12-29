@@ -5449,6 +5449,30 @@ const editorApi=path=>{assert.equal(path,'/api/activity-status');return new Prom
         self.assertTrue(local_ydb._database_status_ready(status))
         self.assertFalse(local_ydb._database_status_ready(status.replace("RUNNING", "PENDING_RESOURCES")))
 
+    def test_local_ydb_database_timeout_preserves_status_and_warning(self):
+        cluster = local_ydb.LocalYdbCluster(
+            self.root / "ydbd",
+            self.root / "ydb",
+            self.root / "process_guard",
+            self.root,
+            {"static_nodes": 1},
+            {"static_nodes": None},
+            30,
+        )
+        cluster.static_nodes = [{"grpc_port": 2135}]
+        status = "State: PENDING_RESOURCES\n  Issues:\n    Insufficient storage\n"
+        warning = "Warning: Deprecated; will be removed.\n"
+        command = ("ydbd", "admin", "database", cluster.database, "status")
+        result = replace(self._local_ydb_command_result(command, status), stderr=warning)
+        with mock.patch.object(local_ydb, "run_command", return_value=result), mock.patch.object(
+            local_ydb, "time"
+        ) as clock:
+            clock.monotonic.side_effect = (0, 0, 30)
+            with self.assertRaises(BenchmarkError) as error:
+                cluster._wait_database_ready(timeout=30)
+        self.assertIn(status.strip(), str(error.exception))
+        self.assertIn(warning.strip(), str(error.exception))
+
     def test_local_ydb_discovery_endpoint_ports_support_metadata_and_ipv6(self):
         self.assertEqual(
             local_ydb._discovery_endpoint_ports(

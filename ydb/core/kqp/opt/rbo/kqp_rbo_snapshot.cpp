@@ -13,7 +13,7 @@ namespace NKikimr::NKqp {
 
 using namespace NYql;
 
-// Public APIs only allocate fresh IDs and Replicate ports; a snapshot restores
+// Public APIs only allocate fresh IDs and Replicate outputs; a snapshot restores
 // the existing ones.
 class TPlanSnapshotAccess {
 public:
@@ -54,8 +54,8 @@ public:
     }
 
     // Raw, without refreshing against the current input: a refresh may allocate IDs.
-    static const TMappedIUs<TInfoUnitId>& GetRebindings(const TOpReplicate& port) {
-        return port.Rebindings_;
+    static const TMappedIUs<TInfoUnitId>& GetRebindings(const TOpReplicate& replicateOutput) {
+        return replicateOutput.Rebindings_;
     }
 
     static TIntrusivePtr<TReplicate> MakeHub(TIntrusivePtr<IOperator> input, TPositionHandle pos,
@@ -65,11 +65,11 @@ public:
         return hub;
     }
 
-    static TIntrusivePtr<TOpReplicate> MakePort(TIntrusivePtr<TReplicate> hub, ui32 index, TMappedIUs<TInfoUnitId> rebindings) {
-        Y_ENSURE(index < hub->NextOutputIndex_, "Replicate port " << index << " was never allocated");
-        TIntrusivePtr<TOpReplicate> port(new TOpReplicate(std::move(hub), index));
-        port->Rebindings_ = std::move(rebindings);
-        return port;
+    static TIntrusivePtr<TOpReplicate> MakeReplicateOutput(TIntrusivePtr<TReplicate> hub, ui32 index, TMappedIUs<TInfoUnitId> rebindings) {
+        Y_ENSURE(index < hub->NextOutputIndex_, "Replicate output " << index << " was never allocated");
+        TIntrusivePtr<TOpReplicate> replicateOutput(new TOpReplicate(std::move(hub), index));
+        replicateOutput->Rebindings_ = std::move(rebindings);
+        return replicateOutput;
     }
 };
 
@@ -484,8 +484,8 @@ private:
     void AddOperator(IOperator& op) {
         const auto& props = op.Props;
         // Physical decisions are made at CBO or later.
-        Y_ENSURE(!props.StageId && props.StageInputEdges.empty() && !props.Algorithm && !props.OrderEnforcer && !props.JoinAlgo && !props.UseBlockHashJoin
-            && !props.LeftShuffleBy && !props.RightShuffleBy, op.GetExplainName() << " has physical properties before CBO");
+        Y_ENSURE(!props.StageId && props.StageInputEdges.empty() && !props.Algorithm && !props.OrderEnforcer && !props.JoinAlgo && !props.UseBlockHashJoin,
+            op.GetExplainName() << " has physical properties before CBO");
 
         NKikimrKqpRbo::TOperator proto;
         WritePosition(op.Pos, Ctx, *proto.MutablePos());
@@ -522,6 +522,7 @@ private:
             }
             case EOperator::Join: {
                 auto& join = CastOperator<TOpJoin>(op);
+                Y_ENSURE(!join.HasShuffleRequests(), "Join has shuffle requests before CBO");
                 auto& joinProto = *proto.MutableJoin();
                 joinProto.SetKind(join.JoinKind);
                 WriteJoinKeys(join.JoinKeys, *joinProto.MutableKeys());
@@ -621,11 +622,11 @@ private:
                 WriteTableEffect(CastOperator<TOpTableEffect>(op), *proto.MutableTableEffect());
                 break;
             case EOperator::Replicate: {
-                auto& port = CastOperator<TOpReplicate>(op);
-                auto& portProto = *proto.MutableReplicate();
-                portProto.SetHub(GetHub(port.GetReplicate()));
-                portProto.SetIndex(port.GetIndex());
-                WriteIdPairs(TPlanSnapshotAccess::GetRebindings(port), *portProto.MutableRebindings());
+                auto& replicateOutput = CastOperator<TOpReplicate>(op);
+                auto& replicateOutputProto = *proto.MutableReplicate();
+                replicateOutputProto.SetHub(GetHub(replicateOutput.GetReplicate()));
+                replicateOutputProto.SetIndex(replicateOutput.GetIndex());
+                WriteIdPairs(TPlanSnapshotAccess::GetRebindings(replicateOutput), *replicateOutputProto.MutableRebindings());
                 break;
             }
             case EOperator::Sequencer: {
@@ -648,7 +649,7 @@ private:
                 ythrow yexception() << op.GetExplainName() << " is not expected before CBO";
         }
 
-        // A Replicate port reads its hub's input.
+        // A Replicate output reads its hub's input.
         if (op.Kind != EOperator::Replicate) {
             for (const auto* child : op.GetChildren()) {
                 proto.AddInputs(GetOperator(child));
@@ -1021,7 +1022,7 @@ private:
             ReadEnum(proto.GetType(), EEffectType::DeleteRowsIndex), std::move(options));
     }
 
-    TIntrusivePtr<IOperator> ReadReplicate(const NKikimrKqpRbo::TReplicatePort& proto) {
+    TIntrusivePtr<IOperator> ReadReplicate(const NKikimrKqpRbo::TReplicateOutput& proto) {
         const auto hubIndex = proto.GetHub();
         Y_ENSURE(hubIndex < static_cast<ui32>(Proto.HubsSize()), "Unknown Replicate hub " << hubIndex);
         if (Hubs.size() <= hubIndex) {
@@ -1033,7 +1034,7 @@ private:
             hub = TPlanSnapshotAccess::MakeHub(GetOperator(hubProto.GetInput()), ReadPosition(hubProto.GetPos()),
                 Props->InfoUnitRegistry, hubProto.GetNextOutputIndex());
         }
-        return TPlanSnapshotAccess::MakePort(hub, proto.GetIndex(), ReadIdPairs(proto.GetRebindings()));
+        return TPlanSnapshotAccess::MakeReplicateOutput(hub, proto.GetIndex(), ReadIdPairs(proto.GetRebindings()));
     }
 
     TIntrusivePtr<IOperator> ReadOperator(const NKikimrKqpRbo::TOperator& proto) {

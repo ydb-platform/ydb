@@ -41,7 +41,7 @@ void CheckControllerRecoveryWithSuspendedPileDown(bool restartPrimary) {
 
     const auto waitForLocalSuspension = [&](ui32 nodeId) {
         const auto edge = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
             NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
         const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
@@ -62,7 +62,7 @@ void CheckControllerRecoveryWithSuspendedPileDown(bool restartPrimary) {
                 break;
             }
         }
-        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(nodeId), edge, nullptr, 0), nodeId);
         runtime->DestroyActor(edge);
     };
@@ -174,7 +174,7 @@ Y_UNIT_TEST_SUITE(BridgeRestart) {
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         // The root's acknowledgement can precede propagation to the local bridge proxy.
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), sender,
             NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), 1);
         const auto disconnectDeadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(BridgeRestart) {
                 break;
             }
         }
-        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(1), sender, nullptr, 0), 1);
         for (ui32 nodeId = 9; nodeId <= 24; ++nodeId) {
             env.StopNode(nodeId);

@@ -939,6 +939,19 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         CheckPathValues(array, "$.a", { std::nullopt, std::nullopt, std::nullopt, "scalar", std::nullopt });
     }
 
+    Y_UNIT_TEST(JsonPathAccessorFormatsNumbersEquallyAtAnyDepth) {
+        for (const TString number : { "12345678912", "-12345678912", "1.5", "0" }) {
+            auto columnsStats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b")", NSubColumns::EValueType::BinaryJson } });
+            const TString nested = R"({"b":)" + number + "}";
+            auto records = std::make_shared<TGeneralContainer>(2);
+            records->AddField(columnsStats.GetField(0), BuildBinaryJsonColumn({ TStringBuf(nested), {} })).Validate();
+            records->AddField(columnsStats.GetField(1), BuildBinaryJsonColumn({ {}, TStringBuf(number) })).Validate();
+            TSubColumnsArray array(NSubColumns::TColumnsData(columnsStats, records), BuildOthers(NSubColumns::TDictStats::BuildEmpty(), {}),
+                arrow::binary(), 2, NSubColumns::TSettings());
+            CheckPathValues(array, "$.a.b", { number, number });
+        }
+    }
+
     Y_UNIT_TEST(PartialArrayNeedsAllStoredPrefixes) {
         auto header = NSubColumns::TSubColumnsHeader(
             BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b")", NSubColumns::EValueType::BinaryJson } }),

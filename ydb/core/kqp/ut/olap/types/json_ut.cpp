@@ -1734,28 +1734,39 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
                         "records_count" : 1024, "case_sensitive" : true, "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
         ------
         SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_index, TYPE=BLOOM_FILTER,
+            FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01,
+                        "data_extractor" : {"class_name" : "$$SUB_COLUMN|DEFAULT$$", "sub_column_name" : '"a"."b"'}}`);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=category_index, TYPE=CATEGORY_BLOOM_FILTER,
+            FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01}`);
+        ------
+        SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
                     `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
-                    `DICTIONARY_UNIQUE_FRACTION`=`1`)
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
         ------
         DATA:
-        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (1u, JsonDocument('{"a":{"b":"first"}}')), (2u, JsonDocument('{"a":"scalar"}'))
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (1u, JsonDocument('{"a":{"b":"first"}}')), (2u, JsonDocument('{"a":"scalar"}')),
+                                                                (5u, JsonDocument('{"a":{"b":12345678912}}'))
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
                     `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
-                    `DICTIONARY_UNIQUE_FRACTION`=`1`)
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
         ------
         DATA:
-        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (3u, JsonDocument('{"a":{"b":"second"}}')), (4u, JsonDocument('{"c":1}'))
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (3u, JsonDocument('{"a":{"b":"second"}}')), (4u, JsonDocument('{"c":1}')),
+                                                                (6u, JsonDocument('{"a":{"b":12345678912}}'))
         ------
         ONE_COMPACTION
         ------
         READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
-        EXPECTED: [[1u;["first"]];[2u;#];[3u;["second"]];[4u;#]]
+        EXPECTED: [[1u;["first"]];[2u;#];[3u;["second"]];[4u;#];[5u;["12345678912"]];[6u;["12345678912"]]]
         ------
         READ: SELECT Col1, JSON_VALUE(Col2, "$.a"), JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
-        EXPECTED: [[1u;#;["first"]];[2u;["scalar"];#];[3u;#;["second"]];[4u;#;#]]
+        EXPECTED: [[1u;#;["first"]];[2u;["scalar"];#];[3u;#;["second"]];[4u;#;#];[5u;#;["12345678912"]];[6u;#;["12345678912"]]]
         ------
         READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a") = "scalar" OR Col1 = 1u ORDER BY Col1;
         EXPECTED: [[1u;["first"]];[2u;#]]
@@ -1766,11 +1777,14 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "second" ORDER BY Col1;
         EXPECTED: [[3u]]
         ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "12345678912" ORDER BY Col1;
+        EXPECTED: [[5u];[6u]]
+        ------
         READ: SELECT DISTINCT JSON_VALUE(Col2, "$.a.b") AS b FROM `/Root/ColumnTable` ORDER BY b;
-        EXPECTED: [[#];[["first"]];[["second"]]]
+        EXPECTED: [[#];[["12345678912"]];[["first"]];[["second"]]]
         ------
         READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
-        EXPECTED: [[1u;["{\"a\":{\"b\":\"first\"}}"]];[2u;["{\"a\":\"scalar\"}"]];[3u;["{\"a\":{\"b\":\"second\"}}"]];[4u;["{\"c\":1}"]]]
+        EXPECTED: [[1u;["{\"a\":{\"b\":\"first\"}}"]];[2u;["{\"a\":\"scalar\"}"]];[3u;["{\"a\":{\"b\":\"second\"}}"]];[4u;["{\"c\":1}"]];[5u;["{\"a\":{\"b\":12345678912}}"]];[6u;["{\"a\":{\"b\":12345678912}}"]]]
     )";
     Y_UNIT_TEST_STRING_VARIATOR(MixedScanFirstLevelOnly, scriptMixedScanFirstLevelOnly) {
         Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();

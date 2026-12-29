@@ -21,8 +21,30 @@ void TSubColumnDataExtractor::DoVisitAll(const std::shared_ptr<NArrow::NAccessor
     YDB_LOG_VERIFY(dataArray->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray);
     const auto subColumns = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsArray>(dataArray);
     const auto jsonPath = NArrow::NAccessor::NSubColumns::ToJsonPath(SubColumnName);
+    const auto parsedPath = ParseIndexPath(jsonPath);
+    const auto matches = NArrow::NAccessor::NSubColumns::ResolvePathMatches(
+        subColumns->GetColumnsData().GetStats(), subColumns->GetOthersData().GetStats(), parsedPath);
+    if (matches.empty()) {
+        return;
+    }
+    if (matches.size() == 1 && matches.front().Path.RemainingPath.empty()) {
+        // The only source holds the values themselves: read them in place, without expanding a dictionary.
+        const ui32 keyIndex = matches.front().Path.ColumnIndex;
+        if (matches.front().IsColumn) {
+            for (auto iterator = subColumns->GetColumnsData().BuildIterator(keyIndex); iterator.IsValid(); iterator.Next()) {
+                recordVisitor(iterator.GetValue(), 0);
+            }
+        } else {
+            for (auto iterator = subColumns->GetOthersData().BuildIterator(); iterator.IsValid(); iterator.Next()) {
+                if (iterator.GetKeyIndex() == keyIndex) {
+                    recordVisitor(iterator.GetValue(), 0);
+                }
+            }
+        }
+        return;
+    }
     // The index must cover exactly the values a scan gets for this path, including those nested in a stored prefix.
-    const auto accessor = subColumns->GetPathAccessor(ParseIndexPath(jsonPath), subColumns->GetRecordsCount());
+    const auto accessor = subColumns->GetPathAccessor(parsedPath, subColumns->GetRecordsCount());
     YDB_LOG_VERIFY(accessor.IsSuccess(),
         {"path", jsonPath},
         {"error", accessor.GetErrorMessage()});

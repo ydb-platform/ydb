@@ -39,6 +39,20 @@ Y_UNIT_TEST_SUITE(TSubColumnDataExtractorTests) {
         UNIT_ASSERT_VALUES_EQUAL(result.front(), "nested");
         UNIT_ASSERT_VALUES_EQUAL(extractor.GetIndexHitsCount(array).size(), 1);
     }
+
+    Y_UNIT_TEST(SkipsAbsentPath) {
+        TSubColumnDataExtractor extractor;
+        NJson::TJsonValue config(NJson::JSON_MAP);
+        config.InsertValue("sub_column_name", R"("x"."y")");
+        UNIT_ASSERT(extractor.DeserializeFromJson(config).IsSuccess());
+
+        const auto array =
+            NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths({ { R"("a")", R"("columns")" } }, R"("c")", R"("others")");
+        extractor.VisitAll(array, {}, [](const NArrow::NAccessor::TJsonValueView&, ui64) {
+            UNIT_FAIL("there is no such path");
+        });
+        UNIT_ASSERT(extractor.GetIndexHitsCount(array).empty());
+    }
 }
 
 Y_UNIT_TEST_SUITE(TDefaultDataExtractorTests) {
@@ -52,6 +66,39 @@ Y_UNIT_TEST_SUITE(TDefaultDataExtractorTests) {
         const TString expectedName = R"("service.component")";
         UNIT_ASSERT_VALUES_EQUAL(expectedName, name.GetValue());
         UNIT_ASSERT_VALUES_EQUAL(NRequest::TOriginalDataAddress::CalcSubColumnHash(expectedName), hash);
+    }
+
+    Y_UNIT_TEST(CoversValuesNestedInStoredObjects) {
+        const auto array = NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths(
+            { { R"("a")", R"({"b":"text","c":{"d":12345678912,"e":[1]},"f":true,"g":null})" } }, R"("o")", R"({"p":"others"})");
+        TDefaultDataExtractor extractor;
+        const auto hitsCount = extractor.GetIndexHitsCount(array);
+        THashMap<ui64, TString> values;
+        extractor.VisitAll(array, {}, [&](const NArrow::NAccessor::TJsonValueView& value, const ui64 hashBase) {
+            if (const auto scalar = value.GetScalarOptional()) {
+                UNIT_ASSERT(values.emplace(hashBase, *scalar).second);
+                UNIT_ASSERT(hitsCount.contains(hashBase));
+            }
+        });
+
+        const std::vector<std::pair<TString, TString>> expected = { { R"("a"."b")", "text" }, { R"("a"."c"."d")", "12345678912" },
+            { R"("a"."f")", "true" }, { R"("o"."p")", "others" } };
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), expected.size());
+        for (const auto& [path, value] : expected) {
+            UNIT_ASSERT_VALUES_EQUAL_C(values[NRequest::TOriginalDataAddress::CalcSubColumnHash(path)], value, path);
+        }
+    }
+
+    Y_UNIT_TEST(IsNotUsedForArrayElements) {
+        TDefaultDataExtractor extractor;
+        const auto isIndexed = [&](const TStringBuf path) {
+            return extractor.CheckForIndex(
+                NRequest::TOriginalDataAddress(1, NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path)), nullptr);
+        };
+        UNIT_ASSERT(isIndexed("$.a.b"));
+        UNIT_ASSERT(isIndexed(R"($."a[0]".b)"));
+        UNIT_ASSERT(!isIndexed("$.a[0]"));
+        UNIT_ASSERT(!isIndexed("$.a[0].b"));
     }
 }
 

@@ -243,9 +243,12 @@ void TJsonPathAccessor::VisitValues(const TValuesVisitor& visitor) const {
                 case NYql::NJsonPath::EValueType::Bool:
                     visitor(node.GetBool() ? "true" : "false");
                     break;
-                case NYql::NJsonPath::EValueType::Number:
-                    visitor(::ToString(node.GetNumber()));
+                case NYql::NJsonPath::EValueType::Number: {
+                    // Must match the format of numbers stored under their exact path.
+                    const auto number = TJsonValueView::OfNumber(node.GetNumber());
+                    visitor(number.GetScalarOptional());
                     break;
+                }
                 case NYql::NJsonPath::EValueType::String:
                     visitor(node.GetString());
                     break;

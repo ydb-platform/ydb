@@ -654,10 +654,6 @@ bool TIndexBuildInfo::HasRebuildCleanupResources(const TSchemeShard& ss) const {
         && (ss.HasTableSnapshot(TablePathId, InitiateTxId) || FindRebuildReplacementPath(ss));
 }
 
-bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
-    return TIndexBuildInfo::FindByRebuildReplacement(*this, indexPath);
-}
-
 void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {
     for (const auto& id : indexIds) {
         const auto* buildInfoPtr = IndexBuilds.FindPtr(id);

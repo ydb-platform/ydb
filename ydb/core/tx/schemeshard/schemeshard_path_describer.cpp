@@ -9,6 +9,7 @@
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <util/stream/format.h>
 
@@ -891,7 +892,7 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
         switch (childPath->PathType) {
         case NKikimrSchemeOp::EPathTypeTableIndex:
-            if (mode != EPathDescribeMode::SchemeBoard && Self->IsActiveIndexRebuildReplacement(*childPath)) {
+            if (mode != EPathDescribeMode::SchemeBoard && TIndexBuildInfo::FindByRebuildReplacement(*Self, *childPath)) {
                 break;
             }
             Self->DescribeTableIndex(

@@ -1765,6 +1765,11 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacement), {NLs::PathNotExist});
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), test.OriginalImplId);
 
+        // Reuse the replacement path while the rejected build record is still present.
+        TestBuildIndex(runtime, ++test.TxId, schemeShard, "/MyRoot", "/MyRoot/Table", replacement, {"value", "key"});
+        env.TestWaitNotification(runtime, test.TxId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IndexesCount(2)});
+
         TestForgetBuildIndex(runtime, ++test.TxId, schemeShard, "/MyRoot", buildId);
         UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(moveTxId));
         UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(dropTxId));

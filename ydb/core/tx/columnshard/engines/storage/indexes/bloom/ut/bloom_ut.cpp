@@ -43,7 +43,7 @@ ISnapshotSchema::TPtr MakeBloomSchema(const NScheme::TTypeInfo& valueType, const
 
     auto indexInfo = TIndexInfo::BuildFromProto(1, proto, storages, cache);
     UNIT_ASSERT(indexInfo);
-    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*indexInfo)), TSnapshot(1, 1));
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*indexInfo)), TSnapshot(1, 1));
 }
 
 std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(

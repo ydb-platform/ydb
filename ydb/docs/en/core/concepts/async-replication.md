@@ -90,9 +90,9 @@ You can get the progress of the initial table scan from the [description](../ref
 
 With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../database-management/export-import/export-s3.md) and [restore from S3](../database-management/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
 
-Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not attached to replication at this stage.
+Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not yet attached to replication. After the restore, they are read-only. While replication is `PAUSED`, it does not apply the accumulated changes to them.
 
-After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
+After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes.
 
 To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../database-management/async-replication/initial-sync.md).
 

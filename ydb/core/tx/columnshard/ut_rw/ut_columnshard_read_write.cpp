@@ -18,7 +18,9 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
+#include <ydb/core/tx/data_events/shards_splitter.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <ydb/library/actors/protos/unittests.pb.h>
 #include <ydb/library/formats/arrow/simple_builder/array.h>
@@ -1834,6 +1836,58 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
 }
 
 Y_UNIT_TEST_SUITE(EvWrite) {
+    Y_UNIT_TEST_TWIN(SplitterRejectsMissingShardMapping, EmptyBatch) {
+        using THashSharding = NKikimrSchemeOp::TColumnTableSharding::THashSharding;
+
+        struct TBatch: NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
+            using IEvWriteDataAccessor::IEvWriteDataAccessor;
+            std::shared_ptr<arrow::RecordBatch> Batch;
+
+            std::shared_ptr<arrow::RecordBatch> GetDeserializedBatch() const override {
+                return Batch;
+            }
+
+            TString GetSerializedData() const override {
+                return {};
+            }
+        };
+
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        NSchemeCache::TSchemeCacheNavigate::TEntry entry;
+        entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
+        entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
+        auto info = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TColumnTableInfo>();
+        const std::vector<NArrow::NTest::TTestColumn> columns = {
+            NArrow::NTest::TTestColumn("id", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)),
+        };
+        auto* schema = info->Description.MutableSchema();
+        NTxUT::TTestSchema::InitSchema(columns, columns, {}, schema);
+        schema->SetVersion(1);
+        auto* sharding = info->Description.MutableSharding();
+        sharding->AddColumnShards(TTestTxConfig::TxTablet0);
+        auto* hash = sharding->MutableHashSharding();
+        hash->AddColumns("id");
+        // CLOUD_LOGS cannot assign rows with only one sharding column.
+        hash->SetFunction(EmptyBatch ? THashSharding::HASH_FUNCTION_CONSISTENCY_64 : THashSharding::HASH_FUNCTION_CLOUD_LOGS);
+        entry.ColumnTableInfo = std::move(info);
+
+        TBatch data(0);
+        const auto rows = EmptyBatch ? 0 : 1;
+        auto values = arrow::MakeArrayFromScalar(arrow::UInt64Scalar(42), rows).ValueOrDie();
+        data.Batch = arrow::RecordBatch::Make(arrow::schema({ arrow::field("id", arrow::uint64()) }), rows, { values });
+        auto split = [&] {
+            return NEvWrite::IShardsSplitter::BuildSplitter(entry)->SplitData(entry, data);
+        };
+        if (EmptyBatch) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(runtime.RunCall(split), yexception, "No shards produced for Arrow batch");
+        } else {
+            const auto result = runtime.RunCall(split);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), Ydb::StatusIds::SCHEME_ERROR);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetErrorMessage(), "No shards found for Arrow batch");
+        }
+    }
+
     Y_UNIT_TEST(WriteInTransaction) {
         using namespace NArrow;
 

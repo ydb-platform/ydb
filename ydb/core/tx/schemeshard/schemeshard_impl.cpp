@@ -198,6 +198,20 @@ void TSchemeShard::CollectSysViewUpdates(const TActorContext& ctx) {
     }
 }
 
+bool TSchemeShard::IsUnderOrphanPlaceholder(TPathElement::TPtr path) const {
+    if (!HasOrphanPlaceholders) {
+        return false;
+    }
+    while (!path->IsOrphanPlaceholder) {
+        const auto* parent = path->PathId == RootPathId() ? nullptr : PathsById.FindPtr(path->ParentPathId);
+        if (!parent) {
+            return false;
+        }
+        path = *parent;
+    }
+    return true;
+}
+
 bool TSchemeShard::IsUnresolvedLocalIndex(const TPathId& pathId) const {
     const auto& path = PathsById.at(pathId);
     const auto* index = Indexes.FindPtr(pathId);

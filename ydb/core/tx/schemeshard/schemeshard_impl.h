@@ -254,6 +254,7 @@ public:
     TControlWrapper FillAllocatePQ;
     TControlWrapper TolerateOrphanedPaths;
     bool HasOrphanPlaceholders = false; // in-memory, set by TTxInit
+    bool IsUnderOrphanPlaceholder(TPathElement::TPtr path) const;
 
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;

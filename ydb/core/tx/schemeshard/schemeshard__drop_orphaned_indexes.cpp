@@ -55,6 +55,10 @@ class TOrphanedIndexesDropper : public TActorBootstrapped<TOrphanedIndexesDroppe
     TSet<TMonotonic> Wakeups; // scheduled and not yet received
 
 public:
+    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+        return NKikimrServices::TActivity::SCHEMESHARD_ORPHANED_INDEXES_DROPPER;
+    }
+
     TOrphanedIndexesDropper(TSchemeShard* schemeShard, TVector<TPathId>&& tables)
         : SchemeShard(schemeShard)
         , SchemeShardId(schemeShard->SelfId())
@@ -67,6 +71,9 @@ public:
     }
 
     void Bootstrap() {
+        if (!TlsActivationContext->Mailbox.FindActor(SchemeShardId.LocalId())) {
+            return PassAway();
+        }
         Become(&TOrphanedIndexesDropper::StateWork);
         Process(TlsActivationContext->AsActorContext());
     }
@@ -81,6 +88,9 @@ public:
             IgnoreFunc(TEvSchemeShard::TEvNotifyTxCompletionRegistered);
             HFunc(TEvents::TEvWakeup, Handle);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
+            default:
+                YDB_LOG_CRIT("OrphanedIndexesDropper: unexpected event",
+                    {"eventType", ev->GetTypeRewrite()});
         }
     }
 
@@ -175,7 +185,8 @@ private:
     }
 
     void Retry(const TPathId& tableId, const TString& reason, const TActorContext& ctx) {
-        const auto delay = Tables.at(tableId).Backoff.Next();
+        // Next() adds jitter on top of the backoff limit
+        const auto delay = Min(Tables.at(tableId).Backoff.Next(), TDuration::Minutes(1));
         Waiting.emplace(ctx.Monotonic() + delay, tableId);
         YDB_LOG_WARN_CTX(ctx, "OrphanedIndexesDropper: will retry",
             {"pathId", tableId}, {"reason", reason}, {"delay", delay});

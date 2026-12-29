@@ -107,36 +107,15 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
     }
 
-    bool IsUnderOrphanPlaceholder(TPathElement::TPtr path) const {
-        while (true) {
-            if (path->IsOrphanPlaceholder) {
-                return true;
-            }
-            if (path->PathId == Self->RootPathId() || !Self->PathsById.contains(path->ParentPathId)) {
-                return false;
-            }
-            path = Self->PathsById.at(path->ParentPathId);
-        }
-    }
-
     // Table-index paths alive in Paths without index metadata, e.g. left by an old DROP BACKUP COLLECTION
     void RecoverIndexesWithoutMetadata(NIceDb::TNiceDb& db, const TActorContext& ctx) {
         // Above any index version published before the metadata was lost
         constexpr ui64 recoveredVersion = Max<ui32>();
 
-        THashSet<TPathId> underOperation;
-        for (const auto& [_, txState] : Self->TxInFlight) {
-            underOperation.insert(txState.TargetPathId);
-            if (txState.SourcePathId) {
-                underOperation.insert(txState.SourcePathId);
-            }
-        }
-
         struct TBroken {
             TPathElement::TPtr Index;
             TPathElement::TPtr Parent;
             bool Quarantined = false;
-            bool Busy = false;
         };
 
         TVector<TBroken> broken;
@@ -147,19 +126,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             auto& item = broken.emplace_back();
             item.Index = path;
             item.Parent = Self->PathsById.at(path->ParentPathId);
-            item.Quarantined = Self->HasOrphanPlaceholders && IsUnderOrphanPlaceholder(path);
-
-            TVector<TPathElement::TPtr> subtree = {path};
-            item.Busy = underOperation.contains(item.Parent->PathId);
-            for (size_t i = 0; i < subtree.size(); ++i) {
-                item.Busy |= underOperation.contains(subtree[i]->PathId);
-                for (const auto& [_, childId] : subtree[i]->GetChildren()) {
-                    const auto child = Self->PathsById.at(childId);
-                    if (!child->Dropped()) {
-                        subtree.push_back(child);
-                    }
-                }
-            }
+            item.Quarantined = Self->IsUnderOrphanPlaceholder(path);
         }
 
         THashSet<TPathId> tablesToClean;
@@ -179,7 +146,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 Self->PersistPathDirAlterVersion(db, parent);
             }
 
-            // A busy table is retried by the dropper once the conflicting operation completes
+            // Conflicts with operations in flight are retried by the dropper with backoff
             const bool cleanup = !item.Quarantined && parent->Dropped() && parent->IsTable();
             if (cleanup) {
                 tablesToClean.insert(parent->PathId);
@@ -189,7 +156,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 {"pathId", index->PathId},
                 {"parentPathId", parent->PathId},
                 {"parentDropped", parent->Dropped()},
-                {"underOperation", item.Busy},
                 {"quarantined", item.Quarantined},
                 {"recovered", cleanup ? "drop" : "invalid"},
                 {"schemeshard", Self->TabletID()},

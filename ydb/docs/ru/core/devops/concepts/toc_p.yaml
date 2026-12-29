@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Плановый компакшн VDisk
+  href: vdisk-planned-compaction.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

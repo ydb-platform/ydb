@@ -53,7 +53,8 @@ NKikimrSchemeOp::TTableDescription CalcImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const TTableColumns& implTableColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    ui32 uniqueKeySize);
+    ui32 uniqueKeySize,
+    const NKikimrSchemeOp::TPartitionConfig* partitionConfigOverride = nullptr);
 
 NKikimrSchemeOp::TTableDescription CalcImplTableDesc(
     const NKikimrSchemeOp::TTableDescription& baseTableDesc,

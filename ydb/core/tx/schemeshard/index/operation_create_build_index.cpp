@@ -422,10 +422,8 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             }
             const auto uniqueKeySize = indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique
                 ? indexDesc.GetKeyColumnNames().size() : 0;
-            auto implTableDesc = CalcImplTableDesc(tableInfo, implTableColumns, indexTableDesc, uniqueKeySize);
-            if (isGlobalSyncRebuild) {
-                *implTableDesc.MutablePartitionConfig() = indexTableDesc.GetPartitionConfig();
-            }
+            const auto* partitionConfigOverride = isGlobalSyncRebuild ? &indexTableDesc.GetPartitionConfig() : nullptr;
+            auto implTableDesc = CalcImplTableDesc(tableInfo, implTableColumns, indexTableDesc, uniqueKeySize, partitionConfigOverride);
             // Replica indexes receive scan rows through CDC without shadow data,
             // so they do not need the temporary tombstone-retention build policy.
             implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(!forReplication);

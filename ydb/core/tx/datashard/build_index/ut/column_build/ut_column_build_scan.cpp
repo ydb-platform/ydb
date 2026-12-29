@@ -296,9 +296,10 @@ private:
 
 class TQueuedColumnValidation {
     using TEvResourceBroker = NResourceBroker::TEvResourceBroker;
-    static constexpr ui64 ValidationId = TColumnBuildTest::BuildId + 1;
 
 public:
+    static constexpr ui64 ValidationId = TColumnBuildTest::BuildId + 1;
+
     explicit TQueuedColumnValidation(TColumnBuildScanTest& test)
         : Test(test)
         , Sender(test.Runtime.AllocateEdgeActor())
@@ -965,6 +966,22 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(table->Columns.at(NDataShard::GetAllTags(*table).at("value")).MatchesActiveBuild(test.BuildId));
         UNIT_ASSERT(table->Columns.at(10).IsStoredGenerated && table->Columns.at(10).IsBuildInProgress);
         test.ExpectSchemeChanged(test.BuildId + 2, test.MakeBuildTx(/*finalize=*/false, 10));
+    }
+
+    Y_UNIT_TEST(GeneratedInitiateRejectsBuildIdUsedByQueuedValidation) {
+        TGeneratedColumnScanTest test(/*seedRow=*/true, /*preassignBuildId=*/false);
+        TQueuedColumnValidation validation(test);
+        const auto columnId = NDataShard::GetAllTags(*test.Table()).at("value");
+        const auto txId = test.BuildId + 2;
+
+        auto initiate = test.MakeBuildTx(/*finalize=*/false);
+        initiate.MutableInitiateBuildIndex()->SetBuildIndexId(TQueuedColumnValidation::ValidationId);
+        test.ExpectSchemeChanged(txId, initiate);
+        UNIT_ASSERT_VALUES_EQUAL(test.Table()->Columns.at(columnId).BuildIndexId, 0u);
+
+        test.ExecuteSchemeTx(txId, test.MakeBuildTx(/*finalize=*/false));
+        UNIT_ASSERT(test.Table()->Columns.at(columnId).MatchesActiveBuild(test.BuildId));
+        validation.ExpectDone();
     }
 
     Y_UNIT_TEST(GeneratedApplyRejectsOwnedOrdinaryColumn) {

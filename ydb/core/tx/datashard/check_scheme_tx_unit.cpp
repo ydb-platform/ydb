@@ -996,6 +996,9 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
         if (initiate.HasIndexDescription() || initiate.HasSnapshotName()) {
             return reject("Generated column initiation does not create an index or snapshot");
         }
+        if (DataShard.GetScanManager().Find(initiate.GetBuildIndexId())) {
+            return reject("Generated column build ID is already in use by a scan");
+        }
         return checkTarget(initiate, EPhase::Initiate);
     }
 

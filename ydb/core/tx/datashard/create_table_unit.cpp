@@ -100,8 +100,11 @@ EExecutionStatus TCreateTableUnit::Execute(TOperation::TPtr op,
         ));
     });
 
-    BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
-    op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
+    // CopyTable tracks completion via TEvSchemaChanged on both shards.
+    if (!schemeTx.HasReceiveSnapshot()) {
+        BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
+        op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
+    }
 
     txc.DB.NoMoreReadsForTx();
     DataShard.OnTableCreated(txc, ctx);

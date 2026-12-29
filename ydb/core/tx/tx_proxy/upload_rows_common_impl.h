@@ -186,6 +186,7 @@ protected:
     THashMap<ui32, size_t> Id2Position; // columnId -> its position in YdbSchema
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvert;
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
+    THashSet<TString> ColumnsWithInternalConversion;
 
     bool WriteToTableShadow = false;
     bool AllowWriteToPrivateTable = false;
@@ -401,7 +402,6 @@ private:
         THashSet<TString> defaultColumnsLeft;
         THashSet<TString> virtualGeneratedColumns;
         SrcColumns.reserve(entry.Columns.size());
-        THashSet<TString> HasInternalConversion;
 
         const bool fillBuildInProgressColumns = AllowWriteToPrivateTable && AllowWriteToIndexImplTable && !IsIndexImplTable;
         const bool isPublicBulkUpsert = !AllowWriteToPrivateTable && !AllowWriteToIndexImplTable;
@@ -451,7 +451,7 @@ private:
                         return TConclusionStatus::Fail("cannot parse accessor for column: " + name);
                     }
                     if (accessor->HasInternalConversion()) {
-                        HasInternalConversion.emplace(name);
+                        ColumnsWithInternalConversion.emplace(name);
                     }
                 }
             }
@@ -638,7 +638,7 @@ private:
             }
 
             for (const auto& [colName, colType] : YdbSchema) {
-                if (HasInternalConversion.contains(colName)) {
+                if (ColumnsWithInternalConversion.contains(colName)) {
                     continue;
                 }
                 if (NArrow::TArrowToYdbConverter::NeedDataConversion(colType)) {
@@ -901,6 +901,11 @@ private:
                 ctx);
         }
 
+        if (Batch && !Batch->num_rows()) {
+            // Empty batches still need validation, but there is no write to start a LongTx for.
+            return PrepareAndWriteColumnBatch(ctx);
+        }
+
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Starting LongTx");
 
         // Begin Long Tx for writing a batch into OLAP table
@@ -935,6 +940,10 @@ private:
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Started LongTx",
             {"txId", LongTxId});
 
+        PrepareAndWriteColumnBatch(ctx);
+    }
+
+    void PrepareAndWriteColumnBatch(const TActorContext& ctx) {
         auto outputColumns = GetOutputColumns(ctx);
         if (!outputColumns.empty()) {
             if (!Batch) {
@@ -963,8 +972,35 @@ private:
 #endif
 
             Batch = batch;
+        } else {
+            return; // GetOutputColumns has already replied with an error.
         }
 
+        if (!Batch->num_rows()) {
+            // Empty batches skip ISnapshotSchema::PrepareForModification. YdbSchema lists the keys first.
+            for (size_t i = 0; i < YdbSchema.size(); ++i) {
+                const auto& [name, columnType] = YdbSchema[i];
+                if (i >= KeyColumnPositions.size() && ColumnsWithInternalConversion.contains(name)) {
+                    continue;
+                }
+                const auto column = Batch->GetColumnByName(name);
+                if (!column) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Missing column: " + name, ctx);
+                }
+                // ColumnShard stores Interval as int64 after in-place conversion.
+                const auto type = columnType.GetTypeId() == NScheme::NTypeIds::Interval
+                    ? NScheme::TTypeInfo(NScheme::NTypeIds::Int64) : columnType;
+                const auto expected = NArrow::GetArrowType(type);
+                if (!expected.ok()) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, expected.status().ToString(), ctx);
+                }
+                if (!(*expected)->Equals(column->type())) {
+                    return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "not equal type for column: "
+                        << name << ": " << (*expected)->ToString() << " vs " << column->type()->ToString(), ctx);
+                }
+            }
+            return ReplyIfDone(ctx);
+        }
         WriteBatchInLongTx(ctx);
     }
 

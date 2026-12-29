@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
@@ -10,6 +11,7 @@
 #include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/data_events/events.h>
+#include <ydb/core/tx/data_events/shards_splitter.h>
 #include <ydb/core/tx/long_tx_service/public/types.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx.h>
@@ -306,7 +308,10 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateWithoutColumnTab
 constexpr ui64 TestTableId = 1;
 constexpr ui64 TestSchemaVersion = 1;
 
-std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(ui64 shardTabletId) {
+using THashSharding = NKikimrSchemeOp::TColumnTableSharding::THashSharding;
+
+std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnShard(
+    ui64 shardTabletId, THashSharding::EHashFunction function = THashSharding::HASH_FUNCTION_CONSISTENCY_64) {
     auto navigate = std::make_shared<NSchemeCache::TSchemeCacheNavigate>();
     NSchemeCache::TSchemeCacheNavigate::TEntry entry;
     entry.Kind = NSchemeCache::TSchemeCacheNavigate::KindColumnTable;
@@ -325,7 +330,7 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnS
     sharding->AddColumnShards(shardTabletId);
     auto* hashSharding = sharding->MutableHashSharding();
     hashSharding->AddColumns("id");
-    hashSharding->SetFunction(NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64);
+    hashSharding->SetFunction(function);
 
     entry.ColumnTableInfo = columnTableInfo;
     navigate->ResultSet.push_back(std::move(entry));
@@ -334,6 +339,14 @@ std::shared_ptr<NSchemeCache::TSchemeCacheNavigate> MakeNavigateForSingleColumnS
 
 std::shared_ptr<arrow::RecordBatch> MakeHappyPathBatch() {
     return MakeTestBatch<arrow::UInt64Type>({ "id" }, std::vector<uint64_t>{ 42 });
+}
+
+i64 ReadUploadRequests(TTestBasicRuntime& runtime) {
+    return GetServiceCounters(runtime.GetDynamicCounters(0), "tablets")
+        ->GetSubgroup("subsystem", "columnshard")
+        ->GetSubgroup("module_id", "CSUpload")
+        ->GetCounter("Deriviative/Requests", true)
+        ->Val();
 }
 
 using TFakeShardWriteResultFactory = std::function<std::unique_ptr<NEvents::TDataEvents::TEvWriteResult>(ui64 shardTabletId)>;
@@ -420,6 +433,46 @@ Y_UNIT_TEST_SUITE(TFlowControlManager) {
 
         const auto completed = env.WaitCompleted();
         UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(SplitterThrowsOnMissingShards) {
+        struct TEmptyBatch: NEvWrite::IShardsSplitter::IEvWriteDataAccessor {
+            using IEvWriteDataAccessor::IEvWriteDataAccessor;
+
+            std::shared_ptr<arrow::RecordBatch> GetDeserializedBatch() const override {
+                return MakeHappyPathBatch()->Slice(0, 0);
+            }
+
+            TString GetSerializedData() const override {
+                return {};
+            }
+        };
+
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        auto navigate = MakeNavigateForSingleColumnShard(TTestTxConfig::TxTablet0);
+        const auto& entry = navigate->ResultSet.front();
+        auto split = [&] {
+            auto splitter = NEvWrite::IShardsSplitter::BuildSplitter(entry);
+            return splitter->SplitData(entry, TEmptyBatch(0));
+        };
+        UNIT_ASSERT_EXCEPTION_CONTAINS(runtime.RunCall(split), yexception, "No shards produced for Arrow batch");
+    }
+
+    Y_UNIT_TEST(StartLongTxWriteRejectsMissingShardMapping) {
+        TTestBasicRuntime runtime;
+        TFlowControlManagerTestEnv env(runtime);
+
+        // CLOUD_LOGS cannot assign rows with only one sharding column.
+        auto navigate = MakeNavigateForSingleColumnShard(TTestTxConfig::TxTablet0, THashSharding::HASH_FUNCTION_CLOUD_LOGS);
+        auto tx = env.BuildLongTxWrite(navigate, MakeHappyPathBatch());
+        const auto issues = tx.GetIssues();
+        env.StartLongTxWrite(std::move(tx));
+
+        const auto completed = env.WaitCompleted();
+        UNIT_ASSERT_VALUES_EQUAL((Ydb::StatusIds::StatusCode)completed->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(issues->ToString(), "No shards found for Arrow batch");
+        UNIT_ASSERT_VALUES_EQUAL(ReadUploadRequests(runtime), 0);
     }
 
     Y_UNIT_TEST(StartLongTxWriteRepliesSuccess) {

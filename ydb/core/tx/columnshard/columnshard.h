@@ -96,6 +96,8 @@ enum EEv {
     EvOverloadUnsubscribe,
 
     EvFindEmptyHistoryIntervalsScanFinished,
+    EvMoveDataBatch,
+    EvMoveDataCheckLocalDbVacuumCompletion,
 
     EvEnd
 };

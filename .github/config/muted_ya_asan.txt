@@ -7,7 +7,6 @@ ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovalWaitsForBs
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovedPileDrivesActiveAgain
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
 ydb/core/blobstorage/ut_blobstorage/ut_bridge unittest.[*/*] chunk
-ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.CutLogAppendsDoNotFragmentDiskIndex
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogDuplicateFreeChunkRealPDiskWithoutRestart
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogPassesRecordInFlightToKeeper
 ydb/core/fq/libs/row_dispatcher/ut TopicSessionTests.SlowSession
@@ -24,6 +23,7 @@ ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery19
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery20
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery21
 ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
+ydb/core/kqp/federated_query/actors/pq_checkpoint_provider_integration/ut unittest.sole chunk
 ydb/core/kqp/ut/arrow unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes KqpMultishardIndex.DataColumnWrite
 ydb/core/kqp/ut/indexes/prefixed_vector KqpPrefixedVectorIndexes.PrefixedVectorIndexInsertNewPrefix-Nullable+Covered
@@ -46,7 +46,6 @@ ydb/core/kqp/ut/scheme GeneratedStored.StoredNullableResultWithIndex
 ydb/core/kqp/ut/scheme GeneratedStored.StoredTypesUuidDyNumberJsonDocument
 ydb/core/kqp/ut/scheme GeneratedStored.StreamWriteModesMaterializeStoredColumn+EnableStreamWrite
 ydb/core/kqp/ut/scheme GeneratedStored.StreamWriteModesMaterializeStoredColumn-EnableStreamWrite
-ydb/core/kqp/ut/scheme GeneratedStored.UpsertReturningGeneratedWithoutDependencies
 ydb/core/kqp/ut/scheme GeneratedStored.UpsertReturningIndependentColumn
 ydb/core/kqp/ut/scheme GeneratedVirtual.AlterAddGeneratedColumnIsRejected
 ydb/core/kqp/ut/scheme GeneratedVirtual.MetadataPersistsAcrossSchemeShardRestart
@@ -74,7 +73,6 @@ ydb/core/kqp/ut/scheme KqpConstraints.AlterTableDropDefaultOnPK+EnableCompileTim
 ydb/core/kqp/ut/scheme KqpConstraints.AlterTableDropDefaultOnPK-EnableCompileTimeDefaults
 ydb/core/kqp/ut/scheme KqpConstraints.AlterTableSetDefaultOnPK-EnableCompileTimeDefaults
 ydb/core/kqp/ut/scheme KqpConstraints.CompileTimeDefaults_WithGlobalSyncUniqueIndex-EnableIndexStreamWrite
-ydb/core/kqp/ut/scheme KqpConstraints.DropDefaultThenUpsertWithIndex-EnableIndexStreamWrite
 ydb/core/kqp/ut/scheme KqpScheme.ChangefeedWriteBurst-UseQueryService
 ydb/core/kqp/ut/scheme KqpScheme.ParallelDropStreamingQuery
 ydb/core/kqp/ut/scheme unittest.[*/*] chunk
@@ -85,7 +83,6 @@ ydb/core/kqp/ut/tli KqpTli.IgnoredTableRegexes
 ydb/core/kqp/ut/tli KqpTli.ManyUpserts
 ydb/core/kqp/ut/tli KqpTli.ManyUpserts2Node
 ydb/core/kqp/ut/tli KqpTli.ManyUpsertsStandaloneCommit
-ydb/core/kqp/ut/tli KqpTli.ManyUpsertsStandaloneCommit2Node
 ydb/core/kqp/ut/tli KqpTli.MultipleKeys
 ydb/core/kqp/ut/tli KqpTli.SeparateCommit
 ydb/core/kqp/ut/tli KqpTli.SeparateCommitBreakerInMiddleOfSameShard
@@ -113,7 +110,6 @@ ydb/core/mind/hive/ut THiveTest.TestLocalMetricsIopsTrafficGroup32
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mind/hive/ut unittest.[*/*] chunk
 ydb/core/nbs/cloud/blockstore/libs/storage/dbs_controller/ut unittest.sole chunk
-ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/benchmark g_benchmark.sole chunk
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/ut TWriteRequestWithPBufferReplicationTest.ShouldWorkWithMultipleResponsesAndHedge
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/ut unittest.sole chunk
 ydb/core/persqueue/pqtablet/quota/ut unittest.sole chunk
@@ -141,11 +137,12 @@ ydb/core/transfer/ut/functional Transfer.LocalTopic_BigMessage
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
 ydb/core/tx/columnshard/backup/async_jobs/ut unittest.sole chunk
 ydb/core/tx/columnshard/backup/iscan/ut unittest.sole chunk
-ydb/core/tx/columnshard/backup/iscan/ut_retry IScanS3Retry.UploaderMultipartExport
 ydb/core/tx/columnshard/backup/iscan/ut_retry IScanS3Retry.UploaderReportsResetAfterS3Throttling
 ydb/core/tx/columnshard/data_accessor/ut unittest.sole chunk
+ydb/core/tx/columnshard/engines/storage/indexes/helper/ut unittest.sole chunk
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKString
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKUtf8
+ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKDatetime
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt32
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt64
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKUInt32
@@ -158,15 +155,14 @@ ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanAndLimits
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanEnqueuesZeroRecords
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanPrechargeCompletedPrefix-Images
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanRacyProgressAndDrop
-ydb/core/tx/datashard/ut_change_exchange Cdc.MustNotLoseSchemaSnapshot
 ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
+ydb/core/tx/datashard/ut_export unittest.sole chunk
 ydb/core/tx/datashard/ut_replication DataShardReplication.ApplyAdvancesSmallSerialSequence
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/datashard/ut_truncate unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_validate_row_condition unittest.sole chunk
 ydb/core/tx/replication/controller/ut_dst_creator DstCreator.AttachmentAlterRejectsDroppedIndexAfterRestart
 ydb/core/tx/replication/controller/ut_dst_creator TopicMirroring.CreatesAllRootsAfterSourceMinimumDecreased
-ydb/core/tx/replication/controller/ut_dst_creator TopicMirroring.MissingPartitionConsumerStats
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change unittest.[*/*] chunk
@@ -183,6 +179,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStre
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedStreamDropBacksOff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedStreamDropIsRetried
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.TableDropDuringIndexRetryKeepsBackoff
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinAfterImport
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinBeforeTransfer
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinDuringIndexBuild
@@ -209,11 +206,13 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForbiddenTa
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForbiddenTableDoesNotBlockNeighbourJoiningAfterBlock
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForbiddenTableDoesNotBlockReplicatedNeighbour
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForeignTableAtDestinationBlocksJoin
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForeignTableBlocksJoinOfIndexedTableThenPathFreed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StoppedIndexCreatorIsNotAFailedTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.CatalogWithoutIdentityStoresItFromItsWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ConnectionAlterAcceptsRecreatedRoot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAfterPauseAllowsSourceChange
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackFailsHeldWorkerError
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceDatabaseKeepsReplica
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity
@@ -243,7 +242,9 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeld
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetDuringBarrier
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic+RebootBeforeDone
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic-RebootBeforeDone
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsTopicAtPathOfKeptTable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsBlockedJoin
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTableWithUnconfirmedIndexScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTableWithUnconfirmedScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneBeforeJoinAddsNoTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneRequestedNoPartitionAlter
@@ -344,6 +345,7 @@ ydb/tests/stress/oltp_workload/tests/soak py3test.sole chunk
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_feature_index_soak
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_1
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_2
+ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingWorkload.test
 ydb/tests/stress/vector_workload/tests py3test.sole chunk
 ydb/tests/stress/vector_workload/tests test_workload.py.TestYdbVectorWorkload.test
@@ -376,4 +378,3 @@ ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_m
 ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-local]
 ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-yt]
 ydb/tools/query_replay/ut test_query_replay_udf_load.py.TestQueryReplayUdfLoad.test_builtin_module_miss_stays_compile_error
-ydb/tools/query_replay/ut test_query_replay_udf_load.py.TestQueryReplayUdfLoad.test_invalid_so_hits_load_exception_and_exits_nonzero

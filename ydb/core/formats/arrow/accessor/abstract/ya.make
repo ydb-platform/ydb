@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    contrib/libs/protobuf
     contrib/libs/apache/arrow
     contrib/libs/apache/arrow_next
     ydb/library/conclusion

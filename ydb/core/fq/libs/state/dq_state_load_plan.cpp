@@ -561,7 +561,7 @@ private:
     }
 
     void StateLossError(const TString& message) {
-        AddForceWarningOrError(message + (Force ? ", FORCE=true discards this state" : ""), Issues, Force);
+        AddForceWarningOrError(message + (Force ? ". The query will continue without this state" : ""), Issues, Force);
         Valid &= Force;
     }
 

@@ -1585,7 +1585,7 @@ Y_UNIT_TEST(StaleStatusesDoNotRewind) {
     UNIT_ASSERT(afterData.Factory.CommitPromises.empty());
 }
 
-Y_UNIT_TEST(AllCommittedUpdatesWriteTimestamp) {
+Y_UNIT_TEST(AllCommittedDoesNotForwardSourceWatermark) {
     TMirrorerEnv env({.EndOffset = 10, .RewindCommitDelaySeconds = 0});
     env.Advance(TDuration::Seconds(1));
     env.StartSession(0, 10, 10);
@@ -1593,7 +1593,8 @@ Y_UNIT_TEST(AllCommittedUpdatesWriteTimestamp) {
         env.Factory.Session(0).Partition, 10, 10, 10, TInstant::MilliSeconds(3333)
     ));
     env.Dispatch();
-    UNIT_ASSERT(env.FindRequest(2));
+    UNIT_ASSERT(env.CapturedRequests.empty());
+    UNIT_ASSERT(env.Factory.CommitPromises.empty());
 }
 
 Y_UNIT_TEST(KafkaBatchWriteUsesLogicalMessageCount) {

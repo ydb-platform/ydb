@@ -215,8 +215,9 @@ static void StampSnapshotProvenance(NKikimrSchemeOp::TTableReplicationConfig& co
 }
 
 bool CheckImportIndexNameUnique(const TImportInfo::TItem& item, const TString& name, TString& error) {
-    if (CountIf(item.Table->indexes(), [&](const auto& idx) { return idx.name() == name; }) > 1
-            || AnyOf(item.Table->columns(), [&](const auto& col) { return col.from_sequence().name() == name; })) {
+    const bool duplicateIndex = CountIf(item.Table->indexes(), [&](const auto& idx) { return idx.name() == name; }) > 1;
+    const bool sequenceConflict = AnyOf(item.Table->columns(), [&](const auto& col) { return col.from_sequence().name() == name; });
+    if (duplicateIndex || sequenceConflict) {
         error = TStringBuilder() << "Duplicate index name: " << name;
         return false;
     }

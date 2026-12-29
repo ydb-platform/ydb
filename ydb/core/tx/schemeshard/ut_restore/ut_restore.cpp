@@ -4619,18 +4619,18 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     }
 
     void CreateReplicaPlaceholder(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,
-            const TString& name = "Table", bool withIndex = false, const TString& indexes = {}) {
+            const TString& name = "Table", bool withIndex = false, const TString& indexes = {}, bool compositeKey = false) {
         const auto table = Sprintf(R"(
             Name: "%s"
             Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
+            KeyColumnNames: %s
             ReplicationConfig {
                 Mode: REPLICATION_MODE_READ_ONLY
                 ConsistencyLevel: CONSISTENCY_LEVEL_GLOBAL
                 ImportState: WAITING_IMPORT
             }
-        )", name.c_str());
+        )", name.c_str(), compositeKey ? R"(["key", "value"])" : R"(["key"])");
         if (withIndex || indexes) {
             auto* request = InternalTransaction(CreateIndexedTableRequest(txId, "/MyRoot", TStringBuilder()
                 << "TableDescription { " << table << " }" << (indexes ? indexes : R"(
@@ -8833,6 +8833,38 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto id = Run(runtime, env, ConvertTestData(table), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED), "does not match replica placeholder");
         UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, "/MyRoot/Table").GetPathId(), placeholder);
+    }
+
+    Y_UNIT_TEST_TWIN(RejectReplicaBloomKeyMismatch, LegacyAlias) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
+        // A matching prefix under "a" must not hide a different prefix under the backup name.
+        const auto indexes = LegacyAlias ? ReplicaBloom("a") + R"(
+            IndexDescription {
+                Name: "idx_bloom_1" Type: EIndexTypeLocalBloomFilter KeyColumnNames: ["key", "value"]
+            }
+        )" : ReplicaBloom("ix");
+        CreateReplicaPlaceholder(runtime, env, 10, "Table", false, indexes, true /* compositeKey */);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+        const auto backup = GenerateTestData(TStringBuilder() << R"(
+            columns { name: "key" type { optional_type { item { type_id: UINT32 } } } }
+            columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
+            primary_key: ["key", "value"]
+        )" << (LegacyAlias
+            ? R"(indexes { name: "idx_bloom_1" index_columns: "key" local_bloom_filter_index {} })"
+            : R"(indexes { name: "ix" index_columns: ["key", "value"] local_bloom_filter_index {} })"), {{"", 1}});
+        const auto id = LegacyAlias
+            ? Run(runtime, env, ConvertTestData({{"/a", backup}, GenChangefeed(1, false, "a", 3, "idx_bloom_").Changefeed}),
+                BloomImportRequest(false), Ydb::StatusIds::CANCELLED)
+            : Run(runtime, env, ConvertTestData(backup), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED),
+            TStringBuilder() << "Bloom index '" << (LegacyAlias ? "idx_bloom_1" : "ix") << "' does not match replica placeholder keys");
+        const auto dst = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
     }
 
     Y_UNIT_TEST_TWIN(RejectDuplicateBloomNameOnRename, BeforeRename) {

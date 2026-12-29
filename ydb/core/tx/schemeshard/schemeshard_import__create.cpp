@@ -169,7 +169,12 @@ bool ResolveBloomNames(TSchemeShard* ss, TItem& item, TString& error, bool& chan
                     continue;
                 }
                 const auto& keys = it->second->IndexKeys;
+                const bool sameName = childName == name;
                 if (!std::equal(keys.begin(), keys.end(), index.index_columns().begin(), index.index_columns().end())) {
+                    if (sameName) {
+                        error = TStringBuilder() << "Bloom index '" << name << "' does not match replica placeholder keys";
+                        return false;
+                    }
                     continue;
                 }
                 const auto& bloom = index.local_bloom_filter_index();
@@ -177,12 +182,15 @@ bool ResolveBloomNames(TSchemeShard* ss, TItem& item, TString& error, bool& chan
                 const auto& settings = std::get<NKikimrSchemeOp::TBloomFilter>(it->second->SpecializedIndexDescription);
                 // On retry the saved schema already contains the alias chosen before DROP.
                 const bool renamed = item.State != EState::GetScheme && importFeeds && collides(childName) && name == freeName();
-                if (NTable::GetBloomFilterFpp(settings) != fpp || (childName != name && !generated && !renamed)) {
+                if (NTable::GetBloomFilterFpp(settings) != fpp || (!sameName && !generated && !renamed)) {
                     error = TStringBuilder() << "Bloom index '" << name << "' does not match replica placeholder '" << childName << "'";
                     return false;
                 }
                 expected = childName;
-                break;
+                // An alias must not hide a same-name index with different keys.
+                if (sameName) {
+                    break;
+                }
             }
         }
         if (!generated) {

@@ -5,22 +5,39 @@
 #include <ydb/library/actors/core/mon.h>
 #include <util/generic/guid.h>
 #include <util/string/builder.h>
-#include <util/system/env.h>
+#include <ydb/library/security/util.h>
+
+#include <utility>
 
 namespace NKikimr::NKqp::NRboMonitor {
 
-TDestination TDestination::FromEnvironment() {
-    TDestination output{.File = GetEnv("NEW_RBO_LOG")};
-    if (!output.File.empty()) output.ForceTypes = GetEnv("NEW_RBO_LOG_TYPES") == "1";
-    return output;
+std::shared_ptr<const TRboTraceRequest> TCompileCapture::Start(const TAppData* app, const NACLib::TUserToken* token,
+        TStringBuf query, TRboTraceRequest request) {
+    const bool withTypes = query.StartsWith(TypeMarker);
+    const bool preview = (withTypes || query.StartsWith(Marker)) && Allowed(app, token);
+    if (!preview && !request.Enabled()) {
+        return {};
+    }
+    if (IsQueryWithSensitiveInfo(query)) {
+        // Suppress the standalone file fallback too. Do not retain the SQL.
+        return std::make_shared<const TRboTraceRequest>();
+    }
+    if (preview) {
+        Preview = std::make_shared<TCapture>();
+        request.ForceTypes |= withTypes;
+        request.Observer = [capture = Preview](optimizer_trace::TraceEvent event, std::string_view block) {
+            return capture->Append(event, block);
+        };
+    }
+    request.Query = query;
+    return std::make_shared<const TRboTraceRequest>(std::move(request));
 }
 
-TCapture::TCapture(NWilson::TTraceId root, NActors::TActorSystem* system, TString query, TDestination destination)
-    : TCompileTrace(std::move(root), system)
-    , Query(std::move(query))
-    , Destination(std::move(destination))
-{
-    if (Destination.Preview) Data = MakeHolder<TEvCapture>();
+THolder<TEvCapture> TCompileCapture::Finish(bool success) {
+    if (auto capture = std::exchange(Preview, {})) {
+        return capture->Take(success);
+    }
+    return {};
 }
 
 namespace {
@@ -98,9 +115,9 @@ TString TArchive::Page(TStringBuf id, TInstant now) {
     if (id.empty()) {
         // Never put query text, database names or user-supplied values in the index.
         TStringBuilder page;
-        page << "<h3>RBO traces</h3><p>Start a query with <code>" << TCapture::Marker
+        page << "<h3>RBO traces</h3><p>Start a query with <code>" << TCompileCapture::Marker
              << "</code> and compile it with the new RBO on this node. Refresh this page after compilation.</p>"
-             << "<p>Use <code>" << TCapture::TypeMarker
+             << "<p>Use <code>" << TCompileCapture::TypeMarker
              << "</code> to request type annotation on intermediate plans. This adds compilation work.</p>"
              << "<p>Explicit captures include SQL and plans. Administrators can view the last four for five minutes. "
              << "Cache hits and sensitive statements are skipped.</p><ul>";

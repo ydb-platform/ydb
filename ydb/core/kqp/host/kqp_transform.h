@@ -32,6 +32,7 @@ class TKqpPhyQuery;
 namespace NKikimr::NKqp {
 
 class IRBOPlanObserver;
+struct TRboTraceRequest;
 struct TNativeQuery;
 
 struct TKqlTransformContext : TThrRefBase {
@@ -53,6 +54,7 @@ struct TKqlTransformContext : TThrRefBase {
     std::optional<TString> PreCboSnapshot;
     TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
     std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
+    std::shared_ptr<const TRboTraceRequest> RboTrace;
 
     // Frontend input survives runner output resets and owns its RBO roots.
     std::shared_ptr<TNativeQuery> NativeQuery;

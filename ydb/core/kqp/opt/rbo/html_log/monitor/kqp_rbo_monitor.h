@@ -1,18 +1,16 @@
 #pragma once
 
+#include "../kqp_rbo_trace_request.h"
+
 #include <ydb/core/base/auth.h>
-#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/library/actors/core/events.h>
 #include <util/datetime/base.h>
 #include <util/generic/deque.h>
 #include <util/generic/string.h>
 
+#include <memory>
 #include <mutex>
 #include <string_view>
-
-namespace optimizer_trace {
-    enum class TraceEvent;
-}
 
 namespace NActors::NMon {
     struct TEvHttpInfoRes;
@@ -36,36 +34,33 @@ struct TEvCapture : NActors::TEventLocal<TEvCapture, EventSpaceBegin(NActors::TE
     bool Truncated = false;
 };
 
-struct TDestination {
-    TString File;
-    bool Preview = false;
-    bool ForceTypes = false;
-    bool Enabled() const { return Preview || !File.empty(); }
-
-    static TDestination FromEnvironment();
-};
-
-// Carry the text of this compilation through async resumes. A file-only
-// capture has no node preview and publishes no event.
-class TCapture final : public TCompileTrace {
+// Shared by the owning compilation and its possibly late observer callbacks.
+class TCapture {
 public:
-    static constexpr TStringBuf Marker = "/* rbo-trace */";
-    static constexpr TStringBuf TypeMarker = "/* rbo-trace types */";
     static constexpr size_t MaxBytes = 8 * 1024 * 1024;
 
-    TCapture(NWilson::TTraceId root, NActors::TActorSystem* system, TString query,
-             TDestination destination = {.Preview = true});
     bool Append(optimizer_trace::TraceEvent event, std::string_view block = {});
     THolder<TEvCapture> Take(bool success);
 
-    const TString Query;
-    const TDestination Destination;
 private:
     std::mutex Lock;
-    THolder<TEvCapture> Data;
+    THolder<TEvCapture> Data = MakeHolder<TEvCapture>();
     size_t DocumentStart = TString::npos;
     size_t LastTile = 0;
     void ClosePartial();
+};
+
+class TCompileCapture {
+public:
+    static constexpr TStringBuf Marker = "/* rbo-trace */";
+    static constexpr TStringBuf TypeMarker = "/* rbo-trace types */";
+
+    std::shared_ptr<const TRboTraceRequest> Start(const TAppData* app, const NACLib::TUserToken* token,
+        TStringBuf query, TRboTraceRequest request = TRboTraceRequest::FromEnvironment());
+    THolder<TEvCapture> Finish(bool success);
+
+private:
+    std::shared_ptr<TCapture> Preview;
 };
 
 // All calls are serialized by the KQP Node actor.

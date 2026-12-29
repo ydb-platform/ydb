@@ -68,7 +68,7 @@ Y_UNIT_TEST_SUITE(KqpRboMonitor) {
         UNIT_ASSERT(html.Contains("\"type\":\"complete\""));
         UNIT_ASSERT(html.EndsWith("</body></html>\n"));
         UNIT_ASSERT(fetch("unavailable").StartsWith("HTTP/1.1 404"));
-        UNIT_ASSERT(index.Contains(NRboMonitor::TCapture::TypeMarker));
+        UNIT_ASSERT(index.Contains(NRboMonitor::TCompileCapture::TypeMarker));
         explain("/* rbo-trace types */ SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = 3u;");
         const auto typedIndex = fetch();
         const auto typedId = TStringBuf(typedIndex).SubStr(typedIndex.find("capture=") + 8).Before('"');
@@ -86,17 +86,41 @@ Y_UNIT_TEST_SUITE(KqpRboMonitor) {
     }
 
     Y_UNIT_TEST(FileOnlyDoesNotPublishToKqpNode) {
-        auto capture = MakeIntrusive<NRboMonitor::TCapture>(
-            NWilson::TTraceId{}, nullptr, "SQL", NRboMonitor::TDestination{.File = "trace.html"});
-        UNIT_ASSERT(capture->Destination.Enabled());
-        UNIT_ASSERT(!capture->Destination.Preview);
-        UNIT_ASSERT(!capture->Append(optimizer_trace::TraceEvent::Begin));
-        UNIT_ASSERT(!capture->Take(true));
+        NRboMonitor::TCompileCapture capture;
+        auto request = capture.Start(nullptr, nullptr, "SQL", {.File = "trace.html"});
+        UNIT_ASSERT(request && request->Enabled());
+        UNIT_ASSERT_VALUES_EQUAL(request->Query, "SQL");
+        UNIT_ASSERT(!request->Observer);
+        UNIT_ASSERT(!capture.Finish(true));
+    }
+
+    Y_UNIT_TEST(SensitiveQueriesSuppressFileAndPreviewAndDoNotRetainSql) {
+        TAppData app(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr);
+        NRboMonitor::TCompileCapture capture;
+        auto request = capture.Start(&app, nullptr, "/* rbo-trace types */ SELECT 1 -- password hint",
+            {.File = "trace.html"});
+        UNIT_ASSERT(request && !request->Enabled());
+        UNIT_ASSERT(request->Query.empty());
+        UNIT_ASSERT(!capture.Finish(true));
+    }
+
+    Y_UNIT_TEST(RestartedCompileRejectsWritesFromPreviousAttempt) {
+        using optimizer_trace::TraceEvent;
+        TAppData app(0, 0, 0, 0, {}, nullptr, nullptr, nullptr, nullptr);
+        NRboMonitor::TCompileCapture capture;
+        auto previous = capture.Start(&app, nullptr, "/* rbo-trace types */ SELECT 1", {});
+        UNIT_ASSERT(previous && previous->Observer && previous->ForceTypes);
+        UNIT_ASSERT(!capture.Finish(false));
+        auto next = capture.Start(&app, nullptr, "/* rbo-trace */ SELECT 2", {});
+        UNIT_ASSERT(next && next->Observer && !next->ForceTypes);
+        UNIT_ASSERT(!previous->Observer(TraceEvent::Begin, {}));
+        UNIT_ASSERT(next->Observer(TraceEvent::Begin, {}));
+        UNIT_ASSERT(!capture.Finish(true));
     }
 
     Y_UNIT_TEST(InterruptedCaptureDropsPendingHeadersButKeepsEarlierDocuments) {
         using optimizer_trace::TraceEvent;
-        auto capture = MakeIntrusive<NRboMonitor::TCapture>(NWilson::TTraceId{}, nullptr, "SQL");
+        auto capture = std::make_shared<NRboMonitor::TCapture>();
         UNIT_ASSERT(capture->Append(TraceEvent::Begin));
         UNIT_ASSERT(capture->Append(TraceEvent::Record, "first"));
         UNIT_ASSERT(capture->Append(TraceEvent::Checkpoint));
@@ -113,7 +137,7 @@ Y_UNIT_TEST_SUITE(KqpRboMonitor) {
             "<template class=\"rbo-query\" data-incomplete>\nsecond</template>\n");
         UNIT_ASSERT(!capture->Append(TraceEvent::Record, "late"));
 
-        auto empty = MakeIntrusive<NRboMonitor::TCapture>(NWilson::TTraceId{}, nullptr, "SQL");
+        auto empty = std::make_shared<NRboMonitor::TCapture>();
         UNIT_ASSERT(empty->Append(TraceEvent::Begin));
         UNIT_ASSERT(empty->Append(TraceEvent::Record, "pending trace"));
         UNIT_ASSERT(!empty->Take(false));
@@ -123,7 +147,7 @@ Y_UNIT_TEST_SUITE(KqpRboMonitor) {
         NRboMonitor::TArchive archive;
         const auto start = TInstant::Seconds(100);
         for (size_t i = 0; i < 10; ++i) {
-            auto capture = MakeIntrusive<NRboMonitor::TCapture>(NWilson::TTraceId{}, nullptr, "SQL");
+            auto capture = std::make_shared<NRboMonitor::TCapture>();
             using optimizer_trace::TraceEvent;
             UNIT_ASSERT(capture->Append(TraceEvent::Begin));
             UNIT_ASSERT(capture->Append(TraceEvent::Record, "tile"));

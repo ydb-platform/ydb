@@ -54,7 +54,6 @@ PEERDIR(
     ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/rbo/eval
     ydb/core/kqp/opt/rbo/html_log
-    ydb/core/kqp/opt/rbo/html_log/monitor
     ydb/core/kqp/opt/rbo/physical_conversion
     ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/opt/rbo/rules

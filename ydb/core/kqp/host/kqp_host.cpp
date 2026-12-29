@@ -1918,7 +1918,7 @@ private:
     IAsyncQueryResultPtr PrepareDataQueryInternal(const TKqpQueryRef& query, const TPrepareSettings& settings,
         TExprContext& ctx)
     {
-        SetupYqlTransformer(EKikimrQueryType::Dml, settings.CompileTrace);
+        SetupYqlTransformer(EKikimrQueryType::Dml, &settings);
 
         SessionCtx->Query().PrepareOnly = true;
         SessionCtx->Query().PreparingQuery = std::make_unique<NKikimrKqp::TPreparedQuery>();
@@ -1956,7 +1956,7 @@ private:
         TExprContext& ctx)
     {
         IKikimrQueryExecutor::TExecuteSettings execSettings;
-        SetupDataQueryAstTransformer(execSettings, EKikimrQueryType::Dml, settings.CompileTrace);
+        SetupDataQueryAstTransformer(execSettings, EKikimrQueryType::Dml, &settings);
 
         SessionCtx->Query().PrepareOnly = true;
         SessionCtx->Query().PreparingQuery = std::make_unique<NKikimrKqp::TPreparedQuery>();
@@ -2022,7 +2022,7 @@ private:
     IAsyncQueryResultPtr PrepareQueryInternal(const TKqpQueryRef& query, NYql::TExprNode::TPtr expr, EKikimrQueryType queryType,
         const TPrepareSettings& settings, TExprContext& ctx)
     {
-        SetupYqlTransformer(queryType, settings.CompileTrace);
+        SetupYqlTransformer(queryType, &settings);
         auto sqlVersion = SetupQueryParameters(settings, queryType);
 
         if (!expr) {
@@ -2055,7 +2055,7 @@ private:
     }
 
     IAsyncSplitcResultPtr SplitQueryInternal(const TKqpQueryRef& query, const TPrepareSettings& settings, TExprContext& ctx) {
-        SetupYqlTransformer(EKikimrQueryType::Query, settings.CompileTrace);
+        SetupYqlTransformer(EKikimrQueryType::Query, &settings);
         auto sqlVersion = SetupQueryParameters(settings, EKikimrQueryType::Query);
 
         TKqpTranslationSettingsBuilder settingsBuilder(SessionCtx->Query().Type, Cluster, query.Text, SessionCtx->Config().GetYqlBindingsMode(), GUCSettings);
@@ -2104,7 +2104,7 @@ private:
     IAsyncQueryResultPtr PrepareScanQueryInternal(const TKqpQueryRef& query, TExprContext& ctx, const TPrepareSettings& prepareSettings,
         EKikimrStatsMode statsMode = EKikimrStatsMode::None)
     {
-        SetupYqlTransformer(EKikimrQueryType::Scan, prepareSettings.CompileTrace);
+        SetupYqlTransformer(EKikimrQueryType::Scan, &prepareSettings);
 
         SessionCtx->Query().PrepareOnly = true;
         SessionCtx->Query().StatsMode = statsMode;
@@ -2129,7 +2129,7 @@ private:
 
     IAsyncQueryResultPtr PrepareScanQueryAstInternal(const TKqpQueryRef& queryAst, TExprContext& ctx, const TPrepareSettings& prepareSettings) {
         IKikimrQueryExecutor::TExecuteSettings settings;
-        SetupDataQueryAstTransformer(settings, EKikimrQueryType::Scan, prepareSettings.CompileTrace);
+        SetupDataQueryAstTransformer(settings, EKikimrQueryType::Scan, &prepareSettings);
 
         SessionCtx->Query().PrepareOnly = true;
         SessionCtx->Query().PreparingQuery = std::make_unique<NKikimrKqp::TPreparedQuery>();
@@ -2739,7 +2739,7 @@ private:
         return *DataQueryAstTransformer;
     }
 
-    void SetupSession(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
+    void SetupSession(EKikimrQueryType queryType, const TPrepareSettings* prepare = nullptr) {
         if (TransformCtx) {
             TransformCtx->NativeQuery.reset();
             TransformCtx->FrontendKeepInCache.Clear();
@@ -2762,13 +2762,14 @@ private:
         NewParserAst.reset();
         SessionCtx->Reset(KeepConfigChanges);
         SessionCtx->Query().Type = queryType;
-        SessionCtx->Query().CompileTrace = std::move(trace);
+        SessionCtx->Query().CompileTrace = prepare ? prepare->CompileTrace : nullptr;
         TCompileTraceScope traceScope(SessionCtx->Query().CompileTrace.Get(), TCompileTraceLevels::Phase,
             "Set up compilation");
 
         DataProvidersFinalizer = nullptr;
 
         Init(queryType);
+        TransformCtx->RboTrace = prepare ? prepare->RboTrace : nullptr;
 
         ExprCtx->Reset();
         if (queryType != EKikimrQueryType::Query && queryType != EKikimrQueryType::Script) {
@@ -3117,8 +3118,8 @@ private:
         return *NativeFrontendTransformer;
     }
 
-    void SetupYqlTransformer(EKikimrQueryType queryType, TCompileTrace::TPtr trace = {}) {
-        SetupSession(queryType, std::move(trace));
+    void SetupYqlTransformer(EKikimrQueryType queryType, const TPrepareSettings* prepare = nullptr) {
+        SetupSession(queryType, prepare);
 
         if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
             YqlTransformer->Rewind();
@@ -3129,8 +3130,8 @@ private:
     }
 
     void SetupDataQueryAstTransformer(const IKikimrQueryExecutor::TExecuteSettings& settings, EKikimrQueryType queryType,
-        TCompileTrace::TPtr trace = {}) {
-        SetupSession(queryType, std::move(trace));
+        const TPrepareSettings* prepare = nullptr) {
+        SetupSession(queryType, prepare);
 
         if (!SessionCtx->Config().GetEnableCompilerOptimizations()) {
             DataQueryAstTransformer->Rewind();

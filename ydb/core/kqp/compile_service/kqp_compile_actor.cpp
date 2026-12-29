@@ -472,22 +472,7 @@ private:
     IKqpHost::TPrepareSettings PrepareCompilationSettings(const TActorContext &ctx) {
         // A restarted compilation gets its own trace.
         FinishCompileTrace(Ydb::StatusIds::ABORTED);
-        auto destination = NRboMonitor::TDestination::FromEnvironment();
-        const TStringBuf text(QueryId.Text());
-        const bool withTypes = text.StartsWith(NRboMonitor::TCapture::TypeMarker);
-        if ((withTypes || text.StartsWith(NRboMonitor::TCapture::Marker)) &&
-            NRboMonitor::Allowed(AppData(ctx), UserToken.Get())) {
-            destination.Preview = true;
-            destination.ForceTypes |= withTypes;
-        }
-        if (destination.Enabled()) {
-            // Remember an explicit opt-out too, so no later phase falls back
-            // to a process-wide file destination for a sensitive statement.
-            if (NKikimr::IsQueryWithSensitiveInfo(QueryId.Text())) destination = {};
-            CompileTrace = MakeIntrusive<NRboMonitor::TCapture>(
-                CompileActorSpan ? NWilson::TTraceId(CompileActorSpan.GetTraceId()) : NWilson::TTraceId{},
-                ctx.ActorSystem(), destination.Enabled() ? TString(QueryId.Text()) : TString{}, destination);
-        } else if (CompileActorSpan) {
+        if (CompileActorSpan) {
             CompileTrace = MakeIntrusive<TCompileTrace>(CompileActorSpan.GetTraceId(), ctx.ActorSystem());
         }
         Config->FeatureFlags = AppData(ctx)->FeatureFlags;
@@ -515,6 +500,7 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
+        prepareSettings.RboTrace = RboCapture.Start(AppData(ctx), UserToken.Get(), QueryId.Text());
 
         switch (QueryId.Settings().Syntax) {
             case Ydb::Query::Syntax::SYNTAX_YQL_V1:
@@ -530,12 +516,10 @@ private:
     }
 
     void FinishCompileTrace(Ydb::StatusIds::StatusCode status) {
+        if (auto data = RboCapture.Finish(status == Ydb::StatusIds::SUCCESS)) {
+            Send(MakeKqpNodeServiceID(SelfId().NodeId()), data.Release());
+        }
         if (CompileTrace) {
-            if (auto* capture = dynamic_cast<NRboMonitor::TCapture*>(CompileTrace.Get())) {
-                if (auto data = capture->Take(status == Ydb::StatusIds::SUCCESS)) {
-                    Send(MakeKqpNodeServiceID(SelfId().NodeId()), data.Release());
-                }
-            }
             CompileTrace->Finish(status == Ydb::StatusIds::SUCCESS);
             CompileTrace.Reset();
         }
@@ -953,6 +937,7 @@ private:
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NWilson::TSpan CompileActorSpan;
     TCompileTrace::TPtr CompileTrace;
+    NRboMonitor::TCompileCapture RboCapture;
 
     TKqpTempTablesState::TConstPtr TempTablesState;
     bool CollectFullDiagnostics;

@@ -9,13 +9,13 @@ class TraceOutput;
 namespace NKikimr::NKqp {
 
 class TRBOContext;
-class TCompileTrace;
+struct TRboTraceRequest;
 class TRBOTraceLog;
 
 class TRBOTraceOutput {
 public:
-    static bool Requested(TCompileTrace* trace);
-    explicit TRBOTraceOutput(TRBOContext& ctx);
+    static bool Requested(const std::shared_ptr<const TRboTraceRequest>& request);
+    TRBOTraceOutput(TRBOContext& ctx, const std::shared_ptr<const TRboTraceRequest>& request);
     ~TRBOTraceOutput();
 
     TRBOTraceOutput(const TRBOTraceOutput&) = delete;

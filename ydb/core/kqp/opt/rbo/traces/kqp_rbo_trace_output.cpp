@@ -3,9 +3,9 @@
 
 #include "../kqp_rbo_context.h"
 #include "../html_log/cpp/optimizer_trace_output.h"
+#include "../html_log/kqp_rbo_trace_request.h"
 
 #include <ydb/core/kqp/common/simple/user_request_context.h>
-#include <ydb/core/kqp/opt/rbo/html_log/monitor/kqp_rbo_monitor.h>
 
 #include <util/generic/string.h>
 #include <util/system/types.h>
@@ -25,12 +25,6 @@ using namespace NYql;
 namespace {
 
 std::atomic<ui64> RboTraceSeq = 0;
-
-NRboMonitor::TDestination DestinationFor(const NRboMonitor::TCapture* capture) {
-    if (capture) return capture->Destination;
-    // The optimizer can also run outside the compilation actor.
-    return NRboMonitor::TDestination::FromEnvironment();
-}
 
 std::string TraceTitle(const TRBOContext& ctx) {
     if (const auto& request = ctx.KqpCtx.UserRequestContext) {
@@ -54,22 +48,17 @@ optimizer_trace::TraceOutputOptions MakeRboTraceOutputOptions(const TString& out
 
 } // anonymous namespace
 
-bool TRBOTraceOutput::Requested(TCompileTrace* trace) {
-    return DestinationFor(dynamic_cast<const NRboMonitor::TCapture*>(trace)).Enabled();
+bool TRBOTraceOutput::Requested(const std::shared_ptr<const TRboTraceRequest>& request) {
+    return request ? request->Enabled() : TRboTraceRequest::FromEnvironment().Enabled();
 }
 
-TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx) {
-    auto* capture = dynamic_cast<NRboMonitor::TCapture*>(ctx.GetCompileTrace());
-    const auto destination = DestinationFor(capture);
+TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx, const std::shared_ptr<const TRboTraceRequest>& request) {
+    const auto fallback = request ? TRboTraceRequest{} : TRboTraceRequest::FromEnvironment();
+    const auto& destination = request ? *request : fallback;
     if (!destination.Enabled()) return;
 
     auto options = MakeRboTraceOutputOptions(destination.File, ++RboTraceSeq);
-    if (destination.Preview) {
-        auto owner = TIntrusivePtr<NRboMonitor::TCapture>(capture);
-        options.observer = [owner](optimizer_trace::TraceEvent event, std::string_view block) {
-            return owner->Append(event, block);
-        };
-    }
+    options.observer = destination.Observer;
     Output = std::make_unique<optimizer_trace::TraceOutput>(std::move(options));
     if (!Output->isOpen()) {
         YQL_CLOG(WARN, CoreDq) << "Failed to prepare new RBO HTML trace log: "
@@ -98,8 +87,8 @@ TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx) {
         }
         return static_cast<bool>(result);
     }, destination.ForceTypes);
-    if (capture && !capture->Query.empty()) {
-        Log->SetQueryText(std::string(capture->Query.data(), capture->Query.size()));
+    if (!destination.Query.empty()) {
+        Log->SetQueryText(std::string(destination.Query.data(), destination.Query.size()));
     }
 }
 

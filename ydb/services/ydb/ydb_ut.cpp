@@ -3111,7 +3111,7 @@ tx_meta {
         )").ExtractValueSync();
         UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
 
-        const auto expectPgError = [](const TBulkUpsertResult& result, const TString& column) {
+        const auto expectPgError = [](const TBulkUpsertResult& result, const TString& column = {}) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "do not support PostgreSQL column " + column);
         };
@@ -3144,6 +3144,13 @@ tx_meta {
             const auto data = "id," + column + "\n1,42\n";
             expectPgError(client.BulkUpsert("/Root/Mixed", EDataFormat::CSV, data, {}, settings).ExtractValueSync(), column);
         }
+
+        const TString fullCsv = "id,legacy,label,payload\n3,42,test,abc\n";
+        expectPgError(client.BulkUpsert("/Root/Mixed", EDataFormat::CSV, fullCsv, {}, settings).ExtractValueSync());
+        const auto read = session.ExecuteDataQuery("SELECT id FROM `/Root/Mixed` WHERE id = 3u;",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 0);
 
         const auto upsertProto = [&] {
             auto rows = TValueBuilder()

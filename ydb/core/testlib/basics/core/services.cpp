@@ -4,7 +4,6 @@
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -38,6 +37,8 @@ namespace NKikimr {
 
         TIntrusivePtr<TPipePerNodeCacheConfig> followerPipeConfig = new TPipePerNodeCacheConfig();
         followerPipeConfig->PipeRefreshTime = TDuration::Seconds(30);
+        followerPipeConfig->PipeIdleTimeout = TDuration::Seconds(30);
+        followerPipeConfig->MaxActiveClients = 3;
         followerPipeConfig->PipeConfig.AllowFollower = true;
         followerPipeConfig->PipeConfig.ForceFollower = forceFollowers;
 
@@ -49,13 +50,9 @@ namespace NKikimr {
             TActorSetupCmd(CreatePipePerNodeCache(leaderPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
         runtime.AddLocalService(MakePipePerNodeCacheID(true),
             TActorSetupCmd(CreatePipePerNodeCache(followerPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
+        runtime.EnableScheduleForActor(MakePipePerNodeCacheID(true));
         runtime.AddLocalService(MakePipePerNodeCacheID(EPipePerNodeCache::Persistent),
             TActorSetupCmd(CreatePipePerNodeCache(persistentPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
-        for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
-            runtime.AddLocalService(MakeVectorReadFollowerPipeCacheID(i),
-                TActorSetupCmd(CreateVectorReadFollowerPipeCache(followerPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
-            runtime.EnableScheduleForActor(MakeVectorReadFollowerPipeCacheID(i));
-        }
     }
 
     void SetupResourceBroker(TTestActorRuntime& runtime, ui32 nodeIndex, const NKikimrResourceBroker::TResourceBrokerConfig& resourceBrokerConfig)

@@ -1,6 +1,6 @@
 #include "datashard_impl.h"
 
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 
 namespace NKikimr::NDataShard {
 

@@ -31,7 +31,6 @@
 #include <ydb/core/base/statestorage_impl.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/base/user_registry.h>
 
@@ -1731,6 +1730,8 @@ void TTabletPipePerNodeCachesInitializer::InitializeServices(
 
     TIntrusivePtr<TPipePerNodeCacheConfig> followerPipeConfig = new TPipePerNodeCacheConfig();
     followerPipeConfig->PipeRefreshTime = TDuration::Seconds(30);
+    followerPipeConfig->PipeIdleTimeout = TDuration::Seconds(30);
+    followerPipeConfig->MaxActiveClients = 3;
     followerPipeConfig->PipeConfig.AllowFollower = true;
     followerPipeConfig->Counters = counters->GetSubgroup("type", "FOLLOWER_PIPE_CACHE");
 
@@ -1748,16 +1749,6 @@ void TTabletPipePerNodeCachesInitializer::InitializeServices(
     setup->LocalServices.emplace_back(
         MakePipePerNodeCacheID(EPipePerNodeCache::Persistent),
         TActorSetupCmd(CreatePipePerNodeCache(persistentPipeConfig), TMailboxType::ReadAsFilled, appData->UserPoolId));
-
-    TIntrusivePtr<TPipePerNodeCacheConfig> vectorFollowerConfig = new TPipePerNodeCacheConfig();
-    vectorFollowerConfig->PipeRefreshTime = followerPipeConfig->PipeRefreshTime;
-    vectorFollowerConfig->PipeConfig = followerPipeConfig->PipeConfig;
-    vectorFollowerConfig->Counters = counters->GetSubgroup("type", "VECTOR_FOLLOWER_PIPE_CACHE");
-    for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
-        setup->LocalServices.emplace_back(
-            MakeVectorReadFollowerPipeCacheID(i),
-            TActorSetupCmd(CreateVectorReadFollowerPipeCache(vectorFollowerConfig), TMailboxType::ReadAsFilled, appData->UserPoolId));
-    }
 }
 
 // TTabletMonitoringProxyInitializer

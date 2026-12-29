@@ -1,7 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -84,11 +83,9 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             << (RetryAcrossShards ? 2 : 1) << ");");
         runtime.SimulateSleep(TDuration::Seconds(2));
 
-        THashSet<TActorId> vectorCaches;
-        for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
-            const auto actor = runtime.GetLocalServiceId(MakeVectorReadFollowerPipeCacheID(i), 0);
-            UNIT_ASSERT(actor && vectorCaches.insert(actor).second);
-        }
+        const auto followerCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(true), 0);
+        const auto leaderCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(false), 0);
+        UNIT_ASSERT(followerCache && leaderCache);
         THashMap<TActorId, TActorId> selectedCaches;
         THashSet<ui32> followers;
         TActorId reader;
@@ -113,7 +110,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
                 if (read && read->Record.HasVectorTopK() && read->Record.GetVectorTopK().HasHnswIndexId()) {
                     const auto cache = ev->GetRecipientRewrite();
-                    UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), expectFollower());
+                    UNIT_ASSERT_VALUES_EQUAL(cache, expectFollower() ? followerCache : leaderCache);
                     const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
                     UNIT_ASSERT(inserted || it->second == cache);
                     UNIT_ASSERT_VALUES_EQUAL(read->Record.HasSnapshot(), !expectFollower());
@@ -196,11 +193,30 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT(retried);
             UNIT_ASSERT(checkedLocalPlacement);
         } else {
-            for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
-                search(TTxSettings::StaleRO());
-                runtime.SimulateSleep(TDuration::MilliSeconds(200));
+            constexpr size_t WaveSize = 3;
+            TVector<TSession> sessions;
+            for (size_t i = 0; i < 3 * WaveSize; ++i) {
+                sessions.push_back(runtime.WaitFuture(db.CreateSession()).GetSession());
             }
-            UNIT_ASSERT_GE(followers.size(), 2u);
+            TBlockEvents<TEvDataShard::TEvReadResult> results(runtime, [&](const auto& ev) {
+                return selectedCaches.contains(ev->GetRecipientRewrite());
+            });
+            TVector<NThreading::TFuture<TDataQueryResult>> searches;
+            for (size_t wave = 0; wave < 3; ++wave) {
+                for (size_t i = 0; i < WaveSize; ++i) {
+                    searches.push_back(sessions[wave * WaveSize + i].ExecuteDataQuery(searchQuery,
+                        TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()));
+                }
+                runtime.WaitFor("parallel HNSW posting reads", [&] { return results.size() >= searches.size(); },
+                    TDuration::Seconds(10));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(followers.size(), 3u);
+            results.Stop().Unblock();
+            for (auto& pending : searches) {
+                const auto result = runtime.WaitFuture(pending);
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+            }
         }
         stale = false;
         const size_t reads = selectedCaches.size();

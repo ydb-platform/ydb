@@ -1,7 +1,6 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_resolver.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/set.h>
@@ -890,11 +889,11 @@ public:
         return NKikimrServices::TActivity::TABLET_PIPE_SERVER;
     }
 
-    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config, TDuration idleTimeout = {})
+    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config)
         : TActor(&TThis::StateWork)
         , Config(config)
         , PipeConfig(Config->PipeConfig)
-        , IdleTimeout(idleTimeout ? idleTimeout : Config->PipeIdleTimeout)
+        , IdleTimeout(Config->PipeIdleTimeout)
         , Counters(Config->Counters)
     {
         PipeConfig.ExpectShutdown = true;
@@ -941,10 +940,6 @@ NTabletPipe::TClientConfig TPipePerNodeCacheConfig::DefaultPersistentPipeConfig(
 
 IActor* CreatePipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config) {
     return new TPipePerNodeCache(config);
-}
-
-IActor* CreateVectorReadFollowerPipeCache(const TIntrusivePtr<TPipePerNodeCacheConfig>& config) {
-    return new TPipePerNodeCache(config, TDuration::Seconds(30));
 }
 
 TActorId MakePipePerNodeCacheID(EPipePerNodeCache kind) {

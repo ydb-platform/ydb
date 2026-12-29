@@ -8,7 +8,7 @@
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
@@ -492,9 +492,6 @@ public:
         if (UseFollowers && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
                 && Settings->GetVectorTopK().HasHnswEfSearch()
                 && AppData()->FeatureFlags.GetEnableHnswIndex()) {
-            // Each cache keeps its own pipe to the tablet. Keep this selection
-            // for retries, ACKs and cleanup of the same read.
-            PipeCacheId = MakeVectorReadFollowerPipeCacheID(SelfId().Hash() % VectorReadFollowerPipeCacheCount);
             // Only these HNSW reads keep a separate follower snapshot per shard.
             UsePerShardFollowerSnapshots = true;
         }
@@ -1482,7 +1479,8 @@ public:
             auto* state = Reads[id].Shard;
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(id);
-            Send(GetReadPipeCache(*state), new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
+            Send(GetReadPipeCache(*state), new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId,
+                {.AutoConnect = false, .Subscribe = false}));
 
             Reads[id].Reset();
             ResetReads++;
@@ -1826,7 +1824,7 @@ public:
                             {"seqNo", record.GetSeqNo()});
                         const auto& shard = *Reads[id].Shard;
                         Send(GetReadPipeCache(shard), new TEvPipeCache::TEvForward(
-                            request.Release(), shard.TabletId, GetReadPipeOptions(shard)),
+                            request.Release(), shard.TabletId, {.AutoConnect = false, .Subscribe = false}),
                             IEventHandle::FlagTrackDelivery);
 
                         if (auto delay = ShardTimeout()) {

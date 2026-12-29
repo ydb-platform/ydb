@@ -3,7 +3,7 @@
 #include <ydb/core/tx/datashard/build_index/kmeans_helper.h>
 
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/tablet_flat/flat_scan_iface.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 

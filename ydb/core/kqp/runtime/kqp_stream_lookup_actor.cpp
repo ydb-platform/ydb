@@ -5,7 +5,6 @@
 #include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_event_ids.h>
@@ -86,8 +85,6 @@ public:
         , UseFollowers(settings.GetAllowUseFollowers())
         , IsTableImmutable(settings.GetIsTableImmutable())
         , HasVectorTopK(settings.HasVectorTopK())
-        , HasHnswTopK(HasVectorTopK && settings.GetVectorTopK().HasHnswIndexId()
-            && settings.GetVectorTopK().HasHnswEfSearch())
         , PipeCacheId(UseFollowers ? FollowersPipeCacheId : MainPipeCacheId)
         , LockTxId(settings.HasLockTxId() ? settings.GetLockTxId() : TMaybe<ui64>())
         , NodeLockId(settings.HasLockNodeId() ? settings.GetLockNodeId() : TMaybe<ui32>())
@@ -147,9 +144,6 @@ public:
     }
 
     void Bootstrap() {
-        if (UseFollowers && HasHnswTopK && AppData()->FeatureFlags.GetEnableHnswIndex()) {
-            PipeCacheId = MakeVectorReadFollowerPipeCacheID(SelfId().Hash() % VectorReadFollowerPipeCacheCount);
-        }
         YDB_LOG_DEBUG("Stream lookup actor started",
             {"logPrefix", this->LogPrefix});
 
@@ -490,7 +484,8 @@ private:
                 Counters->SentIteratorCancels->Inc();
                 auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
                 cancel->Record.SetReadId(id);
-                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId,
+                    {.AutoConnect = false, .Subscribe = false}));
             }
         }
 
@@ -802,17 +797,10 @@ private:
                 Counters->StreamLookupIteratorTotalQuotaBytesExceeded->Inc();
             }
 
-            const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
-
             Send(PipeCacheId,
                 new TEvPipeCache::TEvForward(
-                    request.Release(), read.ShardId, TEvPipeCache::TEvForwardOptions{
-                        .AutoConnect = needToCreatePipe,
-                        .Subscribe = needToCreatePipe,
-                    }),
+                    request.Release(), read.ShardId, {.AutoConnect = false, .Subscribe = false}),
                 IEventHandle::FlagTrackDelivery);
-
-            Reads.SetPipeCreated(read.ShardId);
 
             YDB_LOG_DEBUG("TEvReadAck sent",
                 {"logPrefix", this->LogPrefix},
@@ -1474,7 +1462,6 @@ private:
     const bool UseFollowers;
     const bool IsTableImmutable;
     const bool HasVectorTopK;
-    const bool HasHnswTopK;
     TActorId PipeCacheId;
     const TMaybe<ui64> LockTxId;
     const TMaybe<ui32> NodeLockId;

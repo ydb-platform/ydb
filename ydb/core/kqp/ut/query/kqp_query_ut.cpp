@@ -1339,8 +1339,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
     }
 
     Y_UNIT_TEST_TWIN(BoundViewSchemaChange, NewRbo) {
-        TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
         TKikimrRunner kikimr(settings);

@@ -620,7 +620,8 @@ public:
             YDB_LOG_ENSURE(record.HasContinuationToken());
             NKikimrTxDataShard::TReadContinuationToken continuationToken;
             YDB_LOG_ENSURE(continuationToken.ParseFromString(record.GetContinuationToken()));
-            YDB_LOG_ENSURE(!continuationToken.HasLastProcessedKey()); // can't read more than 1 row per range
+            // Before online UNIQUE index validation, a single key prefix can span multiple pages.
+            YDB_LOG_ENSURE(read.IsUniqueCheck || !continuationToken.HasLastProcessedKey());
 
             Settings.Counters->SentIteratorAcks->Inc();
             THolder<TEvDataShard::TEvReadAck> request(new TEvDataShard::TEvReadAck());

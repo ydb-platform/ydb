@@ -115,7 +115,7 @@ void SetVolumeExplicitChannelProfiles(
     SetupVolumeChannel(
         poolKinds.System,
         0,
-        1_MB,
+        128_MB,
         EChannelDataKind::System,
         volumeConfig);
     SetupVolumeChannel(

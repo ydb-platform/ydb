@@ -6,6 +6,7 @@
 #include "blobs_action/bs/storage.h"
 #include "blobs_reader/task.h"
 #include "common/tablet_id.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/task.h"
 
 #ifndef KIKIMR_DISABLE_S3_OPS
@@ -64,6 +65,7 @@
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <util/generic/object_counter.h>
+#include <util/generic/size_literals.h>
 
 #include <mutex>
 
@@ -128,6 +130,7 @@ TColumnShard::TColumnShard(TTabletStorageInfo* info, const TActorId& tablet)
     , NormalizerController(StoragesManager, Counters.GetSubscribeCounters())
     , SysLocks(this)
     , SpaceWatcher(std::unique_ptr<TSpaceWatcher>(new TSpaceWatcher(this), std::default_delete<TSpaceWatcher>()))
+    , MoveDataCoordinator(std::make_unique<TMoveDataCoordinator>(this))
 {
     YDB_LOG_VERIFY(TabletActivityImpl->Inc() == 1);
     RegisterProbes();
@@ -588,7 +591,7 @@ private:
         if (NeedBlobs) {
             YDB_LOG_VERIFY(context.GetResourceGuards().size() == 3);
         } else {
-            YDB_LOG_VERIFY(context.GetResourceGuards().size() == 2);
+            YDB_LOG_ENSURE(context.GetResourceGuards().size() == 1);
         }
         if (NeedBlobs) {
             Changes->Blobs = context.ExtractBlobs();
@@ -617,6 +620,9 @@ private:
     virtual ui64 GetNecessaryDataMemory(const std::shared_ptr<NOlap::NReader::NCommon::TColumnsSetIds>& columnIds,
         const std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>& acc) const override {
         YDB_LOG_VERIFY(!columnIds);
+        if (!NeedBlobs) {
+            return 0;
+        }
         THashMap<ui32, ui64> memoryByColumns;
         for (auto&& a : acc) {
             THashMap<ui32, ui64> memoryByPortionColumns;
@@ -853,8 +859,9 @@ void TColumnShard::SubmitMetadataRequest(const NOlap::TCSMetadataRequest& reques
 }
 
 bool TColumnShard::SetupTtl() {
-    if (!AppDataVerified().ColumnShardConfig.GetTTLEnabled() ||
-        !NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::TTL)) {
+    const bool ttlEnabled = AppDataVerified().ColumnShardConfig.GetTTLEnabled() &&
+                            NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::TTL);
+    if (!ttlEnabled) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"event", "skip_ttl"},
             {"reason", "disabled"});
@@ -862,7 +869,7 @@ bool TColumnShard::SetupTtl() {
     }
     Counters.GetCSCounters().OnSetupTtl();
 
-    const ui64 memoryUsageLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit() : ((ui64)512 * 1024 * 1024);
+    const ui64 memoryUsageLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringsMemoryLimit() : 512_MB;
     std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>> indexChanges =
         TablesManager.MutablePrimaryIndex().StartTtl({}, DataLocksManager, memoryUsageLimit);
 
@@ -872,7 +879,11 @@ bool TColumnShard::SetupTtl() {
             {"skipReason", "no_changes"});
         return false;
     }
+    StartTtlChanges(std::move(indexChanges));
+    return true;
+}
 
+void TColumnShard::StartTtlChanges(std::vector<std::shared_ptr<NOlap::TTTLColumnEngineChanges>>&& indexChanges) {
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();
     const ui64 tieringStageMemoryLimit = HasAppData() ? AppDataVerified().ColumnShardConfig.GetTieringStageMemoryLimit() : 1000000000;
     for (auto&& i : indexChanges) {
@@ -893,7 +904,6 @@ bool TColumnShard::SetupTtl() {
                     TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         }
     }
-    return true;
 }
 
 void TColumnShard::SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders) {
@@ -1970,6 +1980,8 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvPrivate::TEvUpdateChannelApproximateFreeSpace, Handle);
         HFunc(TEvPrivate::TEvStartCompaction, Handle);
         HFunc(TEvPrivate::TEvMetadataAccessorsInfo, Handle);
+        HFunc(TEvMoveData::TEvBatch, Handle);
+        HFunc(TEvMoveData::TEvCheckLocalDbVacuumCompletion, Handle);
         HFunc(TEvFindEmptyHistoryIntervals::TEvScanFinished, Handle);
         HFunc(NPrivateEvents::NWrite::TEvWritePortionResult, Handle);
         HFunc(NOlap::TEvPassWriteGate, Handle);
@@ -2018,6 +2030,7 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(TEvDataShard::TEvCancelBackup, Handle);
         HFunc(TEvDataShard::TEvCancelRestore, Handle);
         HFunc(TEvDataShard::TEvCompactTable, Handle);
+        HFunc(TEvTablet::TEvMoveData, Handle);
 
         hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, Handle);
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);

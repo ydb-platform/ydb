@@ -23,6 +23,18 @@ namespace NKikimr::NGroupSyncer {
         const TGroupId TargetGroupId;
         std::shared_ptr<TSyncerDataStats> SyncerDataStats;
         ::NMonitoring::TDynamicCounters::TCounterPtr PayloadBytesWritten;
+
+        // Counters of the stage being synced, shared by all the syncers of the node: the times are summed over the syncers,
+        // and the scans of the source and the target run at the same time.
+        struct TScanCounters {
+            ::NMonitoring::TDynamicCounters::TCounterPtr Pages; // including the empty one a scan ends with
+            ::NMonitoring::TDynamicCounters::TCounterPtr Items; // blocks, barriers and blobs, without duplicates from VDisks
+            ::NMonitoring::TDynamicCounters::TCounterPtr ReplyBytes; // as VDisks have sent them, duplicates included
+            ::NMonitoring::TDynamicCounters::TCounterPtr Microsec; // from sending a request (having got its quota) to the reply
+        };
+        std::array<TScanCounters, 2> ScanCounters; // indexed by toTargetGroup
+        ::NMonitoring::TDynamicCounters::TCounterPtr QuotaWaitMicrosec;
+
         TString LogId;
         NKikimrBridge::TGroupState::EStage Stage;
         bool Finished = false;
@@ -77,6 +89,7 @@ namespace NKikimr::NGroupSyncer {
         struct TQueryPayload {
             bool ToTargetGroup;
             std::shared_ptr<TAbsenceCheck> AbsenceCheck;
+            TMonotonic ScanStarted; // when the assimilate request was sent
         };
 
         const ui32 MaxQueriesInFlight = 16;
@@ -84,6 +97,7 @@ namespace NKikimr::NGroupSyncer {
         THashMap<ui64, TQueryPayload> Payloads;
         std::deque<std::tuple<std::unique_ptr<IEventHandle>, ui64>> QuotaQueue; // queries with in-flight slots waiting for quota
         bool WaitingForQuota = false; // the first query in QuotaQueue has its quota taken and waits for the time to come
+        TMonotonic QuotaWaitStarted;
         std::deque<std::tuple<std::unique_ptr<IEventHandle>, ui64>> PendingQueries; // handle and bytes to charge
         // The blobs read already go first, as a restart of the syncer loses them and reads for them are paid for. Reads don't
         // starve, because every put comes from a read that has finished.
@@ -107,6 +121,7 @@ namespace NKikimr::NGroupSyncer {
         void SendQuery(std::unique_ptr<IEventHandle> handle, ui64 quoterBytes);
         void DispatchQuery(std::unique_ptr<IEventHandle> handle);
         void ProcessQuotaQueue();
+        void FinishQuotaWait();
         void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
         void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev);
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev);

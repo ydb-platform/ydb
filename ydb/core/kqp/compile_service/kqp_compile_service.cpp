@@ -866,6 +866,12 @@ private:
             }
         }
 
+        // Exclusive borders or an inverted interval leave the start after the end;
+        // iterating from there would run past the snapshot.
+        if (startIt > endIt) {
+            startIt = endIt;
+        }
+
         const ui64 batchLimit = std::min(16_MB, static_cast<ui64>(ev->Get()->Record.GetFreeSpace()));
 
         bool firstRecordSent = false;
@@ -1036,7 +1042,9 @@ private:
         TString revalidateUid;
         if (request.Uid && !record) {
             const auto previous = QueryCache->LookupByUid(*request.Uid, false);
+            const auto previousPlan = previous.GetPlan();
             if (previous && previous.GetQuery().DisablePgCompatibility() != disablePgCompatibility
+                && (!previousPlan || !previousPlan->PreparedQuery->HasUnsafeTruncate())
                 && previous.GetQuery().UserSid() == userSid
                 && !previous.HasTempTablesNameClashes(request.TempTablesState))
             {
@@ -1299,6 +1307,13 @@ private:
                 // Leave waiters queued for compilation with the current limits and path aliases.
                 auto waiting = isStale ? TKqpRequestsQueue::TJoinable{}
                     : RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
+                const bool hasUnsafeTruncate = compileResult->PreparedQuery->HasUnsafeTruncate();
+                if (hasUnsafeTruncate && !CompileCacheV2) {
+                    // V1 joins by query text even if a temporary table shadows the target in one session.
+                    EraseIf(waiting, [&](auto it) {
+                        return hasTempTablesNameClashes || HasTempTablesNameClashes(compileResult, it->TempTablesState);
+                    });
+                }
                 const auto rule = DecideCachePublication(compileRequest, waiting, compileResult->AllowCache, isStale, hasTempTablesNameClashes);
                 if (rule.Write == EWrite::DiscardRejected) {
                     const auto discardRejectedPlan = [&](const TKqpCompileRequest& request) {
@@ -1333,7 +1348,9 @@ private:
                             return it->CompileSettings.IsQueryActionPrepare;
                         })) {
                             // A bound text keeps its exact entry for a joined PREPARE, without a source graph.
-                            const bool preCbo = compileRequest.Attempt.EnablePreCboCache && !compileRequest.Attempt.SkipExactCache;
+                            // A prepared truncate UID must keep its original table binding.
+                            const bool preCbo =
+                                compileRequest.Attempt.EnablePreCboCache && !compileRequest.Attempt.SkipExactCache && !hasUnsafeTruncate;
                             auto graph = preCbo ? ev->Get()->CacheOutput.PreCboGraph : nullptr;
                             if (preCbo && ev->Get()->PreCboSnapshot) {
                                 graph = std::make_shared<TPreCboGraph>(std::move(*ev->Get()->PreCboSnapshot));

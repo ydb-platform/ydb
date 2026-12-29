@@ -127,7 +127,7 @@ size_t GetDqHashCombineArenaPageSize(size_t recordSize, size_t spillRowSize) {
     return MaxBlock - Overhead;
 }
 
-std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const TUnboxedValuePod& value, TType* type) {
+std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const TUnboxedValuePod& value, TType* type, bool estimateLists) {
     if (!value.HasValue() || value.IsEmbedded() || value.IsInvalid()) {
         return sizeof(TUnboxedValuePod);
     }
@@ -139,6 +139,27 @@ std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const T
     }
     while (type->IsOptional() || type->IsTagged()) {
         type = type->IsOptional() ? AS_TYPE(TOptionalType, type)->GetItemType() : AS_TYPE(TTaggedType, type)->GetBaseType();
+    }
+    if (estimateLists && type->IsList()) {
+        const auto* holder = dynamic_cast<const TDirectArrayHolderInplace*>(value.AsRawBoxed());
+        if (!holder) {
+            // Empty lists share a holder, and lazy lists can also have a fast length
+            if (value.HasFastListLength() && !value.GetListLength()) {
+                return sizeof(TUnboxedValuePod);
+            }
+            return {};
+        }
+
+        auto* itemType = AS_TYPE(TListType, type)->GetItemType();
+        size_t result = sizeof(TUnboxedValuePod) + sizeof(TDirectArrayHolderInplace);
+        for (ui64 i = 0; i < holder->GetSize(); ++i) {
+            const auto itemSize = EstimateValueMemorySize(holder->GetPtr()[i], itemType, estimateLists);
+            if (!itemSize) {
+                return {};
+            }
+            result += *itemSize;
+        }
+        return result;
     }
     if (!type->IsTuple() && !type->IsStruct()) {
         return {};
@@ -159,7 +180,7 @@ std::optional<size_t> TDqHashCombineTupleLayout::EstimateValueMemorySize(const T
 
     const auto* elements = holder->GetPtr();
     return EstimateCompositeSize(type, [&](ui32 index, TType* itemType) {
-        return EstimateValueMemorySize(elements[index], itemType);
+        return EstimateValueMemorySize(elements[index], itemType, estimateLists);
     });
 }
 

@@ -381,6 +381,12 @@ enum class EEmptyStructDistinctMode {
     New /* "new" */,
 };
 
+enum class EStructMergeMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
 enum class EDecimalConversionMode {
     WithoutCommonTypeFixup /* "without_common_type_fixup" */,
     WithCommonTypeFixup /* "with_common_type_fixup" */,
@@ -406,6 +412,7 @@ struct TUdfCachedInfo {
 struct TLineageStats {
     TMaybe<bool> Correct;
     TMaybe<bool> CorrectStandalone;
+    ui64 ReplaySkipped = 0;
     ui64 Size = 0;
     ui64 Memory = 0;
     ui64 Duration = 0;
@@ -548,6 +555,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
     TMaybe<EEmptyStructDistinctMode> EmptyStructDistinctMode;
+    TMaybe<EStructMergeMode> StructMergeMode;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -580,6 +588,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Set by rewrites that can change conservative field dependencies.
+    bool MayChangeLineage = false;
     // Report comparison failures after stages that can trigger DQ fallback.
     bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;

@@ -113,6 +113,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
         return bindings;
     });
     REGISTER_SETTING(*this, OptShuffleElimination);
+    REGISTER_SETTING(*this, OptOrderedIndexLookupStream);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
     REGISTER_SETTING(*this, WindowFunctionsV2);

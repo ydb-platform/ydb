@@ -90,7 +90,7 @@ protected:
     TAutoPtr<NActors::IEventHandle> Forward(const TActorId& dest, TAutoPtr<NActors::TEventHandle<TEventType>>&& event) {
         auto self(SelfId());
         const auto flags = event->Flags | IEventHandle::FlagForwardOnNondelivery;
-        return new IEventHandle(dest, event->Sender, event->Release().Release(), flags, event->Cookie, &self, std::move(event->TraceId));
+        return IEventHandle::New(dest, event->Sender, event->Release().Release(), flags, event->Cookie, &self, std::move(event->TraceId));
     }
 
     void Handle(TEvHttpProxy::TEvHttpOutgoingRequest::TPtr& event) {

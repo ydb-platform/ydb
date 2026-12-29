@@ -130,6 +130,23 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         }
     }
 
+    Y_UNIT_TEST(MultilineOverridePlanner) {
+        TCapturedLog logs(true);
+        TKikimrRunner kikimr(Settings(true, 4, logs));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto start = logs.Snapshot().size();
+        const auto result = session.ExecuteQuery(R"(
+            PRAGMA ydb.OverridePlanner = @@[
+                {"stage": 0, "tasks": 2}
+            ]@@;
+            SELECT 1;
+        )", NQuery::TTxControl::BeginTx().CommitTx(),
+            NQuery::TExecuteQuerySettings().TraceId("multiline-planner")).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1]]");
+        CheckNative(logs, start, "multiline-planner", true);
+    }
+
     Y_UNIT_TEST_TWIN(GenericProviderPragmas, Native) {
         TCapturedLog logs(true);
         TKikimrRunner kikimr(Settings(Native, 4, logs));

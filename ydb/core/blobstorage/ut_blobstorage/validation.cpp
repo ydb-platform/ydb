@@ -68,7 +68,7 @@ Y_UNIT_TEST_SUITE(RequestValidation) {
         TString data;
         auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(partId, TRope(data), ctx.VDiskId, false, nullptr, TInstant::Max(),
             NKikimrBlobStorage::EPutHandleClass::TabletLog, false);
-        ctx.Env->Runtime->Send(IEventHandle::Create(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
+        ctx.Env->Runtime->Send(IEventHandle::New(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
 
         auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(ctx.Edge, false, TInstant::Max());
         UNIT_ASSERT(res);
@@ -87,7 +87,7 @@ Y_UNIT_TEST_SUITE(RequestValidation) {
             TString data;
             ev->AddVPut(partId, TRcBuf(data), nullptr, false, false, false, nullptr, {}, false);
         }
-        ctx.Env->Runtime->Send(IEventHandle::Create(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
+        ctx.Env->Runtime->Send(IEventHandle::New(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
 
         auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(ctx.Edge, false, TInstant::Max());
         UNIT_ASSERT(res);
@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(RequestValidation) {
         auto ev = std::make_unique<TEvBlobStorage::TEvVMovedPatch>(ctx.GroupId.GetRawId(), ctx.GroupId.GetRawId(),
                 oldId, newId, ctx.VDiskId, false, 0, TInstant::Max());
 
-        ctx.Env->Runtime->Send(IEventHandle::Create(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
+        ctx.Env->Runtime->Send(IEventHandle::New(ctx.VDiskActorId, ctx.Edge, ev.release()), ctx.VDiskActorId.NodeId());
 
         auto res = ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVMovedPatchResult>(ctx.Edge, false, TInstant::Max());
         UNIT_ASSERT(res);

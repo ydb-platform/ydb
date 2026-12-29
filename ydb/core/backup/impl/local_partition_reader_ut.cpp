@@ -94,7 +94,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 
@@ -107,7 +107,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         Y_UNUSED(handshake);
 
         for (auto i = 0; i < 3; ++i) {
-            runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+            runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
@@ -129,7 +129,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         for (int i = 0; i < 5; ++i) {
             GrabInitialPQRequest(runtime);
@@ -160,7 +160,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 
@@ -172,7 +172,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
         for (auto i = 0; i < 3; ++i) {
             GrabReadPQRequest(runtime, INITIAL_OFFSET);
@@ -184,7 +184,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
         for (auto i = 0; i < 3; ++i) {
             if (i != 0) {
-                runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+                runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
             }
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
@@ -196,7 +196,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
             // TODO check commit
         }
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
         for (auto i = 0; i < 2; ++i) {
             GrabReadPQRequest(runtime, 9);
@@ -208,7 +208,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
         for (auto i = 3; i < 5; ++i) {
             if (i != 3) {
-                runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+                runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
             }
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
@@ -237,7 +237,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 

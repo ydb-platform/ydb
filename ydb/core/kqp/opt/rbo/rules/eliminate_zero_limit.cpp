@@ -73,8 +73,8 @@ bool TEliminateZeroLimitRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRB
     const auto* type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(fields));
     auto rows = ctx.NewCallable(limit.Pos, "List", {ExpandType(limit.Pos, *type, ctx)});
 
-    // The primary Replicate port shares IDs with its producer. Defining those
-    // IDs again here would redirect other ports during global copy elimination.
+    // The primary Replicate output shares IDs with its producer. Defining those
+    // IDs again here would redirect other outputs during global copy elimination.
     RebindConsumers(limit, replacements, props.Subplans);
     input = MakeIntrusive<TOpEmptySource>(limit.Pos, std::move(rows), std::move(columns));
 

@@ -519,7 +519,7 @@ namespace NActors {
         EInterconnectSessionVersion GetSessionVersion() const override { return EInterconnectSessionVersion::V1; }
 
         static TEvTerminate* NewEvTerminate(TDisconnectReason reason) {
-            return new TEvTerminate(std::move(reason));
+            return NActors::NewEvent<TEvTerminate>(std::move(reason));
         }
 
         TDuration GetPingRTT() const override {
@@ -637,6 +637,7 @@ namespace NActors {
 
         ui32 MakePacket(bool data, TMaybe<ui64> pingMask = {});
         void FillSendingBuffer(TTcpPacketOutTask& packet, ui64 serial);
+        void RejectConfirmation(ui64 confirm);
         void DropConfirmed(ui64 confirm);
         void ShutdownSocket(TDisconnectReason reason);
 

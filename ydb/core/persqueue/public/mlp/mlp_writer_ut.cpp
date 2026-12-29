@@ -438,6 +438,52 @@ Y_UNIT_TEST_SUITE(TMLPWriterTests) {
         }
     }
 
+    Y_UNIT_TEST(ExplicitZeroDelayOverridesConsumerDelay) {
+        auto setup = CreateSetup();
+        CreateTopic(setup, "/Root/topic1", NYdb::NTopic::TCreateTopicSettings()
+            .BeginAddSharedConsumer("mlp-consumer")
+                .KeepMessagesOrder(false)
+                .ReceiveMessageDelay(TDuration::Minutes(10))
+            .EndAddConsumer());
+
+        auto& runtime = setup->GetRuntime();
+        CreateWriterActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Messages = {
+                {
+                    .Index = 0,
+                    .MessageBody = "default_delay",
+                },
+                {
+                    .Index = 1,
+                    .MessageBody = "zero_delay",
+                    .Delay = TDuration::Zero(),
+                }
+            }
+        });
+
+        {
+            auto response = GetWriteResponse(runtime);
+            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 2);
+            for (const auto& message : response->Messages) {
+                UNIT_ASSERT_VALUES_EQUAL(message.Status, Ydb::StatusIds::SUCCESS);
+            }
+        }
+
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(3),
+            .ProcessingTimeout = TDuration::Seconds(30),
+            .MaxNumberOfMessage = 2,
+        });
+        auto response = GetReadResponse(runtime, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "zero_delay");
+    }
+
     Y_UNIT_TEST(WriteAttributesRoundTrip) {
         auto setup = CreateSetup();
         CreateTopic(setup, "/Root/topic1", "mlp-consumer");

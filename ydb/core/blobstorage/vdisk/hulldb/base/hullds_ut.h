@@ -14,13 +14,14 @@ namespace NKikimr {
                 TDuration ratioCalcBudget = TDuration::Seconds(1))
             : ChunkSize(chunkSize)
             , CompWorthReadSize(compWorthReadSize)
-            , GroupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4)
+            , GroupInfo(MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block, 2u, 4u))
             , VCfg(TVDiskConfig::TBaseInfo::SampleForTests())
-            , VCtx(new TVDiskContext(TActorId(), GroupInfo.PickTopology(), new ::NMonitoring::TDynamicCounters(),
+            , VCtx(new TVDiskContext(TActorId(), GroupInfo->PickTopology(), new ::NMonitoring::TDynamicCounters(),
                         TVDiskID(), nullptr, NPDisk::DEVICE_TYPE_UNKNOWN))
             , HullCtx(
                     new THullCtx(
                         VCtx,
+                        GroupInfo,
                         MakeIntrusive<TVDiskConfig>(VCfg),
                         ChunkSize,
                         CompWorthReadSize,
@@ -72,7 +73,7 @@ namespace NKikimr {
     private:
         const ui32 ChunkSize;
         const ui64 CompWorthReadSize;
-        TBlobStorageGroupInfo GroupInfo;
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         TVDiskConfig VCfg;
         TVDiskContextPtr VCtx;
         THullCtxPtr HullCtx;

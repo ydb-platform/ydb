@@ -120,11 +120,13 @@ public:
 private:
 
     const IKqpGateway::TKqpSnapshot& GetSnapshot() const;
-    std::unique_ptr<IEventHandle> ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize);
+    std::unique_ptr<IEventHandle> ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+        NYql::NDqProto::TDqTask* taskDesc = nullptr, NScheduler::TSchedulableMemory* initialMemory = nullptr);
     void PrepareToProcess();
     TString GetEstimationsInfo() const;
 
-    NYql::NDqProto::TDqTask* SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram = nullptr);
+    void ConfigureTaskChannels(NYql::NDqProto::TDqTask& task) const;
+    NYql::NDqProto::TDqTask* PrepareTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram = nullptr);
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
 
@@ -167,6 +169,7 @@ private:
     std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;
     std::shared_ptr<NKikimr::NKqp::NComputeActor::IKqpNodeComputeActorFactory> CaFactory_;
     std::shared_ptr<IQueryQuotaManager> QueryQuotaManager;
+    NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
     TVector<TProgressStat> LastStats;
     const NKikimrConfig::TTableServiceConfig::EBlockTrackingMode BlockTrackingMode;
     const TMaybe<ui8> ArrayBufferMinFillPercentage;

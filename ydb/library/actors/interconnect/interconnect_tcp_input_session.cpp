@@ -107,7 +107,7 @@ namespace NActors {
         TMonotonic curTime = TMonotonic::Now();
         auto reply = [notify, channel, curTime](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
             TEvRdmaReadDone* rdmaReadDone = NActors::NewEvent<TEvRdmaReadDone>(std::unique_ptr<TEvRdmaIoDone>(ioDone), curTime, channel);
-                as->Send(IEventHandle::Create(notify, TActorId(), rdmaReadDone));
+                as->Send(IEventHandle::New(notify, TActorId(), rdmaReadDone));
         };
 
         if (!creds.CredsSize()) {
@@ -1045,7 +1045,12 @@ namespace NActors {
                     alignas(std::max_align_t) char credsBuffer[RdmaReadCredArenaSize];
                     google::protobuf::Arena arena(credsBuffer, sizeof(credsBuffer));
                     auto* creds = google::protobuf::Arena::CreateMessage<NActorsInterconnect::TRdmaCreds>(&arena);
-                    Y_ABORT_UNLESS(creds->ParseFromArray(ptr, credsSerializedSize));
+                    if (!creds->ParseFromArray(ptr, credsSerializedSize)) {
+                        YDB_LOG_CRIT("XDC command format error, malformed RDMA credentials",
+                            {"logPrefix", LogPrefix},
+                            {"marker", "ICRDMA"});
+                        throw TExDestroySession{TDisconnectReason::FormatError()};
+                    }
                     ptr += credsSerializedSize;
 
                     if (cmd == EXdcCommand::RDMA_READ && Params.ChecksumRdmaEvent) {
@@ -1727,7 +1732,7 @@ namespace NActors {
             }
         }
 
-        TActivationContext::Send(IEventHandle::Create(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
+        TActivationContext::Send(IEventHandle::New(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
     }
 
 }

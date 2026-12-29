@@ -42,6 +42,17 @@ namespace NKikimr::NSqsTopic::V1 {
         }
     }
 
+    NSQS::TError MapReadResponseError(Ydb::StatusIds::StatusCode status, const TString& message) {
+        switch (status) {
+            case Ydb::StatusIds::SCHEME_ERROR:
+                return MakeError(NSQS::NErrors::NON_EXISTENT_QUEUE, message);
+            case Ydb::StatusIds::UNAVAILABLE:
+                return MakeError(NSQS::NErrors::SERVICE_UNAVAILABLE, message);
+            default:
+                return MakeError(NSQS::NErrors::INTERNAL_FAILURE, message);
+        }
+    }
+
     TTopicDescribePolicy ExistingQueuePolicy(TMaybe<TString> cdcUnsupportedMessage) {
         TTopicDescribePolicy policy;
         policy.CdcUnsupportedMessage = std::move(cdcUnsupportedMessage);

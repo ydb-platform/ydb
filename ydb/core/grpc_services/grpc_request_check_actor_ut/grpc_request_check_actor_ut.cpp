@@ -195,7 +195,7 @@ Y_UNIT_TEST(CanSetAllPermissions) {
     const TString userToken = "Bearer " + setup.UserSid;
     const TString requestId = "request-id-12345";
     // Use TEvHttpRequestAuthAndCheck to check permissions for gizmo resource
-    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = std::make_unique<NGRpcService::TEvHttpRequestAuthAndCheck>(
+    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = NActors::MakeEventUnique<NGRpcService::TEvHttpRequestAuthAndCheck>(
         setup.DbPath,
         TMaybe<TString>(userToken),
         setup.FakeMonActor,
@@ -241,7 +241,7 @@ Y_UNIT_TEST(CanSetPermissionsWithoutGizmoResourse) {
     const TString userToken = "Bearer " + setup.UserSid;
     const TString requestId = "refresh-token-without-gizmo-request-id";
     // Use TRefreshTokenGenericRequest to simple initialize it
-    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = std::make_unique<NGRpcService::TRefreshTokenGenericRequest>(
+    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = NActors::MakeEventUnique<NGRpcService::TRefreshTokenGenericRequest>(
         userToken,
         setup.DbPath,
         TTestSetup::PeerName,
@@ -284,7 +284,7 @@ Y_UNIT_TEST(CanSetPermissionsForRootDb) {
     const TString userToken = "Bearer " + setup.UserSid;
     const TString requestId = "refresh-token-root-db-request-id";
     // Use TRefreshTokenGenericRequest to simple initialize it
-    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = std::make_unique<NGRpcService::TRefreshTokenGenericRequest>(
+    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = NActors::MakeEventUnique<NGRpcService::TRefreshTokenGenericRequest>(
         userToken,
         setup.DbPath,
         TTestSetup::PeerName,
@@ -329,7 +329,7 @@ Y_UNIT_TEST(CanSetPermissionsForDbWithoutCloudUserAttributes) {
     const TString userToken = "Bearer " + setup.UserSid;
     const TString requestId = "refresh-token-without-cloud-attributes-request-id";
     // Use TRefreshTokenGenericRequest to simple initialize it
-    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = std::make_unique<NGRpcService::TRefreshTokenGenericRequest>(
+    std::unique_ptr<NGRpcService::TRefreshTokenGenericRequest> ev = NActors::MakeEventUnique<NGRpcService::TRefreshTokenGenericRequest>(
         userToken,
         setup.DbPath,
         TTestSetup::PeerName,
@@ -472,7 +472,7 @@ THttpAuthCheckResponse RunAuthAndCheck(
     TTestActorRuntime* runtime = setup.GetRuntime();
 
     const TString userToken = "Bearer " + setup.UserSid;
-    auto ev = std::make_unique<NGRpcService::TEvHttpRequestAuthAndCheck>(
+    auto ev = NActors::MakeEventUnique<NGRpcService::TEvHttpRequestAuthAndCheck>(
         requestDatabase,
         TMaybe<TString>(userToken),
         setup.FakeMonActor,
@@ -480,14 +480,11 @@ THttpAuthCheckResponse RunAuthAndCheck(
         "192.168.0.101",
         "http-auth-check-request-id");
 
-    std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(
+    auto request = IEventHandle::Downcast<NGRpcService::TEvHttpRequestAuthAndCheck>(IEventHandle::Create(
         NGRpcService::CreateGRpcRequestProxyId(),
         setup.FakeMonActor,
         ev.release(),
-        IEventHandle::FlagTrackDelivery);
-
-    TAutoPtr<TEventHandle<NGRpcService::TEvHttpRequestAuthAndCheck>> request =
-        reinterpret_cast<TEventHandle<NGRpcService::TEvHttpRequestAuthAndCheck>*>(ieh.release());
+        IEventHandle::FlagTrackDelivery));
 
     TActorId fakeGrpcRequestProxy = runtime->AllocateEdgeActor();
     runtime->Register(CreateGrpcRequestCheckActor<NGRpcService::TEvHttpRequestAuthAndCheck>(
@@ -561,8 +558,8 @@ void CheckResourceDatabaseResolution(
             entry.Status = status;
             entry.Path = SplitPath("/Root/shared");
             navigate->ErrorCount = status == NSchemeCache::TSchemeCacheNavigate::EStatus::Ok ? 0 : 1;
-            runtime->Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate), 0, ev->Cookie));
+            runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate), 0, ev->Cookie));
             ev.Reset();
         });
 

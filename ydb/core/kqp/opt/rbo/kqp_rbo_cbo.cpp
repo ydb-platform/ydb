@@ -1,50 +1,12 @@
 #include "kqp_rbo_cbo.h"
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
-#include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 
 namespace {
 
 using namespace NYql;
 using namespace NYql::NNodes;
 using namespace NKikimr::NKqp;
-
-std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, bool& supported) {
-    TVector<TExpression> conjuncts;
-    // Ranges absorb conjuncts of the read predicate, so the fetched rows need the original one. A read with only
-    // point prefixes may carry it too (a lookup source read holds its whole predicate there).
-    if (read.OriginalPredicate.has_value()) {
-        const auto original = read.OriginalPredicate->SplitConjunct();
-        conjuncts.insert(conjuncts.end(), original.begin(), original.end());
-    } else if (read.HasRanges()) {
-        supported = false;
-        return std::nullopt;
-    }
-    if (filter) {
-        const auto filters = filter->GetFilterExpression().SplitConjunct();
-        conjuncts.insert(conjuncts.end(), filters.begin(), filters.end());
-    }
-
-    if (conjuncts.empty()) {
-        return std::nullopt;
-    }
-
-    // The filter is evaluated on a fetched row, so it can only refer to the fetched columns.
-    for (const auto& conjunct : conjuncts) {
-        if (!conjunct.GetInputIUs(/*includeSubplanVars=*/true, /*includeCorrelatedDeps=*/true).IsSubsetOf(read.GetColumns())) {
-            supported = false;
-            return std::nullopt;
-        }
-        // The filter runs once per fetched row of every probe, so a row matched by several left rows is filtered
-        // several times. A volatile filter has to stay on the scan, which filters each row once.
-        if (!IsRepeatable(conjunct.Node)) {
-            supported = false;
-            return std::nullopt;
-        }
-    }
-
-    return MakeConjunction(conjuncts);
-}
 
 struct TLookupKey {
     TInfoUnit LeftIU;
@@ -93,7 +55,7 @@ bool IsUsablePointPrefix(const TOpRead::TPointPrefix& prefix, const TVector<TStr
     return prefix.ExpectedMaxPoints.Defined() && *prefix.ExpectedMaxPoints <= pointsLimit;
 }
 
-// A shared producer is reached through a Replicate port.
+// A shared producer is reached through a Replicate output.
 bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
     if (node->Kind != EOptimizerNodeKind::RelNodeType) {
         return false;
@@ -103,7 +65,7 @@ bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
 }
 
 // The key of the lookup cost of a target: the right join keys name the right relation and its columns
-TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+TString MakeLookupCostKey(const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     TVector<TString> keys;
     keys.reserve(rightJoinKeys.size());
 
@@ -121,7 +83,7 @@ TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind j
 }
 
 // costPerLeftRow is set when the target is chosen by cost
-bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TVector<TJoinColumn>& joinColumns, EJoinKind joinKind,
+bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TJoinKeyList& joinColumns, EJoinKind joinKind,
     const NOpt::TRBOProviderContext& ctx, const TColumnLineage& lineage, std::optional<double>& costPerLeftRow) {
     auto rel = std::static_pointer_cast<TRBORelOptimizerNode>(node);
 
@@ -134,7 +96,6 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
     auto* read = rightSide->Read.Get();
     auto* rightFilter = rightSide->Filter.Get();
-    Y_ENSURE(read->Props.Metadata, "Lookup applicability requires Read metadata");
 
     THashSet<TString> rightJoinKeys;
     for (const auto& joinCol : joinColumns) {
@@ -161,7 +122,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     // The rewrite rule gives up on a right side filter it can not apply to the fetched rows before it chooses a target.
     if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
         bool filterSupported = true;
-        BuildFetchedRowFilter(*read, rightFilter, filterSupported);
+        BuildFetchedRowFilter(*read, rightFilter, ctx.UdfDeterminism, filterSupported);
         if (!filterSupported) {
             return false;
         }
@@ -174,7 +135,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
         pointsCtx.emplace(TLookupPointsContext{ctx.ExprCtx, *ctx.TypeCtx});
     }
 
-    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind == EJoinKind::InnerJoin, ctx.KqpCtx, ctx.TypeCtx,
+    const auto target = ChooseLookupJoinTarget(*read, columns, rightJoinKeys, joinKind, ctx.KqpCtx, ctx.TypeCtx,
                                                pointsCtx ? &*pointsCtx : nullptr);
     if (target) {
         if (IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx)) {
@@ -194,7 +155,7 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
     }
 
     bool filterSupported = true;
-    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, filterSupported);
+    const auto fetchedRowFilter = BuildFetchedRowFilter(*read, rightFilter, ctx.UdfDeterminism, filterSupported);
     if (!filterSupported) {
         return false;
     }
@@ -234,8 +195,8 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
 bool IsLookupJoinApplicable(std::shared_ptr<IBaseOptimizerNode> left,
     std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinKind joinKind,
     NOpt::TRBOProviderContext& ctx,
     const TColumnLineage& lineage,
@@ -279,8 +240,8 @@ namespace {
 
 // The rewrite rule builds a lookup join only of these kinds, over keys without IS NOT DISTINCT FROM, and only for data
 // and generic queries with stream lookup joins. A lookup join the CBO chose otherwise would run as a shuffle join.
-bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     if (joinKind != EJoinKind::InnerJoin && joinKind != EJoinKind::LeftJoin && joinKind != EJoinKind::LeftSemi
         && joinKind != EJoinKind::LeftOnly) {
         return false;
@@ -300,8 +261,8 @@ bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJo
 
 bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind) {
 
@@ -350,8 +311,8 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
 TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint) const {

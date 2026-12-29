@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -39,8 +40,8 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     }
 }
 
-TIntrusivePtr<TConnection> MakePortConnection(const IOperator& port, ui32 outputIndex) {
-    if (IsReplicatedRead(port)) {
+TIntrusivePtr<TConnection> MakeReplicateOutputConnection(const IOperator& replicateOutput, ui32 outputIndex) {
+    if (IsReplicatedRead(replicateOutput)) {
         return MakeIntrusive<TUnionAllConnection>(outputIndex);
     }
     return MakeIntrusive<TMapConnection>(outputIndex);
@@ -72,20 +73,20 @@ const TStageEdge& ConnectMaterializedRows(TPlanProps& props, const IOperator& in
     return props.StageGraph.Connect(producer, consumer, MakeIntrusive<TMaterializeConnection>(inlineProjection, output.value_or(0)));
 }
 
-void AssignMaterializedPort(TOpReplicate& port, TPlanProps& props) {
-    const auto& producer = *port.GetInput();
-    if (port.Parents.size() == 1) {
-        const auto [parent, index] = port.Parents.front();
+void AssignMaterializedReplicateOutput(TOpReplicate& replicateOutput, TPlanProps& props) {
+    const auto& producer = *replicateOutput.GetInput();
+    if (replicateOutput.Parents.size() == 1) {
+        const auto [parent, index] = replicateOutput.Parents.front();
         if (parent->Kind == EOperator::Join && index == 0) {
             // The join binds this input directly in its own stage.
-            port.Props.StageId = producer.Props.StageId;
+            replicateOutput.Props.StageId = producer.Props.StageId;
             return;
         }
     }
 
     const auto& stage = props.StageGraph.AddStage();
-    port.Props.StageId = stage.Id();
-    props.BindStageInput(port, 0, ConnectMaterializedRows(props, producer, stage));
+    replicateOutput.Props.StageId = stage.Id();
+    props.BindStageInput(replicateOutput, 0, ConnectMaterializedRows(props, producer, stage));
 }
 
 void AssignMaterializedLookupJoin(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
@@ -101,8 +102,8 @@ void AssignMaterializedLookupJoin(TOpJoin& join, TRBOContext& ctx, TPlanProps& p
     }
 
     FinalizeJoinPhysicalProps(join, ctx);
-    const auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
-    props.BindStageInput(join, 0, ConnectMaterializedRows(props, *port.GetInput(), props.GetStage(join)));
+    const auto& replicateOutput = CastOperator<TOpReplicate>(*join.GetLeftInput());
+    props.BindStageInput(join, 0, ConnectMaterializedRows(props, *replicateOutput.GetInput(), props.GetStage(join)));
 }
 
 bool IsSingleKeyRange(const TOpRead::TRangeInfo& range) {
@@ -130,7 +131,7 @@ bool IsSingleKeyRead(const TOpRead& read, const TRBOContext& ctx) {
     }
     const auto& kqpCtx = ctx.KqpCtx;
     const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, NYql::NNodes::TKqpTable(read.GetTable()).Path().Value());
-    return table.Metadata && table.Metadata->Kind != NYql::EKikimrTableKind::SysView;
+    return table.Metadata && NOpt::UseSource(kqpCtx, table);
 }
 
 bool IsScalarAggregateOverLimitedRowRead(const TOpAggregate& aggregate, const TPlanProps& props) {
@@ -197,12 +198,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages source: " << readName;
     } else if (input->Kind == EOperator::Replicate) {
-        auto& port = CastOperator<TOpReplicate>(*input);
-        if (IsMaterializedPort(port)) {
-            return AssignMaterializedPort(port, props);
+        auto& replicateOutput = CastOperator<TOpReplicate>(*input);
+        if (IsMaterializedReplicateOutput(replicateOutput)) {
+            return AssignMaterializedReplicateOutput(replicateOutput, props);
         }
 
-        auto& hub = port.GetReplicate();
+        auto& hub = replicateOutput.GetReplicate();
         auto& producer = *hub.GetInput();
         // Draining all outputs into results in one transaction does not require
         // spilling. Ordinary multi-output channels still require AllowWithSpilling.
@@ -211,19 +212,20 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             && (kqpCtx.IsGenericQuery() || kqpCtx.IsScanQuery()) && kqpCtx.Config->SpillingEnabled()),
             "Cannot execute shared " << producer.GetExplainName() << " with channel spilling disabled");
         input->Props.StageId = producer.Props.StageId;
-        // A Replicate over a port needs a row stream, not its producer's variant.
+        // A Replicate over an output needs a row stream, not its producer's variant.
         if (producer.Kind == EOperator::Replicate) {
             const auto& stage = props.StageGraph.AddStage();
-            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(producer), stage, MakePortConnection(producer, OutputIndex(producer, props.StageGraph))));
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(producer), stage,
+                MakeReplicateOutputConnection(producer, OutputIndex(producer, props.StageGraph))));
             input->Props.StageId = stage.Id();
         }
-        for (auto* port : hub.GetOutputs()) {
-            port->Props.StageId = input->Props.StageId;
-            port->Props.StageInputEdges = input->Props.StageInputEdges;
+        for (auto* output : hub.GetOutputs()) {
+            output->Props.StageId = input->Props.StageId;
+            output->Props.StageInputEdges = input->Props.StageInputEdges;
         }
     } else if (input->Kind == EOperator::Join) {
         const auto join = CastOperator<TOpJoin>(input);
-        if (IsMaterializedPort(*join->GetLeftInput())) {
+        if (IsMaterializedReplicateOutput(*join->GetLeftInput())) {
             return AssignMaterializedLookupJoin(*join, ctx, props);
         }
         const auto leftOutput = OutputIndex(*join->GetLeftInput(), props.StageGraph);
@@ -299,12 +301,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto& op = CastOperator<IUnaryOperator>(*input);
         const auto& child = *op.GetInput();
-        if (IsMaterializedPort(child) || TShareRowReadsStage::CanFuseWithInput(op, ctx, props)) {
+        if (IsMaterializedReplicateOutput(child) || TShareTableReadsStage::CanFuseWithInput(op, ctx, props)) {
             op.Props.StageId = child.Props.StageId;
         } else {
             auto& newStage = props.StageGraph.AddStage();
             op.Props.StageId = newStage.Id();
-            auto connection = MakePortConnection(child, OutputIndex(child, props.StageGraph));
+            auto connection = MakeReplicateOutputConnection(child, OutputIndex(child, props.StageGraph));
             props.BindStageInput(op, 0, props.StageGraph.Connect(props.GetStage(child), newStage, std::move(connection)));
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages map/filter";
@@ -390,6 +392,10 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             // For point prefix lookup we allow null keys with it size.
             const size_t prefixSize = lookup->Prefix ? lookup->Prefix->Columns.size() : 0;
             settings.AllowNullKeysPrefixSize = prefixSize + (lookup->AllowNullKeys ? lookup->LookupKeys.Items().size() : 0);
+            settings.KeepRowsOrder = lookup->KeepRowsOrder;
+            if (lookup->MaxRowsProcessing) {
+                settings.MaxRowsProcessing = *lookup->MaxRowsProcessing;
+            }
         } else {
             settings.Strategy = EStreamLookupStrategyType::LookupRows;
         }

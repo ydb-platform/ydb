@@ -57,18 +57,19 @@ struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
 struct TRBOProviderContext : public TKqpProviderContext {
     TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
-                        TExprContext& exprCtx, NYql::TTypeAnnotationContext* typeCtx = nullptr)
+                        TRBOContext& rboCtx)
         : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin, kqpCtx.Config)
         , Lineage(lineage)
-        , ExprCtx(exprCtx)
-        , TypeCtx(typeCtx)
+        , ExprCtx(rboCtx.ExprCtx)
+        , TypeCtx(&rboCtx.TypeCtx)
+        , UdfDeterminism(rboCtx.UdfDeterminism)
     {}
 
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         NKqp::EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
@@ -78,8 +79,8 @@ struct TRBOProviderContext : public TKqpProviderContext {
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
@@ -89,6 +90,7 @@ struct TRBOProviderContext : public TKqpProviderContext {
     TExprContext& ExprCtx;
     // Column statistics for the lookup costs, if any; the lookup join chooser builds the points of prefixes with it
     NYql::TTypeAnnotationContext* TypeCtx;
+    NYql::TUdfDeterminism& UdfDeterminism;
 
 private:
     // The cost per left row of the target IsJoinApplicable chose, by the right join keys and the join kind. The solver

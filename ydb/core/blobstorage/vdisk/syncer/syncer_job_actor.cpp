@@ -45,6 +45,7 @@ namespace NKikimr {
 
         const TActorId CommitterId;
         const EFullSyncPurpose Purpose;
+        const bool LostDataRecovery; // the peer has to change its RecoveryEpoch before supplying a baseline
         bool QuorumCancelled = false;
         bool ReadAfterNegotiated = false;
         enum class ETailPhase { Copy, WaitQuorum, Replay, Commit, WaitScheduler, Handoff };
@@ -115,7 +116,7 @@ namespace NKikimr {
                 SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
                 ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
-            auto handle = IEventHandle::CreateUnique(to, SelfId(), request.release(),
+            auto handle = IEventHandle::MakeUnique(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags), cookie);
             if (transport) {
                 handle->Rewrite(TEvInterconnect::EvForward, transport);
@@ -159,6 +160,7 @@ namespace NKikimr {
                 if (request->IsInitial()) {
                     request->Record.SetSessionAttempt(++FullSyncAttempt);
                     request->Record.SetSessionAction(NKikimrBlobStorage::FullSyncOpen);
+                    request->Record.SetLostDataRecovery(LostDataRecovery);
                     if (CommitterId) {
                         request->Record.SetSupportsReadAfter(true);
                     }
@@ -284,7 +286,9 @@ namespace NKikimr {
         void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
                 const TActorContext& ctx) {
             if (Task->MarkGenerationSynced(reply, applied)) {
-                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId));
+                const bool hasSnapshot = Task->GetCurrent().HasSnapshot(Task->VDiskId.GroupGeneration, applied.Guid);
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(
+                    Task->VDiskId, hasSnapshot, reply.HasGenerationStartLsn()));
             }
         }
 
@@ -646,6 +650,8 @@ namespace NKikimr {
             , JobId(TAppData::RandomProvider->GenRand64())
             , CommitterId(committerId)
             , Purpose(purpose)
+            , LostDataRecovery(Purpose == EFullSyncPurpose::LostDataRecovery ||
+                    !SyncerCtx->VCtx->IsPeerFenced(SyncerCtx->VCtx->Top->GetOrderNumber(Task->VDiskId)))
         {}
     };
 

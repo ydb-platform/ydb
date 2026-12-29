@@ -68,7 +68,7 @@ void IOperator::ComputeOutputIUsSubtree() {
 }
 
 /**
- * Replicate and output-port methods
+ * Replicate and output methods
  */
 
 TReplicate::TReplicate(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry)
@@ -124,14 +124,14 @@ std::optional<ui32> GetReplicateOutputIndex(const IOperator& op) {
         input = child;
     }
 
-    const auto& port = CastOperator<TOpReplicate>(*input);
-    if (IsMaterializedPort(port)) {
+    const auto& replicateOutput = CastOperator<TOpReplicate>(*input);
+    if (IsMaterializedReplicateOutput(replicateOutput)) {
         return std::nullopt;
     }
-    const auto& outputs = port.GetReplicate().GetOutputs();
-    Y_ENSURE(std::find(outputs.begin(), outputs.end(), &port) != outputs.end(), "Expected a reachable Replicate port");
+    const auto& outputs = replicateOutput.GetReplicate().GetOutputs();
+    Y_ENSURE(std::find(outputs.begin(), outputs.end(), &replicateOutput) != outputs.end(), "Expected a reachable Replicate output");
     return std::count_if(outputs.begin(), outputs.end(), [&](const auto* output) {
-        return output->GetIndex() < port.GetIndex();
+        return output->GetIndex() < replicateOutput.GetIndex();
     });
 }
 
@@ -139,22 +139,22 @@ bool TOpReplicate::TryCollapse(TIntrusivePtr<IOperator>& slot, TExprContext& ctx
     if (slot->Kind != EOperator::Replicate) {
         return false;
     }
-    auto& port = CastOperator<TOpReplicate>(*slot);
-    auto& hub = port.GetReplicate();
+    auto& replicateOutput = CastOperator<TOpReplicate>(*slot);
+    auto& hub = replicateOutput.GetReplicate();
     const auto& outputs = hub.GetOutputs();
-    if (outputs.size() != 1 || outputs.front() != &port) {
+    if (outputs.size() != 1 || outputs.front() != &replicateOutput) {
         return false;
     }
     TMapIUs copies;
-    if (!port.IsPrimary()) {
-        const auto& bindings = port.GetRebindings();
+    if (!replicateOutput.IsPrimary()) {
+        const auto& bindings = replicateOutput.GetRebindings();
         for (const auto source : hub.GetInput()->GetOutputIUs()) {
-            copies.Add(*bindings.Find(source), MakeColumnAccess(source, port.Pos, &ctx, &props));
+            copies.Add(*bindings.Find(source), MakeColumnAccess(source, replicateOutput.Pos, &ctx, &props));
         }
     }
     auto replacement = hub.GetInput();
     if (!copies.Keys().Empty()) {
-        replacement = MakeIntrusive<TOpMap>(std::move(replacement), port.Pos, std::move(copies));
+        replacement = MakeIntrusive<TOpMap>(std::move(replacement), replicateOutput.Pos, std::move(copies));
     }
     slot = std::move(replacement);
     return true;
@@ -219,7 +219,7 @@ TUnorderedIUs TOpReplicate::MapToInput(const TUnorderedIUs& outputIUs) {
 TSubstitutions TOpReplicate::RebindInputs(const TSubstitutions& substitutions) {
     TSubstitutions result;
     if (IsPrimary() || substitutions.Keys().Empty()) {
-        return result; // Producer substitutions already apply to this port.
+        return result; // Producer substitutions already apply to this output.
     }
     // Do not refresh against the partially rewritten producer. Existing entries
     // are the old correspondence, including bindings hidden by earlier pruning.
@@ -534,7 +534,7 @@ TJoinIUs::TPairs TOpJoin::GetAllKeys() const {
 
 void TOpJoin::ComputeOutputIUs() {
     Y_ENSURE(!GetLeftInput()->GetOutputIUs().HasAny(GetRightInput()->GetOutputIUs()),
-        "Join input IDs overlap: shared producers require distinct Replicate ports");
+        "Join input IDs overlap: shared producers require distinct Replicate outputs");
     TUnorderedIUs result;
     if (JoinOutputsLeft(JoinKind)) {
         result.UnionWith(GetLeftInput()->GetOutputIUs());
@@ -1279,7 +1279,7 @@ void BypassEmptyOperators(TOpRoot& root, TExprContext& ctx) {
             }
         }
     }
-    // Dropped subtrees may have contained Replicate ports.
+    // Dropped subtrees may have contained Replicate outputs.
     root.ComputeParents();
 }
 
@@ -1335,12 +1335,12 @@ void TOpRoot::ComputeParents() {
         auto& op = item.Current;
         op->Parents.clear();
         if (op->Kind == EOperator::Replicate) {
-            auto* port = CastOperator<TOpReplicate>(op);
-            auto& replicate = port->GetReplicate();
+            auto* replicateOutput = CastOperator<TOpReplicate>(op);
+            auto& replicate = replicateOutput->GetReplicate();
             if (replicates.insert(&replicate).second) {
                 replicate.Outputs_.clear();
             }
-            replicate.Outputs_.push_back(port);
+            replicate.Outputs_.push_back(replicateOutput);
         }
         for (ui32 childIndex = 0; childIndex < op->GetChildCount(); ++childIndex) {
             op->GetChild(childIndex)->Parents.emplace_back(op, childIndex);

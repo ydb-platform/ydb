@@ -1,8 +1,7 @@
 UNITTEST_FOR(ydb/core/tx/columnshard/engines)
 
-IF (OS_LINUX)
-    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
-ENDIF()
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
 
 FORK_SUBTESTS()
 
@@ -54,7 +53,7 @@ SRCS(
     ut_scan_actor.cpp
     ut_scan_cursor.cpp
     ut_script.cpp
-    ut_script_stats.cpp
+    ut_cs_scan_stats.cpp
     ut_minmax_index.cpp
     ut_index_absent_column.cpp
     ut_sync_portion_index_reuse.cpp

@@ -1046,7 +1046,7 @@ namespace NActors {
             }
         }
 
-        TAutoPtr<IEventHandle> h(IEventHandle::Create(ev->Sender, ev->Recipient, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
+        TAutoPtr<IEventHandle> h(IEventHandle::New(ev->Sender, ev->Recipient, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
         if (Session) {
             switch (auto& ev = h; ev->GetTypeRewrite()) {
                 hFunc(NMon::TEvHttpInfoRes, Session->GenerateHttpInfo);

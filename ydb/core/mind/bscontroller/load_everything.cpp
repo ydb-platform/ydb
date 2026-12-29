@@ -106,8 +106,10 @@ public:
                 Self->PDiskSpaceColorBorder = state.GetValue<T::PDiskSpaceColorBorder>();
                 Self->DatabaseSpace.SetThresholds(state.GetValue<T::DatabaseSpaceBlockColor>(),
                     state.GetValue<T::DatabaseSpaceUnblockColor>());
+                Self->DatabaseSpace.SetSeparateErrors(state.GetValue<T::EnableSeparateDatabaseSpaceErrors>());
                 Self->BridgeSyncTotalRate = state.GetValue<T::BridgeSyncTotalRate>();
                 Self->BridgeSyncMaxSyncers = state.GetValue<T::BridgeSyncMaxSyncers>();
+                Self->BridgeSyncVerticalSlots = state.GetValue<T::BridgeSyncVerticalSlots>();
                 if (state.HaveValue<T::AppliedPileOverrides>()) {
                     Self->AppliedPileOverrides = state.GetValue<T::AppliedPileOverrides>();
                 }

@@ -4200,9 +4200,23 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         };
         checkError("", "CONSUMER must not be empty");
         checkError("missing", "Consumer `missing` does not exist in topic");
+    }
 
-        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
-            "CONSUMER hint is only supported in streaming queries");
+    Y_UNIT_TEST_F(TopicSelectConsumerHint, TConsumerRewindFixture) {
+        InitConsumerRewind(false, /* enableReadFrom */ false, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        WriteTopicMessage(InputTopic, "first");
+        WriteTopicMessage(InputTopic, "second");
+        CommitConsumer(1);
+        WaitConsumerOffset(1);
+        const auto results = ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic));
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        CheckScriptResult(results.front(), 1, 1, [](TResultSetParser& result) {
+            UNIT_ASSERT_VALUES_EQUAL(result.ColumnParser("Data").GetString(), "second");
+        });
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
@@ -4216,6 +4230,32 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 INSERT INTO rewindSource.`{output_topic}`
                 SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
             END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic), EStatus::GENERIC_ERROR, "CONSUMER hint is not supported");
+        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
+            "CONSUMER hint is not supported");
+    }
+
+    Y_UNIT_TEST_F(TopicSelectConsumerReadGroups, TConsumerRewindFixture) {
+        InitConsumerRewind(/* sharedReading */ true, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        Y_DEFER {
+            DropTopics();
+        };
+        ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+
+        const auto query = fmt::format(R"(
+            PRAGMA pq.Consumer = "test_consumer";
+            SELECT Data FROM rewindSource.`{input_topic}` WITH (STREAMING = "TRUE")
+            UNION ALL
+            SELECT Data FROM rewindSource.`{input_topic}` WITH (STREAMING = "TRUE", CONSUMER = "second_consumer");
+        )", "input_topic"_a = InputTopic);
+        const auto result =
+            GetQueryClient()->ExecuteQuery(query, TTxControl::NoTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto& stats = result.GetStats();
+        UNIT_ASSERT(stats);
+        const auto& ast = stats->GetAst();
+        UNIT_ASSERT(ast);
+        UNIT_ASSERT_STRING_CONTAINS(*ast, R"("ReadGroup" '"test_consumer")");
+        UNIT_ASSERT_STRING_CONTAINS(*ast, R"("ReadGroup" '"second_consumer")");
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {
@@ -4708,7 +4748,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryDisposition, TStreamingWithSchemaSecretsTestFixture) {
-        SetupAppConfig().MutableFeatureFlags()->SetEnableStreamingQueryDisposition(true);
+        auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
+        featureFlags->SetEnableStreamingQueryDisposition(true);
+        featureFlags->SetEnableStreamingQueryReadFrom(false);
 
         constexpr char inputTopicName[] = "createStreamingQueryDispositionInputTopic";
         constexpr char outputTopicName[] = "createStreamingQueryDispositionOutputTopic";

@@ -426,8 +426,8 @@ namespace NInterconnect::NRdma {
         if (hp) {
 #if defined(_linux_)
             if (madvise(buf, size, MADV_HUGEPAGE) < 0) {
-                fprintf(stderr, "Unable to madvice to use THP, %d (%d)",
-                    strerror(errno), errno);
+                const int error = errno;
+                fprintf(stderr, "madvise(MADV_HUGEPAGE) failed: %d (%s)\n", error, strerror(error));
             }
 #endif
             for (size_t i = 0; i < size; i += HPageSz) {

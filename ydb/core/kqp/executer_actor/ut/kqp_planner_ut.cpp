@@ -2,6 +2,7 @@
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/actors/block_events.h>
 
 #include <google/protobuf/util/message_differencer.h>
 #include <util/generic/scope.h>
@@ -81,7 +82,8 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
         }
 
         NWilson::TSpan span;
-        auto makePlanner = [&] {
+        auto makePlanner = [&](ui32 channelVersion = 1u, TMaybe<ui8> minFillPercentage = {}, TMaybe<size_t> pageAllocSize = {}) {
+            graph.GetMeta().DqChannelVersion = channelVersion;
             return TKqpPlanner({
                 .TasksGraph = graph,
                 .TxId = 1,
@@ -101,13 +103,48 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
                 .ResourceManager_ = {},
                 .CaFactory_ = {},
                 .BlockTrackingMode = {},
-                .ArrayBufferMinFillPercentage = {},
-                .BufferPageAllocSize = {},
+                .ArrayBufferMinFillPercentage = minFillPercentage,
+                .BufferPageAllocSize = pageAllocSize,
                 .EnableCheckpoints = false,
                 .EnableWatermarks = false,
             });
         };
         check(makePlanner);
+    }
+
+    Y_UNIT_TEST_TWIN(TaskChannelSettingsOnStartAndRetry, ChannelsV2) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        const auto target = runtime.AllocateEdgeActor();
+        const ui32 channelVersion = ChannelsV2 ? 2u : 1u;
+        const auto packerVersion = ChannelsV2 ? NYql::NDqProto::VALUE_PACKER_VERSION_V1
+                                             : NYql::NDqProto::VALUE_PACKER_VERSION_UNSPECIFIED;
+
+        runtime.RunCall([&] {
+            AppData()->FeatureFlags.SetEnableKqpStageProgramSharing(true);
+            WithStageProgramPlanner(executer, target, {0, 1, 0}, "program", "value", [&](const auto& makePlanner) {
+                auto planner = makePlanner(channelVersion, 75, 8_KB);
+                UNIT_ASSERT(!planner.PlanExecution());
+                SendStartRequest(planner, target);
+                SendStartRequest(planner, target);
+            });
+            return true;
+        });
+
+        for (ui32 attempt = 0; attempt < 2; ++attempt) {
+            auto ev = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksRequest>(target, TDuration::Seconds(5));
+            UNIT_ASSERT(ev);
+            const auto& request = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(request.TasksSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(request.GetStagePrograms().size(), 1);
+            for (const auto& task : request.GetTasks()) {
+                UNIT_ASSERT_VALUES_EQUAL(task.GetDqChannelVersion(), channelVersion);
+                UNIT_ASSERT_EQUAL(task.GetValuePackerVersion(), packerVersion);
+                UNIT_ASSERT_VALUES_EQUAL(task.GetArrayBufferMinFillPercentage(), 75u);
+                UNIT_ASSERT_VALUES_EQUAL(task.GetBufferPageAllocSize(), 8_KB);
+            }
+        }
     }
 
     Y_UNIT_TEST(StageProgramWireSizeScaling) {
@@ -213,6 +250,88 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
                 UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(original.GetTasks(i), effective));
             }
         }
+    }
+
+    Y_UNIT_TEST(VectorScoreTasksKeepRemotePlacement) {
+        TKikimrRunner kikimr(TKikimrSettings().SetNodeCount(2).SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        const auto remoteNode = runtime.GetNodeId(1);
+        const auto remoteService = MakeKqpNodeServiceID(remoteNode);
+        NActors::TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> requests(runtime, [&](const auto& ev) {
+            return ev->Sender == executer;
+        });
+
+        runtime.RunCall([&] {
+            const TString database = "/Root";
+            NKikimrConfig::TTableServiceConfig config;
+            config.MutableExecuterRetriesConfig()->SetMaxRetryNumber(1);
+            NKqpProto::TKqpPhyTx txProto;
+            txProto.AddStages();
+            auto txHolder = std::make_shared<TKqpPhyTxHolder>(nullptr, &txProto, nullptr, nullptr);
+            const IKqpGateway::TPhysicalTxData tx(txHolder, nullptr);
+            const TVector<IKqpGateway::TPhysicalTxData> transactions;
+            TKqpTasksGraph graph(database, transactions, nullptr, config.GetResourceManager(),
+                config.GetAggregationConfig(), nullptr, {}, nullptr, false);
+            graph.GetMeta().UserRequestContext = MakeIntrusive<TUserRequestContext>();
+            const NYql::NDq::TStageId stageId(0, 0);
+            graph.AddStageInfo(TStageInfo(stageId, 1, 0, TStageInfoMeta(tx)));
+            auto& task = graph.AddTask(graph.GetStageInfo(stageId));
+            task.Meta.ExpectedNodeId = remoteNode;
+            auto& input = task.Inputs.front();
+            input.Transform.ConstructInPlace().Type = "VectorSearchInputTransformer";
+            input.Meta.VectorSearchSettings = graph.GetMeta().Allocate<NKikimrTxDataShard::TKqpVectorSearchSettings>();
+            input.Meta.VectorSearchSettings->SetScoreColumnIndex(0);
+
+            NKikimrKqp::TKqpNodeResources localResources;
+            localResources.SetNodeId(executer.NodeId());
+            NWilson::TSpan span;
+            TKqpPlanner planner({
+                .TasksGraph = graph,
+                .TxId = 1,
+                .Executer = executer,
+                .Database = database,
+                .UserToken = {},
+                .Deadline = {},
+                .StatsMode = Ydb::Table::QueryStatsCollection::STATS_COLLECTION_NONE,
+                .StatsReportingSettings = {},
+                .RlPath = {},
+                .ExecuterSpan = span,
+                .ResourcesSnapshot = {localResources},
+                .ExecuterRetriesConfig = config.GetExecuterRetriesConfig(),
+                .MkqlMemoryLimit = 0,
+                .AsyncIoFactory = nullptr,
+                .AllowSinglePartitionOpt = false,
+                .FederatedQuerySetup = std::nullopt,
+                .ResourceManager_ = {},
+                .CaFactory_ = {},
+                .BlockTrackingMode = {},
+                .ArrayBufferMinFillPercentage = {},
+                .BufferPageAllocSize = {},
+                .EnableCheckpoints = false,
+                .EnableWatermarks = false,
+            });
+            UNIT_ASSERT(!planner.PlanExecution());
+            UNIT_ASSERT_VALUES_EQUAL(task.Meta.ExpectedNodeId.value(), remoteNode);
+
+            planner.Submit();
+            const auto [retrySent, retryError] = planner.SendStartKqpTasksRequest(0, remoteService);
+            UNIT_ASSERT(retrySent);
+            UNIT_ASSERT(!retryError);
+            const auto [extraRetrySent, extraRetryError] =
+                planner.SendStartKqpTasksRequest(0, MakeKqpNodeServiceID(executer.NodeId()));
+            UNIT_ASSERT(!extraRetrySent);
+            UNIT_ASSERT(!extraRetryError);
+            return true;
+        });
+
+        runtime.WaitFor("initial start and retry", [&] { return requests.size() == 2; }, TDuration::Seconds(5));
+        UNIT_ASSERT(AnyOf(requests, [&](const auto& request) {
+            return request->GetRecipientRewrite().NodeId() == remoteNode;
+        }));
+        UNIT_ASSERT(AnyOf(requests, [&](const auto& request) {
+            return request->GetRecipientRewrite().NodeId() == executer.NodeId();
+        }));
     }
 
     Y_UNIT_TEST_TWIN(NoStreamingReadinessDuringShutdown, ComputeStateFirst) {

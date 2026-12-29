@@ -186,10 +186,32 @@ bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<
     return true;
 }
 
+namespace {
+
+TString KeptKey(const TString& path, TReplication::ETargetKind kind) {
+    return TStringBuilder() << static_cast<ui32>(kind) << ':' << path;
+}
+
+}
+
+void TKeptObjects::Add(const TString& path, TReplication::ETargetKind kind, const TString& identity) {
+    auto key = KeptKey(path, kind);
+    Objects.insert(TStringBuilder() << identity << ':' << key);
+    Paths.insert(std::move(key));
+}
+
+bool TKeptObjects::Contains(const TNotReplicatedObject& entry) const {
+    if (!entry.Kind) {
+        return false;
+    }
+    const auto key = KeptKey(entry.SrcPath, *entry.Kind);
+    return entry.SrcIdentity ? Objects.contains(TStringBuilder() << entry.SrcIdentity << ':' << key) : Paths.contains(key);
+}
+
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked) {
     // Replies arrive in any order: keep the list sorted so an unchanged walk compares equal.
     Sort(walked, [](const TNotReplicatedObject& a, const TNotReplicatedObject& b) {
-        return std::tie(a.SrcPath, a.Topic, a.Reason) < std::tie(b.SrcPath, b.Topic, b.Reason);
+        return std::tie(a.SrcPath, a.Kind, a.SrcIdentity, a.Reason) < std::tie(b.SrcPath, b.Kind, b.SrcIdentity, b.Reason);
     });
     if (state.NotReplicatedObjects == walked) {
         return false;
@@ -324,7 +346,14 @@ void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TN
         auto& item = *proto.AddNotReplicatedObjects();
         item.SetSrcPath(entry.SrcPath);
         item.SetReason(entry.Reason);
-        item.SetTopic(entry.Topic);
+        if (entry.Kind == TReplication::ETargetKind::Topic) {
+            item.MutableTopicKind();
+        } else if (entry.Kind == TReplication::ETargetKind::Table) {
+            item.MutableTableKind();
+        }
+        if (entry.SrcIdentity) {
+            item.SetSrcIdentity(entry.SrcIdentity);
+        }
     }
     row.Update(NIceDb::TUpdate<Schema::SchemaSync::NotReplicated>(proto.SerializeAsString()));
 }
@@ -336,7 +365,13 @@ TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data) {
         return entries; // informational: the next walk lists them again
     }
     for (const auto& item : proto.GetNotReplicatedObjects()) {
-        entries.push_back({item.GetSrcPath(), item.GetReason(), item.GetTopic()});
+        auto& entry = entries.emplace_back(TNotReplicatedObject{item.GetSrcPath(), item.GetReason()});
+        if (item.HasTopicKind()) {
+            entry.Kind = TReplication::ETargetKind::Topic;
+        } else if (item.HasTableKind()) {
+            entry.Kind = TReplication::ETargetKind::Table;
+        }
+        entry.SrcIdentity = item.GetSrcIdentity();
     }
     return entries;
 }

@@ -1454,8 +1454,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         auto step = MakeIntrusive<TMediatorTimecastSharedEntry>();
         step->Set(initialStep);
         auto entry = MakeIntrusive<TMediatorTimecastEntry>(step, step);
-        runtime.Send(new IEventHandle(shardActor, sender,
-            new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, entry)));
+        runtime.Send(IEventHandle::Create(shardActor, sender,
+            NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTabletResult>(tabletId, entry)));
 
         const auto runTx = [&](TReplicationSetupTx::TCallback callback) {
             bool done = false;
@@ -2489,8 +2489,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         blocked.Stop();
         blocked.clear();
 
-        runtime.Send(new IEventHandle(advanceSender, requester,
-            new NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult(tableId.PathId, 42, true),
+        runtime.Send(IEventHandle::Create(advanceSender, requester,
+            NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult>(tableId.PathId, 42, true),
             0, advanceCookie));
 
         auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(requester);
@@ -2522,8 +2522,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 42\n");
 
         const auto nextValSender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
-            new NSequenceProxy::TEvSequenceProxy::TEvNextVal("/Root", "/Root/table-1/seq")));
+        runtime.Send(IEventHandle::Create(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
+            NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextVal>("/Root", "/Root/table-1/seq")));
 
         auto nextVal = runtime.GrabEdgeEventRethrow<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(nextValSender);
         UNIT_ASSERT_VALUES_EQUAL(nextVal->Get()->Status, Ydb::StatusIds::SUCCESS);

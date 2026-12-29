@@ -1436,6 +1436,20 @@
             "uri": "file://test.test_simple_pg-date_trunc-default.txt-Results_/extracted"
         }
     ],
+    "test.test[spark_catalog-functions--Debug]": [
+        {
+            "checksum": "9901550688b46277c3e8661294a644ae",
+            "size": 15567,
+            "uri": "https://{canondata_backend}/1784117/41f28c312601f2efc807f53217949acc3ee8ba3d/resource.tar.gz#test.test_spark_catalog-functions--Debug_/opt.yql"
+        }
+    ],
+    "test.test[spark_catalog-functions--Results]": [
+        {
+            "checksum": "b721218c5dd42729da73c5178a83075c",
+            "size": 4144,
+            "uri": "https://{canondata_backend}/1784117/41f28c312601f2efc807f53217949acc3ee8ba3d/resource.tar.gz#test.test_spark_catalog-functions--Results_/results.txt"
+        }
+    ],
     "test.test[subselect-arg_cond_op_rhs-default.txt-Debug]": [
         {
             "checksum": "95f27ba77ab30836b9c533c7d131dfce",

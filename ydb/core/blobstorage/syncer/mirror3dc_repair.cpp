@@ -21,10 +21,15 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
     const TActorId NotifyId;
     static constexpr TDuration RestorePartTimeout = TDuration::Seconds(30);
     static constexpr ui32 MaxBlocksInFlight = 16;
+    static constexpr ui32 MaxGCInFlight = 16;
     std::optional<ui64> SkipBlocks;
     std::optional<std::tuple<ui64, ui8>> SkipBarriers;
     std::optional<TLogoBlobID> SkipBlobs;
     std::map<std::tuple<ui64, ui8>, TBarrier> Barriers;
+    std::map<std::tuple<ui64, ui8>, TVector<TLogoBlobID>> PageKeeps;
+    ui32 GCInFlight = 0;
+    bool ScanFinished = false;
+    bool RequirePromotionQuorum = false;
     std::deque<TBlock> Blocks;
     ui32 BlocksInFlight = 0;
     std::deque<TBlob> Blobs;
@@ -64,7 +69,8 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
             return Finish(result.Status);
         }
         if (result.Blocks.empty() && result.Barriers.empty() && result.Blobs.empty()) {
-            return Finish(NKikimrProto::OK);
+            ScanFinished = true;
+            return RepairBarriers();
         }
         if (!result.Blocks.empty()) {
             SkipBlocks = result.Blocks.back().TabletId;
@@ -109,20 +115,87 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
         RepairBlocks();
     }
 
+    static bool HasBarrier(const TBarrier::TValue& value) {
+        return value.RecordGeneration || value.PerGenerationCounter || value.CollectGeneration || value.CollectStep;
+    }
+
+    void SendGC(const TBarrier& barrier, bool hard, std::unique_ptr<TVector<TLogoBlobID>> keep = {}) {
+        const auto& value = hard ? barrier.Hard : barrier.Soft;
+        const bool collect = !keep;
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(barrier.TabletId,
+            value.RecordGeneration, value.PerGenerationCounter, barrier.Channel, collect,
+            collect ? value.CollectGeneration : 0, collect ? value.CollectStep : 0, keep.release(), nullptr,
+            TActivationContext::Now() + TDuration::Seconds(30), false, TWriteSource::SyncerMergeGC, hard,
+            /*ignoreBlock=*/true);
+        request->ForceGroupGeneration = Info->GroupGeneration;
+        request->RequirePromotionQuorum = RequirePromotionQuorum;
+        ++GCInFlight;
+        SendToBSProxy(SelfId(), Info->GroupID, request.release());
+    }
+
+    // Assimilate returns barriers before blobs. Drain the live Keep flags one page at a time
+    // so the last page can still protect a blob covered by a barrier from the first page.
+    void RepairKeeps() {
+        while (!PageKeeps.empty() && GCInFlight < MaxGCInFlight) {
+            auto it = PageKeeps.begin();
+            auto& ids = it->second;
+            auto first = ids.end() - Min<size_t>(ids.size(), MaxCollectGarbageFlagsPerMessage);
+            SendGC(Barriers.at(it->first), false, std::make_unique<TVector<TLogoBlobID>>(first, ids.end()));
+            ids.erase(first, ids.end());
+            if (ids.empty()) {
+                PageKeeps.erase(it);
+            }
+        }
+        if (!GCInFlight) {
+            ReadPage();
+        }
+    }
+
+    // A snapshot copies the old ingress unchanged. Reissue only barriers exported by
+    // Assimilate, preserving the original command key, to acquire the new voters' bits.
+    void RepairBarriers() {
+        while (!Barriers.empty() && GCInFlight + 2 <= MaxGCInFlight) {
+            const auto& barrier = Barriers.begin()->second;
+            if (HasBarrier(barrier.Soft)) {
+                SendGC(barrier, false);
+            }
+            if (HasBarrier(barrier.Hard)) {
+                SendGC(barrier, true);
+            }
+            Barriers.erase(Barriers.begin());
+        }
+        if (!GCInFlight) {
+            Finish(NKikimrProto::OK);
+        }
+    }
+
+    void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr& ev) {
+        if (ev->Get()->Status != NKikimrProto::OK) {
+            return Finish(ev->Get()->Status);
+        }
+        --GCInFlight;
+        if (ScanFinished) {
+            RepairBarriers();
+        } else {
+            RepairKeeps();
+        }
+    }
+
     void RepairNext() {
         ui32 subgroupSize = Info->Type.BlobSubgroupSize();
         while (!Blobs.empty()) {
             const TBlob& blob = Blobs.front();
+            bool repairKeep = false;
             if (auto it = Barriers.find({blob.Id.TabletID(), blob.Id.Channel()}); it != Barriers.end()) {
                 const TBarrier& barrier = it->second;
                 std::pair<ui32, ui32> blobPosition(blob.Id.Generation(), blob.Id.Step());
                 auto coversBlob = [&blobPosition](const TBarrier::TValue& value) {
-                    bool hasBarrier = value.RecordGeneration || value.PerGenerationCounter || value.CollectGeneration || value.CollectStep;
                     std::pair<ui32, ui32> collectPosition(value.CollectGeneration, value.CollectStep);
-                    return hasBarrier && blobPosition <= collectPosition;
+                    return HasBarrier(value) && blobPosition <= collectPosition;
                 };
-                bool keep = blob.Keep && !blob.DoNotKeep;
-                if (coversBlob(barrier.Hard) || (!keep && coversBlob(barrier.Soft))) {
+                const bool underSoft = coversBlob(barrier.Soft);
+                repairKeep = underSoft && blob.Keep && !blob.DoNotKeep;
+                if (coversBlob(barrier.Hard) || (underSoft && !repairKeep)) {
                     Blobs.pop_front();
                     continue;
                 }
@@ -148,9 +221,12 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     return;
                 }
             }
+            if (repairKeep) {
+                PageKeeps[{blob.Id.TabletID(), blob.Id.Channel()}].push_back(blob.Id);
+            }
             Blobs.pop_front();
         }
-        ReadPage();
+        RepairKeeps();
     }
 
     void RestorePart(const TBlob& blob) {
@@ -198,6 +274,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
     STRICT_STFUNC(StateWork,
         hFunc(TEvBlobStorage::TEvAssimilateResult, Handle)
         hFunc(TEvBlobStorage::TEvBlockResult, Handle)
+        hFunc(TEvBlobStorage::TEvCollectGarbageResult, Handle)
         hFunc(TEvVRestorePartResult, Handle)
         hFunc(TEvents::TEvUndelivered, Handle)
         hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
@@ -220,6 +297,7 @@ public:
         if (!IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
             return Finish(NKikimrProto::ERROR);
         }
+        RequirePromotionQuorum = RecoveringComplete({state.State, state.FailRealmStates}).has_value();
         Become(&TThis::StateWork);
         ReadPage();
     }

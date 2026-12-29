@@ -84,6 +84,7 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         }
         UploadObject(bucket, "events/hour=1/ignored.txt", TEST_CONTENT, s3Client);
         UploadObject(bucket, "sparse/hour=2/first.json", R"json({"key": "2", "value": "trololo"})json", s3Client);
+        UploadObject(bucket, "sparse/hour=2/second.json", R"json({"key": "2", "value": "trololo"})json", s3Client);
 
         NKikimrConfig::TAppConfig appConfig;
         auto* queryServiceConfig = appConfig.MutableQueryServiceConfig();
@@ -91,6 +92,7 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         auto* s3Config = queryServiceConfig->MutableS3();
         s3Config->SetMaxFilesPerQuery(3);
         s3Config->SetMaxDirectoriesAndFilesPerQuery(3);
+        s3Config->SetMaxDiscoveryFilesPerQuery(3);
         auto kikimr = NTestUtils::MakeKikimrRunner(appConfig);
 
         auto tableClient = kikimr->GetTableClient();
@@ -106,31 +108,33 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
 
         auto queryClient = kikimr->GetQueryClient();
-        const auto makeQuery = [](const char* path, int lastHour, const char* select) -> TString {
+        const auto makeQuery = [](const char* path, int projectedHours, const char* columns, const TString& filter,
+                                   const char* suffix) -> TString {
             return fmt::format(R"sql(
                 PRAGMA s3.UseRuntimeListing = "true";
                 $projection = @@{{
                     "projection.enabled": "true",
                     "projection.hour.type": "integer",
                     "projection.hour.min": "1",
-                    "projection.hour.max": "4",
+                    "projection.hour.max": "{projected_hours}",
                     "storage.location.template": "hour=${{hour}}"
                 }}@@;
-                $events = (
-                    SELECT hour, key, value FROM projected_s3.`{path}` WITH (
-                        FORMAT = json_each_row,
-                        FILE_PATTERN = "/*.json",
-                        SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
-                        PARTITIONED_BY = (hour),
-                        projection = $projection
-                    )
-                    WHERE hour <= {last_hour} AND value = "trololo"
-                );
-                {select}
-            )sql", "path"_a = path, "last_hour"_a = lastHour, "select"_a = select);
+                SELECT {columns} FROM projected_s3.`{path}` WITH (
+                    FORMAT = json_each_row,
+                    FILE_PATTERN = "/*.json",
+                    SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
+                    PARTITIONED_BY = (hour),
+                    projection = $projection
+                )
+                {filter}
+                {suffix};
+            )sql", "path"_a = path, "projected_hours"_a = projectedHours, "columns"_a = columns, "filter"_a = filter, "suffix"_a = suffix);
+        };
+        const auto makeFilter = [](int lastHour) -> TString {
+            return fmt::format(R"sql(WHERE hour <= {} AND value = "trololo")sql", lastHour);
         };
         const auto explain = [&](int lastHour) {
-            const auto sql = makeQuery("events/", lastHour, "SELECT value FROM $events LIMIT 1;");
+            const auto sql = makeQuery("events/", 4, "value", makeFilter(lastHour), "LIMIT 1");
             return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain))
                 .GetValueSync();
         };
@@ -147,7 +151,7 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT(twoPartitions.GetStats()->GetPlan());
 
         const auto checkRead = [&](const char* path, int lastHour, const TVector<i32>& expectedHours) {
-            const auto sql = makeQuery(path, lastHour, "SELECT hour, key FROM $events ORDER BY hour, key;");
+            const auto sql = makeQuery(path, 4, "hour, key", makeFilter(lastHour), "ORDER BY hour, key");
             const auto result = queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
@@ -161,8 +165,21 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         };
 
         checkRead("events/", 2, { 1, 1, 2, 2 });
-        // Four prefixes exceed the limit. Discovery drops three empty prefixes and keeps the one file.
-        checkRead("sparse/", 4, { 2 });
+        // Four prefixes exceed the limit, but the only occupied partition fits in the shared discovery budget.
+        checkRead("sparse/", 4, { 2, 2 });
+
+        // A pushed-down LIMIT creates one range even with a stage limit of 42.
+        const auto limitedQuery = TString(R"sql(PRAGMA ydb.MaxTasksPerStage = "42";)sql") + makeQuery("events/", 2, "*", {}, "LIMIT 1");
+        const auto limited =
+            queryClient.ExecuteQuery(limitedQuery, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().StatsMode(EStatsMode::Full))
+                .GetValueSync();
+        UNIT_ASSERT_C(limited.IsSuccess(), limited.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(limited.GetResultSet(0).RowsCount(), 1);
+        UNIT_ASSERT(limited.GetStats());
+        UNIT_ASSERT(limited.GetStats()->GetPlan());
+        NJson::TJsonValue plan;
+        UNIT_ASSERT(NJson::ReadJsonTree(*limited.GetStats()->GetPlan(), &plan));
+        UNIT_ASSERT_C(FindPlanNodeByKv(plan, "RowsLimitHint", "1").IsDefined(), *limited.GetStats()->GetPlan());
     }
 
     Y_UNIT_TEST(S3Sink) {

@@ -1708,9 +1708,9 @@ public:
         const TReadSpec::TPtr& readSpec, const TActorId& computeActorId, const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy,
         const TS3ReadActorFactoryConfig& readActorFactoryCfg, ::NMonitoring::TDynamicCounterPtr counters,
         ::NMonitoring::TDynamicCounterPtr taskCounters, ui64 fileSizeLimit, ui64 readLimit, std::optional<ui64> rowsLimitHint,
-        IMemoryQuotaManager::TPtr memoryQuotaManager, bool useRuntimeListing, TActorId fileQueueActor, ui64 fileQueueBatchSizeLimit,
-        ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta, bool asyncDecoding, bool asyncDecompressing,
-        bool allowLocalFiles, IDqSchedulableWorkFactoryPtr workFactory, ::NMonitoring::TDynamicCounterPtr cpuCounters)
+        IMemoryQuotaManager::TPtr memoryQuotaManager, bool useRuntimeListing, TActorId fileQueueActor, bool ownsFileQueue,
+        ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta, bool asyncDecoding,
+        bool asyncDecompressing, bool allowLocalFiles, IDqSchedulableWorkFactoryPtr workFactory, ::NMonitoring::TDynamicCounterPtr cpuCounters)
         : TSourceErrorHandler(inputIndex)
         , ReadActorFactoryCfg(readActorFactoryCfg)
         , Gateway(std::move(gateway))
@@ -1735,6 +1735,7 @@ public:
         , ReadLimit(readLimit)
         , MemoryQuotaManager(memoryQuotaManager)
         , UseRuntimeListing(useRuntimeListing)
+        , OwnsFileQueue(ownsFileQueue)
         , FileQueueBatchSizeLimit(fileQueueBatchSizeLimit)
         , FileQueueBatchObjectCountLimit(fileQueueBatchObjectCountLimit)
         , FileQueueConsumersCountDelta(fileQueueConsumersCountDelta)
@@ -2072,8 +2073,7 @@ private:
             }
             LOG_T("TS3StreamReadActor", "PassAway FileQueue HasPendingEvents=" << FileQueueEvents.HasPendingEvents());
             FileQueueEvents.Unsubscribe();
-            if (!UseRuntimeListing && FileQueueActor) {
-                // The local file queue is our child: it does not die with us on its own.
+            if (OwnsFileQueue && FileQueueActor) {
                 Send(FileQueueActor, new TEvents::TEvPoison());
             }
 
@@ -2346,6 +2346,7 @@ private:
     bool Bootstrapped = false;
     IMemoryQuotaManager::TPtr MemoryQuotaManager;
     bool UseRuntimeListing;
+    const bool OwnsFileQueue;
     ui64 FileQueueBatchSizeLimit;
     ui64 FileQueueBatchObjectCountLimit;
     ui64 FileQueueConsumersCountDelta;
@@ -2582,6 +2583,11 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateS3ReadActor(cons
         fileQueueConsumersCountDelta = readRanges.size() - 1;
     }
 
+    // KQP can assign several ranges to one reader. A reader assigned every range owns the queue.
+    const auto queueConsumers = settings.find("fileQueueConsumersCount");
+    const bool ownsFileQueue =
+        !params.GetUseRuntimeListing() || (queueConsumers != settings.end() && FromString<ui64>(queueConsumers->second) == readRanges.size());
+
     if (params.HasFormat() && params.HasRowType()) {
         const auto pb = std::make_unique<TProgramBuilder>(typeEnv, functionRegistry);
         const TStringBuf outputTypeYson(params.GetRowType());
@@ -2716,8 +2722,8 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateS3ReadActor(cons
         const auto actor = new TS3StreamReadActor(inputIndex, statsLevel, txId, std::move(gateway), holderFactory, std::move(alloc),
             params.GetUrl(), credentials, pathPattern, pathPatternVariant, std::move(paths), addPathIndex, readSpec, computeActorId, retryPolicy,
             cfg, counters, taskCounters, fileSizeLimit, sizeLimit, rowsLimitHint, memoryQuotaManager, params.GetUseRuntimeListing(),
-            fileQueueActor, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit, fileQueueConsumersCountDelta, params.GetAsyncDecoding(),
-            params.GetAsyncDecompressing(), allowLocalFiles, std::move(workFactory), std::move(cpuCounters));
+            fileQueueActor, ownsFileQueue, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit, fileQueueConsumersCountDelta,
+            params.GetAsyncDecoding(), params.GetAsyncDecompressing(), allowLocalFiles, std::move(workFactory), std::move(cpuCounters));
 
         return { actor, actor };
     }
@@ -2729,8 +2735,8 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateS3ReadActor(cons
 
     return CreateRawReadActor(inputIndex, statsLevel, txId, std::move(gateway), holderFactory, std::move(alloc), params.GetUrl(), credentials,
         pathPattern, pathPatternVariant, std::move(paths), addPathIndex, computeActorId, sizeLimit, retryPolicy, cfg, counters, taskCounters,
-        fileSizeLimit, rowsLimitHint, params.GetUseRuntimeListing(), fileQueueActor, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit,
-        fileQueueConsumersCountDelta, allowLocalFiles);
+        fileSizeLimit, rowsLimitHint, params.GetUseRuntimeListing(), fileQueueActor, ownsFileQueue, fileQueueBatchSizeLimit,
+        fileQueueBatchObjectCountLimit, fileQueueConsumersCountDelta, allowLocalFiles);
 }
 
 }   // namespace NYql::NDq

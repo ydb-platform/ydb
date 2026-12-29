@@ -207,7 +207,6 @@ public:
             } else {
                 object.SetSize(paths[i].Size);
                 Objects.emplace_back(std::move(object));
-                ObjectsTotalSize += paths[i].Size;
             }
         }
     }
@@ -242,7 +241,7 @@ public:
                 hFunc(TEvPrivatePrivate::TEvNextListingChunkReceived, HandleNextListingChunkReceived);
                 cFunc(TEvPrivatePrivate::EvRoundRobinStageTimeout, HandleRoundRobinStageTimeout);
                 hFunc(TEvPrivatePrivate::TEvTransitToErrorState, HandleTransitToErrorState);
-                cFunc(NActors::TEvents::TSystem::Poison, HandlePoison);
+                hFunc(NActors::TEvents::TEvPoison, HandlePoison);
                 default:
                     MaybeIssues = TIssues{ TIssue{ TStringBuilder() << "An event with unknown type has been received: '" << etype << "'" } };
                     TransitToErrorState();
@@ -259,7 +258,7 @@ public:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        if (HasEnoughToSend()) {
+        if (!Objects.empty()) {
             LOG_D("TS3FileQueueActor", "HandleGetNextBatch sending right away");
             TrySendObjects(ev->Sender, ev->Get()->Record.GetTransportMeta());
             TryPreFetch();
@@ -323,7 +322,6 @@ public:
             objectPath.SetSize(bytesUsed);
             objectPath.SetPathIndex(CurrentDirectoryPathIndex);
             Objects.emplace_back(std::move(objectPath));
-            ObjectsTotalSize += bytesUsed;
         }
         return true;
     }
@@ -359,7 +357,7 @@ public:
                 hFunc(TEvS3Provider::TEvAck, HandleAck);
                 hFunc(TEvS3Provider::TEvGetNextBatch, HandleGetNextBatchForEmptyState);
                 cFunc(TEvPrivatePrivate::EvRoundRobinStageTimeout, HandleRoundRobinStageTimeout);
-                cFunc(NActors::TEvents::TSystem::Poison, HandlePoison);
+                hFunc(NActors::TEvents::TEvPoison, HandlePoison);
                 default:
                     MaybeIssues = TIssues{ TIssue{ TStringBuilder() << "An event with unknown type has been received: '" << etype << "'" } };
                     TransitToErrorState();
@@ -392,7 +390,7 @@ public:
                 hFunc(TEvS3Provider::TEvAck, HandleAck);
                 hFunc(TEvS3Provider::TEvGetNextBatch, HandleGetNextBatchForErrorState);
                 cFunc(TEvPrivatePrivate::EvRoundRobinStageTimeout, HandleRoundRobinStageTimeout);
-                cFunc(NActors::TEvents::TSystem::Poison, HandlePoison);
+                hFunc(NActors::TEvents::TEvPoison, HandlePoison);
                 default:
                     MaybeIssues = TIssues{ TIssue{ TStringBuilder() << "An event with unknown type has been received: '" << etype << "'" } };
                     break;
@@ -566,7 +564,13 @@ public:
         }
     }
 
-    void HandlePoison() {
+    void HandlePoison(NActors::TEvents::TEvPoison::TPtr& ev) {
+        if (ev->Sender != SelfId()) {
+            LOG_I("TS3FileQueueActor", "HandlePoison: owner passed away, shutting down");
+            PassAway();
+            return;
+        }
+
         // PoisonTimeout is a safety net for the case where some read actors are never
         // bootstrapped (e.g. node failure during query startup).  Once we know that all
         // consumers are alive, we can safely ignore the timeout and let the normal
@@ -577,11 +581,7 @@ public:
             LOG_D("TS3FileQueueActor", "HandlePoison: consumers are active, ignoring PoisonTimeout");
             return;
         }
-        if (UseRuntimeListing) {
-            LOG_I("TS3FileQueueActor", "HandlePoison: no consumer messages received, shutting down");
-        } else {
-            LOG_I("TS3FileQueueActor", "HandlePoison: owner passed away, shutting down");
-        }
+        LOG_I("TS3FileQueueActor", "HandlePoison: not all consumers connected, shutting down");
         AnswerPendingRequests();
         PassAway();
     }
@@ -613,7 +613,6 @@ private:
                 Objects.pop_back();
                 totalSize += result.back().GetSize();
             } while (Objects.size() > 0 && result.size() < BatchObjectCountLimit && totalSize < BatchSizeLimit);
-            ObjectsTotalSize -= totalSize;
         }
 
         LOG_T("TS3FileQueueActor", "SendObjects Sending " << result.size() << " objects to consumer with id " << consumer);
@@ -633,10 +632,6 @@ private:
                 Send(SelfId(), new TEvPrivatePrivate::TEvRoundRobinStageTimeout());
             }
         }
-    }
-
-    bool HasEnoughToSend() {
-        return Objects.size() >= BatchObjectCountLimit || ObjectsTotalSize >= BatchSizeLimit;
     }
 
     bool CanSendToConsumer(const NActors::TActorId& consumer) {
@@ -714,7 +709,7 @@ private:
             bool isEmpty = true;
             handledRequest = false;
             for (auto& [consumer, requests] : PendingRequests) {
-                if (!CanSendToConsumer(consumer) || (earlyStop && !HasEnoughToSend())) {
+                if (!CanSendToConsumer(consumer) || (earlyStop && Objects.empty())) {
                     if (!requests.empty()) {
                         isEmpty = false;
                     }
@@ -777,7 +772,6 @@ private:
     ui64 ConsumersCount;
     ui64 BatchSizeLimit;
     ui64 BatchObjectCountLimit;
-    ui64 ObjectsTotalSize = 0;
     THashMap<NActors::TActorId, ui64> FinishingConsumerToLastSeqNo;
     THashSet<NActors::TActorId> FinishedConsumers;
     bool RoundRobinStageFinished = false;

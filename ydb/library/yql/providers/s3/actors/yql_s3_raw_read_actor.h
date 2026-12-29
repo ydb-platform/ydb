@@ -17,7 +17,7 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateRawRead
     const NActors::TActorId& computeActorId, ui64 sizeLimit, const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy,
     const TS3ReadActorFactoryConfig& readActorFactoryCfg, ::NMonitoring::TDynamicCounterPtr counters,
     ::NMonitoring::TDynamicCounterPtr taskCounters, ui64 fileSizeLimit, std::optional<ui64> rowsLimitHint, bool useRuntimeListing,
-    NActors::TActorId fileQueueActor, ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta,
-    bool allowLocalFiles);
+    NActors::TActorId fileQueueActor, bool ownsFileQueue, ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit,
+    ui64 fileQueueConsumersCountDelta, bool allowLocalFiles);
 
 }   // namespace NYql::NDq

@@ -18,6 +18,8 @@
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/utils/url_builder.h>
 
+#include <atomic>
+
 namespace NYql {
 
 namespace {
@@ -588,13 +590,30 @@ private:
         }
         const TString effectiveFilePattern = filePattern ? filePattern : "*";
 
-        auto resultSetLimitPerPath =
+        const auto resultSetLimit =
             std::max(State_->Configuration->MaxDiscoveryFilesPerQuery, State_->Configuration->MaxDirectoriesAndFilesPerQuery);
-        if (!s3ParseSettings.Paths().Empty()) {
-            resultSetLimitPerPath /= s3ParseSettings.Paths().Size();
-        }
-        resultSetLimitPerPath = std::min(resultSetLimitPerPath, State_->Configuration->MaxDiscoveryFilesPerDirectory.Get().GetOrElse(
-                                                                    State_->Configuration->MaxListingResultSizePerPhysicalPartition));
+        const auto resultSetLimitPerPath = std::min(resultSetLimit, State_->Configuration->MaxDiscoveryFilesPerDirectory.Get().GetOrElse(
+                                                                        State_->Configuration->MaxListingResultSizePerPhysicalPartition));
+        // Prefixes may be empty or have uneven numbers of files. Share the discovery budget across their results.
+        auto listedPathCount = std::make_shared<std::atomic<ui64>>(0);
+        const auto accountListedPaths = [listedPathCount, resultSetLimit](
+                                            const NThreading::TFuture<NS3Lister::TListResult>& future) -> NS3Lister::TListResult {
+            const auto& result = future.GetValue();
+            if (const auto* entries = std::get_if<NS3Lister::TListEntries>(&result); entries && !entries->Empty()) {
+                const auto total = listedPathCount->fetch_add(entries->Size(), std::memory_order_relaxed) + entries->Size();
+                if (total > resultSetLimit) {
+                    return NS3Lister::TListError{ NS3Lister::EListError::LIMIT_EXCEEDED,
+                        TIssues{ TIssue(TStringBuilder() << "The number of S3 listing entries exceeds the limit of " << resultSetLimit
+                                                         << ". Found at least " << total << " entries") },
+                        entries->ListedObjectSize };
+                }
+            }
+            return result;
+        };
+        const TS3ListingOptions options{ .IsPartitionedDataset = false,
+            .IsConcurrentListing =
+                State_->Configuration->UseConcurrentDirectoryLister.Get().GetOrElse(State_->Configuration->AllowConcurrentListings),
+            .MaxResultSet = resultSetLimitPerPath };
 
         for (auto path : s3ParseSettings.Paths()) {
             NS3Details::TPathList directories;
@@ -609,11 +628,7 @@ private:
                     .PatternType = NS3Lister::ES3PatternType::Wildcard,
                     .Prefix = dir.Path } };
 
-                auto future = ListingStrategy_->List(req.S3Request,
-                    TS3ListingOptions{ .IsPartitionedDataset = false,
-                        .IsConcurrentListing =
-                            State_->Configuration->UseConcurrentDirectoryLister.Get().GetOrElse(State_->Configuration->AllowConcurrentListings),
-                        .MaxResultSet = resultSetLimitPerPath });
+                auto future = ListingStrategy_->List(req.S3Request, options).Apply(accountListedPaths);
 
                 RequestsByNode_[source.Raw()].push_back(req);
                 PendingRequests_[req] = future;

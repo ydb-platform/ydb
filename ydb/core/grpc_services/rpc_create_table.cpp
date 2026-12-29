@@ -32,8 +32,15 @@ using namespace Ydb::Table;
 using TEvCreateTableRequest = TGrpcRequestOperationCall<Ydb::Table::CreateTableRequest,
     Ydb::Table::CreateTableResponse>;
 
-class TCreateTableRPC : public TRpcTableSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest> {
-    using TBase = TRpcTableSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest>;
+template <bool WithExpressions>
+class TCreateTableRPC : public TTableRpcBase<WithExpressions, TCreateTableRPC<WithExpressions>, TEvCreateTableRequest> {
+    using TBase = TTableRpcBase<WithExpressions, TCreateTableRPC, TEvCreateTableRequest>;
+    using TBase::Become;
+    using TBase::CreateProposeTransaction;
+    using TBase::GetProtoRequest;
+    using TBase::Reply;
+    using TBase::Request_;
+    using TBase::WakeupTagGetConfig;
 
 public:
     TCreateTableRPC(IRequestOpCtx* msg)
@@ -432,7 +439,10 @@ private:
 
         tableDesc->SetName(name);
 
-        if (!FillColumnsForExpressionValidation(*tableDesc, req->columns(), code, error)) {
+        const bool filled = WithExpressions
+            ? FillColumnsForExpressionValidation(*tableDesc, req->columns(), code, error)
+            : FillColumnDescription(*tableDesc, req->columns(), code, error);
+        if (!filled) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -515,20 +525,28 @@ private:
             );
         }
 
-        ProposeTableTransaction(std::move(proposeRequest), ctx);
+        if constexpr (WithExpressions) {
+            this->PrepareTableExpressions(std::move(proposeRequest), ctx);
+        } else {
+            ctx.Send(MakeTxProxyID(), proposeRequest.release());
+        }
     }
 
 private:
     TTableProfiles Profiles;
 };
 
-void DoCreateTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
-    f.RegisterActor(new TCreateTableRPC(p.release()));
-}
-
 template<>
 IActor* TEvCreateTableRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {
-    return new TCreateTableRPC(msg);
+    const auto* req = GetProtoRequest(msg);
+    if (req->store_type() != Ydb::Table::StoreType::STORE_TYPE_COLUMN && HasColumnExpressions(req->columns())) {
+        return new TCreateTableRPC<true>(msg);
+    }
+    return new TCreateTableRPC<false>(msg);
+}
+
+void DoCreateTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
+    f.RegisterActor(TEvCreateTableRequest::CreateRpcActor(p.release()));
 }
 
 } // namespace NGRpcService

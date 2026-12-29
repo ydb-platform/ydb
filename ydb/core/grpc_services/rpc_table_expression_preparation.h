@@ -2,6 +2,8 @@
 
 #include "rpc_scheme_base.h"
 
+#include <type_traits>
+
 namespace NKikimr::NGRpcService {
 
 struct TEvTableExpressionsPrepared : TEventLocal<TEvTableExpressionsPrepared, EventSpaceBegin(TEvents::ES_PRIVATE)> {
@@ -17,14 +19,12 @@ struct TEvTableExpressionsPrepared : TEventLocal<TEvTableExpressionsPrepared, Ev
     {}
 };
 
-bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal);
-
 IActor* CreateTableExpressionPreparation(const TActorId& replyTo,
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, TString tablePath,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline);
 
 template <typename TDerived, typename TRequest>
-class TRpcTableSchemeRequestActor : public TRpcSchemeRequestActor<TDerived, TRequest> {
+class TRpcTableWithExpressionsActor : public TRpcSchemeRequestActor<TDerived, TRequest> {
     using TBase = TRpcSchemeRequestActor<TDerived, TRequest>;
 
 protected:
@@ -40,14 +40,9 @@ protected:
         }
     }
 
-    void ProposeTableTransaction(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
+    void PrepareTableExpressions(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
         const TActorContext& ctx, TString tablePath = {})
     {
-        if (!TableProposalHasExpressions(*proposal)) {
-            ctx.Send(MakeTxProxyID(), proposal.release());
-            return;
-        }
-
         // Expression validation has its own server cap. Earlier client deadlines still apply.
         ValidationDeadline = Min(ValidationDeadline, ctx.Now() + MaxValidationDuration);
         Preparation = ctx.Register(CreateTableExpressionPreparation(this->SelfId(), std::move(proposal),
@@ -88,5 +83,11 @@ private:
     TActorId Preparation;
     TInstant ValidationDeadline = TInstant::Max();
 };
+
+// The operation timeout starts before table profiles arrive. Select the base
+// before Bootstrap so only RPCs with expressions track a validation deadline.
+template <bool WithExpressions, typename TDerived, typename TRequest>
+using TTableRpcBase = std::conditional_t<WithExpressions,
+    TRpcTableWithExpressionsActor<TDerived, TRequest>, TRpcSchemeRequestActor<TDerived, TRequest>>;
 
 } // namespace NKikimr::NGRpcService

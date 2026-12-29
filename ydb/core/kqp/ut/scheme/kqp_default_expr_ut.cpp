@@ -5569,6 +5569,12 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.front().ApplyIfSize(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(proposals.front().GetAlterTable().GetColumns(0).GetName(), "other");
         UNIT_ASSERT(fixture.ColumnDesc("/Root/RpcGenerated", "v").HasDefaultFromExpression());
+
+        auto attributes = MakeRpcAlterTable("RpcGenerated");
+        (*attributes.mutable_alter_attributes())["label"] = "value";
+        RunOrdinaryTableRpc<TAlterTableRpc>(runtime, std::move(attributes));
+        const auto described = DescribeThroughTableRpc(runtime, "RpcGenerated");
+        UNIT_ASSERT_VALUES_EQUAL(described.attributes().at("label"), "value");
     }
 
     Y_UNIT_TEST(CreateExpressionColumnRpc) {
@@ -5818,14 +5824,6 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposal.GetCreateIndexedTable().IndexDescriptionSize(), 1u);
         const auto& schema = proposal.GetCreateIndexedTable().GetTableDescription();
         UNIT_ASSERT_VALUES_EQUAL(FindSchemeColumn(schema.GetColumns(), "g").GetDefaultFromExpression().GetDependencyColumnNames(0), "v");
-
-        TEvTxUserProxy::TEvProposeTransaction unrelated;
-        auto& scheme = *unrelated.Record.MutableTransaction()->MutableModifyScheme();
-        scheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterUserAttributes);
-        *scheme.MutableAlterTable() = schema;
-        const auto original = unrelated.Record.SerializeAsString();
-        UNIT_ASSERT(!NGRpcService::TableProposalHasExpressions(unrelated));
-        UNIT_ASSERT_VALUES_EQUAL(unrelated.Record.SerializeAsString(), original);
 
         fixture.Exec("INSERT INTO RpcIndexed (k) VALUES (1ul);");
         fixture.Check("SELECT k, v, g FROM RpcIndexed WHERE v = 42ul;", "[[1u;[42u];[43u]]]");
@@ -6354,6 +6352,64 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         CheckRpcStatus(operation, StatusIds::SUCCESS);
         UNIT_ASSERT(validation.Requests.empty());
         CheckCreateExpressionDependencies(proposals, {});
+    }
+
+    template <class TRpc>
+    void CheckTableRpcDeadline(NActors::TTestActorRuntime& runtime, typename TRpc::TRequest request, bool withExpressions) {
+        using TCallback = NRpcService::TPromiseWrapper<typename TRpc::TResponse>;
+        using TLocalContext = NRpcService::TLocalRpcCtx<TRpc, TCallback>;
+        struct TContext final : TLocalContext {
+            TContext(typename TRpc::TRequest&& request, TCallback callback, TInstant deadline, size_t& reads)
+                : TLocalContext(std::move(request), std::move(callback),
+                    typename TLocalContext::TSettings{.DatabaseName = "/Root", .Deadline = deadline})
+                , Reads(reads)
+            {}
+
+            TInstant GetDeadline() const override {
+                ++Reads;
+                return TLocalContext::GetDeadline();
+            }
+
+            size_t& Reads;
+        };
+
+        size_t reads = 0;
+        TVector<ui64> deadlines;
+        auto observer = runtime.AddObserver<TValidationRequest>([&](const auto& ev) {
+            deadlines.push_back(ev->Get()->Record.GetDeadlineMicros());
+        });
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
+        auto promise = NThreading::NewPromise<typename TRpc::TResponse>();
+        request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(30);
+        NRpcService::SetRequestSyncOperationMode(request);
+        runtime.Register(TRpc::CreateRpcActor(new TContext(std::move(request), TCallback(promise), deadline, reads)));
+        CheckRpcStatus(runtime.WaitFuture(promise.GetFuture(), TableRpcWait).operation(), StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(reads, withExpressions ? 1u : 0u);
+        UNIT_ASSERT_VALUES_EQUAL(deadlines.size(), withExpressions ? 1u : 0u);
+        if (withExpressions) {
+            UNIT_ASSERT_VALUES_EQUAL(deadlines.front(), deadline.MicroSeconds());
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TableRpcReadsDeadlineOnlyForExpressions, Alter, WithExpressions) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        if (Alter) {
+            fixture.Exec("CREATE TABLE RpcDeadline (k Uint64 NOT NULL, PRIMARY KEY (k));");
+            auto alter = MakeRpcAlterTable("RpcDeadline");
+            if (WithExpressions) {
+                SetRpcGenerated(*alter.add_add_columns(), "v", "k + 1ul");
+            } else {
+                SetOptionalUint64Column(*alter.add_add_columns(), "v");
+            }
+            CheckTableRpcDeadline<TAlterTableRpc>(runtime, std::move(alter), WithExpressions);
+        } else {
+            auto create = MakeRpcCreateTable("RpcDeadline");
+            if (WithExpressions) {
+                AddRpcDefaultColumn(create, "v", DefaultExpr);
+            }
+            CheckTableRpcDeadline<TCreateTableRpc>(runtime, std::move(create), WithExpressions);
+        }
     }
 
     Y_UNIT_TEST_TWIN(TableRpcValidationUsesOperationTimeout, ExceedsServerCap) {

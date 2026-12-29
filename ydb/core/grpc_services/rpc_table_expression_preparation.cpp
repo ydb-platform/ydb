@@ -462,13 +462,6 @@ private:
 
 } // namespace
 
-bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal) {
-    const auto* table = FindRowTable(proposal.Record.GetTransaction().GetModifyScheme());
-    return table && AnyOf(table->GetColumns(), [](const auto& column) {
-        return column.HasDefaultFromExpression();
-    });
-}
-
 IActor* CreateTableExpressionPreparation(const TActorId& replyTo,
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, TString tablePath,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)

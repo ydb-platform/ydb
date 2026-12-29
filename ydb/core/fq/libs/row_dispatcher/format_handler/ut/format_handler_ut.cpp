@@ -353,6 +353,7 @@ public:
     TCallback BatchCheck(TVector<TMessages> records) const {
         return [this, expectedIndex = 0ull, expectedMessages = std::move(records)](
                    NActors::TActorId clientId, TQueue<TDataBatch>&& data) mutable {
+            UNIT_ASSERT_C(!data.empty(), "Data notification without a serialized batch for client " << clientId);
             while (!data.empty()) {
                 auto batch = std::move(data.front());
                 auto& actualMessages = batch.SerializedData;

@@ -289,7 +289,7 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             // NodeWarden restarts a returning VDisk, so its new scheduler starts directly in R.
-            if (SyncerData->RequireMetadataSnapshot
+            if (SyncerData->StartFullSync
                     || GInfo->IsFailRealmRecovering(SyncerContext->VCtx->ShortSelfVDisk.FailRealm)) {
                 RequestFullSyncWithAvailablePeers();
             }
@@ -559,7 +559,7 @@ namespace NKikimr {
                 ctx.Send(proxy, NActors::NewEvent<TEvCancelFullSyncJob>());
             }
             GInfo = msg->NewInfo;
-            if (localRealmReturned || msg->RequireMetadataSnapshot) {
+            if (localRealmReturned || msg->StartFullSync) {
                 RequestFullSyncWithAvailablePeers();
             }
             JobCtx = TSjCtx::Create(SyncerContext, GInfo);

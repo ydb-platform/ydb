@@ -47,6 +47,25 @@ TBlobStorageGroupInfo MakeMirror3dcInfo(const TMirror3dcGroupState& realms) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
+    Y_UNIT_TEST(BarrierRepairNeedsBothQuorums) {
+        TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), 1);
+        dynamic.Mirror3dcState = {NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV2,
+            {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}};
+        const TBlobStorageGroupInfo info(TBlobStorageGroupInfo::TTopology(TBlobStorageGroupType::ErasureMirror3dc,
+            3, 3, 1), std::move(dynamic), "");
+        TGroupQuorumTracker ordinary(&info), repair(&info);
+        UNIT_ASSERT(repair.RequirePromotionQuorum());
+        // 2A+2B confirms a current write, but would lose its quorum after promotion to FAILURE_INV1.
+        for (ui32 disk : {0u, 1u, 3u, 4u}) {
+            ordinary.ProcessReply(info.GetVDiskId(disk), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(repair.ProcessReply(info.GetVDiskId(disk), NKikimrProto::OK), NKikimrProto::UNKNOWN);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ordinary.CalculateStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(repair.ProcessReply(info.GetVDiskId(2), NKikimrProto::OK), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(repair.ProcessReply(info.GetVDiskId(2), NKikimrProto::ERROR), NKikimrProto::UNKNOWN);
+        UNIT_ASSERT_VALUES_EQUAL(repair.ProcessReply(info.GetVDiskId(5), NKikimrProto::ERROR), NKikimrProto::ERROR);
+    }
+
     Y_UNIT_TEST(NormalMatchesLegacyAfterEveryReply) {
         const auto info = MakeMirror3dcInfo({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         for (ui32 mask = 0; mask < (1u << 12); ++mask) {

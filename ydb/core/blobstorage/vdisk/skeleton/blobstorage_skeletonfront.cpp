@@ -2007,8 +2007,7 @@ namespace NKikimr {
             const auto& prevVDiskId = std::exchange(SelfVDiskId, vdiskId);
 
             // The new generation supersedes any earlier commit still in flight.
-            WaitingForGeneration = !Config->BaseInfo.ReadOnly && !Config->BaseInfo.DonorMode
-                && GInfo->GetTopology().IsMirror3dc3x3() && AppData(ctx)->FeatureFlags.GetEnableVDiskGroupConfigPersistence();
+            WaitingForGeneration = Config->ShouldPersistGroupConfig(*GInfo, AppData(ctx)->FeatureFlags);
             ctx.Send(SkeletonId, NActors::NewEvent<TEvVGenerationChange>(vdiskId, info),
                 0, WaitingForGeneration ? vdiskId.GroupGeneration : 0);
 

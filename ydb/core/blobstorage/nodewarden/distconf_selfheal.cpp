@@ -175,20 +175,15 @@ namespace NKikimr::NStorage {
         }
     }
 
-    static constexpr TDuration DefaultWaitForConfigStep = TDuration::Minutes(1);
-    static constexpr TDuration MaxWaitForConfigStep = TDuration::Minutes(10);
-    static constexpr TDuration MinStepResponseTimeout = TDuration::Minutes(2);
-
     TStateStorageSelfHealStep::TStateStorageSelfHealStep(TDuration waitForConfigStep)
-        : WaitForConfigStep(waitForConfigStep > TDuration::Zero() && waitForConfigStep < MaxWaitForConfigStep
-            ? waitForConfigStep : DefaultWaitForConfigStep)
+        : WaitForConfigStep(TEvNodeConfigInvokeOnRoot::NormalizeSelfHealStep(waitForConfigStep))
     {}
 
     void TStateStorageSelfHealStep::Send(const TActorIdentity& self, std::unique_ptr<TEvNodeConfigInvokeOnRoot> request) {
         Committed = false;
         request->LocalStateStorageSelfHealStep = true;
         self.Send(MakeBlobStorageNodeWardenID(self.NodeId()), request.release(), 0, ++Cookie);
-        self.Schedule(Max(WaitForConfigStep, MinStepResponseTimeout), NActors::NewEvent<TEvents::TEvWakeup>(Cookie));
+        self.Schedule(TEvNodeConfigInvokeOnRoot::SelfHealResponseTimeout(WaitForConfigStep), NActors::NewEvent<TEvents::TEvWakeup>(Cookie));
     }
 
     void TStateStorageSelfHealStep::OnCommit(const TActorIdentity& self) {
@@ -198,11 +193,12 @@ namespace NKikimr::NStorage {
 
     TStateStorageSelfhealActor::TStateStorageSelfhealActor(TActorId sender, ui64 cookie, TDuration waitForConfigStep
         , NKikimrBlobStorage::TStateStorageConfig&& currentConfig, NKikimrBlobStorage::TStateStorageConfig&& targetConfig,
-        bool prepareCurrentConfig)
+        bool prepareCurrentConfig, bool waitForCompletion)
         : Step(waitForConfigStep)
         , StateStorageReconfigurationStep(NONE)
         , Sender(sender)
         , Cookie(cookie)
+        , WaitForCompletion(waitForCompletion)
         , CurrentConfig(currentConfig)
         , TargetConfig(targetConfig)
         , PrepareCurrentConfig(prepareCurrentConfig)
@@ -284,6 +280,9 @@ namespace NKikimr::NStorage {
         auto ev = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
         auto *record = &ev->Record;
         record->SetStatus(result);
+        if (WaitForCompletion && result == TResult::OK) {
+            record->SetSelfHealCompleted(true);
+        }
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
@@ -347,19 +346,28 @@ namespace NKikimr::NStorage {
         TActorBootstrapped::PassAway();
     }
 
+    void TStateStorageSelfhealActor::HandlePoison() {
+        if (WaitForCompletion) {
+            Finish(TResult::RACE, "State Storage self-heal cancelled");
+        } else {
+            PassAway();
+        }
+    }
+
     STFUNC(TStateStorageSelfhealActor::StateFunc) {
         STRICT_STFUNC_BODY(
-            cFunc(TEvents::TSystem::Poison, PassAway);
+            cFunc(TEvents::TSystem::Poison, HandlePoison);
             hFunc(TEvents::TEvWakeup, HandleWakeup);
             hFunc(NStorage::TEvNodeConfigInvokeOnRootResult, HandleResult);
         )
     }
 
     TStateStorageReassignNodeSelfhealActor::TStateStorageReassignNodeSelfhealActor(TActorId sender, ui64 cookie, TDuration waitForConfigStep
-        , ui32 nodeFrom, ui32 nodeTo, bool needReconfigSS, bool needReconfigSSB, bool needReconfigSB)
+        , ui32 nodeFrom, ui32 nodeTo, bool needReconfigSS, bool needReconfigSSB, bool needReconfigSB, bool waitForCompletion)
         : Step(waitForConfigStep)
         , Sender(sender)
         , Cookie(cookie)
+        , WaitForCompletion(waitForCompletion)
         , NodeFrom(nodeFrom)
         , NodeTo(nodeTo)
         , NeedReconfigSS(needReconfigSS)
@@ -391,6 +399,9 @@ namespace NKikimr::NStorage {
         auto ev = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
         auto *record = &ev->Record;
         record->SetStatus(result);
+        if (WaitForCompletion && result == TResult::OK) {
+            record->SetSelfHealCompleted(true);
+        }
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
@@ -430,9 +441,17 @@ namespace NKikimr::NStorage {
         RequestChangeStateStorage(false);
     }
 
+    void TStateStorageReassignNodeSelfhealActor::HandlePoison() {
+        if (WaitForCompletion) {
+            Finish(TResult::RACE, "State Storage self-heal cancelled");
+        } else {
+            PassAway();
+        }
+    }
+
     STFUNC(TStateStorageReassignNodeSelfhealActor::StateFunc) {
         STRICT_STFUNC_BODY(
-            cFunc(TEvents::TSystem::Poison, PassAway);
+            cFunc(TEvents::TSystem::Poison, HandlePoison);
             hFunc(TEvents::TEvWakeup, HandleWakeup);
             hFunc(NStorage::TEvNodeConfigInvokeOnRootResult, HandleResult);
         )

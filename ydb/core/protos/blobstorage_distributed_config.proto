@@ -580,6 +580,9 @@ message TEvNodeConfigInvokeOnRootResult {
     optional string ErrorReason = 2;
     TScepter Scepter = 3;
 
+    // An OK without this flag may only acknowledge the start of self-heal on an older root.
+    bool SelfHealCompleted = 18;
+
     reserved 4, 6, 7, 8, 9;
 
     oneof Response {

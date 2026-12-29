@@ -15423,6 +15423,7 @@ selector_config: []
         TActorId SelfHeal;
         TActorId SelfHealClient;
         std::vector<TResult> SelfHealReplies;
+        ui64 SelfHealReplyCookie = 0;
         std::optional<TInstant> ReplacedAt;
         bool DelayDisableCommit = true;
         ui32 SuccessorCommitNodeLimit = 7;
@@ -15474,6 +15475,7 @@ selector_config: []
                 }
                 const auto type = ev->GetTypeRewrite();
                 if (type == NStorage::TEvNodeConfigInvokeOnRootResult::EventType && ev->GetRecipientRewrite() == SelfHealClient) {
+                    SelfHealReplyCookie = ev->Cookie;
                     SelfHealReplies.push_back(ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record);
                     return false;
                 } else if (type == NStorage::TEvNodeWardenWriteMetadata::EventType) {
@@ -15492,8 +15494,8 @@ selector_config: []
                             ReplacedAt = Runtime.GetClock();
                         }
                     }
-                    if (ev->Recipient == MakeBlobStorageNodeWardenID(1) && !Keepers.empty()) {
-                        ev->Rewrite(type, Keepers.front());
+                    if (nodeId && nodeId <= Keepers.size() && ev->Recipient == MakeBlobStorageNodeWardenID(nodeId)) {
+                        ev->Rewrite(type, Keepers[nodeId - 1]);
                     }
                 }
                 return true;
@@ -15521,7 +15523,7 @@ selector_config: []
             return nullptr;
         }
 
-        void StartSelfHeal(bool waitForCompletion = false) {
+        void StartSelfHeal(bool waitForCompletion = false, ui32 entryNode = 1) {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             auto *command = request->Record.MutableSelfHealNodesStateUpdate();
             command->SetEnableSelfHealStateStorage(true);
@@ -15537,7 +15539,8 @@ selector_config: []
                 nodeState->SetNodeId(nodeId);
                 nodeState->SetState(nodeId == 3 ? NKikimr::BAD : NKikimr::GOOD);
             }
-            SelfHealClient = SendRequest(std::move(request));
+            SelfHealClient = Runtime.AllocateEdgeActor(entryNode);
+            Runtime.Send(IEventHandle::Create(Keepers.at(entryNode - 1), SelfHealClient, request.release(), 0, 123), entryNode);
             if (!waitForCompletion) {
                 UNIT_ASSERT(SimUntil(Runtime, [&] { return !SelfHealReplies.empty(); }));
                 UNIT_ASSERT_C(SelfHealReplies.front().GetStatus() == TResult::OK, SelfHealReplies.front().DebugString());
@@ -15617,6 +15620,31 @@ selector_config: []
             CheckReplacement(4, confirmedAt);
         }
     };
+
+    Y_UNIT_TEST(SelfHealStateCancellationThroughForwarder) {
+        TSelfHealReassignFixture fixture;
+        fixture.StartSelfHeal(true, 2);
+        UNIT_ASSERT(fixture.SelfHealReplies.empty());
+        UNIT_ASSERT(fixture.SelfHeal);
+        fixture.Runtime.Send(IEventHandle::Create(fixture.SelfHeal, fixture.Keepers.front(), new TEvents::TEvPoison), 1);
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] { return !fixture.SelfHealReplies.empty(); }));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplyCookie, 123);
+        const auto& result = fixture.SelfHealReplies.front();
+        UNIT_ASSERT_C(result.GetStatus() == result.RACE, result.DebugString());
+    }
+
+    Y_UNIT_TEST(SelfHealStateCompletionThroughForwarder) {
+        TSelfHealReassignFixture fixture;
+        fixture.StartSelfHeal(true, 2);
+        UNIT_ASSERT(fixture.SelfHealReplies.empty());
+        fixture.ReleaseDisableCommit();
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] { return !fixture.SelfHealReplies.empty(); }));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplyCookie, 123);
+        const auto& result = fixture.SelfHealReplies.front();
+        UNIT_ASSERT_C(result.GetStatus() == result.OK && result.GetSelfHealCompleted(), result.DebugString());
+    }
 
     Y_UNIT_TEST(SelfHealStateWaitForCompletionReportsStepFailure) {
         TSelfHealReassignFixture fixture;

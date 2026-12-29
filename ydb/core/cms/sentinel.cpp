@@ -1406,9 +1406,14 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         if (!SelfHealDeadline || ev->Cookie != SelfHealCookie) {
             return;
         }
-        SelfHealDeadline = {};
         const auto& result = ev->Get()->Record;
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        if (AwaitSelfHealCompletion && result.GetStatus() == TResult::OK && !result.GetSelfHealCompleted()) {
+            // Older roots may acknowledge only the start. Keep the deadline so a retry
+            // cannot interrupt the running operation and a lost final error is retried.
+            return;
+        }
+        SelfHealDeadline = {};
         // Older roots report an already optimal configuration as an error.
         if (result.GetStatus() != TResult::OK &&
                 result.GetErrorReason() != "Current configuration is recommended. Nothing to self-heal.") {
@@ -1454,11 +1459,15 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
             YDB_LOG_DEBUG("Sending self heal request",
                 {"name", Name()});
             auto request = MakeDistconfRequest();
-            if (config.Enable) {
+            AwaitSelfHealCompletion = config.Enable;
+            if (AwaitSelfHealCompletion) {
                 request->Record.MutableSelfHealNodesStateUpdate()->SetWaitForCompletion(true);
                 // Up to five steps, each with a response timeout and a post-commit wait.
-                const auto step = Max(config.WaitForConfigStep, TDuration::Minutes(2));
-                SelfHealDeadline = Now() + step * 10 + config.SelfHealStateRequestTimeout;
+                using TRequest = NStorage::TEvNodeConfigInvokeOnRoot;
+                const auto step = TRequest::NormalizeSelfHealStep(
+                    TDuration::Seconds(request->Record.GetSelfHealNodesStateUpdate().GetWaitForConfigStep()));
+                SelfHealDeadline = Now() + (TRequest::SelfHealResponseTimeout(step) + step) * 5
+                    + config.SelfHealStateRequestTimeout;
             } else {
                 SelfHealDeadline = Now() + config.SelfHealStateRequestTimeout;
             }
@@ -1798,6 +1807,7 @@ private:
     TSentinelState::TPtr SentinelState;
     ui64 SelfHealCookie = 0;
     TInstant SelfHealDeadline;
+    bool AwaitSelfHealCompletion = false;
     bool SelfHealEnabled = false;
     bool RetrySelfHeal = false;
 

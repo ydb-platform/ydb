@@ -567,12 +567,15 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         CheckSelfHealStatePull(false);
     }
 
-    void CheckSelfHealStateRetry(bool initiallyEnabled, bool dropReply = false) {
+    void CheckSelfHealStateRetry(bool initiallyEnabled, bool dropReply = false, ui32 stepSeconds = 60,
+            bool legacyAck = false) {
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         const auto relaxTime = TDuration::Seconds(30);
         NKikimrCms::TCmsConfig config;
         auto* selfheal = config.MutableSentinelConfig()->MutableStateStorageSelfHealConfig();
         selfheal->SetEnable(initiallyEnabled);
+        selfheal->SetWaitForConfigStep(TDuration::Seconds(stepSeconds).GetValue());
+        selfheal->SetSelfHealStateRequestTimeout(TDuration::Seconds(5).GetValue());
         selfheal->SetNodeGoodStateLimit(3);
         selfheal->SetNodePrettyGoodStateLimit(2);
         selfheal->SetNodeBadStateLimit(3);
@@ -598,10 +601,12 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
             env.Send(new IEventHandle(env.GetSentinelActor(), edge, new TEvCms::TEvGetSentinelStateRequest));
             env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
         };
-        auto reply = [&](bool success, ui64 requestCookie, const char* reason = "No scepter") {
+        auto reply = [&](bool success, ui64 requestCookie, const char* reason = "No scepter", bool completed = true) {
             auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
             result->Record.SetStatus(success ? TResult::OK : TResult::ERROR);
-            if (!success) {
+            if (success && completed) {
+                result->Record.SetSelfHealCompleted(true);
+            } else if (!success) {
                 result->Record.SetErrorReason(reason);
             }
             env.Send(new IEventHandle(env.GetSentinelActor(), warden, result, 0, requestCookie));
@@ -632,7 +637,9 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
             return node.GetNodeId() == nodeId && node.GetState() == ui32(ENodeState::BAD);
         }));
         const ui64 firstCookie = cookie;
-        if (!dropReply) {
+        if (legacyAck) {
+            reply(true, cookie, "", false);
+        } else if (!dropReply) {
             reply(!initiallyEnabled, cookie);
         }
         if (!initiallyEnabled) {
@@ -644,9 +651,14 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
         env.AdvanceCurrentTime(TDuration::Seconds(2));
         sample();
-        if (dropReply) {
+        if (dropReply || legacyAck) {
             UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
-            env.AdvanceCurrentTime(TDuration::Hours(1));
+            // 31 seconds have elapsed. At 600 seconds the root falls back to a 60-second step.
+            const auto budget = TDuration::Seconds(stepSeconds == 599 ? 599 * 10 + 5 : 180 * 5 + 5);
+            env.AdvanceCurrentTime(budget - TDuration::Seconds(32));
+            sample();
+            UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
+            env.AdvanceCurrentTime(TDuration::Seconds(2));
             sample();
         }
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 2);
@@ -679,6 +691,15 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
 
     Y_UNIT_TEST(SelfHealStateRetryAfterLostReply) {
         CheckSelfHealStateRetry(true, true);
+    }
+
+    Y_UNIT_TEST(SelfHealStateRetryAfterLegacyAcknowledgement) {
+        CheckSelfHealStateRetry(true, false, 60, true);
+    }
+
+    Y_UNIT_TEST(SelfHealStateStepTimeoutBoundary) {
+        CheckSelfHealStateRetry(true, true, 599);
+        CheckSelfHealStateRetry(true, true, 600);
     }
 
     Y_UNIT_TEST(SelfHealStatePullPreservesPendingPush) {

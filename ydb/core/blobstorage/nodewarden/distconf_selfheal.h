@@ -38,6 +38,8 @@ namespace NKikimr::NStorage {
         EReconfigurationStep StateStorageReconfigurationStep;
         const TActorId Sender;
         const ui64 Cookie;
+        const bool WaitForCompletion;
+        void HandlePoison();
         NKikimrBlobStorage::TStateStorageConfig CurrentConfig;
         NKikimrBlobStorage::TStateStorageConfig TargetConfig;
         const bool PrepareCurrentConfig;
@@ -54,7 +56,7 @@ namespace NKikimr::NStorage {
     public:
         TStateStorageSelfhealActor(TActorId sender, ui64 cookie, TDuration waitForConfigStep
             , NKikimrBlobStorage::TStateStorageConfig&& currentConfig, NKikimrBlobStorage::TStateStorageConfig&& targetConfig,
-            bool prepareCurrentConfig = false);
+            bool prepareCurrentConfig = false, bool waitForCompletion = false);
 
         void Bootstrap(TActorId parentId);
 
@@ -65,6 +67,8 @@ namespace NKikimr::NStorage {
         TStateStorageSelfHealStep Step;
         const TActorId Sender;
         const ui64 Cookie;
+        const bool WaitForCompletion;
+        void HandlePoison();
         bool FinishReassign = false;
         ui32 NodeFrom;
         ui32 NodeTo;
@@ -81,7 +85,7 @@ namespace NKikimr::NStorage {
 
     public:
         TStateStorageReassignNodeSelfhealActor(TActorId sender, ui64 cookie, TDuration waitForConfigStep
-            , ui32 nodeFrom, ui32 nodeTo, bool needReconfigSS, bool needReconfigSSB, bool needReconfigSB);
+            , ui32 nodeFrom, ui32 nodeTo, bool needReconfigSS, bool needReconfigSSB, bool needReconfigSB, bool waitForCompletion = false);
 
         void Bootstrap(TActorId parentId);
 

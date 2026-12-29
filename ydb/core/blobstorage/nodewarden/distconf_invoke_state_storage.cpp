@@ -377,7 +377,9 @@ namespace NKikimr::NStorage {
         const bool waitForCompletion = op.Command.GetSelfHealNodesStateUpdate().GetWaitForCompletion();
         if (needReconfigSS == ReconfigType::NONE && needReconfigSSB == ReconfigType::NONE && needReconfigSB == ReconfigType::NONE) {
             if (waitForCompletion) {
-                return Finish(TResult::OK, std::nullopt);
+                return Finish(TResult::OK, std::nullopt, [](auto* record) {
+                    record->SetSelfHealCompleted(true);
+                });
             }
             throw TExError() << "Current configuration is recommended. Nothing to self-heal.";
         }
@@ -390,7 +392,7 @@ namespace NKikimr::NStorage {
                 {"targetConfig", targetConfig});
             Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageReassignNodeSelfhealActor(op.Sender, op.Cookie
                 , TDuration::Seconds(waitForConfigStep), nodesToReplace.begin()->first, std::get<2>(nodesToReplace.begin()->second)
-                , needReconfigSS == ReconfigType::ONE_NODE, needReconfigSSB == ReconfigType::ONE_NODE, needReconfigSB == ReconfigType::ONE_NODE));
+                , needReconfigSS == ReconfigType::ONE_NODE, needReconfigSSB == ReconfigType::ONE_NODE, needReconfigSB == ReconfigType::ONE_NODE, waitForCompletion));
             return Finish(TResult::OK, std::nullopt, {}, !waitForCompletion);
         }
 
@@ -452,7 +454,7 @@ namespace NKikimr::NStorage {
             {"targetConfig", targetConfig});
 
         Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageSelfhealActor(op.Sender, op.Cookie,
-            TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig));
+            TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig, waitForCompletion));
         Finish(TResult::OK, std::nullopt, {}, !waitForCompletion);
     }
 

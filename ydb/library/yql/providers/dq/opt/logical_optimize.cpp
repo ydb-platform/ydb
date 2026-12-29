@@ -1,5 +1,6 @@
 #include "logical_optimize.h"
 #include "dqs_opt.h"
+#include "cbo_provider_context.h"
 
 #include <yql/essentials/core/yql_aggregate_expander.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
@@ -27,82 +28,21 @@ using namespace NYql;
 using namespace NYql::NDq;
 using namespace NYql::NNodes;
 
-/**
- * DQ Specific cost function and join applicability cost function
-*/
-struct TDqCBOProviderContext : public NYql::TBaseProviderContext {
-    TDqCBOProviderContext(TTypeAnnotationContext& typeCtx, const TDqConfiguration::TPtr& config)
-        : NYql::TBaseProviderContext()
-        , Config(config)
-        , TypesCtx(typeCtx) {}
+namespace {
 
-    virtual bool IsJoinApplicable(const std::shared_ptr<NYql::IBaseOptimizerNode>& left,
-        const std::shared_ptr<NYql::IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys, const TVector<TJoinColumn>& rightJoinKeys,
-        NYql::EJoinAlgoType joinAlgo,  NYql::EJoinKind joinKind) override;
-
-    virtual double ComputeJoinCost(
-        const NYql::TOptimizerStatistics& leftStats,
-        const NYql::TOptimizerStatistics& rightStats,
-        const double outputRows,
-        const double outputByteSize,
-        NYql::EJoinAlgoType joinAlgo
-    ) const override;
-
-    TDqConfiguration::TPtr Config;
-    TTypeAnnotationContext& TypesCtx;
-};
-
-
-bool TDqCBOProviderContext::IsJoinApplicable(const std::shared_ptr<NYql::IBaseOptimizerNode>& left,
-        const std::shared_ptr<NYql::IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys, const TVector<TJoinColumn>& rightJoinKeys,
-        NYql::EJoinAlgoType joinAlgo,  NYql::EJoinKind joinKind) {
-    Y_UNUSED(left);
-    Y_UNUSED(right);
-    Y_UNUSED(leftJoinKeys);
-    Y_UNUSED(rightJoinKeys);
-
-    switch(joinAlgo) {
-
-    case EJoinAlgoType::MapJoin:
-        if (joinKind == EJoinKind::OuterJoin || joinKind == EJoinKind::Exclusion)
+bool HasOnlyReorderableInnerJoins(const TCoEquiJoinTuple& tuple) {
+    if (tuple.Type().Value() != "Inner" || tuple.Options().Size() != 0) {
+        return false;
+    }
+    for (const auto& scope : {tuple.LeftScope(), tuple.RightScope()}) {
+        if (auto join = scope.Maybe<TCoEquiJoinTuple>(); join && !HasOnlyReorderableInnerJoins(join.Cast())) {
             return false;
-        if (auto hashJoinMode = Config->HashJoinMode.Get().GetOrElse(EHashJoinMode::Off);
-                hashJoinMode == EHashJoinMode::Off || hashJoinMode == EHashJoinMode::Map)
-            return true;
-        break;
-
-    case EJoinAlgoType::GraceJoin:
-        return true;
-
-    default:
-        break;
+        }
     }
-    return false;
+    return true;
 }
 
-
-double TDqCBOProviderContext::ComputeJoinCost(
-    const TOptimizerStatistics& leftStats,
-    const TOptimizerStatistics& rightStats,
-    const double outputRows,
-    const double outputByteSize,
-    EJoinAlgoType joinAlgo
-) const  {
-    Y_UNUSED(outputByteSize);
-
-    switch(joinAlgo) {
-        case EJoinAlgoType::MapJoin:
-            return 1.5 * (leftStats.ByteSize + 1.8 * rightStats.ByteSize + outputRows);
-        case EJoinAlgoType::GraceJoin:
-            return 1.5 * (leftStats.ByteSize + 2.0 * rightStats.ByteSize + outputRows);
-        default:
-            Y_ENSURE(false, "Illegal join type encountered");
-            return 0;
-    }
-}
-
+} // namespace
 
 class TDqsLogicalOptProposalTransformer : public TOptimizeTransformerBase {
 public:
@@ -241,7 +181,9 @@ protected:
 
         auto factory = MakeCBOOptimizerFactory();
         std::shared_ptr<IOptimizerNew> opt;
-        TDqCBOProviderContext pctx(TypesCtx, Config);
+        const auto tuple = equiJoin.Arg(equiJoin.ArgCount() - 2).Cast<TCoEquiJoinTuple>();
+        TDqCBOProviderContext pctx(Config,
+            TypesCtx.CostBasedOptimizer == ECostBasedOptimizerType::Native && HasOnlyReorderableInnerJoins(tuple));
 
         switch (TypesCtx.CostBasedOptimizer) {
         case ECostBasedOptimizerType::Native:

@@ -19,6 +19,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskL
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PartiallyWrittenWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PhantomWithOfflineDataCenter_mirror3dc
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk8
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3of4
 ydb/core/blobstorage/ut_blobstorage/ut_replication unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart

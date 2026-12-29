@@ -1310,6 +1310,7 @@ public:
                     const auto src = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
                     bool exists = false;
                     for (const auto* target : replication->GetTargets()) {
+                        // A dropped index may still have a target awaiting cleanup.
                         exists |= target->GetKind() == TReplication::ETargetKind::IndexTable
                             && target->GetDstState() != TReplication::EDstState::Removing
                             && target->GetSrcIndexPath() == src;

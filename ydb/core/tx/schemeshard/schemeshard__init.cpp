@@ -2674,25 +2674,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 return false;
             }
 
-            TPathId prevTableId;
-
             TInstant now = AppData()->TimeProvider->Now();
             while (!rowSet.EndOfSet()) {
                 const TPathId tableId = TPathId(
                     rowSet.GetValue<Schema::TablePartitionStats::TableOwnerId>(),
                     rowSet.GetValue<Schema::TablePartitionStats::TableLocalId>());
-
-                if (tableId != prevTableId) {
-                    if (prevTableId) {
-                        Y_ABORT_UNLESS(Self->Tables.contains(prevTableId));
-                        TTableInfo::TPtr tableInfo = Self->Tables.at(prevTableId);
-                        if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
-                            Self->ResolveDomainInfo(prevTableId)->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
-                        }
-                    }
-
-                    prevTableId = tableId;
-                }
 
                 Y_ABORT_UNLESS(Self->Tables.contains(tableId));
                 TTableInfo::TPtr tableInfo = Self->Tables.at(tableId);
@@ -2780,14 +2766,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     return false;
                 }
             }
-
-            if (prevTableId) {
-                Y_ABORT_UNLESS(Self->Tables.contains(prevTableId));
-                TTableInfo::TPtr tableInfo = Self->Tables.at(prevTableId);
-                if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
-                    Self->ResolveDomainInfo(prevTableId)->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
-                }
-            }
         }
 
         // Read partition stats (ShardIdx format)
@@ -2798,7 +2776,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 return false;
             }
 
-            TPathId prevTableId;
             TInstant now = AppData()->TimeProvider->Now();
             while (!rowSet.EndOfSet()) {
                 const TPathId tableId = TPathId(
@@ -2807,20 +2784,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 const TShardIdx shardIdx = TShardIdx(
                     rowSet.GetValue<T::OwnerShardIdx>(),
                     rowSet.GetValue<T::LocalShardIdx>());
-
-                if (tableId != prevTableId) {
-                    // Aggregate the previous table's newly updated stats.
-                    // (Tables also processed by the positional block get re-aggregated here;
-                    // that is acceptable since the domain aggregate will self-correct on the
-                    // first live stats update from any shard.)
-                    if (prevTableId && Self->Tables.contains(prevTableId)) {
-                        TTableInfo::TPtr prevTableInfo = Self->Tables.at(prevTableId);
-                        if (!prevTableInfo->IsBackup && !prevTableInfo->IsShardsStatsDetached()) {
-                            Self->ResolveDomainInfo(prevTableId)->AggrDiskSpaceUsage(Self, prevTableInfo->GetStats().Aggregated);
-                        }
-                    }
-                    prevTableId = tableId;
-                }
 
                 if (!Self->Tables.contains(tableId)) {
                     if (!rowSet.Next()) {
@@ -2834,6 +2797,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         return false;
                     }
                     continue;
+                }
+
+                if (const auto* shardInfo = Self->ShardInfos.FindPtr(shardIdx)) {
+                    if (shardInfo->PathId != tableId) {
+                        tableInfo->DetachShardsStats();
+                    }
                 }
 
                 TPartitionStats stats;
@@ -2888,13 +2857,26 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     return false;
                 }
             }
+        }
 
-            if (prevTableId && Self->Tables.contains(prevTableId)) {
-                TTableInfo::TPtr tableInfo = Self->Tables.at(prevTableId);
-                if (!tableInfo->IsBackup && !tableInfo->IsShardsStatsDetached()) {
-                    Self->ResolveDomainInfo(prevTableId)->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
-                }
+        // Both formats may contain stats for the same table. Aggregate once, after
+        // loading both, so newer ShardIdx rows can replace legacy partition stats.
+        // A tenant schemeshard serves a single subdomain, so one subdomain info
+        // covers all its tables; a root schemeshard can serve several plain
+        // subdomains, so the owning subdomain is resolved for each table.
+        TSubDomainInfo* singleSubdomain = nullptr;
+        if (!Self->IsDomainSchemeShard && Self->SubDomains.size() == 1) {
+            singleSubdomain = Self->SubDomains.at(Self->RootPathId()).Get();
+        }
+        for (const auto& [tableId, tableInfo] : Self->Tables) {
+            if (tableInfo->IsBackup || tableInfo->IsShardsStatsDetached()) {
+                continue;
             }
+            TSubDomainInfo* subdomainInfo = singleSubdomain;
+            if (!subdomainInfo) {
+                subdomainInfo = Self->ResolveDomainInfo(tableId).Get();
+            }
+            subdomainInfo->AggrDiskSpaceUsage(Self, tableInfo->GetStats().Aggregated);
         }
 
         // Read channels binding

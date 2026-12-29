@@ -11,10 +11,23 @@ void TOlapIndexSchema::SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& 
     IndexMeta.SerializeToProto(indexSchema);
 }
 
-void TOlapIndexSchema::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& indexSchema) {
+TConclusionStatus TOlapIndexSchema::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& indexSchema) {
     Id = indexSchema.GetId();
     Name = indexSchema.GetName();
+<<<<<<< HEAD
     AFL_VERIFY(IndexMeta.DeserializeFromProto(indexSchema))("incorrect_proto", indexSchema.DebugString());
+=======
+    std::shared_ptr<NOlap::NIndexes::IIndexMeta> meta(
+        NOlap::NIndexes::IIndexMeta::TFactory::Construct(indexSchema.GetClassName()));
+    if (!meta) {
+        return TConclusionStatus::Fail("Unknown index class: " + indexSchema.GetClassName());
+    }
+    if (auto status = meta->DeserializeFromProto(indexSchema); status.IsFail()) {
+        return status;
+    }
+    IndexMeta = decltype(IndexMeta)(meta);
+    return TConclusionStatus::Success();
+>>>>>>> 385188b137f (index validations have been added (#63638))
 }
 
 bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlapIndexUpsert& upsert, IErrorCollector& errors) {
@@ -28,6 +41,11 @@ bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlap
     if (!object) {
         return false;
     }
+    if (auto status = object->ValidateForSchema(currentSchema); status.IsFail()) {
+        errors.AddError(NKikimrScheme::StatusInvalidParameter,
+            TStringBuilder() << "Invalid index '" << GetName() << "': " << status.GetErrorMessage());
+        return false;
+    }
     auto conclusion = IndexMeta->CheckModificationCompatibility(object);
     if (conclusion.IsFail()) {
         errors.AddError("cannot modify index: " + conclusion.GetErrorMessage());
@@ -39,7 +57,10 @@ bool TOlapIndexSchema::ApplyUpdate(const TOlapSchema& currentSchema, const TOlap
 
 bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, const TOlapIndexesUpdate& schemaUpdate, IErrorCollector& errors, ui32& nextEntityId) {
     for (const auto& index : Indexes) {
-        nextEntityId = Max(nextEntityId, index.first + 1);
+        // Legacy maximum ids remain readable but must not wrap the allocation counter.
+        if (index.first != Max<ui32>()) {
+            nextEntityId = Max(nextEntityId, index.first + 1);
+        }
     }
 
     for (auto&& rename : schemaUpdate.GetMoveIndexes()) {
@@ -65,7 +86,13 @@ bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, cons
         renamedProto.SetName(rename.GetDestinationName());
 
         TOlapIndexSchema renamedIndex;
-        renamedIndex.DeserializeFromProto(renamedProto);
+        if (auto status = renamedIndex.DeserializeFromProto(renamedProto); status.IsFail()) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::FLAT_TX_SCHEMESHARD, "",
+                {"incorrectProto", renamedProto.DebugString()},
+                {"indexParsing", status.GetErrorMessage()});
+            errors.AddError(status.GetErrorMessage());
+            return false;
+        }
 
         AFL_VERIFY(IndexesByName.erase(rename.GetSourceName()));
         AFL_VERIFY(Indexes.erase(sourceIndexId));
@@ -80,9 +107,18 @@ bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, cons
                 return false;
             }
         } else {
+            if (nextEntityId == Max<ui32>()) {
+                errors.AddError("No free index ids");
+                return false;
+            }
             const ui32 id = nextEntityId++;
             auto meta = index.GetIndexConstructor()->CreateIndexMeta(id, index.GetName(), currentSchema, errors);
             if (!meta) {
+                return false;
+            }
+            if (auto status = meta->ValidateForSchema(currentSchema); status.IsFail()) {
+                errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                    TStringBuilder() << "Invalid index '" << index.GetName() << "': " << status.GetErrorMessage());
                 return false;
             }
             // Forbid two min_max and bloom_filter indexes on the same column.
@@ -123,13 +159,47 @@ bool TOlapIndexesDescription::ApplyUpdate(const TOlapSchema& currentSchema, cons
     return true;
 }
 
-void TOlapIndexesDescription::Parse(const NKikimrSchemeOp::TColumnTableSchema& tableSchema) {
+bool TOlapIndexesDescription::Parse(const NKikimrSchemeOp::TColumnTableSchema& tableSchema, IErrorCollector& errors) {
     for (const auto& indexProto : tableSchema.GetIndexes()) {
         TOlapIndexSchema index;
-        index.DeserializeFromProto(indexProto);
-        Y_ABORT_UNLESS(IndexesByName.emplace(indexProto.GetName(), indexProto.GetId()).second);
-        Y_ABORT_UNLESS(Indexes.emplace(indexProto.GetId(), std::move(index)).second);
+        if (auto status = index.DeserializeFromProto(indexProto); status.IsFail()) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::FLAT_TX_SCHEMESHARD, "",
+                {"incorrectProto", indexProto.DebugString()},
+                {"indexParsing", status.GetErrorMessage()});
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Invalid index '" << indexProto.GetName() << "': " << status.GetErrorMessage());
+            return false;
+        }
+        if (IndexesByName.contains(index.GetName())) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Duplicate index name: '" << index.GetName() << "'");
+            return false;
+        }
+        if (Indexes.contains(index.GetId())) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Duplicate index id: " << index.GetId());
+            return false;
+        }
+        IndexesByName.emplace(index.GetName(), index.GetId());
+        Indexes.emplace(index.GetId(), std::move(index));
     }
+    return true;
+}
+
+bool TOlapIndexesDescription::ValidateForSchema(const TOlapSchema& schema, IErrorCollector& errors) const {
+    for (const auto& [id, index] : Indexes) {
+        if (id == Max<ui32>()) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Invalid index '" << index.GetName() << "': Index id is out of range");
+            return false;
+        }
+        if (auto status = index.GetIndexMeta()->ValidateForSchema(schema); status.IsFail()) {
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Invalid index '" << index.GetName() << "': " << status.GetErrorMessage());
+            return false;
+        }
+    }
+    return true;
 }
 
 bool TOlapIndexesDescription::ValidateNoDuplicateMinMaxAndBloomFilterIndexes(const TOlapSchema& currentSchema, IErrorCollector& errors) const {

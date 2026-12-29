@@ -26,10 +26,14 @@ TConclusionStatus TReadDataExtractorContainer::DeserializeFromJson(const NJson::
 
 bool TReadDataExtractorContainer::DeserializeFromProto(const IReadDataExtractor::TProto& data) {
     if (!data.GetClassName()) {
+<<<<<<< HEAD
         AFL_VERIFY(Initialize(TDefaultDataExtractor::GetClassNameStatic()));
         return true;
+=======
+        return Initialize(TDefaultDataExtractor::GetClassNameStatic());
+>>>>>>> 385188b137f (index validations have been added (#63638))
     } else {
-        return TBase::DeserializeFromProto(data);
+        return TBase::DeserializeFromProto(data) && HasObject();
     }
 }
 

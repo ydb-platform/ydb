@@ -66,6 +66,12 @@ NKikimrSchemeOp::TModifyScheme MoveTableTask(NKikimr::NSchemeShard::TPath& src, 
 NKikimrSchemeOp::TModifyScheme MoveTableIndexTask(NKikimr::NSchemeShard::TPath& src, NKikimr::NSchemeShard::TPath& dst);
 NKikimrSchemeOp::TModifyScheme MoveLocalIndexTask(const TString& tablePath, const TString& srcIndexPath, const TString& dstIndexName);
 
+// Builds TEvCreateTablet for one shard.
+// BlockStorePartition, BlockStorePartition2, BlockStorePartitionDirect,
+// and RTMRPartition: TabletBootMode = TABLET_BOOT_MODE_EXTERNAL.
+// Hive then does not start the tablet locally, including after a Hive
+// restart. An external-boot request can still start it.
+// Other types keep the default: Hive starts them.
 THolder<TEvHive::TEvCreateTablet> CreateEvCreateTablet(TPathElement::TPtr targetPath, TShardIdx shardIdx, TSchemeShard* ss);
 
 void AbortUnsafeDropOperation(const TOperationId& operationId, const TTxId& txId, TOperationContext& context);

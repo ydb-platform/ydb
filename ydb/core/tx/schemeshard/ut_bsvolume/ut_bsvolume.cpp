@@ -269,5 +269,15 @@ Y_UNIT_TEST_SUITE(TBSV) {
         }
         UNIT_ASSERT_VALUES_EQUAL(volumeDirectCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(partitionDirectCount, 1);
+
+        // SchemeShard creates the NBS2 partition with external boot, so Hive
+        // does not start it, and still starts the volume.
+        for (const auto& kv : env.GetHiveState()->Tablets) {
+            if (kv.second.Type == TTabletTypes::BlockStorePartitionDirect) {
+                UNIT_ASSERT(!kv.second.BootstrapperActorId);
+            } else if (kv.second.Type == TTabletTypes::BlockStoreVolumeDirect) {
+                UNIT_ASSERT(kv.second.BootstrapperActorId);
+            }
+        }
     }
 }

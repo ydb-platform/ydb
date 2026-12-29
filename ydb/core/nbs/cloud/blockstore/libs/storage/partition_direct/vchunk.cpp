@@ -230,6 +230,12 @@ void TVChunk::OnHostAppended(size_t newHostCount)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
+    // The group retries growth from the last committed config. The dirty
+    // map already covers every host whose append is still queued.
+    if (newHostCount <= BlocksDirtyMap.GetHostCount()) {
+        return;
+    }
+
     // Resize synchronously - the config apply below is async, but the new host
     // is connected and used before it runs.
     BlocksDirtyMap.ResizeHosts(newHostCount);
@@ -831,34 +837,44 @@ void TVChunk::UpdateConfig(
     PendingVChunkConfigs.push_back(TPendingVChunkConfig{
         .PrepareConfig = std::move(prepareConfig),
         .ApplyPersisted = std::move(applyPersisted)});
-    PersistNextPendingConfig();
+    if (PendingVChunkConfigs.size() == 1) {
+        PersistNextPendingConfig();
+    }
 }
 
 void TVChunk::PersistNextPendingConfig()
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (PendingVChunkConfigs.size() != 1) {
+    while (!PendingVChunkConfigs.empty() && !Stopped) {
+        auto& pending = PendingVChunkConfigs.front();
+        auto config = std::move(pending.PrepareConfig)();
+        if (!config) {
+            // A queued copy may no longer belong to this host assignment.
+            PendingVChunkConfigs.pop_front();
+            continue;
+        }
+
+        pending.Config = std::move(*config);
+        Y_ABORT_UNLESS(
+            pending.Config.GetVChunkIndex() == VChunkConfig.GetVChunkIndex());
+        Y_ABORT_UNLESS(pending.Config.IsValid());
+
+        PartitionDirectService->UpdateVChunkConfig(
+            pending.Config,
+            [weakSelf = weak_from_this(), executor = Executor]()
+            {
+                executor->ExecuteSimple(
+                    [weakSelf]()
+                    {
+                        if (auto self = weakSelf.lock(); self && !self->Stopped)
+                        {
+                            self->OnConfigPersisted();
+                        }
+                    });
+            });
         return;
     }
-
-    auto& pending = *PendingVChunkConfigs.begin();
-
-    pending.Config = std::move(pending.PrepareConfig)();
-    Y_ABORT_UNLESS(
-        pending.Config.GetVChunkIndex() == VChunkConfig.GetVChunkIndex());
-    Y_ABORT_UNLESS(pending.Config.IsValid());
-
-    PartitionDirectService->UpdateVChunkConfig(pending.Config);
-
-    DirectBlockGroup->Schedule(
-        TDuration::Seconds(1),
-        [weakSelf = weak_from_this()]()
-        {
-            if (auto self = weakSelf.lock()) {
-                self->OnConfigPersisted();
-            }
-        });
 }
 
 void TVChunk::OnConfigPersisted()
@@ -961,31 +977,39 @@ void TVChunk::ApplyConfig()
         }
 
         BlocksDirtyMap.SetReadWatermark(hostIndex, *watermark);
-        auto newCopier = Copiers[hostIndex] =
-            std::make_shared<TDDiskDataCopier>(
-                ActorSystem,
-                PartitionDirectService,
-                VChunkConfig,
-                DirectBlockGroup,
-                &BlocksDirtyMap,
-                hostIndex);
-
-        LOG_INFO(
-            *ActorSystem,
-            NKikimrServices::NBS_PARTITION,
-            "%s Copier %s started",
-            LogTitle.GetWithTime().c_str(),
-            PrintHostIndex(hostIndex).c_str());
-
-        newCopier->Start().Subscribe(
-            [weakSelf = weak_from_this(), hostIndex]   //
-            (const TFuture<TDDiskDataCopier::EResult>& f)
-            {
-                if (auto self = weakSelf.lock()) {
-                    self->OnCopyComplete(hostIndex, f.GetValue());
-                }
-            });
+        StartCopier(hostIndex);
     }
+}
+
+void TVChunk::StartCopier(THostIndex hostIndex)
+{
+    Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    auto newCopier = Copiers[hostIndex] = std::make_shared<TDDiskDataCopier>(
+        ActorSystem,
+        PartitionDirectService,
+        VChunkConfig,
+        DirectBlockGroup,
+        &BlocksDirtyMap,
+        hostIndex);
+
+    LOG_INFO(
+        *ActorSystem,
+        NKikimrServices::NBS_PARTITION,
+        "%s Copier %s started",
+        LogTitle.GetWithTime().c_str(),
+        PrintHostIndex(hostIndex).c_str());
+
+    newCopier->Start().Subscribe(
+        [weakSelf = weak_from_this(),
+         hostIndex,
+         copier = std::weak_ptr(newCopier)]   //
+        (const TFuture<TDDiskDataCopier::EResult>& f)
+        {
+            if (auto self = weakSelf.lock()) {
+                self->OnCopyComplete(hostIndex, copier, f.GetValue());
+            }
+        });
 }
 
 void TVChunk::OnCopierStopped(
@@ -1005,6 +1029,7 @@ void TVChunk::OnCopierStopped(
 
 void TVChunk::OnCopyComplete(
     THostIndex hostIndex,
+    std::weak_ptr<TDDiskDataCopier> copier,
     TDDiskDataCopier::EResult result)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
@@ -1017,14 +1042,52 @@ void TVChunk::OnCopyComplete(
         PrintHostIndex(hostIndex).c_str(),
         ToString(result).c_str());
 
-    auto prepare = [weakSelf = weak_from_this(), hostIndex]()
+    if (result == TDDiskDataCopier::EResult::Error && !Stopped) {
+        // Keep the failed copier as the assignment token during backoff.
+        // Unrelated config commits must not trigger immediate retries.
+        DirectBlockGroup->Schedule(
+            TDuration::Seconds(1),
+            [weakSelf = weak_from_this(), hostIndex, copier]()
+            {
+                auto self = weakSelf.lock();
+                if (!self || self->Stopped) {
+                    return;
+                }
+
+                const auto* current = self->Copiers.FindPtr(hostIndex);
+                if (current && *current == copier.lock() &&
+                    self->VChunkConfig.GetWatermark(hostIndex))
+                {
+                    // Resume at the in-memory read watermark.
+                    self->StartCopier(hostIndex);
+                }
+            });
+        return;
+    }
+
+    if (result != TDDiskDataCopier::EResult::Ok) {
+        return;
+    }
+
+    auto prepare = [weakSelf = weak_from_this(),
+                    hostIndex,
+                    copier]() -> std::optional<TVChunkConfig>
     {
-        if (auto self = weakSelf.lock()) {
-            auto newConfig = self->VChunkConfig;
-            newConfig.SetWatermark(hostIndex, std::nullopt);
-            return newConfig;
+        auto self = weakSelf.lock();
+        if (!self || !self->VChunkConfig.GetWatermark(hostIndex)) {
+            return std::nullopt;
         }
-        return TVChunkConfig{};
+
+        // A host can be removed and assigned again while commits are pending.
+        // Only the copier for the current assignment can mark it complete.
+        const auto* current = self->Copiers.FindPtr(hostIndex);
+        if (!current || *current != copier.lock()) {
+            return std::nullopt;
+        }
+
+        auto newConfig = self->VChunkConfig;
+        newConfig.SetWatermark(hostIndex, std::nullopt);
+        return newConfig;
     };
     auto apply = [weakSelf = weak_from_this()]()
     {

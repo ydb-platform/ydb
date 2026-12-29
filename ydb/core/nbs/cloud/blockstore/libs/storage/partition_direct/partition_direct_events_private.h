@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
+
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
 
 #include <ydb/core/base/events.h>
@@ -44,8 +46,11 @@ struct TEvPartitionDirectPrivate
     {
         TVChunkConfig VChunkConfig;
 
-        explicit TEvUpdateVChunkConfig(TVChunkConfig cfg)
+        TCallback OnPersisted;
+
+        TEvUpdateVChunkConfig(TVChunkConfig cfg, TCallback onPersisted)
             : VChunkConfig(std::move(cfg))
+            , OnPersisted(std::move(onPersisted))
         {}
     };
 

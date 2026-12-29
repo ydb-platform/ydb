@@ -106,7 +106,9 @@ public:
         TDuration delay,
         NYdb::NBS::TCallback callback) override;
 
-    void UpdateVChunkConfig(const TVChunkConfig& cfg) override;
+    void UpdateVChunkConfig(
+        const TVChunkConfig& cfg,
+        NYdb::NBS::TCallback onPersisted) override;
 
     void RequestAddHost(size_t directBlockGroupId) override;
 

@@ -232,6 +232,11 @@ public:
     // Note. Fresh watermarks are not applying for exists DDisks.
     void UpdateConfig(const TVChunkConfig& vChunkConfig);
 
+    [[nodiscard]] size_t GetHostCount() const
+    {
+        return DDiskStates.size();
+    }
+
     void ResizeHosts(size_t newHostCount);
 
     void RestorePBuffer(ui64 lsn, TBlockRange64 range, THostIndex host);

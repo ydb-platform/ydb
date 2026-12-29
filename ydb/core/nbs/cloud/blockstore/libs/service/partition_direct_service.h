@@ -34,9 +34,11 @@ struct IPartitionDirectService
         TCallback callback) = 0;
 
     // Asynchronously persists the given vchunk config to the partition's
-    // local DB. Caller must ensure cfg.IsValid().
+    // local DB. Call onPersisted only after commit, on any thread.
+    // Caller must ensure cfg.IsValid().
     virtual void UpdateVChunkConfig(
-        const NStorage::NPartitionDirect::TVChunkConfig& cfg) = 0;
+        const NStorage::NPartitionDirect::TVChunkConfig& cfg,
+        TCallback onPersisted) = 0;
 
     virtual void RequestAddHost(size_t directBlockGroupId) = 0;
 

@@ -42,9 +42,11 @@ public:
     }
 
     void UpdateVChunkConfig(
-        const NStorage::NPartitionDirect::TVChunkConfig& cfg) override
+        const NStorage::NPartitionDirect::TVChunkConfig& cfg,
+        TCallback onPersisted) override
     {
         Y_UNUSED(cfg);
+        onPersisted();
     }
 
     void RequestAddHost(size_t directBlockGroupId) override

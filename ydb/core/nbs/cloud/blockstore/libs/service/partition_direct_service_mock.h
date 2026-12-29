@@ -44,10 +44,18 @@ struct TPartitionDirectServiceMock: public IPartitionDirectService
         executor->ExecuteSimple(std::move(callback));
     }
 
+    std::function<void(TCallback)> PersistConfigHandler;
+
     void UpdateVChunkConfig(
-        const NStorage::NPartitionDirect::TVChunkConfig& cfg) override
+        const NStorage::NPartitionDirect::TVChunkConfig& cfg,
+        TCallback onPersisted) override
     {
         Y_UNUSED(cfg);
+        if (PersistConfigHandler) {
+            PersistConfigHandler(std::move(onPersisted));
+        } else {
+            onPersisted();
+        }
     }
 
     void RequestAddHost(size_t directBlockGroupId) override

@@ -83,7 +83,7 @@ public:
 private:
     friend struct TBaseFixture;
 
-    using TPrepareConfigFunc = std::function<TVChunkConfig()>;
+    using TPrepareConfigFunc = std::function<std::optional<TVChunkConfig>()>;
     using TApplyPersistedConfigFunc = std::function<void()>;
 
     struct TPendingVChunkConfig
@@ -134,10 +134,14 @@ private:
         EHostState state) const;
     void ApplyConfig();
 
+    void StartCopier(THostIndex hostIndex);
     void OnCopierStopped(
         THostIndex hostIndex,
         TDDiskDataCopier::EResult result);
-    void OnCopyComplete(THostIndex hostIndex, TDDiskDataCopier::EResult result);
+    void OnCopyComplete(
+        THostIndex hostIndex,
+        std::weak_ptr<TDDiskDataCopier> copier,
+        TDDiskDataCopier::EResult result);
 
     // Checks DirtyMap's initial readiness and waits it if need.
     void WaitForDirtyMapReady();

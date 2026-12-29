@@ -64,6 +64,9 @@ struct TBaseFixture: public NUnitTest::TBaseFixture
 
     TMutex PromisesGuard;
     TVector<TScheduledTask> ScheduledTasks;
+    TVector<TCallback> ConfigCommits;
+
+    void CommitConfig();
     TVector<NThreading::TPromise<TDBGReadBlocksResponse>> ReadPromises;
     TVector<NThreading::TPromise<TDBGWriteBlocksResponse>> WritePromises;
     TVector<NThreading::TPromise<TDBGFlushResponse>> FlushPromises;

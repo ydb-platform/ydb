@@ -48,6 +48,12 @@ void TBaseFixture::Init()
         1024,
         DefaultVChunkSize);
 
+    PartitionDirectService->PersistConfigHandler = [&](TCallback callback)
+    {
+        auto guard = TGuard(PromisesGuard);
+        ConfigCommits.push_back(std::move(callback));
+    };
+
     DirectBlockGroup = std::make_shared<TDirectBlockGroupMock>();
 
     DirectBlockGroup->ScheduleHandler = [&](TDuration delay, TCallback callback)
@@ -231,6 +237,26 @@ TGuardedSgList TBaseFixture::MakeSgList() const
 {
     return TGuardedSgList(
         TSgList{TBlockDataRef{RangeData.data(), RangeData.size()}});
+}
+
+void TBaseFixture::CommitConfig()
+{
+    UNIT_ASSERT(Wait(ConfigCommits, 1, TDuration::Seconds(10)));
+    TCallback commit;
+    {
+        auto guard = TGuard(PromisesGuard);
+        UNIT_ASSERT_VALUES_EQUAL(1, ConfigCommits.size());
+        commit = std::move(ConfigCommits.back());
+        ConfigCommits.clear();
+    }
+    commit();
+
+    // Wait for the notification to run on the vchunk executor.
+    auto ready = NewPromise<void>();
+    auto wait = ready.GetFuture();
+    DirectBlockGroup->GetExecutor()->ExecuteSimple(
+        [ready]() mutable { ready.SetValue(); });
+    wait.GetValue(TDuration::Seconds(10));
 }
 
 bool TBaseFixture::WaitScheduledTasks(size_t count, TDuration timeout)

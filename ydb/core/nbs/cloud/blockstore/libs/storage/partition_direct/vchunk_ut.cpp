@@ -29,6 +29,96 @@ std::optional<ui64> GetSafeBarrierOnExecutor(
     return future.GetValue(TDuration::Seconds(10));
 }
 
+struct TCopyCommitFixture: TBaseFixture
+{
+    std::shared_ptr<TVChunk> VChunk;
+
+    void StartLastCopyRange()
+    {
+        Init();
+
+        // No spare host can take over when H0 goes offline.
+        VChunkConfig.DisableHost(3);
+        VChunkConfig.SetWatermark(0, DefaultVChunkSize - CopyRangeSize);
+        DirectBlockGroup->ReadBlocksFromDDiskHandler = [&](const auto&...)
+        {
+            auto promise = NewPromise<TDBGReadBlocksResponse>();
+            auto future = promise.GetFuture();
+            auto guard = TGuard(PromisesGuard);
+            ReadPromises.push_back(std::move(promise));
+            return future;
+        };
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&](const auto&...)
+        {
+            auto promise = NewPromise<TDBGWriteBlocksResponse>();
+            auto future = promise.GetFuture();
+            auto guard = TGuard(PromisesGuard);
+            WritePromises.push_back(std::move(promise));
+            return future;
+        };
+
+        VChunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            3,
+            DefaultVChunkSize,
+            Counters);
+        VChunk->Start();
+        DirectBlockGroup->GetExecutor()->ExecuteSimple(
+            [this] { VChunk->SetHostState(4, EHostState::TemporaryOffline); });
+        CommitConfig();
+
+        UNIT_ASSERT(WaitReadRequests(1, TDuration::Seconds(10)));
+        SetReadResult({.Error = MakeError(S_OK)}, true);
+        UNIT_ASSERT(WaitWriteRequests(1, TDuration::Seconds(10)));
+    }
+
+    void
+    FinishCopyWithPendingCommits(THostIndex host, EHostState state, ui32 code)
+    {
+        auto ready = NewPromise<void>();
+        auto wait = ready.GetFuture();
+        DirectBlockGroup->GetExecutor()->ExecuteSimple(
+            [this, host, state, code, ready]() mutable
+            {
+                VChunk->SetHostState(host, state);
+                VChunk->SetHostState(host, EHostState::Online);
+                SetWriteResult({.Error = MakeError(code)}, false);
+                // Skipping the completion must not stall later changes.
+                VChunk->SetHostState(3, EHostState::Online);
+                ready.SetValue();
+            });
+        wait.GetValue(TDuration::Seconds(10));
+
+        CommitConfig();
+        CommitConfig();
+        CommitConfig();
+        UNIT_ASSERT(ConfigCommits.empty());
+        UNIT_ASSERT(!AccessConfig(*VChunk).GetDisabledHosts().Get(3));
+    }
+
+    void StopAndDrainCopyRead()
+    {
+        UNIT_ASSERT(WaitReadRequests(1, TDuration::Seconds(10)));
+        VChunk->Stop().GetValue(TDuration::Seconds(10));
+
+        // Stop drops the copier, but the mock still owns the read response.
+        // Release the read executor and its range lock while VChunk is alive.
+        auto drained = NewPromise<void>();
+        auto wait = drained.GetFuture();
+        DirectBlockGroup->GetExecutor()->ExecuteSimple(
+            [this, drained]() mutable
+            {
+                SetReadResult({.Error = MakeError(S_OK)}, false);
+                drained.SetValue();
+            });
+        wait.GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(WritePromises.empty());
+    }
+};
+
 }   // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -254,6 +344,49 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         UNIT_ASSERT(!barrierAfterRestore.has_value());
     }
 
+    Y_UNIT_TEST_F(ShouldApplyHostChangesOnlyAfterEachCommit, TBaseFixture)
+    {
+        Init();
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            3,
+            DefaultVChunkSize,
+            Counters);
+        vchunk->Start();
+
+        auto ready = NewPromise<void>();
+        auto wait = ready.GetFuture();
+        DirectBlockGroup->GetExecutor()->ExecuteSimple(
+            [vchunk, ready]() mutable
+            {
+                vchunk->SetHostState(0, EHostState::TemporaryOffline);
+                vchunk->SetHostState(0, EHostState::Online);
+                vchunk->SetHostState(1, EHostState::TemporaryOffline);
+                ready.SetValue();
+            });
+        wait.GetValue(TDuration::Seconds(10));
+
+        UNIT_ASSERT(ScheduledTasks.empty());
+        auto check = [&](TStringBuf enabled)
+        {
+            UNIT_ASSERT_STRING_CONTAINS(
+                AccessConfig(*vchunk).DebugPrint(),
+                enabled);
+        };
+        check("Enabled{+++++}");
+        CommitConfig();
+        check("Enabled{-++++}");
+        CommitConfig();
+        check("Enabled{+++++}");
+        CommitConfig();
+        check("Enabled{+-+++}");
+        UNIT_ASSERT(ConfigCommits.empty());
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
     Y_UNIT_TEST_F(ShouldSwitchHostToTemporaryOfflineAndBack, TBaseFixture)
     {
         Init();
@@ -298,13 +431,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             "H4+{Disabled,0,0};",
             AccessBlocksDirtyMap(*vchunk).DebugPrintDDiskState());
 
-        // Scheduled DBResponse.
-        // TODO replace with real DB response.
-        {
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         // Config should be updated.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -336,13 +463,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             wait.GetValue(TDuration::Seconds(10));
         }
 
-        // Scheduled DBResponse.
-        // TODO replace with real DB response.
-        {
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         // Config should be updated.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -403,11 +524,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             AccessBlocksDirtyMap(*vchunk).DebugPrintDDiskState(),
             "H5-{Disabled,0,0}");
 
-        {
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         UNIT_ASSERT_VALUES_EQUAL(
             DirectBlockGroupHostCount + 1,
@@ -428,6 +545,125 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
 
         auto onStop = vchunk->Stop();
         onStop.GetValue(TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST_F(ShouldQueueEachHostOnceWhileCommitsArePending, TBaseFixture)
+    {
+        Init();
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            3,
+            DefaultVChunkSize,
+            Counters);
+        vchunk->Start();
+
+        const auto grow = [&](size_t target)
+        {
+            auto ready = NewPromise<void>();
+            auto wait = ready.GetFuture();
+            DirectBlockGroup->GetExecutor()->ExecuteSimple(
+                [vchunk, target, ready]() mutable
+                {
+                    // Mirror GrowVChunkToConnections on each AddHost.
+                    const auto count = vchunk->GetConfig().GetHostCount();
+                    for (size_t i = count + 1; i <= target; ++i) {
+                        vchunk->OnHostAppended(i);
+                    }
+                    ready.SetValue();
+                });
+            wait.GetValue(TDuration::Seconds(10));
+        };
+
+        const auto initial = DirectBlockGroupHostCount;
+        grow(initial + 1);
+        grow(initial + 2);
+        UNIT_ASSERT_VALUES_EQUAL(initial, AccessConfig(*vchunk).GetHostCount());
+        UNIT_ASSERT_VALUES_EQUAL(
+            initial + 2,
+            AccessBlocksDirtyMap(*vchunk).GetHostCount());
+
+        CommitConfig();
+        UNIT_ASSERT_VALUES_EQUAL(
+            initial + 1,
+            AccessConfig(*vchunk).GetHostCount());
+        grow(initial + 3);
+        UNIT_ASSERT_VALUES_EQUAL(
+            initial + 3,
+            AccessBlocksDirtyMap(*vchunk).GetHostCount());
+        CommitConfig();
+        UNIT_ASSERT_VALUES_EQUAL(
+            initial + 2,
+            AccessConfig(*vchunk).GetHostCount());
+        CommitConfig();
+        UNIT_ASSERT_VALUES_EQUAL(
+            initial + 3,
+            AccessConfig(*vchunk).GetHostCount());
+        UNIT_ASSERT(ConfigCommits.empty());
+        vchunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST_F(ShouldKeepWatermarkOnCopyWriteError, TCopyCommitFixture)
+    {
+        StartLastCopyRange();
+        FinishCopyWithPendingCommits(1, EHostState::TemporaryOffline, E_FAIL);
+
+        const auto watermark = AccessConfig(*VChunk).GetWatermark(0);
+        UNIT_ASSERT(watermark);
+        UNIT_ASSERT_VALUES_EQUAL(DefaultVChunkSize - CopyRangeSize, *watermark);
+
+        // Other commits must not bypass the delay. The retry only has to
+        // copy the last range, then wait for its own configuration commit.
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
+        UNIT_ASSERT(ScheduledTasks.front().Delay > TDuration::Zero());
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(WaitReadRequests(1, TDuration::Seconds(10)));
+        SetReadResult({.Error = MakeError(S_OK)}, true);
+        UNIT_ASSERT(WaitWriteRequests(1, TDuration::Seconds(10)));
+        SetWriteResult({.Error = MakeError(S_OK)}, true);
+        CommitConfig();
+        UNIT_ASSERT(!AccessConfig(*VChunk).GetWatermark(0));
+        VChunk->Stop().GetValue(TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST_F(ShouldSkipCopyRetryAfterStop, TCopyCommitFixture)
+    {
+        StartLastCopyRange();
+        FinishCopyWithPendingCommits(1, EHostState::TemporaryOffline, E_FAIL);
+
+        UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
+        VChunk->Stop().GetValue(TDuration::Seconds(10));
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT(ReadPromises.empty());
+        UNIT_ASSERT(ConfigCommits.empty());
+    }
+
+    Y_UNIT_TEST_F(ShouldSkipCopyRetryAfterReassignment, TCopyCommitFixture)
+    {
+        StartLastCopyRange();
+        FinishCopyWithPendingCommits(0, EHostState::Offline, E_FAIL);
+
+        // The new assignment already has one outstanding read. Firing the
+        // old retry must not replace its copier or start another read.
+        UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
+        UNIT_ASSERT_VALUES_EQUAL(1, ReadPromises.size());
+        RunScheduledTasks().GetValue(TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(1, ReadPromises.size());
+        StopAndDrainCopyRead();
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnoreCopyFromPreviousAssignment, TCopyCommitFixture)
+    {
+        StartLastCopyRange();
+        FinishCopyWithPendingCommits(0, EHostState::Offline, S_OK);
+
+        const auto watermark = AccessConfig(*VChunk).GetWatermark(0);
+        UNIT_ASSERT(watermark);
+        UNIT_ASSERT_VALUES_EQUAL(0, *watermark);
+        StopAndDrainCopyRead();
     }
 
     Y_UNIT_TEST_F(ShouldSwitchHostToOfflineAndBack, TBaseFixture)
@@ -520,14 +756,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             "H4+{Disabled,0,0};",
             AccessBlocksDirtyMap(*vchunk).DebugPrintDDiskState());
 
-        // Scheduled DBResponse.
-        // TODO replace with real DB response.
-        {
-            WaitScheduledTasks(1, TDuration::Seconds(10));
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         // Config should be updated.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -559,14 +788,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             wait.GetValue(TDuration::Seconds(10));
         }
 
-        // Scheduled DBResponse.
-        // TODO replace with real DB response.
-        {
-            WaitScheduledTasks(1, TDuration::Seconds(10));
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         // Config should be updated.
         UNIT_ASSERT_VALUES_EQUAL(
@@ -595,12 +817,7 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         }
 
         // Waiting for the coping to be completed.
-        {
-            WaitScheduledTasks(1, TDuration::Seconds(10));
-            UNIT_ASSERT_VALUES_EQUAL(1, ScheduledTasks.size());
-            auto task = RunScheduledTasks();
-            task.Wait(TDuration::Seconds(10));
-        }
+        CommitConfig();
 
         // Config should be updated.
         UNIT_ASSERT_VALUES_EQUAL(

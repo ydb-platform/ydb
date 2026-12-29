@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
+
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/partition_direct.pb.h>
@@ -119,8 +121,11 @@ struct TTxPartition
     {
         const TVChunkConfig VChunkConfig;
 
-        explicit TUpdateVChunkConfig(TVChunkConfig vChunkConfig)
+        TCallback OnPersisted;
+
+        TUpdateVChunkConfig(TVChunkConfig vChunkConfig, TCallback onPersisted)
             : VChunkConfig(std::move(vChunkConfig))
+            , OnPersisted(std::move(onPersisted))
         {}
 
         void Clear()

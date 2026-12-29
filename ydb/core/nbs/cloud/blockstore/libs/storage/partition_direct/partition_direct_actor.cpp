@@ -652,7 +652,11 @@ void TPartitionActor::HandleUpdateVChunkConfig(
         LogTitle.GetWithTime().c_str(),
         cfg.DebugPrint().c_str());
 
-    ExecuteTx(ctx, CreateTx<TUpdateVChunkConfig>(std::move(cfg)));
+    ExecuteTx(
+        ctx,
+        CreateTx<TUpdateVChunkConfig>(
+            std::move(cfg),
+            std::move(ev->Get()->OnPersisted)));
 }
 
 ///////////////////////////////////////////////////////////////////////////////

@@ -368,10 +368,14 @@ void TFastPathService::ScheduleAfterDelay(
         std::move(callback));
 }
 
-void TFastPathService::UpdateVChunkConfig(const TVChunkConfig& cfg)
+void TFastPathService::UpdateVChunkConfig(
+    const TVChunkConfig& cfg,
+    NYdb::NBS::TCallback onPersisted)
 {
     auto event =
-        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(cfg);
+        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(
+            cfg,
+            std::move(onPersisted));
     ActorSystem->Send(PartitionActorId, event.release());
 }
 

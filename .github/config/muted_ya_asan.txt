@@ -157,6 +157,7 @@ ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanPrechargeCompletedPrefix
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanRacyProgressAndDrop
 ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_export unittest.sole chunk
+ydb/core/tx/datashard/ut_import_s3_engine unittest.sole chunk
 ydb/core/tx/datashard/ut_replication DataShardReplication.ApplyAdvancesSmallSerialSequence
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/datashard/ut_truncate unittest.[*/*] chunk
@@ -173,6 +174,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexFai
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexKeepsReplicationRunning
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneFromPausedRetriesFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneIgnoresRemovalBackoff
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropAfterSchemaChangeKeepsControllerBootable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropCascadeAfterFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedDstDropBacksOff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
@@ -274,6 +276,7 @@ ydb/core/tx/schemeshard/ut_ttl TSchemeShardColumnTableTTL.AlterColumnTable_Negat
 ydb/core/tx/schemeshard/ut_ttl TSchemeShardTTLTests.ConditionalEraseRemovesRowWithNullEmbedding
 ydb/core/tx/schemeshard/ut_ttl unittest.[*/*] chunk
 ydb/core/tx/sequenceproxy/ut unittest.sole chunk
+ydb/core/tx/sequenceshard/ut unittest.sole chunk
 ydb/core/tx/tiering/ut ColumnShardTiers.DSConfigsStub
 ydb/core/viewer/tests test.py.TestViewer.test_transfer_describe
 ydb/core/ymq/actor/cloud_events/cloud_events_ut unittest.sole chunk

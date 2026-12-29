@@ -688,7 +688,11 @@ private:
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        const auto root = TPath::Init(importInfo->DomainPathId, Self);
+        const auto database = root.IsResolved() && !root.IsDeleted() && !root.IsUnderDeleting()
+            ? root.GetDomainPathString() : TString();
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1973,7 +1977,7 @@ private:
     void OnSchemeResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeResult);
 
-        const auto& msg = *SchemeResult->Get();
+        auto& msg = *SchemeResult->Get();
 
         YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult",
             {"id", msg.ImportId},
@@ -2015,6 +2019,14 @@ private:
 
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+
+        if (msg.ValidatedColumns) {
+            if (ctx.Monotonic() >= msg.ValidationDeadline) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "KQP column expression validation timed out", "cannot get scheme");
+            }
+            item.ValidatedColumns = std::move(*msg.ValidatedColumns);
         }
 
         if (IsCreatedByQuery(item)) {

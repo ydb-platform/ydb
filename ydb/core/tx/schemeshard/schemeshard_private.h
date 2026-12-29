@@ -136,11 +136,17 @@ namespace TEvPrivate {
         const bool Success;
         const TString Error;
 
-        TEvImportSchemeReady(ui64 id, ui32 itemIdx, bool success, const TString& error)
+        THolder<NKikimrSchemeOp::TTableDescription> ValidatedColumns;
+        const TMonotonic ValidationDeadline;
+
+        TEvImportSchemeReady(ui64 id, ui32 itemIdx, bool success, const TString& error,
+                THolder<NKikimrSchemeOp::TTableDescription> validatedColumns = {}, TMonotonic validationDeadline = {})
             : ImportId(id)
             , ItemIdx(itemIdx)
             , Success(success)
             , Error(error)
+            , ValidatedColumns(std::move(validatedColumns))
+            , ValidationDeadline(validationDeadline)
         {}
     };
 

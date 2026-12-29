@@ -399,6 +399,7 @@ PEERDIR(
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
     ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/column_expression_validation
     ydb/core/kqp/common/simple
     ydb/core/kqp/query_data
     ydb/core/metering

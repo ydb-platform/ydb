@@ -3,12 +3,16 @@
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
+#include <algorithm>
+#include <ranges>
+
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
 #include <ydb/core/protos/data_format_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/ydb_convert/compression.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -344,34 +348,70 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-void FillPartitioning(
-    TSchemeShard* ss,
-    NKikimrSchemeOp::TTableDescription& desc,
-    const TPathId& exportItemPathId)
+static bool FillSnapshotColumns(
+    NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& snapshot,
+    TString& error)
 {
-    auto copiedPath = GetDescription(ss, exportItemPathId);
-    const auto& copiedTable = copiedPath.GetTable();
+    using TColumn = NKikimrSchemeOp::TColumnDescription;
+    if (!std::ranges::any_of(table.GetColumns(), &TColumn::HasDefaultFromExpression)
+        && !std::ranges::any_of(snapshot.GetColumns(), &TColumn::HasDefaultFromExpression))
+    {
+        return true;
+    }
 
-    *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
-    *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+    const auto physicalColumns = std::views::filter([](const TColumn& column) {
+        return !column.HasDefaultFromExpression() || column.GetDefaultFromExpression().GetStored();
+    });
+    const auto samePhysicalColumn = [](const TColumn& source, const TColumn& copy) {
+        return source.GetId() == copy.GetId()
+            && source.GetName() == copy.GetName()
+            && source.GetType() == copy.GetType()
+            && source.GetFamily() == copy.GetFamily()
+            && source.GetFamilyName() == copy.GetFamilyName()
+            && source.GetDefaultFromSequence() == copy.GetDefaultFromSequence();
+    };
+    // The exported index, family and sequence metadata comes from the live table.
+    if (!std::ranges::equal(table.GetColumns() | physicalColumns, snapshot.GetColumns() | physicalColumns,
+            samePhysicalColumn))
+    {
+        error = "Physical columns changed after the export snapshot";
+        return false;
+    }
+
+    table.MutableColumns()->CopyFrom(snapshot.GetColumns());
+    table.MutableKeyColumnNames()->CopyFrom(snapshot.GetKeyColumnNames());
+    table.MutableKeyColumnIds()->CopyFrom(snapshot.GetKeyColumnIds());
+    table.MutableMultiColumnStatistics()->CopyFrom(snapshot.GetMultiColumnStatistics());
+    return true;
 }
 
-void FillTableDescription(
+bool FillTableDescription(
     TSchemeShard* ss,
     NKikimrSchemeOp::TBackupTask& task,
     const TPath& sourcePath,
-    const TPath& exportItemPath)
+    const TPath& exportItemPath,
+    TExportInfo::EKind kind,
+    TString& error)
 {
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
-        return;
+        return true;
     }
 
     auto sourceDescription = GetDescription(ss, sourcePath.Base()->PathId);
     if (sourceDescription.HasTable()) {
-        FillSetValForSequences(
-            ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-        FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-        for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
+        auto& table = *sourceDescription.MutableTable();
+        const auto& exportItemPathId = exportItemPath.Base()->PathId;
+        FillSetValForSequences(ss, table, exportItemPathId);
+        const auto copiedPath = GetDescription(ss, exportItemPathId);
+        const auto& copiedTable = copiedPath.GetTable();
+        if (kind != TExportInfo::EKind::YT && !FillSnapshotColumns(table, copiedTable, error)) {
+            return false;
+        }
+        *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
+        *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+
+        for (const auto& cdcStream : table.GetCdcStreams()) {
             auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
@@ -383,6 +423,7 @@ void FillTableDescription(
     }
 
     task.MutableTable()->CopyFrom(sourceDescription);
+    return true;
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
@@ -402,32 +443,33 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
 
-    const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
+    TPath parentPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
 
+    TString tableName;
     if (item.ParentIdx == Max<ui32>()) {
-        modifyScheme.SetWorkingDir(exportPath.PathString());
-        task.SetTableName(ToString(itemIdx));
-
-        FillTableDescription(
-            ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
+        tableName = ToString(itemIdx);
     } else {
-        auto parentPath = exportPath.Child(ToString(item.ParentIdx));
+        parentPath.Dive(ToString(item.ParentIdx));
 
         auto childParts = SplitPath(item.SourcePathName);
         Y_ABORT_UNLESS(!childParts.empty());
 
-        auto childName = std::move(childParts.back());
+        tableName = std::move(childParts.back());
         childParts.pop_back();
 
         for (const auto& part : childParts) {
             parentPath.Dive(part);
         }
+    }
 
-        modifyScheme.SetWorkingDir(parentPath.PathString());
-        task.SetTableName(childName);
+    modifyScheme.SetWorkingDir(parentPath.PathString());
+    task.SetTableName(tableName);
 
-        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName));
+    if (!FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(tableName), exportInfo.Kind, error))
+    {
+        return nullptr;
     }
 
     if (exportInfo.Kind != TExportInfo::EKind::YT

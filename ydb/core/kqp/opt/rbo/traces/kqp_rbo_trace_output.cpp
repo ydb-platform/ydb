@@ -97,7 +97,7 @@ TRBOTraceOutput::~TRBOTraceOutput() {
 }
 
 void TRBOTraceOutput::Flush() {
-    if (!Output || !Output->isOpen()) {
+    if (!Log || !Log->NeedToLog() || !Output || !Output->isOpen()) {
         return;
     }
 

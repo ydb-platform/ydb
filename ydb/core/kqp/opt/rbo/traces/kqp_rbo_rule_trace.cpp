@@ -64,7 +64,7 @@ optimizer_trace::Tile BuildPlanTile(optimizer_trace::Tile tile, TOpRoot& root, T
     tile.body = std::move(tree);
     AddPlanWidgets(tile, root, state);
     if (enrichRule) ctx.TraceLog.ApplyPostBuildEnrichers(tile, state);
-    state.FinishSymbols();
+    state.FinishSnapshot();
     tile.bindings = std::move(state.Bindings);
     return tile;
 }
@@ -95,7 +95,12 @@ void TTraceBuildState::Define(TInfoUnitId id, const std::string& node, std::stri
     }
 }
 
-void TTraceBuildState::FinishSymbols() {
+void TTraceBuildState::FinishSnapshot() {
+    auto& visible = OperatorIds.Visible;
+    for (auto it = visible.begin(); it != visible.end();) {
+        if (OperatorTargets.contains(it->first.Get())) ++it;
+        else visible.erase(it++);
+    }
     if (Names.empty()) return;
     auto& symbols = Bindings->symbols.emplace();
     symbols.title = "Columns";
@@ -118,80 +123,100 @@ void TTraceBuildState::FinishSymbols() {
 TRuleTraceAttempt::TRuleTraceAttempt(TRBOContext& ctx, TStringBuf ruleName)
     : Ctx(ctx)
 {
-    if (Ctx.NeedToLog()) {
-        Tile = optimizer_trace::Tile::text(ToStdString(ruleName), {});
-        Ctx.TraceLog.SetCurrentRuleTile(&*Tile);
-    }
+    Ctx.TraceLog.BeginRule(ruleName);
 }
 
 TRuleTraceAttempt::~TRuleTraceAttempt() {
-    if (Tile) {
-        Ctx.TraceLog.SetCurrentRuleTile(nullptr);
-        Ctx.TraceLog.ClearPostBuildEnrichers();
-    }
+    Ctx.TraceLog.EndRule();
 }
 
 void TRuleTraceAttempt::Submit(TOpRoot& root, TStringBuf stageName, bool applied) {
-    if (!Tile || (!applied && (!Tile->info || Tile->info->tabs.empty()))) return;
-    Ctx.TraceLog.SetCurrentRuleTile(nullptr);
+    auto* tile = Ctx.TraceLog.CurrentRuleTile();
+    if (!tile || (!applied && (!tile->info || tile->info->tabs.empty()))) return;
     PreparePlanTrace(root, Ctx, stageName);
-    Ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(*Tile), root, Ctx, true));
+    Ctx.TraceLog.Capture([&] {
+        Ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(*tile), root, Ctx, true));
+    });
 }
 
 void SubmitQueryInputTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& input) {
-    if (!ctx.NeedToLog()) {
-        return;
-    }
+    auto& log = ctx.TraceLog;
+    log.Capture([&] {
+        log.SetStage("Plan input");
+        if (!log.QueryText().empty()) {
+            log.Submit(optimizer_trace::Tile::text("Query text", log.QueryText(), std::nullopt, optimizer_trace::TextLanguage::Sql));
+        }
+        SubmitAstTile(ctx, "AST before RewriteSelect", ctx.KqpCtx.RboTraceAstBeforeRewriteSelect);
+        const auto& rewritten = ctx.KqpCtx.RboTraceAstAfterRewriteSelect;
+        SubmitAstTile(ctx, "AST after RewriteSelect", rewritten);
+        if (input != rewritten) SubmitAstTile(ctx, "AST entering RBO", input);
+    });
+}
 
-    ctx.TraceLog.SetStage("Plan input");
-    if (const auto& queryText = ctx.TraceLog.QueryText()) {
-        ctx.TraceLog.Submit(optimizer_trace::Tile::text(
-            "Query text", *queryText, std::nullopt, optimizer_trace::TextLanguage::Sql));
-    }
-    SubmitAstTile(ctx, "AST before RewriteSelect", ctx.KqpCtx.RboTraceAstBeforeRewriteSelect);
-    const auto& rewritten = ctx.KqpCtx.RboTraceAstAfterRewriteSelect;
-    SubmitAstTile(ctx, "AST after RewriteSelect", rewritten);
-    if (input != rewritten) {
-        SubmitAstTile(ctx, "AST entering RBO", input);
-    }
+void SubmitPhysicalBodiesTrace(TRBOContext& ctx, const TVector<const TStage*>& stages,
+                               const THashMap<ui32, NYql::TExprNode::TPtr>& bodies) {
+    ctx.TraceLog.Capture([&] {
+        // Storage stages can consist of a source alone.
+        TVector<NYql::TExprNode::TPtr> ordered;
+        for (const auto* stage : stages) {
+            if (const auto* body = bodies.FindPtr(stage->Id())) ordered.push_back(*body);
+        }
+        if (!ordered.empty()) SubmitPhysicalStagesTrace(ctx, "After operator conversion to AST", ordered);
+    });
+}
+
+void SubmitPhysicalStagesTrace(TRBOContext& ctx, TStringBuf title, const TVector<NYql::TExprNode::TPtr>& stages) {
+    ctx.TraceLog.Capture([&] {
+        ctx.TraceLog.SetStage("Physical AST generation");
+        ctx.TraceLog.Submit(NYqlAstTrace::PhysicalListTile(ctx.ExprCtx, ToStdString(title), stages, "Stages", "Stage"));
+    });
+}
+
+void SubmitTransactionsTrace(TRBOContext& ctx, const TVector<NYql::TExprNode::TPtr>& transactions) {
+    ctx.TraceLog.Capture([&] {
+        ctx.TraceLog.SetStage("Physical AST generation");
+        ctx.TraceLog.Submit(NYqlAstTrace::PhysicalListTile(ctx.ExprCtx, "After physical transaction assembly",
+            transactions, "Transactions", "Transaction"));
+    });
 }
 
 void SubmitFinalQueryTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& output) {
-    if (ctx.NeedToLog()) {
+    ctx.TraceLog.Capture([&] {
         ctx.TraceLog.SetStage("Physical AST generation");
         SubmitAstTile(ctx, "Final physical query", output, NYqlAstTrace::PhysicalSeries);
-    }
+    });
 }
 
 void SubmitInitialPlanTrace(TOpRoot& root, TRBOContext& ctx, size_t rootIndex) {
-    if (!ctx.NeedToLog()) {
-        return;
-    }
-    ctx.TraceLog.SetStage("Plan input");
+    if (!ctx.NeedToLog()) return;
     PreparePlanTrace(root, ctx, "Plan input");
-
-    auto tile = optimizer_trace::Tile::tree("Original plan", {});
-    ctx.TraceLog.StartPlan(rootIndex);
-    ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false));
+    ctx.TraceLog.Capture([&] {
+        ctx.TraceLog.SetStage("Plan input");
+        ctx.TraceLog.StartPlan(rootIndex);
+        auto tile = optimizer_trace::Tile::tree("Original plan", {});
+        ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false));
+    });
 }
 
 void SubmitGlobalStageTrace(TOpRoot& root, TRBOContext& ctx, const IRBOStage& stage) {
     // Rule-based passes report each applied rule. Whole-plan passes such as
-    // stage assignment have no individual rules and used to be invisible.
+    // stage assignment have no individual rules.
     if (!ctx.NeedToLog() || dynamic_cast<const TRuleBasedStage*>(&stage)) return;
     PreparePlanTrace(root, ctx, stage.StageName);
-    auto tile = optimizer_trace::Tile::tree(ToStdString(stage.StageName), {});
-    ctx.TraceLog.SetStage(root.PlanProps.StageGraph.Stages().empty() ? "Global rewrites" : "Physical planning");
-    ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false), /*onlyIfChanged=*/true);
+    ctx.TraceLog.Capture([&] {
+        auto tile = optimizer_trace::Tile::tree(ToStdString(stage.StageName), {});
+        ctx.TraceLog.SetStage(root.PlanProps.StageGraph.Stages().empty() ? "Global rewrites" : "Physical planning");
+        ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false), /*onlyIfChanged=*/true);
+    });
 }
 
 void SubmitFinalPlanTrace(TOpRoot& root, TRBOContext& ctx) {
-    if (!ctx.NeedToLog()) return;
-    // The optimizer has now recomputed statistics and finalized the output
-    // names. Keep this checkpoint even if the last pass only changed estimates.
-    ctx.TraceLog.SetStage("Physical planning");
-    auto tile = optimizer_trace::Tile::tree("Final RBO plan", {});
-    ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false));
+    ctx.TraceLog.Capture([&] {
+        // The optimizer has now finalized estimates and display names.
+        ctx.TraceLog.SetStage("Physical planning");
+        auto tile = optimizer_trace::Tile::tree("Final RBO plan", {});
+        ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(tile), root, ctx, false));
+    });
 }
 
 } // namespace NKikimr::NKqp

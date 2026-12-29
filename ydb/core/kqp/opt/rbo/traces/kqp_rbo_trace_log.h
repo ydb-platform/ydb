@@ -1,10 +1,11 @@
 #pragma once
 
-#include <util/generic/hash.h>
-#include <util/generic/ptr.h>
+#include <util/generic/strbuf.h>
+#include <util/system/types.h>
 
+#include <exception>
 #include <functional>
-#include <optional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -15,7 +16,6 @@ struct Tile;
 
 namespace NKikimr::NKqp {
 
-class IOperator;
 class TInfoUnitRegistry;
 enum class TStageEdgeId : ui32;
 struct TTraceBuildState;
@@ -32,17 +32,29 @@ public:
     using TPostBuildEnricher = std::function<void(optimizer_trace::Tile&, TTraceBuildState&)>;
 
     void Configure(TSubmitCallback submit, bool forceTypes = false);
-    bool ForceTypes() const { return ForceTypes_; }
-    bool NeedToLog() const;
-    void SetQueryText(std::optional<std::string> queryText);
-    const std::optional<std::string>& QueryText() const;
+    bool NeedToLog() const { return static_cast<bool>(Active); }
+    bool ForceTypes() const;
+    void SetQueryText(std::string queryText);
+    const std::string& QueryText() const;
 
-    void SetStage(std::string name);
+    // Run diagnostic work only. Never wrap an optimizer operation here.
+    // On failure leave the last committed checkpoint recoverable.
+    template <class F>
+    void Capture(F&& build) {
+        if (!Active) return;
+        try {
+            build();
+        } catch (const std::exception&) {
+            CaptureFailed();
+        }
+    }
+
+    void SetStage(TStringBuf name);
     optimizer_trace::Tile* CurrentRuleTile();
-    void SetCurrentRuleTile(optimizer_trace::Tile* tile);
+    void BeginRule(TStringBuf title);
+    void EndRule();
     void AddPostBuildEnricher(TPostBuildEnricher enricher);
     void ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, TTraceBuildState& state);
-    void ClearPostBuildEnrichers();
 
     void StartPlan(size_t rootIndex);
     // Record a choice at the point where it is made. Later rewrites can
@@ -59,17 +71,9 @@ public:
     void Submit(optimizer_trace::Tile tile);
 
 private:
-    // Retain traced operators so a reused address never anchors an unrelated plan node.
-    THashMap<TIntrusivePtr<IOperator>, ui64> OperatorIds;
-    std::string CurrentStage;
-    THashMap<TStageEdgeId, TPartitioning> PartitioningDecisions;
-    std::string PlanSeries;
-    std::string LastPlanKey;
-    optimizer_trace::Tile* CurrentTile = nullptr;
-    TSubmitCallback SubmitTraceTile;
-    bool ForceTypes_ = false;
-    std::vector<TPostBuildEnricher> PostBuildEnrichers;
-    std::optional<std::string> QueryText_;
+    struct TSession;
+    std::unique_ptr<TSession> Active;
+    void CaptureFailed();
 };
 
 } // namespace NKikimr::NKqp

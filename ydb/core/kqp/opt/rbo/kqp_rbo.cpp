@@ -277,7 +277,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
                 const auto& stage = Stages[stageIndex];
                 TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
                 if (rboCtx.NeedToLog()) {
-                    rboCtx.TraceLog.SetStage(std::string(stage->StageName.c_str()));
+                    rboCtx.TraceLog.SetStage(stage->StageName);
                 }
                 YQL_CLOG(TRACE, CoreDq) << "Running stage: " << stage->StageName;
                 if (stage->NeedsInitialProps()) {

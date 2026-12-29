@@ -2,7 +2,10 @@
 #include <ydb/core/kqp/opt/rbo/explain/kqp_explain_context.h>
 #include <ydb/core/kqp/opt/rbo/explain/kqp_explain_format.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_columns.h>
+#include <ydb/core/kqp/opt/rbo/html_log/cpp/optimizer_trace_output.h>
+#include <ydb/core/kqp/opt/rbo/html_log/kqp_rbo_trace_request.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
+#include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_trace_output.h>
 #include <ydb/core/kqp/opt/rbo/rules/kqp_cbo_trees.h>
 #include <ydb/core/kqp/opt/rbo/rules/traces/kqp_cbo_trace.h>
 #include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_rule_trace.h>
@@ -149,7 +152,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
             TVector<const TItemExprType*>{ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(a), key), after}));
         f.Props.ColumnLineage.Add(b, {.SourceAlias = "r", .ColumnName = "key", .Relation = 1});
         auto root = f.Root(join, {});
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
         const auto plan = BuildPlanNodeFromRoot(*root, ctx, 0, state);
         const auto rightColumn = [&](const auto& op) {
@@ -159,7 +162,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         };
         UNIT_ASSERT_VALUES_EQUAL(rightColumn(plan), "Optional<Uint64> · /r#1/key");
         UNIT_ASSERT_VALUES_EQUAL(rightColumn(plan.children.at(1)), "Uint64 · /r#1/key");
-        state.FinishSymbols();
+        state.FinishSnapshot();
         const auto& symbols = state.Bindings->symbols->rows;
         UNIT_ASSERT_VALUES_EQUAL(symbols.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(symbols.at(1).definition, plan.children.at(1).id);
@@ -171,12 +174,12 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
     Y_UNIT_TEST(DuplicateProducersCannotBecomeArbitraryJumpTargets) {
         NTests::TIdTestContext f;
         const auto a = f.Id("key");
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         TTraceBuildState state(ids, f.Props.InfoUnitRegistry);
         state.BindName(a);
         state.Define(a, "op-2", "String");
         state.Define(a, "op-9", "String");
-        state.FinishSymbols();
+        state.FinishSnapshot();
         const auto& symbols = state.Bindings->symbols->rows;
         UNIT_ASSERT_VALUES_EQUAL(symbols.size(), 1);
         UNIT_ASSERT(symbols.front().definition.empty());
@@ -191,7 +194,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         auto lookup = MakeIntrusive<TOpTableLookup>(rows, f.Pos, left->TableCallable,
             TUnorderedIUs{value}, TOpTableLookup::TLookupKeys{{key, "storage_key"}});
         auto root = f.Root(lookup, {});
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         const auto snapshot = [&]() {
             TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
             return BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
@@ -218,7 +221,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
             auto filter = MakeIntrusive<TOpFilter>(f.Read({a}), f.Pos,
                 MakeBinaryPredicate("==", f.Column(a), MakeConstant("String", value, f.Pos, &f.ExprCtx)));
             auto root = f.Root(filter, {});
-            THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+            TTraceOperatorIds ids;
             TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
             return BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
         };
@@ -252,6 +255,80 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         UNIT_ASSERT_VALUES_EQUAL(normal.FormatExpression(expr, registry), display);
     }
 
+    Y_UNIT_TEST(DisabledLoggingIsOnePointerAndSkipsAllWork) {
+        static_assert(sizeof(TRBOTraceLog) == sizeof(void*));
+        TRBOTraceLog log;
+        log.Capture([] { UNIT_FAIL("Disabled tracing constructed a payload"); });
+        UNIT_ASSERT(!log.ForceTypes());
+        UNIT_ASSERT(!log.CurrentRuleTile());
+    }
+
+    Y_UNIT_TEST(TraceErrorsStopOnlyCapture) {
+        NTests::TIdTestContext f;
+        auto& log = f.RboCtx.TraceLog;
+        auto root = f.Root(f.Read({f.Id("key")}), {});
+        size_t snapshots = 0;
+        log.Configure([&](const auto&, auto) { ++snapshots; return true; });
+        SubmitInitialPlanTrace(*root, f.RboCtx, 0);
+        {
+            TRuleTraceAttempt attempt(f.RboCtx, "Rule");
+            log.AddPostBuildEnricher([](auto&, auto&) { throw yexception() << "Broken extension"; });
+            attempt.Submit(*root, "Group", true);
+        }
+        UNIT_ASSERT(!log.NeedToLog());
+        UNIT_ASSERT_VALUES_EQUAL(snapshots, 1);
+        SubmitFinalPlanTrace(*root, f.RboCtx);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots, 1);
+        log.Configure([](const auto&, auto) -> bool { throw yexception() << "Broken destination"; });
+        SubmitInitialPlanTrace(*root, f.RboCtx, 0);
+        UNIT_ASSERT(!log.NeedToLog());
+    }
+
+    Y_UNIT_TEST(FailedSnapshotKeepsCheckpointWithoutReportingCompletion) {
+        using optimizer_trace::TraceEvent;
+        NTests::TIdTestContext f;
+        auto root = f.Root(f.Read({f.Id("key")}), {});
+        auto request = std::make_shared<TRboTraceRequest>();
+        TVector<TraceEvent> markers;
+        request->Observer = [&](TraceEvent event, std::string_view) {
+            if (event != TraceEvent::Record) markers.push_back(event);
+            return true;
+        };
+        {
+            TRBOTraceOutput output(f.RboCtx, request);
+            SubmitInitialPlanTrace(*root, f.RboCtx, 0);
+            TRuleTraceAttempt attempt(f.RboCtx, "Fail");
+            f.RboCtx.TraceLog.AddPostBuildEnricher([](auto&, auto&) { throw yexception() << "Broken extension"; });
+            attempt.Submit(*root, "Group", true);
+            output.Flush();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(markers.size(), 2);
+        UNIT_ASSERT(markers[0] == TraceEvent::Begin);
+        UNIT_ASSERT(markers[1] == TraceEvent::Checkpoint);
+    }
+
+    Y_UNIT_TEST(TraceReleasesRemovedOperatorsAndDoesNotRecycleIds) {
+        NTests::TIdTestContext f;
+        auto& log = f.RboCtx.TraceLog;
+        log.Configure([](const auto&, auto) { return true; });
+        const auto key = f.Id("key");
+        auto root = f.Root(f.Read({key}), {});
+        const auto render = [&] {
+            auto state = log.BuildState(root->PlanProps.InfoUnitRegistry);
+            const auto node = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
+            state.FinishSnapshot();
+            UNIT_ASSERT_VALUES_EQUAL(state.OperatorIds.Visible.size(), 1);
+            return node.id;
+        };
+        const auto first = render();
+        UNIT_ASSERT_VALUES_EQUAL(first, render());
+        root->GetInput() = f.Read({key});
+        UNIT_ASSERT_UNEQUAL(first, render());
+        log.StartPlan(1);
+        auto state = log.BuildState(root->PlanProps.InfoUnitRegistry);
+        UNIT_ASSERT(state.OperatorIds.Visible.empty());
+    }
+
     Y_UNIT_TEST(TraceDoesNotRefreshReplicateOrBindPlanExpressions) {
         NTests::TIdTestContext f;
         const auto key = f.Id("key");
@@ -271,7 +348,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         expr.BindPlanProps(nullptr);
         const size_t count = registry.Size();
 
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         TTraceBuildState state(ids, registry);
         state.Bindings->prefix = "%unit_";
         const auto tile = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
@@ -402,7 +479,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         const auto a = f.Id("a"), b = f.Id("b");
         auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Inner", TJoinIUs{{a, b}});
         auto root = f.Root(join, {});
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         const auto snapshot = [&]() {
             TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
             return BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
@@ -435,7 +512,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
             join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
             join->Props.UseBlockHashJoin = blocks;
             auto root = f.Root(join, {});
-            THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+            TTraceOperatorIds ids;
             TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
             const auto plan = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
             UNIT_ASSERT_STRING_CONTAINS(plan.label, implementation);
@@ -470,7 +547,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
             props.BindStageInput(*join, input, edge);
         }
 
-        THashMap<TIntrusivePtr<IOperator>, ui64> ids;
+        TTraceOperatorIds ids;
         TTraceBuildState state(ids, root->PlanProps.InfoUnitRegistry);
         const auto plan = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
         for (const auto& [_, targets] : state.OperatorTargets) {
@@ -518,6 +595,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         const auto& edge = graph.Connect(source, sink, MakeIntrusive<TMapConnection>(graph.AllocateOutput(source)));
         props.BindStageInput(*join, 0, edge);
         auto& log = f.RboCtx.TraceLog;
+        log.Configure([](const auto&, auto) { return true; });
         log.StartPlan(0);
         log.RecordReuse(edge.Id(), std::array<ui32, 1>{a});
         auto state = log.BuildState(props.InfoUnitRegistry);
@@ -548,6 +626,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
             MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{}, graph.AllocateOutput(source), true));
         props.BindStageInput(*join, 1, shuffle);
         auto& log = f.RboCtx.TraceLog;
+        log.Configure([](const auto&, auto) { return true; });
         auto exchange = [&](const char* key, bool note = false) {
             auto state = log.BuildState(root->PlanProps.InfoUnitRegistry);
             const auto plan = BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
@@ -580,6 +659,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         auto join = MakeIntrusive<TOpJoin>(f.Read({a, b}), f.Read({c, d}), f.Pos, "Inner", TJoinIUs{{a, c}, {b, d}});
         auto root = f.Root(join, {});
         auto& log = f.RboCtx.TraceLog;
+        log.Configure([](const auto&, auto) { return true; });
         const auto snapshot = [&] {
             auto state = log.BuildState(root->PlanProps.InfoUnitRegistry);
             return BuildPlanNodeFromRoot(*root, f.ExprCtx, 0, state);
@@ -627,8 +707,8 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
 
         auto& log = f.RboCtx.TraceLog;
         log.Configure([](const std::string&, Tile) { return true; });
-        auto tile = Tile::tree("CBO", {});
-        log.SetCurrentRuleTile(&tile);
+        TRuleTraceAttempt attempt(f.RboCtx, "CBO");
+        auto& tile = *log.CurrentRuleTile();
         TVector<TCBOLeaf> leaves{{left, {}, "l", "l"}, {right, {}, "r", "r"}};
         const auto run = AddCboRunTrace(f.RboCtx, leaves, {}, {}, nullptr);
         run->Result = join;
@@ -637,7 +717,6 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         state.OperatorTargets[right.Get()] = {Target::subtree("b")};
         state.OperatorTargets[join.Get()] = {Target::subtree("j")};
         log.ApplyPostBuildEnrichers(tile, state);
-        log.SetCurrentRuleTile(nullptr);
 
         const auto& tab = tile.info.value().tabs.back();
         UNIT_ASSERT_VALUES_EQUAL(tab.title, "Shuffles");
@@ -677,8 +756,8 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         const auto shuffle = BuildShuffleEliminationContext(tree, rels, leaves);
         auto& log = f.RboCtx.TraceLog;
         log.Configure([](const std::string&, Tile) { return true; });
-        auto tile = Tile::tree("CBO", {});
-        log.SetCurrentRuleTile(&tile);
+        TRuleTraceAttempt attempt(f.RboCtx, "CBO");
+        auto& tile = *log.CurrentRuleTile();
         const auto run = AddCboRunTrace(f.RboCtx, leaves, {}, {}, shuffle.FSM);
         UNIT_ASSERT(run);
         run->Search.Capture(MakeJoinHypergraph<std::bitset<64>>(tree, {}, false));
@@ -691,7 +770,6 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         state.OperatorTargets[left.Get()] = {Target::node("first")};
         state.OperatorTargets[right.Get()] = {Target::node("second")};
         log.ApplyPostBuildEnrichers(tile, state);
-        log.SetCurrentRuleTile(nullptr);
 
         const auto& tabs = tile.info.value().tabs;
         UNIT_ASSERT_VALUES_EQUAL(tabs.size(), 3);

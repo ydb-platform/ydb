@@ -892,7 +892,9 @@ optimizer_trace::Node BuildPlanNode(
     TTraceBuildState& state,
     TPlanFormatter& formatter)
 {
-    const auto it = state.OperatorIds.try_emplace(TIntrusivePtr<IOperator>(op), state.OperatorIds.size() + 1).first;
+    auto& ids = state.OperatorIds;
+    const auto [it, fresh] = ids.Visible.try_emplace(TIntrusivePtr<IOperator>(op), ids.Next);
+    if (fresh) ++ids.Next;
     const auto id = "op-" + std::to_string(it->second);
     auto [binding, inserted] = state.OperatorTargets.try_emplace(op);
     if (!inserted) return optimizer_trace::Node::ref(id);

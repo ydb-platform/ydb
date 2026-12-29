@@ -1,9 +1,7 @@
 #pragma once
 
-#include "../html_log/cpp/optimizer_trace.h"
 #include "../kqp_rbo.h"
 
-#include <optional>
 #include <util/generic/strbuf.h>
 
 namespace NKikimr::NKqp {
@@ -21,13 +19,16 @@ public:
 
 private:
     TRBOContext& Ctx;
-    std::optional<optimizer_trace::Tile> Tile;
 };
 
 void SubmitQueryInputTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& input);
 void SubmitInitialPlanTrace(TOpRoot& root, TRBOContext& ctx, size_t rootIndex);
 void SubmitGlobalStageTrace(TOpRoot& root, TRBOContext& ctx, const IRBOStage& stage);
 void SubmitFinalPlanTrace(TOpRoot& root, TRBOContext& ctx);
+void SubmitPhysicalBodiesTrace(TRBOContext& ctx, const TVector<const TStage*>& stages,
+                               const THashMap<ui32, NYql::TExprNode::TPtr>& bodies);
+void SubmitPhysicalStagesTrace(TRBOContext& ctx, TStringBuf title, const TVector<NYql::TExprNode::TPtr>& stages);
+void SubmitTransactionsTrace(TRBOContext& ctx, const TVector<NYql::TExprNode::TPtr>& transactions);
 void SubmitFinalQueryTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& output);
 
 } // namespace NKikimr::NKqp

@@ -7,7 +7,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_operator.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 #include <ydb/core/kqp/opt/rbo/physical_conversion/kqp_rbo_physical_convertion_utils.h>
-#include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_yql_ast_trace.h>
+#include <ydb/core/kqp/opt/rbo/traces/kqp_rbo_rule_trace.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/library/yql/dq/opt/dq_opt_build.h>
@@ -153,12 +153,6 @@ TExprNode::TPtr ExpandEmptyWideIterator(const TExprNode& node, TExprContext& ctx
         return ctx.NewCallable(pos, "FromFlow", {std::move(wide)});
     }
     return wide;
-}
-
-void SubmitPhysicalStagesTrace(TRBOContext& rboCtx, const std::string& title, const TVector<TExprNode::TPtr>& stages) {
-    if (rboCtx.NeedToLog()) {
-        rboCtx.TraceLog.Submit(NYqlAstTrace::PhysicalListTile(rboCtx.ExprCtx, title, stages, "Stages", "Stage"));
-    }
 }
 
 } // anonymous namespace
@@ -327,20 +321,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
     TVector<TExprNode::TPtr> phyStages;
     auto& graph = Graphs[rootIdx];
     const auto stages = graph.TopologicalOrder();
-    if (RBOCtx.NeedToLog()) {
-        // Bodies are still separate here, before connections and final stages
-        // are built. Some storage stages have only a source, without a body.
-        TVector<TExprNode::TPtr> bodies;
-        for (const auto* stage : stages) {
-            const auto& byId = Stages[rootIdx];
-            if (const auto it = byId.find(stage->Id()); it != byId.end()) {
-                bodies.push_back(it->second);
-            }
-        }
-        if (!bodies.empty()) {
-            SubmitPhysicalStagesTrace(RBOCtx, "After operator conversion to AST", bodies);
-        }
-    }
+    SubmitPhysicalBodiesTrace(RBOCtx, stages, Stages[rootIdx]);
     auto& ctx = RBOCtx.ExprCtx;
 
     const auto singlePartitionReads = GetSinglePartitionReadStages(*Roots[rootIdx], *RBOCtx.KqpCtx.Config);
@@ -820,10 +801,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
     for (auto& [index, binding] : orderedResults) {
         resultBindings.push_back(std::move(binding));
     }
-    if (RBOCtx.NeedToLog()) {
-        RBOCtx.TraceLog.Submit(NYqlAstTrace::PhysicalListTile(RBOCtx.ExprCtx, "After physical transaction assembly",
-            transactions, "Transactions", "Transaction"));
-    }
+    SubmitTransactionsTrace(RBOCtx, transactions);
     return Build<TKqpPhysicalQuery>(ctx, pos)
         .Transactions().Add(transactions).Build()
         .Results().Add(resultBindings).Build()

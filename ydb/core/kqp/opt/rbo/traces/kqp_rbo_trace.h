@@ -17,6 +17,13 @@ inline bool CanDisplayTraceGraph(size_t nodes, size_t edges) {
     return nodes <= 150 && edges <= 300;
 }
 
+// Retain the previous snapshot just long enough to disambiguate reused
+// addresses. IDs remain monotonic even when a removed subtree is released.
+struct TTraceOperatorIds {
+    THashMap<TIntrusivePtr<IOperator>, ui64> Visible;
+    ui64 Next = 1;
+};
+
 struct TTraceBuildState {
     struct TName {
         size_t Slot = 0;
@@ -25,9 +32,9 @@ struct TTraceBuildState {
 
     const TName& BindName(TInfoUnitId id);
     void Define(TInfoUnitId id, const std::string& node, std::string type = {});
-    void FinishSymbols();
+    void FinishSnapshot();
 
-    TTraceBuildState(THashMap<TIntrusivePtr<IOperator>, ui64>& ids, const TInfoUnitRegistry& registry,
+    TTraceBuildState(TTraceOperatorIds& ids, const TInfoUnitRegistry& registry,
                      const TRBOTraceLog* log = nullptr)
         : Registry(registry)
         , OperatorIds(ids)
@@ -36,7 +43,7 @@ struct TTraceBuildState {
 
     const TInfoUnitRegistry& Registry;
     std::shared_ptr<optimizer_trace::TextBindings> Bindings = std::make_shared<optimizer_trace::TextBindings>();
-    THashMap<TIntrusivePtr<IOperator>, ui64>& OperatorIds;
+    TTraceOperatorIds& OperatorIds;
     const TRBOTraceLog* Log;
     THashMap<ui32, std::vector<optimizer_trace::Target>> StageTargets;
     THashMap<ui32, std::vector<std::string>> StageSources;

@@ -5,93 +5,114 @@
 #include <charconv>
 #include <cstring>
 #include <util/generic/hash_set.h>
+#include <yql/essentials/utils/log/log.h>
 #include <string_view>
 #include <utility>
 
 namespace NKikimr::NKqp {
 
+struct TRBOTraceLog::TSession {
+    TSubmitCallback Submit;
+    bool ForceTypes = false;
+    std::string QueryText;
+    std::string Stage;
+    std::string Series;
+    std::string LastPlanKey;
+    TTraceOperatorIds OperatorIds;
+    THashMap<TStageEdgeId, TPartitioning> Partitioning;
+    std::optional<optimizer_trace::Tile> Rule;
+    std::vector<TPostBuildEnricher> Enrichers;
+};
+
 TRBOTraceLog::TRBOTraceLog() = default;
 TRBOTraceLog::~TRBOTraceLog() = default;
 
-TTraceBuildState TRBOTraceLog::BuildState(const TInfoUnitRegistry& registry) {
-    return TTraceBuildState(OperatorIds, registry, this);
-}
-
 void TRBOTraceLog::Configure(TSubmitCallback submit, bool forceTypes) {
-    ForceTypes_ = forceTypes;
-    OperatorIds.clear();
-    PartitioningDecisions.clear();
-    PostBuildEnrichers.clear();
-    CurrentStage.clear();
-    PlanSeries.clear();
-    LastPlanKey.clear();
-    CurrentTile = nullptr;
-    SubmitTraceTile = std::move(submit);
-    QueryText_.reset();
+    Active.reset();
+    if (submit) {
+        Active = std::make_unique<TSession>();
+        Active->Submit = std::move(submit);
+        Active->ForceTypes = forceTypes;
+    }
 }
 
-bool TRBOTraceLog::NeedToLog() const {
-    return static_cast<bool>(SubmitTraceTile);
+void TRBOTraceLog::CaptureFailed() {
+    // Diagnostic exceptions can include SQL or literal values. Do not copy
+    // them into ordinary server logs.
+    Active.reset();
+    YQL_CLOG(WARN, CoreDq) << "Stopped recording RBO trace while formatting a snapshot";
 }
 
-void TRBOTraceLog::SetQueryText(std::optional<std::string> queryText) {
-    QueryText_ = std::move(queryText);
+bool TRBOTraceLog::ForceTypes() const {
+    return Active && Active->ForceTypes;
 }
 
-const std::optional<std::string>& TRBOTraceLog::QueryText() const {
-    return QueryText_;
+void TRBOTraceLog::SetQueryText(std::string queryText) {
+    if (Active) Active->QueryText = std::move(queryText);
 }
 
-void TRBOTraceLog::SetStage(std::string name) {
-    CurrentStage = std::move(name);
+const std::string& TRBOTraceLog::QueryText() const {
+    return Active->QueryText;
+}
+
+void TRBOTraceLog::SetStage(TStringBuf name) {
+    if (Active) Active->Stage.assign(name.data(), name.size());
+}
+
+TTraceBuildState TRBOTraceLog::BuildState(const TInfoUnitRegistry& registry) {
+    return TTraceBuildState(Active->OperatorIds, registry, this);
+}
+
+void TRBOTraceLog::BeginRule(TStringBuf title) {
+    Capture([&] {
+        Active->Rule = optimizer_trace::Tile::text(std::string(title.data(), title.size()), {});
+    });
+}
+
+void TRBOTraceLog::EndRule() {
+    if (!Active) return;
+    Active->Rule.reset();
+    Active->Enrichers.clear();
 }
 
 optimizer_trace::Tile* TRBOTraceLog::CurrentRuleTile() {
-    return CurrentTile;
-}
-
-void TRBOTraceLog::SetCurrentRuleTile(optimizer_trace::Tile* tile) {
-    if (tile) {
-        ClearPostBuildEnrichers();
-    }
-    CurrentTile = tile;
+    return Active && Active->Rule ? &*Active->Rule : nullptr;
 }
 
 void TRBOTraceLog::AddPostBuildEnricher(TPostBuildEnricher enricher) {
-    PostBuildEnrichers.push_back(std::move(enricher));
+    if (CurrentRuleTile()) Active->Enrichers.push_back(std::move(enricher));
 }
 
 void TRBOTraceLog::ApplyPostBuildEnrichers(optimizer_trace::Tile& tile, TTraceBuildState& state) {
-    for (const auto& enricher : PostBuildEnrichers) {
+    for (const auto& enricher : Active->Enrichers) {
         enricher(tile, state);
     }
 }
 
-void TRBOTraceLog::ClearPostBuildEnrichers() {
-    PostBuildEnrichers.clear();
-}
-
-// A Map preserves partitioning, but does not store which keys satisfied
-// the requirement. Capture the chosen order while the planner still has it.
-// Subsequent rewrites can change the input metadata or remove this edge.
 void TRBOTraceLog::RecordReuse(TStageEdgeId edge, std::span<const ui32> keys) {
-    PartitioningDecisions[edge] = {TPartitioning::EOrigin::Reuse, {keys.begin(), keys.end()}};
+    Capture([&] {
+        Active->Partitioning[edge] = {TPartitioning::EOrigin::Reuse, {keys.begin(), keys.end()}};
+    });
 }
 
 void TRBOTraceLog::RecordHashChoice(TStageEdgeId edge, bool matchColumnShard) {
-    using EOrigin = TPartitioning::EOrigin;
-    PartitioningDecisions[edge] = {matchColumnShard ? EOrigin::ColumnShard : EOrigin::Default, {}};
+    Capture([&] {
+        using EOrigin = TPartitioning::EOrigin;
+        Active->Partitioning[edge] = {matchColumnShard ? EOrigin::ColumnShard : EOrigin::Default, {}};
+    });
 }
 
 const TRBOTraceLog::TPartitioning* TRBOTraceLog::Partitioning(TStageEdgeId edge) const {
-    return PartitioningDecisions.FindPtr(edge);
+    return Active ? Active->Partitioning.FindPtr(edge) : nullptr;
 }
 
 void TRBOTraceLog::StartPlan(size_t rootIndex) {
+    if (!Active) return;
     // Each root owns its own registry, stage edges and optimization history.
-    PartitioningDecisions.clear();
-    PlanSeries = rootIndex ? "RBO " + std::to_string(rootIndex + 1) : "RBO";
-    LastPlanKey.clear();
+    Active->OperatorIds.Visible.clear();
+    Active->Partitioning.clear();
+    Active->Series = rootIndex ? "RBO " + std::to_string(rootIndex + 1) : "RBO";
+    Active->LastPlanKey.clear();
 }
 
 namespace {
@@ -206,17 +227,18 @@ std::string PlanKey(const optimizer_trace::Tile& tile) {
 } // anonymous namespace
 
 void TRBOTraceLog::SubmitPlan(optimizer_trace::Tile tile, bool onlyIfChanged) {
+    if (!Active) return;
     auto key = PlanKey(tile);
-    if (onlyIfChanged && LastPlanKey == key) return;
-    LastPlanKey = std::move(key);
-    tile.series = PlanSeries;
+    if (onlyIfChanged && Active->LastPlanKey == key) return;
+    Active->LastPlanKey = std::move(key);
+    tile.series = Active->Series;
     Submit(std::move(tile));
 }
 
 void TRBOTraceLog::Submit(optimizer_trace::Tile tile) {
-    if (SubmitTraceTile && !SubmitTraceTile(CurrentStage, std::move(tile))) {
-        Configure({});
-    }
+    Capture([&] {
+        if (!Active->Submit(Active->Stage, std::move(tile))) Active.reset();
+    });
 }
 
 } // namespace NKikimr::NKqp

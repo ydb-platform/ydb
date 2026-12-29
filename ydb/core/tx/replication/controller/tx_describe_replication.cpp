@@ -426,15 +426,15 @@ public:
             return true;
         }
 
-        if (PrivEv->Get()->Partial) {
-            return DescribeReplication(Replication, true);
+        const auto* info = Self->TargetDescriberInfos.FindPtr(PrivEv->Sender);
+        const bool includeStats = info && info->Carry.IncludeStats;
+        if (!PrivEv->Get()->Partial) {
+            Replication->RemoveTargetDescriber(PrivEv->Sender);
+            if (const auto cursor = PrivEv->Get()->Cursor; info && cursor) {
+                Replication->SetTargetDescriberCursor(includeStats, *cursor);
+            }
         }
-
-        Replication->RemoveTargetDescriber(PrivEv->Sender);
-        if (const auto cursor = PrivEv->Get()->Cursor) {
-            Replication->SetTargetDescriberCursor(*cursor);
-        }
-        return DescribeReplication(Replication, true);
+        return DescribeReplication(Replication, includeStats);
     }
 
     bool DescribeReplication(TReplication::TPtr replication, bool includeStats) {
@@ -668,27 +668,13 @@ public:
 
         if (merged) {
             ctx.Send(to, BuildResult(Replication, carry.IncludeStats, &*merged).Release());
-            return;
-        }
-
-        THolder<TEvController::TEvDescribeReplicationResult> reply;
-        if (last) {
-            reply = std::move(Result);
+        } else if (last) {
+            ctx.Send(to, Result.Release());
         } else {
-            reply = MakeHolder<TEvController::TEvDescribeReplicationResult>();
-            reply->Record.CopyFrom(Result->Record);
+            auto result = MakeHolder<TEvController::TEvDescribeReplicationResult>();
+            result->Record.CopyFrom(Result->Record);
+            ctx.Send(to, result.Release());
         }
-
-        if (Replication && !carry.IncludeStats) {
-            for (auto& target : *reply->Record.MutableTargets()) {
-                target.ClearInitialScanProgress();
-            }
-            auto& state = *reply->Record.MutableState();
-            if (state.HasStandBy()) {
-                state.MutableStandBy()->ClearInitialScanProgress();
-            }
-        }
-        ctx.Send(to, reply.Release());
     }
 
     void Complete(const TActorContext& ctx) override {
@@ -752,32 +738,25 @@ public:
             }
             carry.IncludeStats = PubEv->Get()->Record.GetIncludeStats();
 
-            // Concurrent stats requests share a running describer that covers their targets.
+            // Keep one round per mode so stalled tables cannot occupy all the topic request slots.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 auto* info = Self->TargetDescriberInfos.FindPtr(describer);
-                if (info && info->Revision == revision
+                if (!info || info->Carry.IncludeStats != carry.IncludeStats) {
+                    continue;
+                }
+
+                // Replayed callers keep their original deadline.
+                if (Carry) {
+                    ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
+                }
+                if (info->Revision == revision
                     && AllOf(TargetsToDescribe, [info](const auto& x) { return info->Targets.contains(x.first); }))
                 {
-                    // A replayed caller may have less time than the describer: it enforces the caller's deadline.
-                    if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
-                    }
                     info->Waiters.emplace_back(Sender, std::move(carry));
-                    return;
-                }
-            }
-            // Let table stats start even when a topic-only round is stalled.
-            // Bound concurrent rounds to one per request mode.
-            for (const auto& describer : Replication->GetTargetDescribers()) {
-                if (auto* info = Self->TargetDescriberInfos.FindPtr(describer);
-                    info && info->Carry.IncludeStats == carry.IncludeStats)
-                {
-                    if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
-                    }
+                } else {
                     info->Queued.emplace_back(std::move(PubEv), std::move(carry));
-                    return;
                 }
+                return;
             }
 
             TTargetDescriberInfo info{.Revision = revision};
@@ -790,7 +769,7 @@ public:
                 Replication->GetId(),
                 Replication->GetYdbProxy(),
                 revision,
-                Replication->GetTargetDescriberCursor(),
+                Replication->GetTargetDescriberCursor(carry.IncludeStats),
                 carry.Deadline,
                 std::move(TargetsToDescribe)));
             info.Carry = std::move(carry);

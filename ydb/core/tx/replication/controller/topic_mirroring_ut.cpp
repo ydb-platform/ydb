@@ -30,6 +30,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
@@ -178,6 +179,18 @@ public:
         const auto result = Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(SchemeShard,
             new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(path));
         return result->Get()->GetRecord().GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+    }
+
+    void ReplyTableProgress(const TEvYdbProxy::TEvDescribeTableRequest::TPtr& request, const TString& stream) {
+        Ydb::Table::DescribeTableResult table;
+        auto& changefeed = *table.add_changefeeds();
+        changefeed.set_name(stream);
+        changefeed.mutable_initial_scan_progress()->set_parts_total(4);
+        changefeed.mutable_initial_scan_progress()->set_parts_completed(1);
+        Destination.GetRuntime().Send(IEventHandle::Create(request->Sender, request->GetRecipientRewrite(),
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, request->Cookie));
     }
 
     void WaitMirror(bool enabled) {
@@ -1105,34 +1118,59 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                 CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
         test.WaitMirror(true);
-        WaitForReplication(env, [&] {
-            return DescribeTopicLag(env, "/Root/replication", "/Root/topic", false).has_value();
-        }, "first consumer lag measurement");
-
         const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
         const auto pathId = env.GetPathId("/Root/replication");
-        auto send = [&](bool includeStats) {
+        auto send = [&](const TActorId& sender, bool includeStats) {
             auto request = MakeHolder<TEvController::TEvDescribeReplication>();
             pathId.ToProto(request->Record.MutablePathId());
             request->Record.SetIncludeStats(includeStats);
-            env.SendAsync(controller, std::move(request));
+            ForwardToTablet(runtime, controller, sender, request.Release());
         };
+
+        using TReply = TEvController::TEvDescribeReplicationResult;
+        auto findTable = [](const auto& record) {
+            return FindIfPtr(record.GetTargets(), [](const auto& target) { return target.GetSrcPath() == "/Root/src/t"; });
+        };
+        TString stream;
+        WaitForReplication(env, [&] {
+            send(env.GetSender(), false);
+            auto reply = runtime.GrabEdgeEvent<TReply>(env.GetSender());
+            if (const auto* table = findTable(reply->Get()->Record)) {
+                stream = table->GetSrcStreamName();
+            }
+            return !stream.empty();
+        }, "table changefeed");
 
         NActors::TBlockEvents<TEvYdbProxy::TEvDescribeConsumerRequest> consumers(runtime);
         NActors::TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest> tables(runtime, [&](const auto& ev) {
             const auto* actor = runtime.FindActor(ev->Sender);
             return actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER;
         });
-        send(StatsFirst);
+        const auto plain = runtime.AllocateEdgeActor();
+        const auto detailed = runtime.AllocateEdgeActor();
+        send(StatsFirst ? detailed : plain, StatsFirst);
         runtime.WaitFor("pending topic lag", [&] { return !consumers.empty(); });
-        send(!StatsFirst);
-        runtime.WaitFor("table describe before topic timeout", [&] { return !tables.empty(); }, TDuration::Seconds(1));
+        send(StatsFirst ? plain : detailed, !StatsFirst);
+        runtime.WaitFor("independent describes", [&] {
+            return consumers.size() == 2 && tables.size() == 1;
+        }, TDuration::Seconds(1));
+        test.ReplyTableProgress(tables.front(), stream);
 
-        for (ui32 i = 0; i < 2; ++i) {
-            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender(), TDuration::Seconds(6)));
+        for (const auto& sender : {plain, detailed}) {
+            auto reply = runtime.GrabEdgeEvent<TReply>(sender, TDuration::Seconds(6));
+            UNIT_ASSERT(reply);
+            const auto& record = reply->Get()->Record;
+            const auto* table = findTable(record);
+            UNIT_ASSERT(table);
+            const auto& state = record.GetState().GetStandBy();
+            if (sender == detailed) {
+                UNIT_ASSERT_VALUES_EQUAL(table->GetInitialScanProgress(), 25);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetInitialScanProgress(), 25);
+            } else {
+                UNIT_ASSERT(!table->HasInitialScanProgress());
+                UNIT_ASSERT(!state.HasInitialScanProgress());
+            }
         }
-        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), StatsFirst ? 1 : 2);
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {

@@ -326,7 +326,7 @@ enum EFlag {
 message TBridgePileSyncInfo {
     optional uint64 BytesRemaining = 1; // left to copy into the pile; a lower bound while GroupsNotEstimated isn't zero
     optional uint64 BytesPerSecond = 2; // copy rate over the last minute
-    optional uint64 SecondsLeft = 3; // BytesRemaining / BytesPerSecond, when the rate isn't zero
+    optional uint64 SecondsLeft = 3; // BytesRemaining / BytesPerSecond, when all groups are estimated and the rate isn't zero
     optional uint32 GroupsNotEstimated = 4; // groups not synced yet, which no scan over all the blobs has been done for
     map<string, uint32> GroupsInStage = 5; // groups by sync stage, SYNCED ones included
 }

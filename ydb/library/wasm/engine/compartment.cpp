@@ -1,4 +1,5 @@
 #include "intrinsics.h"
+#include "stack_bounds.h"
 #include "system_libraries.h"
 #include "wavm_private_imports.h"
 
@@ -1589,26 +1590,19 @@ Runtime::ModuleRef LoadBuiltinUdfs()
 
 namespace {
 
-bool CheckFreeStackSpace(size_t space)
-{
-    // Host stack grows downward. StackBegin is the low address of the mapping.
-    const TCurrentThreadLimits limits;
-    if (!limits.StackBegin || limits.StackLength == 0) {
-        return true;
-    }
-    const auto* stackBegin = static_cast<const char*>(limits.StackBegin);
-    const auto* frame = static_cast<const char*>(__builtin_frame_address(0));
-    if (frame < stackBegin || frame >= stackBegin + limits.StackLength) {
-        return true;
-    }
-    return static_cast<size_t>(frame - stackBegin) >= space;
-}
-
 void CheckStackDepth()
 {
     static const int MinimumStackFreeSpace = 8_KB;
 
-    if (!CheckFreeStackSpace(MinimumStackFreeSpace)) {
+    // A compartment can run on different workers. Cache the stack bounds
+    // on the executing thread and check the current frame at every guest entry.
+    static thread_local NDetail::TStackBounds bounds;
+    const auto frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    const auto getBounds = [] {
+        const TCurrentThreadLimits limits;
+        return NDetail::TStackBounds{ reinterpret_cast<uintptr_t>(limits.StackBegin), limits.StackLength };
+    };
+    if (!bounds.CheckFreeSpace(frame, MinimumStackFreeSpace, getBounds)) {
         THROW_ERROR_EXCEPTION("Expression depth causes stack overflow");
     }
 }

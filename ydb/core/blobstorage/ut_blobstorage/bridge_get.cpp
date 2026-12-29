@@ -234,7 +234,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
             return true;
         };
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, update.release()), 1);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, update.release()), 1);
         NBridgeTest::WaitUntil(env, [&] { return !requested.empty(); }, "missing pile group request",
             TDuration::MilliSeconds(100), 30);
         env.Runtime->FilterFunction = {};
@@ -378,7 +378,7 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
                 }
                 nodes->emplace_back(node, "", "", "", 0, TNodeLocation(loc));
             }
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(reader), GetNameserviceActorId(),
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(reader), GetNameserviceActorId(),
                 NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), reader);
             env.Sim(TDuration::MilliSeconds(100));
         };

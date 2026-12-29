@@ -169,7 +169,7 @@ void TestRestart(ERestartPoint point) {
     auto query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(recoveringDisk, TInstant::Max(),
         NKikimrBlobStorage::FastRead);
     query->AddExtremeQuery(TLogoBlobID(blob, 1), 0, 0);
-    env.Runtime->Send(IEventHandle::Create(queue, edge, query.release()), recoveringNode);
+    env.Runtime->Send(IEventHandle::New(queue, edge, query.release()), recoveringNode);
     auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ResultSize(), 1);

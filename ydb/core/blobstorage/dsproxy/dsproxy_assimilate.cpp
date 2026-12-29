@@ -1,5 +1,7 @@
 #include "dsproxy.h"
 
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+
 namespace NKikimr {
 
 class TBlobStorageGroupAssimilateRequest : public TBlobStorageGroupRequestActor {
@@ -451,6 +453,22 @@ public:
         }
     }
 
+    bool IsComplete(const TBlob& blob) const {
+        if (!Info->IsInNormalState()) {
+            return false; // the scan reads the realms that index queries don't count on
+        }
+        TSubgroupPartLayout layout;
+        for (ui32 part = 0; part < blob.PartDisks.size(); ++part) {
+            for (ui32 disk = 0; disk < Info->Type.BlobSubgroupSize(); ++disk) {
+                if (blob.PartDisks[part] & (1u << disk) && Info->Type.PartFits(part + 1, disk)) {
+                    layout.AddItem(disk, part, Info->Type);
+                }
+            }
+        }
+        return Info->GetBlobState(blob.Id.Hash(), layout, TBlobStorageGroupInfo::TSubgroupVDisks(&Info->GetTopology())) ==
+            TBlobStorageGroupInfo::EBS_FULL;
+    }
+
     void Merge() {
         TStackVec<ui8, 32> requests;
 
@@ -516,6 +534,7 @@ public:
                 },
                 [&](TBlob& blob) {
                     SkipBlobsUpTo.emplace(blob.Id);
+                    blob.Complete = IncludePartPlacement && IsComplete(blob);
                     Result->Blobs.push_back(blob);
                 }
             }, item);

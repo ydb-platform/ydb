@@ -62,6 +62,7 @@ struct TSchemaRoundRequest {
     TVector<TString> LegacyDstPaths;
     THashSet<ui64> LegacyReadyStreams;
     THashSet<TString> LegacyTopics; // canonical src paths: described even when not replicable or not joinable, for adoption to classify
+    THashSet<TString> LegacyTables; // canonical src paths
 
     struct TScanCheck {
         ui64 TargetId = 0;

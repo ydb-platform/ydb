@@ -760,6 +760,12 @@
 (let try_cast_double (Apply try_cast_entry (DataType 'Double) cast_double_converter))
 (let try_cast_string (Apply try_cast_entry (DataType 'Utf8) cast_string_converter))
 (let try_cast_binary (Apply try_cast_entry (DataType 'String) cast_binary_converter))
+(let raise_error_typed (lambda '(result_type)
+    (Udf 'SparkRuntime.RaiseError (Void)
+        (TupleType (TupleType (OptionalType (DataType 'String))) (StructType) result_type))))
+(let raise_error_1 (Apply raise_error_typed (NullType)))
+(export raise_error_1)
+(export raise_error_typed)
 (let ifnull (lambda '(left right) (Coalesce
     (Apply common_interval_value left right)
     (Apply common_interval_value right left)

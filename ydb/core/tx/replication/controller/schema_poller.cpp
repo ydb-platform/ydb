@@ -21,6 +21,7 @@
 #include <util/generic/deque.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/list.h>
 #include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -40,11 +41,12 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         DescribeTable,
         DescribeTopic,
         CheckKnown,
-        ConfirmListed, // lists a directory again for the topics whose describe failed with SCHEME_ERROR
+        ConfirmListed, // lists a directory again for the objects whose describe failed with SCHEME_ERROR or UNAUTHORIZED
         CheckScan, // best effort: a failure leaves the scan unconfirmed for a later round
         ListAncestor, // a directory between the database and a scope root, to tie the root to the database
     };
 
+    static constexpr auto TopicKind = TReplication::ETargetKind::Topic;
     static constexpr TStringBuf SysDirPrefix = ".sys:"; // a database identity read from <db>/.sys
 
     struct TRequest {
@@ -54,7 +56,8 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         size_t ObjectIdx = 0;
         TReplication::ETargetKind ObjectKind = TReplication::ETargetKind::Table;
         TBackoff Backoff = TBackoff(5);
-        TString Error; // a describe that failed with SCHEME_ERROR, waiting for its confirmation
+        TString Error; // a describe that failed with SCHEME_ERROR or UNAUTHORIZED, waiting for its confirmation
+        bool Denied = false; // that describe failed with UNAUTHORIZED
         ui64 TargetId = 0;
         TString StreamName;
         bool Recheck = false; // the identity check after the walk
@@ -103,7 +106,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             break;
         }
         // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.
-        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(id << 1));
+        Schedule(Request.RequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>(id << 1));
         Inflight.emplace(id, std::move(req));
     }
 
@@ -138,18 +141,20 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             return false;
         }
         const ui64 id = NextId++;
-        Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+        Schedule(req.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
         Waiting.emplace(id, std::move(req));
         return true;
+    }
+
+    static bool Covers(const TString& src, const TString& path) {
+        return path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/");
     }
 
     // Longest matching root wins, so overlapping roots map a path deterministically.
     std::optional<TString> MapToDst(const TString& path) const {
         const std::pair<TString, TString>* best = nullptr;
         for (const auto& root : Roots) {
-            const auto& src = root.first;
-            if (path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/")
-                && (!best || src.size() > best->first.size())) {
+            if (Covers(root.first, path) && (!best || root.first.size() > best->first.size())) {
                 best = &root;
             }
         }
@@ -249,6 +254,15 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             }
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
+            }
+            for (auto it = DeferredScans.begin(); it != DeferredScans.end();) {
+                it->second.erase(req->SrcPath);
+                if (it->second.empty()) {
+                    SendRequest(std::move(it->first));
+                    it = DeferredScans.erase(it);
+                } else {
+                    ++it;
+                }
             }
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -354,7 +368,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             case NYdb::NScheme::ESchemeEntryType::Topic:
             case NYdb::NScheme::ESchemeEntryType::PqGroup: {
                 if (!Request.FollowTopics) {
-                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", true});
+                    Result->NotReplicatedObjects.push_back({src, "Topics are not followed", TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 // A legacy mirror is still described: the round may adopt it, but joins nothing new.
@@ -365,14 +379,14 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                         // The listing shows a new creation at a followed path: retire the old target, join nothing.
                         ReplacedPaths.insert(src);
                     }
-                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", true});
+                    Result->NotReplicatedObjects.push_back({src, "Topic replication is not enabled", TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 if (MirrorError) {
                     YDB_LOG_INFO("Topic not replicated",
                         {"path", src},
                         {"reason", MirrorError});
-                    Result->NotReplicatedObjects.push_back({src, MirrorError, true});
+                    Result->NotReplicatedObjects.push_back({src, MirrorError, TopicKind, ToString(child.CreatedAt.TxId)});
                     break;
                 }
                 if (!SeenObjects.insert(src).second) {
@@ -419,6 +433,9 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
+        }
+        if (result.GetStatus() == NYdb::EStatus::UNAUTHORIZED && !FailsReplicationOnObjectError()) {
+            return QueueConfirmation(*req, result);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -469,11 +486,10 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         const auto& result = ev->Get()->Result;
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-            // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
-            req->Error = StatusString(result);
-            const TString parent(ExtractParent(req->SrcPath));
-            ConfirmQueue[parent].push_back(std::move(*req));
-            return MaybeDone();
+            return QueueConfirmation(*req, result);
+        }
+        if (result.GetStatus() == NYdb::EStatus::UNAUTHORIZED && !FailsReplicationOnObjectError()) {
+            return QueueConfirmation(*req, result);
         }
         if (!result.IsSuccess()) {
             if (MaybeRetry(*req, result)) {
@@ -523,7 +539,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                 // A known path is still checked: a topic where a table was is the table gone.
                 Ineligible.insert(req->ObjectIdx);
                 SeenObjects.erase(req->SrcPath);
-                Result->NotReplicatedObjects.push_back({req->SrcPath, error, true});
+                Result->NotReplicatedObjects.push_back({req->SrcPath, error, TopicKind, topic.Identity});
                 return MaybeDone();
             }
             topic.Issue = error;
@@ -591,7 +607,6 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             return FailMismatch(TStringBuilder() << "Source database identity changed: "
                 << IdentityChange(Request.SourceDatabaseIdentity, identity));
         }
-        StartScanChecks();
         // A new identity is stored only after a walk that checked the stored roots.
         const bool newIdentity = identity && !Request.SourceDatabaseIdentity;
         const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
@@ -604,8 +619,11 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                 {"knownVersion", *Request.KnownVersion});
             Result->Version = Request.KnownVersion;
             Checking = WalkSkipped = true;
+            StartScanChecks();
             return MaybeDone();
         }
+        // Without a database identity, a stored scope root fences the scans under it until its describe.
+        StartScanChecks(!identity);
         StartWalk();
     }
 
@@ -762,6 +780,14 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         return seen;
     }
 
+    // Gone, or not describable by this account: one fresh listing per directory tells the two apart.
+    void QueueConfirmation(TRequest& req, const NYdb::TStatus& status) {
+        req.Error = StatusString(status);
+        req.Denied = status.GetStatus() == NYdb::EStatus::UNAUTHORIZED;
+        ConfirmQueue[TString(ExtractParent(req.SrcPath))].push_back(std::move(req));
+        MaybeDone();
+    }
+
     void StartConfirmations() {
         for (auto& [parent, batch] : ConfirmQueue) {
             ConfirmBatches[parent] = std::move(batch);
@@ -791,45 +817,50 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         MaybeDone();
     }
 
-    // The fresh listing decides whether the topic the walk listed is still the one at its path.
+    // The fresh listing decides whether the object the walk listed is still the one at its path.
     void ConfirmOne(const TRequest& failed, const NYdb::NScheme::TSchemeEntry* entry) {
-        auto& topic = Result->Objects[failed.ObjectIdx];
-        const bool same = entry && IsKind(entry->Type, TReplication::ETargetKind::Topic)
-            && ToString(entry->CreatedAt.TxId) == topic.Identity;
+        auto& object = Result->Objects[failed.ObjectIdx];
+        const bool same = entry && IsKind(entry->Type, object.Kind)
+            && ToString(entry->CreatedAt.TxId) == object.Identity;
         if (!same) {
-            YDB_LOG_DEBUG("Topic vanished before describe",
+            YDB_LOG_DEBUG("Object vanished before describe",
                 {"path", failed.SrcPath});
-            if (entry && Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                // The followed topic is gone and something else stands at its path.
-                ReplacedPaths.insert(topic.SrcPath);
+            if (entry && Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
+                // The followed object is gone and something else stands at its path.
+                ReplacedPaths.insert(object.SrcPath);
             }
             VanishedObjects.insert(failed.ObjectIdx);
             SeenObjects.erase(failed.SrcPath);
             return;
         }
-        // Still listed as the same topic: this account cannot describe it.
-        YDB_LOG_WARN("Topic cannot be described",
+        // Still listed as the same object: this account cannot describe it.
+        YDB_LOG_WARN("Object cannot be described",
             {"path", failed.SrcPath},
             {"error", failed.Error});
-        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-            // An error has no creation step to tie it to the listed topic: never fail a followed topic on it.
+        const bool topic = object.Kind == TReplication::ETargetKind::Topic;
+        // A target made before the catalog may follow this object: its adoption waits for a describe.
+        const bool legacy = failed.Denied && (topic ? Request.LegacyTopics : Request.LegacyTables).contains(object.SrcPath);
+        if (legacy || Known.contains(std::make_pair(object.SrcPath, object.Identity))) {
+            // An error has no creation step to tie it to the listed object: never fail a followed object on it.
             if (failed.Backoff.HasMore()) {
                 auto retry = failed;
                 retry.Error.clear();
+                retry.Denied = false;
                 const ui64 id = NextId++;
-                Schedule(retry.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Schedule(retry.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
                 Waiting.emplace(id, std::move(retry));
                 return;
             }
             return KeepUndescribed(failed);
         }
-        if (KnownKinds.contains(topic.SrcPath)) {
+        if (KnownKinds.contains(object.SrcPath)) {
             // Both listings agree on a replacement of a known object: the known one is gone.
-            ReplacedPaths.insert(topic.SrcPath);
+            ReplacedPaths.insert(object.SrcPath);
         }
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
-        Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
+        Result->NotReplicatedObjects.push_back({failed.SrcPath,
+            TStringBuilder() << "Cannot describe " << (topic ? "topic" : "table") << ": " << failed.Error, object.Kind, object.Identity});
     }
 
     // Listing and describe disagree on the object (a stale side, or another database: TxIds repeat there, steps differ).
@@ -844,7 +875,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
             {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
         if (req.Backoff.HasMore()) {
             const ui64 id = NextId++;
-            Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+            Schedule(req.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
             Waiting.emplace(id, std::move(req));
             return true;
         }
@@ -1009,7 +1040,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         }
         DescribingDestinations = DestinationsDescribed = true;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
-        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(DestinationsTimeoutTag));
+        Schedule(Request.RequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>(DestinationsTimeoutTag));
     }
 
     // An entry that cannot be described stays unknown: its adoption waits for a round that can.
@@ -1208,7 +1239,7 @@ public:
     }
 
     // Sent after the opening identity check, so the closing one brackets every confirmation.
-    void StartScanChecks() {
+    void StartScanChecks(bool gateOnRoots = false) {
         ScanChecksStarted = true;
         auto checks = Request.ScanChecks;
         SortBy(checks, [](const auto& check) { return check.TargetId; });
@@ -1217,8 +1248,19 @@ public:
         }), checks.end());
         checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
         for (const auto& check : checks) {
-            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
-                .StreamName = check.StreamName});
+            TRequest req{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName};
+            THashSet<TString> fences;
+            for (const auto& [src, dst] : Roots) {
+                if (gateOnRoots && Covers(src, CanonizePath(check.SrcPath)) && Request.SourceRootIdentities.contains(src)) {
+                    fences.insert(src);
+                }
+            }
+            if (!fences.empty()) {
+                DeferredScans.emplace_back(std::move(req), std::move(fences));
+            } else {
+                SendRequest(std::move(req));
+            }
             Result->LastScanCheck = check.TargetId;
         }
     }
@@ -1273,12 +1315,13 @@ private:
     THashSet<size_t> VanishedObjects;
     THashSet<size_t> Ineligible;
     THashSet<TString> ReplacedPaths; // known objects replaced by an object this round skips
-    THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
+    THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
     bool Partial = false; // an object was left undescribed
     bool Rechecked = false;
     bool ScanChecksStarted = false;
+    TList<std::pair<TRequest, THashSet<TString>>> DeferredScans; // scan checks, until every stored root above them is described
     bool WalkSkipped = false; // the version answered: nothing is listed or rechecked
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

@@ -67,7 +67,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         if (!Snapshot) {
             Snapshot = std::make_shared<const TDescribeResult::TResult>(std::move(Result));
         }
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
         PassAway();
     }
 
@@ -81,7 +81,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Handle(TEvPrivate::TEvJoinTargetDescriber::TPtr& ev) {
         if (ev->Get()->Deadline < DeadlineAt) {
             Waiters.push_back(ev->Get()->Waiter);
-            Schedule(ev->Get()->Deadline - TActivationContext::Now(), new TEvents::TEvWakeup(Waiters.size()));
+            Schedule(ev->Get()->Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>(Waiters.size()));
         }
     }
 
@@ -91,7 +91,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             return Reply();
         }
         // A waiter out of time gets the stats collected so far.
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
             GetSnapshot(), true));
     }
 
@@ -223,7 +223,7 @@ public:
         // Even a live proxy may never receive a response from the source: return the available results on timeout.
         const auto timeout = DeadlineAt - now;
         Deadline = NYdb::TDeadline::AfterDuration(timeout);
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
         // Start where the previous round stopped, so a timeout cannot starve the same targets.
         Next = Targets.lower_bound(Cursor);
         SendRequests();
@@ -379,9 +379,11 @@ public:
             return true;
         }
 
-        if (record.GetIncludeStats()
-            && !Replication->GetConfig().HasTransferSpecific()
-            && Replication->GetState() != TReplication::EState::Done
+        if (Replication->GetConfig().HasTransferSpecific()) {
+            return DescribeReplication(Replication, record.GetIncludeStats());
+        }
+
+        if (Replication->GetState() != TReplication::EState::Done
             && Replication->GetDesiredState() != TReplication::EState::Done
             && Replication->GetYdbProxy())
         {
@@ -393,7 +395,8 @@ public:
 
                 if (CanDescribeMirror(*Replication, *target)) {
                     TargetsToDescribe.emplace(tid, TTopicToDescribe{target->GetSrcPath(), target->GetStreamConsumerName()});
-                } else if (NeedsTableDescribe(target->GetKind())
+                } else if (record.GetIncludeStats()
+                    && NeedsTableDescribe(target->GetKind())
                     && !target->GetFinalScanProgress(Replication->GetCredentialsRevision()))
                 {
                     TargetsToDescribe.emplace(tid, TTableToDescribe{target->GetSrcPath()});
@@ -404,10 +407,10 @@ public:
                 return true;
             }
 
-            return DescribeReplication(Replication, true, true);
+            return DescribeReplication(Replication, record.GetIncludeStats());
         }
 
-        return DescribeReplication(Replication, record.GetIncludeStats(), false);
+        return DescribeReplication(Replication, false);
     }
 
     bool ExecutePriv(TTransactionContext&, const TActorContext& ctx) {
@@ -423,24 +426,24 @@ public:
             return true;
         }
 
-        if (PrivEv->Get()->Partial) {
-            return DescribeReplication(Replication, false, true);
+        const auto* info = Self->TargetDescriberInfos.FindPtr(PrivEv->Sender);
+        const bool includeStats = info && info->Carry.IncludeStats;
+        if (!PrivEv->Get()->Partial) {
+            Replication->RemoveTargetDescriber(PrivEv->Sender);
+            if (const auto cursor = PrivEv->Get()->Cursor; info && cursor) {
+                Replication->SetTargetDescriberCursor(includeStats, *cursor);
+            }
         }
-
-        Replication->RemoveTargetDescriber(PrivEv->Sender);
-        if (const auto cursor = PrivEv->Get()->Cursor) {
-            Replication->SetTargetDescriberCursor(*cursor);
-        }
-        return DescribeReplication(Replication, false, true);
+        return DescribeReplication(Replication, includeStats);
     }
 
-    bool DescribeReplication(TReplication::TPtr replication, bool includeDetailedStats, bool includeScanProgress) {
-        Result = BuildResult(replication, includeDetailedStats, includeScanProgress, PrivEv ? PrivEv->Get()->Result.get() : nullptr);
+    bool DescribeReplication(TReplication::TPtr replication, bool includeStats) {
+        Result = BuildResult(replication, includeStats, PrivEv ? PrivEv->Get()->Result.get() : nullptr);
         return true;
     }
 
     THolder<TEvController::TEvDescribeReplicationResult> BuildResult(TReplication::TPtr replication,
-            bool includeDetailedStats, bool includeScanProgress, const TDescribeResult::TResult* describeResult)
+            bool includeStats, const TDescribeResult::TResult* describeResult)
     {
         auto reply = MakeHolder<TEvController::TEvDescribeReplicationResult>();
         reply->Record.SetStatus(NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
@@ -454,6 +457,7 @@ public:
             params.MutableStaticCredentials()->ClearPassword();
         }
         reply->Record.MutableConsistencySettings()->CopyFrom(replication->GetConfig().GetConsistencySettings());
+        reply->Record.SetAllowRowConsistencyForTopics(replication->GetConfig().GetAllowRowConsistencyForTopics());
         if (replication->GetConfig().HasAvailabilityPeriod()) {
             reply->Record.MutableAvailabilityPeriod()->CopyFrom(replication->GetConfig().GetAvailabilityPeriod());
         } else if (!replication->GetConfig().HasTransferSpecific()) {
@@ -515,7 +519,7 @@ public:
                     : specific.GetTarget().GetConsumerName());
 
                 if (auto* stats = target->GetStats()) {
-                    stats->Serialize(reply->Record, includeDetailedStats);
+                    stats->Serialize(reply->Record, includeStats);
                 }
             }
 
@@ -586,7 +590,7 @@ public:
                 if (lag && *lag) {
                     item.SetLagMilliSeconds(**lag);
                 }
-            } else if (includeScanProgress && NeedsTableDescribe(target->GetKind())) {
+            } else if (includeStats && NeedsTableDescribe(target->GetKind())) {
                 hasTableTarget = true;
                 const auto progress = GetScanProgress(*replication, *target, describeResult,
                     PrivEv ? PrivEv->Get()->Revision : 0);
@@ -662,8 +666,9 @@ public:
                 }
             }
         }
+
         if (merged) {
-            ctx.Send(to, BuildResult(Replication, false, true, &*merged).Release());
+            ctx.Send(to, BuildResult(Replication, carry.IncludeStats, &*merged).Release());
         } else if (last) {
             ctx.Send(to, Result.Release());
         } else {
@@ -732,29 +737,27 @@ public:
             if (carry.Revision != revision) {
                 carry = TDescribeStatsCarry{.Deadline = carry.Deadline, .Revision = revision};
             }
-            // Concurrent stats requests share a running describer that covers their targets.
+            carry.IncludeStats = PubEv->Get()->Record.GetIncludeStats();
+
+            // Keep one round per mode so stalled tables cannot occupy all the topic request slots.
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 auto* info = Self->TargetDescriberInfos.FindPtr(describer);
-                if (info && info->Revision == revision
+                if (!info || info->Carry.IncludeStats != carry.IncludeStats) {
+                    continue;
+                }
+
+                // Replayed callers keep their original deadline.
+                if (Carry) {
+                    ctx.Send(describer, NActors::NewEvent<TEvPrivate::TEvJoinTargetDescriber>(Sender, carry.Deadline));
+                }
+                if (info->Revision == revision
                     && AllOf(TargetsToDescribe, [info](const auto& x) { return info->Targets.contains(x.first); }))
                 {
-                    // A replayed caller may have less time than the describer: it enforces the caller's deadline.
-                    if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
-                    }
                     info->Waiters.emplace_back(Sender, std::move(carry));
-                    return;
-                }
-            }
-            // One describer per replication bounds its source requests: retry once the running one finishes.
-            for (const auto& describer : Replication->GetTargetDescribers()) {
-                if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
-                    if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
-                    }
+                } else {
                     info->Queued.emplace_back(std::move(PubEv), std::move(carry));
-                    return;
                 }
+                return;
             }
 
             TTargetDescriberInfo info{.Revision = revision};
@@ -767,7 +770,7 @@ public:
                 Replication->GetId(),
                 Replication->GetYdbProxy(),
                 revision,
-                Replication->GetTargetDescriberCursor(),
+                Replication->GetTargetDescriberCursor(carry.IncludeStats),
                 carry.Deadline,
                 std::move(TargetsToDescribe)));
             info.Carry = std::move(carry);

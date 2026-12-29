@@ -404,7 +404,7 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
 
     bool AllowsTopicMirroring() const {
         const auto& consistency = Config.GetConsistencySettings();
-        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowConsistencyForTopics());
     }
 
     bool CanMirrorChangefeeds() const {
@@ -482,9 +482,9 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
 
     void Reply() {
         if (Failed) {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(Failed)));
         } else {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(ToAdd), {}));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(ToAdd), TVector<ui64>{}));
         }
 
         PassAway();
@@ -575,7 +575,7 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
 
     void ScheduleRetry(TBackoff& backoff) {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(backoff.Next(), new TEvents::TEvWakeup);
+            Schedule(backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

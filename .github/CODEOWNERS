@@ -27,6 +27,7 @@
 /.github/config/cpp_format/.clang-format @ydb-platform/cs @ydb-platform/fq
 /.github/config/muted_ya*
 /.github/docker @ydb-platform/appteam
+/.github/workflows/docker_publish.yml @ydb-platform/appteam
 /.github/scripts/cpp_format/ @ydb-platform/cs @ydb-platform/fq
 /.github/CODEOWNERS
 /.github/TESTOWNERS

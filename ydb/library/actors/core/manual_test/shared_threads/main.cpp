@@ -85,7 +85,7 @@ public:
 
     void HandleWakeUp() {
         CreateWorkers();
-        Schedule(_interval, new NActors::TEvents::TEvWakeup());
+        Schedule(_interval, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     STFUNC(StateWork) {

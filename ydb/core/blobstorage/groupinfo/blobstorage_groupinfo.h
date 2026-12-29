@@ -200,6 +200,8 @@ public:
         bool CheckEnsuredLayout(const TSubgroupPartLayout& parts, const TSubgroupVDisks& unknownDisks) const;
         ui32 GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
             bool allowNormalOsiris22 = false) const;
+        // The copy that the VDisk may have had before it lost its data.
+        ui32 GetForgottenParts(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const;
         EBlobState GetBlobState(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     };
 
@@ -304,6 +306,11 @@ public:
         ui32 GetNumVDisksPerFailDomain() const { return FailRealms[0].FailDomains[0].VDisks.size(); }
         // get number of fail domains per fail realm
         ui32 GetNumFailDomainsPerFailRealm() const { return FailRealms[0].FailDomains.size(); }
+        bool IsMirror3dc3x3() const {
+            return GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+                && GetTotalFailRealmsNum() == 3 && GetNumFailDomainsPerFailRealm() == 3
+                && GetNumVDisksPerFailDomain() == 1;
+        }
         // get data integrity checker
         const IDataIntegrityChecker& GetDataIntegrityChecker() const { return *DataIntegrityChecker; }
 
@@ -393,6 +400,9 @@ public:
     bool CheckQuorumForGroup(const TGroupVDisks& disks, EQuorum quorum = EQuorum::ReadWrite) const;
     // Client I/O and full sync require a supported realm configuration.
     bool CheckQuorumForConfiguredGroup(const TGroupVDisks& disks) const;
+    bool CheckQuorumForGuid(const TGroupVDisks& disks) const;
+    // Only for the generation boundary on an existing Hull, never for writes or lost-data recovery.
+    bool CheckMetadataQuorumForGroup(const TGroupVDisks& disks, ui32 sourceRealms) const;
     bool CheckFailureModelForSubgroup(ui32 blobHash, const TSubgroupVDisks& failedDisks) const;
     bool CheckQuorumForSubgroup(ui32 blobHash, const TSubgroupVDisks& disks) const;
     bool CheckQuorumForLayout(ui32 blobHash, const TSubgroupPartLayout& parts, EQuorum quorum = EQuorum::ReadWrite) const;
@@ -401,9 +411,10 @@ public:
     // Check recoverability using part presence without checking their placement.
     EBlobState GetGeometryBlobStateWithoutLayoutCheck(const TSubgroupPartLayout& parts, const TSubgroupVDisks& failedDisks) const;
     ui32 GetPartsToResurrect(ui32 blobHash, const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
-        bool allowNormalOsiris22 = false) const;
+        bool allowNormalOsiris22 = false, bool lostData = false) const;
     // Prepare the realm roles in the blob's subgroup order for repeated checks.
     std::optional<TBlobQuorum> TryPrepareBlobQuorum(ui32 blobHash) const;
+    static bool HasMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& unconfirmed);
     static bool CanHideMirror3dcEnsuredLayout(const TMirror3dcGroupConfiguration& config, const TGroupVDisks& uncertainDisks);
     const TTopology &GetTopology() const { return *Topology; }
     const TDynamicInfo &GetDynamicInfo() const { return Dynamic; }

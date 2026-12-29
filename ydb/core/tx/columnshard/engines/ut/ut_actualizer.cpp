@@ -1,14 +1,19 @@
+#include <ydb/core/formats/arrow/accessor/abstract/minmax_utils.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/versioned_index.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/scheme/scheme.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/tiering/tiering.h>
 #include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/data.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -50,6 +55,85 @@ TTiering MakeTestTiering() {
     UNIT_ASSERT(result.Add(std::make_shared<TTierInfo>(NColumnShard::NTiers::TExternalStorageId(Tier1), Tier1EvictAfter, "pk", 1)));
     UNIT_ASSERT(result.Add(std::make_shared<TTierInfo>(NColumnShard::NTiers::TExternalStorageId(Tier2), Tier2EvictAfter, "pk", 1)));
     return result;
+}
+
+std::optional<TRWAddress> GetTtlTaskAddressForMinMaxPayloads(const std::vector<TString>& payloads, const bool nullable,
+    const TString& tierName = {}, const bool disableTiering = false, const bool changeTtlColumn = false) {
+    constexpr ui32 TtlColumnId = 2;
+    constexpr ui32 IndexId = 1001;
+    const auto storages = TTestStoragesManager::GetInstance();
+    const auto cache = std::make_shared<TSchemaObjectsCache>();
+    auto proto = MakeTestSchema(1, false, false);
+    auto* ttlColumn = proto.AddColumns();
+    *ttlColumn = NArrow::NTest::TTestColumn("ts", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)).CreateColumn(TtlColumnId);
+    ttlColumn->SetNotNull(!nullable);
+    *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
+        std::make_shared<NIndexes::NMinMax::TIndexMeta>(IndexId, "idx", IStoragesManager::LocalMetadataStorageId, false, TtlColumnId,
+            NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>())))
+                              .SerializeToProto();
+    auto indexInfo = TIndexInfo::BuildFromProto(1, proto, storages, cache);
+    UNIT_ASSERT(indexInfo);
+    UNIT_ASSERT_VALUES_EQUAL(indexInfo->GetColumnFieldVerified(TtlColumnId)->nullable(), nullable);
+    TVersionedIndex versionedIndex;
+    versionedIndex.AddIndex(TSnapshot(1, 1), cache->GetOrInsertIndexInfo(std::move(*indexInfo)));
+
+    constexpr ui32 RecordsPerChunk = 2;
+    const ui32 recordsCount = RecordsPerChunk * Max<size_t>(1, payloads.size());
+    auto portion =
+        NTest::MakeTestCompactedPortion(TestPathId, TestPortionId, 1, recordsCount, recordsCount, TSnapshot(1, 1), std::nullopt, tierName);
+    portion->AddRuntimeFeature(TPortionInfo::ERuntimeFeature::Optimized);
+    THashMap<ui64, std::shared_ptr<TPortionInfo>> portions = { { TestPortionId, portion } };
+    TTieringActualizer actualizer(TestPathId, versionedIndex, storages);
+    const auto now = TInstant::Now();
+    const auto extractTaskAddress = [&]() -> std::optional<TRWAddress> {
+        TSaverContext saverContext(storages);
+        const NColumnShard::TEngineLogsCounters counters;
+        TTieringProcessContext context(
+            MemoryLimit, saverContext, std::make_shared<NDataLocks::TManager>(), versionedIndex, counters, std::make_shared<TController>());
+        TInternalTasksContext internalContext;
+        const auto tooEarly = TTieringGlobalCounters::GetSkipEvictionForTooEarly();
+        const auto tooEarlyBefore = tooEarly->Val();
+        actualizer.ExtractTasks(context, TExternalTasksContext(portions), internalContext);
+        // Expired portions and NULLs must not enter the waiting queue.
+        UNIT_ASSERT_VALUES_EQUAL(tooEarly->Val(), tooEarlyBefore);
+        const auto& tasks = context.GetTasks();
+        if (tasks.empty()) {
+            return std::nullopt;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(tasks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tasks.begin()->second.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tasks.begin()->second.front().GetPortionsCount(), 1);
+        return tasks.begin()->first;
+    };
+    if (changeTtlColumn) {
+        TTiering previousTiering;
+        UNIT_ASSERT(
+            previousTiering.Add(std::make_shared<TTierInfo>(NColumnShard::NTiers::TExternalStorageId(Tier1), TDuration::Seconds(1), "pk", 1)));
+        actualizer.Refresh(previousTiering, TAddExternalContext(now, portions));
+        UNIT_ASSERT(!extractTaskAddress());
+    }
+    TTiering tiering;
+    UNIT_ASSERT(tiering.Add(TTierInfo::MakeTtl(TDuration::Seconds(1), "ts", 1)));
+    actualizer.Refresh(tiering, TAddExternalContext(now, portions));
+    // Missing metadata must not be interpreted as a known NULL maximum.
+    UNIT_ASSERT(!extractTaskAddress());
+
+    std::vector<TIndexChunk> chunks;
+    for (ui32 i = 0; i < payloads.size(); ++i) {
+        chunks.emplace_back(IndexId, i, RecordsPerChunk, payloads[i].size(), payloads[i]);
+    }
+    // The actualizer only needs the inplace indexes from this accessor.
+    const std::vector<TUnifiedBlobId> blobIds;
+    const std::vector<TColumnRecord> records;
+    const TPortionDataAccessor accessor(portion, blobIds, records, chunks, false);
+    actualizer.ActualizePortionInfo(accessor, TActualizationContext(now));
+    if (disableTiering) {
+        actualizer.Refresh(std::nullopt, TAddExternalContext(now, portions));
+    } else {
+        // Refresh must also preserve the decision made from the cached maximum.
+        actualizer.Refresh(tiering, TAddExternalContext(now, portions));
+    }
+    return extractTaskAddress();
 }
 
 class TTestEnv {
@@ -307,6 +391,71 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
 // ends up under are computed at different instants and need not match. That is why the caller's per-queue check
 // cannot stand in for the check above.
 Y_UNIT_TEST_SUITE(TTieringActualizerTests) {
+    Y_UNIT_TEST(TtlMinMaxNullPresence) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+
+        const NArrow::NAccessor::TMinMax expired(
+            *arrow::StructScalar::Make({ std::make_shared<arrow::UInt64Scalar>(1), std::make_shared<arrow::UInt64Scalar>(1) }, { "min", "max" })
+                 .ValueOrDie());
+        const TString legacy = expired.ToBinaryString();
+        const TString withoutNulls = NIndexes::NMinMax::TIndexData(expired, false, false).ToBinaryString();
+        const TString withNulls = NIndexes::NMinMax::TIndexData(expired, true, false).ToBinaryString();
+        const TString allNulls = "0";
+
+        // Legacy bounds keep their old behavior, including for nullable columns.
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ legacy }, true));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ legacy }, false));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ withoutNulls }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ withNulls }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ allNulls }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ TString(1, '\0') }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ allNulls, withoutNulls }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ withoutNulls, allNulls }, true));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ legacy, withoutNulls }, true));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ withoutNulls, legacy }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ legacy, withNulls }, true));
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({ withNulls, legacy }, true));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ withoutNulls, withoutNulls }, true));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ legacy }, true, Tier1));
+        UNIT_ASSERT(GetTtlTaskAddressForMinMaxPayloads({ withoutNulls }, true, Tier1));
+        // Archived NULLs return to the default storage both with TTL enabled and after disabling it.
+        for (const bool disableTiering : { false, true }) {
+            for (const auto& payload : { withNulls, allNulls }) {
+                const auto address = GetTtlTaskAddressForMinMaxPayloads({ payload }, true, Tier1, disableTiering);
+                UNIT_ASSERT(address);
+                UNIT_ASSERT_VALUES_EQUAL(*address, TRWAddress({ Tier1 }, { IStoragesManager::DefaultStorageId }));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ChangingTtlColumnRestoresArchivedNullPortions) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+
+        const NArrow::NAccessor::TMinMax expired(
+            *arrow::StructScalar::Make({ std::make_shared<arrow::UInt64Scalar>(1), std::make_shared<arrow::UInt64Scalar>(1) }, { "min", "max" })
+                 .ValueOrDie());
+        const TString withoutNulls = NIndexes::NMinMax::TIndexData(expired, false, false).ToBinaryString();
+        const TString withNulls = NIndexes::NMinMax::TIndexData(expired, true, false).ToBinaryString();
+        const TString allNulls =
+            NIndexes::NMinMax::TIndexData(NArrow::NAccessor::TMinMax::MakeNull(arrow::uint64()), true, false).ToBinaryString();
+
+        // The portion was archived by pk; the new TTL column ts contains NULLs.
+        for (const auto& payloads :
+            std::vector<std::vector<TString>>{ { withNulls }, { allNulls }, { withoutNulls, allNulls }, { allNulls, withoutNulls } }) {
+            const auto address = GetTtlTaskAddressForMinMaxPayloads(payloads, true, Tier1, false, true);
+            UNIT_ASSERT(address);
+            UNIT_ASSERT_VALUES_EQUAL(*address, TRWAddress({ Tier1 }, { IStoragesManager::DefaultStorageId }));
+        }
+
+        // Unknown statistics keep the portion in place; a comparable expired maximum still deletes it.
+        UNIT_ASSERT(!GetTtlTaskAddressForMinMaxPayloads({}, true, Tier1, false, true));
+        const auto address = GetTtlTaskAddressForMinMaxPayloads({ withoutNulls }, true, Tier1, false, true);
+        UNIT_ASSERT(address);
+        UNIT_ASSERT_VALUES_EQUAL(*address, TRWAddress({ Tier1 }, { TTierInfo::GetTtlTierName() }));
+    }
+
     Y_UNIT_TEST(DeferredBatchQueuesCompactedPortionForEviction) {
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());

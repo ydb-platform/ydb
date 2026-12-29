@@ -129,7 +129,7 @@ struct TSchemeShard::TTxAckPublishToSchemeBoard: public TTransactionBase<TScheme
                     {"txId", txId},
                 );
 
-                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompletePublication>(IEventHandle::Create(
+                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompletePublication>(IEventHandle::New(
                     Self->SelfId(), Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompletePublication>(opId, pathId, version)));
 
                 TStorageChanges dbChanges;

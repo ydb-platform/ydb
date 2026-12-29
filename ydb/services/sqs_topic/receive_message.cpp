@@ -4,6 +4,7 @@
 #include "error.h"
 #include "request.h"
 #include "receipt.h"
+#include "statuses.h"
 #include "utils.h"
 
 #include <ydb/core/http_proxy/events.h>
@@ -228,18 +229,10 @@ namespace NKikimr::NSqsTopic::V1 {
             ReaderActorId_ = {};
             auto& response = *ev->Get();
 
-            switch (response.Status) {
-                case Ydb::StatusIds::SUCCESS: {
-                    break;
-                }
-                case Ydb::StatusIds::SCHEME_ERROR: {
-                    ReplyWithError(MakeError(NKikimr::NSQS::NErrors::NON_EXISTENT_QUEUE, std::format("Error reading from topic: {}", response.ErrorDescription.ConstRef())));
-                    return;
-                }
-                default: {
-                    ReplyWithError(MakeError(NSQS::NErrors::INTERNAL_FAILURE, std::format("Error reading from topic: {}", response.ErrorDescription.ConstRef())));
-                    return;
-                }
+            if (response.Status != Ydb::StatusIds::SUCCESS) {
+                const TString message = std::format("Error reading from topic: {}", response.ErrorDescription.ConstRef());
+                ReplyWithError(MapReadResponseError(response.Status, message));
+                return;
             }
 
             ctx.Send(NHttpProxy::MakeMetricsServiceID(),

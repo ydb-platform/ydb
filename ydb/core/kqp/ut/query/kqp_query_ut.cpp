@@ -83,33 +83,45 @@ static void CheckPoolTableAccess(const Ydb::TableStats::QueryStats& stats, std::
     UNIT_ASSERT_VALUES_EQUAL_C(accessed, expected, query);
 }
 
+static TKikimrSettings PathAliasSettings(bool newRbo, bool allowFallback) {
+    NKikimrConfig::TAppConfig appConfig;
+    auto& config = *appConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(newRbo);
+    DisableRowTableDmlFallbacks(config);
+    config.SetEnableFallbackToYqlOptimizer(allowFallback);
+    auto* rule = appConfig.MutableResourcePathPrefixMapping()->AddRules();
+    rule->SetSrc("/kfront");
+    rule->SetDst("/Root");
+    return TKikimrSettings(appConfig).SetWithSampleTables(false);
+}
+
+static void CreatePathAliasSource(TKikimrRunner& kikimr) {
+    auto tableClient = kikimr.GetTableClient();
+    auto session = tableClient.CreateSession().GetValueSync().GetSession();
+    auto schemeResult = session.ExecuteSchemeQuery(R"(
+        CREATE TABLE `/kfront/Source` (Key Uint64 NOT NULL, PRIMARY KEY (Key));
+    )").GetValueSync();
+    UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+    auto rows = TValueBuilder().BeginList()
+        .AddListItem().BeginStruct().AddMember("Key").Uint64(1).EndStruct()
+        .EndList().Build();
+    auto upsertResult = tableClient.BulkUpsert("/Root/Source", std::move(rows)).GetValueSync();
+    UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
+}
+
 Y_UNIT_TEST_SUITE(KqpQuery) {
     Y_UNIT_TEST_TWIN(SqlPathAliasesWithNewRbo, NewRbo) {
-        NKikimrConfig::TAppConfig appConfig;
-        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        auto* rule = appConfig.MutableResourcePathPrefixMapping()->AddRules();
-        rule->SetSrc("/kfront");
-        rule->SetDst("/Root");
-        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        TKikimrRunner kikimr(PathAliasSettings(NewRbo, /*allowFallback=*/false));
+        CreatePathAliasSource(kikimr);
         auto tableClient = kikimr.GetTableClient();
         auto session = tableClient.CreateSession().GetValueSync().GetSession();
         auto queryClient = kikimr.GetQueryClient();
-
         auto schemeResult = session.ExecuteSchemeQuery(R"(
-            CREATE TABLE `/kfront/Source` (Key Uint64 NOT NULL, PRIMARY KEY (Key));
             CREATE TABLE `/kfront/TableTarget` (Key Uint64 NOT NULL, PRIMARY KEY (Key));
             CREATE TABLE `/kfront/QueryTarget` (Key Uint64 NOT NULL, PRIMARY KEY (Key));
         )").GetValueSync();
         UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
-
-        auto rows = TValueBuilder().BeginList()
-            .AddListItem().BeginStruct().AddMember("Key").Uint64(1).EndStruct()
-            .EndList().Build();
-        auto upsertResult = tableClient.BulkUpsert("/Root/Source", std::move(rows)).GetValueSync();
-        UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
 
         auto prepareResult = session.PrepareDataQuery(R"(
             PRAGMA TablePathPrefix = "/kfront";
@@ -142,6 +154,16 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_VALUES_EQUAL(
             counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Success")->Val() > 0, NewRbo);
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Failed")->Val(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(SqlPathAliasesWithNestedViewFallback, NewRbo) {
+        // Nested views can still produce SqlProject. Exercise alias resolution
+        // across the legacy retry separately from the strict New RBO checks.
+        TKikimrRunner kikimr(PathAliasSettings(NewRbo, /*allowFallback=*/true));
+        CreatePathAliasSource(kikimr);
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        auto queryClient = kikimr.GetQueryClient();
 
         for (const auto& query : {
             R"(
@@ -1263,8 +1285,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
     }
 
     Y_UNIT_TEST_TWIN(BoundViewSchemaChange, NewRbo) {
-        TKikimrSettings settings;
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
         TKikimrRunner kikimr(settings);

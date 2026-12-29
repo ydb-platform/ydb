@@ -124,7 +124,7 @@ namespace NActors {
     private:
         TEvFreeItems* GetPendingEvent() {
             if (!PendingFreeEvent) {
-                PendingFreeEvent.Reset(new TEvFreeItems);
+                PendingFreeEvent.Reset(NActors::NewEvent<TEvFreeItems>());
             }
             return PendingFreeEvent.Get();
         }

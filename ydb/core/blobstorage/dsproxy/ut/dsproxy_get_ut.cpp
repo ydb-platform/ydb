@@ -5,6 +5,7 @@
 
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/actor_helpers.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
@@ -105,7 +106,7 @@ Y_UNIT_TEST(InvalidPayloadIndexCountsAsDiskError) {
     TTestState state(runtime, env.Info);
     const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
     state.GetGroupMock().Put(id, state.BlobData);
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         state.CreateGetRequest({id}, false)->Release().Release()));
     for (bool changed = false;;) {
         TAutoPtr<IEventHandle> handle;
@@ -128,6 +129,93 @@ Y_UNIT_TEST(InvalidPayloadIndexCountsAsDiskError) {
             item->SetPayloadId(reply->Get()->GetPayloadCount());
         }
         runtime.Send(reply.Release());
+    }
+}
+
+Y_UNIT_TEST(Mirror3dcRestoreWithPostponedReadErrors) {
+    using BS = TEvBlobStorage;
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(5));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::ErasureMirror3dc, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState state(runtime, env.Info, 0, 101);
+    runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1)); // A zero status timestamp means no request in flight.
+    const TLogoBlobID id(72075186224037908ull, 3, 3, 0, state.BlobSize, 0);
+    auto& group = state.GetGroupMock();
+    for (ui32 i : {0, 1, 3, 4}) {
+        group.PutPartAtSlot(id, i, 1 + i % 3, state.BlobData);
+    }
+
+    // Two Discover queues are still connecting. The repair queue is already available.
+    for (ui32 i = 0; i < 9; ++i) {
+        const auto disk = env.Info->GetVDiskInSubgroup(i, id.Hash());
+        auto& queue = env.GroupQueues->DisksByOrderNumber[env.Info->GetOrderNumber(disk)]->Queues.GetDiscover;
+        queue.FlowRecord->RecoveryEpoch = i == 2 || i == 4 ? 0 : 1;
+    }
+    runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        // Accelerated writes would restore the quorum in advance and hide the lost part. The queues reset the delays.
+        for (auto* disk : env.GroupQueues->DisksByOrderNumber) {
+            for (auto* queue : {&disk->Queues.GetDiscover, &disk->Queues.PutAsyncBlob}) {
+                queue->FlowRecord->SetPredictedDelayNs(TDuration::Hours(1).NanoSeconds());
+            }
+        }
+        if (ev->GetTypeRewrite() == BS::EvVGet) {
+            const auto& record = ev->Get<BS::TEvVGet>()->Record;
+            const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+            const ui32 idx = env.Info->GetIdxInSubgroup(disk, id.Hash());
+            if (idx == 2 || idx == 4) {
+                auto reply = std::make_unique<BS::TEvVGetResult>();
+                reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", record);
+                runtime.Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), 0, true);
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+        }
+        return TTestActorRuntime::EEventAction::PROCESS;
+    });
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<BS::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::Discover, true)));
+    std::array<BS::TEvVGet::TPtr, 9> reads;
+    for (ui32 i = 0; i < 7; ++i) {
+        auto request = state.GrabEventPtr<BS::TEvVGet>();
+        const auto disk = group.GetVDiskID(*request->Get());
+        reads[env.Info->GetIdxInSubgroup(disk, id.Hash())] = std::move(request);
+    }
+    for (ui32 i : {0, 1, 3, 6, 7, 5, 8}) {
+        auto& read = reads[i];
+        auto reply = state.CreateEventResultPtr(read, NKikimrProto::UNKNOWN);
+        group.OnVGet(*read->Get(), *reply->Get());
+        reply->Get()->Record.SetIncarnationGuid(1);
+        reply->Get()->Record.SetRecoveryEpoch(1);
+        runtime.Send(reply.Release());
+    }
+
+    ui32 numRepairs = 0;
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        auto [put, status, result] = runtime.GrabEdgeEventsRethrow<BS::TEvVPut, BS::TEvVStatus, BS::TEvGetResult>(handle);
+        if (put) {
+            const auto disk = group.GetVDiskID(*put);
+            // The part written to disk 2 is lost with the postponed read error, so another disk has to get it.
+            UNIT_ASSERT_VALUES_EQUAL(env.Info->GetIdxInSubgroup(disk, id.Hash()), numRepairs++ ? 5 : 2);
+            BS::TEvVPut::TPtr request(static_cast<TEventHandle<BS::TEvVPut>*>(handle.Release()));
+            auto reply = state.CreateEventResultPtr(request, group.OnVPut(*put), disk);
+            reply->Get()->Record.SetIncarnationGuid(1);
+            reply->Get()->Record.SetRecoveryEpoch(1);
+            runtime.Send(reply.Release());
+            continue;
+        }
+        if (result) {
+            UNIT_ASSERT_VALUES_EQUAL(numRepairs, 2);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), state.BlobData);
+            break;
+        }
+        UNIT_ASSERT(status);
+        auto reply = std::make_unique<BS::TEvVStatusResult>(NKikimrProto::OK,
+            VDiskIDFromVDiskID(status->Record.GetVDiskID()), true, true, false, 1);
+        runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
     }
 }
 
@@ -325,7 +413,7 @@ Y_UNIT_TEST(ReplicationUsesJobQueuesAndCancelsPendingReads) {
     request.ReplicationTarget = target;
     request.ReplicationQueues = std::make_shared<TReplicationQueues>(queues, tracker);
     const auto send = [&] {
-        runtime.Send(IEventHandle::Create(env.RealProxyActorId, client,
+        runtime.Send(IEventHandle::New(env.RealProxyActorId, client,
             NActors::NewEvent<TEvBlobStorage::TEvGet>(TEvBlobStorage::CloneEventPolicy, request)));
     };
     const auto expectError = [&] {
@@ -348,7 +436,7 @@ Y_UNIT_TEST(ReplicationUsesJobQueuesAndCancelsPendingReads) {
     UNIT_ASSERT(get->MessageRelevanceTracker->GetStatus() == TMessageRelevance::EStatus::CancelledExternally);
     auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
     reply->MakeError(NKikimrProto::ERROR, "external cancellation", get->Record);
-    runtime.Send(IEventHandle::Create(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+    runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
     expectError();
 
     // An incomplete queue map must not redirect the read to the ordinary AsyncRead queues.
@@ -368,7 +456,7 @@ Y_UNIT_TEST(ReplicationRetainsCompletedPartsWithoutOrdinaryQueueQuorum) {
     // Five VDisks with all ordinary queues connected are insufficient for a 4+2 quorum.
     for (ui32 i = 0; i < 3; ++i) {
         const auto queue = env.GroupQueues->DisksByOrderNumber[i]->Queues.GetAsyncRead.ActorId;
-        runtime.Send(IEventHandle::Create(env.RealProxyActorId, queue, NActors::NewEvent<TEvProxyQueueState>(env.Info->GetVDiskId(i),
+        runtime.Send(IEventHandle::New(env.RealProxyActorId, queue, NActors::NewEvent<TEvProxyQueueState>(env.Info->GetVDiskId(i),
             NKikimrBlobStorage::GetAsyncRead, false, false, false, nullptr)));
     }
 
@@ -390,7 +478,7 @@ Y_UNIT_TEST(ReplicationRetainsCompletedPartsWithoutOrdinaryQueueQuorum) {
     request->ReplicationTarget = target;
     request->ReplicationQueues = std::make_shared<TReplicationQueues>(queues, tracker);
     const auto client = runtime.AllocateEdgeActor();
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, client, request.release()));
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, client, request.release()));
 
     // The handoff needs two parts. Only the first source replies before the request deadline.
     const auto primary = env.Info->GetVDiskInSubgroup(0, blob.Hash());
@@ -403,8 +491,8 @@ Y_UNIT_TEST(ReplicationRetainsCompletedPartsWithoutOrdinaryQueueQuorum) {
     reply->Record.SetStatus(NKikimrProto::OK);
     *reply->Record.MutableVDiskID() = get->Record.GetVDiskID();
     reply->AddResult(NKikimrProto::OK, id, 0, TRope(data));
-    runtime.Send(IEventHandle::Create(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
-    runtime.Send(IEventHandle::Create(TEvBlobStorage::EvDeadline, 0, handle->Sender, env.ProxyActorId, nullptr, 0));
+    runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+    runtime.Send(IEventHandle::New(TEvBlobStorage::EvDeadline, 0, handle->Sender, env.ProxyActorId, nullptr, 0));
 
     const auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(client);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);

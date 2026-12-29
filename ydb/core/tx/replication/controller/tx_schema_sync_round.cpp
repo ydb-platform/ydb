@@ -947,23 +947,29 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
         }
         kept.emplace(id, std::move(object));
     }
-    // The last walk's topics that are not replicated stay listed as rows with their reasons.
-    THashSet<TString> keptPaths;
+    // The last walk's topics and tables that are not replicated stay listed as rows with their reasons.
+    TKeptObjects keptObjects;
     for (const auto& [_, object] : kept) {
-        if (object.Kind == TReplication::ETargetKind::Topic) {
-            keptPaths.insert(object.SrcPath);
-        }
+        keptObjects.Add(object.SrcPath, object.Kind, object.SrcIdentity);
     }
     for (const auto& entry : state.NotReplicatedObjects) {
-        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
+        if (!entry.Kind || keptObjects.Contains(entry)) {
             continue;
         }
-        // An unadopted legacy mirror at the path may still follow an earlier topic there.
+        const auto kind = *entry.Kind;
+        keptObjects.Add(entry.SrcPath, kind, entry.SrcIdentity);
+        // An unadopted legacy target at the path may still follow an earlier object there.
         const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
-        const TStringBuf prefix = legacy && legacy->GetKind() == TReplication::ETargetKind::Topic
+        const TStringBuf prefix = legacy && legacy->GetKind() == kind
             ? notAdopted : TStringBuf("Not replicated");
-        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,
-            .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
+        TSchemaObject object{
+            .Id = state.NextObjectId++,
+            .SrcPath = entry.SrcPath,
+            .SrcIdentity = entry.SrcIdentity,
+            .State = ESchemaObjectState::Blocked,
+            .Issue = TStringBuilder() << prefix << ": " << entry.Reason,
+            .Kind = kind,
+        };
         PersistSchemaObject(db, rid, object);
         kept.emplace(object.Id, std::move(object));
     }

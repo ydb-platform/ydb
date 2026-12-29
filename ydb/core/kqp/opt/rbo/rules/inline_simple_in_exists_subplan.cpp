@@ -117,7 +117,7 @@ TIntrusivePtr<IOperator> TInlineSimpleInExistsSubplanRule::SimpleMatchAndApply(c
             TIntrusivePtr<IOperator> rightInput = std::move(domain).Bind(subplan, filter->Pos);
 
             // Add domain keys for join keys.
-            joinKeys = MakeNullSafeJoinKeys(leftJoinInput, rightInput, joinKeys, filter->Pos, ctx, props);
+            joinKeys = MakeNullSafeJoinKeys(leftJoinInput, rightInput, joinKeys, ctx.ExprCtx);
             for (const auto& key : tupleJoinKeys.Items()) {
                 joinKeys.Add(key);
             }

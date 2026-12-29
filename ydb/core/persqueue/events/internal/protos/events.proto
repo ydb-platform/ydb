@@ -85,7 +85,8 @@ message TEvMLPReadRequest {
     optional uint64 ProcessingTimeoutMilliseconds = 5;
     // The maximum number of messages to return.
     optional uint32 MaxNumberOfMessages = 6;
-    repeated string SkipMessageGroup = 7;
+    reserved 7;
+    reserved "SkipMessageGroup";
     // SQS FIFO receive-request-attempt-id replay. When set, repeated reads with the
     // same attempt id within the configured period return the same messages.
     optional string ReceiveAttemptId = 8;

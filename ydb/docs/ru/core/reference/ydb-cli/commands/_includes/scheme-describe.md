@@ -45,3 +45,9 @@ Approximate size of table: 11.05 Kb
 Last modified: Thu, 17 Jun 2021 11:01:06 UTC
 Created: Thu, 17 Jun 2021 11:00:29 UTC
 ```
+
+{% note warning "Экспериментальный API" %}
+
+При описании асинхронных репликаций и трансферов команда `scheme describe` использует экспериментальный API {{ ydb-short-name }} (draft). Формат вывода для этих объектов может измениться без сохранения обратной совместимости.
+
+{% endnote %}

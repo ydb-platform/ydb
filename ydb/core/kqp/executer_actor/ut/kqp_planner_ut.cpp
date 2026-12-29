@@ -82,7 +82,8 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
         }
 
         NWilson::TSpan span;
-        auto makePlanner = [&] {
+        auto makePlanner = [&](ui32 channelVersion = 1u, TMaybe<ui8> minFillPercentage = {}, TMaybe<size_t> pageAllocSize = {}) {
+            graph.GetMeta().DqChannelVersion = channelVersion;
             return TKqpPlanner({
                 .TasksGraph = graph,
                 .TxId = 1,
@@ -102,13 +103,48 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
                 .ResourceManager_ = {},
                 .CaFactory_ = {},
                 .BlockTrackingMode = {},
-                .ArrayBufferMinFillPercentage = {},
-                .BufferPageAllocSize = {},
+                .ArrayBufferMinFillPercentage = minFillPercentage,
+                .BufferPageAllocSize = pageAllocSize,
                 .EnableCheckpoints = false,
                 .EnableWatermarks = false,
             });
         };
         check(makePlanner);
+    }
+
+    Y_UNIT_TEST_TWIN(TaskChannelSettingsOnStartAndRetry, ChannelsV2) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        const auto target = runtime.AllocateEdgeActor();
+        const ui32 channelVersion = ChannelsV2 ? 2u : 1u;
+        const auto packerVersion = ChannelsV2 ? NYql::NDqProto::VALUE_PACKER_VERSION_V1
+                                             : NYql::NDqProto::VALUE_PACKER_VERSION_UNSPECIFIED;
+
+        runtime.RunCall([&] {
+            AppData()->FeatureFlags.SetEnableKqpStageProgramSharing(true);
+            WithStageProgramPlanner(executer, target, {0, 1, 0}, "program", "value", [&](const auto& makePlanner) {
+                auto planner = makePlanner(channelVersion, 75, 8_KB);
+                UNIT_ASSERT(!planner.PlanExecution());
+                SendStartRequest(planner, target);
+                SendStartRequest(planner, target);
+            });
+            return true;
+        });
+
+        for (ui32 attempt = 0; attempt < 2; ++attempt) {
+            auto ev = runtime.GrabEdgeEventRethrow<TEvKqpNode::TEvStartKqpTasksRequest>(target, TDuration::Seconds(5));
+            UNIT_ASSERT(ev);
+            const auto& request = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(request.TasksSize(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(request.GetStagePrograms().size(), 1);
+            for (const auto& task : request.GetTasks()) {
+                UNIT_ASSERT_VALUES_EQUAL(task.GetDqChannelVersion(), channelVersion);
+                UNIT_ASSERT_EQUAL(task.GetValuePackerVersion(), packerVersion);
+                UNIT_ASSERT_VALUES_EQUAL(task.GetArrayBufferMinFillPercentage(), 75u);
+                UNIT_ASSERT_VALUES_EQUAL(task.GetBufferPageAllocSize(), 8_KB);
+            }
+        }
     }
 
     Y_UNIT_TEST(StageProgramWireSizeScaling) {

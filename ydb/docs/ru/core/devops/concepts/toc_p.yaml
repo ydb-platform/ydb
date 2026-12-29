@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Прогнозирование места для компакшна Fresh
+  href: vdisk-fresh-space-projection.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

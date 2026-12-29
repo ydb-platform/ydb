@@ -7,6 +7,7 @@ Main topics:
 * [{#T}](./system-requirements.md)
 * [{#T}](./cpu-production-settings.md)
 * [{#T}](./capacity-planning.md)
+* [{#T}](./vdisk-fresh-space-projection.md)
 * [{#T}](./versioning.md)
 * [{#T}](./maintenance-without-downtime.md)
 * [{#T}](./selfheal.md)

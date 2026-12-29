@@ -39,6 +39,7 @@
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/random_provider/random_provider.h>
+#include <util/generic/is_in.h>
 #include <util/generic/scope.h>
 
 #include <grpcpp/client_context.h>
@@ -6729,12 +6730,16 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             size_t Batches = 0;
             size_t Prefixes = 0;
             size_t Components = 0;
+            TVector<size_t> FirstBatchDepths;
         };
         THashMap<TActorId, TLookups> lookups;
         auto navigate = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
             auto& stats = lookups[ev->Sender];
             for (const auto& entry : ev->Get()->Request->ResultSet) {
                 if (!entry.Path.empty()) {
+                    if (stats.Batches == 0) {
+                        stats.FirstBatchDepths.push_back(entry.Path.size());
+                    }
                     ++stats.Prefixes;
                     stats.Components += entry.Path.size();
                 }
@@ -6754,6 +6759,8 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         UNIT_ASSERT(preparation);
         const auto& stats = lookups.at(preparation);
+        UNIT_ASSERT(IsIn(stats.FirstBatchDepths, depth));
+        UNIT_ASSERT(IsIn(stats.FirstBatchDepths, 1u));
         // Four rounds of at most eight probes, plus the final database lookup by id.
         UNIT_ASSERT_LE(stats.Batches, 5u);
         UNIT_ASSERT_LE(stats.Prefixes, 32u);

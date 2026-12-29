@@ -274,6 +274,8 @@ private:
             }
         }
         if (MinDirectoryDepth > 1) {
+            LogSchemaLookupFailure(ESchemaLookup::CreateDirectory, TNavigate::EStatus::PathErrorUnknown,
+                "Previously resolved table directory disappeared");
             return Finish(StatusIds::UNAVAILABLE, "Table directory changed during column expression validation");
         }
         Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
@@ -374,7 +376,10 @@ private:
         }
 
         if (failure.Status == StatusIds::UNAVAILABLE) {
-            YDB_LOG_WARN("KQP unavailable for column expression validation",
+            const auto message = failure.Kind == EFailure::MissingResult
+                ? "KQP returned success without a column expression validation result"
+                : "KQP unavailable for column expression validation";
+            YDB_LOG_WARN(message,
                 {"actor", SelfId()}, {"database", Database}, {"attempt", failure.Cookie},
                 {"node", failure.Route ? failure.Route->NodeId : 0}, {"failure", static_cast<int>(failure.Kind)});
         }

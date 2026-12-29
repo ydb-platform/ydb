@@ -2596,6 +2596,51 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         Y_UNUSED(firstConnect);
     }
 
+    Y_UNIT_TEST_F(ShouldIgnoreBrokenListingFromOldPBufferSession, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto id = transport->GetPBufferIds().front();
+        auto oldListing = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[id] = oldListing.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        auto ready = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, ready);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1, CountListRequests(*transport, id));
+
+        // Deliver the old failure only after a replacement session is ready.
+        auto reconnect =
+            transport->SetPendingConnect(EConnectionType::PBuffer, id);
+        transport->FireDisconnect(EConnectionType::PBuffer, id, id.NodeId);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transport->GetConnectCredentials(EConnectionType::PBuffer, id)
+                .size());
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+        DrainExecutor(executor);
+        AssertConnectionToken(executor, dbg, EConnectionType::PBuffer, token);
+
+        transport->ListResponsesByPBufferId.erase(id);
+        TListPersistentBufferResult failed;
+        failed.SetStatus(TStorageTransportMock::TReplyStatus::BROKEN);
+        oldListing.SetValue(std::move(failed));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(2, CountListRequests(*transport, id));
+        AssertLastListRequestToken(*transport, id, token);
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
+    }
+
     // A listing lost with its connection fails, and the PBuffer is listed
     // again over the re-established connection, with its token.
     Y_UNIT_TEST_F(

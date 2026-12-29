@@ -95,7 +95,7 @@ namespace NKikimr::NStorage {
                     return false;
                 }
                 if (!group.HasBridgeProxyGroupId()) {
-                    continue; // a proxy has its own VDisks only in the inline pile
+                    continue;
                 }
             }
             const auto id = TBridgePileId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetBridgePileId);
@@ -128,12 +128,12 @@ namespace NKikimr::NStorage {
                     continue;
                 }
                 if (!config.HasClusterState()) {
-                    pileId.emplace(); // default pile
+                    pileId.emplace();
                     break;
                 }
                 const auto group = groupPiles.find(vdisk.GetVDiskID().GetGroupID());
                 if (group == groupPiles.end() || (pileId && *pileId != group->second)) {
-                    return {}; // a physical voter cannot belong to two piles
+                    return {};
                 }
                 pileId = group->second;
             }
@@ -167,7 +167,6 @@ namespace NKikimr::NStorage {
             auto* voter = result.AddDisks();
             TNodeIdentifier(node).Serialize(voter->MutableNodeId());
             if (pileId) {
-                // Use the canonical name even for nodes in the implicit pile with no name in their location.
                 voter->MutableNodeId()->MutableLocation()->SetBridgePileName(registry.GetPiles(pileId.GetPileIndex()).GetName());
             }
             voter->SetPath(drive.GetPath());

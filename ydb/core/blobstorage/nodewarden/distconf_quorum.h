@@ -8,8 +8,7 @@ namespace NKikimr::NStorage {
     using TConfigVoter = NKikimrBlobStorage::TEvNodeConfigGather::TCollectConfigs::TDiskIdentifier;
     bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs);
     bool SameConfigVoters(const NKikimrBlobStorage::TConfigVoters& lhs, const NKikimrBlobStorage::TConfigVoters& rhs);
-    // By default a bridged configuration requires a majority in each pile participating in config quorum.
-    // An explicit pile selects its entire voter set regardless of its current state.
+    // An explicit pile includes its voters even when disconnected.
     NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
         TBridgePileId singleBridgePileId = {});
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,

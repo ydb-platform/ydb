@@ -1,5 +1,4 @@
-/* Three voters per pile. A is the only authorized survivor until rejoin.
- * The old decision and the new Prepare can be on either side of the cut. */
+/* Three voters per pile. Only A may initiate failover until rejoin. */
 #define A(m) ((m) & 7)
 #define B(m) (((m) >> 3) & 7)
 #define COUNT(m) (((m)&1) + (((m)>>1)&1) + (((m)>>2)&1))

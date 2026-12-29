@@ -1,8 +1,5 @@
-/* The old root can confirm one last beat using previously sent replies.
- * Its lease runs from send time. B has already acknowledged the beat.
- * In A three of five nodes in one DC host the static group, one disk per
- * node. The transition still writes to the old layout. After activation
- * both votes and beats use only static voters. Expiry abstracts a full TTL. */
+/* B already acknowledged the old root's beat. Its lease runs from send time.
+ * A has five disks in one DC, three in the static group. */
 #define TWO(m) (((m) & ((m)-1)) != 0)
 #define STATIC(m) TWO((m) & 7)
 #define DISKS(m) TWO((m) & ((m)-1))

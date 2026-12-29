@@ -12808,10 +12808,9 @@ selector_config: []
         UNIT_ASSERT(!NStorage::HasVoterMajority(voters, TestSuccessfulDisks(config, {1, 5, 6, 7})));
         auto quorum = TestSuccessfulDisks(config, {1, 2, 5, 6});
         UNIT_ASSERT(NStorage::HasVoterMajority(voters, quorum));
-        std::get<2>(quorum.back()) = 6002; // a different PDisk on the same path
+        std::get<2>(quorum.back()) = 6002;
         UNIT_ASSERT(!NStorage::HasVoterMajority(voters, quorum));
 
-        // Beats count nodes. The two spares cannot stand in for voters in pile1.
         UNIT_ASSERT(NStorage::HasVoterMajority(voters, THashSet<ui32>{1, 2, 5, 6}));
         UNIT_ASSERT(!NStorage::HasVoterMajority(voters, THashSet<ui32>{1, 2, 3, 4, 5, 8}));
         const auto pile = NStorage::GetConfigVoters(config, TBridgePileId::FromPileIndex(0));
@@ -13514,7 +13513,6 @@ selector_config: []
         }
         if (voting) {
             UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::PrepareProposition(previous, fixture.Config));
-            // The former root reached two voters in pile0. The new root missed G2 and pile1 is unavailable.
             NKikimrBlobStorage::TConfigBallot ballot;
             ballot.SetRound(7);
             ActorIdToProto(TActorId(2, 0, 256, 1), ballot.MutableRootId());

@@ -573,7 +573,6 @@ namespace NKikimr::NStorage {
             },
             [&](TProposeConfig& op) {
                 if (op.Config.GetGeneration() != Self->StorageConfig->GetGeneration()) {
-                    // Recovery changed the base. CheckForConfigUpdate will rebuild the proposal.
                     return Finish(TResult::OK, std::nullopt);
                 }
                 StartProposition(&op.Config);

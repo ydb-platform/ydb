@@ -1,9 +1,5 @@
-/* Both piles are synchronized. Assume B already voted for the last Replace
- * before disappearing. Neither failover root can read those votes.
- * A has three fixed voters. X and Y compete for the same generation,
- * Z follows Y. OFF + v disconnects B and preserves v as its parent.
- * The second root retries the same admin request on any live pair.
- * Both the voter and storage thresholds here are two of three. */
+/* B voted for Replace before going offline. Both roots can use only A (2 of 3).
+ * X and Y compete, Z follows Y. OFF + v disconnects B with parent v. */
 #define X 1
 #define Y 2
 #define Z 3
@@ -54,7 +50,7 @@ byte live;
 bool crashed;
 bool stable;
 
-/* Observers only. Recovery reads the disks, never these quorums. */
+/* Observers only. */
 byte oldVotes, adopted, decision, published;
 #ifdef LOST_REPLY
 bool repaired;
@@ -114,8 +110,7 @@ inline write(r, d) {
 #ifdef NO_PARENT
                 skip
 #else
-                /* A separate write of the chosen parent. A crash can leave
-                 * just this marker on the disk, without a vote for the child. */
+                /* The root can crash between the parent and child writes. */
                 assert(PARENT(r.value) && SLOT(accepted[d]) < SLOT(r.value));
                 assert(adopted & BIT(PARENT(r.value)));
                 accepted[d] = PARENT(r.value);
@@ -153,7 +148,6 @@ inline reply(r, d, activeRoot) {
     atomic {
         activeRoot && ((r.votes & ~r.replies) & BIT(d)) ->
         r.replies = r.replies | BIT(d);
-        /* No older write can change the snapshot after a durable promise. */
         if
         :: r.phase == PREPARE -> observe(r, d)
         :: else -> skip

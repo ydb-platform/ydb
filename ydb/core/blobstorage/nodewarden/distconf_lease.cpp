@@ -16,13 +16,9 @@ namespace NKikimr::NStorage {
     //
     // A config retiring a grant is applied only after every lease of it has run out. Every node accepting the proposition
     // reports how long the leases from the beats it has acknowledged may last, and acknowledges no beat of the roots of
-    // older configs since then, even after it restarts. The beat needs a quorum in every active pile (a majority of the
-    // static voters when voting, the disk quorum otherwise). Persisting the proposition on that quorum in even one pile
-    // of the current config (see HasPileLeaseQuorum) ensures a node reports each beat the current root could confirm.
-    // The roots of older configs confirm no beats made after the current config has been committed, as it
-    // has been accepted the same way. The proposal found persisted when the configs are recovered may have got no further
-    // than the gate: the root extends the grants it retires no more, and applies it a lease duration later (see
-    // GetRecoveredRetirement).
+    // older configs since then, even after it restarts. Beats need a quorum in every active pile, so a quorum in any
+    // one of them intersects every confirmed beat (see HasPileLeaseQuorum).
+    // A recovered proposal may still be waiting for leases to expire (see GetRecoveredRetirement).
 
     namespace {
 
@@ -131,8 +127,7 @@ namespace NKikimr::NStorage {
     }
 
     bool TDistributedConfigKeeper::CanAcknowledgeBeat(ui64 generation) const {
-        // Wait for the root's config to know which local voters can fence this beat. A failed read on restart
-        // can hide a newer Accept even after the root's config has been copied into MetadataByPath.
+        // A failed read at startup can hide a newer Accept even after MetadataByPath is populated.
         if (!StorageConfig || generation < StorageConfig->GetGeneration() || generation < LoadedConfigGeneration) {
             return false;
         }
@@ -321,7 +316,6 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::CheckBeatQuorum(std::map<ui64, TBeat>::iterator it) {
-        // Use the layout at send time, even if voting was activated while the beat was in flight.
         auto& [seq, beat] = *it;
         if (beat.Voters ? HasVoterMajority(*beat.Voters, beat.AckedNodeIds) : beat.QuorumLayout->HasQuorum(beat.AckedDrives)) {
             SetBeatAnchor(seq, beat.Timestamp, beat.Grants);
@@ -333,7 +327,6 @@ namespace NKikimr::NStorage {
         BeatQuorumLayout.reset();
         BeatVoters.reset();
         if (IsSelfStatic && StorageConfig->GetClusterStateDetails().HasLocalGetBlock() && UsesConfigBallot(*StorageConfig)) {
-            // A pending commit can move VotingLayout ahead of the applied config.
             BeatVoters = std::make_shared<const NKikimrBlobStorage::TConfigVoters>(
                 VotingLayout.GetGeneration() == StorageConfig->GetGeneration() ? VotingLayout : GetConfigVoters(*StorageConfig));
         }

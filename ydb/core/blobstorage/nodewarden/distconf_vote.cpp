@@ -85,7 +85,7 @@ namespace NKikimr::NStorage {
             CheckVoterAfterRestart(ev->Get()->VotePath);
         }
         if (const auto& result = *ev->Get(); result.Outcome == NPDisk::EPDiskMetadataOutcome::OK && result.Record) {
-            // Fence older beats before GetLocalProposeStatus snapshots the lease horizons, even for a late vote.
+            // Even a late vote must prevent acknowledgements of older beats.
             ObserveLeaseMetadata(result.VotePath, *result.Record);
             ObservePendingCommit(*result.Record);
         }

@@ -400,7 +400,6 @@ namespace NKikimr::NStorage {
             return proceed();
         }
 
-        // Confirm the parent on the survivor without publishing a configuration that still requires both piles.
         TEvScatter task;
         *task.MutableVotingLayout() = GetConfigVoters(*value, FailoverPile);
         auto* accept = task.MutableProposeStorageConfig();

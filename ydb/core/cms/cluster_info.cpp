@@ -389,12 +389,10 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
     }
 
     bool hasTimeout = false;
+    bool hasLowerPriorityPermission = false;
     TErrorInfo error;
     for (auto &node : Replicas) {
-        // A higher priority can override a lock on the requested node, but it
-        // does not revoke permissions already granted on other rings.
-        if (!node->Locks.empty()
-            || node->IsDown(error, now + retryTime)
+        if (node->IsDown(error, now + retryTime)
             || node->IsLocked(error, retryTime, now, duration)) {
 
             if (node->IsLockedByRequest(requestId)) {
@@ -404,9 +402,20 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
             }
         }
 
+        // A lower-priority permission still covers this ring. It does not
+        // belong to the pending request, and a later replica may have a
+        // temporary lock from that request that SMART needs to see.
+        if (!node->Locks.empty()) {
+            hasLowerPriorityPermission = true;
+        }
+
         if (now <= node->StartTime + restartCooldown) {
             hasTimeout = true;
         }
+    }
+
+    if (hasLowerPriorityPermission) {
+        return Restart;
     }
 
     if (hasTimeout) {

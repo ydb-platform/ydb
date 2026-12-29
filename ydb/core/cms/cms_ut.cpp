@@ -3256,6 +3256,54 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         check(2, MODE_MAX_AVAILABILITY, TStatus::ALLOW);
     }
 
+    Y_UNIT_TEST(StateStorageSmartPriorityReplicaOrder)
+    {
+        TTestEnvOpts opts(10, 0);
+        opts.NRings = 5;
+        opts.RingSize = 2;
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts.WithEnableCmsLocksPriority().WithEnableCmsSmartAvailabilityMode());
+        env.AdvanceCurrentTime(TDuration::Minutes(3));
+
+        for (ui32 locked : {0u, 1u}) {
+            const auto granted = env.CheckPermissionRequest("user", false, false, false, true, -80, TStatus::ALLOW,
+                MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(locked), 60000000, "storage"));
+            UNIT_ASSERT_VALUES_EQUAL(granted.PermissionsSize(), 1);
+
+            // SMART must see the first action of this request in ring 0 in either replica order.
+            const auto denied = env.CheckPermissionRequest("user", false, true, false, true, TDuration::Zero(),
+                MODE_SMART_AVAILABILITY, -100, TStatus::DISALLOW_TEMP,
+                MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(1 - locked), 60000000, "storage"),
+                MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
+            UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), "Restart by this request");
+            env.CheckDonePermission("user", granted.GetPermissions(0).GetId());
+        }
+    }
+
+    Y_UNIT_TEST(StateStorageSmartPriorityScheduledRequest)
+    {
+        TTestEnvOpts opts(5, 0);
+        opts.NRings = 5;
+        opts.RingSize = 1;
+        opts.NToSelect = 5;
+        TCmsTestEnv env(opts.WithEnableCmsLocksPriority().WithEnableCmsSmartAvailabilityMode());
+        env.AdvanceCurrentTime(TDuration::Minutes(3));
+
+        const auto action = MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(0), 60000000, "storage");
+        env.CheckPermissionRequest("user", false, false, false, true, -80, TStatus::ALLOW, action);
+        TFakeNodeWhiteboardService::Info[env.GetNodeId(1)].Connected = false;
+        env.RestartCms();
+
+        const auto scheduled = env.CheckPermissionRequest("user", false, false, true, true, -100,
+            TStatus::DISALLOW_TEMP, action);
+        UNIT_ASSERT_STRING_CONTAINS(scheduled.GetStatus().GetReason(), "Too many unavailable state storage rings");
+
+        // Scheduling does not transfer ownership of the lower-priority permission.
+        env.CheckPermissionRequest("user", false, true, false, true, TDuration::Zero(),
+            MODE_SMART_AVAILABILITY, -100, TStatus::ALLOW, action);
+        env.CheckRequest("user", scheduled.GetRequestId(), false, MODE_SMART_AVAILABILITY, TStatus::ALLOW, 1);
+    }
+
     Y_UNIT_TEST(StateStorageTwoReadWriteRingGroups)
     {
         TTestEnvOpts opts(5, 0);

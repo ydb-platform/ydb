@@ -1278,26 +1278,12 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         {"record", ev->Get()->Record.ShortUtf8DebugString()});
     TLeaderTabletInfo* tablet = FindTablet(ev->Get()->Record.GetTabletID());
     if (tablet != nullptr) {
-<<<<<<< HEAD
-=======
-        // A batch request may have been queued before the tablet was stopped or seized.
-        if (!tablet->CanParticipateInReassign()
-                && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
-        {
-            Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvRestartCancelled>(tablet->GetFullTabletId()));
-            return;
-        }
         const auto& record(ev->Get()->Record);
         if (record.ForcedGroupIDsSize()) {
-            if (RequiresForcedReassignValidation(*tablet)) {
-                return StartForcedReassign(*tablet, ev);
-            }
             return Execute(CreateUpdateTabletGroups(tablet->Id, ev));
         }
->>>>>>> 1654f4011ac (fix overwriting state on empty reassign (#65238))
         tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
         std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
-        const auto& record(ev->Get()->Record);
         auto channels = tablet->GetChannelCount();
         for (ui32 channel : record.GetChannels()) {
             if (channel >= channels) {

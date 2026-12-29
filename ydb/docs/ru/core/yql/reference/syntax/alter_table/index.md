@@ -103,6 +103,8 @@ ADD [COLUMN] <column_name> <column_data_type> (<column_option> [, ...])
 | [`SET COMPRESSION` / `SET ENCODING`](columns.md#alter-column) | Изменяет сжатие или кодирование колонки колоночной таблицы. Для возврата к настройкам по умолчанию используются `SET COMPRESSION()` и `SET ENCODING()`. |
 | [`DROP NOT NULL`](not_null.md) | Разрешает `NULL` в неключевой колонке строковой или колоночной таблицы. |
 
+{% include [column_table_default_note](../_includes/column_table_default_note.md) %}
+
 ### Индексы {#indexes}
 
 | Действие | Назначение |

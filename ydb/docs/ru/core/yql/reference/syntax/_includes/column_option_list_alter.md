@@ -10,6 +10,8 @@
 
 ### DEFAULT <default_value>
 
+{% include [column_table_default_note](column_table_default_note.md) %}
+
 {% note warning %}
 
 Опция `DEFAULT` поддерживается с литералами и константными выражениями, которые можно вычислить при создании или изменении таблицы.

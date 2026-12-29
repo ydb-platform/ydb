@@ -10,6 +10,8 @@ Specifies the belonging of this column to the specified group of columns. For mo
 
 ### DEFAULT <default_value>
 
+{% include [column_table_default_note](column_table_default_note.md) %}
+
 {% note warning %}
 
 The `DEFAULT` option is supported with literals and constant expressions that can be evaluated when the table is created or altered.

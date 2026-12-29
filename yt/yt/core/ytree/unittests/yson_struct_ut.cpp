@@ -358,6 +358,16 @@ TEST_P(TYsonStructParseTest, MissingSubconfig)
     }
 }
 
+TEST(TYsonStructTest, CloneWithNestedUnrecognizedFields)
+{
+    auto config = ConvertTo<TTestConfigPtr>(TYsonStringBuf("{my_string=hello;sub={my_int=123;extra=[1;2]}}"));
+    auto clone = CloneYsonStruct(config);
+
+    EXPECT_NE(clone->Subconfig, config->Subconfig);
+    EXPECT_EQ(clone->Subconfig->MyInt, 123);
+    EXPECT_TRUE(AreNodesEqual(clone->GetRecursiveUnrecognized(), config->GetRecursiveUnrecognized()));
+}
+
 TEST_P(TYsonStructParseTest, UnrecognizedSimple)
 {
     auto configNode = BuildYsonNodeFluently()
@@ -2224,6 +2234,7 @@ struct TClassLevelPostprocessConfig
     : public TYsonStruct
 {
     int Value;
+    int PreprocessCount = 0;
 
     REGISTER_YSON_STRUCT(TClassLevelPostprocessConfig);
 
@@ -2231,11 +2242,28 @@ struct TClassLevelPostprocessConfig
     {
         registrar.Parameter("value", &TThis::Value)
             .Default();
+        registrar.Preprocessor([] (TClassLevelPostprocessConfig* config) {
+            ++config->PreprocessCount;
+        });
         registrar.Postprocessor([] (TClassLevelPostprocessConfig* config) {
             config->Value = 10;
         });
     }
 };
+
+TEST(TYsonStructTest, CloneLoadOptions)
+{
+    auto config = New<TClassLevelPostprocessConfig>();
+    config->Value = 1;
+
+    auto clone = CloneYsonStruct(config, /*postprocess*/ false);
+    EXPECT_EQ(clone->Value, 1);
+    EXPECT_EQ(clone->PreprocessCount, config->PreprocessCount + 1);
+
+    clone = CloneYsonStruct(config, /*postprocess*/ true, /*setDefaults*/ false);
+    EXPECT_EQ(clone->Value, 10);
+    EXPECT_EQ(clone->PreprocessCount, config->PreprocessCount);
+}
 
 TEST(TYsonStructTest, ClassLevelPostprocess)
 {

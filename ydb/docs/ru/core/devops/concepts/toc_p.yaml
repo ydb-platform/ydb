@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Heap-аллокатор VDisk
+  href: vdisk-heap-allocator.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

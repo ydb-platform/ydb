@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Storage capacity planning
   href: capacity-planning.md
+- name: VDisk heap allocator
+  href: vdisk-heap-allocator.md
 - name: Versioning
   href: versioning.md
 - name: Maintenance

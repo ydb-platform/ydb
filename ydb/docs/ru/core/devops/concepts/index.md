@@ -7,6 +7,7 @@
 * [{#T}](./system-requirements.md)
 * [{#T}](./cpu-production-settings.md)
 * [{#T}](./capacity-planning.md)
+* [{#T}](./vdisk-heap-allocator.md)
 * [{#T}](./versioning.md)
 * [{#T}](./maintenance-without-downtime.md)
 * [{#T}](./selfheal.md)

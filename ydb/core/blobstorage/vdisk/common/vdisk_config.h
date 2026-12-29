@@ -303,6 +303,15 @@ namespace NKikimr {
         NKikimrConfig::TFeatureFlags FeatureFlags;
 
         TVDiskConfig(const TBaseInfo &baseInfo);
+
+        bool ShouldCheckGroupConfig(const TBlobStorageGroupInfo& info, const TFeatureFlags& flags) const {
+            return !BaseInfo.DonorMode && info.GetTopology().IsMirror3dc3x3()
+                && flags.GetEnableVDiskGroupConfigPersistence();
+        }
+
+        bool ShouldPersistGroupConfig(const TBlobStorageGroupInfo& info, const TFeatureFlags& flags) const {
+            return !BaseInfo.ReadOnly && ShouldCheckGroupConfig(info, flags);
+        }
         void Merge(const NKikimrBlobStorage::TVDiskConfig &update);
     private:
         // setup default borders for huge blobs depending on device type

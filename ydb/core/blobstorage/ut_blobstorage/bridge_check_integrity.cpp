@@ -70,7 +70,7 @@ namespace {
                 }
             }
             const auto& request = requests[pile];
-            env.Runtime->Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0,
+            env.Runtime->Send(IEventHandle::New(request->Sender, request->Recipient, reply.release(), 0,
                 request->Cookie), request->Sender.NodeId());
             env.Sim(TDuration::MilliSeconds(100));
         };
@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(BridgeCheckIntegrity) {
                 const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
                 const TInstant deadline = env.Runtime->GetClock() + TDuration::Minutes(5);
                 for (;;) {
-                    env.Runtime->Send(IEventHandle::Create(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr,
+                    env.Runtime->Send(IEventHandle::New(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr,
                         RandomNumber<ui64>()), nodeId);
                     auto ev = env.WaitForEdgeActorEvent<TEvScrubNotify>(edge, false, deadline);
                     UNIT_ASSERT_C(ev, "no successful scrub cycle of VDiskId# " << info->GetVDiskId(i));

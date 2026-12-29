@@ -55,7 +55,7 @@ public:
     }
 
     void ScheduleStop() {
-        Schedule(State->Options.TestTime, new TEvents::TEvWakeup());
+        Schedule(State->Options.TestTime, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvKesus::TEvResourcesAllocated::TPtr& ev) {
@@ -75,7 +75,7 @@ public:
                 State->ResourcesState[res].ConsumedAmount += ResState[res].ConsumedAmount;
             }
         }
-        Send(State->EdgeActorId, new TEvents::TEvWakeup());
+        Send(State->EdgeActorId, NActors::NewEvent<TEvents::TEvWakeup>());
         NTabletPipe::CloseClient(SelfId(), TabletPipe);
         PassAway();
     }

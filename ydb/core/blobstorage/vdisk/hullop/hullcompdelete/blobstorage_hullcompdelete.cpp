@@ -23,7 +23,7 @@ namespace NKikimr {
                 if (item.ChunksToForget) {
                     YDB_LOG_DEBUG_CTX(ctx, VDISKP(vctx->VDiskLogPrefix, "FORGET: PDiskId# %s ChunksToForget# %s", pdiskCtx->PDiskIdString.data(), FormatList(item.ChunksToForget).data()));
                     ctx.Send(skeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(item.RecordLsn, item.ChunksToForget));
-                    TActivationContext::Send(IEventHandle::Create(pdiskCtx->PDiskId, skeletonId, NActors::NewEvent<NPDisk::TEvChunkForget>(
+                    TActivationContext::Send(IEventHandle::New(pdiskCtx->PDiskId, skeletonId, NActors::NewEvent<NPDisk::TEvChunkForget>(
                         pdiskCtx->Dsk->Owner, pdiskCtx->Dsk->OwnerRound, std::move(item.ChunksToForget))));
                 }
             } else {

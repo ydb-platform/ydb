@@ -79,7 +79,7 @@ namespace NKikimr {
         const TInstant now = TActivationContext::Now();
         std::multimap<TInstant, TActorId>::iterator it;
         for (it = DeadlineMap.begin(); it != DeadlineMap.end() && it->first <= now; ++it) {
-            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
             auto jt = ActiveRequests.find(it->second);
             Y_ABORT_UNLESS(jt != ActiveRequests.end());
             jt->second = {};
@@ -889,7 +889,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupRequestActor::Registered(TActorSystem *as, const TActorId& parentId) {
         ProxyActorId = parentId;
-        as->Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
+        as->Send(IEventHandle::New(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
         TActor::Registered(as, parentId);
     }
 
@@ -1004,7 +1004,7 @@ namespace NKikimr {
             }
             ++*Mon->NodeMon->RestartHisto[Min<size_t>(Mon->NodeMon->RestartHisto.size() - 1, RestartCounter)];
             const TActorId& proxyId = MakeBlobStorageProxyID(Info->GroupID);
-            TActivationContext::Send(IEventHandle::Create(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
+            TActivationContext::Send(IEventHandle::New(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
         }
         PassAway();
         return true;
@@ -1160,7 +1160,7 @@ namespace NKikimr {
             SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
                 sessionId ?: TActivationContext::InterconnectProxy(nodeId), SelfId(), nullptr, 0));
         }
         TActor::PassAway();

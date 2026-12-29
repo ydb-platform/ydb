@@ -147,7 +147,7 @@ namespace {
                 const ui32 peerNodeId = PeerNodeId;
                 Res.emplace<TRdmaPreinitedSessionPtr>(session, [actorSystem, peerNodeId](TInterconnectSessionRdma* p) {
                     if (p) {
-                        actorSystem->Send(actorSystem->InterconnectProxy(peerNodeId), new TSessionDestroyerDelegate(p));
+                        actorSystem->Send(actorSystem->InterconnectProxy(peerNodeId), NActors::NewEvent<TSessionDestroyerDelegate>(p));
                     }
                 });
             } else {
@@ -286,7 +286,7 @@ namespace {
     private:
         void RunImpl() {
             Send(GetActorSystem()->InterconnectProxy(PeerNodeId),
-                new TSessionCreatorDelegate(SelfActorId, Qp, Cq, PeerNodeId));
+                NActors::NewEvent<TSessionCreatorDelegate>(SelfActorId, Qp, Cq, PeerNodeId));
             auto ev = WaitForEvent();
             auto* result = static_cast<TSessionCreatorDelegate*>(ev->GetBase());
             if (const TString* error = result->GetError()) {
@@ -387,7 +387,7 @@ namespace {
             }
 
             PollerToken.Reset(); // unregister the socket before the handshake actor registers it again
-            Send(Creator, new TEvRdmaSyncResult(std::move(session)));
+            Send(Creator, NActors::NewEvent<TEvRdmaSyncResult>(std::move(session)));
         }
 
         THolder<IEventHandle> WaitForEvent() {
@@ -400,7 +400,7 @@ namespace {
 
         void Finish(TString error) {
             PollerToken.Reset();
-            Send(Creator, new TEvRdmaSyncResult(std::move(error)));
+            Send(Creator, NActors::NewEvent<TEvRdmaSyncResult>(std::move(error)));
         }
 
         bool RegisterSocketInPoller(TString& error) {
@@ -408,7 +408,7 @@ namespace {
                 return true;
             }
 
-            if (!Send(MakePollerActorId(), new TEvPollerRegister(Socket, SelfActorId, SelfActorId))) {
+            if (!Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Socket, SelfActorId, SelfActorId))) {
                 error = "unable to send TEvPollerRegister";
                 return false;
             }
@@ -1125,7 +1125,7 @@ namespace {
         }
 
         bool DoSwitchToTransitionMode(NActors::TInterconnectSessionRdma* session, TString& error) {
-            Send(GetActorSystem()->InterconnectProxy(PeerNodeId), new TSwitchToTransitionModeDelegate(session));
+            Send(GetActorSystem()->InterconnectProxy(PeerNodeId), NActors::NewEvent<TSwitchToTransitionModeDelegate>(session));
 
             for (;;) {
                 auto ev = WaitForEvent();

@@ -651,11 +651,6 @@ void CmdSetOffset(
     TTestContext& tc,
     const TString& session = "");
 
-void CmdUpdateWriteTimestamp(
-    const ui32 partition,
-    ui64 timestamp,
-    TTestContext& tc);
-
 void CmdWrite(
     const ui32 partition,
     const TString& sourceId,

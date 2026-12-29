@@ -330,6 +330,7 @@ message TMetadataEntryPoint {
         // Only generation-bound placement and quorum fields. No key material or pool settings.
         optional NKikimrBlobStorage.TGroupInfo CurrentGroup = 1;
         optional fixed64 IncarnationGuid = 2;
+        reserved 3; // MetadataGeneration
         // While sync is pending, bit i permits incremental sync from realm i.
         // Zero requires full snapshots. Absence means this configuration was synced.
         optional uint32 PendingMetadataSourceRealms = 4;

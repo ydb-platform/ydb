@@ -17,21 +17,28 @@ ENV YA_PLATFORM=DEFAULT-LINUX-AARCH64
 FROM build-${TARGETARCH} AS builder
 COPY ydbd/ /ydbwork/ydbd/
 WORKDIR /ydbwork/ydbd/
-RUN ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DFORCE_VCS_INFO_UPDATE \
       -C ydb/apps/ydbd/ydbd \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
-    && ./ya tool strip /ydbwork/out/ydb/apps/ydbd/ydbd \
-    && rm -rf ~/.ya
+    && ./ya tool strip /ydbwork/out/ydb/apps/ydbd/ydbd
 
 COPY local_ydb/ /ydbwork/local_ydb/
 WORKDIR /ydbwork/local_ydb/
-RUN ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
+RUN --mount=type=cache,target=/root/.ya \
+    ./ya make --target-platform="$YA_PLATFORM" --build=minsizerel -T -DNO_EXPORT_DYNAMIC_SYMBOLS=yes \
       -C ydb/public/tools/local_ydb/local_ydb \
       -o /ydbwork/out/ \
     && tree /ydbwork/out/ \
-    && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    && rm -rf ~/.ya
+    && ./ya tool strip /ydbwork/out/ydb/public/tools/local_ydb/local_ydb
+
+FROM scratch AS binaries
+ARG TARGETARCH
+COPY --from=builder \
+    /ydbwork/out/ydb/apps/ydbd/ydbd \
+    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
+    /${TARGETARCH}/
 
 FROM ubuntu:22.04
 RUN apt-get update  \
@@ -45,10 +52,8 @@ RUN mkdir -p /ydb_data/cluster/kikimr_configs \
 COPY main/.github/docker/files/ /
 RUN chmod +x /health_check /initialize_local_ydb /ydb \
     && ln -s /ydb /usr/local/bin/ydb
-COPY --from=builder \
-    /ydbwork/out/ydb/apps/ydbd/ydbd \
-    /ydbwork/out/ydb/public/tools/local_ydb/local_ydb \
-    /
+ARG TARGETARCH
+COPY --from=binaries --chmod=755 /${TARGETARCH}/ydbd /${TARGETARCH}/local_ydb /
 
 # pass envs to container runtime
 ENV GRPC_PORT=2136

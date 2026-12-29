@@ -93,7 +93,7 @@ Y_UNIT_TEST_SUITE(DstDeliveryRetry) {
             runtime.GetCurrentTime() + TDuration::Seconds(10));
 
         // Deliver the captured retry and verify that the destination operation is proposed again.
-        runtime.Send(actor, parent, new TEvents::TEvWakeup());
+        runtime.Send(actor, parent, NActors::NewEvent<TEvents::TEvWakeup>());
         allocate(101);
         const TString error = "AlreadyExists unrelated to replication ownership";
         auto reply = [&](ui64 txId, NKikimrScheme::EStatus status) {
@@ -240,7 +240,7 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
                 env.PipeCache,
                 new TEvPipeCache::TEvDeliveryProblem(env.PathId.OwnerId, false));
             UNIT_ASSERT(env.Runtime.CaptureScheduledEvents().empty());
-            env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+            env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
             env.Allocate(101);
 
             env.Reply(NKikimrScheme::StatusAccepted);
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
         env.Runtime.Send(env.Alterer, env.PipeCache,
             new TEvPipeCache::TEvDeliveryProblem(env.PathId.OwnerId, false));
         UNIT_ASSERT_VALUES_EQUAL(env.Runtime.CaptureScheduledEvents().size(), 1);
-        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
         env.Allocate(101);
 
         env.Complete(100);
@@ -281,7 +281,7 @@ Y_UNIT_TEST_SUITE(DstAlterRetry) {
             env.Complete(100);
             env.Reply(NKikimrScheme::StatusAccepted);
             UNIT_ASSERT_C(env.Runtime.FindActor(env.Alterer), "Rejected attempt completed DROP");
-            env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+            env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
             env.Allocate(101);
             env.Reply(NKikimrScheme::StatusAccepted, 101);
             env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);

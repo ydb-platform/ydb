@@ -50,12 +50,13 @@ public:
         // ANSI quoted identifiers represented as literals and qualified members.
         if (Bindings.Names) {
             if (const auto* id = Bindings.Names->ColumnReferences.FindPtr(&expression)) {
-                const auto* binding = Bindings.Columns.FindPtr(*id);
-                if (binding && *binding) { return *binding; }
-                if (Bindings.ResolveColumn) {
-                    if (auto value = Bindings.ResolveColumn(*id)) { return value; }
-                }
-                Error(expression.Range, TStringBuilder() << "Missing expression binding for column " << *id);
+                return Column(*id, expression.Range);
+            }
+            if (const auto* columns = Bindings.Names->TableRowColumns.FindPtr(&expression)) {
+                return ExpandColumns(expression, *columns, /*asStruct=*/true);
+            }
+            if (const auto* columns = Bindings.Names->Stars.FindPtr(&expression)) {
+                return ExpandColumns(expression, *columns, /*asStruct=*/false);
             }
         }
         return std::visit([&](const auto& value) -> TNode {
@@ -235,6 +236,38 @@ private:
     [[noreturn]] void Unsupported(const TSourceRange& range, TStringBuf feature) const {
         ythrow TNewYqlParserFallback() << "New YQL expression lowering does not support " << feature
             << " at " << Script.File << ":" << range.Line << ":" << range.Column + 1;
+    }
+
+    TNode Column(TColumnId id, const TSourceRange& range) {
+        const auto* binding = Bindings.Columns.FindPtr(id);
+        if (binding && *binding) { return *binding; }
+        if (Bindings.ResolveColumn) {
+            if (auto value = Bindings.ResolveColumn(id)) { return value; }
+        }
+        Error(range, TStringBuilder() << "Missing expression binding for column " << id);
+    }
+
+    TNode ExpandColumns(const TExpression& expression, const TVector<TColumnId>& columns, bool asStruct) {
+        const auto pos = Pos(expression.Range);
+        const auto* coalesces = Bindings.Names->StarCoalesces.FindPtr(&expression);
+        TExprNode::TListType items;
+        for (const auto id : columns) {
+            TNode value;
+            if (const auto* inputs = coalesces ? coalesces->FindPtr(id) : nullptr) {
+                TExprNode::TListType arguments;
+                for (const auto input : *inputs) {
+                    arguments.push_back(Column(input, expression.Range));
+                }
+                value = Call(pos, "Coalesce", std::move(arguments));
+            } else {
+                value = Column(id, expression.Range);
+            }
+            if (asStruct) {
+                value = Ctx.NewList(pos, {Atom(pos, Bindings.Names->Columns[id].Name), value});
+            }
+            items.push_back(std::move(value));
+        }
+        return asStruct ? Call(pos, "AsStruct", std::move(items)) : Ctx.NewList(pos, std::move(items));
     }
 
     TNode Atom(TPositionHandle pos, TStringBuf value) { return Ctx.NewAtom(pos, value); }

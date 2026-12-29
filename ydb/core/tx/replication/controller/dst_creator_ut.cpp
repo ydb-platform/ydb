@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 child->add_parent_partition_ids(0);
             }
         }
-        runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
+        runtime.Send(IEventHandle::New(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -371,7 +371,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .Bootstrap = ETopicBootstrap::Switchover,
             }, std::move(mirror)));
             const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
-            runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
+            runtime.Send(IEventHandle::New(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source)), 0, request->Cookie));
             const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), test.Error.empty(), test.Name << ": " << result->Get()->Error);
@@ -726,6 +726,79 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(
             env.GetDescription("/Root/Replica").GetPathDescription().GetTable().GetReplicationConfig().GetMode(),
             NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+    }
+
+    // Serial and Int32 NOT NULL describe as the same Int32 column.
+    void CreateIdTable(TEnv<>& env, const TString& name, bool serial) {
+        NKikimrSchemeOp::TIndexedTableCreationConfig config;
+        auto& table = *config.MutableTableDescription();
+        table.SetName(name);
+        auto* id = table.AddColumns();
+        id->SetName("id");
+        id->SetType("Int32");
+        id->SetNotNull(true);
+        auto* value = table.AddColumns();
+        value->SetName("value");
+        value->SetType("Utf8");
+        table.AddKeyColumnNames("id");
+        if (serial) {
+            id->SetDefaultFromSequence("_serial_column_id");
+            auto* sequence = config.AddSequenceDescription();
+            sequence->SetName("_serial_column_id");
+            sequence->SetMinValue(1);
+            sequence->SetDataType("Int32");
+        }
+        env.CreateIndexedTable("/Root", config);
+    }
+
+    TEvPrivate::TEvCreateDstResult::TPtr AttachIdTable(bool srcSerial, bool dstSerial, bool switchover) {
+        TEnv env;
+        CreateIdTable(env, "Table", srcSerial);
+        CreateIdTable(env, "Replica", dstSerial);
+        if (!switchover) {
+            SetImportState(env, "/Root/Replica", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root/Table"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1 /* rid */,
+            .TargetId = 1 /* tid */,
+            .Kind = TReplication::ETargetKind::Table,
+            .SrcPath = "/Root/Table",
+            .DstPath = "/Root/Replica",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = false /* initialScan */,
+            .DesiredState = TReplication::EState::Ready,
+            .Switchover = switchover,
+        }));
+
+        return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+    }
+
+    void SequenceDefaultMismatch(bool srcSerial, bool switchover) {
+        const auto ev = AttachIdTable(srcSerial, !srcSerial, switchover);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSchemeError, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, TStringBuilder()
+            << "Column sequence default mismatch: name: id, expected: " << (srcSerial ? "sequence" : "none")
+            << ", got: " << (srcSerial ? "none" : "sequence"));
+    }
+
+    Y_UNIT_TEST_TWIN(SerialSourceRefusesPlainDestination, Switchover) {
+        SequenceDefaultMismatch(true, Switchover);
+    }
+
+    Y_UNIT_TEST_TWIN(PlainSourceRefusesSerialDestination, Switchover) {
+        SequenceDefaultMismatch(false, Switchover);
+    }
+
+    Y_UNIT_TEST_TWIN(SerialSourceAcceptsSerialDestination, Switchover) {
+        const auto ev = AttachIdTable(true, true, Switchover);
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusSuccess, ev->Get()->Error);
     }
 
     void Basic(
@@ -1130,7 +1203,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             indexes { name: "idx_bloom_3_1" index_columns: ["k1", "k2", "k3"] status: STATUS_READY
                       local_bloom_filter_index { false_positive_probability: 0.02 } }
         )", &source));
-        runtime.Send(IEventHandle::Create(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
+        runtime.Send(IEventHandle::New(creator, proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source), NYdb::NTable::TDescribeTableSettings()),
             0, request->Cookie));
 
@@ -1453,8 +1526,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }));
         const auto stale = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(oldProxy);
 
-        runtime.Send(IEventHandle::Create(creator, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(env.GetYdbProxy())));
-        runtime.Send(IEventHandle::Create(creator, oldProxy, NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
+        runtime.Send(IEventHandle::New(creator, env.GetSender(), NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(env.GetYdbProxy())));
+        runtime.Send(IEventHandle::New(creator, oldProxy, NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
             NYdb::TStatus(NYdb::EStatus::UNAUTHORIZED, {}), NYdb::NScheme::TSchemeEntry()), 0, stale->Cookie));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
@@ -2255,7 +2328,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         // index metadata may already be gone. Reject them before metadata lookup.
         const auto lookupEdge = runtime.AllocateEdgeActor();
         const auto generation = [&] {
-            runtime.Send(IEventHandle::Create(
+            runtime.Send(IEventHandle::New(
                 MakeStateStorageProxyID(),
                 lookupEdge,
                 NActors::NewEvent<TEvStateStorage::TEvLookup>(pathId.OwnerId, 0)));
@@ -3280,7 +3353,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
             stream.set_state(currentState);
             auto describe = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
-            Runtime.Send(IEventHandle::Create(Creator, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
+            Runtime.Send(IEventHandle::New(Creator, Proxy, NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
                 NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
                 0, describe->Cookie));
         }
@@ -3306,7 +3379,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             mirrorConsumer->set_name(publicMirrorConsumer);
             mirrorConsumer->set_important(true);
             (*topic.mutable_attributes())["_ydb_replication_consumer"] = publicMirrorConsumer;
-            Runtime.Send(IEventHandle::Create(Creator, Proxy,
+            Runtime.Send(IEventHandle::New(Creator, Proxy,
                 NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(NYdb::NTopic::TDescribeTopicResult(
                     NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic))),
                 0, describe->Cookie));

@@ -15,6 +15,7 @@ SRCS(
     bsc_proxy_ut.cpp
     part_database_ut.cpp
     partition_direct_ut.cpp
+    partition_stub_ut.cpp
 )
 
 PEERDIR(

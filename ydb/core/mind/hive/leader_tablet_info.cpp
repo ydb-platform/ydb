@@ -261,26 +261,12 @@ bool TLeaderTabletInfo::ReleaseAllocationUnit(ui32 channelId) {
 }
 
 const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::FindFreeAllocationUnit(ui32 channelId) {
-    TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
-<<<<<<< HEAD
-    if (storagePool != nullptr) {
-=======
-    const auto target = ForcedGroupTargets.find(channelId);
-    const bool forced = target != ForcedGroupTargets.end();
-    if (forced && !Hive.RequiresForcedReassignValidation(*this)) {
+    if (auto target = ForcedGroupTargets.find(channelId); target != ForcedGroupTargets.end()) {
         return &target->second;
     }
-    if (storagePool && (!NodeFilter.BackupPileId || storagePool->BackupPileAddedGeneration == NodeFilter.BackupPileAddedGeneration)) {
->>>>>>> 1654f4011ac (fix overwriting state on empty reassign (#65238))
+    TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
+    if (storagePool != nullptr) {
         auto params = Hive.BuildGroupParametersForChannel(*this, channelId);
-        if (forced) {
-            // On replay, check the exact target against the current bridge placement.
-            const auto group = storagePool->Groups.find(target->second.GetGroupID());
-            if (group != storagePool->Groups.end() && group->second.IsActive()
-                    && TStorageGroupInfo::MatchesPlacement(group->second.GroupParameters, *params)) {
-                return &group->second.GroupParameters;
-            }
-        }
         const TStorageGroupInfo* currentGroup = nullptr;
 
         // searching for last change of this channel
@@ -290,11 +276,6 @@ const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::Fi
             if (itGroup != storagePool->Groups.end()) {
                 currentGroup = &itGroup->second;
             }
-        }
-
-        // If the forced target disappeared on replay, keep the previous placement when it is still eligible.
-        if (forced && currentGroup && currentGroup->IsMatchesParameters(*params)) {
-            return &currentGroup->GroupParameters;
         }
 
         switch (ChannelProfileReassignReason) {

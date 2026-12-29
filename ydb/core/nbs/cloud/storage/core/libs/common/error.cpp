@@ -53,6 +53,7 @@ EErrorKind GetErrorKind(const NProto::TError& e)
     switch (code) {
         case E_REJECTED:
         case E_TIMEOUT:
+        case E_UNAVAILABLE:
         case E_BS_OUT_OF_SPACE:
         case E_FS_OUT_OF_SPACE:
         case E_BS_THROTTLED:
@@ -192,7 +193,7 @@ bool IsCanNotAcquireDataError(const NProto::TError& e)
 
 bool IsConnectionError(const NProto::TError& e)
 {
-    return e.GetCode() == E_GRPC_UNAVAILABLE;
+    return e.GetCode() == E_GRPC_UNAVAILABLE || e.GetCode() == E_UNAVAILABLE;
 }
 
 bool IsSessionBlockedError(const NProto::TError& e)

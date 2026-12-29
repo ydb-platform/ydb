@@ -21,12 +21,12 @@ namespace {
 
 constexpr auto DefaultSpinTimeout = TDuration::MicroSeconds(100);
 
-class TThreadPool final
-    : public ITaskQueue
+class TThreadPool final: public ITaskQueue
 {
     struct TWorker
     {
-        enum {
+        enum
+        {
             RUNNING,
             SPINNING,
             SLEEPING,
@@ -39,7 +39,7 @@ class TThreadPool final
         std::unique_ptr<ISimpleThread> Thread;
     };
 
-    struct TWorkerThread : ISimpleThread
+    struct TWorkerThread: ISimpleThread
     {
         TThreadPool& ThreadPool;
         TWorker& Worker;
@@ -75,10 +75,10 @@ private:
 
 public:
     TThreadPool(
-            const TString& threadName,
-            size_t numWorkers,
-            TString memoryTagScope,
-            TDuration spinTimeout)
+        const TString& threadName,
+        size_t numWorkers,
+        TString memoryTagScope,
+        TDuration spinTimeout)
         : NumWorkers(numWorkers)
         , MaxSpinning(Max<ui32>(1, numWorkers / 4))
         , SpinCycles(DurationToCyclesSafe(spinTimeout))
@@ -164,8 +164,11 @@ private:
     {
         AtomicSet(worker.State, TWorker::SPINNING);
 
-        if (SpinCycles && AtomicIncrementWithLimit(&SpinningWorkers, MaxSpinning)) {
-            Y_DEFER {
+        if (SpinCycles &&
+            AtomicIncrementWithLimit(&SpinningWorkers, MaxSpinning))
+        {
+            Y_DEFER
+            {
                 AtomicDecrement(SpinningWorkers);
             };
 
@@ -282,23 +285,22 @@ private:
     {
         ui32 state = AtomicSwap(&worker.State, TWorker::RUNNING);
         switch (state) {
-        case TWorker::RUNNING:
-            return false;
-        case TWorker::SPINNING:
-            return true;
-        case TWorker::SLEEPING:
-            worker.ThreadPark.Signal();
-            return true;
-        default:
-            Y_ABORT("unknown worker state: %u", state);
+            case TWorker::RUNNING:
+                return false;
+            case TWorker::SPINNING:
+                return true;
+            case TWorker::SLEEPING:
+                worker.ThreadPark.Signal();
+                return true;
+            default:
+                Y_ABORT("unknown worker state: %u", state);
         }
     }
 };
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TLongRunningTaskExecutor final
-    : public ITaskQueue
+class TLongRunningTaskExecutor final: public ITaskQueue
 {
     struct TThreadArgs
     {
@@ -331,7 +333,9 @@ public:
 
     void Enqueue(ITaskPtr task) override
     {
-        TThread thread(ThreadProc, new TThreadArgs(ThreadName, std::move(task)));
+        TThread thread(
+            ThreadProc,
+            new TThreadArgs(ThreadName, std::move(task)));
         thread.Start();
         thread.Detach();
     }
@@ -365,9 +369,7 @@ ITaskQueuePtr CreateThreadPool(
         DefaultSpinTimeout);
 }
 
-ITaskQueuePtr CreateThreadPool(
-    const TString& threadName,
-    size_t numThreads)
+ITaskQueuePtr CreateThreadPool(const TString& threadName, size_t numThreads)
 {
     return CreateThreadPool(threadName, numThreads, "STORAGE_" + threadName);
 }

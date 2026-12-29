@@ -318,7 +318,7 @@ namespace NKikimr::NGRpcService {
                 UNIT_ASSERT_VALUES_EQUAL(env.IoCalls.load(), 0);
                 UNIT_ASSERT(env.Mount().GetSessionId() != first);
             }
-        }
+        } // Y_UNIT_TEST_SUITE(TClassicNbsGrpcPathsTest)
 
         Y_UNIT_TEST_SUITE(TClassicNbsGrpcServiceTest) {
             Y_UNIT_TEST(ShouldRejectOversizedTransportMessageBeforeFacade) {
@@ -414,17 +414,17 @@ namespace NKikimr::NGRpcService {
                 TClassicNbsGrpcTestServer server(blockStore);
                 auto stub = server.CreateControlStub();
 
-#define TEST_METHOD(name)                                                     \
-    {                                                                         \
-        NProto::T##name##Request request;                                     \
-        NProto::T##name##Response response;                                   \
-        grpc::ClientContext context;                                          \
-        SetDeadline(&context);                                                \
-        const auto status = stub->name(&context, request, &response);         \
-        UNIT_ASSERT_C(status.ok(), status.error_message());                   \
-        UNIT_ASSERT_VALUES_EQUAL(                                             \
-            response.GetError().GetCode(),                                    \
-            NYdb::NBS::E_NOT_FOUND);                                          \
+#define TEST_METHOD(name)                                             \
+    {                                                                 \
+        NProto::T##name##Request request;                             \
+        NProto::T##name##Response response;                           \
+        grpc::ClientContext context;                                  \
+        SetDeadline(&context);                                        \
+        const auto status = stub->name(&context, request, &response); \
+        UNIT_ASSERT_C(status.ok(), status.error_message());           \
+        UNIT_ASSERT_VALUES_EQUAL(                                     \
+            response.GetError().GetCode(),                            \
+            NYdb::NBS::E_NOT_FOUND);                                  \
     }
 
                 // Keep the expected API independent of registration macros.
@@ -494,9 +494,9 @@ namespace NKikimr::NGRpcService {
 
                 // The isolated protobuf package is not another public API.
                 TVector<TString> notSupportedMethods = {
-                    "/NCloud.NBlockStore.NProto.TBlockStoreService/DescribeVolume",
+                    "/NCloud.NBlockStore.NProto.TBlockStoreService/StatVolume",
                     "/NYdb.NBS.NNbs1CompatApi.NBlockStore.NProto.TBlockStoreService/Ping"};
-                for (TString &path : notSupportedMethods) {
+                for (TString& path : notSupportedMethods) {
                     grpc::ClientContext context;
                     SetDeadline(&context);
                     grpc::ByteBuffer request;

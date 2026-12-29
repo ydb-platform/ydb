@@ -1,12 +1,9 @@
 #include "endpoint.h"
 
+#include "compat.h"
 #include "request_tracker.h"
 
-#include <ydb/core/nbs/cloud/blockstore/libs/common/iovector.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/request_helpers.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/service_method.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
 
 namespace NYdb::NBS::NBlockStore::NIcV2 {
 
@@ -50,7 +47,7 @@ TSgList GetPayloadSgList(const TRope& payload)
 }
 
 TResultOrError<std::unique_ptr<NStorage::TEvService::TEvReadBlocksRequest>>
-CreateRequest(const NProto::TReadBlocksRequest& request)
+CreateRequest(const NCompatProto::TReadBlocksRequest& request)
 {
     if (!request.GetBlockSize()) {
         return MakeError(E_ARGUMENT, "empty IC V2 block size");
@@ -61,7 +58,7 @@ CreateRequest(const NProto::TReadBlocksRequest& request)
 }
 
 TResultOrError<std::unique_ptr<NStorage::TEvService::TEvZeroBlocksRequest>>
-CreateRequest(const NProto::TZeroBlocksRequest& request)
+CreateRequest(const NCompatProto::TZeroBlocksRequest& request)
 {
     auto event = std::make_unique<NStorage::TEvService::TEvZeroBlocksRequest>();
     event->Record.CopyFrom(request);
@@ -77,7 +74,7 @@ TRope CopyWritePayload(const TSgList& sglist)
 }
 
 TResultOrError<std::unique_ptr<NStorage::TEvService::TEvWriteBlocksRequest>>
-CreateRequest(const NProto::TWriteBlocksRequest& request)
+CreateRequest(const NCompatProto::TWriteBlocksRequest& request)
 {
     if (!request.GetBlockSize()) {
         return MakeError(E_ARGUMENT, "empty IC V2 block size");
@@ -85,13 +82,13 @@ CreateRequest(const NProto::TWriteBlocksRequest& request)
 
     auto event =
         std::make_unique<NStorage::TEvService::TEvWriteBlocksRequest>();
-    NProto::CopyWriteRequestMetadata(request, event->Record);
+    NCompatProto::CopyWriteRequestMetadata(request, event->Record);
     event->AddPayload(CopyWritePayload(GetSgList(request)));
     return event;
 }
 
 TResultOrError<std::unique_ptr<NStorage::TEvService::TEvWriteBlocksRequest>>
-CreateRequest(const NProto::TWriteBlocksLocalRequest& request)
+CreateRequest(const NCompatProto::TWriteBlocksLocalRequest& request)
 {
     if (!request.GetBlockSize()) {
         return MakeError(E_ARGUMENT, "empty IC V2 block size");
@@ -109,15 +106,15 @@ CreateRequest(const NProto::TWriteBlocksLocalRequest& request)
 
     auto event =
         std::make_unique<NStorage::TEvService::TEvWriteBlocksRequest>();
-    NProto::CopyWriteRequestMetadata(request, event->Record);
+    NCompatProto::CopyWriteRequestMetadata(request, event->Record);
     event->AddPayload(CopyWritePayload(guard.Get()));
     return event;
 }
 
 NProto::TError CopyReadPayload(
-    const NProto::TReadBlocksRequest& request,
+    const NCompatProto::TReadBlocksRequest& request,
     const TRope& payload,
-    NProto::TReadBlocksResponse& response)
+    NCompatProto::TReadBlocksResponse& response)
 {
     auto dst = ResizeIOVector(
         *response.MutableBlocks(),
@@ -128,9 +125,9 @@ NProto::TError CopyReadPayload(
 }
 
 NProto::TError CopyReadPayload(
-    const NProto::TReadBlocksLocalRequest& request,
+    const NCompatProto::TReadBlocksLocalRequest& request,
     const TRope& payload,
-    NProto::TReadBlocksResponse& response)
+    NCompatProto::TReadBlocksResponse& response)
 {
     Y_UNUSED(response);
     auto guard = request.Sglist.Acquire();
@@ -146,30 +143,28 @@ NProto::TError CopyReadPayload(
 
 template <typename TResponse>
 TResponse DecodeResponse(
-    const NProto::TWriteBlocksRequest& request,
+    const NCompatProto::TWriteBlocksRequest& request,
     const TDataResponse& reply)
 {
     Y_UNUSED(request);
-    return TResponse(
-        std::move(
-            reply.Event->Get<NStorage::TEvService::TEvWriteBlocksResponse>()
-                ->Record));
+    return TResponse(std::move(
+        reply.Event->Get<NStorage::TEvService::TEvWriteBlocksResponse>()
+            ->Record));
 }
 
 template <typename TResponse>
 TResponse DecodeResponse(
-    const NProto::TZeroBlocksRequest& request,
+    const NCompatProto::TZeroBlocksRequest& request,
     const TDataResponse& reply)
 {
     Y_UNUSED(request);
-    return TResponse(
-        std::move(
-            reply.Event->Get<NStorage::TEvService::TEvZeroBlocksResponse>()
-                ->Record));
+    return TResponse(std::move(
+        reply.Event->Get<NStorage::TEvService::TEvZeroBlocksResponse>()
+            ->Record));
 }
 
 template <typename TResponse, typename TRequest>
-    requires std::is_base_of_v<NProto::TReadBlocksRequest, TRequest>
+    requires std::is_base_of_v<NCompatProto::TReadBlocksRequest, TRequest>
 TResponse DecodeResponse(const TRequest& request, const TDataResponse& reply)
 {
     auto& event =
@@ -260,13 +255,13 @@ public:
         return nullptr;
     }
 
-    NThreading::TFuture<NProto::TReadBlocksResponse> ReadBlocks(
+    NThreading::TFuture<NCompatProto::TReadBlocksResponse> ReadBlocks(
         TCallContextPtr context,
-        std::shared_ptr<NProto::TReadBlocksRequest> request) override
+        std::shared_ptr<NCompatProto::TReadBlocksRequest> request) override
     {
         const auto bytes =
             CalculateBytesCount(*request, request->GetBlockSize());
-        return ExecuteDataRequest<NProto::TReadBlocksResponse>(
+        return ExecuteDataRequest<NCompatProto::TReadBlocksResponse>(
             std::move(context),
             std::move(request),
             0,
@@ -274,13 +269,13 @@ public:
             Counters.Read);
     }
 
-    NThreading::TFuture<NProto::TReadBlocksLocalResponse> ReadBlocksLocal(
+    NThreading::TFuture<NCompatProto::TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr context,
-        std::shared_ptr<NProto::TReadBlocksLocalRequest> request) override
+        std::shared_ptr<NCompatProto::TReadBlocksLocalRequest> request) override
     {
         const auto bytes =
             CalculateBytesCount(*request, request->GetBlockSize());
-        return ExecuteDataRequest<NProto::TReadBlocksLocalResponse>(
+        return ExecuteDataRequest<NCompatProto::TReadBlocksLocalResponse>(
             std::move(context),
             std::move(request),
             0,
@@ -288,9 +283,9 @@ public:
             Counters.Read);
     }
 
-    NThreading::TFuture<NProto::TWriteBlocksResponse> WriteBlocks(
+    NThreading::TFuture<NCompatProto::TWriteBlocksResponse> WriteBlocks(
         TCallContextPtr context,
-        std::shared_ptr<NProto::TWriteBlocksRequest> request) override
+        std::shared_ptr<NCompatProto::TWriteBlocksRequest> request) override
     {
         Y_DEBUG_ABORT_UNLESS(request);
 
@@ -298,12 +293,12 @@ public:
             CalculateBytesCount(*request, request->GetBlockSize());
         if (!bytes) {
             ++*Counters.Write->Requests;
-            return Fail<NProto::TWriteBlocksResponse>(
+            return Fail<NCompatProto::TWriteBlocksResponse>(
                 *Counters.Write,
                 MakeError(E_ARGUMENT, "empty IC V2 write payload"));
         }
 
-        return ExecuteDataRequest<NProto::TWriteBlocksResponse>(
+        return ExecuteDataRequest<NCompatProto::TWriteBlocksResponse>(
             std::move(context),
             std::move(request),
             bytes,
@@ -311,9 +306,11 @@ public:
             Counters.Write);
     }
 
-    NThreading::TFuture<NProto::TWriteBlocksLocalResponse> WriteBlocksLocal(
+    NThreading::TFuture<NCompatProto::TWriteBlocksLocalResponse>
+    WriteBlocksLocal(
         TCallContextPtr context,
-        std::shared_ptr<NProto::TWriteBlocksLocalRequest> request) override
+        std::shared_ptr<NCompatProto::TWriteBlocksLocalRequest> request)
+        override
     {
         Y_DEBUG_ABORT_UNLESS(request);
 
@@ -321,12 +318,12 @@ public:
             CalculateBytesCount(*request, request->GetBlockSize());
         if (!bytes) {
             ++*Counters.Write->Requests;
-            return Fail<NProto::TWriteBlocksLocalResponse>(
+            return Fail<NCompatProto::TWriteBlocksLocalResponse>(
                 *Counters.Write,
                 MakeError(E_ARGUMENT, "empty IC V2 write payload"));
         }
 
-        return ExecuteDataRequest<NProto::TWriteBlocksLocalResponse>(
+        return ExecuteDataRequest<NCompatProto::TWriteBlocksLocalResponse>(
             std::move(context),
             std::move(request),
             bytes,
@@ -334,11 +331,11 @@ public:
             Counters.Write);
     }
 
-    NThreading::TFuture<NProto::TZeroBlocksResponse> ZeroBlocks(
+    NThreading::TFuture<NCompatProto::TZeroBlocksResponse> ZeroBlocks(
         TCallContextPtr context,
-        std::shared_ptr<NProto::TZeroBlocksRequest> request) override
+        std::shared_ptr<NCompatProto::TZeroBlocksRequest> request) override
     {
-        return ExecuteDataRequest<NProto::TZeroBlocksResponse>(
+        return ExecuteDataRequest<NCompatProto::TZeroBlocksResponse>(
             std::move(context),
             std::move(request),
             0,

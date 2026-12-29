@@ -137,13 +137,15 @@ struct TTestEngine final: IUringEngine
         bool sendPings,
         std::shared_ptr<std::atomic<int64_t>> clockSkew,
         std::shared_ptr<std::atomic<uint64_t>> pingRTT,
-        TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket) override
+        TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket,
+        TV2CompressionMode compression = {}) override
     {
         Y_UNUSED(socket);
         Y_UNUSED(peerScopeId);
         Y_UNUSED(sendPings);
         Y_UNUSED(clockSkew);
         Y_UNUSED(pingRTT);
+        Y_UNUSED(compression);
 
         UNIT_ASSERT(!xdcSocket);
         ui64 handle = 0;
@@ -261,17 +263,16 @@ struct TTestEngine final: IUringEngine
             TGuard<TMutex> guard(Mutex);
             sessionId = Registrations.at(registration).SessionId;
         }
-        Client->Send(
-            std::make_unique<IEventHandle>(
-                sessionId,
-                0,
-                0,
-                ActorId,
-                ActorId,
-                TIntrusivePtr<TEventSerializedData>{},
-                0,
-                TScopeId(),
-                NWilson::TTraceId()));
+        Client->Send(std::make_unique<IEventHandle>(
+            sessionId,
+            0,
+            0,
+            ActorId,
+            ActorId,
+            TIntrusivePtr<TEventSerializedData>{},
+            0,
+            TScopeId(),
+            NWilson::TTraceId()));
     }
 };
 
@@ -350,6 +351,8 @@ ITransportPtr MakeTransport()
     common->Settings.DeadPeer = TDuration::Minutes(1);
     common->Settings.V2.Threads = 1;
     common->Settings.V2.EnableSQPOLL = false;
+    common->Settings.V2.EnableFixedFiles = false;
+    common->Settings.V2.EnableProvidedBuffers = false;
     return CreateTransport(
         CreateUringEngine(std::move(common)),
         64 * 1024 * 1024,
@@ -494,8 +497,8 @@ void CheckTransportExchange(bool serialized, bool xdc)
     if (serialized) {
         event->GetChainBuffer();
     }
-    UNIT_ASSERT(
-        sendConnection->Send(std::move(event)) == ESendResult::Accepted);
+    const auto sendResult = sendConnection->Send(std::move(event));
+    UNIT_ASSERT(sendResult == ESendResult::Accepted);
     const auto status = result.wait_for(10s);
     sender->Stop();
     receiver->Stop();
@@ -526,11 +529,10 @@ void CheckCloseDuringWrite(bool xdc)
         ev->Destroyed = destroyed;
         ev->AddPayload(TRope(TString(1024 * 1024, 'p')));
         UNIT_ASSERT(
-            connection->Send(
-                std::make_unique<IEventHandle>(
-                    ActorId,
-                    ActorId,
-                    ev.release())) == ESendResult::Accepted);
+            connection->Send(std::make_unique<IEventHandle>(
+                ActorId,
+                ActorId,
+                ev.release())) == ESendResult::Accepted);
     }
     // Wait for writes to start while the unread peer keeps data queued.
     pollfd peer{static_cast<int>(*sockets[1]), POLLIN, 0};
@@ -640,12 +642,11 @@ Y_UNIT_TEST_SUITE(TIcV2TransportTest)
         auto engine = MakeIntrusive<TTestEngine>();
         auto destructor = std::make_shared<TTestEventDestructor>();
         const std::weak_ptr<IEventDestructor> weak = destructor;
-        auto transport =
-            CreateTransport(
-                TUringEnginePtr(engine),
-                512_MB,
-                destructor,
-                CreateTransportMetricsStub());
+        auto transport = CreateTransport(
+            TUringEnginePtr(engine),
+            512_MB,
+            destructor,
+            CreateTransportMetricsStub());
         destructor.reset();
         UNIT_ASSERT(!weak.expired());
         engine->Client->DestroyEvent(std::make_unique<TEvTest>(), {});
@@ -760,11 +761,10 @@ Y_UNIT_TEST_SUITE(TIcV2TransportTest)
         UNIT_ASSERT(f.Connection->Activate());
         f.Engine->HoldEvents = true;
         UNIT_ASSERT(
-            f.Connection->Send(
-                std::make_unique<IEventHandle>(
-                    ActorId,
-                    ActorId,
-                    event.release())) == ESendResult::Accepted);
+            f.Connection->Send(std::make_unique<IEventHandle>(
+                ActorId,
+                ActorId,
+                event.release())) == ESendResult::Accepted);
         auto pending = f.Engine->TakePendingEvent(0);
         UNIT_ASSERT(!pending->HasBuffer());
 

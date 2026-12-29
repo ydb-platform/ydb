@@ -21,6 +21,27 @@ constexpr ui64 DefaultBlockSize = 4096;
 
 Y_UNIT_TEST_SUITE(TGuardedSgListTest)
 {
+    Y_UNIT_TEST(TryCloseWaitsForDependentGuardsWithoutBlocking)
+    {
+        TGuardedSgList source;
+        auto dependent = source.CreateDepender();
+        auto joined =
+            TGuardedSgList::CreateUnion({dependent, TGuardedSgList()});
+        {
+            auto guard = joined.Acquire();
+            UNIT_ASSERT(guard);
+            UNIT_ASSERT(!source.TryClose());
+            UNIT_ASSERT(!dependent.TryClose());
+            UNIT_ASSERT(!joined.TryClose());
+        }
+
+        UNIT_ASSERT(source.TryClose());
+        UNIT_ASSERT(source.TryClose());
+        UNIT_ASSERT(!source.Acquire());
+        UNIT_ASSERT(dependent.TryClose());
+        UNIT_ASSERT(joined.TryClose());
+    }
+
     Y_UNIT_TEST(Empty)
     {
         TGuardedSgList empty;

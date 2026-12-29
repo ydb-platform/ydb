@@ -251,8 +251,8 @@ TResultOrError<IListenerPtr> NPrivate::CreateListener(
     }
     if (const int res = socket->Bind(address); res < 0) {
         const TString operation = TStringBuilder()
-                                   << "bind to address " << address.GetAddress()
-                                   << " port " << address.GetPort();
+                                  << "bind to address " << address.GetAddress()
+                                  << " port " << address.GetPort();
         return MakeSocketError(-res, operation.c_str());
     }
     if (const int res = socket->Listen(backlog); res < 0) {
@@ -264,12 +264,11 @@ TResultOrError<IListenerPtr> NPrivate::CreateListener(
         return MakeSocketError(errno, "getsockname");
     }
     try {
-        return IListenerPtr(
-            std::make_shared<TListener>(
-                std::move(socket),
-                bound,
-                std::move(handler),
-                std::move(errorInjector)));
+        return IListenerPtr(std::make_shared<TListener>(
+            std::move(socket),
+            bound,
+            std::move(handler),
+            std::move(errorInjector)));
     } catch (const TSystemError& error) {
         return MakeSocketError(error.Status(), "create listener resources");
     }

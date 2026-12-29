@@ -3096,10 +3096,11 @@ TNbsServiceInitializer::TNbsServiceInitializer(const TKikimrRunConfig &runConfig
 
 void TNbsServiceInitializer::InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) {
     Y_UNUSED(setup);
-    Y_UNUSED(appData);
 
     const auto& config = Config.GetNbsConfig();
-    NYdb::NBS::NBlockStore::CreateNbsService(config);
+    NYdb::NBS::NBlockStore::CreateNbsService(
+        config,
+        appData ? appData->Counters : nullptr);
 }
 
 #endif

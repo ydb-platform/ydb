@@ -1,9 +1,8 @@
 #pragma once
 
+#include "compat.h"
 #include "config.h"
 #include "counters.h"
-
-#include <ydb/core/nbs/cloud/blockstore/libs/service/public.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/icv2/request_channel/request_channel.h>
 

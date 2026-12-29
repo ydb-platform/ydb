@@ -301,11 +301,10 @@ public:
                     !HasError(result.GetError()) && !timedOut &&
                     result.GetResult()->Type != it->second.ResponseType;
                 promise = std::move(it->second.Promise);
-                Deadlines.erase(
-                    TRequestDeadline{
-                        .Deadline = it->second.Deadline,
-                        .Cookie = cookie,
-                    });
+                Deadlines.erase(TRequestDeadline{
+                    .Deadline = it->second.Deadline,
+                    .Cookie = cookie,
+                });
                 Pending.erase(it);
             } else if (!result.GetResult()) {
                 return;
@@ -591,11 +590,10 @@ public:
                 const ui64 cookie = event->Cookie;
                 State->Complete(cookie, std::move(event));
             } else if (responseType && event->Cookie) {
-                Handler->HandleRequest(
-                    std::make_unique<TIncomingRequest>(
-                        weak_from_this(),
-                        std::move(event),
-                        *responseType));
+                Handler->HandleRequest(std::make_unique<TIncomingRequest>(
+                    weak_from_this(),
+                    std::move(event),
+                    *responseType));
             } else {
                 State->DiscardEvent(std::move(event));
                 State->Close(MakeError(
@@ -617,8 +615,8 @@ public:
         std::unique_ptr<NActors::IEventBase> event) noexcept
     {
         try {
-            return MakeSendError(Connection->Send(
-                std::make_unique<NActors::IEventHandle>(
+            return MakeSendError(
+                Connection->Send(std::make_unique<NActors::IEventHandle>(
                     NActors::TActorId(),
                     NActors::TActorId(),
                     event.release(),

@@ -199,10 +199,9 @@ void TRequest::Complete(const NProto::TError& error)
             incoming->Promise.SetValue(
                 TAcceptHandshakeOutcome{THandshakeIncomplete{}});
         } else {
-            incoming->Promise.SetValue(
-                TAcceptHandshakeOutcome{THandshakeReady{
-                    .Socket = std::move(Socket),
-                    .XdcSocket = std::move(XdcSocket)}});
+            incoming->Promise.SetValue(TAcceptHandshakeOutcome{THandshakeReady{
+                .Socket = std::move(Socket),
+                .XdcSocket = std::move(XdcSocket)}});
         }
         return;
     }
@@ -211,10 +210,9 @@ void TRequest::Complete(const NProto::TError& error)
     if (HasError(error)) {
         outgoing->Promise.SetValue(error);
     } else {
-        outgoing->Promise.SetValue(
-            THandshakeReady{
-                .Socket = std::move(Socket),
-                .XdcSocket = std::move(XdcSocket)});
+        outgoing->Promise.SetValue(THandshakeReady{
+            .Socket = std::move(Socket),
+            .XdcSocket = std::move(XdcSocket)});
     }
 }
 

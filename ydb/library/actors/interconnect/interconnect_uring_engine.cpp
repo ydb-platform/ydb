@@ -53,6 +53,17 @@ namespace NActors {
         constexpr ui32 OffloadBusyThreshold = 700000; // ppm
         constexpr ui32 StealBusyThreshold = 300000; // ppm
         constexpr int ProvidedBufGroupId = 0;
+        // Linux 5.4 io_uring implements READV/WRITEV, not READ/WRITE, and rejects
+        // offset -1 on sockets, eventfd and timerfd. Offset 0 is accepted on later
+        // kernels too for these non-seekable descriptors.
+        constexpr ui64 NonSeekableOffset = 0;
+
+        void PrepNonSeekableRead(io_uring_sqe* sqe, int fd, void* buf, unsigned len, iovec* iov)
+        {
+            iov->iov_base = buf;
+            iov->iov_len = len;
+            io_uring_prep_readv(sqe, fd, iov, 1, NonSeekableOffset);
+        }
 
         // The shard timer is the only timing source for pings and dead-peer detection, so its period caps
         // how late either of them can be. Keep it at or below this bound to limit the jitter.
@@ -158,6 +169,7 @@ namespace NActors {
             TEventSerializer Serializer;
             TEventDeserializer Deserializer;
             TRcBuf ReadBuffer;
+            iovec ReadIov{};
             TReadTarget ReadTarget;
             bool Terminated = false;
             bool ReadPending = false;
@@ -769,8 +781,10 @@ namespace NActors {
             std::vector<TRingSlot> Rings;
             int EventFd = -1;
             ui64 EventFdReadBuffer = 0;
+            iovec EventFdIov{};
             int TimerFd = -1;
             ui64 ReadTimerBuffer;
+            iovec TimerFdIov{};
             std::atomic_bool WaitingForCQ{false};
             ui64 TicksPerRebalance = 1;
             ui64 TicksSinceRebalance = 0;
@@ -1361,13 +1375,13 @@ namespace NActors {
             void PutEventReadRequest() {
                 io_uring_sqe *sqe = GetSQE(nullptr, kOpEvent, 0 /* first ring strict */);
                 Y_ABORT_UNLESS(sqe, "failed to obtain event SQE: SQ overflow");
-                io_uring_prep_read(sqe, EventFd, &EventFdReadBuffer, sizeof(EventFdReadBuffer), -1);
+                PrepNonSeekableRead(sqe, EventFd, &EventFdReadBuffer, sizeof(EventFdReadBuffer), &EventFdIov);
             }
 
             void PutTimer() {
                 io_uring_sqe *sqe = GetSQE(nullptr, kOpTimer);
                 Y_ABORT_UNLESS(sqe, "failed to obtain timer SQE: SQ overflow");
-                io_uring_prep_read(sqe, TimerFd, &ReadTimerBuffer, sizeof(ReadTimerBuffer), -1);
+                PrepNonSeekableRead(sqe, TimerFd, &ReadTimerBuffer, sizeof(ReadTimerBuffer), &TimerFdIov);
             }
 
             // DoSubmit performs actual io_uring submit operation for all allocated entries during the worker loop
@@ -2103,14 +2117,14 @@ namespace NActors {
                     // we're reading into automatically located pool buffer
                     sqe->flags |= IOSQE_BUFFER_SELECT;
                     sqe->buf_group = slot.BufGroupId;
+                    Y_DEBUG_ABORT_UNLESS(span.size());
+                    io_uring_prep_read(sqe, *session.Socket, span.data(), span.size(), -1);
                 } else {
                     // we're reading into session's ReadBuffer, so we need to possibly allocate buffer and get its read span
                     span = session.GetReadSpan();
+                    Y_DEBUG_ABORT_UNLESS(span.size());
+                    PrepNonSeekableRead(sqe, *session.Socket, span.data(), span.size(), &session.ReadIov);
                 }
-
-                Y_DEBUG_ABORT_UNLESS(span.size());
-
-                io_uring_prep_read(sqe, *session.Socket, span.data(), span.size(), -1);
 
                 if (session.FixedFileIndex >= 0) {
                     sqe->fd = session.FixedFileIndex;
@@ -2221,7 +2235,7 @@ namespace NActors {
                 const int fixed = xdc ? session.XdcFixedFileIndex : session.FixedFileIndex;
                 const auto& socket = xdc ? session.XdcSocket : session.Socket;
                 io_uring_prep_writev(sqe, fixed >= 0 ? fixed : static_cast<int>(*socket),
-                    xdc ? session.XdcIov : session.Iov, xdc ? session.XdcIovLen : session.IovLen, -1);
+                    xdc ? session.XdcIov : session.Iov, xdc ? session.XdcIovLen : session.IovLen, NonSeekableOffset);
                 if (fixed >= 0) {
                     sqe->flags |= IOSQE_FIXED_FILE;
                 }
@@ -2379,7 +2393,7 @@ namespace NActors {
                 const int fdOrIndex = session.XdcFixedFileIndex >= 0
                     ? session.XdcFixedFileIndex
                     : static_cast<int>(*session.XdcSocket);
-                io_uring_prep_readv(sqe, fdOrIndex, session.XdcReadIov, n, -1);
+                io_uring_prep_readv(sqe, fdOrIndex, session.XdcReadIov, n, NonSeekableOffset);
                 if (session.XdcFixedFileIndex >= 0) {
                     sqe->flags |= IOSQE_FIXED_FILE;
                 }

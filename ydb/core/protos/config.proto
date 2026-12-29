@@ -3816,8 +3816,30 @@ message TClusterDiagnosticsConfig {
     optional uint64 CountersMaxInflight = 2 [default = 100];
 }
 
+message TNbsIcv2Config {
+    optional bool Enabled = 1 [default = false];
+    // Numeric IPv4 or IPv6 address. Empty uses "::".
+    optional string ListenAddress = 2;
+    // Required when ICv2 is enabled. Range 1..65535.
+    optional uint32 Port = 3;
+    optional bool EnableXdc = 4;
+    // Handshake timeout in milliseconds.
+    optional uint32 HandshakeTimeout = 5;
+    optional bool ChecksumEvents = 6;
+    optional uint32 MaxIncomingConnections = 7;
+    optional uint32 MaxIncomingInflightRequests = 8;
+    optional uint64 MaxIncomingInflightBytes = 9;
+    optional uint64 MaxTotalOutputQueueBytes = 10;
+    optional uint32 NetworkIoThreads = 11;
+    // Zero processes incoming data requests on the receiving thread.
+    optional uint32 IncomingRequestThreads = 12;
+    // How long request workers spin before parking, in microseconds.
+    optional uint32 WorkerSpinTimeoutUs = 13;
+}
+
 message TNbsFrontendConfig {
     optional bool Enabled = 1 [default = false];
+    optional TNbsIcv2Config Icv2Config = 2;
 }
 
 message TNbsConfig {

@@ -142,9 +142,8 @@ TString GetPayload(const TResponseFuture& future)
 template <typename TRequest, typename TResponse>
 void ReplyWithPayload(IIncomingRequest& request)
 {
-    const auto error = request.Reply(
-        MakePayload<TResponse>(
-            request.GetEvent().Get<TRequest>()->Record.GetSomeData(0)));
+    const auto error = request.Reply(MakePayload<TResponse>(
+        request.GetEvent().Get<TRequest>()->Record.GetSomeData(0)));
     UNIT_ASSERT_C(!HasError(error), FormatError(error));
 }
 
@@ -731,6 +730,8 @@ struct TNetworkFixture
                 MakeIntrusive<NMonitoring::TDynamicCounters>();
             common->Settings.V2.Threads = 1;
             common->Settings.V2.EnableSQPOLL = false;
+            common->Settings.V2.EnableFixedFiles = false;
+            common->Settings.V2.EnableProvidedBuffers = false;
             Transports[i] = CreateTransport(
                 NActors::CreateUringEngine(std::move(common)),
                 512_MB,

@@ -2,6 +2,8 @@
 
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/public.h>
 
+#include <library/cpp/monlib/dynamic_counters/counters.h>
+
 namespace NKikimrConfig {
 class TNbsConfig;
 }
@@ -10,7 +12,9 @@ namespace NYdb::NBS::NBlockStore {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void CreateNbsService(const NKikimrConfig::TNbsConfig& config);
+void CreateNbsService(
+    const NKikimrConfig::TNbsConfig& config,
+    ::NMonitoring::TDynamicCounterPtr counters = {});
 void StartNbsService();
 void StopNbsService();
 

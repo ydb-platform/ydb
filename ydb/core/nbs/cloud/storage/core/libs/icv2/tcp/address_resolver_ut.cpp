@@ -90,12 +90,11 @@ private:
 
     void HandleDnsRequest(TEvDns::TEvGetHostByName::TPtr& ev)
     {
-        Requests.push_back(
-            TDnsRequest{
-                .Sender = ev->Sender,
-                .Host = ev->Get()->Name,
-                .Family = ev->Get()->Family,
-            });
+        Requests.push_back(TDnsRequest{
+            .Sender = ev->Sender,
+            .Host = ev->Get()->Name,
+            .Family = ev->Get()->Family,
+        });
     }
 };
 
@@ -451,8 +450,8 @@ Y_UNIT_TEST_SUITE(TAddressResolverTest)
             threads[n] = std::thread(
                 [&, n]
                 {
-                    for (size_t i = n; i < futures.size();
-                         i += threads.size()) {
+                    for (size_t i = n; i < futures.size(); i += threads.size())
+                    {
                         futures[i] = env.Resolver->Resolve(
                             "parallel.test",
                             1234,

@@ -14,6 +14,7 @@ enum class EProcessingStage
 {
     Postponed,
     Backoff,
+    Shaping,
     Last
 };
 

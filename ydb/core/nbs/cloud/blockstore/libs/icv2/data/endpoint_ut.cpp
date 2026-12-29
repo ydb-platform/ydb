@@ -1,13 +1,12 @@
 #include "endpoint.h"
 
+#include "compat.h"
 #include "counters.h"
 #include "protocol.h"
 #include "target.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/common/iovector.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/service_test.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler_test.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/thread_pool.h>
@@ -15,6 +14,8 @@
 #include <ydb/core/nbs/cloud/storage/core/libs/icv2/handshake/handshake.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/icv2/tcp/testlib/socket_test.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/icv2/transport/testlib/event_test.h>
+
+#include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/service_test.h>
 
 #include <ydb/library/actors/interconnect/interconnect_common.h>
 #include <ydb/library/actors/interconnect/interconnect_uring_engine.h>
@@ -51,6 +52,8 @@ using NYdb::NBS::NIcV2::THandshakeReady;
 using NYdb::NBS::NIcV2::ITransportPtr;
 
 using NYdb::NBS::NIcV2::TSocketPtr;
+
+using NYdb::NBS::NNbs1CompatApi::NBlockStore::TTestService;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -310,7 +313,7 @@ std::shared_ptr<T> MakeRequest()
 
 auto MakeRead(TString& buffer)
 {
-    auto request = MakeRequest<NProto::TReadBlocksLocalRequest>();
+    auto request = MakeRequest<NCompatProto::TReadBlocksLocalRequest>();
     request->SetBlockSize(BlockSize);
     request->SetBlocksCount(buffer.size() / BlockSize);
     request->Sglist = TGuardedSgList({{buffer.data(), buffer.size()}});
@@ -319,7 +322,7 @@ auto MakeRead(TString& buffer)
 
 auto MakeWrite(const TString& buffer)
 {
-    auto request = MakeRequest<NProto::TWriteBlocksLocalRequest>();
+    auto request = MakeRequest<NCompatProto::TWriteBlocksLocalRequest>();
     request->SetBlockSize(BlockSize);
     request->BlocksCount = buffer.size() / BlockSize;
     request->Sglist = TGuardedSgList(
@@ -329,7 +332,7 @@ auto MakeWrite(const TString& buffer)
 
 auto MakeZero()
 {
-    auto request = MakeRequest<NProto::TZeroBlocksRequest>();
+    auto request = MakeRequest<NCompatProto::TZeroBlocksRequest>();
     request->SetBlocksCount(2);
     return request;
 }
@@ -395,12 +398,14 @@ struct TFixture
     size_t Reads = 0;
     size_t Writes = 0;
     size_t Zeroes = 0;
-    NThreading::TPromise<NProto::TReadBlocksLocalResponse> ReadCompletion =
-        NThreading::NewPromise<NProto::TReadBlocksLocalResponse>();
-    NThreading::TPromise<NProto::TWriteBlocksLocalResponse> WriteCompletion =
-        NThreading::NewPromise<NProto::TWriteBlocksLocalResponse>();
-    std::shared_ptr<NProto::TReadBlocksLocalRequest> DelayedRead;
-    std::shared_ptr<NProto::TWriteBlocksLocalRequest> DelayedWrite;
+    NThreading::TPromise<NCompatProto::TReadBlocksLocalResponse>
+        ReadCompletion =
+            NThreading::NewPromise<NCompatProto::TReadBlocksLocalResponse>();
+    NThreading::TPromise<NCompatProto::TWriteBlocksLocalResponse>
+        WriteCompletion =
+            NThreading::NewPromise<NCompatProto::TWriteBlocksLocalResponse>();
+    std::shared_ptr<NCompatProto::TReadBlocksLocalRequest> DelayedRead;
+    std::shared_ptr<NCompatProto::TWriteBlocksLocalRequest> DelayedWrite;
 
     explicit TFixture(
         TDataConfig endpointConfig = {},
@@ -423,7 +428,8 @@ struct TFixture
                 {Data.data() + request->GetStartIndex() * BlockSize,
                  static_cast<size_t>(request->GetBlocksCount()) * BlockSize},
                 guard.Get());
-            return NThreading::MakeFuture<NProto::TReadBlocksLocalResponse>();
+            return NThreading::MakeFuture<
+                NCompatProto::TReadBlocksLocalResponse>();
         };
         Service->WriteBlocksLocalHandler = [&](const auto& request)
         {
@@ -434,7 +440,8 @@ struct TFixture
                 guard.Get(),
                 {Data.Detach() + request->GetStartIndex() * BlockSize,
                  static_cast<size_t>(request->BlocksCount) * BlockSize});
-            return NThreading::MakeFuture<NProto::TWriteBlocksLocalResponse>();
+            return NThreading::MakeFuture<
+                NCompatProto::TWriteBlocksLocalResponse>();
         };
         Service->ZeroBlocksHandler = [&](const auto& request)
         {
@@ -443,7 +450,7 @@ struct TFixture
                 Data.Detach() + request->GetStartIndex() * BlockSize,
                 0,
                 request->GetBlocksCount() * BlockSize);
-            return NThreading::MakeFuture<NProto::TZeroBlocksResponse>();
+            return NThreading::MakeFuture<NCompatProto::TZeroBlocksResponse>();
         };
     }
 
@@ -469,10 +476,9 @@ struct TFixture
 
     void Run(size_t index)
     {
-        Target->HandleRequest(
-            std::make_unique<TTestIncomingRequest>(
-                Channel,
-                Channel->Take(index)));
+        Target->HandleRequest(std::make_unique<TTestIncomingRequest>(
+            Channel,
+            Channel->Take(index)));
         Executor->Run();
     }
 
@@ -552,9 +558,8 @@ struct TNetworkFixture
             UNIT_ASSERT_C(
                 !HasError(auxiliary.GetError()),
                 FormatError(auxiliary.GetError()));
-            UNIT_ASSERT(
-                std::holds_alternative<THandshakeIncomplete>(
-                    auxiliary.GetResult()));
+            UNIT_ASSERT(std::holds_alternative<THandshakeIncomplete>(
+                auxiliary.GetResult()));
         }
         const auto outgoingResult = Wait(outgoing);
         const auto incomingResult = Wait(incoming);
@@ -575,6 +580,8 @@ struct TNetworkFixture
                 MakeIntrusive<NMonitoring::TDynamicCounters>();
             common->Settings.V2.Threads = 1;
             common->Settings.V2.EnableSQPOLL = false;
+            common->Settings.V2.EnableFixedFiles = false;
+            common->Settings.V2.EnableProvidedBuffers = false;
             common->Settings.V2.ChecksumEvents = checksums;
             Transports[i] = NYdb::NBS::NIcV2::CreateTransport(
                 NActors::CreateUringEngine(std::move(common)),
@@ -669,7 +676,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             UNIT_ASSERT_VALUES_EQUAL(1u, f.Writes);
             UNIT_ASSERT(!write.HasValue());
 
-            f.WriteCompletion.SetValue(NProto::TWriteBlocksLocalResponse{});
+            f.WriteCompletion.SetValue(
+                NCompatProto::TWriteBlocksLocalResponse{});
             UNIT_ASSERT(write.HasValue());
             UNIT_ASSERT(!HasError(Wait(write)));
         }
@@ -688,7 +696,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             {
                 auto guard = f.DelayedWrite->Sglist.Acquire();
                 UNIT_ASSERT(guard);
-                f.WriteCompletion.SetValue(TErrorResponse(E_IO, "write failed"));
+                f.WriteCompletion.SetValue(
+                    TErrorResponse(E_IO, "write failed"));
                 UNIT_ASSERT(!write.HasValue());
                 UNIT_ASSERT_VALUES_EQUAL('w', guard.Get().front().Data()[0]);
             }
@@ -828,11 +837,11 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
 
         // A storage error is reported as an error only.
         f.Service->ZeroBlocksHandler = [](const auto& request)
-            -> NThreading::TFuture<NProto::TZeroBlocksResponse>
+            -> NThreading::TFuture<NCompatProto::TZeroBlocksResponse>
         {
             Y_UNUSED(request);
 
-            return NThreading::MakeFuture<NProto::TZeroBlocksResponse>(
+            return NThreading::MakeFuture<NCompatProto::TZeroBlocksResponse>(
                 TErrorResponse(E_IO, "storage error"));
         };
         auto failed =
@@ -1035,11 +1044,11 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
 
         // A storage error is reported as an error only.
         f.Service->ZeroBlocksHandler = [](const auto& request)
-            -> NThreading::TFuture<NProto::TZeroBlocksResponse>
+            -> NThreading::TFuture<NCompatProto::TZeroBlocksResponse>
         {
             Y_UNUSED(request);
 
-            return NThreading::MakeFuture<NProto::TZeroBlocksResponse>(
+            return NThreading::MakeFuture<NCompatProto::TZeroBlocksResponse>(
                 TErrorResponse(E_IO, "storage error"));
         };
         auto failed =
@@ -1055,7 +1064,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         TFixture f;
         TString data(2 * BlockSize, 'w');
         data[0] = '\0';
-        auto request = MakeRequest<NProto::TWriteBlocksRequest>();
+        auto request = MakeRequest<NCompatProto::TWriteBlocksRequest>();
         request->SetBlockSize(BlockSize);
         request->MutableBlocks()->AddBuffers(data.substr(0, 17));
         request->MutableBlocks()->AddBuffers(data.substr(17));
@@ -1070,7 +1079,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         f.Run(0);
         UNIT_ASSERT(!HasError(Wait(write)));
 
-        auto readRequest = MakeRequest<NProto::TReadBlocksRequest>();
+        auto readRequest = MakeRequest<NCompatProto::TReadBlocksRequest>();
         readRequest->SetBlockSize(BlockSize);
         readRequest->SetBlocksCount(2);
         auto read =
@@ -1114,7 +1123,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         TDataConfig config;
         config.MaxInflightBytes = BlockSize;
         TFixture f(config);
-        auto request = MakeRequest<NProto::TWriteBlocksRequest>();
+        auto request = MakeRequest<NCompatProto::TWriteBlocksRequest>();
         request->SetBlockSize(BlockSize);
         request->MutableBlocks()->AddBuffers(TString(2 * BlockSize, 'w'));
         auto write =
@@ -1126,7 +1135,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
     Y_UNIT_TEST(RejectsEmptyProtobufWrite)
     {
         TFixture f;
-        auto request = MakeRequest<NProto::TWriteBlocksRequest>();
+        auto request = MakeRequest<NCompatProto::TWriteBlocksRequest>();
         request->SetBlockSize(BlockSize);
 
         auto write =
@@ -1143,7 +1152,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
     {
         const TString data(BlockSize, 'w');
         TFixture f;
-        auto request = MakeRequest<NProto::TWriteBlocksLocalRequest>();
+        auto request = MakeRequest<NCompatProto::TWriteBlocksLocalRequest>();
         request->SetBlockSize(BlockSize);
         request->BlocksCount = 0;
         request->Sglist = TGuardedSgList(TSgList{});
@@ -1251,7 +1260,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
                 closedWhileSubmitting = closed.IsReady();
             };
 
-            auto request = MakeRequest<NProto::TWriteBlocksRequest>();
+            auto request = MakeRequest<NCompatProto::TWriteBlocksRequest>();
             request->SetBlockSize(BlockSize);
             request->MutableBlocks()->AddBuffers(TString(BlockSize, 'w'));
             auto response = f.Endpoint->WriteBlocks(
@@ -1368,7 +1377,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         auto first = f.Endpoint->WriteBlocksLocal(
             MakeIntrusive<TCallContext>(),
             MakeWrite(data));
-        NThreading::TFuture<NProto::TWriteBlocksLocalResponse> second;
+        NThreading::TFuture<NCompatProto::TWriteBlocksLocalResponse> second;
         first.Subscribe(
             [&](const auto& response)
             {
@@ -1405,10 +1414,9 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         auto write = f.Endpoint->WriteBlocksLocal(
             MakeIntrusive<TCallContext>(),
             MakeWrite(writeBuffer));
-        f.Target->HandleRequest(
-            std::make_unique<TTestIncomingRequest>(
-                f.Channel,
-                f.Channel->Take(1)));
+        f.Target->HandleRequest(std::make_unique<TTestIncomingRequest>(
+            f.Channel,
+            f.Channel->Take(1)));
         UNIT_ASSERT(write.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, Wait(write).GetError().GetCode());
         UNIT_ASSERT_VALUES_EQUAL(0, f.Writes);
@@ -1430,7 +1438,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         for (ui32 code: {E_BS_INVALID_SESSION, E_BADMSG, E_FAIL}) {
             TFixture f;
             f.Service->ZeroBlocksHandler = [&](const auto& request)
-                -> NThreading::TFuture<NProto::TZeroBlocksResponse>
+                -> NThreading::TFuture<NCompatProto::TZeroBlocksResponse>
             {
                 Y_UNUSED(request);
 
@@ -1438,7 +1446,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
                 if (code == E_FAIL) {
                     ythrow yexception() << "storage failure";
                 }
-                return NThreading::MakeFuture<NProto::TZeroBlocksResponse>(
+                return NThreading::MakeFuture<
+                    NCompatProto::TZeroBlocksResponse>(
                     TErrorResponse(code, "storage error"));
             };
             auto future = f.Endpoint->ZeroBlocks(
@@ -1460,17 +1469,19 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         f.Service->ReadBlocksLocalHandler = [](const auto& request)
         {
             Y_UNUSED(request);
-            return NThreading::TFuture<NProto::TReadBlocksLocalResponse>();
+            return NThreading::TFuture<
+                NCompatProto::TReadBlocksLocalResponse>();
         };
         f.Service->WriteBlocksLocalHandler = [](const auto& request)
         {
             Y_UNUSED(request);
-            return NThreading::TFuture<NProto::TWriteBlocksLocalResponse>();
+            return NThreading::TFuture<
+                NCompatProto::TWriteBlocksLocalResponse>();
         };
         f.Service->ZeroBlocksHandler = [](const auto& request)
         {
             Y_UNUSED(request);
-            return NThreading::TFuture<NProto::TZeroBlocksResponse>();
+            return NThreading::TFuture<NCompatProto::TZeroBlocksResponse>();
         };
         TString buffer(2 * BlockSize, '?');
         auto read = f.Endpoint->ReadBlocksLocal(
@@ -1494,7 +1505,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         f.Service->ZeroBlocksHandler = [](const auto& request)
         {
             Y_UNUSED(request);
-            return NThreading::MakeFuture<NProto::TZeroBlocksResponse>();
+            return NThreading::MakeFuture<NCompatProto::TZeroBlocksResponse>();
         };
         auto next =
             f.Endpoint->ZeroBlocks(MakeIntrusive<TCallContext>(), MakeZero());
@@ -1583,7 +1594,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         {
             Y_UNUSED(request);
 
-            return NThreading::MakeFuture<NProto::TReadBlocksLocalResponse>(
+            return NThreading::MakeFuture<
+                NCompatProto::TReadBlocksLocalResponse>(
                 TErrorResponse(E_IO, "storage failure"));
         };
         TString buffer(2 * BlockSize, '?');
@@ -1601,7 +1613,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         TFixture f;
         f.DelayWrite();
         auto write = std::make_unique<TEvService::TEvWriteBlocksRequest>();
-        write->Record.CopyFrom(*MakeRequest<NProto::TWriteBlocksRequest>());
+        write->Record.CopyFrom(
+            *MakeRequest<NCompatProto::TWriteBlocksRequest>());
         write->Record.SetBlockSize(BlockSize);
         TRope payload(TString(17, 'a'));
         payload.Insert(payload.End(), TRope(TString(2 * BlockSize - 17, 'b')));
@@ -1637,7 +1650,8 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         for (size_t variant = 0; variant < 5; ++variant) {
             TFixture f;
             auto write = std::make_unique<TEvService::TEvWriteBlocksRequest>();
-            write->Record.CopyFrom(*MakeRequest<NProto::TWriteBlocksRequest>());
+            write->Record.CopyFrom(
+                *MakeRequest<NCompatProto::TWriteBlocksRequest>());
             write->Record.SetBlockSize(BlockSize);
             switch (variant) {
                 case 0:   // Missing payload.
@@ -1686,7 +1700,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             E_NOT_IMPLEMENTED,
             Wait(f.Endpoint->MountVolume(
                      MakeIntrusive<TCallContext>(),
-                     std::make_shared<NProto::TMountVolumeRequest>()))
+                     std::make_shared<NCompatProto::TMountVolumeRequest>()))
                 .GetError()
                 .GetCode());
         UNIT_ASSERT(f.Channel->Requests.empty());
@@ -1733,8 +1747,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
     {
         TFixture f;
         f.Data.resize(MaxSubRequestSize + BlockSize, 'x');
-        for (ui32 blocksCount:
-             {
+        for (ui32 blocksCount: {
                  MaxSubRequestSize / BlockSize,
                  (MaxSubRequestSize / BlockSize) + 1,
              })
@@ -1777,7 +1790,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         read->Record.SetBlockSize(0);
         auto readResult =
             f.Channel->Request(std::move(read), TDuration::Seconds(1));
-        NThreading::TFuture<NProto::TZeroBlocksResponse> zero;
+        NThreading::TFuture<NCompatProto::TZeroBlocksResponse> zero;
         readResult.Subscribe(
             [&](const auto& response)
             {
@@ -1786,10 +1799,9 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
                 zero = f.Endpoint->ZeroBlocks(
                     MakeIntrusive<TCallContext>(),
                     MakeZero());
-                f.Target->HandleRequest(
-                    std::make_unique<TTestIncomingRequest>(
-                        f.Channel,
-                        f.Channel->Take(1)));
+                f.Target->HandleRequest(std::make_unique<TTestIncomingRequest>(
+                    f.Channel,
+                    f.Channel->Take(1)));
             });
         f.Run(0);
         UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, Wait(zero).GetError().GetCode());
@@ -1870,10 +1882,9 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
         TFixture f;
         auto result =
             f.Endpoint->ZeroBlocks(MakeIntrusive<TCallContext>(), MakeZero());
-        f.Target->HandleRequest(
-            std::make_unique<TTestIncomingRequest>(
-                f.Channel,
-                f.Channel->Take(0)));
+        f.Target->HandleRequest(std::make_unique<TTestIncomingRequest>(
+            f.Channel,
+            f.Channel->Take(0)));
         std::weak_ptr<IDataTarget> weak = f.Target;
         f.Target.reset();
         UNIT_ASSERT(weak.expired());
@@ -1914,7 +1925,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             config.MaxInflightRequests = 1;
             TFixture f({}, config);
             TString buffer(2 * BlockSize, '?');
-            NThreading::TFuture<NProto::TReadBlocksLocalResponse> read;
+            NThreading::TFuture<NCompatProto::TReadBlocksLocalResponse> read;
             if (admissionError) {
                 f.DelayRead();
                 read = f.Endpoint->ReadBlocksLocal(
@@ -1926,11 +1937,10 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             auto rejected = f.Endpoint->ZeroBlocks(
                 MakeIntrusive<TCallContext>(),
                 MakeZero());
-            f.Target->HandleRequest(
-                std::make_unique<TTestIncomingRequest>(
-                    f.Channel,
-                    f.Channel->Take(index),
-                    true));
+            f.Target->HandleRequest(std::make_unique<TTestIncomingRequest>(
+                f.Channel,
+                f.Channel->Take(index),
+                true));
             f.Executor->Run();
             UNIT_ASSERT(!f.Channel->Closing);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -1962,7 +1972,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
 
             ++f.Zeroes;
             f.Target->RequestStop();
-            return NThreading::MakeFuture<NProto::TZeroBlocksResponse>();
+            return NThreading::MakeFuture<NCompatProto::TZeroBlocksResponse>();
         };
         auto first =
             f.Endpoint->ZeroBlocks(MakeIntrusive<TCallContext>(), MakeZero());
@@ -1981,8 +1991,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        for (const auto [checksums, xdc]:
-             std::array<std::pair<bool, bool>, 4>{
+        for (const auto [checksums, xdc]: std::array<std::pair<bool, bool>, 4>{
                  {{false, false}, {false, true}, {true, false}, {true, true}}})
         {
             TNetworkFixture f(checksums, xdc);
@@ -1991,7 +2000,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             std::array<TString, Count> payloads;
             std::array<
                 std::array<
-                    NThreading::TFuture<NProto::TWriteBlocksResponse>,
+                    NThreading::TFuture<NCompatProto::TWriteBlocksResponse>,
                     Count>,
                 2>
                 writes;
@@ -2014,7 +2023,7 @@ Y_UNIT_TEST_SUITE(TIcV2DataEndpointTest)
             std::array<std::array<TString, Count>, 2> buffers;
             std::array<
                 std::array<
-                    NThreading::TFuture<NProto::TReadBlocksLocalResponse>,
+                    NThreading::TFuture<NCompatProto::TReadBlocksLocalResponse>,
                     Count>,
                 2>
                 reads;

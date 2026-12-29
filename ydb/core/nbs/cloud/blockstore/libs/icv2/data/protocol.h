@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
+#include "compat.h"
 
 #include <ydb/core/nbs/cloud/storage/core/libs/icv2/request_channel/request_channel.h>
 

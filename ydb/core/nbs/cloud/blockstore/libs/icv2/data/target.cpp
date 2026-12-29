@@ -1,13 +1,12 @@
 #include "target.h"
 
+#include "compat.h"
 #include "request_tracker.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/context.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/request_helpers.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/service/service_method.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/future_helper.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/sglist.h>
 
 namespace NYdb::NBS::NBlockStore::NIcV2 {
@@ -85,7 +84,7 @@ void SetStorageSgList(TOperation& op)
 
 template <typename TResponse>
 NProto::TError PrepareStorageRequest(
-    TOperation<NProto::TReadBlocksLocalRequest, TResponse>& op,
+    TOperation<NCompatProto::TReadBlocksLocalRequest, TResponse>& op,
     const TEvService::TEvReadBlocksRequest& event)
 {
     if (event.GetPayloadCount()) {
@@ -110,7 +109,7 @@ NProto::TError PrepareStorageRequest(
 
 template <typename TResponse>
 NProto::TError PrepareStorageRequest(
-    TOperation<NProto::TWriteBlocksLocalRequest, TResponse>& op,
+    TOperation<NCompatProto::TWriteBlocksLocalRequest, TResponse>& op,
     const TEvService::TEvWriteBlocksRequest& event)
 {
     const auto blockSize = op.Request->GetBlockSize();
@@ -132,7 +131,7 @@ NProto::TError PrepareStorageRequest(
 
 template <typename TResponse>
 NProto::TError PrepareStorageRequest(
-    TOperation<NProto::TZeroBlocksRequest, TResponse>& op,
+    TOperation<NCompatProto::TZeroBlocksRequest, TResponse>& op,
     const TEvService::TEvZeroBlocksRequest& event)
 {
     Y_UNUSED(op);
@@ -151,7 +150,7 @@ void PrepareStorageResponse(TEvent& event, TResponse& response, TRope& payload)
 
 void PrepareStorageResponse(
     TEvService::TEvReadBlocksResponse& event,
-    NProto::TReadBlocksLocalResponse& response,
+    NCompatProto::TReadBlocksLocalResponse& response,
     TRope& payload)
 {
     response.ClearBlocks();
@@ -316,19 +315,34 @@ private:
             auto future =
                 TMethod::Execute(op->Service.get(), op->Context, op->Request);
             future.Subscribe(
-                [op, executor = Executor](const auto& future)
+                [op, executor = Executor](auto future)
                 {
+                    using TStorageResponse = typename TMethod::TResponse;
+                    auto extract = [&future]
+                    {
+                        return SafeExecute<TStorageResponse>(
+                            [&]
+                            { return NYdb::NBS::UnsafeExtractValue(future); });
+                    };
                     if (op->Sglist.Empty() || op->Sglist.TryClose()) {
-                        SendReply(*op, ExtractResponse(future));
+                        SendReply(*op, extract());
                         return;
                     }
 
                     // The thread completing the future may still hold a guard.
                     executor->ExecuteSimple(
-                        [op, future]
+                        [op, future]() mutable
                         {
+                            using TStorageResponse =
+                                typename TMethod::TResponse;
                             op->Sglist.Close();
-                            SendReply(*op, ExtractResponse(future));
+                            SendReply(
+                                *op,
+                                SafeExecute<TStorageResponse>(
+                                    [&] {
+                                        return NYdb::NBS::UnsafeExtractValue(
+                                            future);
+                                    }));
                         });
                 });
         } catch (...) {
@@ -380,12 +394,11 @@ TResultOrError<IDataTargetPtr> CreateDataTarget(
     {
         return MakeError(E_ARGUMENT, "invalid IC V2 data target configuration");
     }
-    return IDataTargetPtr(
-        std::make_shared<TDataTarget>(
-            std::move(service),
-            std::move(executor),
-            config,
-            std::move(counters)));
+    return IDataTargetPtr(std::make_shared<TDataTarget>(
+        std::move(service),
+        std::move(executor),
+        config,
+        std::move(counters)));
 }
 
 }   // namespace NYdb::NBS::NBlockStore::NIcV2

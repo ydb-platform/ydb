@@ -34,7 +34,7 @@ public:
     };
 
 private:
-    enum class EState : ui32
+    enum class EState: ui32
     {
         Running,
         Stopping,

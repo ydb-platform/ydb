@@ -367,6 +367,51 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
                    "NbsConfig.NbsFrontendConfig.Enabled=true, got "
                 << grpcConfig.GetPort());
     }
+    if (config.GetNbsConfig().GetNbsFrontendConfig().HasIcv2Config() &&
+        config.GetNbsConfig().GetNbsFrontendConfig().GetIcv2Config().GetEnabled())
+    {
+        const auto& icv2 =
+            config.GetNbsConfig().GetNbsFrontendConfig().GetIcv2Config();
+        CHECK_ERR(
+            config.GetNbsConfig().GetNbsFrontendConfig().GetEnabled(),
+            "NbsConfig.NbsFrontendConfig.Enabled: expected true when "
+            "NbsConfig.NbsFrontendConfig.Icv2Config.Enabled=true, got false");
+        CHECK_ERR(
+            icv2.HasPort() && icv2.GetPort() >= 1 && icv2.GetPort() <= 65535,
+            TStringBuilder()
+                << "NbsConfig.NbsFrontendConfig.Icv2Config.Port: expected "
+                   "1..65535 when Icv2Config.Enabled=true, got "
+                << (icv2.HasPort() ? ToString(icv2.GetPort())
+                                   : TString("missing")));
+        CHECK_ERR(
+            !icv2.HasHandshakeTimeout() || icv2.GetHandshakeTimeout() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config.HandshakeTimeout: "
+            "expected nonzero, got 0");
+        CHECK_ERR(
+            !icv2.HasMaxIncomingConnections() ||
+                icv2.GetMaxIncomingConnections() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config.MaxIncomingConnections: "
+            "expected nonzero, got 0");
+        CHECK_ERR(
+            !icv2.HasMaxIncomingInflightRequests() ||
+                icv2.GetMaxIncomingInflightRequests() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config."
+            "MaxIncomingInflightRequests: expected nonzero, got 0");
+        CHECK_ERR(
+            !icv2.HasMaxIncomingInflightBytes() ||
+                icv2.GetMaxIncomingInflightBytes() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config.MaxIncomingInflightBytes: "
+            "expected nonzero, got 0");
+        CHECK_ERR(
+            !icv2.HasMaxTotalOutputQueueBytes() ||
+                icv2.GetMaxTotalOutputQueueBytes() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config.MaxTotalOutputQueueBytes: "
+            "expected nonzero, got 0");
+        CHECK_ERR(
+            !icv2.HasNetworkIoThreads() || icv2.GetNetworkIoThreads() != 0,
+            "NbsConfig.NbsFrontendConfig.Icv2Config.NetworkIoThreads: "
+            "expected nonzero, got 0");
+    }
     if (config.HasAuthConfig()) {
         NKikimr::NConfig::EValidationResult result = NKikimr::NConfig::ValidateAuthConfig(config.GetAuthConfig(), msg);
         if (result == NKikimr::NConfig::EValidationResult::Error) {

@@ -138,19 +138,18 @@ Y_UNIT_TEST_SUITE(TIcV2ConnectorTest)
         connector->Start();
         TVector<std::future<TVector<TSocketFuture>>> producers;
         for (size_t i = 0; i < producerCount; ++i) {
-            producers.push_back(
-                std::async(
-                    std::launch::async,
-                    [&]
-                    {
-                        TVector<TSocketFuture> requests;
-                        for (size_t j = 0; j < connectionsPerProducer; ++j) {
-                            requests.push_back(connector->Connect(
-                                listener.Listener->GetAddress(),
-                                TDuration::Seconds(5)));
-                        }
-                        return requests;
-                    }));
+            producers.push_back(std::async(
+                std::launch::async,
+                [&]
+                {
+                    TVector<TSocketFuture> requests;
+                    for (size_t j = 0; j < connectionsPerProducer; ++j) {
+                        requests.push_back(connector->Connect(
+                            listener.Listener->GetAddress(),
+                            TDuration::Seconds(5)));
+                    }
+                    return requests;
+                }));
         }
         TVector<TSocketPtr> sockets;
         for (auto& producer: producers) {

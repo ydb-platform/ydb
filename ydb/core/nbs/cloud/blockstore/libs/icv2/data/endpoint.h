@@ -1,10 +1,9 @@
 #pragma once
 
+#include "compat.h"
 #include "config.h"
 #include "counters.h"
 #include "request_sender.h"
-
-#include <ydb/core/nbs/cloud/blockstore/libs/service/service.h>
 
 namespace NYdb::NBS::NBlockStore::NIcV2 {
 

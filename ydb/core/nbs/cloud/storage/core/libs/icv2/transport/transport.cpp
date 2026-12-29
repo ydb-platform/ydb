@@ -383,10 +383,9 @@ struct TTransportState
         ui64 maxOutputQueueBytes,
         std::shared_ptr<NActors::IEventDestructor> eventDestructor,
         ITransportMetricsPtr metrics)
-        : OutputQueueBudget(
-              MakeIntrusive<TOutputQueueBudget>(
-                  maxOutputQueueBytes,
-                  std::move(metrics)))
+        : OutputQueueBudget(MakeIntrusive<TOutputQueueBudget>(
+              maxOutputQueueBytes,
+              std::move(metrics)))
         , Client(std::make_shared<TEngineClient>(std::move(eventDestructor)))
     {}
 
@@ -742,11 +741,10 @@ public:
         ui64 maxOutputQueueBytes,
         std::shared_ptr<NActors::IEventDestructor> eventDestructor,
         ITransportMetricsPtr metrics)
-        : State(
-              std::make_shared<TTransportState>(
-                  maxOutputQueueBytes,
-                  std::move(eventDestructor),
-                  std::move(metrics)))
+        : State(std::make_shared<TTransportState>(
+              maxOutputQueueBytes,
+              std::move(eventDestructor),
+              std::move(metrics)))
     {
         State->Engine = std::move(engine);
         State->Engine->SetClient(State->Client);

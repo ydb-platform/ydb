@@ -131,6 +131,48 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
     }
 
+    Y_UNIT_TEST_F(ShouldKeepSglistOpenAfterSingleLocationRead, TBaseFixture)
+    {
+        Init();
+
+        const TBlockRange16 range = TBlockRange16::WithLength(10, 10);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(range.Size() * BlockSize);
+
+        auto readHint = DirtyMap->MakeReadHint(range);
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        auto originalRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        TString readBuffer(RangeData.size(), '\0');
+        originalRequest->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{readBuffer.data(), readBuffer.size()}});
+
+        auto readRequest = CreateReadRequestExecutor(
+            Runtime->GetActorSystem(0),
+            LogTitle,
+            VChunkConfig,
+            DirectBlockGroup,
+            std::move(readHint),
+            std::move(callContext),
+            originalRequest,
+            NWilson::TTraceId());
+        auto future = readRequest->GetFuture();
+        readRequest->Run();
+        UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
+
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
+        const auto& response = future.GetValue();
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+
+        // The partition must not close the caller's Sglist. Const does not
+        // stop Close() on a copy, which would also close the original.
+        UNIT_ASSERT(originalRequest->Sglist.Acquire());
+    }
+
     Y_UNIT_TEST_F(ShouldReadMultipleLocations, TBaseFixture)
     {
         Init();
@@ -192,6 +234,70 @@ Y_UNIT_TEST_SUITE(TReadRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
 
         UNIT_ASSERT_VALUES_EQUAL(RangeData, readBuffer);
+    }
+
+    Y_UNIT_TEST_F(ShouldKeepSglistOpenAfterMultipleLocationRead, TBaseFixture)
+    {
+        Init();
+
+        DirtyMap->RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange16::WithLength(20, 10));
+        DirtyMap->WriteFinished(
+            MakeKey(100),
+            TBlockRange16::WithLength(20, 10),
+            MakeAnsweredHosts(
+                VChunkConfig.GetDesiredPBuffers(),
+                VChunkConfig.GetDesiredPBuffers()));
+
+        DirtyMap->RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange16::WithLength(40, 10));
+        DirtyMap->WriteFinished(
+            MakeKey(200),
+            TBlockRange16::WithLength(40, 10),
+            MakeAnsweredHosts(
+                VChunkConfig.GetDesiredPBuffers(),
+                VChunkConfig.GetDesiredPBuffers()));
+
+        const TBlockRange16 range = TBlockRange16::WithLength(10, 100);
+        ExpectedRange = range;
+        RangeData = GenerateRandomString(ExpectedRange.Size() * BlockSize);
+
+        auto readHint = DirtyMap->MakeReadHint(range);
+        UNIT_ASSERT_VALUES_EQUAL(5, readHint.RangeHints.size());
+
+        auto callContext = MakeIntrusive<TCallContext>(static_cast<ui64>(0));
+        auto originalRequest =
+            std::make_shared<TReadBlocksLocalRequest>(TRequestHeaders{
+                .VolumeConfig = PartitionDirectService->GetVolumeConfig(),
+                .RequestId = 1,
+                .Range = ConvertRangeSafe<TBlockRange64>(range)});
+        TString readBuffer(RangeData.size(), '\0');
+        originalRequest->Sglist = TGuardedSgList(
+            TSgList{TBlockDataRef{readBuffer.data(), readBuffer.size()}});
+
+        auto readRequest = CreateReadRequestExecutor(
+            Runtime->GetActorSystem(0),
+            LogTitle,
+            VChunkConfig,
+            DirectBlockGroup,
+            std::move(readHint),
+            std::move(callContext),
+            originalRequest,
+            NWilson::TTraceId());
+        auto future = readRequest->GetFuture();
+        readRequest->Run();
+        UNIT_ASSERT_VALUES_EQUAL(false, future.HasValue());
+
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, future.HasValue());
+        const auto& response = future.GetValue();
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.Error.GetCode());
+
+        // The partition must not close the caller's Sglist. Const does not
+        // stop Close() on a copy, which would also close the original.
+        UNIT_ASSERT(originalRequest->Sglist.Acquire());
     }
 
     Y_UNIT_TEST_F(ShouldHedgeReading, TBaseFixture)

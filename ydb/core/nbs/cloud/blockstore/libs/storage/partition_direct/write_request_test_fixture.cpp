@@ -194,6 +194,7 @@ TWriteRequestExecutorPtr TWriteRequestTestFixture::CreateRequestExecutor(
         std::make_shared<TWriteBlocksLocalRequest>(std::move(headers));
     originalRequest->Sglist = MakeSgList();
     originalRequest->Checksums = checksums;
+    LastRequest = originalRequest;
 
     auto bundle = std::make_shared<TWriteRequestBundle>(
         Runtime->GetActorSystem(0),

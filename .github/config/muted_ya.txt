@@ -82,6 +82,7 @@ ydb/core/sys_view/ut AuthSystemView.AuthGroupMembers_Access
 ydb/core/sys_view/ut AuthSystemView.AuthGroups_Access
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
+ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_RowTable
 ydb/core/transfer/ut/large unittest.sole chunk
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes
@@ -168,6 +169,7 @@ ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_writ
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyMixedCluster.test_snapshot_and_copy_with_default_flags[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/fq/generic/analytics py3test.sole chunk
+ydb/tests/fq/s3 test_s3_0.py.TestS3TopicJoin.test_checkpoints_on_join_s3_with_yds
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
@@ -245,6 +247,7 @@ ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tp
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[9]
 ydb/tests/functional/tpc/medium py3test.[test_clickbench.py] chunk
 ydb/tests/functional/ydb_cli test_ydb_scheme.py.TestSchemeDescribe.test_describe_replication_topology
+ydb/tests/olap upgrade_to_internal_path_id.py.TestUpgradeToInternalPathId.test
 ydb/tests/stability/nemesis/ut test_local_process.py.test_restore_after_exit_leaves_replacement_paused
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk

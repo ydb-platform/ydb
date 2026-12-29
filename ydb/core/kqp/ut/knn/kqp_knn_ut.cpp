@@ -25,6 +25,23 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpKnn) {
+    Y_UNIT_TEST(VectorFormatErrorRejectsBitPadding8) {
+        TKikimrRunner kikimr;
+        auto client = kikimr.GetQueryClient();
+        const auto result = client.ExecuteQuery(R"(
+            SELECT Knn::VectorFormatError(
+                Unwrap(String::HexDecode("0000080a")),
+                Unwrap(CAST(10 AS Uint8)),
+                Unwrap(CAST(8 AS Uint32))
+            ) AS error;
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        TResultSetParser rows(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT(rows.ColumnParser("error").GetOptionalUtf8().has_value());
+        UNIT_ASSERT(!rows.TryNextRow());
+    }
     Y_UNIT_TEST_TWIN(RemoteEmbedderYieldsDuringHttp, streaming) {
         TOidcTestServer server;
         const TString url(server.Issuer());

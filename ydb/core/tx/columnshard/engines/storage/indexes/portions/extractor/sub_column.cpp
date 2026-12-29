@@ -2,6 +2,8 @@
 
 #include <ydb/core/formats/arrow/accessor/sub_columns/accessor.h>
 
+#include <algorithm>
+
 namespace NKikimr::NOlap::NIndexes {
 
 namespace {
@@ -14,6 +16,16 @@ NArrow::NAccessor::NSubColumns::TParsedJsonPath ParseIndexPath(const TStringBuf 
     return result.DetachResult();
 }
 
+std::vector<NArrow::NAccessor::NSubColumns::TResolvedPathMatch> ResolveIndexPath(
+    const NArrow::NAccessor::TSubColumnsArray& subColumns, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& path) {
+    // A subscript is an arbitrary expression, e.g. ["0".double()], that is not safe to execute while building an index.
+    if (std::ranges::find(path.Items.PathTypes, NYql::NJsonPath::EJsonPathItemType::ArrayAccess) != path.Items.PathTypes.end()) {
+        return {};
+    }
+    return NArrow::NAccessor::NSubColumns::ResolvePathMatches(
+        subColumns.GetColumnsData().GetStats(), subColumns.GetOthersData().GetStats(), path);
+}
+
 }   // namespace
 
 void TSubColumnDataExtractor::DoVisitAll(const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& dataArray,
@@ -22,8 +34,7 @@ void TSubColumnDataExtractor::DoVisitAll(const std::shared_ptr<NArrow::NAccessor
     const auto subColumns = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsArray>(dataArray);
     const auto jsonPath = NArrow::NAccessor::NSubColumns::ToJsonPath(SubColumnName);
     const auto parsedPath = ParseIndexPath(jsonPath);
-    const auto matches = NArrow::NAccessor::NSubColumns::ResolvePathMatches(
-        subColumns->GetColumnsData().GetStats(), subColumns->GetOthersData().GetStats(), parsedPath);
+    const auto matches = ResolveIndexPath(*subColumns, parsedPath);
     if (matches.empty()) {
         return;
     }
@@ -62,7 +73,7 @@ THashMap<ui64, ui32> TSubColumnDataExtractor::DoGetIndexHitsCount(const std::sha
     const auto& otherStats = subColumns->GetOthersData().GetStats();
     const auto jsonPath = NArrow::NAccessor::NSubColumns::ToJsonPath(SubColumnName);
     THashMap<ui64, ui32> result;
-    for (const auto& match : NArrow::NAccessor::NSubColumns::ResolvePathMatches(columnStats, otherStats, ParseIndexPath(jsonPath))) {
+    for (const auto& match : ResolveIndexPath(*subColumns, ParseIndexPath(jsonPath))) {
         result[NRequest::TOriginalDataAddress::CalcSubColumnHash(SubColumnName)] +=
             (match.IsColumn ? columnStats : otherStats).GetColumnRecordsCount(match.Path.ColumnIndex);
     }

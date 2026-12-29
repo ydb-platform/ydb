@@ -30,6 +30,9 @@ public:
         return Value;
     }
 
+    // Whether the path goes through array elements, like "a"[0]."b".
+    bool HasArrayAccess() const;
+
     friend IOutputStream& operator<<(IOutputStream& out, const TCanonicalSubColumnName& name) {
         return out << name.Value;
     }

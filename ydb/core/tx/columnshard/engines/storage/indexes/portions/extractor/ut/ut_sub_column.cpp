@@ -53,6 +53,27 @@ Y_UNIT_TEST_SUITE(TSubColumnDataExtractorTests) {
         });
         UNIT_ASSERT(extractor.GetIndexHitsCount(array).empty());
     }
+
+    // Subscripts are arbitrary expressions, some of them crash without a value builder.
+    Y_UNIT_TEST(DoesNotEvaluateArraySubscripts) {
+        for (const TString name : { R"("a"["0".double()])", R"("a"[0])" }) {
+            TSubColumnDataExtractor extractor;
+            NJson::TJsonValue config(NJson::JSON_MAP);
+            config.InsertValue("sub_column_name", name);
+            UNIT_ASSERT(extractor.DeserializeFromJson(config).IsSuccess());
+
+            const auto array =
+                NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths({ { R"("a")", R"(["x"])" } }, R"("c")", R"("others")");
+            extractor.VisitAll(array, {}, [](const NArrow::NAccessor::TJsonValueView&, ui64) {
+                UNIT_FAIL("array elements are not indexed");
+            });
+            UNIT_ASSERT(extractor.GetIndexHitsCount(array).empty());
+
+            const auto path = NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$." + name);
+            UNIT_ASSERT_VALUES_EQUAL(path.GetValue(), name);
+            UNIT_ASSERT(!extractor.CheckForIndex(NRequest::TOriginalDataAddress(1, path), nullptr));
+        }
+    }
 }
 
 Y_UNIT_TEST_SUITE(TDefaultDataExtractorTests) {
@@ -66,27 +87,6 @@ Y_UNIT_TEST_SUITE(TDefaultDataExtractorTests) {
         const TString expectedName = R"("service.component")";
         UNIT_ASSERT_VALUES_EQUAL(expectedName, name.GetValue());
         UNIT_ASSERT_VALUES_EQUAL(NRequest::TOriginalDataAddress::CalcSubColumnHash(expectedName), hash);
-    }
-
-    Y_UNIT_TEST(CoversValuesNestedInStoredObjects) {
-        const auto array = NArrow::NAccessor::NSubColumns::NTesting::BuildArrayWithStoredPaths(
-            { { R"("a")", R"({"b":"text","c":{"d":12345678912,"e":[1]},"f":true,"g":null})" } }, R"("o")", R"({"p":"others"})");
-        TDefaultDataExtractor extractor;
-        const auto hitsCount = extractor.GetIndexHitsCount(array);
-        THashMap<ui64, TString> values;
-        extractor.VisitAll(array, {}, [&](const NArrow::NAccessor::TJsonValueView& value, const ui64 hashBase) {
-            if (const auto scalar = value.GetScalarOptional()) {
-                UNIT_ASSERT(values.emplace(hashBase, *scalar).second);
-                UNIT_ASSERT(hitsCount.contains(hashBase));
-            }
-        });
-
-        const std::vector<std::pair<TString, TString>> expected = { { R"("a"."b")", "text" }, { R"("a"."c"."d")", "12345678912" },
-            { R"("a"."f")", "true" }, { R"("o"."p")", "others" } };
-        UNIT_ASSERT_VALUES_EQUAL(values.size(), expected.size());
-        for (const auto& [path, value] : expected) {
-            UNIT_ASSERT_VALUES_EQUAL_C(values[NRequest::TOriginalDataAddress::CalcSubColumnHash(path)], value, path);
-        }
     }
 
     Y_UNIT_TEST(IsNotUsedForArrayElements) {

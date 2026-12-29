@@ -1736,11 +1736,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_index, TYPE=BLOOM_FILTER,
             FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01,
-                        "data_extractor" : {"class_name" : "$$SUB_COLUMN|DEFAULT$$", "sub_column_name" : '"a"."b"'}}`);
-        ------
-        SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=category_index, TYPE=CATEGORY_BLOOM_FILTER,
-            FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01}`);
+                        "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,

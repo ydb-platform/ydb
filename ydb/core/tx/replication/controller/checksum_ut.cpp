@@ -639,7 +639,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return ev->Recipient == proxy && ev->Get()->Tag == 1;
         });
         runtime.Send(
-            IEventHandle::Create(proxy, ack->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
+            IEventHandle::New(proxy, ack->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
         runtime.WaitFor("retry after lost first acknowledgement", [&] {
             return !retry.empty();
         }, TDuration::Seconds(30));
@@ -719,7 +719,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     UNIT_ASSERT_UNEQUAL(attempts.front(), attempts.back());
                     // The child committed, but its pipe disconnected before the acknowledgement.
                     holdRetry = true;
-                    runtime.Send(IEventHandle::Create(
+                    runtime.Send(IEventHandle::New(
                         ev->Recipient, ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(attempts.back(), false), 0, ev->Cookie));
                     ev.Reset();
                 }
@@ -988,13 +988,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             }, TDuration::Seconds(5));
             UNIT_ASSERT(retainUntil > deadline);
             runtime.AdvanceCurrentTime(deadline - runtime.GetCurrentTime() + TDuration::MilliSeconds(1));
-            runtime.Send(IEventHandle::Create(scanTimesOutFirst ? scan : publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
+            runtime.Send(IEventHandle::New(scanTimesOutFirst ? scan : publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             runtime.WaitFor("timeout record routed to DataShard", [&] {
                 return bool(pending);
             }, TDuration::Seconds(5));
             if (scanTimesOutFirst) {
                 // The query deadline fires while the scan failure is being enqueued.
-                runtime.Send(IEventHandle::Create(publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
+                runtime.Send(IEventHandle::New(publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             }
             const auto reply = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, Ydb::StatusIds::TIMEOUT);

@@ -8,6 +8,7 @@
 #include <openssl/pem.h>
 
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 
 #include <type_traits>
 
@@ -113,7 +114,7 @@ public:
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parent) override {
-        return IEventHandle::Create(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
+        return IEventHandle::New(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
     }
 
     void PassAway() override {
@@ -313,8 +314,11 @@ protected:
             return false;
         }
 
+        const auto settings = StripString(headers.Get("HTTP2-Settings"), [](auto it) {
+            return *it == ' ' || *it == '\t';
+        });
         InitHttp2Session();
-        if (!H2->Session->ApplyUpgradeSettings(headers.Get("HTTP2-Settings"))) {
+        if (!H2->Session->ApplyUpgradeSettings(settings)) {
             H2.reset();
             return false;
         }

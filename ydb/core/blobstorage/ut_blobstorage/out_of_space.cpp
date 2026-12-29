@@ -62,7 +62,7 @@ Y_UNIT_TEST_SUITE(OutOfSpace) {
         checkReadable();
 
         const TActorId vdiskActorId = info->GetActorId(0);
-        runtime->Send(IEventHandle::Create(vdiskActorId, edge, new TEvBlobStorage::TEvVCompact(info->GetVDiskId(0),
+        runtime->Send(IEventHandle::New(vdiskActorId, edge, new TEvBlobStorage::TEvVCompact(info->GetVDiskId(0),
             NKikimrBlobStorage::TEvVCompact::ASYNC)), edge.NodeId());
         env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCompactResult>(edge, false);
         env.Sim(TDuration::MilliSeconds(1));

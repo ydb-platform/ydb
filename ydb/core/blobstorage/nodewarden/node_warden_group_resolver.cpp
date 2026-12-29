@@ -105,7 +105,7 @@ namespace NKikimr::NStorage {
                 }
             }
             for (TActorId actorId : std::exchange(Ctx.NodeIdsWaitQueue, {})) { // notify waiting actors
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
             }
             HandleNodeIdsObtained();
         }

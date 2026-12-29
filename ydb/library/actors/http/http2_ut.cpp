@@ -786,6 +786,25 @@ Y_UNIT_TEST_SUITE(Http2Session) {
         UNIT_ASSERT(foundContentType);
     }
 
+    Y_UNIT_TEST(LargeStreamingChunkFitsBothSendWindows) {
+        TSessionPair pair;
+        pair.Initialize();
+        const auto streamId = pair.Client->SendRequest("GET", "/stream", "localhost", "http", {}, {});
+        pair.Pump();
+
+        const TString chunk(TSession::MaxPendingStreamBytes + 1, 'x');
+        for (const auto id : {0u, streamId}) {
+            const auto update = TFrameBuilder::BuildWindowUpdate(id, chunk.size());
+            pair.Server->Feed(update.data(), update.size());
+        }
+        pair.Server->SendResponse(streamId, "200", {}, {}, false);
+        pair.Server->SendData(streamId, chunk, true);
+        pair.Pump();
+
+        UNIT_ASSERT_VALUES_EQUAL(pair.ClientResponses.size(), 1);
+        UNIT_ASSERT(pair.ClientResponses.front().Body == chunk);
+    }
+
     Y_UNIT_TEST(ResponseWaitsForBothSendWindows) {
         TSessionPair pair;
         pair.Initialize();
@@ -1271,9 +1290,9 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         const auto handler = actorSystem.AllocateEdgeActor();
         auto add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxy, handler, add.Release()), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxy, handler, add.Release()), 0, true);
         UNIT_ASSERT(actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handler, TDuration::Seconds(5)));
-        actorSystem.Send(NActors::IEventHandle::Create(proxy, handler,
+        actorSystem.Send(NActors::IEventHandle::New(proxy, handler,
             NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/status", handler)), 0, true);
 
         TSocket client(TNetworkAddress("::1", port), TDuration::Seconds(5));
@@ -1283,7 +1302,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         auto request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handler, TDuration::Seconds(5));
         UNIT_ASSERT(request);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->Request->URL, "/status");
-        actorSystem.Send(NActors::IEventHandle::Create(request->Sender, handler,
+        actorSystem.Send(NActors::IEventHandle::New(request->Sender, handler,
             NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->Get()->Request->CreateResponseOK("ok", "text/plain"))), 0, true);
 
         TSocketInput input(client);
@@ -1308,11 +1327,11 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
 
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h2test", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h2test", serverId)), 0, true);
 
         TString clientError;
         TString clientResponseStatus;
@@ -1435,11 +1454,11 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         const TString payload(2 * DEFAULT_INITIAL_WINDOW_SIZE, 'x');
         auto response = request->Request->CreateResponseString(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId,
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId,
             NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response)), 0, true);
         auto chunk = response->CreateDataChunk(payload);
         chunk->SetEndOfData();
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId,
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId,
             NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk>(chunk)), 0, true);
 
         clientThread.join();
@@ -1467,11 +1486,11 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
 
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h2upgrade", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h2upgrade", serverId)), 0, true);
 
         TString clientError;
         TString clientResponseStatus;
@@ -1502,7 +1521,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
                 "Host: localhost\r\n"
                 "Connection: Upgrade, HTTP2-Settings\r\n"
                 "Upgrade: h2c\r\n"
-                "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n"
+                "HTTP2-Settings: \t AAMAAABkAARAAAAAAAIAAAAA \t\r\n"
                 "\r\n";
             {
                 const char* buf = httpRequest.data();
@@ -1652,7 +1671,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
 
         // Send response back — this should be delivered as HTTP/2 stream 1
         NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseOK("upgrade works", "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
 
         clientThread.join();
 
@@ -3343,7 +3362,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(port) + "/h2out");
         auto* event = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest);
         event->UseHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientId, event), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientId, event), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
 
@@ -3393,7 +3412,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestPost("http://[::1]:" + ToString(port) + "/h2post", "text/plain", "hello-h2-body");
         auto* event = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest);
         event->UseHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientId, event), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientId, event), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
 
@@ -3441,7 +3460,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(port) + "/large");
         auto* event = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest);
         event->UseHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientId, event), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientId, event), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
 
@@ -3473,18 +3492,18 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         // Start a server with AllowHttp2 = true
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/e2e", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/e2e", serverId)), 0, true);
 
         // Send outgoing HTTP/2 request through the same proxy
         NActors::TActorId clientId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(port) + "/e2e");
         auto* event = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest);
         event->UseHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientId, event), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientId, event), 0, true);
 
         // Grab incoming request on server side
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -3493,7 +3512,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
 
         // Send response
         NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseOK("e2e-ok", "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
 
         // Grab response on client side
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -3521,18 +3540,18 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         // Server with AllowHttp2 = true (supports both)
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h1fall", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/h1fall", serverId)), 0, true);
 
         // Send outgoing request WITHOUT UseHttp2 — should use HTTP/1.1
         NActors::TActorId clientId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(port) + "/h1fall");
         auto* event = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest);
         // UseHttp2 defaults to false
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientId, event), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientId, event), 0, true);
 
         // Grab incoming request on server side (should arrive as HTTP/1.1)
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -3541,7 +3560,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
 
         // Respond
         NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseOK("h1-ok", "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_C(response->Error.empty(), "Response error: " + response->Error);

@@ -1646,7 +1646,7 @@ private:
     void ScheduleAllocatorRetry(ui64 originalOpId, ui32 itemSeq, const TActorContext& ctx) {
         Y_UNUSED(itemSeq);
         const TActorId txAllocator = Self->TxAllocatorClient;
-        auto ev = IEventHandle::CreateUnique(
+        auto ev = IEventHandle::MakeUnique(
             txAllocator, Self->SelfId(),
             NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(),
             /*flags=*/0, originalOpId);

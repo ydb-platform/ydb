@@ -108,7 +108,7 @@ namespace NActors {
     protected:
         void Notify(TSocketRecord *record, bool read, bool write) {
             auto issue = [&](const TActorId& recipient) {
-                ActorSystem->Send(IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvPollerReady>(record->Socket, read, write)));
+                ActorSystem->Send(IEventHandle::New(recipient, {}, NActors::NewEvent<TEvPollerReady>(record->Socket, read, write)));
             };
             if (read && record->ReadActorId) {
                 issue(record->ReadActorId);

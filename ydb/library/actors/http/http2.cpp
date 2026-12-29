@@ -673,10 +673,13 @@ void TSession::SendData(uint32_t streamId, TStringBuf data, bool endStream) {
         return;
     }
 
-    // A streaming producer can keep sending indefinitely after the peer stops reading.
-    const size_t pending = stream->PendingData.size() - stream->PendingDataOffset;
-    if (stream->StreamingResponse && data.size() > MaxPendingStreamBytes - pending) {
-        return ResetStream(streamId, EErrorCode::ENHANCE_YOUR_CALM);
+    if (stream->StreamingResponse) {
+        const size_t pending = stream->PendingData.size() - stream->PendingDataOffset;
+        const size_t credit = std::max<int32_t>(0, std::min(SendWindowSize, stream->SendWindowSize));
+        // Only bytes left after flushing count against the queue limit.
+        if (data.size() > MaxPendingStreamBytes + credit - pending) {
+            return ResetStream(streamId, EErrorCode::ENHANCE_YOUR_CALM);
+        }
     }
 
     if (stream->PendingDataOffset && stream->PendingDataOffset >= stream->PendingData.size() / 2) {

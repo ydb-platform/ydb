@@ -398,7 +398,7 @@ namespace NDnsResolver {
             req.Family = family;
             Y_ABORT_UNLESS(req.Position != NameToState.end());
 
-            Send(Upstream, new TEvDns::TEvGetHostByName(name, family), IEventHandle::FlagTrackDelivery, reqId);
+            Send(Upstream, NActors::NewEvent<TEvDns::TEvGetHostByName>(name, family), IEventHandle::FlagTrackDelivery, reqId);
             state.Waiting = true;
         }
 
@@ -600,10 +600,10 @@ namespace NDnsResolver {
 
         template<class TEvent>
         void SendError(TActorId replyTo, ui64 cookie, int status, const TString& errorText) {
-            auto reply = MakeHolder<TEvent>();
+            auto reply = NActors::MakeEventUnique<TEvent>();
             reply->Status = status;
             reply->ErrorText = errorText;
-            this->Send(replyTo, reply.Release(), 0, cookie);
+            this->Send(replyTo, reply.release(), 0, cookie);
         }
 
         void ReplyWithError(THolder<TIncomingRequest> req, int status, const TString& errorText) {
@@ -625,14 +625,14 @@ namespace NDnsResolver {
         void ReplyWithAddrs(THolder<TIncomingRequest> req, const TVector<struct in6_addr>& addrs6, const TVector<struct in_addr>& addrs4) {
             switch (req->Type) {
                 case EIncomingRequestType::GetHostByName: {
-                    auto reply = MakeHolder<TEvDns::TEvGetHostByNameResult>();
+                    auto reply = NActors::MakeEventUnique<TEvDns::TEvGetHostByNameResult>();
                     reply->AddrsV6 = addrs6;
                     reply->AddrsV4 = addrs4;
-                    Send(req->Sender, reply.Release(), 0, req->Cookie);
+                    Send(req->Sender, reply.release(), 0, req->Cookie);
                     break;
                 }
                 case EIncomingRequestType::GetAddr: {
-                    auto reply = MakeHolder<TEvDns::TEvGetAddrResult>();
+                    auto reply = NActors::MakeEventUnique<TEvDns::TEvGetAddrResult>();
                     if (!addrs6.empty()) {
                         reply->Addr = addrs6.front();
                     } else if (!addrs4.empty()) {
@@ -640,7 +640,7 @@ namespace NDnsResolver {
                     } else {
                         Y_ABORT("Unexpected reply with empty address list");
                     }
-                    Send(req->Sender, reply.Release(), 0, req->Cookie);
+                    Send(req->Sender, reply.release(), 0, req->Cookie);
                     break;
                 }
             }

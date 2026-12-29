@@ -157,7 +157,6 @@
 #include <ydb/services/ydb/ydb_secret.h>
 #include <ydb/services/ydb/ydb_scripting.h>
 #include <ydb/services/ydb/ydb_table.h>
-#include <ydb/services/ydb/ydb_udf.h>
 #include <ydb/services/ydb/ydb_object_storage.h>
 #include <ydb/services/tablet/ydb_tablet.h>
 #include <ydb/services/view/grpc_service.h>
@@ -1096,11 +1095,15 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             }
         }
 
+        std::unordered_set<TString> rateLimiterDisabled;
         for (const auto& [name, isEnabled] : names) {
             if (*isEnabled) {
                 enabled.insert(name);
             } else {
                 disabled.insert(name);
+            }
+            if (!isEnabled->IsRlAllowed()) {
+                rateLimiterDisabled.insert(name);
             }
         }
 
@@ -1165,11 +1168,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasSecretService) {
             server.AddService(new NGRpcService::TGRpcYdbSecretService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasSecretService.IsRlAllowed()));
-        }
-
-        if (hasUdfService) {
-            server.AddService(new NGRpcService::TGRpcYdbUdfService(ActorSystem.Get(), Counters,
-                grpcRequestProxies[0], hasUdfService.IsRlAllowed()));
         }
 
         if (hasOperationService) {
@@ -1343,7 +1341,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         }
 #endif
         if (ModuleFactories) {
-            for (const auto& service : ModuleFactories->GrpcServiceFactory.Create(enabled, disabled, ActorSystem.Get(), Counters, grpcRequestProxies[0])) {
+            for (const auto& service : ModuleFactories->GrpcServiceFactory.Create(
+                enabled, disabled, ActorSystem.Get(), Counters, grpcRequestProxies[0], rateLimiterDisabled)) {
                 server.AddService(service);
             }
         }
@@ -2327,7 +2326,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (ModuleFactories) {
         const TServiceInitializerContext context{
             runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
-            ModuleFactories->QueryReplayBackendFactory, MakeGRpcServersManagerId(runConfig.NodeId)};
+            ModuleFactories->QueryReplayBackendFactory, MakeGRpcServersManagerId(runConfig.NodeId), FunctionRegistry.Get()};
         for (const auto& factory : ModuleFactories->ServiceInitializerFactories) {
             if (auto initializer = factory(context)) {
                 moduleInitializers->AddServiceInitializer(std::move(initializer));
@@ -2411,12 +2410,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TNbsServiceInitializer(runConfig));
     }
 #endif
-
-    if (serviceMask.EnableUdfStore) {
-        Y_ABORT_UNLESS(NKqp::AsDynamicFunctionRegistry(FunctionRegistry.Get()),
-            "FunctionRegistry must implement NKqp::IDynamicFunctionRegistry for UDF store");
-        sil->AddServiceInitializer(new TUdfStoreInitializer(runConfig, FunctionRegistry));
-    }
 
     return sil;
 }

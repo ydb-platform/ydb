@@ -1343,7 +1343,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(RetryGeneration));
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -1517,7 +1517,7 @@ public:
             const auto& createdAt = result.GetEntry().CreatedAt;
             StreamCreated.emplace(createdAt.PlanStep, createdAt.TxId);
         } else if (IsRetryableError(result)) {
-            return Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(RetryGeneration));
+            return Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
         } else {
             // Left unset: the check refuses rather than guesses.
             YDB_LOG_WARN("Cannot describe changefeed",

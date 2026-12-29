@@ -46,8 +46,16 @@ namespace NKikimr::NBridge {
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         // Main sync logic
 
+        struct TAbsenceCheck {
+            std::vector<TLogoBlobID> Ids;
+            std::vector<ui8> Observations; // bit 0: absent/DoNotKeep; bit 1: live
+            ui32 ResponsesPending = 0;
+            bool Failed = false;
+        };
+
         struct TQueryPayload {
             bool ToTargetGroup;
+            std::shared_ptr<TAbsenceCheck> AbsenceCheck;
         };
 
         const ui32 MaxQueriesInFlight = 16;
@@ -67,6 +75,8 @@ namespace NKikimr::NBridge {
             TCallback&& merge, std::optional<TKey>& lastMerged);
 
         void IssueQuery(bool toTargetGroup, std::unique_ptr<IEventBase> ev, TQueryPayload queryPayload = {},
+            ui64 quoterBytes = 0);
+        void IssueQuery(TGroupId groupId, ui32 generation, std::unique_ptr<IEventBase> ev, TQueryPayload payload,
             ui64 quoterBytes = 0);
         void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
         void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev);

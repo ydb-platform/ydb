@@ -24,6 +24,7 @@ namespace NKikimr::NBridge {
 
         const auto& state = Info->Group->GetBridgeGroupState();
         bool found = false;
+        bool sourceFound = false;
         for (size_t i = 0; i < state.PileSize(); ++i) {
             const auto& pile = state.GetPile(i);
             const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
@@ -32,6 +33,7 @@ namespace NKikimr::NBridge {
                     Y_DEBUG_ABORT("TGroupState.TPile is not in SYNCED state for primary pile");
                     return Terminate("group is not synced for primary pile");
                 }
+                sourceFound = true;
                 SourceGroupGeneration = pile.GetGroupGeneration();
             } else if (groupId == TargetGroupId) {
                 Stage = pile.GetStage();
@@ -41,6 +43,9 @@ namespace NKikimr::NBridge {
                 TargetGroupGeneration = pile.GetGroupGeneration();
                 found = true;
             }
+        }
+        if (!sourceFound) {
+            return Terminate("source group not found in TGroupState");
         }
         if (!found) {
             Y_DEBUG_ABORT("target group not found in TGroupState");
@@ -212,10 +217,13 @@ namespace NKikimr::NBridge {
                     break;
 
                 case NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP:
-                    if ((!sourceItem || sourceItem->DoNotKeep) && targetItem && !targetItem->DoNotKeep) {
-                        // we are missing source item (or it has DoNotKeep flag); given Puts are forbidden at this stage
-                        // or before, it means that blob has vanished and should be deleted
+                    if (sourceItem && sourceItem->DoNotKeep && targetItem && !targetItem->DoNotKeep) {
                         doNotKeepToIssue.push_back(blobId);
+                    } else if (!sourceItem && targetItem && targetItem->Keep && !targetItem->DoNotKeep) {
+                        // The source scan may predate a concurrent Put followed by Keep, which reaches the target
+                        // even though Put does not at this stage. Confirm absence after observing the target's Keep
+                        // before releasing it. Genuinely collected source blobs must still be collected in the target.
+                        RestoreQueue.push_back(blobId);
                     }
                     break;
 
@@ -305,7 +313,24 @@ namespace NKikimr::NBridge {
             auto ev = std::make_unique<TEvBlobStorage::TEvGet>(q, numBlobs, TInstant::Max(),
                 NKikimrBlobStorage::FastRead, true, true);
             ev->DoNotReportIndexRestoreGetMissingBlobs = true; // they may be missing, do not report errors in this case
-            IssueQuery(true, std::move(ev));
+            if (Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP) {
+                // Another synchronized pile may have accepted the write while our source was suspended.
+                auto check = std::make_shared<TAbsenceCheck>();
+                check->Ids.assign(RestoreQueue.begin(), it);
+                check->Observations.resize(numBlobs);
+                for (const auto& pile : Info->Group->GetBridgeGroupState().GetPile()) {
+                    if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {
+                        ++check->ResponsesPending;
+                        auto get = std::make_unique<TEvBlobStorage::TEvGet>(TEvBlobStorage::CloneEventPolicy, *ev);
+                        get->DoNotReportIndexRestoreGetMissingBlobs = true;
+                        IssueQuery(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId),
+                            pile.GetGroupGeneration(), std::move(get), TQueryPayload{false, check});
+                    }
+                }
+                Y_ABORT_UNLESS(check->ResponsesPending);
+            } else {
+                IssueQuery(true, std::move(ev));
+            }
 
             RestoreQueue.erase(RestoreQueue.begin(), it);
         }
@@ -373,15 +398,21 @@ namespace NKikimr::NBridge {
 
     void TSyncerActor::IssueQuery(bool toTargetGroup, std::unique_ptr<IEventBase> ev, TQueryPayload payload,
             ui64 quoterBytes) {
+        IssueQuery(toTargetGroup ? TargetGroupId : SourceGroupId,
+            toTargetGroup ? TargetGroupGeneration : SourceGroupGeneration, std::move(ev), std::move(payload), quoterBytes);
+    }
+
+    void TSyncerActor::IssueQuery(TGroupId groupId, ui32 generation, std::unique_ptr<IEventBase> ev,
+            TQueryPayload payload, ui64 quoterBytes) {
         switch (ev->Type()) {
 #define MSG(TYPE) \
             case TEvBlobStorage::TYPE: { \
                 auto& msg = static_cast<TEvBlobStorage::T##TYPE&>(*ev); \
-                STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS07, #TYPE, (LogId, LogId), (ToTargetGroup, toTargetGroup), \
+                STLOG(PRI_DEBUG, BS_BRIDGE_SYNC, BRSS07, #TYPE, (LogId, LogId), (GroupId, groupId), \
                     (Msg, msg), (QueriesInFlight, QueriesInFlight), \
                     (PendingQueries.size, PendingQueries.size()), (MaxQueriesInFlight, MaxQueriesInFlight), \
                     (Payloads.size, Payloads.size())); \
-                msg.ForceGroupGeneration.emplace(toTargetGroup ? TargetGroupGeneration : SourceGroupGeneration); \
+                msg.ForceGroupGeneration.emplace(generation); \
                 break; \
             }
 
@@ -400,8 +431,7 @@ namespace NKikimr::NBridge {
         const auto [it, inserted] = Payloads.emplace(cookie, std::move(payload));
         Y_ABORT_UNLESS(inserted);
 
-        std::unique_ptr<IEventHandle> handle(CreateEventForBSProxy(SelfId(),
-            toTargetGroup ? TargetGroupId : SourceGroupId, ev.release(), cookie));
+        std::unique_ptr<IEventHandle> handle(CreateEventForBSProxy(SelfId(), groupId, ev.release(), cookie));
 
         const TMonotonic now = TActivationContext::Monotonic();
         const TDuration timeout = SyncRateQuoter && quoterBytes
@@ -464,6 +494,20 @@ namespace NKikimr::NBridge {
         if (msg.Status != NKikimrProto::OK) {
             errorReason = TStringBuilder() << "TEvGet failed Status# " << msg.Status
                 << " ErrorReason# " << msg.ErrorReason;
+        } else if (Stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP) {
+            auto& check = *Payloads.at(ev->Cookie).AbsenceCheck;
+            Y_ABORT_UNLESS(msg.ResponseSz == check.Ids.size());
+            for (size_t i = 0; i < msg.ResponseSz; ++i) {
+                const auto& r = msg.Responses[i];
+                Y_ABORT_UNLESS(r.Id == check.Ids[i]);
+                if (r.Status == NKikimrProto::NODATA || (r.Status == NKikimrProto::OK && r.DoNotKeep)) {
+                    check.Observations[i] |= 1;
+                } else if (r.Status == NKikimrProto::OK) {
+                    check.Observations[i] |= 2;
+                } else {
+                    errorReason = TStringBuilder() << "source absence check failed Status# " << r.Status;
+                }
+            }
         } else if (msg.GroupId == SourceGroupId.GetRawId()) { // it was a data query for copying
             for (size_t i = 0; i < msg.ResponseSz; ++i) {
                 if (auto& r = msg.Responses[i]; r.Status == NKikimrProto::OK) {
@@ -529,6 +573,27 @@ namespace NKikimr::NBridge {
         Payloads.erase(it);
 
         Errors |= !success;
+
+        if (const auto& check = res.AbsenceCheck) {
+            check->Failed |= !success;
+            if (!--check->ResponsesPending && !check->Failed) {
+                auto doNotKeep = std::make_unique<TVector<TLogoBlobID>>();
+                for (size_t i = 0; i < check->Ids.size(); ++i) {
+                    if (check->Observations[i] == 1) {
+                        doNotKeep->push_back(check->Ids[i]);
+                    } else if (check->Observations[i] == 3) {
+                        // Keeping the blob but completing the stage would let a stale source omit it in DATA too.
+                        Errors = true;
+                    }
+                }
+                if (!doNotKeep->empty()) {
+                    const ui64 tabletId = doNotKeep->front().TabletID();
+                    IssueQuery(true, std::make_unique<TEvBlobStorage::TEvCollectGarbage>(tabletId, Max<ui32>(), 0u, 0u,
+                        false, 0u, 0u, nullptr, doNotKeep.release(), TInstant::Max(), true, TWriteSource::SyncerMergeGC,
+                        false, true));
+                }
+            }
+        }
 
         if (PendingQueries.empty()) {
             --QueriesInFlight;

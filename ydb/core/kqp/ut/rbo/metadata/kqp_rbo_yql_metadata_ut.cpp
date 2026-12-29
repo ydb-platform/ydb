@@ -713,6 +713,40 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
     }
 
+    Y_UNIT_TEST(JoinStatisticsPreserveEquivalentKeyColumns) {
+        NTests::TIdTestContext f;
+        const auto part = f.Id(), supp = f.Id(), id = f.Id();
+        const auto linePart = f.Id(), lineSupp = f.Id();
+        const auto read = [&](TUnorderedIUs columns, TOrderedIUs<> key, double rows) {
+            auto input = f.Read(columns);
+            auto& metadata = input->Props.Metadata.emplace();
+            metadata.KeyColumns = std::move(key);
+            metadata.ColumnsCount = columns.Size();
+            auto& stats = input->Props.Statistics.emplace();
+            stats.ERows = rows;
+            stats.EBytes = rows * columns.Size() * 8;
+            return input;
+        };
+        auto partsupp = read({part, supp}, {part, supp}, 1000);
+        auto supplier = read({id}, {id}, 100);
+        auto lines = read({linePart, lineSupp}, {}, 5000);
+        auto joined = MakeIntrusive<TOpJoin>(partsupp, supplier, f.Pos, "Inner", TJoinIUs{{supp, id}});
+        joined->ComputeMetadata(f.RboCtx, f.Props);
+        joined->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT((joined->Props.Metadata->KeyColumns == TOrderedIUs<>{part, supp}));
+
+        // The parent can use either name for the supplier component of the key.
+        const auto estimate = [&](TInfoUnitId supplierKey) {
+            auto parent = MakeIntrusive<TOpJoin>(lines, joined, f.Pos, "Inner",
+                TJoinIUs{{linePart, part}, {lineSupp, supplierKey}});
+            parent->ComputeMetadata(f.RboCtx, f.Props);
+            parent->ComputeStatistics(f.RboCtx, f.Props);
+            UNIT_ASSERT(parent->Props.Metadata->Type == FilteredFactTable);
+            return parent->Props.Statistics->ERows;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(estimate(supp), estimate(id));
+    }
+
     Y_UNIT_TEST(JoinMetadataUsesBoundInputShuffle) {
         NTests::TIdTestContext f;
         const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
@@ -810,9 +844,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(!op->Props.Metadata->ShuffledByColumns);
     }
 
-    Y_UNIT_TEST(DistinctMetadataFollowsStageConnection) {
+    Y_UNIT_TEST_TWIN(DistinctMetadataFollowsStageConnection, ShuffleElimination) {
         NTests::TIdTestContext f;
-        f.Config->OptShuffleElimination = false;
+        // The assigned connection determines the layout even with elimination disabled.
+        f.Config->OptShuffleElimination = ShuffleElimination;
         const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
         auto read = f.Read({a, b});
         read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};

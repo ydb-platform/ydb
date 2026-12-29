@@ -808,7 +808,7 @@ Y_UNIT_TEST_SUITE(KqpSnapshotIsolation) {
             CREATE TABLE TestTable (
                 K1 Uint64 NOT NULL, K2 Uint64 NOT NULL, Tag Uint64 NOT NULL,
                 PRIMARY KEY (K1, K2)
-            );
+            ) WITH (PARTITION_AT_KEYS = ((2)));
         )");
         execute("INSERT INTO TestTable (K1, K2, Tag) VALUES (1u, 1u, 10u), (2u, 2u, 20u);");
 
@@ -841,11 +841,14 @@ Y_UNIT_TEST_SUITE(KqpSnapshotIsolation) {
             }, "[[2u;2u;30u]]");
     }
 
-    Y_UNIT_TEST_QUAD(SnapshotDeleteOnDuringIndexBackfill, StreamWrite, Unique) {
-        const auto addIndex = Unique
+    const char* AddIndexOnK2(bool unique) {
+        return unique
             ? "ALTER TABLE TestTable ADD INDEX idx GLOBAL UNIQUE ON (K2) COVER (Tag);"
             : "ALTER TABLE TestTable ADD INDEX idx GLOBAL SYNC ON (K2) COVER (Tag);";
-        CheckSnapshotIndexBackfill(StreamWrite, addIndex,
+    }
+
+    Y_UNIT_TEST_QUAD(SnapshotDeleteOnDuringIndexBackfill, StreamWrite, Unique) {
+        CheckSnapshotIndexBackfill(StreamWrite, AddIndexOnK2(Unique),
             [](const auto& execute, TQueryClient& client, TTestActorRuntime& runtime) {
                 const auto snapshot = execute("SELECT K1 FROM TestTable WHERE K1 = 3u AND K2 = 3u;",
                     TTxControl::BeginTx(TTxSettings::SnapshotRW()));
@@ -860,6 +863,43 @@ Y_UNIT_TEST_SUITE(KqpSnapshotIsolation) {
                 execute("DELETE FROM TestTable ON (K1, K2) VALUES (1u, 1u), (3u, 3u);",
                     TTxControl::Tx(*tx).CommitTx());
             }, "[[2u;2u;20u];[3u;3u;30u]]");
+    }
+
+    Y_UNIT_TEST_QUAD(SnapshotUpdateOnCoverDuringIndexBackfill, StreamWrite, Unique) {
+        CheckSnapshotIndexBackfill(StreamWrite, AddIndexOnK2(Unique),
+            [](const auto& execute, auto&, auto&) {
+                execute("UPDATE TestTable ON (K1, K2, Tag) VALUES (1u, 1u, 11u), (2u, 3u, 33u);",
+                    TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx());
+            }, "[[1u;1u;11u];[2u;2u;20u]]");
+    }
+
+    Y_UNIT_TEST_QUAD(SnapshotDeleteOnAcrossShardsDuringIndexBackfill, StreamWrite, Unique) {
+        CheckSnapshotIndexBackfill(StreamWrite, AddIndexOnK2(Unique),
+            [](const auto& execute, TQueryClient& client, TTestActorRuntime& runtime) {
+                TBlockEvents<TEvDataShard::TEvRead> reads(runtime, [](const auto& ev) {
+                    return ev->Get()->Record.GetLockMode() == NKikimrDataEvents::OPTIMISTIC_SNAPSHOT_ISOLATION;
+                });
+                auto remove = client.ExecuteQuery(
+                    "DELETE FROM TestTable ON (K1, K2) VALUES (1u, 3u), (2u, 4u);",
+                    TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx(), NoRetryExecuteQuerySettings());
+                runtime.WaitFor("both shard lookups", [&] {
+                    return reads.size() == 2 || remove.HasValue() || remove.HasException();
+                }, TDuration::Seconds(30));
+                UNIT_ASSERT_VALUES_EQUAL(reads.size(), 2u);
+                UNIT_ASSERT_UNEQUAL(reads.front()->GetRecipientRewrite(), reads.back()->GetRecipientRewrite());
+
+                // Let one shard report a miss, then insert both keys atomically before the other shard reads.
+                TBlockEvents<TEvDataShard::TEvReadResult> replies(runtime, [reader = reads.front()->Sender](const auto& ev) {
+                    return ev->GetRecipientRewrite() == reader;
+                });
+                reads.Stop().Unblock(1);
+                runtime.WaitFor("first shard lookup result", [&] { return !replies.empty(); }, TDuration::Seconds(30));
+                UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetRowCount(), 0u);
+                replies.Stop().Unblock();
+                execute("INSERT INTO TestTable (K1, K2, Tag) VALUES (1u, 3u, 30u), (2u, 4u, 40u);");
+                reads.Unblock();
+                AssertSuccessResult(runtime.WaitFuture(remove));
+            }, "[[1u;1u;10u];[1u;3u;30u];[2u;2u;20u];[2u;4u;40u]]");
     }
 
     class TUpdateOrDeleteOnSnapshotCheck : public TTableDataModificationTester {

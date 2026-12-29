@@ -2156,10 +2156,11 @@ private:
 
             YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
 
-            // DELETE ON forwards only primary keys. Filter missing base rows
-            // before writing erase markers to an index under construction.
-            if (mode == "delete" && columnsSet.size() == mainKeyColumnsSet.size()
-                && indexDescription.State == TIndexDescription::EIndexState::WriteOnly) {
+            // A WriteOnly index may still lack rows that exist in the base table.
+            // Check the base row to skip missing keys in DELETE ON and UPDATE ON
+            // and to upsert covered columns before their index row is backfilled.
+            if (indexDescription.State == TIndexDescription::EIndexState::WriteOnly
+                && (mode == "update" || (mode == "delete" && columnsSet.size() == mainKeyColumnsSet.size()))) {
                 return true;
             }
 

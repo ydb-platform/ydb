@@ -416,6 +416,34 @@ class TestPqRowDispatcher(TestYdsBase):
         assert_row_dispatcher_predicate(io, query_id, 'second_key')
         io.stop(query_id)
 
+    @pytest.mark.parametrize('ydb_cluster', [{'enable_shared_reading_structured_json_parsing': True}], indirect=True)
+    def test_nested_container_round_trip(self, ydb_topics):
+        io = ydb_topics("test_nested_container_round_trip", shared=True)
+        create_input_consumer(io)
+        sql = CONSUMER_PRAGMA + f'''
+            INSERT INTO {io.output}
+            SELECT ToBytes(Unwrap(Json::SerializeJson(Yson::From(data))))
+            FROM {io.input} WITH (
+                FORMAT = json_each_row,
+                SCHEMA = (data List<Struct<id:Int32, tags:Dict<Utf8, List<Int32>?>>> NOT NULL)
+            );
+        '''
+        query_id = io.start(sql)
+        io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
+
+        payloads = [
+            [
+                {"id": 1, "tags": {"ключ": [3, -1, 3], "empty": [], "missing": None}},
+                {"id": 2, "tags": {}},
+            ],
+            [],
+            [{"id": 3, "tags": {"ключ": None, "missing": [0, 7]}}],
+        ]
+        io.write([json.dumps({"data": payload}) for payload in payloads])
+        rows = io.read(len(payloads), topic_path=io.output_topic)
+        assert [json.loads(row) for row in rows] == payloads
+        io.stop(query_id)
+
     def test_nested_types_without_predicate(self, ydb_topics):
         io = ydb_topics('test_nested_types_without_predicate', shared=True)
         create_input_consumer(io)

@@ -351,8 +351,10 @@ public:
         for (int i = 0; i < 300 && Generation(tabletId) <= generation; ++i) {
             Sleep(TDuration::MilliSeconds(100));
         }
-        UNIT_ASSERT_GT(Generation(tabletId), generation);
+        const auto newGeneration = Generation(tabletId);
+        UNIT_ASSERT_GT(newGeneration, generation);
         InvalidateTabletResolverCache(runtime, tabletId);
+        Destination.WaitTabletActive(tabletId, newGeneration);
     }
 
     ui64 DestinationSchemeShard() {

@@ -1,0 +1,54 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKikimrReplicationSchemeEvents;
+
+enum EEntityKind {
+    ENTITY_KIND_UNSPECIFIED = 0;
+    ENTITY_KIND_DATABASE = 1;
+    ENTITY_KIND_DIRECTORY = 2;
+    ENTITY_KIND_TABLE = 3;
+    ENTITY_KIND_TOPIC = 4;
+    ENTITY_KIND_RESOURCE_POOL = 5;
+    ENTITY_KIND_RESOURCE_POOL_CLASSIFIER = 6;
+    ENTITY_KIND_VIEW = 7;
+    ENTITY_KIND_SECRET = 8;
+    ENTITY_KIND_EXTERNAL_DATA_SOURCE = 9;
+    ENTITY_KIND_EXTERNAL_TABLE = 10;
+    ENTITY_KIND_SEQUENCE = 11;
+    ENTITY_KIND_STREAMING_QUERY = 12;
+    ENTITY_KIND_LOGIN = 13;
+}
+
+message TEntityRef {
+    EEntityKind Kind = 1;
+    string Path = 2;
+    uint64 PathOwnerId = 3;
+    uint64 LocalPathId = 4;
+}
+
+message TEventVersion {
+    uint64 TxId = 1;
+    uint64 PlanStep = 2;
+    uint64 ObjectVersion = 3;
+}
+
+message TResyncStarted {
+    uint64 ResyncId = 1;
+}
+
+message TResyncFinished {
+    uint64 ResyncId = 1;
+}
+
+message TEvent {
+    uint64 EventId = 1;
+    TEntityRef Entity = 2;
+    uint64 CreatedTsUs = 3;
+    TEventVersion CreatedVersion = 4;
+
+    oneof Payload {
+        TResyncStarted ResyncStarted = 100;
+        TResyncFinished ResyncFinished = 101;
+    }
+}

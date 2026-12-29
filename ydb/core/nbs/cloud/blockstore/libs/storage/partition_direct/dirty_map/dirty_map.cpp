@@ -17,12 +17,12 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 namespace {
 template <typename T>
-TVector<ui64> DoMakeLsnVector(std::span<const T> segments)
+TVector<TPBufferKey> DoMakePBufferKeys(std::span<const T> segments)
 {
-    TVector<ui64> result;
+    TVector<TPBufferKey> result;
     result.reserve(segments.size());
     for (const auto& segment: segments) {
-        result.push_back(segment.Lsn);
+        result.push_back(segment.PBufferKey);
     }
     return result;
 }
@@ -33,12 +33,12 @@ TVector<ui64> DoMakeLsnVector(std::span<const T> segments)
 
 TReadRangeHint::TReadRangeHint(
     THostMask hostMask,
-    ui64 lsn,
+    TPBufferKey pBufferKey,
     TBlockRange64 requestRelativeRange,
     TBlockRange64 vchunkRange,
     TRangeLock&& lock)
     : HostMask(hostMask)
-    , Lsn(lsn)
+    , PBufferKey(pBufferKey)
     , RequestRelativeRange(requestRelativeRange)
     , VChunkRange(vchunkRange)
     , Lock(std::move(lock))
@@ -51,7 +51,7 @@ TReadRangeHint& TReadRangeHint::operator=(
 TString TReadRangeHint::DebugPrint() const
 {
     return TStringBuilder()
-           << Lsn << "{" << HostMask.Print() << VChunkRange.Print()
+           << PBufferKey.Lsn << "{" << HostMask.Print() << VChunkRange.Print()
            << RequestRelativeRange.Print() << "};";
 }
 
@@ -72,13 +72,13 @@ TString TReadHint::DebugPrint() const
 ////////////////////////////////////////////////////////////////////////////////
 
 // static
-TVector<ui64> TPBufferSegment::MakeLsnVector(
+TVector<TPBufferKey> TPBufferSegment::MakePBufferKeys(
     std::span<const TPBufferSegment> segments)
 {
-    TVector<ui64> result;
+    TVector<TPBufferKey> result;
     result.reserve(segments.size());
     for (const auto& segment: segments) {
-        result.push_back(segment.Lsn);
+        result.push_back(segment.PBufferKey);
     }
     return result;
 }
@@ -86,9 +86,9 @@ TVector<ui64> TPBufferSegment::MakeLsnVector(
 TString TPBufferSegment::DebugPrint(bool brief) const
 {
     if (brief) {
-        return ToString(Lsn);
+        return ToString(PBufferKey.Lsn);
     }
-    return TStringBuilder() << Lsn << Range.Print();
+    return TStringBuilder() << PBufferKey.Lsn << Range.Print();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -112,13 +112,13 @@ TString TFlushHint::DebugPrint(bool brief) const
 void TFlushHints::AddHint(
     THostIndex source,
     THostIndex destination,
-    ui64 lsn,
+    TPBufferKey pBufferKey,
     TBlockRange64 range)
 {
     Hints[THostRoute{
               .SourceHostIndex = source,
               .DestinationHostIndex = destination}]
-        .Segments.emplace_back(lsn, range);
+        .Segments.emplace_back(pBufferKey, range);
 }
 
 bool TFlushHints::Empty() const
@@ -150,9 +150,9 @@ TString TFlushHints::DebugPrint() const
 TString TEraseSegment::DebugPrint(bool brief) const
 {
     if (brief) {
-        return ToString(Lsn);
+        return ToString(PBufferKey.Lsn);
     }
-    return TStringBuilder() << Generation << ":" << Lsn;
+    return PBufferKey.Print();
 }
 
 TString TEraseHint::DebugPrint(bool brief) const
@@ -169,11 +169,9 @@ TString TEraseHint::DebugPrint(bool brief) const
     return builder;
 }
 
-void TEraseHints::AddHint(THostIndex host, ui64 lsn)
+void TEraseHints::AddHint(THostIndex host, TPBufferKey pBufferKey)
 {
-    Hints[host].Segments.emplace_back(
-        0,   // TODO(drbasic)
-        lsn);
+    Hints[host].Segments.emplace_back(pBufferKey);
 }
 
 bool TEraseHints::Empty() const
@@ -323,7 +321,7 @@ void TBlocksDirtyMap::UpdateConfig(const TVChunkConfig& vChunkConfig)
         DDiskStates[indx].SwitchOffline();
     }
 
-    TVector<ui64> erased;
+    TVector<TPBufferKey> erased;
     Inflight.Enumerate(
         [&](TInflightMap::TFindItem& item)
         {
@@ -336,10 +334,10 @@ void TBlocksDirtyMap::UpdateConfig(const TVChunkConfig& vChunkConfig)
             return TInflightMap::EEnumerateContinuation::Continue;
         });
 
-    for (auto lsn: erased) {
-        Inflight.RemoveRange(lsn);
-        ReadyToErase.erase(lsn);
-        ReadyToFlush.erase(lsn);
+    for (auto pBufferKey: erased) {
+        Inflight.RemoveRange(pBufferKey);
+        ReadyToErase.erase(pBufferKey);
+        ReadyToFlush.erase(pBufferKey);
     }
 }
 
@@ -365,22 +363,22 @@ TBlocksDirtyMap::~TBlocksDirtyMap()
 }
 
 void TBlocksDirtyMap::RestorePBuffer(
-    ui64 lsn,
+    TPBufferKey pBufferKey,
     TBlockRange64 range,
     THostIndex host)
 {
     Y_ABORT_UNLESS(host < PBufferCounters.size());
 
-    if (auto item = Inflight.GetValue(lsn)) {
+    if (auto item = Inflight.GetValue(pBufferKey)) {
         Y_ABORT_UNLESS(item->Range == range);
 
         auto& inflight = item->Value;
         inflight.RestorePBuffer(host);
     } else {
         Inflight.AddRange(
-            lsn,
+            pBufferKey,
             range,
-            TInflightInfo(this, lsn, range.Size() * BlockSize, host));
+            TInflightInfo(this, pBufferKey, range.Size() * BlockSize, host));
     }
 }
 
@@ -390,7 +388,7 @@ TReadHint TBlocksDirtyMap::MakeReadHint(TBlockRange64 range)
 {
     TReadHint result;
     if (!Inflight.HasOverlaps(range)) {   // read from ddisk
-        result.RangeHints.push_back(MakeReadRangeHint({}, 0, range, 0));
+        result.RangeHints.push_back(MakeReadRangeHint({}, {}, range, 0));
         return result;
     }
 
@@ -423,24 +421,24 @@ TReadHint TBlocksDirtyMap::MakeReadHint(TBlockRange64 range)
 
     ui64 offsetBlocks{};
     for (auto& nonOverlappingRange: nonOverlappingRanges) {
-        auto lsn = nonOverlappingRange.Key;
+        auto pBufferKey = nonOverlappingRange.Key;
 
-        if (lsn == 0) {
+        if (pBufferKey.Lsn == 0) {
             auto hint = MakeReadRangeHint(
                 {},
-                0,
+                {},
                 nonOverlappingRange.Range,
                 offsetBlocks);
             result.RangeHints.push_back(std::move(hint));
         } else {
-            auto item = Inflight.GetValue(lsn);
+            auto item = Inflight.GetValue(pBufferKey);
             Y_ABORT_UNLESS(item);
             const auto readMask = item->Value.ReadMask();
             Y_DEBUG_ABORT_UNLESS(!readMask.Empty());
 
             auto hint = MakeReadRangeHint(
                 readMask.Mask,
-                lsn,
+                pBufferKey,
                 nonOverlappingRange.Range,
                 offsetBlocks);
             result.RangeHints.push_back(std::move(hint));
@@ -450,6 +448,36 @@ TReadHint TBlocksDirtyMap::MakeReadHint(TBlockRange64 range)
     }
 
     return result;
+}
+
+bool TBlocksDirtyMap::HasOlderOverlap(
+    TPBufferKey key,
+    TBlockRange64 range,
+    IReadyQueue::EQueueType queue)
+{
+    bool found = false;
+    Inflight.EnumerateOverlapping(
+        range,
+        [&](TInflightMap::TFindItem& overlap)
+        {
+            using EState = TInflightInfo::EState;
+            const auto state = overlap.Value.GetState();
+            // A flushed record can still be replayed on restart until its
+            // erase is confirmed. Keep the newer copy durable until then.
+            const bool awaitingErase = state == EState::PBufferFlushed ||
+                                       state == EState::PBufferErasing;
+            if (overlap.Key < key &&
+                (state == EState::PBufferPendingWrite ||
+                 state == EState::PBufferWritten ||
+                 state == EState::PBufferFlushing ||
+                 (queue == IReadyQueue::EQueueType::Erase && awaitingErase)))
+            {
+                found = true;
+                return TInflightMap::EEnumerateContinuation::Stop;
+            }
+            return TInflightMap::EEnumerateContinuation::Continue;
+        });
+    return found;
 }
 
 TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
@@ -466,17 +494,22 @@ TFlushHints TBlocksDirtyMap::MakeFlushHint(size_t batchSize)
         return result;
     }
 
-    TSet<ui64> readyToFlush;
+    TSet<TPBufferKey> readyToFlush;
     readyToFlush.swap(ReadyToFlush);
 
-    for (ui64 lsn: readyToFlush) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: readyToFlush) {
+        auto item = Inflight.GetValue(pBufferKey);
         Y_ABORT_UNLESS(item);
         auto& val = item->Value;
 
-        if (InflightDDiskReads.HasOverlaps(item->Range)) {
-            // Can't flush to DDisk during reading from overlapped range.
-            ReadyToFlush.insert(lsn);
+        // A late sync of an older generation must never overwrite newer data.
+        if (InflightDDiskReads.HasOverlaps(item->Range) ||
+            HasOlderOverlap(
+                pBufferKey,
+                item->Range,
+                IReadyQueue::EQueueType::Flush))
+        {
+            ReadyToFlush.insert(pBufferKey);
             continue;
         }
 
@@ -504,12 +537,21 @@ TEraseHints TBlocksDirtyMap::MakeEraseHint(size_t batchSize)
         return result;
     }
 
-    TSet<ui64> readyToErase;
+    TSet<TPBufferKey> readyToErase;
     readyToErase.swap(ReadyToErase);
 
-    for (ui64 lsn: readyToErase) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: readyToErase) {
+        auto item = Inflight.GetValue(pBufferKey);
         Y_ABORT_UNLESS(item);
+
+        if (HasOlderOverlap(
+                pBufferKey,
+                item->Range,
+                IReadyQueue::EQueueType::Erase))
+        {
+            ReadyToErase.insert(pBufferKey);
+            continue;
+        }
 
         auto& val = item->Value;
 
@@ -542,36 +584,38 @@ TEraseHints TBlocksDirtyMap::MakeEraseBelatedHint()
     for (const auto& item: readyToEraseBelated) {
         auto hostMask = item.Hosts;
         for (auto host: hostMask) {
-            result.AddHint(host, item.Lsn);
+            result.AddHint(host, item.PBufferKey);
         }
     }
 
     return result;
 }
 
-void TBlocksDirtyMap::RegisterInflightWrite(ui64 lsn, TBlockRange64 range)
+void TBlocksDirtyMap::RegisterInflightWrite(
+    TPBufferKey pBufferKey,
+    TBlockRange64 range)
 {
     const bool inserted = Inflight.AddRange(
-        lsn,
+        pBufferKey,
         range,
-        TInflightInfo(this, lsn, range.Size() * BlockSize));
+        TInflightInfo(this, pBufferKey, range.Size() * BlockSize));
     Y_ABORT_UNLESS(inserted);
 }
 
 void TBlocksDirtyMap::WriteFinished(
-    ui64 lsn,
+    TPBufferKey pBufferKey,
     TBlockRange64 range,
     THostMask requested,
     THostMask confirmed)
 {
     // Every write is pre-registered as pending at generation time (see
     // RegisterInflightWrite), so the entry always exists here.
-    auto item = Inflight.GetValue(lsn);
+    auto item = Inflight.GetValue(pBufferKey);
     Y_ABORT_UNLESS(item);
     Y_ABORT_UNLESS(item->Range == range);
 
     if (confirmed.Count() < QuorumDirectBlockGroupHostCount) {
-        const bool removed = Inflight.RemoveRange(lsn);
+        const bool removed = Inflight.RemoveRange(pBufferKey);
         Y_ABORT_UNLESS(removed);
         return;
     }
@@ -581,17 +625,17 @@ void TBlocksDirtyMap::WriteFinished(
 
 void TBlocksDirtyMap::FlushFinished(
     THostRoute route,
-    const TVector<ui64>& flushOk,
-    const TVector<ui64>& flushFailed)
+    const TVector<TPBufferKey>& flushOk,
+    const TVector<TPBufferKey>& flushFailed)
 {
-    if (DisabledHosts.Get(route.DestinationHostIndex)) {
-        // No processing is required, all inflight operations have been updated
-        // when transition to disabled state occurs.
+    if (!DesiredDDisks.Get(route.DestinationHostIndex)) {
+        // Evacuation drops the destination from the flush masks. A temporary
+        // outage keeps it there, so the outstanding reply still matters.
         return;
     }
 
-    for (ui64 lsn: flushOk) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: flushOk) {
+        auto item = Inflight.GetValue(pBufferKey);
         if (!item) {
             // The item was deleted when the host was disabled.
             continue;
@@ -601,8 +645,8 @@ void TBlocksDirtyMap::FlushFinished(
         inflight.ConfirmFlush(route.DestinationHostIndex);
     }
 
-    for (ui64 lsn: flushFailed) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: flushFailed) {
+        auto item = Inflight.GetValue(pBufferKey);
         if (!item) {
             // The item was deleted when the host was disabled.
             continue;
@@ -615,11 +659,11 @@ void TBlocksDirtyMap::FlushFinished(
 
 void TBlocksDirtyMap::EraseFinished(
     THostIndex host,
-    const TVector<ui64>& eraseOk,
-    const TVector<ui64>& eraseFailed)
+    const TVector<TPBufferKey>& eraseOk,
+    const TVector<TPBufferKey>& eraseFailed)
 {
-    for (ui64 lsn: eraseOk) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: eraseOk) {
+        auto item = Inflight.GetValue(pBufferKey);
         if (!item) {
             // The item was deleted when the host was disabled.
             continue;
@@ -632,8 +676,8 @@ void TBlocksDirtyMap::EraseFinished(
         }
     }
 
-    for (ui64 lsn: eraseFailed) {
-        auto item = Inflight.GetValue(lsn);
+    for (TPBufferKey pBufferKey: eraseFailed) {
+        auto item = Inflight.GetValue(pBufferKey);
         if (!item) {
             // The item was deleted when the host was disabled.
             continue;
@@ -646,9 +690,9 @@ void TBlocksDirtyMap::EraseFinished(
 
 void TBlocksDirtyMap::UpdateBelatedEraseQueue(
     THostMask completedWrites,
-    ui64 lsn)
+    TPBufferKey pBufferKey)
 {
-    const auto item = Inflight.GetValue(lsn);
+    const auto item = Inflight.GetValue(pBufferKey);
     const bool unknownLsn = item == std::nullopt;
     const bool erasingInProgress =
         item &&
@@ -656,8 +700,9 @@ void TBlocksDirtyMap::UpdateBelatedEraseQueue(
          item->Value.GetState() == TInflightInfo::EState::PBufferErased);
 
     if (unknownLsn || erasingInProgress) {
-        ReadyToEraseBelated.emplace(
-            TInfoEraseBelated{.Lsn = lsn, .Hosts = completedWrites});
+        ReadyToEraseBelated.emplace(TInfoEraseBelated{
+            .PBufferKey = pBufferKey,
+            .Hosts = completedWrites});
     }
 }
 
@@ -711,7 +756,7 @@ ui64 TBlocksDirtyMap::GetMinFlushPendingLsn() const
         return 0;
     }
     // TSet is ordered, so the first element is the minimum. O(1) access.
-    return *ReadyToFlush.begin();
+    return ReadyToFlush.begin()->Lsn;
 }
 
 ui64 TBlocksDirtyMap::GetMinErasePendingLsn() const
@@ -720,10 +765,10 @@ ui64 TBlocksDirtyMap::GetMinErasePendingLsn() const
         return 0;
     }
     // TSet is ordered, so the first element is the minimum. O(1) access.
-    return *ReadyToErase.begin();
+    return ReadyToErase.begin()->Lsn;
 }
 
-std::optional<ui64> TBlocksDirtyMap::GetSafeBarrierForErase() const
+std::optional<TPBufferKey> TBlocksDirtyMap::GetSafeBarrierForErase() const
 {
     return Inflight.GetMinKey();
 }
@@ -735,16 +780,16 @@ const TPBufferCounters& TBlocksDirtyMap::GetPBufferCounters(
     return PBufferCounters[host];
 }
 
-void TBlocksDirtyMap::LockPBuffer(ui64 lsn)
+void TBlocksDirtyMap::LockPBuffer(TPBufferKey pBufferKey)
 {
-    auto item = Inflight.GetValue(lsn);
+    auto item = Inflight.GetValue(pBufferKey);
     Y_ABORT_UNLESS(item.has_value());
     item->Value.LockPBuffer();
 }
 
-void TBlocksDirtyMap::UnlockPBuffer(ui64 lsn)
+void TBlocksDirtyMap::UnlockPBuffer(TPBufferKey pBufferKey)
 {
-    auto item = Inflight.GetValue(lsn);
+    auto item = Inflight.GetValue(pBufferKey);
     Y_ABORT_UNLESS(item.has_value());
     item->Value.UnlockPBuffer();
 }
@@ -778,38 +823,38 @@ void TBlocksDirtyMap::UnLockDDiskRange(TLockRangeHandle handle)
     InflightDDiskReads.RemoveRange(handle);
 }
 
-void TBlocksDirtyMap::Register(ui64 lsn, EQueueType queueType)
+void TBlocksDirtyMap::Register(TPBufferKey pBufferKey, EQueueType queueType)
 {
     switch (queueType) {
         case IReadyQueue::EQueueType::Clone: {
-            ReadyToClone.insert(lsn);
+            ReadyToClone.insert(pBufferKey);
 
-            ReadyToFlush.erase(lsn);
-            ReadyToErase.erase(lsn);
+            ReadyToFlush.erase(pBufferKey);
+            ReadyToErase.erase(pBufferKey);
             break;
         }
         case IReadyQueue::EQueueType::Flush: {
-            ReadyToFlush.insert(lsn);
+            ReadyToFlush.insert(pBufferKey);
 
-            ReadyToClone.erase(lsn);
-            ReadyToErase.erase(lsn);
+            ReadyToClone.erase(pBufferKey);
+            ReadyToErase.erase(pBufferKey);
             break;
         }
         case IReadyQueue::EQueueType::Erase: {
-            ReadyToErase.insert(lsn);
+            ReadyToErase.insert(pBufferKey);
 
-            ReadyToClone.erase(lsn);
-            ReadyToFlush.erase(lsn);
+            ReadyToClone.erase(pBufferKey);
+            ReadyToFlush.erase(pBufferKey);
             break;
         }
     }
 }
 
-void TBlocksDirtyMap::UnRegister(ui64 lsn)
+void TBlocksDirtyMap::UnRegister(TPBufferKey pBufferKey)
 {
-    ReadyToErase.erase(lsn);
-    ReadyToClone.erase(lsn);
-    ReadyToFlush.erase(lsn);
+    ReadyToErase.erase(pBufferKey);
+    ReadyToClone.erase(pBufferKey);
+    ReadyToFlush.erase(pBufferKey);
 }
 
 void TBlocksDirtyMap::DataToPBufferAdded(
@@ -881,7 +926,7 @@ TString TBlocksDirtyMap::DebugPrintPBuffers()
     Inflight.Enumerate(
         [&](TInflightMap::TFindItem& item)
         {
-            result << "  " << item.Key << item.Range.Print()
+            result << "  " << item.Key.Print() << item.Range.Print()
                    << item.Value.DebugPrint(now) << "\n";
             return TInflightMap::EEnumerateContinuation::Continue;
         });
@@ -934,8 +979,8 @@ TString TBlocksDirtyMap::DebugPrintDDiskState() const
 TString TBlocksDirtyMap::DebugPrintReadyToClone() const
 {
     TStringBuilder result;
-    for (auto lsn: ReadyToClone) {
-        result << ToString(lsn) << ";";
+    for (auto pBufferKey: ReadyToClone) {
+        result << pBufferKey.Print() << ";";
     }
     return result;
 }
@@ -943,8 +988,8 @@ TString TBlocksDirtyMap::DebugPrintReadyToClone() const
 TString TBlocksDirtyMap::DebugPrintReadyToFlush() const
 {
     TStringBuilder result;
-    for (auto lsn: ReadyToFlush) {
-        result << ToString(lsn) << ";";
+    for (auto pBufferKey: ReadyToFlush) {
+        result << pBufferKey.Print() << ";";
     }
     return result;
 }
@@ -952,8 +997,8 @@ TString TBlocksDirtyMap::DebugPrintReadyToFlush() const
 TString TBlocksDirtyMap::DebugPrintReadyToErase() const
 {
     TStringBuilder result;
-    for (auto lsn: ReadyToErase) {
-        result << ToString(lsn) << ";";
+    for (auto pBufferKey: ReadyToErase) {
+        result << pBufferKey.Print() << ";";
     }
     return result;
 }
@@ -973,13 +1018,13 @@ THostMask TBlocksDirtyMap::FilterLocations(
 
 TReadRangeHint TBlocksDirtyMap::MakeReadRangeHint(
     THostMask mask,
-    ui64 lsn,
+    TPBufferKey pBufferKey,
     TBlockRange64 range,
     ui64 offsetBlocks)
 {
     if (mask.Empty()) {
         mask = FilterLocations(DesiredDDisks, range);
-    } else if (lsn == 0) {
+    } else if (pBufferKey.Lsn == 0) {
         mask = mask.LogicalAnd(DesiredDDisks);
         mask = FilterLocations(mask, range);
     }
@@ -994,10 +1039,11 @@ TReadRangeHint TBlocksDirtyMap::MakeReadRangeHint(
 
     return TReadRangeHint(
         mask,
-        lsn,
+        pBufferKey,
         TBlockRange64::WithLength(offsetBlocks, range.Size()),
         range,
-        lsn == 0 ? TRangeLock(this, range, mask) : TRangeLock(this, lsn));
+        pBufferKey.Lsn == 0 ? TRangeLock(this, range, mask)
+                            : TRangeLock(this, pBufferKey));
 }
 
 bool TBlocksDirtyMap::TInfoEraseBelated::operator<(
@@ -1005,7 +1051,7 @@ bool TBlocksDirtyMap::TInfoEraseBelated::operator<(
 {
     auto makeTuple = [](const TInfoEraseBelated& info)
     {
-        return std::tie(info.Lsn, info.Hosts);
+        return std::tie(info.PBufferKey, info.Hosts);
     };
 
     return makeTuple(*this) < makeTuple(other);
@@ -1013,14 +1059,14 @@ bool TBlocksDirtyMap::TInfoEraseBelated::operator<(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TVector<ui64> MakeLsnVector(std::span<const TPBufferSegment> segments)
+TVector<TPBufferKey> MakePBufferKeys(std::span<const TPBufferSegment> segments)
 {
-    return DoMakeLsnVector<TPBufferSegment>(segments);
+    return DoMakePBufferKeys<TPBufferSegment>(segments);
 }
 
-TVector<ui64> MakeLsnVector(std::span<const TEraseSegment> segments)
+TVector<TPBufferKey> MakePBufferKeys(std::span<const TEraseSegment> segments)
 {
-    return DoMakeLsnVector<TEraseSegment>(segments);
+    return DoMakePBufferKeys<TEraseSegment>(segments);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

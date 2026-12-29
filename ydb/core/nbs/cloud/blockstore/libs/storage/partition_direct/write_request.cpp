@@ -11,6 +11,8 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/string/cast.h>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 namespace {
@@ -36,7 +38,7 @@ TWriteRequestExecutor::TWriteRequestExecutor(
     , LogTitle(logTitle.GetChildWithTags(
           GetCycleCount(),
           {{"t", ToString(WriteMode)},
-           {"lsn", ToString(bundle->GetLsn())},
+           {"pBufferKey", bundle->GetPBufferKey().Print()},
            {"r", bundle->GetRange().Print()},
            {"rv", bundle->GetVChunkRange().Print()}}))
     , VChunkConfig(vChunkConfig)
@@ -120,7 +122,7 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
         VChunkConfig.GetVChunkIndex(),
         coordinator,
         hosts,
-        Bundle->GetLsn(),
+        Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         IndirectWriteReplyTimeout,
         Bundle->GetSgList(),
@@ -288,7 +290,7 @@ void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
     auto future = DirectBlockGroup->WriteBlocksToPBuffer(
         VChunkConfig.GetVChunkIndex(),
         host,
-        Bundle->GetLsn(),
+        Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         Bundle->GetSgList(),
         span ? span->GetTraceId() : NWilson::TTraceId());

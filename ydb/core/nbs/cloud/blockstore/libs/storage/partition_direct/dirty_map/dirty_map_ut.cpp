@@ -1,5 +1,7 @@
 #include "dirty_map.h"
 
+#include "pbuffer_key_test_helpers.h"
+
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_roles.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
@@ -335,9 +337,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -384,16 +388,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(124, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(124),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            124,
+            MakeKey(124),
             TBlockRange64::WithLength(10, 10),
             MakeHostMask(true, true, false, true, false),
             MakeHostMask(true, true, false, true, false));
@@ -461,9 +469,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Flush commands should be generated after completing the required
         // number of write operations.
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -474,9 +484,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         flushHint = dirtyMap.MakeFlushHint(2);
         UNIT_ASSERT_EQUAL(true, flushHint.Empty());
 
-        dirtyMap.RegisterInflightWrite(124, TBlockRange64::WithLength(20, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(124),
+            TBlockRange64::WithLength(20, 10));
         dirtyMap.WriteFinished(
-            124,
+            MakeKey(124),
             TBlockRange64::WithLength(20, 10),
             requested,
             confirmed);
@@ -503,16 +515,16 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // After getting flushing errors, we should get flush hints again
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 0, .DestinationHostIndex = 0},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 1},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 2, .DestinationHostIndex = 2},
             {},
-            {123, 124});
+            {MakeKey(123), MakeKey(124)});
 
         flushHint = dirtyMap.MakeFlushHint(2);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
@@ -523,16 +535,16 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Complete flushing to third ddisk
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 2, .DestinationHostIndex = 2},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
 
         // Erase hints should be generated after completing the required
         // number of write operations.
         eraseHints = dirtyMap.MakeEraseHint(2);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0:0:123,0:124;"
-            "H1:0:123,0:124;"
-            "H2:0:123,0:124;",
+            "H0:1:123,1:124;"
+            "H1:1:123,1:124;"
+            "H2:1:123,1:124;",
             eraseHints.DebugPrint());
 
         // After getting erase hints, we should not get it once again
@@ -542,18 +554,18 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         }
 
         // After getting erasing errors, we should get erase hints again
-        dirtyMap.EraseFinished(THostIndex{0}, {123, 124}, {});
-        dirtyMap.EraseFinished(THostIndex{1}, {123, 124}, {});
-        dirtyMap.EraseFinished(THostIndex{2}, {}, {123, 124});
+        dirtyMap.EraseFinished(THostIndex{0}, {MakeKey(123), MakeKey(124)}, {});
+        dirtyMap.EraseFinished(THostIndex{1}, {MakeKey(123), MakeKey(124)}, {});
+        dirtyMap.EraseFinished(THostIndex{2}, {}, {MakeKey(123), MakeKey(124)});
 
         eraseHints = dirtyMap.MakeEraseHint(2);
-        UNIT_ASSERT_VALUES_EQUAL("H2:0:123,0:124;", eraseHints.DebugPrint());
+        UNIT_ASSERT_VALUES_EQUAL("H2:1:123,1:124;", eraseHints.DebugPrint());
 
         // Should still have two inflight items
         UNIT_ASSERT_VALUES_EQUAL(2, dirtyMap.GetInflightCount());
 
         // Complete erasing from third pbuffer
-        dirtyMap.EraseFinished(THostIndex{2}, {123, 124}, {});
+        dirtyMap.EraseFinished(THostIndex{2}, {MakeKey(123), MakeKey(124)}, {});
         eraseHints = dirtyMap.MakeEraseHint(2);
         UNIT_ASSERT_EQUAL(true, eraseHints.Empty());
 
@@ -588,53 +600,53 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // A write counts towards the barrier from the moment it is registered
         // (pending), before any PBuffer acknowledges it.
-        dirtyMap.RegisterInflightWrite(123, range1);
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.RegisterInflightWrite(MakeKey(123), range1);
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // The barrier tracks the minimum inflight lsn.
-        dirtyMap.RegisterInflightWrite(124, range2);
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.RegisterInflightWrite(MakeKey(124), range2);
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // The lsn stays inflight through the written and flushed states, so the
         // barrier does not advance past a not-yet-erased write.
-        dirtyMap.WriteFinished(123, range1, requested, confirmed);
-        dirtyMap.WriteFinished(124, range2, requested, confirmed);
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.WriteFinished(MakeKey(123), range1, requested, confirmed);
+        dirtyMap.WriteFinished(MakeKey(124), range2, requested, confirmed);
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         auto flushHint = dirtyMap.MakeFlushHint(2);
         UNIT_ASSERT(!flushHint.Empty());
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 0, .DestinationHostIndex = 0},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 1},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 2, .DestinationHostIndex = 2},
-            {123, 124},
+            {MakeKey(123), MakeKey(124)},
             {});
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Erasing lsn 123 from only a sub-quorum of hosts keeps it inflight, so
         // the barrier is still held at 123.
         auto eraseHint = dirtyMap.MakeEraseHint(2);
         UNIT_ASSERT(!eraseHint.Empty());
-        dirtyMap.EraseFinished(THostIndex{0}, {123}, {});
-        dirtyMap.EraseFinished(THostIndex{1}, {123}, {});
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.EraseFinished(THostIndex{0}, {MakeKey(123)}, {});
+        dirtyMap.EraseFinished(THostIndex{1}, {MakeKey(123)}, {});
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Once 123 is erased everywhere it leaves the inflight map and the
         // barrier advances to 124.
-        dirtyMap.EraseFinished(THostIndex{2}, {123}, {});
-        UNIT_ASSERT_VALUES_EQUAL(124, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.EraseFinished(THostIndex{2}, {MakeKey(123)}, {});
+        UNIT_ASSERT_VALUES_EQUAL(124, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Erasing 124 everywhere drains the map -> no barrier.
-        dirtyMap.EraseFinished(THostIndex{0}, {124}, {});
-        dirtyMap.EraseFinished(THostIndex{1}, {124}, {});
-        dirtyMap.EraseFinished(THostIndex{2}, {124}, {});
+        dirtyMap.EraseFinished(THostIndex{0}, {MakeKey(124)}, {});
+        dirtyMap.EraseFinished(THostIndex{1}, {MakeKey(124)}, {});
+        dirtyMap.EraseFinished(THostIndex{2}, {MakeKey(124)}, {});
         UNIT_ASSERT(!dirtyMap.GetSafeBarrierForErase().has_value());
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap.GetInflightCount());
     }
@@ -650,13 +662,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const auto range = TBlockRange64::WithLength(10, 10);
 
         // A registered (pending) write holds the barrier.
-        dirtyMap.RegisterInflightWrite(123, range);
-        UNIT_ASSERT_VALUES_EQUAL(123, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.RegisterInflightWrite(MakeKey(123), range);
+        UNIT_ASSERT_VALUES_EQUAL(123, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // A write that fails to reach a quorum of PBuffers drops its pending
         // entry and stops holding the barrier.
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             range,
             MakePrimaryHosts(),
             MakeHostMask(true, true, false, false, false));   // 2 < quorum 3
@@ -689,9 +701,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeHostMask(false, true, true, true, false);
         const THostMask confirmed = requested;
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -706,20 +720,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Finish flushes
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Erase hints
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H1:0:123;"
-            "H2:0:123;"
-            "H3:0:123;",
+            "H1:1:123;"
+            "H2:1:123;"
+            "H3:1:123;",
             eraseHints.DebugPrint());
 
         // Finish erasing
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
     }
 
@@ -744,9 +758,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeHostMask(false, true, true, true, false);
         const THostMask confirmed = requested;
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -760,20 +776,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Finish flushes
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Erase hints
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H1:0:123;"
-            "H2:0:123;"
-            "H3:0:123;",
+            "H1:1:123;"
+            "H2:1:123;"
+            "H3:1:123;",
             eraseHints.DebugPrint());
 
         // Finish erasing
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
     }
 
@@ -807,9 +823,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeHostMask(false, false, true, true, true);
         const THostMask confirmed = requested;
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -823,20 +841,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Finish flushes
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Erase hints
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H2:0:123;"
-            "H3:0:123;"
-            "H4:0:123;",
+            "H2:1:123;"
+            "H3:1:123;"
+            "H4:1:123;",
             eraseHints.DebugPrint());
 
         // Finish erasing
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
     }
 
@@ -865,9 +883,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             MakeHostMask(true, true, true, false, false);
         const THostMask confirmed = requested;
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -881,19 +901,19 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Finish flushes
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Erase hints
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H1:0:123;"
-            "H2:0:123;",
+            "H1:1:123;"
+            "H2:1:123;",
             eraseHints.DebugPrint());
 
         // Finish erasing
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
 
         // Should remove inflight items
@@ -919,34 +939,48 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask confirmed = requested;
 
         // Range below write watermark. Should be flushed to 4 ddisks.
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
         // Range cross write watermark. Should be flushed to 4 ddisks.
-        dirtyMap.RegisterInflightWrite(124, TBlockRange64::WithLength(95, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(124),
+            TBlockRange64::WithLength(95, 10));
         dirtyMap.WriteFinished(
-            124,
+            MakeKey(124),
             TBlockRange64::WithLength(95, 10),
             requested,
             confirmed);
         // Range over write watermark. Should be flushed to 3 ddisks.
-        dirtyMap.RegisterInflightWrite(125, TBlockRange64::WithLength(100, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(125),
+            TBlockRange64::WithLength(100, 10));
         dirtyMap.WriteFinished(
-            125,
+            MakeKey(125),
             TBlockRange64::WithLength(100, 10),
             requested,
             confirmed);
 
         auto flushHint = dirtyMap.MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0->H0:123[10..19],124[95..104],125[100..109];"
-            "H0->H3:123[10..19],124[95..104],125[100..109];"
-            "H1->H1:123[10..19],124[95..104],125[100..109];"
+            "H0->H0:123[10..19],124[95..104];"
+            "H0->H3:123[10..19],124[95..104];"
+            "H1->H1:123[10..19],124[95..104];"
             "H2->H2:123[10..19],124[95..104];",
             flushHint.DebugPrint());
+        for (const auto& [route, hint]: flushHint.GetAllHints()) {
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0->H0:125[100..109];"
+            "H0->H3:125[100..109];"
+            "H1->H1:125[100..109];",
+            dirtyMap.MakeFlushHint(1).DebugPrint());
     }
 
     Y_UNIT_TEST(ShouldBlockFlushOverWriteWatermark)
@@ -966,33 +1000,46 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask confirmed = requested;
 
         // Range below write watermark. Should be flushed.
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
         // Range cross write watermark. Should be flushed.
-        dirtyMap.RegisterInflightWrite(124, TBlockRange64::WithLength(95, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(124),
+            TBlockRange64::WithLength(95, 10));
         dirtyMap.WriteFinished(
-            124,
+            MakeKey(124),
             TBlockRange64::WithLength(95, 10),
             requested,
             confirmed);
         // Range over write watermark. Should be flushed only to healthy DDisks.
-        dirtyMap.RegisterInflightWrite(125, TBlockRange64::WithLength(100, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(125),
+            TBlockRange64::WithLength(100, 10));
         dirtyMap.WriteFinished(
-            125,
+            MakeKey(125),
             TBlockRange64::WithLength(100, 10),
             requested,
             confirmed);
 
         auto flushHint = dirtyMap.MakeFlushHint(3);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0->H0:123[10..19],124[95..104],125[100..109];"
-            "H1->H1:123[10..19],124[95..104],125[100..109];"
+            "H0->H0:123[10..19],124[95..104];"
+            "H1->H1:123[10..19],124[95..104];"
             "H2->H2:123[10..19],124[95..104];",
             flushHint.DebugPrint());
+        for (const auto& [route, hint]: flushHint.GetAllHints()) {
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            "H0->H0:125[100..109];"
+            "H1->H1:125[100..109];",
+            dirtyMap.MakeFlushHint(1).DebugPrint());
     }
 
     Y_UNIT_TEST(ShouldLockPBuffer)
@@ -1003,9 +1050,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1013,18 +1062,21 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         auto flushHint = dirtyMap.MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
         for (const auto& [route, flush]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, {MakeLsnVector(flush.Segments)}, {});
+            dirtyMap.FlushFinished(
+                route,
+                {MakePBufferKeys(flush.Segments)},
+                {});
         }
 
         // Lock pbuffer
-        dirtyMap.LockPBuffer(123);
+        dirtyMap.LockPBuffer(MakeKey(123));
 
         // Erase hints should not be generated when PBuffer is locked.
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_EQUAL(true, eraseHints.Empty());
 
         // UnLock pbuffer
-        dirtyMap.UnlockPBuffer(123);
+        dirtyMap.UnlockPBuffer(MakeKey(123));
 
         // Erase hints should be generated when PBuffer is unlocked.
         eraseHints = dirtyMap.MakeEraseHint(1);
@@ -1045,9 +1097,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             dirtyMap.LockDDiskRange(TBlockRange64::WithLength(5, 10), mask);
 
         // User write to overlapped with locked range.
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1064,6 +1118,216 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_EQUAL(true, eraseHints.Empty());
     }
 
+    Y_UNIT_TEST(ShouldDistinguishRestoredRecordsWithTheSameLsn)
+    {
+        const auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap dirtyMap(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+
+        const TPBufferKey older{.Generation = 7, .Lsn = 1};
+        const TPBufferKey newer{.Generation = 8, .Lsn = 1};
+        const auto left = TBlockRange64::WithLength(0, 10);
+        const auto right = TBlockRange64::WithLength(5, 10);
+        for (THostIndex host = 0; host < 3; ++host) {
+            dirtyMap.RestorePBuffer(newer, right, host);
+            dirtyMap.RestorePBuffer(older, left, host);
+        }
+
+        auto read = dirtyMap.MakeReadHint(TBlockRange64::WithLength(0, 15));
+        UNIT_ASSERT_VALUES_EQUAL(2, read.RangeHints.size());
+        UNIT_ASSERT(read.RangeHints[0].PBufferKey == older);
+        UNIT_ASSERT(read.RangeHints[1].PBufferKey == newer);
+        UNIT_ASSERT(dirtyMap.GetSafeBarrierForErase() == older);
+    }
+
+    Y_UNIT_TEST(ShouldTrackTemporaryOutageAcrossGenerations)
+    {
+        for (bool fail: {false, true}) {
+            const TPBufferKey older{.Generation = 7, .Lsn = 1};
+            const TPBufferKey newer{.Generation = 8, .Lsn = 1};
+            auto config = MakeTestVChunkConfig();
+            TBlocksDirtyMap map(
+                config,
+                DefaultBlockSize,
+                DefaultVChunkSize / DefaultBlockSize);
+            const auto range = TBlockRange64::WithLength(10, 1);
+            const auto hosts = MakePrimaryHosts();
+            for (const auto& key: {older, newer}) {
+                map.RegisterInflightWrite(key, range);
+                map.WriteFinished(key, range, hosts, hosts);
+            }
+
+            auto first = map.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, first.GetAllHints().size());
+            config.DisableHost(0);
+            map.UpdateConfig(config);
+            for (const auto& [route, hint]: first.GetAllHints()) {
+                UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+                if (fail && route.DestinationHostIndex == 0) {
+                    map.FlushFinished(route, {}, {older});
+                } else {
+                    map.FlushFinished(route, {older}, {});
+                }
+            }
+            UNIT_ASSERT(map.MakeFlushHint(1).Empty());
+            config.EnableHost(0);
+            map.UpdateConfig(config);
+            if (fail) {
+                auto retry = map.MakeFlushHint(1);
+                UNIT_ASSERT_VALUES_EQUAL(1, retry.GetAllHints().size());
+                const auto& [route, hint] = *retry.GetAllHints().begin();
+                UNIT_ASSERT(route.DestinationHostIndex == 0);
+                UNIT_ASSERT(hint.Segments.at(0).PBufferKey == older);
+                map.FlushFinished(route, {older}, {});
+            }
+            auto next = map.MakeFlushHint(1);
+            UNIT_ASSERT_VALUES_EQUAL(3, next.GetAllHints().size());
+            for (const auto& [route, hint]: next.GetAllHints()) {
+                Y_UNUSED(route);
+                UNIT_ASSERT(hint.Segments.at(0).PBufferKey == newer);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ShouldReleaseEvacuatedHandoffAcrossGenerations)
+    {
+        const TPBufferKey older{.Generation = 7, .Lsn = 1};
+        const TPBufferKey newer{.Generation = 8, .Lsn = 1};
+        auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap map(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const auto range = TBlockRange64::WithLength(10, 10);
+        for (THostIndex h = 1; h <= 3; ++h) {
+            map.RestorePBuffer(older, range, h);
+            map.RestorePBuffer(newer, range, h);
+        }
+        auto first = map.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, first.GetAllHints().size());
+        for (const auto& [route, hint]: first.GetAllHints()) {
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == older);
+            if (route.DestinationHostIndex != 0) {
+                map.FlushFinished(route, {older}, {});
+            }
+        }
+        config.EvacuateHost(0);
+        map.UpdateConfig(config);
+        // A late result for an evacuated destination is no longer relevant.
+        map.FlushFinished(
+            THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 0},
+            {},
+            {older});
+        UNIT_ASSERT_VALUES_EQUAL(3, map.MakeEraseHint(1).GetAllHints().size());
+        auto next = map.MakeFlushHint(1);
+        UNIT_ASSERT(!next.Empty());
+        for (const auto& [route, hint]: next.GetAllHints()) {
+            UNIT_ASSERT(route.DestinationHostIndex != 0);
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == newer);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldOrderOverwritesAcrossGenerations)
+    {
+        const auto config = MakeTestVChunkConfig();
+        TBlocksDirtyMap dirtyMap(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        const TPBufferKey older{.Generation = 7, .Lsn = 1};
+        const TPBufferKey newer{.Generation = 8, .Lsn = 1};
+        const auto range = TBlockRange64::WithLength(10, 1);
+        const auto hosts = MakePrimaryHosts();
+        for (THostIndex host: hosts) {
+            dirtyMap.RestorePBuffer(older, range, host);
+        }
+
+        auto first = dirtyMap.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, first.GetAllHints().size());
+        for (const auto& [route, hint]: first.GetAllHints()) {
+            if (route.DestinationHostIndex != 2) {
+                dirtyMap.FlushFinished(
+                    route,
+                    MakePBufferKeys(hint.Segments),
+                    {});
+            }
+        }
+        dirtyMap.RegisterInflightWrite(newer, range);
+        dirtyMap.WriteFinished(newer, range, hosts, hosts);
+        UNIT_ASSERT(dirtyMap.MakeFlushHint(1).Empty());
+        UNIT_ASSERT(
+            dirtyMap.MakeReadHint(range).RangeHints.at(0).PBufferKey == newer);
+
+        // A read between failure and retry must not lose the last route.
+        const THostRoute delayed{
+            .SourceHostIndex = 2,
+            .DestinationHostIndex = 2};
+        dirtyMap.FlushFinished(delayed, {}, {older});
+        dirtyMap.LockPBuffer(older);
+        UNIT_ASSERT(dirtyMap.MakeFlushHint(1).Empty());
+        dirtyMap.UnlockPBuffer(older);
+        auto retry = dirtyMap.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(1, retry.GetAllHints().size());
+        for (const auto& [route, hint]: retry.GetAllHints()) {
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == older);
+            dirtyMap.FlushFinished(route, {older}, {});
+        }
+
+        auto next = dirtyMap.MakeFlushHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, next.GetAllHints().size());
+        for (const auto& [route, hint]: next.GetAllHints()) {
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == newer);
+            dirtyMap.FlushFinished(route, {newer}, {});
+        }
+        UNIT_ASSERT(
+            !dirtyMap.MakeReadHint(range).RangeHints.at(0).PBufferKey.Lsn);
+        // A restart while a read pins the older record must see both writes.
+        dirtyMap.LockPBuffer(older);
+        UNIT_ASSERT(dirtyMap.MakeEraseHint(1).Empty());
+        dirtyMap.UnlockPBuffer(older);
+        TBlocksDirtyMap restarted(
+            config,
+            DefaultBlockSize,
+            DefaultVChunkSize / DefaultBlockSize);
+        for (THostIndex host: hosts) {
+            restarted.RestorePBuffer(newer, range, host);
+            restarted.RestorePBuffer(older, range, host);
+        }
+        UNIT_ASSERT(
+            restarted.MakeReadHint(range).RangeHints.at(0).PBufferKey == newer);
+
+        auto erase = dirtyMap.MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, erase.GetAllHints().size());
+        for (const auto& [host, hint]: erase.GetAllHints()) {
+            UNIT_ASSERT_VALUES_EQUAL(1, hint.Segments.size());
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == older);
+            if (host != 2) {
+                dirtyMap.EraseFinished(host, {older}, {});
+            }
+        }
+        UNIT_ASSERT(dirtyMap.MakeEraseHint(1).Empty());
+        dirtyMap.EraseFinished(2, {}, {older});
+        auto retryErase = dirtyMap.MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(1, retryErase.GetAllHints().size());
+        const auto& segments = retryErase.GetAllHints().at(2).Segments;
+        UNIT_ASSERT_VALUES_EQUAL(1, segments.size());
+        UNIT_ASSERT(segments.at(0).PBufferKey == older);
+        dirtyMap.EraseFinished(2, {older}, {});
+
+        UNIT_ASSERT(dirtyMap.GetSafeBarrierForErase() == newer);
+        auto last = dirtyMap.MakeEraseHint(1);
+        UNIT_ASSERT_VALUES_EQUAL(3, last.GetAllHints().size());
+        for (const auto& [host, hint]: last.GetAllHints()) {
+            UNIT_ASSERT(hint.Segments.at(0).PBufferKey == newer);
+            dirtyMap.EraseFinished(host, {newer}, {});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap.GetInflightCount());
+        UNIT_ASSERT(
+            !dirtyMap.MakeReadHint(range).RangeHints.at(0).PBufferKey.Lsn);
+    }
+
     Y_UNIT_TEST(ShouldRestoreCompletePBuffer)
     {
         const auto vchunkConfig = MakeTestVChunkConfig();
@@ -1073,15 +1337,15 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultVChunkSize / DefaultBlockSize);
 
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{0});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{1});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{2});
 
@@ -1106,19 +1370,19 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Block written to four PBuffers
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{0});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{1});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{2});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{3});
 
@@ -1159,15 +1423,15 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Block written to two primary PBuffers and one hand-off PBuffer
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{1});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{2});
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{3});
 
@@ -1196,9 +1460,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(0, 100));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(0, 100));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(0, 100),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1212,29 +1478,31 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 0, .DestinationHostIndex = 0},
-            {123},
+            {MakeKey(123)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 1},
-            {123},
+            {MakeKey(123)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 2, .DestinationHostIndex = 2},
-            {123},
+            {MakeKey(123)},
             {});
 
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0:0:123;"
-            "H1:0:123;"
-            "H2:0:123;",
+            "H0:1:123;"
+            "H1:1:123;"
+            "H2:1:123;",
             eraseHints.DebugPrint());
 
-        dirtyMap.EraseFinished(THostIndex{0}, {123}, {});
+        dirtyMap.EraseFinished(THostIndex{0}, {MakeKey(123)}, {});
 
-        dirtyMap.RegisterInflightWrite(124, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(124),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            124,
+            MakeKey(124),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1262,7 +1530,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultVChunkSize / DefaultBlockSize);
 
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{0});
         auto readHint1 =
@@ -1271,7 +1539,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(false, readHint1.WaitReady.IsReady());
 
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{1});
         auto readHint2 =
@@ -1280,7 +1548,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(false, readHint2.WaitReady.IsReady());
 
         dirtyMap.RestorePBuffer(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             THostIndex{2});
         auto readHint3 =
@@ -1301,16 +1569,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(30, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(30, 10));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(30, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1335,16 +1607,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 41));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 41));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 41),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(20, 11));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(20, 11));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(20, 11),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1359,9 +1635,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             "100{[H0,H1,H2][31..50][21..40]};",
             readHint.DebugPrint());
 
-        dirtyMap.RegisterInflightWrite(300, TBlockRange64::WithLength(0, 50));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(300),
+            TBlockRange64::WithLength(0, 50));
         dirtyMap.WriteFinished(
-            300,
+            MakeKey(300),
             TBlockRange64::WithLength(0, 50),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1381,16 +1659,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 21));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(25, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(25, 21));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(25, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1413,23 +1695,29 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 41));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 41));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 41),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(150, TBlockRange64::WithLength(20, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(150),
+            TBlockRange64::WithLength(20, 21));
         dirtyMap.WriteFinished(
-            150,
+            MakeKey(150),
             TBlockRange64::WithLength(20, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(30, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(30, 6));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(30, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1455,9 +1743,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1479,16 +1769,20 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 100));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 100));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 100),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(10, 40));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(10, 40));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(10, 40),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1514,9 +1808,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         const int lsnsCount = 100;
         for (int i = 1; i <= lsnsCount; ++i) {
-            dirtyMap.RegisterInflightWrite(i, TBlockRange64::WithLength(i, 1));
+            dirtyMap.RegisterInflightWrite(
+                MakeKey(i),
+                TBlockRange64::WithLength(i, 1));
             dirtyMap.WriteFinished(
-                i,
+                MakeKey(i),
                 TBlockRange64::WithLength(i, 1),
                 MakePrimaryHosts(),
                 MakePrimaryHosts());
@@ -1528,7 +1824,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(lsnsCount + 1, readHint.RangeHints.size());
 
         for (size_t i = 0; i < readHint.RangeHints.size(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(i, readHint.RangeHints[i].Lsn);
+            UNIT_ASSERT_VALUES_EQUAL(i, readHint.RangeHints[i].PBufferKey.Lsn);
             UNIT_ASSERT_VALUES_EQUAL(
                 i,
                 readHint.RangeHints[i].RequestRelativeRange.Start);
@@ -1550,23 +1846,29 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 21));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(25, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(25, 21));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(25, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(300, TBlockRange64::WithLength(40, 21));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(300),
+            TBlockRange64::WithLength(40, 21));
         dirtyMap.WriteFinished(
-            300,
+            MakeKey(300),
             TBlockRange64::WithLength(40, 21),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1590,23 +1892,29 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 6));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(25, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(25, 6));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(25, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(300, TBlockRange64::WithLength(45, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(300),
+            TBlockRange64::WithLength(45, 6));
         dirtyMap.WriteFinished(
-            300,
+            MakeKey(300),
             TBlockRange64::WithLength(45, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1633,30 +1941,38 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultBlockSize,
             DefaultVChunkSize / DefaultBlockSize);
 
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 91));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 91));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 91),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(20, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(20, 6));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(20, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(300, TBlockRange64::WithLength(40, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(300),
+            TBlockRange64::WithLength(40, 6));
         dirtyMap.WriteFinished(
-            300,
+            MakeKey(300),
             TBlockRange64::WithLength(40, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
-        dirtyMap.RegisterInflightWrite(400, TBlockRange64::WithLength(70, 6));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(400),
+            TBlockRange64::WithLength(70, 6));
         dirtyMap.WriteFinished(
-            400,
+            MakeKey(400),
             TBlockRange64::WithLength(70, 6),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1685,9 +2001,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultVChunkSize / DefaultBlockSize);
 
         auto inflightCounterBeforeWrite = dirtyMap.GetInflightCount();
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 41));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 41));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 41),
             MakePrimaryHosts(),
             MakeHostMask(true, true, false, false, false));
@@ -1705,9 +2023,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             "0{[H0,H1,H2][10..50][0..40]};",
             readHint.DebugPrint());
 
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(10, 41));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(10, 41));
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(10, 41),
             MakePrimaryHosts(),
             MakeHostMask(true, true, true, false, false));
@@ -1728,7 +2048,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultVChunkSize / DefaultBlockSize);
 
         // Register a pending write (no PBuffer acknowledgement yet).
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
 
         // A read during pending write should see DDisk data (Lsn=0),
         // not the unacknowledged PBuffer data.
@@ -1741,7 +2063,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Complete the write. Now reads should see PBuffer data.
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1761,15 +2083,19 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             DefaultVChunkSize / DefaultBlockSize);
 
         // First write completes normally.
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
 
         // Second write overlaps and is pending.
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(10, 10));
 
         // Actually, the pending write (Lsn=200) overlaps the completed one
         // (Lsn=100) — the latest Lsn wins, and since Lsn 200 is in
@@ -1782,7 +2108,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Complete the second write.
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
@@ -1804,9 +2130,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask requested = MakePrimaryHosts();
         const THostMask confirmed = MakePrimaryHosts();
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -1814,7 +2142,7 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Flush all hosts.
         auto flushHint = dirtyMap.MakeFlushHint(1);
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Disable host 0 before erase.
@@ -1824,13 +2152,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Erase hints should only include enabled hosts.
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H1:0:123;"
-            "H2:0:123;",
+            "H1:1:123;"
+            "H2:1:123;",
             eraseHints.DebugPrint());
 
         // Finish erasing on enabled hosts.
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
 
         // The disabled host's erase was auto-confirmed, so inflight should be
@@ -1850,28 +2178,32 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT(!dirtyMap.GetSafeBarrierForErase().has_value());
 
         // Pending write holds the barrier from the moment of registration.
-        dirtyMap.RegisterInflightWrite(100, TBlockRange64::WithLength(10, 10));
-        UNIT_ASSERT_VALUES_EQUAL(100, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(100),
+            TBlockRange64::WithLength(10, 10));
+        UNIT_ASSERT_VALUES_EQUAL(100, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Second pending write — barrier stays at 100.
-        dirtyMap.RegisterInflightWrite(200, TBlockRange64::WithLength(20, 10));
-        UNIT_ASSERT_VALUES_EQUAL(100, *dirtyMap.GetSafeBarrierForErase());
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(200),
+            TBlockRange64::WithLength(20, 10));
+        UNIT_ASSERT_VALUES_EQUAL(100, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Completing write 100 with sub-quorum drops it.
         dirtyMap.WriteFinished(
-            100,
+            MakeKey(100),
             TBlockRange64::WithLength(10, 10),
             MakePrimaryHosts(),
             MakeHostMask(true, true, false, false, false));
-        UNIT_ASSERT_VALUES_EQUAL(200, *dirtyMap.GetSafeBarrierForErase());
+        UNIT_ASSERT_VALUES_EQUAL(200, dirtyMap.GetSafeBarrierForErase()->Lsn);
 
         // Completing write 200 with quorum keeps it until erased.
         dirtyMap.WriteFinished(
-            200,
+            MakeKey(200),
             TBlockRange64::WithLength(20, 10),
             MakePrimaryHosts(),
             MakePrimaryHosts());
-        UNIT_ASSERT_VALUES_EQUAL(200, *dirtyMap.GetSafeBarrierForErase());
+        UNIT_ASSERT_VALUES_EQUAL(200, dirtyMap.GetSafeBarrierForErase()->Lsn);
     }
 
     Y_UNIT_TEST(ShouldCleanupInflightWhenHostEvacuatedDuringFlush)
@@ -1885,9 +2217,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask requested = MakePrimaryHosts();
         const THostMask confirmed = MakePrimaryHosts();
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -1901,11 +2235,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // Confirm flush on hosts 0 and 2 only (leave host 1 pending).
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 0, .DestinationHostIndex = 0},
-            {123},
+            {MakeKey(123)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 2, .DestinationHostIndex = 2},
-            {123},
+            {MakeKey(123)},
             {});
 
         // Host 1 bytes are still accounted.
@@ -1929,9 +2263,9 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         UNIT_ASSERT_VALUES_EQUAL(false, eraseHints.Empty());
 
         // Erase should only cover hosts that still have write data (0 and 2).
-        UNIT_ASSERT_VALUES_EQUAL("H0:0:123;H2:0:123;", eraseHints.DebugPrint());
+        UNIT_ASSERT_VALUES_EQUAL("H0:1:123;H2:1:123;", eraseHints.DebugPrint());
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
 
         // Inflight should be fully cleaned up.
@@ -1949,9 +2283,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask requested = MakePrimaryHosts();
         const THostMask confirmed = MakePrimaryHosts();
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -1964,18 +2300,18 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
             "H2->H2:123[10..19];",
             flushHint.DebugPrint());
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         // Get erase hints and finish erase on hosts 0 and 2 only.
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_VALUES_EQUAL(
-            "H0:0:123;"
-            "H1:0:123;"
-            "H2:0:123;",
+            "H0:1:123;"
+            "H1:1:123;"
+            "H2:1:123;",
             eraseHints.DebugPrint());
-        dirtyMap.EraseFinished(THostIndex{0}, {123}, {});
-        dirtyMap.EraseFinished(THostIndex{2}, {123}, {});
+        dirtyMap.EraseFinished(THostIndex{0}, {MakeKey(123)}, {});
+        dirtyMap.EraseFinished(THostIndex{2}, {MakeKey(123)}, {});
 
         // Inflight item still present — host 1 erase pending.
         UNIT_ASSERT_VALUES_EQUAL(1, dirtyMap.GetInflightCount());
@@ -1999,9 +2335,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         const THostMask requested = MakePrimaryHosts();
         const THostMask confirmed = MakePrimaryHosts();
 
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -2048,9 +2386,11 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
 
         // Complete a full write -> flush -> erase lifecycle so the inflight
         // item for lsn 123 is removed from the map.
-        dirtyMap.RegisterInflightWrite(123, TBlockRange64::WithLength(10, 10));
+        dirtyMap.RegisterInflightWrite(
+            MakeKey(123),
+            TBlockRange64::WithLength(10, 10));
         dirtyMap.WriteFinished(
-            123,
+            MakeKey(123),
             TBlockRange64::WithLength(10, 10),
             requested,
             confirmed);
@@ -2058,13 +2398,13 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         auto flushHint = dirtyMap.MakeFlushHint(1);
         UNIT_ASSERT_EQUAL(false, flushHint.Empty());
         for (const auto& [route, hint]: flushHint.GetAllHints()) {
-            dirtyMap.FlushFinished(route, MakeLsnVector(hint.Segments), {});
+            dirtyMap.FlushFinished(route, MakePBufferKeys(hint.Segments), {});
         }
 
         auto eraseHints = dirtyMap.MakeEraseHint(1);
         UNIT_ASSERT_EQUAL(false, eraseHints.Empty());
         for (const auto& [host, hint]: eraseHints.GetAllHints()) {
-            dirtyMap.EraseFinished(host, MakeLsnVector(hint.Segments), {});
+            dirtyMap.EraseFinished(host, MakePBufferKeys(hint.Segments), {});
         }
 
         // The inflight item is gone.
@@ -2076,12 +2416,12 @@ Y_UNIT_TEST_SUITE(TDirtyMapTest)
         // on still-enabled destination hosts.
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 0, .DestinationHostIndex = 0},
-            {123},
+            {MakeKey(123)},
             {});
         dirtyMap.FlushFinished(
             THostRoute{.SourceHostIndex = 1, .DestinationHostIndex = 1},
             {},
-            {123});
+            {MakeKey(123)});
 
         // Nothing should have changed and no new flush hints appear.
         UNIT_ASSERT_VALUES_EQUAL(0, dirtyMap.GetInflightCount());

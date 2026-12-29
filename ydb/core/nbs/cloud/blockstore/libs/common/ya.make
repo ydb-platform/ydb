@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     block_range_algorithms.cpp
+    pbuffer_key.cpp
     block_range_map.cpp
     block_range.cpp
     thread_checker.cpp

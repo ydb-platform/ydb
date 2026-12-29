@@ -6,7 +6,7 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 TRangeLock::TRangeLock(TRangeLock&& other) noexcept
     : LockableRanges(other.LockableRanges)
-    , Lsn(other.Lsn)
+    , PBufferKey(other.PBufferKey)
     , Range(other.Range)
     , Mask(other.Mask)
     , LockRange(other.LockRange)
@@ -24,7 +24,7 @@ TRangeLock::~TRangeLock()
 TRangeLock& TRangeLock::operator=(TRangeLock&& other) noexcept
 {
     LockableRanges = other.LockableRanges;
-    Lsn = other.Lsn;
+    PBufferKey = other.PBufferKey;
     Range = other.Range;
     Mask = other.Mask;
     LockRange = other.LockRange;
@@ -43,8 +43,8 @@ void TRangeLock::Arm()
 
     Armed = true;
 
-    if (Lsn) {
-        LockableRanges->LockPBuffer(Lsn);
+    if (PBufferKey.Lsn) {
+        LockableRanges->LockPBuffer(PBufferKey);
     } else {
         Y_ABORT_UNLESS(!Mask.Empty());
         LockRange = LockableRanges->LockDDiskRange(Range, Mask);
@@ -60,16 +60,16 @@ void TRangeLock::Disarm()
 
     Y_ABORT_UNLESS(LockableRanges);
 
-    if (Lsn) {
-        LockableRanges->UnlockPBuffer(Lsn);
+    if (PBufferKey.Lsn) {
+        LockableRanges->UnlockPBuffer(PBufferKey);
     } else {
         LockableRanges->UnLockDDiskRange(LockRange);
     }
 }
 
-TRangeLock::TRangeLock(ILockableRanges* lockableRanges, ui64 lsn)
+TRangeLock::TRangeLock(ILockableRanges* lockableRanges, TPBufferKey pBufferKey)
     : LockableRanges(lockableRanges)
-    , Lsn(lsn)
+    , PBufferKey(pBufferKey)
 {}
 
 TRangeLock::TRangeLock(

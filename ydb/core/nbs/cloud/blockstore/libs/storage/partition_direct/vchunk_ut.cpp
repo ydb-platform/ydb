@@ -17,11 +17,11 @@ namespace {
 
 // GetSafeBarrierForErase asserts it runs on the vchunk's executor thread, so
 // hop onto the executor and bring the value back.
-std::optional<ui64> GetSafeBarrierOnExecutor(
+std::optional<TPBufferKey> GetSafeBarrierOnExecutor(
     const TExecutorPtr& executor,
     TVChunk& vchunk)
 {
-    auto promise = NThreading::NewPromise<std::optional<ui64>>();
+    auto promise = NThreading::NewPromise<std::optional<TPBufferKey>>();
     auto future = promise.GetFuture();
     executor->ExecuteSimple(
         [promise = std::move(promise), &vchunk]() mutable
@@ -35,6 +35,47 @@ std::optional<ui64> GetSafeBarrierOnExecutor(
 
 Y_UNIT_TEST_SUITE(TVChunkTest)
 {
+    Y_UNIT_TEST_F(ShouldScheduleCleanupForRestoredTail, TBaseFixture)
+    {
+        Init();
+        const TPBufferKey key{.Generation = 7, .Lsn = 1};
+        DirectBlockGroup->RestoreDBGPBuffersHandler = [key](ui32)
+        {
+            TDBGRestoreResponse result;
+            for (THostIndex host = 0; host < 3; ++host) {
+                result.Meta.push_back(
+                    {.PBufferKey = key,
+                     .Range = TBlockRange64::WithLength(10, 1),
+                     .HostIndex = host});
+            }
+            return NThreading::MakeFuture(std::move(result));
+        };
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            PartitionDirectService.get(),
+            VChunkConfig,
+            DirectBlockGroup,
+            10,
+            DefaultVChunkSize,
+            Counters);
+        vchunk->Start();
+        const auto timeout = TDuration::Seconds(10);
+        UNIT_ASSERT(WaitScheduledTasks(1, timeout));
+        auto executor = DirectBlockGroup->GetExecutor();
+        UNIT_ASSERT(GetSafeBarrierOnExecutor(executor, *vchunk) == key);
+        RunScheduledTasks();
+        UNIT_ASSERT(WaitFlushRequests(3, timeout));
+        SetFlushResult(TDBGFlushResponse{.Errors{MakeError(S_OK)}}, true);
+        DrainExecutor(executor);
+        UNIT_ASSERT(WaitScheduledTasks(1, timeout));
+        RunScheduledTasks();
+        UNIT_ASSERT(WaitEraseRequests(3, timeout));
+        SetEraseResult(TDBGEraseResponse{.Error = MakeError(S_OK)}, true);
+        DrainExecutor(executor);
+        UNIT_ASSERT(!GetSafeBarrierOnExecutor(executor, *vchunk).has_value());
+        vchunk->Stop().GetValue(timeout);
+    }
+
     Y_UNIT_TEST_F(ShouldScheduleCleanup, TBaseFixture)
     {
         Init();
@@ -162,17 +203,15 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
         auto future =
             vchunk->WriteBlocksLocal(callContext, request, NWilson::TTraceId());
 
-        // GenerateLsn + RegisterInflightWrite happen as the write is
-        // dispatched, so the safe barrier is held at the generated lsn (123)
-        // right away.
+        // The record id is minted and registered as the write is dispatched,
+        // so the safe barrier is held at the minted record id right away.
         UNIT_ASSERT_VALUES_EQUAL(
             true,
             WaitWriteRequests(3, TDuration::Seconds(10)));
         UNIT_ASSERT_VALUES_EQUAL(
-            123,
-            *GetSafeBarrierOnExecutor(
-                DirectBlockGroup->GetExecutor(),
-                *vchunk));
+            MakeKey(123).Print(),
+            GetSafeBarrierOnExecutor(DirectBlockGroup->GetExecutor(), *vchunk)
+                ->Print());
 
         // Acknowledging the PBuffer writes does not release the barrier: the
         // entry stays inflight until it is flushed and erased.
@@ -183,10 +222,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             result.Error.GetCode(),
             FormatError(result.Error));
         UNIT_ASSERT_VALUES_EQUAL(
-            123,
-            *GetSafeBarrierOnExecutor(
-                DirectBlockGroup->GetExecutor(),
-                *vchunk));
+            MakeKey(123).Print(),
+            GetSafeBarrierOnExecutor(DirectBlockGroup->GetExecutor(), *vchunk)
+                ->Print());
 
         vchunk->Stop().GetValue(TDuration::Seconds(10));
     }
@@ -196,8 +234,8 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
     // Reporting "no constraint" (nullopt) in that window is indistinguishable
     // from an idle vchunk, so FinishPBufferCleanup would skip it and a
     // tablet-wide barrier erase could wipe the very records the restore is
-    // about to return. An un-restored vchunk must report the blocking bound
-    // (0) instead; cleanup skips its tick on it.
+    // about to return. An un-restored vchunk must report the zero record id
+    // (the blocking bound) instead; cleanup skips its tick on it.
     Y_UNIT_TEST_F(
         ShouldConstrainCleanupBarrierUntilRestoreCompletes,
         TBaseFixture)
@@ -250,7 +288,9 @@ Y_UNIT_TEST_SUITE(TVChunkTest)
             barrierWhileRestoring.has_value(),
             "vchunk with a pending restore reported 'no constraint' to the "
             "cleanup barrier gather");
-        UNIT_ASSERT_VALUES_EQUAL(0, *barrierWhileRestoring);
+        UNIT_ASSERT_VALUES_EQUAL(
+            TPBufferKey{}.Print(),
+            barrierWhileRestoring->Print());
         UNIT_ASSERT(!barrierAfterRestore.has_value());
     }
 

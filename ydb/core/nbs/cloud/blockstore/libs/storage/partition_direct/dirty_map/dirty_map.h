@@ -4,6 +4,7 @@
 #include "range_locker.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/common/block_range_map.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/pbuffer_key.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_mask.h>
 
 #include <library/cpp/threading/future/core/future.h>
@@ -25,7 +26,7 @@ struct TReadRangeHint
 {
     TReadRangeHint(
         THostMask hostMask,
-        ui64 lsn,
+        TPBufferKey pBufferKey,
         TBlockRange64 requestRelativeRange,
         TBlockRange64 vchunkRange,
         TRangeLock&& lock);
@@ -35,9 +36,9 @@ struct TReadRangeHint
 
     THostMask HostMask;
     // 0 -> read from DDisk (HostMask is the DDisk hosts to choose from).
-    // >0 -> read from a PBuffer that holds the inflight write at this lsn
+    // >0 -> read from a PBuffer that holds the inflight write at this key
     // (HostMask is the PBuffer hosts that confirmed the write).
-    ui64 Lsn = 0;
+    TPBufferKey PBufferKey;
 
     // Range relative to the request.
     TBlockRange64 RequestRelativeRange;
@@ -65,10 +66,10 @@ struct TReadHint
 
 struct TPBufferSegment
 {
-    ui64 Lsn = 0;
+    TPBufferKey PBufferKey;
     TBlockRange64 Range;
 
-    static TVector<ui64> MakeLsnVector(
+    static TVector<TPBufferKey> MakePBufferKeys(
         std::span<const TPBufferSegment> segments);
 
     [[nodiscard]] TString DebugPrint(bool brief) const;
@@ -89,7 +90,7 @@ public:
     void AddHint(
         THostIndex source,
         THostIndex destination,
-        ui64 lsn,
+        TPBufferKey pBufferKey,
         TBlockRange64 range);
 
     [[nodiscard]] bool Empty() const;
@@ -106,8 +107,7 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 struct TEraseSegment
 {
-    ui32 Generation = 0;
-    ui64 Lsn = 0;
+    TPBufferKey PBufferKey;
 
     [[nodiscard]] TString DebugPrint(bool brief) const;
 };
@@ -126,7 +126,7 @@ class TEraseHints
 public:
     using THints = TMap<THostIndex, TEraseHint>;
 
-    void AddHint(THostIndex host, ui64 lsn);
+    void AddHint(THostIndex host, TPBufferKey pBufferKey);
 
     [[nodiscard]] bool Empty() const;
 
@@ -234,7 +234,10 @@ public:
 
     void ResizeHosts(size_t newHostCount);
 
-    void RestorePBuffer(ui64 lsn, TBlockRange64 range, THostIndex host);
+    void RestorePBuffer(
+        TPBufferKey pBufferKey,
+        TBlockRange64 range,
+        THostIndex host);
 
     // MakeReadHint can work with multiple locations and returns multiple
     // RangeHints
@@ -243,25 +246,28 @@ public:
     [[nodiscard]] TEraseHints MakeEraseHint(size_t batchSize);
     [[nodiscard]] TEraseHints MakeEraseBelatedHint();
 
-    // Registers a write as pending (lsn generated, data not in any PBuffer
-    // yet) so that the cleanup bound covers it from the moment of generation.
-    void RegisterInflightWrite(ui64 lsn, TBlockRange64 range);
+    // Registers a write as pending (pBufferKey generated, data not in any
+    // PBuffer yet) so that the cleanup bound covers it from the moment of
+    // generation.
+    void RegisterInflightWrite(TPBufferKey pBufferKey, TBlockRange64 range);
 
     void WriteFinished(
-        ui64 lsn,
+        TPBufferKey pBufferKey,
         TBlockRange64 range,
         THostMask requested,
         THostMask confirmed);
     void FlushFinished(
         THostRoute route,
-        const TVector<ui64>& flushOk,
-        const TVector<ui64>& flushFailed);
+        const TVector<TPBufferKey>& flushOk,
+        const TVector<TPBufferKey>& flushFailed);
     void EraseFinished(
         THostIndex host,
-        const TVector<ui64>& eraseOk,
-        const TVector<ui64>& eraseFailed);
+        const TVector<TPBufferKey>& eraseOk,
+        const TVector<TPBufferKey>& eraseFailed);
 
-    void UpdateBelatedEraseQueue(THostMask completedWrites, ui64 lsn);
+    void UpdateBelatedEraseQueue(
+        THostMask completedWrites,
+        TPBufferKey pBufferKey);
 
     // Sets a mark on the ddisk to which offset it contains data and can be read
     // from it.
@@ -281,21 +287,21 @@ public:
     [[nodiscard]] size_t GetEraseBelatedCount() const;
     [[nodiscard]] ui64 GetMinFlushPendingLsn() const;
     [[nodiscard]] ui64 GetMinErasePendingLsn() const;
-    [[nodiscard]] std::optional<ui64> GetSafeBarrierForErase() const;
+    [[nodiscard]] std::optional<TPBufferKey> GetSafeBarrierForErase() const;
     [[nodiscard]] const TPBufferCounters& GetPBufferCounters(
         THostIndex host) const;
 
     // ILockableRanges implementation
-    void LockPBuffer(ui64 lsn) override;
-    void UnlockPBuffer(ui64 lsn) override;
+    void LockPBuffer(TPBufferKey pBufferKey) override;
+    void UnlockPBuffer(TPBufferKey pBufferKey) override;
     TLockRangeHandle LockDDiskRange(
         TBlockRange64 range,
         THostMask mask) override;
     void UnLockDDiskRange(TLockRangeHandle handle) override;
 
     // IReadyQueue implementation
-    void Register(ui64 lsn, EQueueType queueType) override;
-    void UnRegister(ui64 lsn) override;
+    void Register(TPBufferKey pBufferKey, EQueueType queueType) override;
+    void UnRegister(TPBufferKey pBufferKey) override;
     void DataToPBufferAdded(
         THostIndex host,
         EPBufferCounter counter,
@@ -318,7 +324,12 @@ public:
     [[nodiscard]] TString DebugPrintReadyToErase() const;
 
 private:
-    using TInflightMap = TBlockRangeMap<ui64, TInflightInfo>;
+    [[nodiscard]] bool HasOlderOverlap(
+        TPBufferKey key,
+        TBlockRange64 range,
+        IReadyQueue::EQueueType queue);
+
+    using TInflightMap = TBlockRangeMap<TPBufferKey, TInflightInfo>;
     using TInflightDDiskReadsMap =
         TBlockRangeMap<ILockableRanges::TLockRangeHandle, THostMask>;
 
@@ -329,7 +340,7 @@ private:
     // Create single readRangeHint for specified parameters
     [[nodiscard]] TReadRangeHint MakeReadRangeHint(
         THostMask mask,
-        ui64 lsn,
+        TPBufferKey pBufferKey,
         TBlockRange64 range,
         ui64 offsetBlocks);
 
@@ -344,19 +355,19 @@ private:
 
     // Ranges that need to be copied to other PBuffers in order to reach a
     // quorum.
-    THashSet<ui64> ReadyToClone;
+    THashSet<TPBufferKey> ReadyToClone;
 
     // Ranges that are written PBuffers with quorum and ready to be flushed to
     // DDisk. Using TSet for O(1) min LSN access.
-    TSet<ui64> ReadyToFlush;
+    TSet<TPBufferKey> ReadyToFlush;
 
     // Ranges that are fully transferred to DDisk and can be erased.
     // Using TSet for O(1) min LSN access.
-    TSet<ui64> ReadyToErase;
+    TSet<TPBufferKey> ReadyToErase;
 
     struct TInfoEraseBelated
     {
-        ui64 Lsn{};
+        TPBufferKey PBufferKey;
         THostMask Hosts;
 
         bool operator<(const TInfoEraseBelated& other) const;
@@ -377,8 +388,8 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TVector<ui64> MakeLsnVector(std::span<const TPBufferSegment> segments);
-TVector<ui64> MakeLsnVector(std::span<const TEraseSegment> segments);
+TVector<TPBufferKey> MakePBufferKeys(std::span<const TPBufferSegment> segments);
+TVector<TPBufferKey> MakePBufferKeys(std::span<const TEraseSegment> segments);
 
 ////////////////////////////////////////////////////////////////////////////////
 

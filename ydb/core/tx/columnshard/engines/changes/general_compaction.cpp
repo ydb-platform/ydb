@@ -40,14 +40,13 @@ TConclusionStatus TGeneralCompactColumnEngineChanges::DoConstructBlobs(TConstruc
     THashMap<ui32, TSimplePortionsGroupInfo> portionGroups;
     for (auto&& i : SwitchedPortions) {
         portionGroups[i->GetMeta().GetCompactionLevel()].AddPortion(i);
-        if (i->GetProduced() == NPortion::EProduced::INSERTED) {
-            insertedPortions.AddPortion(i);
-        } else if (i->GetProduced() == NPortion::EProduced::SPLIT_COMPACTED) {
-            compactedPortions.AddPortion(i);
-        } else {
-            YDB_LOG_VERIFY(false,
-                {"portionProd", i->GetProduced()},
-                {"portionType", i->GetPortionType()});
+        switch (i->GetPortionType()) {
+            case EPortionType::Written:
+                insertedPortions.AddPortion(i);
+                break;
+            case EPortionType::Compacted:
+                compactedPortions.AddPortion(i);
+                break;
         }
     }
     NChanges::TGeneralCompactionCounters::OnRepackPortions(insertedPortions + compactedPortions);

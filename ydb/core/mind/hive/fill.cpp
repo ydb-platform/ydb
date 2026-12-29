@@ -132,7 +132,7 @@ public:
                 Tablets.push_back(tabletInfo->GetFullTabletId());
             }
             NextKick = Tablets.begin();
-            Become(&THiveFill::StateWork, ctx, TDuration::MilliSeconds(TIMEOUT), new TEvents::TEvWakeup());
+            Become(&THiveFill::StateWork, ctx, TDuration::MilliSeconds(TIMEOUT), NActors::NewEvent<TEvents::TEvWakeup>());
             YDB_LOG_INFO_CTX(ctx, "Fill started for node",
                 {"selfId", SelfId()},
                 {"nodeId", NodeId});

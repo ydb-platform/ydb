@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/blobstorage/pdisk
     ydb/library/actors/core
     ydb/library/keys
+    ydb/library/yaml_config
 )
 
 END()

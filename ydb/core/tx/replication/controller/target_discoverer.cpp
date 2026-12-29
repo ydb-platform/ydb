@@ -359,7 +359,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     bool AllowsTopicMirroring() const {
         const auto& consistency = Config.GetConsistencySettings();
-        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowForTopicsInGlobal());
+        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowConsistencyForTopics());
     }
 
     void AddFailure(const TString& src, const TString& error) {
@@ -426,9 +426,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
 
         if (Failed) {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(Failed)));
         } else {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(ToAdd), {}));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(ToAdd), TVector<ui64>{}));
         }
 
         PassAway();
@@ -512,7 +512,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     void ScheduleRetry() {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(Backoff.Next(), new TEvents::TEvWakeup);
+            Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

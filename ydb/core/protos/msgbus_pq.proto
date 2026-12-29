@@ -128,10 +128,6 @@ message TPersQueuePartitionRequest {
         optional bool IsBatch = 25;
     }
 
-    message TCmdUpdateWriteTimestamp {
-        optional int64 WriteTimeMS = 1; //for mirroring only
-    }
-
     message TCmdGetMaxSeqNo {
         repeated bytes SourceId = 2; //list of sourceIds to request
     }
@@ -202,7 +198,8 @@ message TPersQueuePartitionRequest {
 
     optional uint64 Cookie = 16; //client cookie to be returned in response
 
-    optional TCmdUpdateWriteTimestamp CmdUpdateWriteTimestamp = 17;
+    reserved 17;
+    reserved "CmdUpdateWriteTimestamp";
 
     optional bool IsDirectWrite = 18 [default = false];
     optional uint64 PutUnitsSize = 19;

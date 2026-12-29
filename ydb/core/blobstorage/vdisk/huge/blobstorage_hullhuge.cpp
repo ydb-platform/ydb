@@ -1091,7 +1091,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 }
             }
 
-            auto handle = IEventHandle::CreateUnique(ev->Sender, SelfId(),
+            auto handle = IEventHandle::MakeUnique(ev->Sender, SelfId(),
                 NActors::NewEvent<TEvHugeLockChunksResult>(std::move(lockedChunks)));
             if (WritesInFlight.empty()) {
                 TActivationContext::Send(handle.release());
@@ -1124,7 +1124,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             State.Pers->ShredNotify(msg->ChunksToShred);
             FreeChunks(ctx);
 
-            auto handle = IEventHandle::CreateUnique(TEvBlobStorage::EvHugeShredNotifyResult, 0, ev->Sender, SelfId(),
+            auto handle = IEventHandle::MakeUnique(TEvBlobStorage::EvHugeShredNotifyResult, 0, ev->Sender, SelfId(),
                 nullptr, 0);
             if (WritesInFlight.empty()) {
                 TActivationContext::Send(handle.release());

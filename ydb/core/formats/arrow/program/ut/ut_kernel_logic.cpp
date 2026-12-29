@@ -513,6 +513,12 @@ Y_UNIT_TEST_SUITE(CoalesceKernelLogic) {
         AssertCoalesceShortcut(first, std::make_shared<arrow::UInt8Scalar>(1), first->GetDataType(), true);
     }
 
+    Y_UNIT_TEST(ReusesDictionaryWithUnusedNullEntry) {
+        auto first = std::make_shared<NAccessor::TDictionaryArray>(
+            NKikimr::NKernels::UInt8VecToArray({0, 1, std::nullopt}), NKikimr::NKernels::UInt8VecToArray({0, 1, 0}));
+        AssertCoalesceShortcut(first, std::make_shared<arrow::UInt8Scalar>(1), first->GetDataType(), true);
+    }
+
     Y_UNIT_TEST(ReusesNullFreeNonUniformCompositeFirstInput) {
         auto first = BuildCompositePredicate();
         AssertCoalesceShortcut(first, std::make_shared<arrow::UInt8Scalar>(1), first->GetDataType(), true);

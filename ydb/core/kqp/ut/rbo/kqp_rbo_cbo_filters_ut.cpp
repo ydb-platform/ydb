@@ -13,6 +13,7 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
             config.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
             config.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             config.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+            config.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
             config.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             config.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
             TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));

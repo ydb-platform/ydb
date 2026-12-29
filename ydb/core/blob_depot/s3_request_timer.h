@@ -18,7 +18,7 @@ namespace NKikimr::NBlobDepot {
         void Arm(TMonotonic deadline = NActors::TActivationContext::Monotonic() + Timeout) {
             Deadline = deadline;
             if (!std::exchange(Scheduled, true)) {
-                NActors::TActivationContext::AsActorContext().Schedule(deadline, new NActors::TEvents::TEvWakeup);
+                NActors::TActivationContext::AsActorContext().Schedule(deadline, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
             }
         }
 

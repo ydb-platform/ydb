@@ -83,7 +83,8 @@ public:
     }
 
     void Schedule(TMonotonic deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie* cookie, NActors::TWorkerId /*workerId*/) override {
-        Context->Schedule(TInstant::FromValue(deadline.GetValue()), ev, cookie, NodeId);
+        // the deadline may have passed already, and the event is delivered at once then, as with the real pools
+        Context->Schedule(Max(TInstant::FromValue(deadline.GetValue()), Context->GetClock()), ev, cookie, NodeId);
     }
 
     void Schedule(TDuration delta, TAutoPtr<IEventHandle> ev, ISchedulerCookie* cookie, NActors::TWorkerId /*workerId*/) override {

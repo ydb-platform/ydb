@@ -30,6 +30,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
@@ -178,6 +179,18 @@ public:
         const auto result = Destination.Send<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(SchemeShard,
             new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(path));
         return result->Get()->GetRecord().GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+    }
+
+    void ReplyTableProgress(const TEvYdbProxy::TEvDescribeTableRequest::TPtr& request, const TString& stream) {
+        Ydb::Table::DescribeTableResult table;
+        auto& changefeed = *table.add_changefeeds();
+        changefeed.set_name(stream);
+        changefeed.mutable_initial_scan_progress()->set_parts_total(4);
+        changefeed.mutable_initial_scan_progress()->set_parts_completed(1);
+        Destination.GetRuntime().Send(IEventHandle::Create(request->Sender, request->GetRecipientRewrite(),
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, request->Cookie));
     }
 
     void WaitMirror(bool enabled) {
@@ -1060,7 +1073,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         TTopicMirroringFixture test("localhost", false, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
         test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src/topic` AS `/Root/topic`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, INITIAL_SCAN = TRUE);)",
+                CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, INITIAL_SCAN = TRUE);)",
             test.Source.GetEndpoint().c_str()));
         test.WaitMirror(true);
 
@@ -1069,7 +1082,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             return client.DescribeReplication("/Root/replication").ExtractValueSync();
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT(result.GetReplicationDescription().GetAllowRowForTopicsInGlobal());
+        UNIT_ASSERT(result.GetReplicationDescription().GetAllowRowConsistencyForTopics());
 
         test.WriteAndReadBack("first", 0);
         test.CommitAndWaitForConsumerOffset(1);
@@ -1112,6 +1125,71 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         });
         UNIT_ASSERT(!DescribeTopicLag(env, "/Root/replication", "/Root/topic"));
         UNIT_ASSERT(removed);
+    }
+
+    Y_UNIT_TEST_TWIN(StalledTopicDoesNotBlockTableStats, StatsFirst) {
+        TTopicMirroringFixture test("localhost", true, nullptr, {}, TTopicMirroringFixture::EStart::Deferred);
+        auto& env = test.Destination;
+        auto& runtime = env.GetRuntime();
+        test.Exec("CREATE TABLE `/Root/src/t` (key Uint32, PRIMARY KEY (key));");
+        test.Exec(Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication`
+            FOR `/Root/src/topic` AS `/Root/topic`, `/Root/src/t` AS `/Root/t`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
+        test.WaitMirror(true);
+        const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto pathId = env.GetPathId("/Root/replication");
+        auto send = [&](const TActorId& sender, bool includeStats) {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            pathId.ToProto(request->Record.MutablePathId());
+            request->Record.SetIncludeStats(includeStats);
+            ForwardToTablet(runtime, controller, sender, request.Release());
+        };
+
+        using TReply = TEvController::TEvDescribeReplicationResult;
+        auto findTable = [](const auto& record) {
+            return FindIfPtr(record.GetTargets(), [](const auto& target) { return target.GetSrcPath() == "/Root/src/t"; });
+        };
+        TString stream;
+        WaitForReplication(env, [&] {
+            send(env.GetSender(), false);
+            auto reply = runtime.GrabEdgeEvent<TReply>(env.GetSender());
+            if (const auto* table = findTable(reply->Get()->Record)) {
+                stream = table->GetSrcStreamName();
+            }
+            return !stream.empty();
+        }, "table changefeed");
+
+        NActors::TBlockEvents<TEvYdbProxy::TEvDescribeConsumerRequest> consumers(runtime);
+        NActors::TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest> tables(runtime, [&](const auto& ev) {
+            const auto* actor = runtime.FindActor(ev->Sender);
+            return actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TARGET_DESCRIBER;
+        });
+        const auto plain = runtime.AllocateEdgeActor();
+        const auto detailed = runtime.AllocateEdgeActor();
+        send(StatsFirst ? detailed : plain, StatsFirst);
+        runtime.WaitFor("pending topic lag", [&] { return !consumers.empty(); });
+        send(StatsFirst ? plain : detailed, !StatsFirst);
+        runtime.WaitFor("independent describes", [&] {
+            return consumers.size() == 2 && tables.size() == 1;
+        }, TDuration::Seconds(1));
+        test.ReplyTableProgress(tables.front(), stream);
+
+        for (const auto& sender : {plain, detailed}) {
+            auto reply = runtime.GrabEdgeEvent<TReply>(sender, TDuration::Seconds(6));
+            UNIT_ASSERT(reply);
+            const auto& record = reply->Get()->Record;
+            const auto* table = findTable(record);
+            UNIT_ASSERT(table);
+            const auto& state = record.GetState().GetStandBy();
+            if (sender == detailed) {
+                UNIT_ASSERT_VALUES_EQUAL(table->GetInitialScanProgress(), 25);
+                UNIT_ASSERT_VALUES_EQUAL(state.GetInitialScanProgress(), 25);
+            } else {
+                UNIT_ASSERT(!table->HasInitialScanProgress());
+                UNIT_ASSERT(!state.HasInitialScanProgress());
+            }
+        }
     }
 
     Y_UNIT_TEST(PauseWhileConsumerLagIsPending) {
@@ -1173,16 +1251,15 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
 
         test.CheckBacklog(1, end);
-        UNIT_ASSERT(!DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic", false));
         WaitForReplication(test.Destination, [&] {
-            const auto lag = DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic");
+            const auto lag = DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic", false);
             return lag && *lag > TDuration::Zero();
         }, "mirroring consumer has committed time lag");
         mirrorReader.Resume();
         test.ReadBack(backlog, 1);
         test.WaitForOffsets(end, appOffset);
         WaitForReplication(test.Destination, [&] {
-            return DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic") == TDuration::Zero();
+            return DescribeTopicLag(test.Destination, "/Root/replication", "/Root/topic", false) == TDuration::Zero();
         }, "mirroring consumer has committed the backlog");
         UNIT_ASSERT_VALUES_EQUAL(test.GetSourceConsumerOffset(), appOffset);
     }

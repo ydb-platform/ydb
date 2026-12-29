@@ -922,7 +922,7 @@ void TCacheTest::MigrationUndo() {
 
 void SimulateSleep(TTestContext& context, TDuration duration) {
     auto sender = context.AllocateEdgeActor();
-    context.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
+    context.Schedule(IEventHandle::New(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     context.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 

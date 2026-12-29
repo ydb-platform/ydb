@@ -50,7 +50,7 @@ namespace {
         void Release() {
             Holding = false;
             for (auto& [recipient, ev] : std::exchange(Held, {})) {
-                Env.Runtime->Send(IEventHandle::Create(recipient, ev->Sender, ev->ReleaseBase().Release()), NodeId);
+                Env.Runtime->Send(IEventHandle::New(recipient, ev->Sender, ev->ReleaseBase().Release()), NodeId);
             }
         }
     };
@@ -153,12 +153,12 @@ namespace {
         }
 
         void SendGet(ui64 cookie, TInstant deadline = TInstant::Max()) {
-            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(
+            Env.Runtime->Send(IEventHandle::New(Proxy, Edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(
                 TLogoBlobID(100500, 1, 1, 0, 10, 0), 0, 0, deadline, NKikimrBlobStorage::FastRead), 0, cookie), 1);
         }
 
         void RepeatConfig() {
-            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, NActors::NewEvent<TEvNodeWardenStorageConfig>(Config, true, BridgeInfo)), 1);
+            Env.Runtime->Send(IEventHandle::New(Proxy, Edge, NActors::NewEvent<TEvNodeWardenStorageConfig>(Config, true, BridgeInfo)), 1);
         }
 
         void MakeRoutingAvailable() {
@@ -169,7 +169,7 @@ namespace {
 
         void UpdateGroupInfo() {
             Group.SetGroupGeneration(Group.GetGroupGeneration() + 1);
-            Env.Runtime->Send(IEventHandle::Create(Proxy, Edge, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(
+            Env.Runtime->Send(IEventHandle::New(Proxy, Edge, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(
                 TBlobStorageGroupInfo::Parse(Group, nullptr, nullptr), nullptr)), 1);
         }
 
@@ -202,7 +202,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         };
         auto bunch = NActors::MakeEventUnique<TEvBlobStorage::TEvBunchOfEvents>();
         for (const auto& id : {first, second}) {
-            bunch->Bunch.emplace_back(IEventHandle::Create(MakeBlobStorageProxyID(groupId), edge,
+            bunch->Bunch.emplace_back(IEventHandle::New(MakeBlobStorageProxyID(groupId), edge,
                 NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max(), NKikimrBlobStorage::UserData)));
         }
         send(bunch.release());
@@ -271,7 +271,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         request->ExecutionRelay = relay;
         const auto start = test.Env.Runtime->GetClock();
         constexpr ui64 cookie = 42;
-        test.Env.Runtime->Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
+        test.Env.Runtime->Send(IEventHandle::New(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
         WaitUntil(test.Env, [&] { return !test.HeldResults.empty(); }, "first pile reply",
             TDuration::MilliSeconds(10), 100);
 
@@ -308,7 +308,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         UNIT_ASSERT(restarts);
         const auto before = restarts->Val();
         request->RestartCounter = 99; // the next RACE exhausts this request's retry budget
-        test.Env.Runtime->Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, 1), 1);
+        test.Env.Runtime->Send(IEventHandle::New(test.Proxy, test.Edge, request.release(), 0, 1), 1);
         WaitUntil(test.Env, [&] { return test.Results.contains(1); }, "restart limit error",
             TDuration::MilliSeconds(10), 100);
         UNIT_ASSERT_VALUES_EQUAL(test.Results.at(1)->Status, NKikimrProto::ERROR);
@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
                 const auto *pile = bridgeInfo ? bridgeInfo->FindPile(TBridgePileId::FromPileIndex(1)) : nullptr;
                 if (pile && pile->State == NKikimrBridge::TClusterState::DISCONNECTED) {
                     // the proxy is stopped right after it handles the cluster state making it restart the request
-                    env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, *proxyId, {}, nullptr, 0), 1);
+                    env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, *proxyId, {}, nullptr, 0), 1);
                     poisoned = true;
                 }
             }
@@ -735,7 +735,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
             } else {
                 result->Responses[0].Status = NKikimrProto::NODATA;
             }
-            runtime.Send(IEventHandle::Create(ev->Sender, part, result.release(), 0, ev->Cookie), nodeId);
+            runtime.Send(IEventHandle::New(ev->Sender, part, result.release(), 0, ev->Cookie), nodeId);
             return false;
         };
 
@@ -748,7 +748,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
             auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(TLogoBlobID(100500, 1, 1, 0, 10, 0), 0, 0,
                 TInstant::Max(), NKikimrBlobStorage::FastRead);
             request->RestartCounter = 17; // the backoff is about 126 ms then
-            runtime.Send(IEventHandle::Create(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
+            runtime.Send(IEventHandle::New(test.Proxy, test.Edge, request.release(), 0, cookie), 1);
         };
 
         numRaces = 1;
@@ -764,7 +764,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
         test.Env.Sim(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(numRaces, 0);
         UNIT_ASSERT(!test.Results.contains(2));
-        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
+        runtime.Send(IEventHandle::New(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
         WaitUntil(test.Env, [&] { return test.Results.contains(2); }, "response from stopped proxy",
             TDuration::MilliSeconds(10), 100);
         UNIT_ASSERT_VALUES_EQUAL(test.Results.at(2)->Status, NKikimrProto::ERROR);
@@ -794,7 +794,7 @@ Y_UNIT_TEST_SUITE(BridgeRouting) {
 
         hold = false;
         runtime.Send(config.release(), 1);
-        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
+        runtime.Send(IEventHandle::New(TEvents::TSystem::Poison, 0, test.Proxy, {}, nullptr, 0), 1);
         WaitUntil(test.Env, [&] { return test.Results.contains(1); }, "response from stopped proxy",
             TDuration::MilliSeconds(10), 100);
         UNIT_ASSERT_VALUES_EQUAL(test.Results.at(1)->Status, NKikimrProto::ERROR);

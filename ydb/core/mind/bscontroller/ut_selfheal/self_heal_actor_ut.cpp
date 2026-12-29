@@ -89,7 +89,7 @@ TEvControllerUpdateSelfHealInfo::TGroupContent Convert(const TIntrusivePtr<TBlob
 TActorId ValidateCmd(const TActorId& parentId, TTestActorSystem& runtime, ui32 groupId, ui32 groupGeneration,
         ui32 failRealmIdx, ui32 failDomainIdx, ui32 vdiskIdx, bool isSelfHealReasonDecommit = false) {
     const TActorId timeoutId = runtime.AllocateEdgeActor(1);
-    runtime.Schedule(TDuration::Minutes(1), IEventHandle::Create(timeoutId, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
+    runtime.Schedule(TDuration::Minutes(1), IEventHandle::New(timeoutId, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
     auto res = runtime.WaitForEdgeActorEvent({parentId, timeoutId});
     runtime.DestroyActor(timeoutId);
     UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvBlobStorage::TEvControllerConfigRequest::EventType);
@@ -127,7 +127,7 @@ void TestGroupDeletion(bool queueNextGroup, bool completionInFlight) {
         auto updateGroup = [&](const TIntrusivePtr<TBlobStorageGroupInfo>& info, bool faulty) {
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, faulty ? std::set<ui32>{0} : std::set<ui32>{}, {});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
         };
 
         updateGroup(first, true);
@@ -156,7 +156,7 @@ void TestGroupDeletion(bool queueNextGroup, bool completionInFlight) {
 
         auto deletion = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
         deletion->GroupsToUpdate[first->GroupID] = std::nullopt;
-        runtime.Send(IEventHandle::Create(selfHealId, parentId, deletion.release()), 1);
+        runtime.Send(IEventHandle::New(selfHealId, parentId, deletion.release()), 1);
 
         if (!queueNextGroup) {
             if (heldCompletion) {
@@ -215,7 +215,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
                 }
                 auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
                 ev->GroupsToUpdate[info->GroupID] = Convert(info, {index}, status);
-                runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+                runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
                 if (failures <= 2) {
                     const auto id = info->GetVDiskId(index);
                     ValidateCmd(parentId, runtime, id.GroupID.GetRawId(), id.GroupGeneration,
@@ -233,7 +233,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             RegisterDiskResponders(runtime, info);
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateCmd(parentId, runtime, 0x82000000, 1, 0, 0, 0);
         });
     }
@@ -244,7 +244,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             RegisterDiskResponders(runtime, info);
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::READY, E::REPLICATING}, {1});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateNoCmd(parentId, runtime);
         });
     }
@@ -256,7 +256,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
 
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::READY, E::REPLICATING}, {1});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateNoCmd(parentId, runtime);
 
             auto update = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
@@ -266,7 +266,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
                 .IsReady = true,
                 .VDiskStatus = E::READY,
             });
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, update.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, update.release()), 1);
             ValidateCmd(parentId, runtime, 0x82000000, 1, 0, 0, 0);
         });
     }
@@ -277,7 +277,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             RegisterDiskResponders(runtime, info);
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR, E::REPLICATING}, {1});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateCmd(parentId, runtime, 0x82000000, 1, 0, 0, 0);
         });
     }
@@ -292,7 +292,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
                 ESelfHealReassignmentPriority::MaintenanceStatus;
             content.VDisks.at(info->GetVDiskId(1)).ReassignmentPriority =
                 ESelfHealReassignmentPriority::DecommitStatus;
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             const TVDiskID expected = info->GetVDiskId(2);
             ValidateCmd(parentId, runtime, expected.GroupID.GetRawId(), expected.GroupGeneration,
                 expected.FailRealm, expected.FailDomain, expected.VDisk);
@@ -309,7 +309,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             auto& content = ev->GroupsToUpdate[info->GroupID].emplace(Convert(info, {}, std::move(status)));
             const TVDiskID expected = info->GetVDiskId(4);
             content.VDisks.at(expected).ReassignmentPriority = ESelfHealReassignmentPriority::DecommitStatus;
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateCmd(parentId, runtime, expected.GroupID.GetRawId(), expected.GroupGeneration,
                 expected.FailRealm, expected.FailDomain, expected.VDisk, true);
         });
@@ -325,7 +325,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             auto& content = ev->GroupsToUpdate[info->GroupID].emplace(Convert(info, {}, std::move(status)));
             content.VDisks.at(info->GetVDiskId(4)).ReassignmentPriority =
                 ESelfHealReassignmentPriority::MaintenanceStatus;
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateNoCmd(parentId, runtime);
         });
     }
@@ -338,7 +338,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             status[3] = E::ERROR;
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0, 4}, std::move(status));
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             const TVDiskID expected = info->GetVDiskId(4);
             ValidateCmd(parentId, runtime, expected.GroupID.GetRawId(), expected.GroupGeneration,
                 expected.FailRealm, expected.FailDomain, expected.VDisk);
@@ -351,7 +351,7 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             RegisterDiskResponders(runtime, info);
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR, E::REPLICATING});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
             ValidateNoCmd(parentId, runtime);
         });
     }
@@ -366,11 +366,11 @@ Y_UNIT_TEST_SUITE(SelfHealActorTest) {
             settings->DonorMode = true;
             settings->UseSelfHealLocalPolicy = true;
             settings->TryToRelocateBrokenDisksLocallyFirst = true;
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, settings.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, settings.release()), 1);
 
             auto ev = NActors::MakeEventUnique<TEvControllerUpdateSelfHealInfo>();
             ev->GroupsToUpdate[info->GroupID] = Convert(info, {0}, {E::ERROR});
-            runtime.Send(IEventHandle::Create(selfHealId, parentId, ev.release()), 1);
+            runtime.Send(IEventHandle::New(selfHealId, parentId, ev.release()), 1);
 
             auto res = runtime.WaitForEdgeActorEvent({parentId});
             auto *msg = res->Get<NStorage::TEvNodeConfigInvokeOnRoot>();

@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_plan_helpers.h>
 #include <ydb/public/lib/ydb_cli/common/format.h>
@@ -228,7 +229,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -464,7 +464,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -600,7 +599,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -712,7 +710,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -829,7 +826,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -1465,7 +1461,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1620,7 +1615,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookup);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -1747,7 +1741,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1828,10 +1821,8 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     Y_UNIT_TEST(LookupJoins_newRbo) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -2105,6 +2096,17 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 ORDER BY a;
             )", 2},
 
+            // The first join makes t1.b and t5.b interchangeable. Probing
+            // t2.a with both would turn a single key into a repeated key.
+            {"one lookup key after transitive closure", R"(
+                PRAGMA ydb.OptimizerHints = 'JoinOrder((t1 t5) t2) Rows(t1 # 7) Bytes(t1 # 252) Rows(t5 # 3) Bytes(t5 # 108) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS first_id, t5.a AS second_id, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t5` AS t5 ON t1.b = t5.b
+                    INNER JOIN `/Root/t2` AS t2 ON t5.b = t2.a
+                ORDER BY first_id, second_id;
+            )", 1},
+
             {"lookup probed by a column of a previous lookup", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c, t4.b AS t4b
@@ -2367,13 +2369,11 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         auto runQueries = [&](bool newRbo) {
             NKikimrConfig::TAppConfig appConfig;
             appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
-            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+            DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
             if (!PhysicalStagePeephole) {
                 appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
             }
-            appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-            appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
             appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
             appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
             appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());

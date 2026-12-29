@@ -404,6 +404,42 @@ namespace NKikimr {
                 }
             }
 
+            // This is a read of an already published LocalFinal. It must never
+            // elect a GUID, republish one or import the survey's other slot GUIDs.
+            std::optional<TVDiskEternalGuid> ConfirmLocalFinal(const TBlobStorageGroupInfo& info) const {
+                const auto guid = LocallyRecoveredState.Guid;
+                if (LocallyRecoveredState.State != TLocalVal::Final || !guid || !info.IsFailRealmIncluded(Self.FailRealm)
+                        || info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+                        || Top->GetTotalFailRealmsNum() != 3 || QuorumTracker.HasQuorum(info)) {
+                    return {};
+                }
+                if (!FinalGuids.empty()) {
+                    const auto& learned = FinalGuids[Top->GetOrderNumber(Self)];
+                    if (learned.Conflicting || (learned.Guid && learned.Guid != guid.Guid)) {
+                        return {};
+                    }
+                }
+                TBlobStorageGroupInfo::TGroupVDisks confirmed(Top.get());
+                for (const auto& peer : Neighbors) {
+                    const auto& reply = peer.Get();
+                    if (!reply.Obtained || reply.State == TSyncVal::Empty) {
+                        continue;
+                    }
+                    if (reply.State != TSyncVal::Final || reply.Guid != guid) {
+                        return {};
+                    }
+                    if (peer.VDiskIdShort.FailRealm == Self.FailRealm) {
+                        confirmed |= TBlobStorageGroupInfo::TGroupVDisks(Top.get(), peer.VDiskIdShort);
+                    }
+                }
+                // A same-realm read intersects every possible publication quorum;
+                // two such reads need not intersect and cannot authorize writes.
+                if (info.CheckQuorumForGroup(confirmed, TBlobStorageGroupInfo::EQuorum::Read)) {
+                    return guid;
+                }
+                return {};
+            }
+
             bool GotQuorum(const TBlobStorageGroupInfo& info) const {
                 if (!QuorumTracker.HasQuorum(info)) {
                     return false;
@@ -710,6 +746,7 @@ namespace NKikimr {
             EPhase Phase = PhaseNotSet;
             TActorId FirstRunActorId;
             const bool ReadOnly;
+            std::optional<ui32> ConfirmLocalFinalGeneration;
             ui32 PendingPeerGuidWrites = 0;
             std::optional<TOutcome> PendingOutcome;
 
@@ -742,6 +779,7 @@ namespace NKikimr {
                 GInfo = ev->Get()->NewInfo;
 
                 if (GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc) {
+                    ConfirmLocalFinalGeneration = ev->Get()->ConfirmLocalFinalGeneration;
                     DecisionMaker.AbandomOngoingRequests(ctx);
                     DecisionMaker.RestartSurvey(*GInfo);
                     Bootstrap(ctx);
@@ -784,6 +822,12 @@ namespace NKikimr {
                     return;
                 }
                 DecisionMaker.SetResponse(msg->VDiskId, msg->Guid, msg->State, msg->FinalGuids);
+                if (!ReadOnly && ConfirmLocalFinalGeneration == GInfo->GroupGeneration) {
+                    if (const auto guid = DecisionMaker.ConfirmLocalFinal(*GInfo)) {
+                        DecisionMaker.AbandomOngoingRequests(ctx);
+                        return ReportOutcome(ctx, TDecision::Good(*guid));
+                    }
+                }
                 if (DecisionMaker.GotQuorum(*GInfo)) {
                     // kill actors that didn't respond
                     DecisionMaker.AbandomOngoingRequests(ctx);
@@ -1016,7 +1060,8 @@ namespace NKikimr {
                                     const TActorId &committerId,
                                     const TActorId &notifyId,
                                     const TLocalSyncerState &locallyRecoveredState,
-                                    bool readOnly)
+                                    bool readOnly,
+                                    std::optional<ui32> confirmLocalFinalGeneration)
                 : TActorBootstrapped<TVDiskGuidRecoveryActor>()
                 , VCtx(std::move(vctx))
                 , GInfo(std::move(info))
@@ -1028,6 +1073,7 @@ namespace NKikimr {
                                 locallyRecoveredState)
                 , Decision()
                 , ReadOnly(readOnly)
+                , ConfirmLocalFinalGeneration(confirmLocalFinalGeneration)
             {}
         };
 
@@ -1038,9 +1084,10 @@ namespace NKikimr {
                                          const TActorId &committerId,
                                          const TActorId &notifyId,
                                          const NSyncer::TLocalSyncerState &localState,
-                                         bool readOnly) {
+                                         bool readOnly,
+                                         std::optional<ui32> confirmLocalFinalGeneration) {
         return new NSyncer::TVDiskGuidRecoveryActor(std::move(vctx), std::move(info), committerId,
-            notifyId, localState, readOnly);
+            notifyId, localState, readOnly, confirmLocalFinalGeneration);
     }
 
 } // NKikimr

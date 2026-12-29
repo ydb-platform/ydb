@@ -341,6 +341,11 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         UNIT_ASSERT(!restored.DeserializeFromProto(proto).IsSuccess());
     }
 
+    Y_UNIT_TEST(DefaultPlanner) {
+        UNIT_ASSERT_VALUES_EQUAL(IOptimizerPlannerConstructor::BuildDefault()->GetClassName(), "tiling-s");
+        UNIT_ASSERT_VALUES_EQUAL(IOptimizerPlannerConstructor::BuildDefault("tiling++")->GetClassName(), "tiling++");
+    }
+
     Y_UNIT_TEST(PlannerConstructor) {
         const auto build = [] {
             return IOptimizerPlannerConstructor::BuildDefault("tiling-s");

@@ -511,6 +511,11 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
             hasChanges = true;
         }
 
+        // The parent's current subdomain version is always included: a tenant
+        // whose link version is already caught up still needs it to accept a
+        // private-shard announce, otherwise the announce arrives versionless
+        // and the tenant schemeshard cannot apply it (YDBBUGS-1691).
+        message->Record.SetSubdomainVersion(subDomain->GetVersion());
         if (tenantLink.SubdomainVersion < subDomain->GetVersion()) {
             message->SetStoragePools(subDomain->GetStoragePools(), subDomain->GetVersion());
             if (subDomain->GetDeclaredSchemeQuotas()) {
@@ -981,7 +986,7 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                    ctx.Send(IEventHandle::New(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
                         NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
                 }
             }
@@ -1280,7 +1285,7 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::Create(
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::New(
             context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {

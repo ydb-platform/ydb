@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 
 namespace NKikimr::NKqp {
 
@@ -303,8 +304,8 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(NonAbsorbingConstantInOr, TrivialReader) {
-        auto settings = TKikimrSettings().SetWithSampleTables(false);
+    Y_UNIT_TEST_QUAD(NonAbsorbingConstantInOr, NewRbo, TrivialReader) {
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo)).SetWithSampleTables(false);
         settings.SetColumnShardReaderClassName(TrivialReader ? "TRIVIAL" : "SIMPLE");
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         TKikimrRunner kikimr(settings);
@@ -350,9 +351,14 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                     UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
                     UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
                     const TString ast(*explained.GetStats()->GetAst());
-                    CheckPushedFilterColumns(ast, pushdown && !constantValue ? TVector<TString>{"metric"} : TVector<TString>{});
+                    // New RBO folds a true disjunct before pushdown. The old optimizer evaluates the OR in KqpOlapApply.
+                    const bool expectFilter = pushdown && (!NewRbo || !constantValue);
+                    CheckPushedFilterColumns(ast, expectFilter ? TVector<TString>{"metric"} : TVector<TString>{});
                     const TOlapPhysicalPlan physical(ast);
                     UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapOr"), ast);
+                    if (constantValue && expectFilter) {
+                        UNIT_ASSERT_C(physical.FindInProcess("KqpOlapApply"), ast);
+                    }
 
                     auto executed = client.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
                     UNIT_ASSERT_C(executed.IsSuccess(), predicate << ": " << executed.GetIssues().ToString());

@@ -27,6 +27,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
     const bool Decommission;
     const ui64 DecommissionTabletId;
     const bool IgnoreBlock;
+    const bool RequirePromotionQuorum;
     const TWriteSource WriteSource;
 
     TGroupQuorumTracker QuorumTracker;
@@ -146,6 +147,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         ev->RestartCounter = counter;
         ev->DecommissionTabletId = DecommissionTabletId;
         ev->Decommission = Decommission;
+        ev->RequirePromotionQuorum = RequirePromotionQuorum;
         return ev;
     }
 
@@ -174,6 +176,7 @@ public:
         , Decommission(params.Common.Event->Decommission)
         , DecommissionTabletId(params.Common.Event->DecommissionTabletId)
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
+        , RequirePromotionQuorum(params.Common.Event->RequirePromotionQuorum)
         , WriteSource(params.Common.Event->WriteSource)
         , QuorumTracker(Info.Get())
     {
@@ -181,6 +184,10 @@ public:
     }
 
     void Bootstrap() override {
+        if (RequirePromotionQuorum && !QuorumTracker.RequirePromotionQuorum()) {
+            ErrorReason = "No Mirror3dc promotion for barrier repair";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         DSP_LOG_INFO_S("DSPC03", "bootstrap"
             << " ActorId# " << SelfId()
             << " Group# " << Info->GroupID

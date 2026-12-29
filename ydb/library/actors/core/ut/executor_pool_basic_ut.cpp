@@ -72,7 +72,7 @@ private:
         TAtomicBase count = AtomicDecrement(Counter);
         Y_ABORT_UNLESS(count != Max<TAtomicBase>());
         if (count) {
-            Send(Receiver, new TEvMsg());
+            Send(Receiver, NActors::NewEvent<TEvMsg>());
         }
     }
 };
@@ -126,7 +126,7 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
         auto actor = new TTestSenderActor();
         auto actorId = actorSystem.Register(actor);
         actor->Start(actor->SelfId(), msgCount);
-        actorSystem.Send(actorId, new TEvMsg());
+        actorSystem.Send(actorId, NActors::NewEvent<TEvMsg>());
 
         while (actor->GetCounter()) {
             auto now = TInstant::Now();
@@ -158,7 +158,7 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
             actors[i]->Start(actors[i]->SelfId(), msgCount);
         }
         for (size_t i = 0; i < size; ++i) {
-            actorSystem.Send(actorIds[i], new TEvMsg());
+            actorSystem.Send(actorIds[i], NActors::NewEvent<TEvMsg>());
         }
 
 
@@ -202,7 +202,7 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
             actors[i]->Start(actors[i]->SelfId(), msgCount);
         }
         for (size_t i = 0; i < actorsCount; ++i) {
-            actorSystem.Send(actorIds[i], new TEvMsg());
+            actorSystem.Send(actorIds[i], NActors::NewEvent<TEvMsg>());
         }
 
 
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
             actors[i]->Start(actorIds[(i + 1) % actorsCount], msgCount);
         }
         for (size_t i = 0; i < actorsCount; ++i) {
-            actorSystem.Send(actorIds[i], new TEvMsg());
+            actorSystem.Send(actorIds[i], NActors::NewEvent<TEvMsg>());
         }
 
         while (true) {
@@ -281,7 +281,7 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
             auto actor = new TTestSenderActor();
             auto actorId = actorSystem.Register(actor);
             actor->Start(actor->SelfId(), msgCount);
-            actorSystem.Send(actorId, new TEvMsg());
+            actorSystem.Send(actorId, NActors::NewEvent<TEvMsg>());
 
             while (actor->GetCounter()) {
                 auto now = TInstant::Now();
@@ -311,6 +311,8 @@ Y_UNIT_TEST_SUITE(BasicExecutorPool) {
         //UNIT_ASSERT_VALUES_EQUAL(stats[0].CpuUs, 0); // depends on total duration of test, so undefined
         UNIT_ASSERT(stats[0].ElapsedTicks > 0);
         UNIT_ASSERT(stats[0].ParkedTicks > 0);
+        // threads spin before they park
+        UNIT_ASSERT(stats[0].SpinningTicks() > 0);
         UNIT_ASSERT(stats[0].ActivationTimeHistogram.TotalSamples >= 2 * msgCount / TBasicExecutorPoolConfig::DEFAULT_EVENTS_PER_MAILBOX);
         UNIT_ASSERT_VALUES_EQUAL(stats[0].EventDeliveryTimeHistogram.TotalSamples, 2 * msgCount);
         UNIT_ASSERT_VALUES_EQUAL(stats[0].EventProcessingCountHistogram.TotalSamples, 2 * msgCount);
@@ -370,7 +372,7 @@ Y_UNIT_TEST_SUITE(ChangingThreadsCountInBasicExecutorPool) {
                 Actors[i]->Start(Actors[i]->SelfId(), msgCount);
             }
             for (size_t i = 0; i < Count; ++i) {
-                actorSystem.Send(ActorIds[i], new TEvMsg());
+                actorSystem.Send(ActorIds[i], NActors::NewEvent<TEvMsg>());
             }
         }
 
@@ -512,7 +514,7 @@ Y_UNIT_TEST_SUITE(ChangingThreadsCountInBasicExecutorPool) {
         });
         TActorId changerActorId = ctx.ActorSystem->Register(changerActor);
         changerActor->Start(changerActorId, msgCount);
-        ctx.ActorSystem->Send(changerActorId, new TEvMsg());
+        ctx.ActorSystem->Send(changerActorId, NActors::NewEvent<TEvMsg>());
 
         while (true) {
             size_t maxCounter = 0;

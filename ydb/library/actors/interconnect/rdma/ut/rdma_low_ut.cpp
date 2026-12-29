@@ -599,7 +599,7 @@ TEST_P(TCqMode, NotifyErrFromActorNotifiesAllRegisteredQpActors) {
     }
 
     const TActorId notifier = rdma.ActorSystem->Register(new TNotifyCqTerminalErrorActor(rdma.Cq, edge));
-    rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>()), 0);
+    rdma.ActorSystem->Send(IEventHandle::New(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>()), 0);
 
     auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
     ASSERT_TRUE(triggerResult);
@@ -654,7 +654,7 @@ TEST_P(TCqMode, ConcurrentRegisterAndNotifyErrEitherRejectsOrNotifies) {
         });
         registerThread.Start();
 
-        rdma.ActorSystem->Send(IEventHandle::Create(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>(ready, start)), 0);
+        rdma.ActorSystem->Send(IEventHandle::New(notifier, edge, NActors::NewEvent<TEvTriggerCqTerminalError>(ready, start)), 0);
 
         auto triggerResult = rdma.ActorSystem->GrabEdgeEvent<TEvCqTerminalErrorTriggered>(edge, TDuration::Seconds(5));
         registerThread.Join();

@@ -1089,7 +1089,7 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (TxId) {
-            ctx.Send(Event->Sender, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(TxId));
+            ctx.Send(Event->Sender, NActors::NewEvent<TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved>(TxId));
         }
     }
 };

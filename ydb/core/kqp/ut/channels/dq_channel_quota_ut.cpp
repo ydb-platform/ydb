@@ -377,17 +377,8 @@ struct TLocalProducerWithoutQuotaTest : public TSessionTest {
         Actors.insert(consumer);
         Runtime->Send(producer, Control0, new TEvTestPrivate::TEvStart(consumer), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() {
-            auto& registry = Service0->LocalBufferRegistry;
-            std::lock_guard lock(registry->Mutex);
-            for (const auto& [info, weakBuffer] : registry->LocalBuffers) {
-                if (auto buffer = weakBuffer.lock()) {
-                    std::lock_guard bufferLock(buffer->Mutex);
-                    if (buffer->InflightBytes.load() == 506) {
-                        return true;
-                    }
-                }
-            }
-            return false;
+            auto buffer = LocalBuffer();
+            return buffer && buffer->InflightBytes.load() == 506;
         }, TDuration::Seconds(10)), "the unquoted producer did not queue its data");
         UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Allocated.load(), 0);
         Runtime->Send(consumer, Control0, new TEvTestPrivate::TEvStart(producer), NodeIndex0, true);
@@ -538,6 +529,40 @@ Y_UNIT_TEST_SUITE(Channels20Quota) {
         TArrowBlockQuotaTest test;
         test.Local = false;
         test.Run();
+    }
+
+    Y_UNIT_TEST(LocalBufferRegistryLockReleasedOnBind) {
+        struct TCheckingQuotaManager : TTestQuotaManager {
+            explicit TCheckingQuotaManager(std::mutex& registryMutex)
+                : RegistryCheck(registryMutex)
+            {}
+
+            bool AllocateQuota(ui64 bytes, bool isOptional) override {
+                RegistryCheck.Check();
+                return TTestQuotaManager::AllocateQuota(bytes, isOptional);
+            }
+
+            TMutexFreeCheck RegistryCheck;
+        };
+
+        auto registry = std::make_shared<TLocalBufferRegistry>(nullptr, MakeIntrusive<NMonitoring::TDynamicCounters>(),
+            1_MB, 512_KB, 128_KB, false);
+        auto quota = std::make_shared<TCheckingQuotaManager>(registry->Mutex);
+        const TChannelFullInfo info(1, {}, {}, 0, 1, TCollectStatsLevel::None);
+        auto producer = registry->GetOrCreateLocalBuffer(registry, info, nullptr);
+        {
+            std::lock_guard lock(producer->Mutex);
+            UNIT_ASSERT(producer->ReserveInflight(100));
+        }
+        auto consumer = registry->GetOrCreateLocalBuffer(registry, info, quota);
+        quota->RegistryCheck.Wait();
+        UNIT_ASSERT(consumer == producer);
+        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Checks.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Violations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(quota->Allocated.load(), 100);
+        consumer.reset();
+        producer.reset();
+        UNIT_ASSERT_VALUES_EQUAL(quota->Freed.load(), 100);
     }
 
     Y_UNIT_TEST(LocalBufferLateQuotaAllocationFails1n) {

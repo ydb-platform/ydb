@@ -463,7 +463,7 @@ private:
                 return TStatus::Error;
             }
 
-            if (assumeDirectories) {
+            if (assumeDirectories && !State_->Configuration->UseRuntimeListing.GetOrDefault()) {
                 settings.push_back(ctx.NewList(settingsPos, { ctx.NewAtom(settingsPos, "directories", TNodeFlags::Default) }));
             }
             if (needsListingOnActors) {

@@ -197,7 +197,7 @@ private:
     const NYPath::TYPath Path_;
     const EMissingPathMode MissingPathMode_;
 
-    NYPath::TTokenizer Tokenizer_;
+    NYPath::TTokenizerWithoutDecoding Tokenizer_;
     IYsonConsumer* const UnderlyingConsumer_;
     TNullYsonConsumer NullConsumer_;
     EConsumerState State_ = EConsumerState::FollowingPath;

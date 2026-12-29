@@ -179,6 +179,7 @@ struct TAccelerationParams {
     double SlowDiskThreshold = DefaultSlowDiskThreshold;
     double PredictedDelayMultiplier = DefaultPredictedDelayMultiplier;
     ui32 MaxNumOfSlowDisks = DefaultMaxNumOfSlowDisks;
+    bool EnableStickyGetAcceleration = DefaultEnableStickyGetAcceleration;
 };
 
 class TBlobStorageGroupRequestActor : public TActor<TBlobStorageGroupRequestActor> {
@@ -628,6 +629,7 @@ struct TBlobStorageProxyControlWrappers {
     DEVICE_TYPE_SEPECIFIC_MEMORIZABLE_CONTROLS(SlowDiskThreshold);
     DEVICE_TYPE_SEPECIFIC_MEMORIZABLE_CONTROLS(PredictedDelayMultiplier);
     DEVICE_TYPE_SEPECIFIC_MEMORIZABLE_CONTROLS(MaxNumOfSlowDisks);
+    TMemorizableControlWrapper EnableStickyGetAcceleration = EnableStickyGetAccelerationDefaultControl;
 
 #undef DEVICE_TYPE_SEPECIFIC_MEMORIZABLE_CONTROLS
 

@@ -1,0 +1,14 @@
+SELECT
+    COUNT(*) OVER (
+        ORDER BY
+            key
+        RANGE BETWEEN CURRENT ROW AND CURRENT ROW
+    ) AS frame_size
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        key
+);

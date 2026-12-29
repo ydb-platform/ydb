@@ -17,7 +17,7 @@ namespace NKikimr::NReplication {
 namespace {
 
 bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
-    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
 }
 
 } // namespace
@@ -120,7 +120,7 @@ private:
 
         auto& record = ev->Get()->Record;
         if (record.GetErrorCode() == NPersQueue::NErrorCode::INITIALIZING) {
-            Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup(static_cast<ui64>(EWakeupType::InitOffset)));
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<NActors::TEvents::TEvWakeup>(static_cast<ui64>(EWakeupType::InitOffset)));
             return;
         }
 

@@ -18,6 +18,10 @@ void TRemoteTimestampProviderConfig::Register(TRegistrar registrar)
     registrar.Parameter("batch_period", &TThis::BatchPeriod)
         .Default(TDuration::MilliSeconds(10));
 
+    registrar.Parameter("max_timestamps_per_request", &TThis::MaxTimestampsPerRequest)
+        .GreaterThan(0)
+        .Default(1'000'000);
+
     registrar.Parameter("enable_timestamp_provider_discovery", &TThis::EnableTimestampProviderDiscovery)
         .Default(false);
     registrar.Parameter("timestamp_provider_discovery_period", &TThis::TimestampProviderDiscoveryPeriod)

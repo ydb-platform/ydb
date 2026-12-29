@@ -25,6 +25,8 @@ protected:
         return Replication;
     }
 
+    virtual IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const;
+
     bool HasWorkers() const;
     bool HasWorker(ui64 id) const;
     void RemoveWorkers(const TActorContext& ctx);
@@ -62,8 +64,10 @@ public:
     EDstState GetDstState() const override;
     void SetDstState(const EDstState value) override;
 
+    bool HasDstCreator() const override;
     bool IsExpectedDstCreator(const TActorId& actorId) const override;
     bool IsExpectedDstAlterer(const TActorId& actorId) const override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
 
     const TPathId& GetDstPathId() const override;
     void SetDstPathId(const TPathId& value) override;
@@ -96,6 +100,9 @@ public:
 
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
+    void ResetWorkerRegistar() override;
+    void MarkWorkerRunRejected() override { WorkerRunRejected = true; }
+    bool IsWorkerRunRejected() const override { return WorkerRunRejected; }
     void Reset(TActorId& actorId);
 
     void UpdateConfig(const NKikimrReplication::TReplicationConfig&) override;
@@ -108,6 +115,8 @@ public:
     bool CleansDstBeforeStream() const override { return false; }
 
 private:
+    bool ShouldWaitForCdcBeforeAlter() const;
+
     TReplication* const Replication;
     const ETargetKind Kind;
     const ui64 Id;
@@ -128,6 +137,7 @@ private:
     TActorId DstRemover;
     TActorId WorkerRegistar;
     TActorId WorkerRegistarProxy;
+    bool WorkerRunRejected = false;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

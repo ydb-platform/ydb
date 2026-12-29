@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -69,9 +70,8 @@ NKikimrConfig::TAppConfig MakeSubqueryAppConfig(bool equalNullsJoinKeys = false,
     // Without the mark join the decorrelation emulates it.
     appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinMark(markJoin);
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinEqualNulls(equalNullsJoinKeys);
@@ -669,6 +669,18 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool 
          )",
          R"([[4];[5];[6];[8];[9];[10];[12]])"},
 
+        // The grouping-set branches can independently evaluate the reviewed UDF.
+        {R"(
+            SELECT t1.a FROM `/Root/t1` as t1
+            WHERE t1.b IN (
+                SELECT t2.b FROM `/Root/t2` as t2
+                WHERE t2.a < t1.a AND Digest::IntHash64(CAST(t2.a AS Uint64)) >= 0
+                GROUP BY ROLLUP(t2.b, t2.d)
+            )
+            ORDER BY t1.a;
+         )",
+         R"([[4];[5];[6];[8];[9];[10];[12]])"},
+
         // The self-join and the IN subquery consume the same filtered source.
         {R"(
             $filtered = SELECT t.a FROM `/Root/t1` AS t
@@ -724,8 +736,8 @@ void TestDecorrelation(bool columnTables, bool equalNullsJoinKeys = false, bool 
         // Only the peephole path turns a call without arguments into a parameter.
         R"(CurrentUtcTimestamp() > Timestamp("2000-01-01T00:00:00Z"))",
         R"(CurrentUtcDate(t2.a) > Date("2000-01-01"))",
-        // This UDF is deterministic, but nothing says so for UDFs in general.
-        "Digest::IntHash64(CAST(t2.a AS Uint64)) >= 0",
+        // The inner UDF depends on the floating-point rounding mode.
+        "Math::Round(Math::Rint(CAST(t2.a AS Double)), 0) >= 0.0",
     };
 
     for (const auto& predicate : nondeterministicPredicates) {
@@ -954,6 +966,35 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
+
+    Y_UNIT_TEST_TWIN(ScalarSubqueryPreservesOptionalType, NativeParser) {
+        auto appConfig = MakeSubqueryAppConfig();
+        appConfig.MutableTableServiceConfig()->SetEnableNewYqlParser(NativeParser);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSubqueryTables(kikimr, /*columnTables=*/false);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+        const auto check = [&](const TString& sql, const TString& type, const TString& expected) {
+            const auto result = session.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << " " << result.GetIssues().ToString());
+            const auto& rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(rows.GetColumnsMeta().at(0).Type.ToString(), type, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(rows), expected, sql);
+        };
+
+        check("SELECT COUNT(*) FROM `/Root/t1`;", "Uint64", "[[12u]]");
+        check("$n = SELECT COUNT(*) FROM `/Root/t1`; SELECT $n;", "Uint64?", "[[[12u]]]");
+        check("SELECT (SELECT 123ul);", "Uint64?", "[[[123u]]]");
+        check("SELECT (SELECT MAX(a) FROM `/Root/t1`);", "Int64?", "[[[12]]]");
+
+        // On empty input a global count returns one row, while a grouped count returns none.
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0);", "Uint64?", "[[[0u]]]");
+        check("SELECT (SELECT COUNT(*) FROM `/Root/t1` WHERE a < 0 GROUP BY b);", "Uint64?", "[[#]]");
+        check(R"(
+            SELECT (SELECT COUNT(*) FROM `/Root/t2` AS t2 WHERE t2.a < t1.a)
+            FROM `/Root/t1` AS t1 WHERE t1.a = 1;
+        )", "Uint64?", "[[[0u]]]");
+    }
 
     Y_UNIT_TEST(CorrelatedScalarAggregateReuseDoesNotDuplicateVisibleColumns) {
         NKikimrConfig::TAppConfig appConfig;

@@ -116,6 +116,8 @@ public:
                 db.Table<Schema::TabletChannel>().Key(TabletId, channelId).Update<Schema::TabletChannel::Binding>(BoundChannels[channelId]);
                 db.Table<Schema::TabletChannel>().Key(TabletId, channelId).Update<Schema::TabletChannel::NeedNewGroup>(true);
                 newChannels.set(channelId);
+                tablet.ForcedGroupTargets.erase(channelId);
+                tablet.UnconfirmedForcedGroupTargets.erase(channelId);
                 tablet.ReleaseAllocationUnit(channelId);
             }
         }
@@ -198,7 +200,7 @@ public:
         SideEffects.Send(Sender, reply.Release(), 0, Cookie);
     }
 
-    void ProcessTablet(TLeaderTabletInfo& tablet) {
+    void ProcessTablet(TLeaderTabletInfo& tablet, TTransactionContext& txc) {
         if (tablet.IsReadyToAssignGroups()) {
             if (!std::exchange(tablet.IsMarkedForReassign, true)) {
                 Self->UpdateCounterTabletsReassigning(+1);
@@ -206,10 +208,7 @@ public:
             tablet.InitiateAssignTabletGroups();
         } else if (tablet.IsBootingSuppressed()) {
             // Tablet will never boot, so notify about creation right now
-            for (const TActorId& actor : tablet.ActorsToNotify) {
-                SideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, TabletId));
-            }
-            tablet.ActorsToNotify.clear();
+            tablet.NotifyTabletCreated(txc, SideEffects);
         } else {
             tablet.TryToBoot();
         }
@@ -371,7 +370,7 @@ public:
                     tablet->FollowerGroups.erase(followerGroupsEnd, tablet->FollowerGroups.end());
 
                     Self->CreateTabletFollowers(*tablet, db, SideEffects);
-                    ProcessTablet(*tablet);
+                    ProcessTablet(*tablet, txc);
 
                     YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute existing tablet updated successfully",
                         {"logPrefix", GetLogPrefix()},
@@ -567,7 +566,7 @@ public:
             }
         }
 
-        ProcessTablet(tablet);
+        ProcessTablet(tablet, txc);
 
         return true;
     }

@@ -1,4 +1,5 @@
 #include "ydb_root.h"
+#include "scheme_workload/scheme_workload.h"
 #include "ydb_service_experimental.h"
 
 #include <filesystem>
@@ -10,6 +11,10 @@ TClientCommandInternalRoot::TClientCommandInternalRoot(const TString& name, cons
     : TClientCommandRootCommon(name, settings)
 {
     AddCommand(std::make_unique<TCommandExperimental>());
+
+    auto* workload = dynamic_cast<TClientCommandTree*>(FindNextCommand("workload"));
+    Y_ENSURE(workload, "Expected a workload command tree");
+    workload->AddCommand(std::make_unique<TCommandWorkloadScheme>());
 }
 
 int NewInternalClient(int argc, char** argv) {

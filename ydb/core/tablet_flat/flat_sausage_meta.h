@@ -14,7 +14,6 @@ namespace NPageCollection {
     class TMeta {
     public:
         TMeta(TSharedData blob, ui32 group);
-        ~TMeta();
 
         ui32 TotalPages() const noexcept { return Header->Pages; }
 
@@ -69,7 +68,7 @@ namespace NPageCollection {
         const TEntry *Index = nullptr;
         const TExtra *Extra = nullptr;
         const char *InboundData = nullptr;
-        TVector<ui64> Steps;    /* Pages boundaries vector  */
+        TVector<ui64> Steps; /* Cumulative blob end offsets */
         ui32 SkippedPages_ = 0;
     };
 

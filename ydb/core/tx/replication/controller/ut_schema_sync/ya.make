@@ -25,6 +25,7 @@ SRCS(
     schema_sync_import_ut.cpp
     schema_sync_late_join_ut.cpp
     schema_sync_rounds_ut.cpp
+    schema_sync_sensors_ut.cpp
     schema_sync_states_ut.cpp
     schema_sync_topic_ut.cpp
     schema_sync_ut.cpp

@@ -55,7 +55,7 @@ namespace NKikimr::NDataStreams::V1 {
         }
 
         bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
-            return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+            return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
         }
 
         ui32 PartitionWriteSpeedInBytesPerSec(ui32 speedInKbPerSec) {
@@ -1517,7 +1517,7 @@ namespace NKikimr::NDataStreams::V1 {
         cmdRead->SetReadTimestampMs(ShardIterator.GetReadTimestamp());
         cmdRead->SetTimeoutMs(READ_TIMEOUT_MS);
         cmdRead->SetExternalOperation(true);
-        cmdRead->SetCanReadBatches(true);
+        cmdRead->AddSupportedBatchCodecs(Ydb::Topic::CODEC_BATCH_KAFKA);
 
         TAutoPtr<TEvPersQueue::TEvRequest> req(new TEvPersQueue::TEvRequest);
         req->Record.Swap(&request);

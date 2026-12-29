@@ -8,6 +8,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -15,6 +16,7 @@
 
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/udf/udf_types.h>
 
 #include <util/datetime/base.h>
@@ -35,6 +37,7 @@ using TEvImportDataRequest = TGrpcRequestOperationCall<Ydb::Import::ImportDataRe
     Ydb::Import::ImportDataResponse>;
 
 class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true> {
+    using TBase = TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>;
     using TNavigate = NSchemeCache::TSchemeCacheNavigate;
     using TEvNavigate = TEvTxProxySchemeCache::TEvNavigateKeySet;
     using TResolve = NSchemeCache::TSchemeCacheRequest;
@@ -168,6 +171,10 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         }
 
         for (const auto& [_, column] : entry.Columns) {
+            if (column.IsBuildInProgress) {
+                return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR,
+                    TStringBuilder() << "ImportData is unavailable while column " << column.Name << " is being built");
+            }
             Y_ABORT_UNLESS(Columns.emplace(column.Name, column).second);
         }
 
@@ -234,6 +241,8 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
 
         auto ev = MakeHolder<TEvDataShard::TEvUploadRowsRequest>();
         ev->Record.SetTableId(KeyDesc->TableId.PathId.LocalPathId);
+        ev->Record.SetSchemaVersion(KeyDesc->TableId.SchemaVersion);
+        ev->Record.SetRequireNoActiveColumnBuild(true);
         if (Request != nullptr && Request->GetInternalToken() != nullptr) {
             ev->Record.SetUserSID(Request->GetInternalToken()->GetUserSID());
         }
@@ -410,6 +419,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TError::OK:
             return Reply(MakeOperation(StatusIds::SUCCESS));
+        case NKikimrTxDataShard::TError::SCHEME_CHANGED:
         case NKikimrTxDataShard::TError::SCHEME_ERROR:
             return Reply(StatusIds::SCHEME_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::BAD_ARGUMENT:
@@ -418,6 +428,17 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return Reply(StatusIds::TIMEOUT, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::WRONG_SHARD_STATE:
             return Reply(StatusIds::OVERLOADED, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
+        case NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED:
+            if (record.IssuesSize()) {
+                return Reply(StatusIds::UNAVAILABLE, record.GetIssues());
+            }
+            if (record.GetStatus() == NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                auto operation = MakeOperation(StatusIds::UNAVAILABLE);
+                NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(false, true), operation.mutable_issues());
+                return Reply(operation);
+            }
+            [[fallthrough]];
         default:
             return Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         };
@@ -433,7 +454,7 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
     }
 
 public:
-    using TRpcRequestActor<TImportDataRPC, TEvImportDataRequest, true>::TRpcRequestActor;
+    using TBase::TBase;
 
     void Bootstrap() {
         if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
@@ -448,6 +469,13 @@ public:
         }
 
         GetProxyServices();
+    }
+
+    void PassAway() override {
+        if (LeaderPipeCache) {
+            Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        }
+        TBase::PassAway();
     }
 
 private:

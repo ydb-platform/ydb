@@ -606,7 +606,7 @@ public:
         const TString& optLLVM)
         : TBaseComputation(ctx.Mutables, EValueRepresentation::Boxed)
         , Width_(AS_TYPE(TStructType, itemType)->GetMembersCount())
-        , CodecCtx_(ctx.Env, ctx.FunctionRegistry, &ctx.HolderFactory)
+        , CodecCtx_(ctx.Env, &ctx.HolderFactory)
         , ClusterUrl_(clusterUrl)
         , Token_(token)
         , SamplingSpec_(samplingSpec)

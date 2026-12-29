@@ -915,7 +915,6 @@ namespace NActors {
         poolStats.CurrentThreadCount = GetThreadCount();
         poolStats.DefaultThreadCount = GetDefaultThreadCount();
         poolStats.MaxThreadCount = GetMaxThreadCount();
-        poolStats.SpinningTimeUs = Ts2Us(SpinningTimeUs);
         poolStats.SpinThresholdUs = Ts2Us(SpinThresholdCycles);
         if (Harmonizer) {
             TPoolHarmonizerStats stats = Harmonizer->GetPoolStats(PoolId);

@@ -71,6 +71,7 @@ public:
         NActors::TActorSystem* actorSystem,
         NActors::TActorId partitionActorId,
         const TDiskDescription& diskDescription,
+        const TString& ddiskPoolName,
         ui64 blockCount,
         ui32 blockSize,
         TVector<IDirectBlockGroupPtr> directBlockGroups,

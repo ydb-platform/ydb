@@ -386,8 +386,8 @@ static void WaitForDropDatabaseAccess(TTestActorRuntime& runtime, const TString&
         entry.SyncVersion = true;
         entry.ShowPrivatePath = true;
 
-        runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))));
         auto ev = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
             sender, deadline - TInstant::Now());
         UNIT_ASSERT_C(ev, "Timed out waiting for scheme cache response: " << lastResult);

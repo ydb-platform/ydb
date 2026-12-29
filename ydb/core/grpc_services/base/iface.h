@@ -40,7 +40,8 @@ public:
     // An empty base means the request's database path. A relative base is resolved
     // against that database; an absolute base is used as-is.
     // With relative paths disabled, base is ignored and only aliases are applied.
-    TString NormalizePath(TStringBuf path, TStringBuf base = {}) const;
+    // logicalPath receives the resolved path before alias mapping, for client-visible names.
+    TString NormalizePath(TStringBuf path, TStringBuf base = {}, TString* logicalPath = nullptr) const;
 
     virtual TMaybe<TString> GetTraceId() const = 0;
     virtual NWilson::TTraceId GetWilsonTraceId() const = 0;

@@ -93,6 +93,10 @@ struct Schema: NIceDb::Schema {
         LastCleanupSnapshotStep = 23,
         LastCleanupSnapshotTxId = 24,
         SubDomainSmallBlobsQuotaExceeded = 25,
+        LastCommittedNoTxStep = 26,
+        LastCommittedNoTxId = 27,
+        LastInternalCommitStep = 28,
+        LastInternalCommitTxId = 29,
     };
 
     enum class EInsertTableIds: ui8 {
@@ -121,7 +125,8 @@ struct Schema: NIceDb::Schema {
         TxStates = 17,
         TxEvents = 18,
         TableInfoV1 = 19,
-        CutHistoryRequests = 20
+        CutHistoryRequests = 20,
+        TableTruncateMarkers = 21,
     };
 
     struct CutHistoryRequests: Table<(ui32)ECommonTables::CutHistoryRequests> {
@@ -256,6 +261,17 @@ struct Schema: NIceDb::Schema {
         using TKey = TableKey<PathId, SchemeShardLocalPathId>;
         using TColumns =
             TableColumns<PathId, SchemeShardLocalPathId, DropStep, DropTxId, CopyStep, CopyTxId, IsReadOnly, LastCompletedBackupTransaction>;
+    };
+
+    struct TableTruncateMarkers: Table<(ui32)ECommonTables::TableTruncateMarkers> {
+        struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct PlanStep: Column<2, NScheme::NTypeIds::Uint64> {};
+
+        struct TxId: Column<3, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<InternalPathId, PlanStep, TxId>;
+        using TColumns = TableColumns<InternalPathId, PlanStep, TxId>;
     };
 
     struct TableVersionInfo: Table<(ui32)ECommonTables::TableVersionInfo> {
@@ -803,7 +819,7 @@ struct Schema: NIceDb::Schema {
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests, EssentialStats>;
+        CutHistoryRequests, EssentialStats, TableTruncateMarkers>;
 
     //
 
@@ -901,6 +917,16 @@ struct Schema: NIceDb::Schema {
 
     static void SaveSpecialValue(NIceDb::TNiceDb& db, EValueIds key, ui64 value) {
         db.Table<Value>().Key((ui32)key).Update(NIceDb::TUpdate<Value::Digit>(value));
+    }
+
+    static void SaveMaxCommittedNoTxSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxId, snapshot.GetTxId());
+    }
+
+    static void SaveMaxInternalCommitSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastInternalCommitStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastInternalCommitTxId, snapshot.GetTxId());
     }
 
     template <class TMessage>
@@ -1001,6 +1027,14 @@ struct Schema: NIceDb::Schema {
         db.Table<TableInfoV1>()
             .Key(pathId.GetRawValue(), dstSchemeShardLocalPathId.GetRawValue())
             .Update(NIceDb::TUpdate<TableInfoV1::IsReadOnly>(isReadOnly));
+    }
+
+    static void SaveTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Update();
+    }
+
+    static void EraseTableTruncateMarker(NIceDb::TNiceDb& db, TInternalPathId pathId, const NOlap::TSnapshot& snapshot) {
+        db.Table<TableTruncateMarkers>().Key(pathId.GetRawValue(), snapshot.GetPlanStep(), snapshot.GetTxId()).Delete();
     }
 
     static void SaveTableVersionInfo(

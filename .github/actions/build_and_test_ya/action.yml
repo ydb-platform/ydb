@@ -256,6 +256,13 @@ runs:
         # to reduce collisions with processes outside PortManager.
         VALID_PORT_RANGE: "10000:30000"
         GITHUB_TOKEN: ${{ github.token }}
+        # -X also schedules suites missing from the last run, including those cut by ygdiff.
+        # Keep the filter outside run to stay below the Actions expression length limit.
+        RETRY_SUITE_FILTER: |-
+          [.results[] | select(.suite == true and (.type == "test" or .type == "style"))]
+          | group_by(.name)
+          | map({suite_type: .[0].name, path: (map(.path) | unique)})
+          | if length == 0 then error("No suites in the previous test report") else . end
         COLLECT_COREDUMPS: ${{ inputs.collect_coredumps != 'false' }}
         PR_NUMBER: ${{ github.event.number || inputs.pull_number }}
         GITHUB_REF_NAME: ${{ github.ref_name }}
@@ -392,7 +399,7 @@ runs:
 
         params+=(
           -DCONSISTENT_DEBUG
-          # Keep chunk archives separate to avoid merging and repacking them.
+          # Preserve chunk output paths for diagnostics without merging their files.
           --dont-merge-split-tests
           --test-failure-code 0 --build-all
           --cache-size 2TB --force-build-depends
@@ -533,6 +540,10 @@ runs:
               MUTED_YAML_PATH="$CURRENT_PUBLIC_DIR/muted_tests.yaml"
               python3 .github/scripts/tests/mute/mute_utils.py convert_muted_txt_to_yaml "$MUTED_YA_FILE" "$PREV_REPORT" > $MUTED_YAML_PATH
               RERUN_FAILED_OPT="-X --build-only-test-deps --test-blacklist-path $MUTED_YAML_PATH"
+              if [ "${{ inputs.increment }}" = "true" ]; then
+                gzip -dc "${PREV_REPORT%/*}/orig_report.json.gz" | jq -ce "$RETRY_SUITE_FILTER" > "$CURRENT_PUBLIC_DIR/retry_suites.json"
+                RERUN_FAILED_OPT+=" --test-whitelist-path $CURRENT_PUBLIC_DIR/retry_suites.json"
+              fi
             else
               RERUN_FAILED_OPT=""
             fi

@@ -25,10 +25,6 @@ from cpython.bytes cimport (
     PyBytes_GET_SIZE,
 )
 from cpython.dict cimport PyDict_Next, PyDict_Copy, PyDict_Check
-IF PYTHON2:
-    from cpython.int cimport PyInt_FromLong
-ELSE:
-    from cpython.long cimport PyLong_FromLong
 from cpython.long cimport PyLong_AsUnsignedLong
 from cpython.list cimport PyList_GET_SIZE, PyList_GET_ITEM
 from cpython.object cimport (
@@ -895,6 +891,13 @@ cdef inline C.yson_event_type _c_yson_reader_get_next_event(
     return event_type
 
 
+cdef inline object _int64_to_py(int64_t value):
+    # Python 2: keep int when the value fits, because dumps() treats a long as uint64
+    if <long>value == value:
+        return <long>value
+    return value
+
+
 cdef object _c_yson_reader_get_scalar(C.yson_reader* c_reader):
     cdef C.yson_scalar_type scalar_type
 
@@ -904,10 +907,7 @@ cdef object _c_yson_reader_get_scalar(C.yson_reader* c_reader):
     elif scalar_type == C.YSON_SCALAR_BOOLEAN:
         return C.yson_reader_get_boolean(c_reader)
     elif scalar_type == C.YSON_SCALAR_INT64:
-        IF PYTHON2:
-            return PyInt_FromLong(C.yson_reader_get_int64(c_reader))
-        ELSE:
-            return PyLong_FromLong(C.yson_reader_get_int64(c_reader))
+        return _int64_to_py(C.yson_reader_get_int64(c_reader))
     elif scalar_type == C.YSON_SCALAR_UINT64:
         return ConstructPyNumberFromUint(C.yson_reader_get_uint64(c_reader))
     elif scalar_type == C.YSON_SCALAR_FLOAT64:
@@ -1115,10 +1115,7 @@ cdef object _c_yson_unicode_reader_get_scalar(C.yson_reader* c_reader):
     elif scalar_type == C.YSON_SCALAR_BOOLEAN:
         return C.yson_reader_get_boolean(c_reader)
     elif scalar_type == C.YSON_SCALAR_INT64:
-        IF PYTHON2:
-            return PyInt_FromLong(C.yson_reader_get_int64(c_reader))
-        ELSE:
-            return PyLong_FromLong(C.yson_reader_get_int64(c_reader))
+        return _int64_to_py(C.yson_reader_get_int64(c_reader))
     elif scalar_type == C.YSON_SCALAR_UINT64:
         return ConstructPyNumberFromUint(C.yson_reader_get_uint64(c_reader))
     elif scalar_type == C.YSON_SCALAR_FLOAT64:

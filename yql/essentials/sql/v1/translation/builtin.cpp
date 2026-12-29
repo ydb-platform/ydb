@@ -4015,15 +4015,30 @@ TNodeResult BuildBuiltinFunc(
         if (!ctx.EnsureAvailable(pos, NYql::NFeature::SparkTranslator)) {
             return std::unexpected(ESQLError::Basic);
         }
-        const NYql::NSpark::TFunction* functionInfo = NYql::NSpark::FindFunction(lowerName);
-        if (!functionInfo || (!functionInfo->IsAggregate && functionInfo->BindingName.empty())) {
+        const NYql::NSpark::TFunction* functionInfo = NYql::NSpark::FindYqlFunction(lowerName);
+        if (!functionInfo) {
             return TNonNull(TNodePtr(new TInvalidBuiltin(pos, TStringBuilder() << "Unknown Spark function: " << name)));
         }
         if (args.size() < functionInfo->MinArgs || args.size() > functionInfo->MaxArgs) {
             return TNonNull(TNodePtr(new TInvalidBuiltin(pos, TStringBuilder() << name << " expected from "
                                                                                << functionInfo->MinArgs << " to " << functionInfo->MaxArgs << " arguments, but got: " << args.size())));
         }
+        if (lowerName == "array") {
+            return TNonNull(TNodePtr(new TCallNodeImpl(pos, args.empty() ? "EmptyList" : "AsList", args)));
+        }
+        if (lowerName == "concat") {
+            auto* empty = new TCallNodeImpl(pos, "Nothing", {new TCallNodeImpl(pos, "OptionalType", {BuildDataType(pos, "Utf8")})});
+            return TNonNull(TNodePtr(new TCallNodeImpl(pos, "Coalesce", {new TCallNodeImpl(pos, "SqlConcat", args), empty})));
+        }
         ctx.RequiredModules.emplace("spark_module", "/lib/yql/spark.yqls");
+        if (lowerName == "raise_error" && args.size() == 2) {
+            // Apply the UDF at the SQL call site so runtime diagnostics retain its position.
+            auto udf = ApplySparkBinding(pos, "raise_error_typed", {args[1]});
+            return TNonNull(TNodePtr(new TCallNodeImpl(pos, "Apply", {udf, args[0]})));
+        }
+        if (lowerName == "coalesce") {
+            return TNonNull(args.size() == 1 ? args.front() : ApplySparkBinding(pos, "ifnull", args));
+        }
         if (functionInfo->IsAggregate) {
             if (!isYqlSelect) {
                 return TNonNull(TNodePtr(new TInvalidBuiltin(pos, "Spark aggregate functions require YqlSelect mode")));
@@ -4644,7 +4659,7 @@ TNodeResult BuildBuiltinFunc(
             TStringBuilder b;
             b << "Unknown builtin: " << name;
             const NYql::NSpark::TFunction* sparkFunction = NYql::NSpark::FindFunction(lowerName);
-            const bool hasSparkAlias = sparkFunction && !sparkFunction->IsAggregate && !sparkFunction->BindingName.empty() && ctx.IsAvailable(NYql::NFeature::SparkTranslator);
+            const bool hasSparkAlias = sparkFunction && !sparkFunction->IsAggregate && ctx.IsAvailable(NYql::NFeature::SparkTranslator);
             const bool isAggregateFunc = NYql::NPg::HasAggregation(name, NYql::NPg::EAggKind::Normal);
             const bool isNormalFunc = NYql::NPg::HasProc(name, NYql::NPg::EProcKind::Function);
             if (hasSparkAlias) {
@@ -4836,11 +4851,9 @@ void EnumerateBuiltins(const std::function<void(std::string_view name, const TFu
     }
 
     NYql::NSpark::EnumerateFunctions([&map](const TString& name, const NYql::NSpark::TFunction& function) {
-        if (function.IsAggregate || !function.BindingName.empty()) {
-            map[TString("Spark::") + name] = {
-                .Kind = function.IsAggregate ? "Agg" : "Normal",
-            };
-        }
+        map[TString("Spark::") + name] = {
+            .Kind = function.IsAggregate ? "Agg" : "Normal",
+        };
     });
 
     for (const auto& [name, info] : map) {

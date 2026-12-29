@@ -266,8 +266,21 @@ const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::Fi
     }
 
     TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
+    const auto target = ForcedGroupTargets.find(channelId);
+    const bool forced = target != ForcedGroupTargets.end();
+    if (forced && !Hive.RequiresForcedReassignValidation(*this)) {
+        return &target->second;
+    }
     if (storagePool && (!NodeFilter.BackupPileId || storagePool->BackupPileAddedGeneration == NodeFilter.BackupPileAddedGeneration)) {
         auto params = Hive.BuildGroupParametersForChannel(*this, channelId);
+        if (forced) {
+            // On replay, check the exact target against the current bridge placement.
+            const auto group = storagePool->Groups.find(target->second.GetGroupID());
+            if (group != storagePool->Groups.end() && group->second.IsActive()
+                    && TStorageGroupInfo::MatchesPlacement(group->second.GroupParameters, *params)) {
+                return &group->second.GroupParameters;
+            }
+        }
         const TStorageGroupInfo* currentGroup = nullptr;
 
         // searching for last change of this channel
@@ -277,6 +290,11 @@ const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::Fi
             if (itGroup != storagePool->Groups.end()) {
                 currentGroup = &itGroup->second;
             }
+        }
+
+        // If the forced target disappeared on replay, keep the previous placement when it is still eligible.
+        if (forced && currentGroup && currentGroup->IsMatchesParameters(*params)) {
+            return &currentGroup->GroupParameters;
         }
 
         switch (ChannelProfileReassignReason) {
@@ -396,6 +414,18 @@ void TLeaderTabletInfo::ActualizeTabletStatistics(TInstant now) {
     for (TTabletInfo& follower : Followers) {
         follower.ActualizeTabletStatistics(now);
     }
+}
+
+void TLeaderTabletInfo::NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects) {
+    if (ActorsToNotify.empty()) {
+        return;
+    }
+    for (const TActorId& actor : ActorsToNotify) {
+        sideEffects.Send(actor, new TEvHive::TEvTabletCreationResult(NKikimrProto::OK, Id));
+    }
+    ActorsToNotify.clear();
+    NIceDb::TNiceDb db(txc.DB);
+    db.Table<Schema::Tablet>().Key(Id).UpdateToNull<Schema::Tablet::ActorsToNotify, Schema::Tablet::ActorToNotify>();
 }
 
 void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {

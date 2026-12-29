@@ -2,11 +2,11 @@
 import json
 from urllib.request import urlopen
 from ydb.public.api.protos import ydb_keyvalue_pb2
-from hamcrest import assert_that
+from hamcrest import assert_that, greater_than
 
-from ydb.tests.library.common.delayed import wait_tablets_are_active
+from ydb.tests.library.common.delayed import wait_tablets_are_active, wait_tablets_state_by_id
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
-from ydb.tests.library.common.types import Erasure, TabletTypes
+from ydb.tests.library.common.types import Erasure, TabletStates, TabletTypes
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
@@ -80,7 +80,18 @@ class TestHive(object):
         assert all(groups[int(entry['GroupID'])] == str(self.erasure)
                    for channel in channels for entry in channel['History'])
         self.cluster.add_storage_pool(erasure=self.erasure)
-        self.client.tablet_kill(TabletTypes.FLAT_HIVE.tablet_id_for(0))
+
+        hive_id = TabletTypes.FLAT_HIVE.tablet_id_for(0)
+        hive, = self.client.tablet_state(tablet_ids=[hive_id]).TabletStateInfo
+        self.client.tablet_kill(hive_id, assert_success=True)
+        wait_tablets_state_by_id(
+            self.client,
+            TabletStates.Active,
+            tablet_ids=[hive_id],
+            skip_generations={hive_id: hive.Generation},
+            generation_matcher=greater_than,
+            timeout_seconds=TIMEOUT_SECONDS,
+        )
 
         wait_tablets_are_active(self.client, tablet_ids)
         self.check_value(table_path)

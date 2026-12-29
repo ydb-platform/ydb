@@ -129,7 +129,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         if (ev->InterconnectSession) {
             auto sessionsIt = Sessions.find(ev->InterconnectSession);
             if (sessionsIt == Sessions.end()) {
-                Send(ev->InterconnectSession, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+                Send(ev->InterconnectSession, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
                 Sessions[ev->InterconnectSession].Publishers.insert(ev->Sender);
             } else {
                 sessionsIt->second.Publishers.insert(ev->Sender);
@@ -193,7 +193,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         if (sessionsIt != Sessions.end()) {
             sessionsIt->second.Subscribers.erase(subscriber);
             if (sessionsIt->second.Empty()) {
-                Send(sessionsIt->first, new TEvents::TEvUnsubscribe());
+                Send(sessionsIt->first, NActors::NewEvent<TEvents::TEvUnsubscribe>());
                 Sessions.erase(sessionsIt);
             }
         }
@@ -207,7 +207,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         if (sessionsIt != Sessions.end()) {
             sessionsIt->second.Publishers.erase(publisher);
             if (sessionsIt->second.Empty()) {
-                Send(sessionsIt->first, new TEvents::TEvUnsubscribe());
+                Send(sessionsIt->first, NActors::NewEvent<TEvents::TEvUnsubscribe>());
                 Sessions.erase(sessionsIt);
             }
         }
@@ -216,7 +216,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
     void PassAway() override {
 
         for (const auto& [session, sessionSubscribers] : Sessions) {
-            Send(session, new TEvents::TEvUnsubscribe());
+            Send(session, NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
 
         for (const auto& xpair : IndexOwner) {
@@ -245,7 +245,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
                 {"clusterStateGuid", Info->ClusterStateGuid},
                 {"msgGuid", msgGuid});
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
+                NActors::NewEvent<NStorage::TEvNodeWardenNotifyConfigMismatch>(sender.NodeId(), msgGeneration, msgGuid));
         }
     }
 
@@ -281,7 +281,7 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
                 subscriber.Session = ev->InterconnectSession;
                 auto sessionsIt = Sessions.find(ev->InterconnectSession);
                 if (sessionsIt == Sessions.end()) {
-                    Send(ev->InterconnectSession, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+                    Send(ev->InterconnectSession, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
                     Sessions[ev->InterconnectSession].Subscribers.insert(ev->Sender);
                 } else {
                     sessionsIt->second.Subscribers.insert(ev->Sender);
@@ -445,7 +445,7 @@ public:
     void Bootstrap() {
         auto localNodeId = SelfId().NodeId();
         auto whiteboardId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(localNodeId);
-        Send(whiteboardId, new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddRole("StateStorageBoard"));
+        Send(whiteboardId, NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddRole>("StateStorageBoard"));
         Become(&TThis::StateWork);
     }
 

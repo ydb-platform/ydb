@@ -16,7 +16,9 @@ SRCS(
     ydb_bridge.cpp
     ydb_bridge_list.cpp
     ydb_cluster.cpp
+    ydb_database.cpp
     ydb_database_attribute.cpp
+    ydb_database_config.cpp
     ydb_config.cpp
     ydb_debug.cpp
     ydb_diagnostics.cpp
@@ -25,6 +27,7 @@ SRCS(
     ydb_dynamic_config.cpp
     ydb_embedded.cpp
     ydb_latency.cpp
+    ydb_maintenance.cpp
     ydb_node_config.cpp
     ydb_ping.cpp
     ydb_profile.cpp
@@ -40,6 +43,7 @@ SRCS(
     ydb_service_table.cpp
     ydb_sql.cpp
     ydb_storage_config.cpp
+    ydb_tablet.cpp
     ydb_tools_infer.cpp
     ydb_tools.cpp
     ydb_workload.cpp
@@ -55,6 +59,7 @@ PEERDIR(
     library/cpp/histogram/hdr
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/retry
     library/cpp/threading/local_executor
     ydb/library/arrow_inference
     ydb/library/backup
@@ -63,6 +68,7 @@ PEERDIR(
     ydb/library/workload
     ydb/library/yaml_config/public
     ydb/library/yverify_stream
+    ydb/public/lib/json_value
     ydb/public/lib/stat_visualization
     ydb/public/lib/ydb_cli/commands/command_base
     ydb/public/lib/ydb_cli/commands/interactive

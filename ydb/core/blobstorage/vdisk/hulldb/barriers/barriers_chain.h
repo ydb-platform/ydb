@@ -71,16 +71,19 @@ namespace NKikimr {
 
             ///////////////////////////////////////////////////////////////////////////////////////
             void Update(
-                const TIngressCache *ingrCache,
+                const TBlobStorageGroupInfo& info,
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec);
+            TMaybe<TCurrentBarrier> FindNewQuorum(const TBlobStorageGroupInfo& info) const;
+            void Advance(const TCurrentBarrier& barrier);
             TMaybe<TCurrentBarrier> GetBarrier() const {
                 return CurrentBarrier;
             }
             void Output(IOutputStream &str, const TIngressCache *ingrCache) const;
 
         private:
+            bool CanAdvance(const TBarrierValue& value) const;
             using TChain = TMap<TTabletCmdId, TTabletCmdValue>;
             TChain Chain;
             TMaybe<TCurrentBarrier> CurrentBarrier;

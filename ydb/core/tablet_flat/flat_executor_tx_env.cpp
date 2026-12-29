@@ -15,6 +15,10 @@ namespace NTabletFlatExecutor {
         public:
             EPageCacheEvent EventKind(ui32 eventType) const noexcept override;
             TPageCacheResult ReadResult(NActors::IEventBase& event) const override;
+            THolder<NActors::IEventBase> MakeSharedMetadataRequest(
+                NBlockIO::EPriority priority,
+                TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections,
+                ui64 cookie) const override;
             THolder<NActors::IEventBase> MakePageRequest(NBlockIO::EPriority priority,
                 TIntrusiveConstPtr<NPageCollection::IPageCollection> collection,
                 TVector<NTable::NPage::TPageLocation> locations, ui64 cookie) const override;
@@ -92,6 +96,27 @@ namespace NTabletFlatExecutor {
         return replayStickyWalks;
     }
 
+    void TPrivatePageCacheBackend::TrackPendingMetadata(const TLogoBlobID& id) {
+        if (!Cache_ || !Cache_->FindPageCollection(id)) {
+            PendingMetadataCollections.insert(id);
+        }
+    }
+
+    void TPrivatePageCacheBackend::ReleasePendingMetadata(
+        const IPageCacheRestartState* restartState, TPageCacheEventSender send) {
+        const auto* retained = restartState
+            ? CheckedCast<const TPrivatePageCacheRestartState*>(restartState)
+            : nullptr;
+        for (auto it = PendingMetadataCollections.begin(); it != PendingMetadataCollections.end();) {
+            if (retained && retained->PageCollections.contains(*it)) {
+                ++it;
+            } else {
+                send(MakeHolder<NSharedCache::TEvDetach>(*it));
+                PendingMetadataCollections.erase(it++);
+            }
+        }
+    }
+
     void TPrivatePageCacheBackend::CaptureForRestart(THolder<IPageCacheRestartState>& restartState) const {
         if (Cache_) {
             auto captured = MakeHolder<TPrivatePageCacheRestartState>();
@@ -135,12 +160,17 @@ namespace NTabletFlatExecutor {
         if (restartState) {
             const auto& saved = CheckedCast<const TPrivatePageCacheRestartState*>(restartState)->PageCollections;
             for (size_t slot : xrange(collections.size())) {
-                if (const auto* collection = saved.FindPtr(collections[slot].Label())) {
-                    prebuilt[slot] = *collection;
+                const auto& requestedId = collections[slot];
+                if (const auto* collection = saved.FindPtr(requestedId.Label())) {
+                    const auto* descriptor = dynamic_cast<const NPageCollection::TPageCollection*>(
+                        (*collection)->PageCollection.Get());
+                    if (descriptor && descriptor->GetId() == requestedId) {
+                        prebuilt[slot] = *collection;
+                    }
                 }
             }
         }
-        return MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(prebuilt));
+        return MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(prebuilt), true);
     }
 
     void TPrivatePageCacheBackend::PrepareCollectionModes(
@@ -188,6 +218,7 @@ namespace NTabletFlatExecutor {
         const TIntrusivePtr<TPrivatePageCache::TPageCollection>& pageCollection, ECacheMode cacheMode,
         TVector<NPageCollection::TBtreeSeed> btreeSeeds, bool replayStickyWalk, TPageCacheEventSender send) {
         auto syncPages = Cache_->AddPageCollection(pageCollection);
+        PendingMetadataCollections.erase(pageCollection->Id);
         send(MakeHolder<NSharedCache::TEvAttach>(
             pageCollection->PageCollection, cacheMode, std::move(btreeSeeds), replayStickyWalk));
         if (syncPages) {
@@ -239,7 +270,17 @@ namespace NTabletFlatExecutor {
             .WaitPad = result.WaitPad,
             .Cookie = result.Cookie,
             .PageCount = result.Pages.size(),
+            .Kind = result.SharedCollections.empty() ? EPageCacheResultKind::Pages
+                                                     : EPageCacheResultKind::SharedMetadata,
         };
+    }
+
+    THolder<NActors::IEventBase> TPrivatePageCacheProtocol::MakeSharedMetadataRequest(
+        NBlockIO::EPriority priority,
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections,
+        ui64 cookie) const
+    {
+        return MakeHolder<NSharedCache::TEvRequest>(priority, std::move(collections), cookie);
     }
 
     THolder<NActors::IEventBase> TPrivatePageCacheProtocol::MakePageRequest(NBlockIO::EPriority priority,
@@ -380,7 +421,7 @@ THolder<NActors::IEventBase> TEnv::MakeRequest(NTabletFlatExecutor::NBlockIO::EP
 }
 
 THolder<IPartLoaderEnv> TEnv::MakeLoaderEnvironment() const {
-    return MakeHolder<TLoader::TLoaderEnv>(TVector<TIntrusivePtr<TLoader::TPageCollection>>{});
+    return MakeHolder<TLoader::TLoaderEnv>(TVector<TIntrusivePtr<TLoader::TPageCollection>>{}, true);
 }
 
 } // namespace NKikimr::NTable::NFwd

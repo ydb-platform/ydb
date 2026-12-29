@@ -65,6 +65,8 @@ void WaitStreamCreatorTopicSettings(MainTestCase& testCase, const TString& topic
     UNIT_FAIL("Replication has not configured the changefeed topic");
 }
 
+}
+
 void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& topicPath) {
     WaitStreamCreatorTopicSettings(testCase, topicPath);
     NYdb::NTopic::TAlterTopicSettings settings;
@@ -85,8 +87,6 @@ void AllowSingleTopicSplitUnderLightLoad(MainTestCase& testCase, const TString& 
         Sleep(TDuration::Seconds(1));
     }
     UNIT_FAIL("The changefeed topic stayed under operation");
-}
-
 }
 
 NYdb::NTable::TTableDescription DescribeTable(MainTestCase& testCase, const std::string& table,

@@ -901,7 +901,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         auto snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT_VALUES_EQUAL(1, snapshot.VChunks.size());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -922,7 +922,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT_VALUES_EQUAL(1, snapshot.FreshDDisks.size());
         UNIT_ASSERT(snapshot.FreshDDisks.at(0).Get(0));
@@ -947,7 +947,7 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
 
         snapshot = WaitFuture(
             executor,
-            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::PerVChunk),
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
             WaitTimeout);
         UNIT_ASSERT(snapshot.FreshDDisks.at(0).Get(0));
     }
@@ -3654,6 +3654,86 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             0u,
             service.RemoveHostRequests[0].DirectBlockGroupId);
         UNIT_ASSERT_VALUES_EQUAL(2u, service.RemoveHostRequests[0].HostIndex);
+    }
+
+    // RequestRemoveHost() is called from the mon page thread and passes the
+    // same validation on the executor. The detail snapshot reports per host
+    // whether the removal is accepted.
+    Y_UNIT_TEST_F(ShouldRequestRemoveHostFromMonPage, TDBGFixture)
+    {
+        constexpr ui32 grownHostCount = DirectBlockGroupHostCount + 1;
+        constexpr ui64 vChunkSize = MaxVChunkSize;
+
+        auto executor = MakeExecutor();
+        auto dbg = MakeDirectBlockGroup(
+            executor,
+            std::make_unique<TStorageTransportMock>(),
+            MakeDDiskIds(100, grownHostCount),
+            MakeDDiskIds(100 + grownHostCount, grownHostCount));
+
+        auto initialReady = RunAndGetInitialReady(dbg);
+        WaitReady(executor, initialReady);
+
+        // A host is removed only after the PBuffer restore is published.
+        WaitFuture(
+            executor,
+            RunOnExecutor(
+                executor,
+                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                .GetValue(WaitTimeout),
+            WaitTimeout);
+
+        auto config = TVChunkConfig::MakeDefault(
+            100,
+            grownHostCount,
+            DefaultPrimaryCount);
+        config.DisableHost(2);
+        auto vchunk = std::make_shared<TVChunk>(
+            Runtime->GetActorSystem(0),
+            TraceService.get(),
+            Service.get(),
+            DiskDescription,
+            config,
+            false,
+            TDirtyMapStateProto(),
+            dbg,
+            3,
+            DefaultBlockSize,
+            vChunkSize);
+
+        RunOnExecutor(
+            executor,
+            [&]
+            {
+                dbg->Register(vchunk);
+                return true;
+            })
+            .GetValue(WaitTimeout);
+
+        // Still enabled in the vchunk -> rejected.
+        dbg->RequestRemoveHost(3);
+        // Disabled in every registered vchunk -> routed.
+        dbg->RequestRemoveHost(2);
+
+        // The snapshot is built on the executor after both requests.
+        auto snapshot = WaitFuture(
+            executor,
+            dbg->BuildMonSnapshot(EDbgMonSnapshotDetail::Full),
+            WaitTimeout);
+
+        UNIT_ASSERT_VALUES_EQUAL(1u, Service->RemoveHostRequests.size());
+        UNIT_ASSERT_VALUES_EQUAL(
+            0u,
+            Service->RemoveHostRequests[0].DirectBlockGroupId);
+        UNIT_ASSERT_VALUES_EQUAL(2u, Service->RemoveHostRequests[0].HostIndex);
+
+        UNIT_ASSERT_VALUES_EQUAL(size_t(grownHostCount), snapshot.Hosts.size());
+        UNIT_ASSERT(snapshot.Hosts[2].CanBeRemoved);
+        UNIT_ASSERT_VALUES_EQUAL("", snapshot.Hosts[2].RemoveRejectReason);
+        UNIT_ASSERT(!snapshot.Hosts[3].CanBeRemoved);
+        UNIT_ASSERT_VALUES_EQUAL(
+            "host is still enabled in vchunk 100",
+            snapshot.Hosts[3].RemoveRejectReason);
     }
 
     // Removal is irreversible, so it is refused while any vchunk lacks a

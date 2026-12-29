@@ -24,6 +24,8 @@ const TVector<TRuleId> PreferredRules = {
     RULE(Keyword_in_uncompat),
     RULE(Keyword_window_uncompat),
     RULE(Keyword_hint_uncompat),
+    RULE(Keyword_pattern_uncompat),
+    RULE(Keyword_skip_uncompat),
     RULE(Keyword_as_compat),
     RULE(Keyword_compat),
     RULE(Type_id),

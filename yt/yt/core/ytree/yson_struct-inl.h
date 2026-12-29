@@ -12,6 +12,8 @@
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/yson/consumer.h>
+#include <yt/yt/core/yson/pull_parser.h>
+#include <yt/yt/core/yson/writer.h>
 
 #include <yt/yt/core/misc/guid.h>
 #include <yt/yt/core/misc/serialize.h>
@@ -27,6 +29,8 @@
 #include <library/cpp/yt/misc/source_location.h>
 
 #include <util/datetime/base.h>
+
+#include <util/stream/str.h>
 
 #include <util/system/sanitizers.h>
 
@@ -97,6 +101,12 @@ TSerializer TExternalizedYsonStruct::CreateReadOnly(const TStruct& readOnly)
 template <std::default_initializable TStruct>
 YT_PREVENT_TLS_CACHING TStruct* TExternalizedYsonStruct::GetDefault() noexcept
 {
+    // During metadata discovery, constructing the external object here would
+    // register its nested YSON fields before the serializer's base constructor runs.
+    if (TYsonStructRegistry::InitializationInProgress()) {
+        return nullptr;
+    }
+
     thread_local TStruct defaultThat = {};
     //! NB: We reset default after every invocation
     //! so that different constructions of the same class
@@ -380,13 +390,23 @@ TIntrusivePtr<T> CloneYsonStruct(const TIntrusivePtr<const T>& obj, bool postpro
     if (!obj) {
         return nullptr;
     }
-    if constexpr(std::derived_from<T, TYsonStructBase>) {
-        auto node = ConvertToNode(NYson::ConvertToYsonString(*obj));
+
+    auto type = GetYsonType(*obj);
+    TStringStream stream;
+    {
+        NYson::TBufferedBinaryYsonWriter writer(&stream, type, /*enableRaw*/ false);
+        Serialize(*obj, &writer);
+        writer.Flush();
+    }
+
+    if constexpr (std::derived_from<T, TYsonStructBase>) {
+        NYson::TYsonPullParser parser(&stream, type);
+        NYson::TYsonPullParserCursor cursor(&parser);
         auto cloneObj = New<T>();
-        cloneObj->Load(node, postprocess, setDefaults);
+        cloneObj->Load(&cursor, postprocess, setDefaults);
         return cloneObj;
     } else {
-        return ConvertTo<TIntrusivePtr<T>>(NYson::ConvertToYsonString(*obj));
+        return ConvertTo<TIntrusivePtr<T>>(NYson::TYsonStringBuf(stream.Str(), type));
     }
 }
 

@@ -55,6 +55,7 @@ SRCS(
     sql_checksum.cpp
     sql_ddl_backup.cpp
     sql_ddl_identity.cpp
+    sql_ddl_module.cpp
     sql_ddl_resource_pool.cpp
     sql_ddl_session.cpp
     sql_ddl_streaming_query.cpp
@@ -86,7 +87,6 @@ GENERATE_ENUM_SERIALIZATION(sql_call_param.h)
 
 PEERDIR_FROM_POLICY(
     ALLOW
-    classifieds/vsdwh/tools/ci/jobs/yql_udf/parser
     logos/projects/ads/mldwh/querygen
     toloka/analytics/programs/yql_parser
 )

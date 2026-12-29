@@ -18,6 +18,10 @@ Y_UNIT_TEST_SUITE(ServiceInitializers) {
             {
             }
 
+            void RegisterTablets(TLocalConfig*, const TAppData*) override {
+                Events.push_back(10 + Id);
+            }
+
             void InitializeServices(NActors::TActorSystemSetup*, const TAppData*) override {
                 Events.push_back(20 + Id);
             }
@@ -34,10 +38,11 @@ Y_UNIT_TEST_SUITE(ServiceInitializers) {
         TServiceInitializersList initializers;
         initializers.AddServiceInitializer(new TInitializer(events, 1));
         initializers.AddServiceInitializer(new TInitializer(events, 2));
+        initializers.RegisterTablets(nullptr, nullptr);
         initializers.InitializeServices(nullptr, nullptr);
         initializers.OnActorSystemCreated(nullptr);
         initializers.Stop();
-        UNIT_ASSERT_VALUES_EQUAL(events, (TVector<ui32>{21, 22, 31, 32, 42, 41}));
+        UNIT_ASSERT_VALUES_EQUAL(events, (TVector<ui32>{11, 12, 21, 22, 31, 32, 42, 41}));
     }
 
 } // Y_UNIT_TEST_SUITE(ServiceInitializers)

@@ -1,8 +1,8 @@
+#include "schemeshard_describe_scheme_result.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_path_describer.h"
 
 #include <ydb/library/actors/core/log.h>
-#include <ydb/library/protobuf_printer/security_printer.h>
 
 #include <util/stream/format.h>
 
@@ -58,7 +58,7 @@ struct TSchemeShard::TTxDescribeScheme : public TSchemeShard::TRwTxBase {
         }
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::SCHEMESHARD_DESCRIBE, "TTxDescribeScheme DoComplete",
-            {"result", SecureDebugString(Result->GetRecord())},
+            {"result", FormatDescribeResult(Result->GetRecord())},
             {"schemeshard", Self->TabletID()},
         );
 

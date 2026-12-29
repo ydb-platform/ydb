@@ -26,10 +26,10 @@ using TPartitionSessionClosedEvent = TReadSessionEvent::TPartitionSessionClosedE
 std::pair<uint64_t, uint64_t> GetMessageOffsetRange(const TDataReceivedEvent& dataReceivedEvent, uint64_t index) {
     if (dataReceivedEvent.HasCompressedMessages()) {
         const auto& msg = dataReceivedEvent.GetCompressedMessages()[index];
-        return {msg.GetOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
+        return {msg.GetCommitOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
     }
     const auto& msg = dataReceivedEvent.GetMessages()[index];
-    return {msg.GetOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
+    return {msg.GetCommitOffset(), msg.GetOffset() + msg.GetLogicalMessageCount()};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -96,6 +96,10 @@ const std::string& TMessageBase::GetBrokenData() const {
 
 uint64_t TMessageBase::GetOffset() const {
     return Information.Offset;
+}
+
+uint64_t TMessageBase::GetCommitOffset() const {
+    return Information.CommitOffset.value_or(Information.Offset);
 }
 
 uint64_t TMessageBase::GetLogicalMessageCount() const {
@@ -199,7 +203,7 @@ bool TMessage::HasException() const {
 
 void TMessage::Commit() {
     static_cast<TPartitionSessionControl*>(PartitionSession.Get())
-        ->Commit(Information.Offset, Information.Offset + Information.LogicalMessageCount);
+        ->Commit(GetCommitOffset(), Information.Offset + Information.LogicalMessageCount);
 }
 
 template<>
@@ -233,7 +237,7 @@ uint64_t TCompressedMessage::GetUncompressedSize() const {
 
 void TCompressedMessage::Commit() {
     static_cast<TPartitionSessionControl*>(PartitionSession.Get())
-        ->Commit(Information.Offset, Information.Offset + Information.LogicalMessageCount);
+        ->Commit(GetCommitOffset(), Information.Offset + Information.LogicalMessageCount);
 }
 
 template<>
@@ -270,8 +274,8 @@ uint64_t TDataReceivedEvent::GetLogicalMessagesCount() const {
         return Messages.size();
     }
     uint64_t count = 0;
-    for (const auto& [from, to] : OffsetRanges) { // every message added its count to exactly one range
-        count += to - from;
+    for (const auto& message : CompressedMessages) {
+        count += message.GetLogicalMessageCount();
     }
     return count;
 }

@@ -10,6 +10,28 @@ namespace NKikimr::NKqp {
 
 namespace {
 
+// Every collected output has its own binding. Its input still refers to the common scan.
+NJson::TJsonValue MakeMaterializedOutput(const TStageEdge& edge, NJson::TJsonValue input, TPlanProps& props, ui64& nodeCounter) {
+    const auto stageId = edge.Producer().Id();
+    auto& cte = props.MaterializedCtes.at(TStageOutput{stageId, edge.OutputIndex()});
+    auto materialize = edge.Connection().ToJson(props.InfoUnitRegistry);
+    materialize["PlanNodeId"] = nodeCounter++;
+    if (cte.PlanName.empty()) {
+        cte.PlanName = TStringBuilder() << "Collect_" << stageId << "_" << edge.OutputIndex();
+        auto& gather = materialize["Plans"].AppendValue(NJson::TJsonValue(NJson::JSON_MAP));
+        gather["StageGuid"] = cte.GatherStageGuid;
+        gather["Node Type"] = "Collect";
+        gather["Parent Relationship"] = "InitPlan";
+        gather["Subplan Name"] = "CTE " + cte.PlanName;
+        gather["PlanNodeId"] = nodeCounter++;
+        input["Node Type"] = "UnionAll";
+        gather["Plans"].AppendValue(std::move(input));
+    } else {
+        materialize["CTE Name"] = cte.PlanName;
+    }
+    return materialize;
+}
+
 void AddOptimizerEstimates(NJson::TJsonValue& json, IOperator* op) {
     auto addEstimate = [&](TStringBuf name, double value) {
         // Non-finite estimates cannot be represented by a JSON number.
@@ -73,8 +95,8 @@ bool IsReplicateOperator(const IOperator& op) {
     return op.Kind == EOperator::Replicate;
 }
 
-// Replicate ports only rebind IDs; explain shows the shared producer under each consumer.
-IOperator* SkipReplicatePorts(IOperator* op) {
+// Replicate outputs only rebind IDs; explain shows the shared producer under each consumer.
+IOperator* SkipReplicateOutputs(IOperator* op) {
     while (op->Kind == EOperator::Replicate) {
         op = CastOperator<TOpReplicate>(*op).GetReplicate().GetInput().Get();
     }
@@ -83,7 +105,7 @@ IOperator* SkipReplicatePorts(IOperator* op) {
 
 NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
     const bool enableCompilerOptimizations = ctx.Explain.EnableCompilerOptimizations;
-    op = SkipReplicatePorts(op);
+    op = SkipReplicateOutputs(op);
     NJson::TJsonValue result;
     result["PlanNodeId"] = ctx.NextNodeId();
     result["Node Type"] = op->GetExplainName();
@@ -248,6 +270,10 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
                     }
                     if (stageOutputs.size() > 1) {
                         cteName = TStringBuilder() << stageName << "_" << stageId;
+                        const auto* materialize = dynamic_cast<const TMaterializeConnection*>(&edge->Connection());
+                        if (materialize && !materialize->InlineProjection && graphStage->OutputCount() == 1) {
+                            PlanProps.MaterializedCtes[{stageId, 0}].PlanName = cteName;
+                        }
                         stage["Parent Relationship"] = "InitPlan";
                         stage["Subplan Name"] = "CTE " + cteName;
                     }
@@ -256,6 +282,9 @@ NJson::TJsonValue TOpRoot::GetExecutionJson(ui64& nodeCounter, ui32& operatorIdx
                     connJson["Plans"].AppendValue(std::move(stage));
                 }
 
+                if (graphStage->OutputCount() > 1 && IsConnection<TMaterializeConnection>(edge->Connection())) {
+                    connJson = MakeMaterializedOutput(*edge, std::move(connJson), PlanProps, nodeCounter);
+                }
                 processedStages.emplace(edge->Id(), std::move(connJson));
             }
         }

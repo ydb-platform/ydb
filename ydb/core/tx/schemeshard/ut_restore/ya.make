@@ -6,6 +6,9 @@ SPLIT_FACTOR(200)
 
 REQUIREMENTS(cpu:1)
 
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
+
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)

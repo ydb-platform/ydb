@@ -22,9 +22,6 @@ public:
         for (TColumnId id = 0; id < names.Columns.size(); ++id) {
             if (const auto* source = names.Columns[id].Source) { SourceColumns[source].push_back(id); }
         }
-        for (const auto& [query, outputs] : names.QueryOutputs) {
-            for (const auto id : outputs) { OutputQueries[id] = query; }
-        }
     }
 
     TString Query(const TQuery& query) {
@@ -180,12 +177,6 @@ private:
         }
     }
 
-    const TQuery& Producer(TColumnId id) const {
-        if (const auto* query = OutputQueries.FindPtr(id)) { return **query; }
-        if (!Names.Columns[id].Input) { throw TNotShareable{}; }
-        return Producer(*Names.Columns[id].Input);
-    }
-
     void Source(TString& key, const TSource& source, TSlots& slots, size_t& nextSlot) {
         if (source.Sampling || !source.Hints.empty()) { throw TNotShareable{}; }
         Put(key, source.Alias ? source.Alias->Spelling : TString());
@@ -222,11 +213,7 @@ private:
             const TQuery* producer = nullptr;
             if (const auto* derived = std::get_if<TDerivedTable>(&source.Value)) { producer = derived->Query.get(); }
             else if (const auto* named = Names.NamedSources.FindPtr(&source)) { producer = *named; }
-            else if (std::holds_alternative<TTable>(source.Value)) {
-                const auto* columns = SourceColumns.FindPtr(&source);
-                if (!columns || columns->empty()) { throw TNotShareable{}; }
-                producer = &Producer(columns->front());
-            }
+            else if (const auto* cte = Names.CteSources.FindPtr(&source)) { producer = *cte; }
             if (!producer) { throw TNotShareable{}; } // AS_TABLE is not a read producer in this cache.
             Put(key, Query(*producer));
         }
@@ -243,7 +230,6 @@ private:
     const TResolvedNames& Names;
     const TAnnotatedAst& Annotations;
     THashMap<const TSource*, TVector<TColumnId>> SourceColumns;
-    THashMap<TColumnId, const TQuery*> OutputQueries;
     THashMap<const TQuery*, TString> Memo;
     THashSet<const TQuery*> Active;
 };

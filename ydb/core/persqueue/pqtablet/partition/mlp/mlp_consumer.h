@@ -126,6 +126,8 @@ private:
     TActorId DLQMoverActorId;
 
     std::unique_ptr<TStorage> Storage;
+    // The snapshot and WAL have been applied to Storage.
+    bool StorageRecovered = false;
 
     struct TReadRequest {
         TEvPQ::TEvMLPReadRequest::TPtr Ev;

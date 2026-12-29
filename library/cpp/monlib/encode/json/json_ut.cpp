@@ -245,6 +245,73 @@ Y_UNIT_TEST_SUITE(TJsonTest) {
         check(false, true, true, "/expected_buffered_memOnly.json");
     }
 
+    Y_UNIT_TEST(StartTimeSeconds) {
+        for (auto buffered : {false, true}) {
+            for (auto enabled : {false, true}) {
+                TStringStream out;
+                auto encoder = enabled
+                    ? (buffered ? BufferedEncoderJsonWithStartTime(&out) : EncoderJsonWithStartTime(&out))
+                    : (buffered ? BufferedEncoderJson(&out) : EncoderJson(&out));
+                encoder->OnStreamBegin();
+                encoder->OnCommonStartTimeSeconds(1234);
+                encoder->OnCommonStartTimeSeconds(9999);
+                for (ui32 startTime : {1200, 0, 1234}) {
+                    encoder->OnMetricBegin(EMetricType::RATE);
+                    encoder->OnLabelsBegin();
+                    encoder->OnLabel("sensor", ToString(startTime));
+                    encoder->OnLabelsEnd();
+                    encoder->OnUint64(TInstant::Seconds(1300), 1);
+                    encoder->OnUint64(TInstant::Seconds(1301), 2);
+                    encoder->OnStartTimeSeconds(startTime);
+                    encoder->OnMetricEnd();
+                }
+                encoder->OnStreamEnd();
+                encoder.Reset();
+
+                const auto json = NJson::ReadJsonTree(&out, true);
+                UNIT_ASSERT_VALUES_EQUAL(json.Has("commonStartTimeSeconds"), enabled);
+                const auto& sensors = json["sensors"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(sensors.size(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(sensors[0].Has("st"), enabled);
+                if (enabled) {
+                    UNIT_ASSERT_VALUES_EQUAL(json["commonStartTimeSeconds"].GetUIntegerSafe(), 1234);
+                    UNIT_ASSERT_VALUES_EQUAL(sensors[0]["st"].GetUIntegerSafe(), 1200);
+                }
+                UNIT_ASSERT(!sensors[1].Has("st"));
+                UNIT_ASSERT(!sensors[2].Has("st"));
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DefaultCommonStartTimeSeconds) {
+        for (auto factory : {EncoderJsonWithStartTime, BufferedEncoderJsonWithStartTime}) {
+            for (bool withMetric : {false, true}) {
+                for (bool explicitZero : {false, true}) {
+                    TStringStream out;
+                    {
+                        auto encoder = factory(&out, 0, 1234);
+                        encoder->OnStreamBegin();
+                        if (explicitZero) {
+                            encoder->OnCommonStartTimeSeconds(0);
+                        }
+                        if (withMetric) {
+                            encoder->OnMetricBegin(EMetricType::GAUGE);
+                            encoder->OnDouble(now, 1.0);
+                            encoder->OnMetricEnd();
+                        }
+                        encoder->OnStreamEnd();
+                    }
+                    const auto json = NJson::ReadJsonTree(&out, true);
+                    if (explicitZero || withMetric) {
+                        UNIT_ASSERT_VALUES_EQUAL(json["commonStartTimeSeconds"].GetUIntegerSafe(), explicitZero ? 0 : 1234);
+                    } else {
+                        UNIT_ASSERT(!json.Has("commonStartTimeSeconds"));
+                    }
+                }
+            }
+        }
+    }
+
     TLogHistogramSnapshotPtr TestLogHistogram(ui32 v = 1) {
         TVector<double> buckets{0.5 * v, 0.25 * v, 0.25 * v, 0.5 * v};
         return MakeIntrusive<TLogHistogramSnapshot>(1.5, 1u, 0, std::move(buckets));

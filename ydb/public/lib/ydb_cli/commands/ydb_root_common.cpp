@@ -217,6 +217,10 @@ int TClientCommandRootCommon::Process(TConfig& config) {
     if (SchemeCompletionContext_) {
         try {
             TClientCommand::Prepare(config);
+            // Completion skips Prepare() on the incomplete subcommand, but must honor its profile policy.
+            if (SelectedCommand) {
+                config.OnlyExplicitProfile = SelectedCommand->OnlyExplicitProfile;
+            }
             ExtractParams(config);
             config.BuildInfoCommandTag = "completion-scheme";
             TScopedDriver driver(TDriver(config.CreateDriverConfigWithBuildInfo()));
@@ -759,6 +763,40 @@ void TClientCommandRootCommon::ExtractParams(TConfig& config) {
     if (!config.NeedToConnect) {
         // Do not parse any connection params if we don't need to connect to a database
         return;
+    }
+
+    if (config.ConnectionHintArgs) {
+        // Read only argv, never credentials resolved from profiles or environment variables.
+        const auto explicitOption = [&](const char* name) {
+            // Not all clients enable every authentication method.
+            const auto* option = Opts.GetOpts().FindLongOption(name);
+            return option ? ParseResult->GetCommandLineParseResult().FindOptParseResult(option) : nullptr;
+        };
+        auto& args = *config.ConnectionHintArgs;
+        args.clear();
+        const auto copyArg = [&](const char* name, const TString& canonical) {
+            if (const auto* parsed = explicitOption(name)) {
+                for (const auto& value : parsed->Values()) {
+                    args.push_back(canonical);
+                    args.push_back(value);
+                }
+            }
+        };
+        copyArg("profile", "-p");
+        copyArg("endpoint", "-e");
+        copyArg("database", "-d");
+        for (const char* name : {"profile-file", "ca-file", "client-cert-file", "client-cert-key-file",
+                                "client-cert-key-password-file", "token-file", "iam-token-file", "yc-token-file",
+                                "sa-key-file", "oauth2-key-file", "iam-endpoint", "user", "password-file",
+                                "oidc-config", "oidc-issuer", "oidc-flow", "oidc-client-id", "oidc-client-secret-file",
+                                "oidc-access-token-file", "oidc-scope", "oidc-cache-path"}) {
+            copyArg(name, TStringBuilder() << "--" << name);
+        }
+        for (const char* flag : {"no-discovery", "use-metadata-credentials", "no-password"}) {
+            if (explicitOption(flag)) {
+                args.push_back(TStringBuilder() << "--" << flag);
+            }
+        }
     }
 
     ProfileManager = CreateProfileManager(config.ProfileFile);

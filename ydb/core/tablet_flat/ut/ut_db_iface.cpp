@@ -131,6 +131,29 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT(subset->Flatten.size() == 3 && subset->Frozen.size() == 3);
     }
 
+    Y_UNIT_TEST(PrechargeOverlappingLevels)
+    {
+        TDbExec db;
+        db.Begin().Apply(*MakeAlter().Flush()).Commit();
+        NPage::TConf conf;
+        conf.WriteBTreeIndexV1 = false;
+        conf.Group(0).PageRows = 1;
+        const TString value(8192, 'x');
+        for (ui32 i : {1u, 2u}) {
+            auto part = TPartCook(db->GetRowScheme(1), conf, TLogoBlobID(1, 1, i, 1, 0, 0), TEpoch::FromIndex(i))
+                .AddN("a", 1_u64, value).AddN("b", 2_u64, value).Finish().Lone();
+            db->Merge(1, {part, nullptr, part->Slices});
+        }
+        db.Begin();
+        for (auto direction : {EDirection::Forward, EDirection::Reverse}) {
+            auto bytes = [&](ui64 flags) { return db->Precharge(1, {}, {}, {1, 5}, flags, 100, 12000, direction).BytesPrecharged; };
+            const auto limited = bytes(EHint::FirstSliceOnly);
+            UNIT_ASSERT_C(limited >= (1 + 1) * value.size() && limited < 3 * value.size(), limited);
+            UNIT_ASSERT(bytes(0) >= (2 + 2) * value.size());
+        }
+        db.Commit();
+    }
+
     Y_UNIT_TEST(SelectSkipsBlobPayloads)
     {
         constexpr ui32 Table = 1;
@@ -199,6 +222,23 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT_VALUES_EQUAL(select(2, skip), EReady::Data);
         UNIT_ASSERT_VALUES_EQUAL(ECellOp(skip.GetCellOp(0)), ECellOp::Set);
         UNIT_ASSERT_C(env.Located.empty(), "Skip must not call Locate for available blob payloads");
+
+        auto checkRange = [&](auto iter) {
+            iter->SkipBlobPayloads();
+            for (ui32 i = 0; i < 2; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(iter->Next(ENext::Data), EReady::Data);
+                UNIT_ASSERT(iter->Row().GetCellOp(0) != ELargeObj::Inline);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(iter->Next(ENext::Data), EReady::Gone);
+            UNIT_ASSERT(env.Located.empty());
+        };
+        checkRange(db->IterateRange(Table, {}, {Value}));
+        checkRange(db->IterateRangeReverse(Table, {}, {Value}));
+        auto ordinary = db->IterateRange(Table, {}, {Value});
+        UNIT_ASSERT_VALUES_EQUAL(ordinary->Next(ENext::Data), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(ordinary->GetValues().Columns[0].AsBuf(), outer);
+        UNIT_ASSERT_VALUES_EQUAL(env.Located, (TVector<ELargeObj>{ELargeObj::Outer}));
+        env.Located.clear();
 
         env.ValuePageLoaded = false;
         UNIT_ASSERT_VALUES_EQUAL(select(1, skip), EReady::Page);

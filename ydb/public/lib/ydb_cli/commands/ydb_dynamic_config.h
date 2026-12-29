@@ -64,8 +64,6 @@ private:
     bool StripMetadata = false;
     TString OutDir;
     bool AllowEmptyDatabase = false;
-    bool DedicatedStorageSection = false;
-    bool DedicatedClusterSection = false;
     bool FetchInternalState = false;
     bool FetchExplicitSections = false;
 };
@@ -86,7 +84,7 @@ private:
     bool FromCluster = false;
     bool RemoteResolve = false;
     bool SkipVolatile = false;
-    ui64 NodeId;
+    ui64 NodeId = 0;
 };
 
 class TCommandConfigMerge : public TYdbReadOnlyCommand {

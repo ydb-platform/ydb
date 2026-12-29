@@ -44,8 +44,8 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "# DSProxy",
-        "mode": "markdown"
+        "content": "<h1>DSProxy · ${dsProxyPool:html}</h1>",
+        "mode": "html"
       },
       "title": "",
       "type": "text"
@@ -143,7 +143,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -244,7 +244,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -255,7 +255,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -266,7 +266,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -277,7 +277,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "refId": "D"
@@ -289,7 +289,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "histogram_quantile(0.999, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.999, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutTabletLog\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "hide": false,
           "interval": "",
           "legendFormat": "0.999",
@@ -392,7 +392,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -492,7 +492,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -503,7 +503,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -514,7 +514,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -525,7 +525,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutUserData\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "refId": "D"
@@ -627,7 +627,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -728,7 +728,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -739,7 +739,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -750,7 +750,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -762,7 +762,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "range": true,
@@ -775,7 +775,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "histogram_quantile(0.999, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.999, sum by(le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"PutAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "hide": false,
           "interval": "",
           "legendFormat": "0.999",
@@ -879,7 +879,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -980,7 +980,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -991,7 +991,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -1002,7 +1002,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -1013,7 +1013,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetFast\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "refId": "D"
@@ -1115,7 +1115,7 @@
           },
           "editorMode": "builder",
           "exemplar": false,
-          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -1216,7 +1216,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -1227,7 +1227,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -1238,7 +1238,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -1249,7 +1249,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetDiscover\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "refId": "D"
@@ -1350,7 +1350,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$storagePool\"}[$__rate_interval]))",
+          "expr": "sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval]))",
           "format": "heatmap",
           "interval": "",
           "legendFormat": "{{le}}",
@@ -1450,7 +1450,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.50",
           "refId": "A"
@@ -1461,7 +1461,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.9, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.90",
           "refId": "B"
@@ -1472,7 +1472,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.95",
           "refId": "C"
@@ -1483,7 +1483,7 @@
             "uid": "$ds"
           },
           "exemplar": false,
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$storagePool\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dsproxynode_responseTimeMs_bucket{container=\"ydb-dynamic\", database=\"$database\", handleClass=\"GetAsync\", storagePool=\"$dsProxyPool\"}[$__rate_interval])))",
           "interval": "",
           "legendFormat": "0.99",
           "refId": "D"
@@ -1510,8 +1510,8 @@
           "showLineNumbers": false,
           "showMiniMap": false
         },
-        "content": "# VDisks",
-        "mode": "markdown"
+        "content": "<h1>VDisks · ${storagePool:html}</h1>",
+        "mode": "html"
       },
       "title": "",
       "type": "text"
@@ -3046,6 +3046,26 @@
           "type": "prometheus",
           "uid": "${ds}"
         },
+        "definition": "label_values({__name__=\"dsproxynode_responseTimeMs_bucket\", container=\"ydb-dynamic\", database=~`${database:regex}`, le=\"+Inf\"}, storagePool)",
+        "description": "Storage pool for the selected database",
+        "includeAll": false,
+        "label": "DSProxy pool",
+        "name": "dsProxyPool",
+        "options": [],
+        "query": {
+          "query": "label_values({__name__=\"dsproxynode_responseTimeMs_bucket\", container=\"ydb-dynamic\", database=~`${database:regex}`, le=\"+Inf\"}, storagePool)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "type": "query"
+      },
+      {
+        "current": {},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${ds}"
+        },
         "definition": "label_values(vdisks_VDiskCount, job)",
         "description": "Regular VDisk scrape job for the storage cluster",
         "includeAll": false,
@@ -3067,9 +3087,9 @@
           "uid": "${ds}"
         },
         "definition": "label_values(vdisks_VDiskCount{job=\"$vdiskJob\"}, storagePool)",
-        "description": "storagePool",
+        "description": "Storage pool for the selected VDisk job",
         "includeAll": false,
-        "label": "storagePool",
+        "label": "VDisk pool",
         "name": "storagePool",
         "options": [],
         "query": {

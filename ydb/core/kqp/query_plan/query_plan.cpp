@@ -1,4 +1,6 @@
 #include "query_plan.h"
+#include "cs_scan_stats.h"
+#include "table_label.h"
 
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/library/actors/core/log.h>
@@ -536,8 +538,7 @@ private:
             auto& map = op.GetMapSafe();
 
             if (map.contains("Table") && map.contains("Path")) {
-                TFsPath path = map.at("Path").GetString();
-                op["Table"] = path.GetName();
+                SimplifyTableLabel(map.at("Table"), map.at("Path").GetString());
                 map.erase("Path");
             }
 
@@ -800,7 +801,8 @@ void FillAsyncAggrStat(NJson::TJsonValue& node, const NYql::NDqProto::TDqAsyncSt
     }
 }
 
-TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled) {
+TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled,
+                             const TColumnResolverFactory& makeColumnResolver) {
     if (txPlanJson.empty()) {
         return {};
     }
@@ -988,9 +990,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
                 if ((*stat)->HasSourceCpuTimeUs()) {
                     FillAggrStat(stats, (*stat)->GetSourceCpuTimeUs(), "SourceCpuTimeUs");
                 }
-                if ((*stat)->HasMemoryUsageMB()) {
-                    FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB");
-                }
+                FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB");
                 if ((*stat)->HasMaxMemoryUsage()) {
                     FillAggrStat(stats, (*stat)->GetMaxMemoryUsage(), "MaxMemoryUsage");
                 }
@@ -1184,6 +1184,13 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
 
                 NKqpProto::TKqpStageExtraStats kqpStageStats;
                 if ((*stat)->GetExtra().UnpackTo(&kqpStageStats)) {
+                    if (kqpStageStats.HasCsScanStats()) {
+                        const auto resolveColumn = makeColumnResolver ? makeColumnResolver((*stat)->GetStageId()) : TColumnNameResolver{};
+                        auto scan = SerializeCsScanStats(*kqpStageStats.MutableCsScanStats(), resolveColumn);
+                        if (scan.IsDefined()) {
+                            stats["CsScanStats"] = std::move(scan);
+                        }
+                    }
                     auto& nodesStats = stats.InsertValue("NodesScanShards", NJson::JSON_ARRAY);
                     for (auto&& i : kqpStageStats.GetNodeStats()) {
                         auto& nodeInfo = nodesStats.AppendValue(NJson::JSON_MAP);

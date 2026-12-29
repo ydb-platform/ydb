@@ -6,6 +6,7 @@
 #include <util/system/types.h>
 
 #include <deque>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 class IChunkedArray;
@@ -139,12 +140,12 @@ public:
         }
 
         bool GetCurrentAcceptance() const {
-            Y_ABORT_UNLESS(CurrentRemainVolume);
+            YDB_ABORT_UNLESS_OR_THROW(CurrentRemainVolume);
             return CurrentValue;
         }
 
         bool IsBatchForSkip(const ui32 size) const {
-            Y_ABORT_UNLESS(CurrentRemainVolume);
+            YDB_ABORT_UNLESS_OR_THROW(CurrentRemainVolume);
             return !CurrentValue && CurrentRemainVolume >= size;
         }
 

@@ -13,7 +13,7 @@ inline bool CheckPhantomFlagRead(const TVDiskContextPtr& vctx, const NPDisk::TEv
     // These reads cover only written pages. A gap means corruption, and the
     // VDisk cannot serve complete phantom flag snapshots until recovery.
     if (!msg.Data.IsReadable()) {
-        ctx.Send(vctx->VDiskActorId, new TEvPDiskErrorStateChange(NKikimrProto::CORRUPTED, msg.StatusFlags,
+        ctx.Send(vctx->VDiskActorId, NActors::NewEvent<TEvPDiskErrorStateChange>(NKikimrProto::CORRUPTED, msg.StatusFlags,
                 TStringBuilder() << "Unreadable phantom flag data in chunk " << msg.ChunkIdx << " at offset " << msg.Offset));
         return false;
     }

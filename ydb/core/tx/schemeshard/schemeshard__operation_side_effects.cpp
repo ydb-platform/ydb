@@ -278,7 +278,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
             YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
                 {"subopId", TOperationId(txId, partIdx)},
             );
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(txId), partIdx));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(txId), partIdx));
         }
     }
 
@@ -303,7 +303,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
             {"subopId", subopId},
         );
-        ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
+        ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
     }
 }
 
@@ -511,6 +511,11 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
             hasChanges = true;
         }
 
+        // The parent's current subdomain version is always included: a tenant
+        // whose link version is already caught up still needs it to accept a
+        // private-shard announce, otherwise the announce arrives versionless
+        // and the tenant schemeshard cannot apply it (YDBBUGS-1691).
+        message->Record.SetSubdomainVersion(subDomain->GetVersion());
         if (tenantLink.SubdomainVersion < subDomain->GetVersion()) {
             message->SetStoragePools(subDomain->GetStoragePools(), subDomain->GetVersion());
             if (subDomain->GetDeclaredSchemeQuotas()) {
@@ -981,8 +986,8 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
-                        new TEvents::TEvUnsubscribe, 0));
+                    ctx.Send(IEventHandle::New(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                        NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
                 }
             }
         }
@@ -1075,7 +1080,7 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
             {"success", success},
         );
         ctx.Send(ss->SelfId(),
-            new TEvPrivate::TEvFullBackupItemDone(id, dstPathId, success));
+            NActors::NewEvent<TEvPrivate::TEvFullBackupItemDone>(id, dstPathId, success));
     }
     PendingFullBackupItemDone.clear();
 }
@@ -1280,9 +1285,8 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        THolder<TEvPrivate::TEvCompleteBarrier> msg = MakeHolder<TEvPrivate::TEvCompleteBarrier>(txId, name);
-        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) new IEventHandle(
-                    context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::New(
+            context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {
             operation->Parts.at(partId)->HandleReply(personalEv, context);

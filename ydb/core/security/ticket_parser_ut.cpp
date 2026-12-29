@@ -1,4 +1,6 @@
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -226,6 +228,220 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_STRING_CONTAINS(valuesHtml, requestId);
     }
 
+    struct TClearCachedErrorsFixture {
+        using TAccessService = NCloud::TEvAccessService;
+        using TBlockedReplies = TBlockEvents<TAccessService::TEvAuthenticateResponse>;
+        using TResult = TEvTicketParser::TEvAuthorizeTicketResult;
+
+        std::vector<std::string> AuditLines;
+        NKikimr::TAccessServiceMock Mock;
+        TTestActorRuntime Runtime;
+        TTestActorRuntime::TEventObserverHolder AccessService;
+        TActorId ParserId;
+        TActorId Sender;
+
+        TClearCachedErrorsFixture() {
+            Runtime.AuditLogBackends = Tests::CreateTestAuditLogBackends(AuditLines);
+            Runtime.Initialize(TAppPrepare().Unwrap());
+            Runtime.GetAppData().AdministrationAllowedSIDs = {"admin"};
+            TTicketParserSettings settings;
+            SetUseAccessService<NKikimr::TAccessServiceMock>(settings.AuthConfig);
+            settings.AuthConfig.SetUseAccessServiceTLS(false);
+            settings.AuthConfig.SetAccessServiceEndpoint("localhost:0");
+            ParserId = Runtime.Register(CreateTicketParser(settings));
+            Sender = Runtime.AllocateEdgeActor();
+
+            // Keep the provider in the test runtime so replies can be delayed without sleeps.
+            AccessService = Runtime.AddObserver<TAccessService::TEvAuthenticateRequest>(
+                [this](TAccessService::TEvAuthenticateRequest::TPtr& ev) {
+                    const auto sender = ev->Sender;
+                    const auto provider = ev->Recipient;
+                    grpc::ServerContext context;
+                    auto reply = MakeHolder<TAccessService::TEvAuthenticateResponse>();
+                    reply->Status = Mock.Authenticate(&context, &ev->Get()->Request, &reply->Response);
+                    reply->Request.Reset(ev.Release());
+                    Runtime.SendAsync(new IEventHandle(sender, provider, reply.Release()));
+                });
+        }
+
+        void SendAuthorize(const TString& token) {
+            Runtime.SendAsync(new IEventHandle(ParserId, Sender, new TEvAuthorizeTicket({
+                .Ticket = "Bearer " + token,
+                .Database = "/Root/test",
+                .TraceContext = {PEER_NAME, REQUEST_ID},
+            })));
+        }
+
+        THolder<TResult> GrabResult() {
+            auto result = Runtime.GrabEdgeEvent<TResult>(TDuration::Seconds(5));
+            UNIT_ASSERT_C(result, "Missing authorization result");
+            return result;
+        }
+
+        THolder<TResult> Authorize(const TString& token) {
+            SendAuthorize(token);
+            return GrabResult();
+        }
+
+        static void AssertAuthorized(const THolder<TResult>& result, const TString& expectedSid) {
+            UNIT_ASSERT_C(!result->HasError(), result->Error);
+            UNIT_ASSERT(result->Token);
+            UNIT_ASSERT_VALUES_EQUAL(result->Token->GetUserSID(), expectedSid);
+        }
+
+        void WaitForReply(const TBlockedReplies& replies) {
+            Runtime.WaitFor("Access Service reply", [&] { return !replies.empty(); }, TDuration::Seconds(5));
+        }
+
+        TString StartFailedRefresh(const TString& token, TBlockedReplies& replies) {
+            Mock.UnavailableTokens.insert(token);
+            SendAuthorize(token);
+            WaitForReply(replies);
+            // Deliver the initial failure, keeping the failed background refresh in flight.
+            replies.Unblock(1);
+            auto result = GrabResult();
+            UNIT_ASSERT(result->HasError() && result->Error.Retryable);
+            WaitForReply(replies);
+            UNIT_ASSERT(!replies.front()->Get()->Status.Ok());
+            Mock.UnavailableTokens.erase(token);
+            return result->Error.Message;
+        }
+
+        void Clear() {
+            struct TClearRequest : NMonitoring::TMonService2HttpRequest {
+                TClearRequest()
+                    : TMonService2HttpRequest(nullptr, nullptr, nullptr, nullptr, "/actors/ticket_parser", nullptr)
+                {}
+
+                HTTP_METHOD GetMethod() const override {
+                    return HTTP_METHOD_POST;
+                }
+
+                const TCgiParameters& GetPostParams() const override {
+                    return Params;
+                }
+
+                TStringBuf GetHeader(TStringBuf) const override {
+                    return {};
+                }
+
+                TString GetRemoteAddr() const override {
+                    return PEER_NAME;
+                }
+
+                const TCgiParameters Params{"action=clear_cache"};
+            } request;
+
+            Runtime.SendAsync(new IEventHandle(ParserId, Sender,
+                new NMon::TEvHttpInfo(request, NACLib::TUserToken("admin", {}).SerializeAsString())));
+            auto response = Runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(Sender, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            TStringStream output;
+            response->Get()->Output(output);
+            UNIT_ASSERT_STRING_CONTAINS(output.Str(), "303 See Other");
+        }
+    };
+
+    Y_UNIT_TEST(ClearCachedErrorsAllowsReauthorization) {
+        TClearCachedErrorsFixture f;
+        f.Mock.InvalidTokens.insert("user1");
+        auto denied = f.Authorize("user1");
+        UNIT_ASSERT(denied->HasError() && !denied->Error.Retryable);
+
+        f.Mock.InvalidTokens.erase("user1");
+        UNIT_ASSERT(f.Authorize("user1")->HasError());
+
+        f.Clear();
+        f.AssertAuthorized(f.Authorize("user1"), "user1@as");
+    }
+
+    Y_UNIT_TEST(ClearCachedErrorsPreservesValidTokens) {
+        TClearCachedErrorsFixture f;
+        f.AssertAuthorized(f.Authorize("user1"), "user1@as");
+        UNIT_ASSERT(f.Authorize("invalid")->HasError());
+
+        f.Mock.UnavailableTokens.insert("user1");
+        f.Clear();
+        f.AssertAuthorized(f.Authorize("user1"), "user1@as");
+    }
+
+    Y_UNIT_TEST(ClearCachedErrorsPreservesInFlightAuthorization) {
+        TClearCachedErrorsFixture f;
+        UNIT_ASSERT(f.Authorize("invalid")->HasError());
+
+        TClearCachedErrorsFixture::TBlockedReplies replies(f.Runtime);
+        f.SendAuthorize("user1");
+        f.WaitForReply(replies);
+        f.Clear();
+        replies.Stop().Unblock();
+
+        f.AssertAuthorized(f.GrabResult(), "user1@as");
+    }
+
+    Y_UNIT_TEST(LateFailedRefreshDoesNotRestoreClearedError) {
+        TClearCachedErrorsFixture f;
+        TClearCachedErrorsFixture::TBlockedReplies replies(f.Runtime);
+        f.StartFailedRefresh("user1", replies);
+        f.Clear();
+        replies.Stop().Unblock();
+
+        f.AssertAuthorized(f.Authorize("user1"), "user1@as");
+    }
+
+    Y_UNIT_TEST(ClearCachedErrorsAudit) {
+        TClearCachedErrorsFixture f;
+        // A disabled audit class must not affect the clear itself.
+        f.Mock.InvalidTokens.insert("user1");
+        UNIT_ASSERT(f.Authorize("user1")->HasError());
+        f.Mock.InvalidTokens.erase("user1");
+        f.Clear();
+        UNIT_ASSERT(!f.Authorize("user1")->HasError());
+
+        using TLogClass = NKikimrConfig::TAuditConfig::TLogClassConfig;
+        NKikimrConfig::TAuditConfig config;
+        auto* logClass = config.AddLogClassConfig();
+        logClass->SetLogClass(TLogClass::ClusterAdmin);
+        logClass->SetEnableLogging(true);
+        logClass->AddLogPhase(TLogClass::Completed);
+        f.Runtime.GetAppData().AuditConfig = config;
+
+        const TString rejected = "rejected-ticket";
+        const TString refreshing = "secret-ticket";
+        f.Mock.InvalidTokens.insert(rejected);
+        auto denied = f.Authorize(rejected);
+        UNIT_ASSERT(denied->HasError() && !denied->Error.Message.empty());
+        TClearCachedErrorsFixture::TBlockedReplies replies(f.Runtime);
+        const auto refreshError = f.StartFailedRefresh(refreshing, replies);
+        f.Clear();
+        f.Clear();
+        replies.Stop().Unblock();
+
+        // Wait for all prior messages in the audit writer's mailbox.
+        const auto& lines = f.AuditLines;
+        NAudit::SendAuditLog(f.Runtime.SingleSys(), {{"operation", "END OF TEST"}});
+        f.Runtime.WaitFor("audit writer", [&] {
+            return !lines.empty() && lines.back().find("END OF TEST") != std::string::npos;
+        }, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(lines, [](const auto& line) {
+            return line.find("operation=CLEAR CACHED TICKET ERROR") != std::string::npos;
+        }), 4); // Two summaries and one record per ticket.
+        const auto marked = Tests::FindAuditLine(lines, "action=MARKED_FOR_DELETION");
+        UNIT_ASSERT_STRING_CONTAINS(marked, "ticket=" + MaskTicket(refreshing));
+        UNIT_ASSERT_STRING_CONTAINS(marked, "database=/Root/test");
+        UNIT_ASSERT_STRING_CONTAINS(marked, "error_retryable=true");
+        const auto removed = Tests::FindAuditLine(lines, "action=REMOVED");
+        UNIT_ASSERT_STRING_CONTAINS(removed, "ticket=" + MaskTicket(rejected));
+        UNIT_ASSERT_STRING_CONTAINS(removed, "error_retryable=false");
+        UNIT_ASSERT_STRING_CONTAINS(Tests::FindAuditLine(lines, "marked=1"), "removed=1");
+        UNIT_ASSERT_STRING_CONTAINS(Tests::FindAuditLine(lines, "marked=0"), "removed=0");
+        for (const auto& line : lines) {
+            UNIT_ASSERT(line.find(refreshing.c_str()) == std::string::npos);
+            UNIT_ASSERT(line.find(rejected.c_str()) == std::string::npos);
+            UNIT_ASSERT(line.find(denied->Error.Message.c_str()) == std::string::npos);
+            UNIT_ASSERT(line.find(refreshError.c_str()) == std::string::npos);
+        }
+    }
+
     Y_UNIT_TEST(LoginGood) {
         using namespace Tests;
         TPortManager tp;
@@ -252,12 +468,12 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.RotateKeys();
 
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         provider.CreateUser(MakeCreateUserRequest("user1"));
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -301,13 +517,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.CreateUser(MakeCreateUserRequest("user1"));
         provider.AddGroupMembership({.Group = "group1", .Member = "user1"});
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
         UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -359,14 +575,14 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
             // Send token without type
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = loginResponse.Token,
                 .Database = "/Root/Db1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
             Sleep(TDuration::Seconds(1));
             // Send update security state in 1 second after send TEvAuthorizeTicket
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(loginProviderDb1.GetSecurityState())), 0);
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(loginProviderDb1.GetSecurityState())), 0);
 
             TAutoPtr<IEventHandle> handle;
 
@@ -394,14 +610,14 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
             // Send token with type Login
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "Login " + loginResponse.Token,
                 .Database = "/Root/Db2",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
             Sleep(TDuration::Seconds(1));
             // Send update security state in 1 second after send TEvAuthorizeTicket
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(loginProviderDb2.GetSecurityState())), 0);
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(loginProviderDb2.GetSecurityState())), 0);
 
             TAutoPtr<IEventHandle> handle;
 
@@ -450,7 +666,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
         // Send token without type
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .Database = "/Root/Db1",
             .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -494,9 +710,9 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.RotateKeys();
 
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = "Login bad-token",
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -540,13 +756,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.CreateUser(MakeCreateUserRequest("user1"));
         provider.AddGroupMembership({.Group = "group1", .Member = "user1"});
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
         UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -562,11 +778,11 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         provider.CreateGroup({.Group = "group2"});
         provider.AddGroupMembership({.Group = "group2", .Member = "group1"});
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         Sleep(TDuration::Seconds(10));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -583,11 +799,11 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.RemoveGroup("group2");
         provider.CreateGroup({.Group = "group3"});
         provider.AddGroupMembership({.Group = "group3", .Member = "user1"});
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         Sleep(TDuration::Seconds(10));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -638,13 +854,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         NLogin::TLoginProvider emptyProvider;
         emptyProvider.Audience = "/Root";
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(emptyProvider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(emptyProvider.GetSecurityState())), 0);
 
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
         UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -658,10 +874,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_EQUAL(result->Error.Retryable, true);
 
         Sleep(TDuration::Seconds(3));
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
         Sleep(TDuration::Seconds(7));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -707,13 +923,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.CreateUser(MakeCreateUserRequest("user1"));
         provider.AddGroupMembership({.Group = "group1", .Member = "user1"});
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
         UNIT_ASSERT_VALUES_EQUAL(loginResponse.Error, "");
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -729,11 +945,11 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         provider.RemoveUser("user1");
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         Sleep(TDuration::Seconds(10));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = loginResponse.Token,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -770,14 +986,14 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         provider.RotateKeys();
 
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvUpdateLoginSecurityState(provider.GetSecurityState())), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(provider.GetSecurityState())), 0);
 
         provider.CreateUser(MakeCreateUserRequest("user1"));
         auto loginResponse = provider.LoginUser(MakeLoginUserRequest("user1"));
 
         TString emptyUserToken = "";
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = emptyUserToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -817,9 +1033,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -829,6 +1046,61 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const auto& groups = result->Token->GetGroupSIDs();
         const std::unordered_set<TString> groupsSet(groups.cbegin(), groups.cend());
         UNIT_ASSERT_C(groupsSet.contains(expectedGroup), "Groups should contain " + expectedGroup);
+    }
+
+    Y_UNIT_TEST(CertificateAsBearerTicketIsRejected) {
+        using namespace Tests;
+        TPortManager tp;
+        ui16 kikimrPort = tp.GetPort(2134);
+        ui16 grpcPort = tp.GetPort(2135);
+        auto settings = TServerSettings(kikimrPort);
+        settings.SetDomainName("Root");
+
+        const TCertAndKey ca = GenerateCA(TProps::AsCA());
+        const TCertAndKey serverCert = GenerateSignedCert(ca, TProps::AsServer());
+        const TCertAndKey clientCert = GenerateSignedCert(ca, TProps::AsClient());
+
+        TTempFileHandle serverCertificateFile;
+        serverCertificateFile.Write(serverCert.Certificate.data(), serverCert.Certificate.size());
+        settings.ServerCertFilePath = serverCertificateFile.Name();
+
+        TServer server(settings);
+        server.EnableGRpc(grpcPort);
+        TClient client(settings);
+        NClient::TKikimr kikimr(client.GetClientConfig());
+        client.InitRootScheme();
+        TTestActorRuntime* runtime = server.GetRuntime();
+
+        const TString certificate(clientCert.Certificate);
+
+        auto authorize = [&](const TString& ticket, bool isClientCertificate) {
+            runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+                .Ticket = ticket,
+                .TraceContext = {PEER_NAME, REQUEST_ID},
+                .TicketIsClientCertificate = isClientCertificate,
+            })), 0);
+            TAutoPtr<IEventHandle> handle;
+            auto* result = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
+            return std::make_pair(result->Error, result->Token);
+        };
+
+        auto checkRejected = [&] {
+            for (const TString& ticket : {certificate, "Certificate " + certificate, "Certificate \n" + certificate}) {
+                const auto [error, token] = authorize(ticket, false);
+                UNIT_ASSERT_STRINGS_EQUAL_C(error.Message, "Certificate is not accepted as a ticket", ticket);
+                UNIT_ASSERT_C(!error.Retryable, ticket);
+                UNIT_ASSERT_C(token == nullptr, ticket);
+            }
+        };
+
+        checkRejected();
+
+        const auto [verifiedError, verifiedToken] = authorize(certificate, true);
+        UNIT_ASSERT_C(verifiedError.empty(), verifiedError);
+        UNIT_ASSERT(verifiedToken != nullptr);
+
+        // The token cached for the verified peer must not be handed out for the same certificate sent as a ticket
+        checkRejected();
     }
 
     Y_UNIT_TEST(TicketFromCertificateCheckIssuerBad) {
@@ -859,9 +1131,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -913,9 +1186,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -969,9 +1243,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1023,9 +1298,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1070,9 +1346,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1117,9 +1394,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1165,9 +1443,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         client.InitRootScheme();
         TTestActorRuntime* runtime = server.GetRuntime();
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = TString(clientCert.Certificate),
             .TraceContext = {PEER_NAME, REQUEST_ID},
+            .TicketIsClientCertificate = true,
         })), 0);
 
         TAutoPtr<IEventHandle> handle;
@@ -1212,7 +1491,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         builder.AddListeningPort(accessServiceEndpoint, grpc::InsecureServerCredentials()).RegisterService(&accessServiceMock);
         std::unique_ptr<grpc::Server> accessServer(builder.BuildAndStart());
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = "Bearer " + userToken,
             .TraceContext = {PEER_NAME, requestId},
         })), 0);
@@ -1273,7 +1552,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const TVector<std::pair<TString, TString>> dbAttrs = {{"folder_id", "aaaa1234"}, {"database_id", "bbbb4554"}};
         const TVector<std::pair<TString, TString>> gizmoAttrs = {{"gizmo_id", "gizmo"}};
 
-        auto request = MakeHolder<TEvTicketParser::TEvAuthorizeTicket>(
+        auto request = NActors::MakeEventUnique<TEvTicketParser::TEvAuthorizeTicket>(
             TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "Bearer " + userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -1283,8 +1562,8 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                 },
             }
         );
-        const TString key = TTicketParserAuthenticationOnly::GetCacheKey(request.Get());
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, request.Release()), 0);
+        const TString key = TTicketParserAuthenticationOnly::GetCacheKey(request.get());
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, request.release()), 0);
 
         TEvTicketParser::TEvAuthorizeTicketResult* result =
             runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
@@ -1296,7 +1575,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_C(!result->Token->IsExist("ydb.databases.connect-bbbb4554@as"), result->Token->ShortDebugString());
         UNIT_ASSERT_C(!result->Token->IsExist("ydb.developerApi.get-gizmo@as"), result->Token->ShortDebugString());
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvRefreshTicket(key)), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvRefreshTicket>(key)), 0);
         NActors::TDispatchOptions options;
         options.CustomFinalCondition = [&] {
             return accessServiceMock.AuthenticateCount.load() >= 2;
@@ -1344,7 +1623,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const TString ticket = "Bearer user1";
 
         const auto authorize = [&](const TString& peerName, const TString& requestId) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = ticket,
                 .TraceContext = {peerName, requestId},
             })), 0);
@@ -1362,10 +1641,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         authorize(latestPeerName, latestRequestId);
         UNIT_ASSERT_VALUES_EQUAL(accessServiceMock.AuthenticateCount.load(), 1);
 
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeTicketParserID(),
             sender,
-            new TEvTicketParser::TEvRefreshTicket(ticket + ":")), 0);
+            NActors::NewEvent<TEvTicketParser::TEvRefreshTicket>(ticket + ":")), 0);
 
         const TInstant deadline = TInstant::Now() + TDuration::Seconds(5);
         while (accessServiceMock.AuthenticateCount.load() < 2 && TInstant::Now() < deadline) {
@@ -1416,7 +1695,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         builder.AddListeningPort(accessServiceEndpoint, grpc::InsecureServerCredentials()).RegisterService(&accessServiceMock);
         std::unique_ptr<grpc::Server> accessServer(builder.BuildAndStart());
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), runtime->AllocateEdgeActor(), new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), runtime->AllocateEdgeActor(), NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -1476,7 +1755,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -1524,7 +1803,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         accessServiceMock.UnavailableTokens.insert(userToken);
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -1588,12 +1867,12 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TEvTicketParser::TEvAuthorizeTicket::TAccessKeySignature retrySignature = signature;
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(signature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
@@ -1608,12 +1887,12 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Sleep(TDuration::Seconds(10));
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(retrySignature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
@@ -1678,12 +1957,12 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TEvTicketParser::TEvAuthorizeTicket::TAccessKeySignature retrySignature = signature;
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(signature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = TString("user1"),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
@@ -1696,12 +1975,12 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Sleep(TDuration::Seconds(2));
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(retrySignature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = TString("user1"),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
@@ -1773,13 +2052,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         };
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(signature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
@@ -1796,13 +2075,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Sleep(TDuration::Seconds(10));
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(retrySignature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
@@ -1876,13 +2155,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         };
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(signature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
@@ -1897,13 +2176,13 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         Sleep(TDuration::Seconds(2));
 
         if (IsSignatureSupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
                 .Signature = std::move(retrySignature),
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
             })), 0);
         } else {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user1",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = entries,
@@ -1965,7 +2244,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         accessServiceMock.UnavailableTokens.insert(userToken);
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -2014,7 +2293,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         TEvTicketParser::TEvAuthorizeTicket::TAccessKeySignature signature {.AccessKeyId = "AKIAIOSFODNN7EXAMPLE"};
         TEvTicketParser::TEvAuthorizeTicket::TAccessKeySignature retrySignature = signature;
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithSignature{
             .Signature = std::move(signature),
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -2063,7 +2342,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         accessServiceMock.UnavailableTokens.insert(userToken);
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
         })), 0);
@@ -2118,7 +2397,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         }
 
         // Authorization successful.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2135,7 +2414,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_C(!result->Token->IsExist("something.write-bbbb4554@as"), result->Token->ShortDebugString());
 
         accessServiceMock.AllowedUserPermissions.insert("user1-something.connect");
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2157,7 +2436,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         // Authorization ApiKey successful.
         if constexpr (IsApiKeySupported<TAccessServiceMock>()) {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "ApiKey ApiKey-value-valid",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -2177,7 +2456,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         if constexpr (IsNebiusAccessService<TAccessServiceMock>()) {
             // check wrong container
             accessServiceMock.ContainerId = "other_container";
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -2197,7 +2476,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         }
 
         // Authorization failure with not enough permissions.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {{
@@ -2213,7 +2492,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT(!result->Error.Retryable);
 
         // Authorization successful.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {{
@@ -2230,7 +2509,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_C(!result->Token->IsExist("something.write-bbbb4554@as"), result->Token->ShortDebugString());
 
         // Authorization failure with invalid token.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = "invalid",
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2246,7 +2525,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_VALUES_EQUAL(result->Error.Message, "Access Denied");
 
         // Authorization failure with access denied token.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = "invalid-token1",
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2263,7 +2542,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         // Authorization failure with wrong folder_id.
         accessServiceMock.AllowedResourceIds.emplace("cccc1234");
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2283,7 +2562,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         }
         accessServiceMock.AllowedResourceIds.clear();
         accessServiceMock.AllowedResourceIds.emplace("aaaa1234");
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2306,7 +2585,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         // Authorization successful with right database_id.
         accessServiceMock.AllowedResourceIds.emplace("bbbb4554");
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2325,7 +2604,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             // Authorization successful for gizmo resource
             accessServiceMock.AllowedResourceIds.clear();
             accessServiceMock.AllowedResourceIds.emplace("gizmo");
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -2344,7 +2623,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             // Authorization successful for cluster resource
             accessServiceMock.AllowedResourceIds.clear();
             accessServiceMock.AllowedResourceIds.emplace("folder");
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -2375,7 +2654,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
             accessServiceMock.AllowedResourceIds.emplace("folder");
             TVector<std::pair<TString, TString>> serviceAttrs = {{"folder_id", "folder"}, {"database_id", "123"}};
 
-            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = serviceToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -2394,7 +2673,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                     .ServiceAccount("srv");
 
                 serviceToken = "service2";
-                runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+                runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                     .Ticket = serviceToken,
                     .TraceContext = {PEER_NAME, REQUEST_ID},
                     .Entries = {
@@ -2416,7 +2695,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                     .ServiceAccount("srv3");
 
                 serviceToken = "service3";
-                runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+                runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                     .Ticket = serviceToken,
                     .TraceContext = {PEER_NAME, REQUEST_ID},
                     .Entries = {
@@ -2490,9 +2769,9 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                 {"folder_id", "aaaa1234"},
                 {"database_id", "bbbb4554"},
             };
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeTicketParserID(), sender,
-                new TEvTicketParser::TEvAuthorizeTicket({
+                NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                     .Ticket = userToken,
                     .TraceContext = {PEER_NAME, REQUEST_ID},
                     .Entries = {{permissions, attributes}},
@@ -2514,9 +2793,9 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                 {"folder_id", "aaaa1234"},
                 {"database_id", "bbbb4554"},
             };
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeTicketParserID(), sender,
-                new TEvTicketParser::TEvAuthorizeTicket({
+                NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                     .Ticket = userToken,
                     .TraceContext = {PEER_NAME, REQUEST_ID},
                     .Entries = {{permissions, attributes}},
@@ -2588,7 +2867,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         // Authorization successful.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2605,7 +2884,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_VALUES_EQUAL(result->Token->GetUserSID(), "login1@passport");
 
         // Authorization failure with not enough permissions.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2621,7 +2900,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_VALUES_EQUAL(result->Error.Message, "Access Denied");
 
         // Authorization successful.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2640,7 +2919,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         accessServiceMock.AllowedUserPermissions.insert("user1-something.write");
 
         // Authorization successful - 2
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2715,7 +2994,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         accessServiceMock.AllowedUserPermissions.erase("user1-something.read");
 
         // Authorization successful - 2
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2778,7 +3057,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         accessServiceMock.UnavailableUserPermissions.insert(userToken + "-something.write");
 
         // Authorization unsuccessfull.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2841,7 +3120,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         // Authorization successful.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2857,10 +3136,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT(!result->Token->IsExist("something.write-bbbb4554@as"));
 
         accessServiceMock.AllowedUserPermissions.insert(userToken + "-something.write");
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvDiscardTicket(userToken)), 0);
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvDiscardTicket>(userToken)), 0);
 
         // Authorization successful with new permissions.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2925,7 +3204,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TAutoPtr<IEventHandle> handle;
 
         // Authorization unsuccessfull.
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -2973,8 +3252,8 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender,
-            new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender,
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user@builtin",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
             })), 0);
@@ -3038,10 +3317,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         TVector<TEvTicketParser::TEvAuthorizeTicket::TEntry> entries = {
             {{"something.read"}, {{"folder_id", "aaaa1234"}, {"database_id", "bbbb4554"}}}
         };
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeTicketParserID(),
             sender,
-            new TEvTicketParser::TEvAuthorizeTicket({
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {testPeerName, testRequestId},
                 .Entries = entries,
@@ -3069,10 +3348,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         entries = {
             {{"something.write"}, {{"folder_id", "test_folder"}, {"database_id", "test_db"}}}
         };
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeTicketParserID(),
             sender,
-            new TEvTicketParser::TEvAuthorizeTicket({
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {testPeerName, failedRequestId},
                 .Entries = entries,
@@ -3105,10 +3384,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const TString& peername) {
         TActorId sender = runtime->AllocateEdgeActor();
 
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeTicketParserID(),
             sender,
-            new TEvTicketParser::TEvAuthorizeTicket(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "user@builtin",
                 .Database = "",
                 .TraceContext = {peername, REQUEST_ID},
@@ -3538,7 +3817,7 @@ void HandleVmMetadataRequest(TTestActorRuntime* runtime, const TVmMetadataHandle
     NHttp::TEvHttpProxy::TEvHttpOutgoingRequest* outgoingRequestEv = runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
     TActorId fakeHttpProxy = runtime->AllocateEdgeActor();
     if (settings.IsNetworkUnreachable) {
-        runtime->Send(new IEventHandle(handle->Sender, fakeHttpProxy, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, nullptr, "Network is unreachable")));
+        runtime->Send(IEventHandle::Create(handle->Sender, fakeHttpProxy, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, nullptr, "Network is unreachable")));
         return;
     }
     const TString contentResponse = "{"
@@ -3551,7 +3830,7 @@ void HandleVmMetadataRequest(TTestActorRuntime* runtime, const TVmMetadataHandle
                                                 "Connection: close\r\n"
                                                 "Content-Type: application/json; charset=utf-8\r\n"
                                                 "Content-Length: " + ToString(contentResponse.length()) + "\r\n\r\n" + contentResponse);
-    runtime->Send(new IEventHandle(handle->Sender, fakeHttpProxy, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+    runtime->Send(IEventHandle::Create(handle->Sender, fakeHttpProxy, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 }
 
 Y_UNIT_TEST(CanAuthorizeYdbInAccessService) {
@@ -3609,7 +3888,7 @@ Y_UNIT_TEST(CanAuthorizeYdbInAccessService) {
     TVector<std::pair<TString, TString>> attrs = {{"folder_id", "aaaa1234"}, {"database_id", "bbbb4554"}};
 
     // Authorization successful.
-    runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+    runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
         .Ticket = userToken,
         .TraceContext = {PEER_NAME, REQUEST_ID},
         .Entries = {
@@ -3620,7 +3899,7 @@ Y_UNIT_TEST(CanAuthorizeYdbInAccessService) {
     TEvTicketParser::TEvAuthorizeTicketResult* authorizeTicketResultEv = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
     // waiting for ticket parser get success token for access service from service token manager
     while (authorizeTicketResultEv->Error.Retryable && authorizeTicketResultEv->Error.Message == "Unauthenticated service") {
-        runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -3698,7 +3977,7 @@ Y_UNIT_TEST(CanRefreshTokenForAccessService) {
     // Authorization successful.
     {
         TString userToken = "Bearer user1";
-        runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -3708,7 +3987,7 @@ Y_UNIT_TEST(CanRefreshTokenForAccessService) {
         TEvTicketParser::TEvAuthorizeTicketResult* authorizeTicketResultEv = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
         // waiting for ticket parser get success token for access service from service token manager
         while (authorizeTicketResultEv->Error.Retryable && authorizeTicketResultEv->Error.Message == "Unauthenticated service") {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -3737,7 +4016,7 @@ Y_UNIT_TEST(CanRefreshTokenForAccessService) {
     // Authorization successful.
     {
         TString userToken = "Bearer user2";
-        runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = userToken,
             .TraceContext = {PEER_NAME, REQUEST_ID},
             .Entries = {
@@ -3747,7 +4026,7 @@ Y_UNIT_TEST(CanRefreshTokenForAccessService) {
         TEvTicketParser::TEvAuthorizeTicketResult* authorizeTicketResultEv = runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);
         // waiting for ticket parser get success token for access service from service token manager
         while (authorizeTicketResultEv->Error.Retryable && authorizeTicketResultEv->Error.Message == "Unauthenticated service") {
-            runtime->Send(new IEventHandle(MakeTicketParserID(), ticketParserClient, new TEvTicketParser::TEvAuthorizeTicket({
+            runtime->Send(IEventHandle::Create(MakeTicketParserID(), ticketParserClient, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
                 .Entries = {
@@ -3840,9 +4119,9 @@ void HandleExternalIdpHttpRequest(
     }
 
     NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseOK(body, "application/json");
-    runtime->Send(new NActors::IEventHandle(
+    runtime->Send(NActors::IEventHandle::Create(
         handle->Sender, serverId,
-        new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(httpResponse)), 0, true
+        NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true
     );
 }
 
@@ -3898,23 +4177,23 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         TActorId httpProxyId = runtime->Register(NHttp::CreateHttpProxy());
         TActorId serverId = runtime->AllocateEdgeActor();
 
-        auto* listeningPort = new NHttp::TEvHttpProxy::TEvAddListeningPort(idpHttpPort);
+        auto* listeningPort = NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(idpHttpPort);
         listeningPort->Secure = true;
         listeningPort->CertificateFile = serverCertificateFile.Name();
         listeningPort->PrivateKeyFile = privateKeyFile.Name();
-        runtime->Send(new NActors::IEventHandle(httpProxyId, serverId, listeningPort), 0, true);
+        runtime->Send(NActors::IEventHandle::Create(httpProxyId, serverId, listeningPort), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/openid-configuration", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/openid-configuration", serverId)),
             0, true
         );
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/jwks.json", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/jwks.json", serverId)),
             0, true
         );
 
@@ -3928,7 +4207,7 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         // Send authorize request
         TActorId sender = runtime->AllocateEdgeActor();
         runtime->Send(
-            new IEventHandle(MakeTicketParserID(), sender, new TEvTicketParser::TEvAuthorizeTicket({
+            IEventHandle::Create(MakeTicketParserID(), sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = bearerToken,
                 .Database = "/Root",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -3995,23 +4274,23 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         TActorId httpProxyId = runtime->Register(NHttp::CreateHttpProxy());
         TActorId serverId = runtime->AllocateEdgeActor();
 
-        auto* listeningPort = new NHttp::TEvHttpProxy::TEvAddListeningPort(idpHttpPort);
+        auto* listeningPort = NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(idpHttpPort);
         listeningPort->Secure = true;
         listeningPort->CertificateFile = serverCertificateFile.Name();
         listeningPort->PrivateKeyFile = privateKeyFile.Name();
-        runtime->Send(new NActors::IEventHandle(httpProxyId, serverId, listeningPort), 0, true);
+        runtime->Send(NActors::IEventHandle::Create(httpProxyId, serverId, listeningPort), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/openid-configuration", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/openid-configuration", serverId)),
             0, true
         );
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/jwks.json", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/jwks.json", serverId)),
             0, true
         );
 
@@ -4023,8 +4302,8 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         TString bearerToken = "Bearer " + jwtToken;
 
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender,
-            new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender,
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = bearerToken,
                 .Database = "/Root",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -4039,8 +4318,8 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
 
         Sleep(TDuration::MilliSeconds(300));
 
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender,
-            new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender,
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = bearerToken,
                 .Database = "/Root",
                 .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -4099,23 +4378,23 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         TActorId httpProxyId = runtime->Register(NHttp::CreateHttpProxy());
         TActorId serverId = runtime->AllocateEdgeActor();
 
-        auto* listeningPort = new NHttp::TEvHttpProxy::TEvAddListeningPort(idpHttpPort);
+        auto* listeningPort = NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(idpHttpPort);
         listeningPort->Secure = true;
         listeningPort->CertificateFile = serverCertificateFile.Name();
         listeningPort->PrivateKeyFile = privateKeyFile.Name();
-        runtime->Send(new NActors::IEventHandle(httpProxyId, serverId, listeningPort), 0, true);
+        runtime->Send(NActors::IEventHandle::Create(httpProxyId, serverId, listeningPort), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime->GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/openid-configuration", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/openid-configuration", serverId)),
             0, true
         );
         runtime->Send(
-            new NActors::IEventHandle(httpProxyId, serverId,
-                new NHttp::TEvHttpProxy::TEvRegisterHandler("/.well-known/jwks.json", serverId)),
+            NActors::IEventHandle::Create(httpProxyId, serverId,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/.well-known/jwks.json", serverId)),
             0, true
         );
 
@@ -4135,8 +4414,8 @@ Y_UNIT_TEST_SUITE(TExternalIdpTicketParserTest) {
         TString bearerToken = "Bearer " + expiredJwt;
 
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(new IEventHandle(MakeTicketParserID(), sender,
-            new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender,
+            NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = bearerToken,
                 .Database = "/Root",
                 .TraceContext = {PEER_NAME, REQUEST_ID},

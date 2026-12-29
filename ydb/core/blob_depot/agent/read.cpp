@@ -231,7 +231,7 @@ namespace NKikimr::NBlobDepot {
                 partContext->Offsets.push_back(outputOffset);
             }
 
-            auto event = std::make_unique<TEvBlobStorage::TEvGet>(q, sz, Deadline, context->ReadArg.GetHandleClass);
+            auto event = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(q, sz, Deadline, context->ReadArg.GetHandleClass);
             event->ReaderTabletData = context->ReadArg.ReaderTabletData;
             event->DataKind = context->ReadArg.DataKind;
             YDB_LOG_DEBUG("Issuing TEvGet",

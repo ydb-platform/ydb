@@ -23,6 +23,17 @@
 namespace NKikimr {
 
 namespace NDiscovery {
+    Ydb::StatusIds::StatusCode ErrorToStatusCode(TEvDiscovery::TEvError::EStatus status) {
+        switch (status) {
+            case TEvDiscovery::TEvError::KEY_PARSE_ERROR: return Ydb::StatusIds::BAD_REQUEST;
+            case TEvDiscovery::TEvError::RESOLVE_ERROR: return Ydb::StatusIds::UNAVAILABLE;
+            case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return Ydb::StatusIds::NOT_FOUND;
+            case TEvDiscovery::TEvError::ACCESS_DENIED: return Ydb::StatusIds::NOT_FOUND;
+            case TEvDiscovery::TEvError::REDISCOVERY_REQUESTED: return Ydb::StatusIds::ABORTED;
+            default: return Ydb::StatusIds::BAD_REQUEST;
+        }
+    }
+
     using TEndpointKey = std::pair<TString, ui32>;
     struct TEndpointState {
         int Index = -1;

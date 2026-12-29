@@ -51,7 +51,7 @@ namespace NKikimr {
             const TIntrusivePtr<::NMonitoring::TDynamicCounters> &groupCounters,
             const NBackpressure::TQueueClientId &queueClientId, NKikimrBlobStorage::EVDiskQueueId vDiskQueueId,
             const TString &queueName, TInterconnectChannels::EInterconnectChannels interconnectChannel,
-            const bool useActorSystemTimeInBSQueue, TWrapper wrapper = {})
+            const bool useActorSystemTimeInBSQueue, TWrapper wrapper = {}, std::function<void(ui64)> onVGetResponse = {})
     {
         for (auto &vdiskInfo : disks) {
             auto vdisk = GetVDiskID(vdiskInfo);
@@ -63,7 +63,7 @@ namespace NKikimr {
                         vDiskQueueId, groupCounters, vCtx, queueClientId, queueName,
                         interconnectChannel, vdiskActorId.NodeId() == parent.NodeId(),
                         TDuration::Minutes(1), flowRecord, NMonitoring::TCountableBase::EVisibility::Private,
-                        useActorSystemTimeInBSQueue));
+                        useActorSystemTimeInBSQueue, onVGetResponse));
                 TActorId serviceId = TActivationContext::Register(queue.release(), parent);
                 EmplaceToContainer(cont, vdisk, wrapper.Wrap(std::move(serviceId)));
             }

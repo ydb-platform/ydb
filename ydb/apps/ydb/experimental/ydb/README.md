@@ -88,6 +88,18 @@ Benchmark queries:
 See the [IMDb workload documentation](../../../../library/workload/imdb/README.md)
 for initialization, import, and benchmark commands.
 
+### Scheme workload
+
+Use `workload scheme` to stress SchemeShard by creating, altering and describing
+tables and topics and listing directories.
+
+```bash
+./ydb/apps/ydb/experimental/ydb/ydb workload scheme run --help
+```
+
+See the [scheme workload documentation](../../../../library/workload/scheme/README.md)
+for YAML configuration, command-line options and examples.
+
 ### Interactive transactions (draft)
 
 In interactive mode (invoke the binary without a subcommand), the experimental

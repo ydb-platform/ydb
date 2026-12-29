@@ -290,6 +290,7 @@ struct TBackup {
 
             backup.ClearTable();
             backup.ClearChangefeedUnderlyingTopics();
+            backup.ClearIndexExportPrefixes();
         }
     }
 

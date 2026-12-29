@@ -14,6 +14,7 @@ SRCS(
     manifest.cpp
     compile.cpp
     module_catalog.cpp
+    native_host.cpp
     registry_helpers.cpp
     single_module_loader.cpp
     system_libraries.cpp
@@ -34,6 +35,7 @@ PEERDIR(
     contrib/restricted/wavm_llvm16/Lib
     library/cpp/json
     library/cpp/yt/assert
+    library/cpp/yt/compact_containers
     ydb/library/wasm/api
     ydb/library/wasm/engine
     ydb/public/lib/udf/manifest

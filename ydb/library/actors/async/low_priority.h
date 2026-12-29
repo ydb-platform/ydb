@@ -124,7 +124,7 @@ namespace NActors {
             auto selfId = awaiter->Actor->SelfId();
             bool ok = selfId.Send(
                 selfId,
-                (Event = new TEvents::TEvResumeRunnable(this)),
+                (Event = NActors::NewEvent<TEvents::TEvResumeRunnable>(static_cast<TActorRunnableItem*>(this))),
                 TEvents::TEvResumeRunnable::EventFlags);
             Y_ABORT_UNLESS(ok, "Unexpected failure to send an event to SelfId");
         }

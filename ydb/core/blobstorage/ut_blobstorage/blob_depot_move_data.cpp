@@ -800,7 +800,7 @@ Y_UNIT_TEST_SUITE(BlobDepotMoveData) {
         for (ui32 channel = 1; channel <= 3; ++channel) {
             auto& small = test.AddBlob(channel + 1, 1, 1, channel, 3 << 20);
             runtime.WrapInActorContext(writer, [&] {
-                SendToBSProxy(writer, test.VirtualGroup, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+                SendToBSProxy(writer, test.VirtualGroup, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = small.Id,
                     .Buffer = TRope(small.Data),
                     .Deadline = deadline,
@@ -990,7 +990,7 @@ Y_UNIT_TEST_SUITE(BlobDepotMoveData) {
         auto check = [&] {
             const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, test.VirtualGroup, new TEvBlobStorage::TEvCheckIntegrity(blob.Id, TInstant::Max(),
+                SendToBSProxy(edge, test.VirtualGroup, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(blob.Id, TInstant::Max(),
                     NKikimrBlobStorage::FastRead));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCheckIntegrityResult>(edge);

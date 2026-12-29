@@ -987,10 +987,14 @@ public:
             }
         }
 
+        bool CountsTowardsGroupSpace(const TVSlotInfo& slot) const {
+            return !FailRealmStates || IsIncluded(FailRealmStates->at(slot.RingIdx));
+        }
+
         TStorageStatusFlags GetStorageStatusFlags() const {
             TStorageStatusFlags res;
             for (const TVSlotInfo *slot : VDisksInGroup) {
-                if (const auto& m = slot->Metrics; m.HasStatusFlags()) {
+                if (const auto& m = slot->Metrics; CountsTowardsGroupSpace(*slot) && m.HasStatusFlags()) {
                     res.Merge(m.GetStatusFlags());
                 }
             }
@@ -999,6 +1003,17 @@ public:
 
         bool IsPhysicalGroup() const {
             return !BlobDepotId && DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::NONE;
+        }
+
+        bool CanPublishRecommissionTarget() const {
+            using S = NKikimrBlobStorage::TGroupStatus;
+            return !VDisksInGroup.empty() && Status.OperatingStatus >= S::FULL && Status.OperatingStatus <= S::DEGRADED;
+        }
+
+        bool IsRecommissionTargetReady() const {
+            return !VDisksInGroup.empty() && std::ranges::all_of(VDisksInGroup, [](const TVSlotInfo *slot) {
+                return slot->IsReady && slot->Mood == TMood::Normal;
+            });
         }
 
         // Do the writes to this group (to its parts, for a bridged one) go to VDisks? The group to be decommitted keeps
@@ -1902,10 +1917,6 @@ private:
     std::optional<TString> PileOverridesError;
     std::optional<TYamlConfig> YamlConfig;
     ui64 YamlConfigHash = 0;
-    std::optional<TString> StorageYamlConfig; // if separate config is in effect
-    ui64 StorageYamlConfigVersion = 0;
-    ui64 StorageYamlConfigHash = 0;
-    ui64 ExpectedStorageYamlConfigVersion = 0;
     TBackoffTimer GetBlockBackoff{1, 1000};
 
     ui64 NextValidationCookie = 1;
@@ -1973,6 +1984,7 @@ private:
             EvRetryBridgeConversion,
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
+            EvRetryUnsyncedBridgePiles,
             EvCheckBridgeGroupModes,
             EvProcessSyncers,
             EvRetrySyncers,
@@ -2420,10 +2432,8 @@ private:
         const NACLib::TUserToken UserToken;
     };
 
-    ITransaction* CreateTxCommitConfig(std::optional<TYamlConfig>&& yamlConfig,
-        std::optional<std::optional<TString>>&& storageYamlConfig,
+    ITransaction* CreateTxCommitConfig(TYamlConfig&& yamlConfig,
         std::optional<NKikimrBlobStorage::TStorageConfig>&& storageConfig,
-        std::optional<ui64> expectedStorageYamlConfigVersion,
         std::unique_ptr<IEventHandle> handle,
         std::optional<bool> switchEnableConfigV2, std::optional<TAuditLogInfo>&& auditLogInfo);
 
@@ -2574,6 +2584,11 @@ private:
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
     Schema::State::BridgeSyncMaxSyncers::Type BridgeSyncMaxSyncers = Schema::State::BridgeSyncMaxSyncers::Default;
+    // Up to this many targets of the piles rejoining go through all the stages without waiting for their turn: a slot is
+    // kept for each of them while its stage is being committed. A target gets here when it finishes a stage, and leaves
+    // when it gets synced or can't go on at once.
+    Schema::State::BridgeSyncVerticalSlots::Type BridgeSyncVerticalSlots = Schema::State::BridgeSyncVerticalSlots::Default;
+    THashSet<TGroupId> VerticalSyncTargets;
 
     // the limit for the whole cluster gets divided equally between the nodes hosting syncers; the nodes get a new share
     // only when one of them starts hosting or stops doing so, or when the limit changes
@@ -2581,13 +2596,6 @@ private:
     std::optional<ui64> BridgeSyncNodeRate; // unset until nodes have had time to report their syncers after BSC start
     bool BridgeSyncNodeRatesDirty = true; // syncer placement or the limit has changed since BridgeSyncNodeRate was found
     THashMap<TNodeId, ui64> SentBridgeSyncNodeRates; // the rate last sent to a node by this BSC instance
-
-    bool CheckingUnsyncedBridgePiles = false;
-    bool NotifyBridgeSyncFinishedErrors = false;
-    bool RecheckUnsyncedBridgePiles = false;
-    ui32 NumPendingBridgeSyncFinishedResponses = 0;
-
-    void CheckUnsyncedBridgePiles();
 
     // BSC part of an operation driven by distconf state, performed until it succeeds: it is checked again when the state
     // changes while the step is running, and retried after a while when it fails
@@ -2604,6 +2612,15 @@ private:
     // returns true when the step has to be checked again right away
     bool FinishRetriableStep(TRetriableStep& step, bool failed);
     void OnRetriableStepRetry(TRetriableStep& step);
+
+    // reset parts of the groups in the piles to be synced and notify distconf of the piles having all of them synced
+    TRetriableStep UnsyncedBridgePilesStep{TEvPrivate::EvRetryUnsyncedBridgePiles};
+    bool NotifyBridgeSyncFinishedErrors = false;
+    ui32 NumPendingBridgeSyncFinishedResponses = 0;
+
+    void CheckUnsyncedBridgePiles();
+    void OnUnsyncedBridgePilesStepDone(bool failed);
+    void HandleRetryUnsyncedBridgePiles();
 
     TRetriableStep BridgeConversionStep{TEvPrivate::EvRetryBridgeConversion};
 
@@ -2788,7 +2805,13 @@ private:
 
     void CheckSyncerDisconnectedNodes();
 
-    void EnqueueSyncer(TSyncerState& syncerState);
+    size_t GetMaxVerticalSyncTargets() const {
+        return Min(BridgeSyncVerticalSlots, BridgeSyncMaxSyncers); // no slots to keep when their number is not limited
+    }
+
+    // the target from VerticalSyncTargets stays there only when its next stage has just been committed
+    void EnqueueSyncer(TSyncerState& syncerState, bool stageCommitted = false);
+    void TrimVerticalSyncTargets(); // to be called when the settings change
     void ScheduleSyncers();
     void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
@@ -2799,6 +2822,7 @@ private:
     void FillBridgeSyncNodeRate(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update);
     void HandleRetrySyncers();
 
+    bool IsSyncTargetDropped(const TSyncerState& syncerState); // see TGroupInfo::IsBridgePartDropped
     void SerializeSyncers(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update,
         TSet<TGroupId>& groupIdsToRead);
 
@@ -3055,7 +3079,6 @@ public:
         // piles: the ones not reset for the current sync of the pile yet are reset now, and if everything is synced
         // already (e.g. the notification got lost with the restart), distconf gets notified
         if (StorageConfig && BridgeInfo) {
-            RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
         }
 
@@ -3209,6 +3232,10 @@ public:
         }
         for (TGroupInfo *group : groups) {
             if (group->CalculateGroupStatus()) {
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
+                        group->VirtualGroupSetupMachineId && group->CanPublishRecommissionTarget()) {
+                    Send(group->VirtualGroupSetupMachineId, new TEvents::TEvBootstrap);
+                }
                 SysViewChangedGroups.insert(group->ID);
                 if (const auto proxy = group->BridgeProxyGroupId) {
                     SysViewChangedGroups.insert(*proxy);
@@ -3220,13 +3247,13 @@ public:
             Execute(CreateTxUpdateLastSeenReady(std::move(timingQ)));
         }
         if (!updates.empty()) {
-            Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+            Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
         }
     }
 
     void ScheduleVSlotReadyUpdate() {
         if (!VSlotReadyTimestampQ.empty() && !std::exchange(VSlotReadyUpdateScheduled, true)) {
-            Schedule(VSlotReadyTimestampQ.front().first, new TEvPrivate::TEvVSlotReadyUpdate);
+            Schedule(VSlotReadyTimestampQ.front().first, NActors::NewEvent<TEvPrivate::TEvVSlotReadyUpdate>());
         }
     }
 
@@ -3259,7 +3286,7 @@ public:
                 Y_DEBUG_ABORT_UNLESS(false);
             }
         }
-        Schedule(TDuration::Seconds(15), new TEvPrivate::TEvVSlotNotReadyHistogramUpdate);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvVSlotNotReadyHistogramUpdate>());
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

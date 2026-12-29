@@ -1,0 +1,184 @@
+{
+    "_yql_row_spec" = {
+        "UseNativeYtTypes" = %true;
+        "Type" = [
+            "StructType";
+            [
+                [
+                    "$timestamp";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Uint64"
+                        ]
+                    ];
+                ];
+                [
+                    "$cumulative_data_weight";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Int64"
+                        ]
+                    ];
+                ];
+                [
+                    "key";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "String"
+                        ]
+                    ];
+                ];
+                [
+                    "category";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "String"
+                        ]
+                    ];
+                ];
+                [
+                    "session_start";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Timestamp"
+                        ]
+                    ];
+                ];
+                [
+                    "sum_values";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Int64"
+                        ]
+                    ];
+                ];
+                [
+                    "count_values";
+                    [
+                        "DataType";
+                        "Uint64"
+                    ];
+                ];
+                [
+                    "avg_values";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Double"
+                        ]
+                    ];
+                ];
+                [
+                    "sum_if_values";
+                    [
+                        "OptionalType";
+                        [
+                            "DataType";
+                            "Int64"
+                        ]
+                    ];
+                ];
+                [
+                    "count_if_values";
+                    [
+                        "DataType";
+                        "Uint64"
+                    ];
+                ];
+                [
+                    "list_values";
+                    [
+                        "OptionalType";
+                        [
+                            "ListType";
+                            [
+                                "DataType";
+                                "Int64"
+                            ]
+                        ]
+                    ];
+                ];
+            ]
+        ]
+    };
+    "schema" = <
+        "strict" = %true;
+        "unique_keys" = %false;
+    > [
+        {
+            "name" = "$timestamp";
+            "type" = "uint64";
+            "required" = %false;
+        };
+        {
+            "name" = "$cumulative_data_weight";
+            "type" = "int64";
+            "required" = %false;
+        };
+        {
+            "name" = "key";
+            "type" = "string";
+            "required" = %false;
+        };
+        {
+            "name" = "category";
+            "type" = "string";
+            "required" = %false;
+        };
+        {
+            "name" = "session_start";
+            "type" = "uint64";
+            "required" = %false;
+        };
+        {
+            "name" = "sum_values";
+            "type" = "int64";
+            "required" = %false;
+        };
+        {
+            "name" = "count_values";
+            "type" = "uint64";
+            "required" = %true;
+        };
+        {
+            "name" = "avg_values";
+            "type" = "double";
+            "required" = %false;
+        };
+        {
+            "name" = "sum_if_values";
+            "type" = "int64";
+            "required" = %false;
+        };
+        {
+            "name" = "count_if_values";
+            "type" = "uint64";
+            "required" = %true;
+        };
+        {
+            "name" = "list_values";
+            "type_v3" = {
+                "type_name" = "optional";
+                "item" = {
+                    "type_name" = "list";
+                    "item" = "int64";
+                };
+            };
+        };
+    ];
+    "_yql_dynamic" = %true;
+    "_yql_dynamic_native_read" = %true;
+}

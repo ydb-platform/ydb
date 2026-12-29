@@ -57,7 +57,10 @@ class _MockAIHandler(BaseHTTPRequestHandler):
         if self.path.endswith("/chat/completions"):
             handler = self.server.openai_handler
             resp = handler(request) if handler else self.server.default_openai_response
-            self._send_json(200, resp)
+            if isinstance(resp, tuple):
+                self._send_json(*resp)
+            else:
+                self._send_json(200, resp)
         elif self.path.endswith("/messages"):
             handler = self.server.anthropic_handler
             resp = handler(request) if handler else self.server.default_anthropic_response
@@ -969,7 +972,15 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
             self._send_query(child, "/switch")
             self._wait_for_ai_prompt(child)
 
-            self._send_query(child, "exit")
+            # Ctrl+T must switch modes without submitting the unfinished input.
+            child.send("draft")
+            child.sendcontrol("t")
+            self._wait_for_yql_prompt(child)
+            child.sendcontrol("t")
+            self._wait_for_ai_prompt(child)
+            assert not self.mock_server.requests
+
+            child.sendcontrol("d")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
@@ -1098,11 +1109,54 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         assert not cfg.get("ai_profiles"), \
             "in-memory default preset must not be persisted to ai_profiles"
 
+    def test_recover_stale_profile_after_config_migration(self):
+        path = self._create_ai_profile("anthropic")
+        profile = self._read_profile_yaml()
+        # A profile referencing a removed preset should no longer be active.
+        profile["current_profile"] = "old"
+        profile["ai_profiles"].update({
+            "old": {"name": "Legacy", "endpoint": "http://localhost", "api_type": 0, "preset_id": "removed"},
+            "partial": {"name": "New model"},
+            "invalid": {"name": "Local", "endpoint": "http://localhost", "api_type": 99},
+            "empty": {},
+            "obsolete": "v1",
+        })
+        with open(path, "w") as stream:
+            yaml.safe_dump(profile, stream)
+        self.mock_server.set_openai_response("Fallback model ready")
+        child = self.spawn_interactive(profile_path=path)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "which model?")
+            child.expect_exact("Fallback model ready", timeout=15)
+            self._wait_for_ai_prompt(child)
+            request = self.mock_server.last_request
+            assert request["path"] == "/openai/v1/chat/completions"
+            assert request["body"]["model"] == "sample-openai-model"
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+        saved = self._read_profile_yaml()
+        assert not saved.get("current_profile")
+        assert saved["ai_profiles"] == profile["ai_profiles"]
+
     def test_model_switch_updates_profile_file(self):
         """Switching model via ``/model`` persists the new profile and
         ``current_profile`` to the YAML file."""
         self.mock_server.set_openai_response("openai ok")
-        child = self.spawn_ai_interactive("openai")
+        # A user-defined profile can already occupy the preset's display name and id.
+        path = self._create_ai_profile()
+        cfg = self._read_profile_yaml()
+        original_id = "Sample Anthropic model"
+        original = cfg["ai_profiles"].pop(cfg["current_profile"])
+        original["name"] = original_id
+        cfg["ai_profiles"][original_id] = original
+        cfg["current_profile"] = original_id
+        with open(path, "w") as stream:
+            yaml.safe_dump(cfg, stream)
+        child = self.spawn_interactive(profile_path=path)
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
@@ -1113,7 +1167,7 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
             self.mock_server.clear()
 
             self._send_query(child, "/model")
-            child.expect("choose AI model", timeout=10)
+            child.expect_exact("Sample Anthropic model [preset]", timeout=10)
             self._send_down(child)
             self._send_enter(child)
             child.expect("profile is changed|Switching AI profile", timeout=15)
@@ -1128,18 +1182,25 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         profiles = cfg.get("ai_profiles", {})
         assert len(profiles) >= 2, "both old and new profiles must be in the file"
         active_id = cfg["current_profile"]
-        assert active_id != "test_openai", "active profile must have changed"
+        assert active_id != original_id, "active profile must have changed"
 
         active = profiles[active_id]
         assert active["name"] == "Sample Anthropic model"
         assert active["preset_id"] == "sample_anthropic_model"
         assert len(active.keys()) == 2, "only name and preset_id are expected"
 
-        assert "test_openai" in profiles, "original profile must still exist"
+        assert profiles[original_id] == original, "the preset must not overwrite the original profile"
 
-    def test_config_edit_persists_to_file(self):
+    @pytest.mark.parametrize("catalog_available", [True, False], ids=["catalog", "manual"])
+    def test_config_edit_persists_to_file(self, monkeypatch, catalog_available):
         """Changing a setting via ``/config`` -> "Change current AI model
         settings" -> "Finish editing" writes the update to the YAML file."""
+        # Some providers accept chat requests but do not grant access to the model catalog.
+        def deny_catalog(handler):
+            handler._send_json(403, {"message": "Model catalog access denied"})
+
+        if not catalog_available:
+            monkeypatch.setattr(_MockAIHandler, "do_GET", deny_catalog)
         child = self.spawn_ai_interactive("openai")
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
@@ -1160,7 +1221,13 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
                 self._send_down(child)
             self._send_enter(child)
 
-            child.expect("Please choose model name:", timeout=10)
+            if catalog_available:
+                child.expect_exact("Please choose model name:", timeout=10)
+                child.expect_exact("sample-model", timeout=5)
+            else:
+                child.expect_exact("Model catalog access denied", timeout=10)
+                child.expect("Please enter model name", timeout=10)
+                child.send("-private")
             self._send_enter(child)
 
             child.expect("choose setting to change.*API endpoint", timeout=10)
@@ -1184,6 +1251,7 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         profile_id = cfg["current_profile"]
         p = cfg["ai_profiles"][profile_id]
         assert p["name"] == "Test OpenAI"
+        assert p["model"] == ("sample-model" if catalog_available else "sample-openai-model-private")
 
     # -- RemoveAiProfile (via /config) ---------------------------------------
 
@@ -1310,20 +1378,31 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
 
     def test_model_menu_shows_existing_profile(self):
         """The current profile appears in the ``/model`` menu."""
-        child = self.spawn_ai_interactive("openai")
+        path = self._create_ai_profile()
+        cfg = self._read_profile_yaml()
+        secret = "local-profile-secret-for-redaction"
+        cfg["ai_profiles"]["test_openai"]["token"] = secret
+        with open(path, "w") as stream:
+            yaml.safe_dump(cfg, stream)
+        child = self.spawn_interactive(profile_path=path, extra_args=["-v", "-v", "-v"])
+        output = self._tee_output(child)
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
 
             self._send_query(child, "/model")
             child.expect("Test OpenAI", timeout=10)
-            self._send_escape(child)
+            self._send_enter(child)
             self._wait_for_ai_prompt(child)
 
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
+
+        assert self._read_profile_yaml() == cfg, "selecting the current profile must not create another copy"
+        assert "Using token from config" in output.getvalue()
+        assert secret not in output.getvalue()
 
     def test_model_menu_shows_setup_custom(self):
         """The ``/model`` menu includes the "Setup custom model" option."""
@@ -1965,6 +2044,36 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
 
     # -- multiple queries in a single session --------------------------------
 
+    def test_recover_from_model_errors_in_same_session(self):
+        def handler(request):
+            question = request["messages"][-1]["content"]
+            if question == "show sales":
+                return 429, {"error": {"message": "Please slow down"}}
+            if question == "retry":
+                return {"choices": [{"message": {"role": "assistant", "content": " "}}]}
+            return {"response": {"choices": [{"message": {"role": "assistant", "content": "Sales report ready"}}]}}
+
+        self.mock_server.set_openai_handler(handler)
+        child = self._spawn_with_audit_env(audit_enabled=True)
+        output = self._tee_output(child)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "show sales")
+            child.expect_exact("Please slow down", timeout=15)
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "retry")
+            child.expect_exact("Model answer is empty", timeout=15)
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "show sales for yesterday")
+            child.expect_exact("Sales report ready", timeout=15)
+            self._wait_for_ai_prompt(child)
+            assert len(self.mock_server.requests) == 3
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+        assert output.getvalue().count("[AUDIT] fatal_error") == 2
+
     def test_multiple_queries_in_session(self):
         """Several successive queries all produce responses and the session
         stays in AI mode throughout."""
@@ -2126,22 +2235,30 @@ class _ToolTestBase(BaseAiInteractiveTest):
     # -----------------------------------------------------------------------
 
     def test_request_interrupting(self):
-        def handler(request):
-            time.sleep(5)
-            return {"choices": [{"message": {"role": "assistant", "content": "Ping response."}}]}
+        release_response = threading.Event()
 
-        self.mock_server.set_openai_handler(handler)
-        child = self.spawn_ai_interactive("openai")
+        def handler(request):
+            release_response.wait(timeout=60)
+            if self.API_TYPE == "openai":
+                return self.mock_server.DEFAULT_OPENAI_RESPONSE
+            return self.mock_server.DEFAULT_ANTHROPIC_RESPONSE
+
+        self._set_handler(handler)
+        child = self._spawn()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
-            self._send_query(child, "ping")
-            child.expect("Agent is thinking...", timeout=15)
-            child.sendintr()
-            child.expect("<INTERRUPTED>", timeout=10)
-            child.expect("Request to model API was interrupted", timeout=10)
-            self._wait_for_ai_prompt(child)
-            self._send_query(child, "exit")
+            try:
+                self._send_query(child, "ping")
+                # The first turn initializes the driver and tools before showing progress.
+                child.expect_exact("Agent is thinking...", timeout=30)
+                child.sendintr()
+                child.expect("<INTERRUPTED>", timeout=10)
+                child.expect("Request to model API was interrupted", timeout=10)
+                self._wait_for_ai_prompt(child)
+            finally:
+                release_response.set()
+                child.sendcontrol("d")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
@@ -2855,7 +2972,8 @@ class _ToolTestBase(BaseAiInteractiveTest):
         """docs_search list action returns Russian documentation pages when language=ru."""
         handler, call_count = self._make_tool_handler(
             "docs_search",
-            {"action": "list", "language": "ru", "path": "core/concepts"},
+            # A stale link should fall back to the nearest known folder in this language.
+            {"action": "list", "language": "ru", "path": "/ru/core/concepts/old-page.md"},
             "Russian docs listed."
         )
         self._set_handler(handler)
@@ -2872,6 +2990,8 @@ class _ToolTestBase(BaseAiInteractiveTest):
             parsed = json.loads(tool_result)
             assert isinstance(parsed, list)
             assert len(parsed) > 0
+            assert all(page["path"].startswith("core/concepts/") for page in parsed)
+            assert any(re.search("[А-Яа-я]", title) for page in parsed for title in page["title_path"])
 
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
@@ -3240,6 +3360,94 @@ class _ToolTestBase(BaseAiInteractiveTest):
 
 class TestToolsOpenAI(_ToolTestBase):
     API_TYPE = "openai"
+
+    def test_edit_proposed_query_before_execution(self):
+        handler, calls = self._make_tool_handler("exec_query", {"query": "SELECT 20"}, "Updated total received")
+        self._set_handler(handler)
+        child = self._spawn()
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "compute the total")
+            child.expect("Edit query", timeout=15)
+            self._send_down(child)
+            self._send_enter(child)
+            self._wait_for_yql_prompt(child)
+            self._send_query(child, " + 22 AS total;")
+            child.expect_exact("Updated total received", timeout=30)
+            self._wait_for_ai_prompt(child)
+            assert calls[0] == 2
+            result, = json.loads(self._get_tool_result_content())
+            assert result["rows"] == [{"total": 42}]
+            notification = self.mock_server.last_request["body"]["messages"][-1]
+            assert notification["role"] == "user"
+            assert "SELECT 20 + 22 AS total" in notification["content"]
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+    def test_edit_proposed_shell_command_before_execution(self):
+        handler, calls = self._make_tool_handler("exec_shell", {"command": "echo order"}, "Order received")
+        self._set_handler(handler)
+        child = self._spawn()
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "print the order number")
+            child.expect("Edit command", timeout=15)
+            self._send_down(child)
+            self._send_enter(child)
+            child.expect(r"shell\x1b\[22;39m>", timeout=10)
+            child.send("-42\r")
+            child.expect_exact("Order received", timeout=15)
+            self._wait_for_ai_prompt(child)
+            assert calls[0] == 2
+            assert self._get_tool_result_content().strip() == "order-42"
+            notification = self.mock_server.last_request["body"]["messages"][-1]
+            assert notification["role"] == "user"
+            assert "echo order-42" in notification["content"]
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+    def test_tool_restrictions_apply_to_parallel_requests(self):
+        path = self._create_ai_profile()
+        with open(path) as stream:
+            profile = yaml.safe_load(stream)
+        profile["system_prompt_enabled"] = False
+        profile["tool_auto_action"] = {"exec_query": 2, "list_directory": 3}  # reject, hide
+        with open(path, "w") as stream:
+            yaml.safe_dump(profile, stream)
+
+        def handler(request):
+            if request["messages"][-1]["role"] == "tool":
+                return {"choices": [{"message": {"role": "assistant", "content": "No access to data"}}]}
+            calls = [
+                {"id": "read_rows", "type": "function",
+                 "function": {"name": "exec_query", "arguments": json.dumps({"query": "SELECT 1"})}},
+                {"id": "list_tables", "type": "function",
+                 "function": {"name": "list_directory", "arguments": json.dumps({"directory": "/"})}},
+            ]
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": calls}}]}
+
+        self._set_handler(handler)
+        child = self.spawn_interactive(profile_path=path)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "list tables and sample rows")
+            child.expect_exact("No access to data", timeout=15)
+            self._wait_for_ai_prompt(child)
+            first, second = [item["body"] for item in self.mock_server.requests]
+            names = {tool["function"]["name"] for tool in first["tools"]}
+            assert "list_directory" not in names and "exec_query" in names
+            assert [m["role"] for m in first["messages"]] == ["user"]
+            results = {m["tool_call_id"]: m["content"] for m in second["messages"] if m["role"] == "tool"}
+            assert "Tool execution is not allowed" in results["read_rows"]
+            assert "Call to unknown tool: list_directory" in results["list_tables"]
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
 
 
 # ---------------------------------------------------------------------------

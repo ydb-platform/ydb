@@ -25,6 +25,8 @@ class THnswCache : public TActorBootstrapped<THnswCache> {
         TMonotonic LastAccess;
         ui64 MemoryBytes = 0;
         ui64 MemoryOwner = 0;
+        ui64 OwnerConfirmation = 0;
+        ui64 ReclaimableBytes = 0;
         ui32 LocalTid = 0;
         TPathId IndexId;
     };
@@ -42,27 +44,46 @@ private:
     }
 
     void UpdateTotals() {
+        Tracker->SetReclaimable(ReclaimableBytes);
         Counters->GetCounter("Graphs")->Set(GraphCount);
         Counters->GetCounter("GraphBytesEstimate")->Set(GraphBytes);
         Counters->GetCounter("UsedBytes")->Set(Tracker->GetUsed());
     }
 
     void SampleReferences() {
-        ui64 references = 0, reclaimable = 0;
-        for (const auto& [_, entry] : Entries) {
+        ++ReclaimabilitySample;
+        THashMap<TActorId, TVector<TEvHnswCache::TEvCheckReclaimable::TGraph>> checks;
+        ui64 references = 0;
+        for (auto& [key, entry] : Entries) {
+            bool reclaimable = IsUnused(entry);
             if (entry.Graph) {
                 references += entry.Graph->GraphUseCount() - 1 + entry.Graph.use_count() - 1;
             }
-            if (IsUnused(entry)) {
-                reclaimable += entry.MemoryBytes;
+            if (CanCheckOwner(entry)) {
+                checks[entry.Owner].push_back({key, entry.LocalTid, entry.IndexId});
+                // Keep the last sample while the owner answers. An unanswered check expires on the next sample.
+                reclaimable = entry.OwnerConfirmation && entry.OwnerConfirmation == ReclaimabilitySample - 1;
             }
+            UpdateReclaimable(entry, reclaimable);
         }
-        Tracker->SetReclaimable(reclaimable);
+        for (auto& [owner, graphs] : checks) {
+            auto request = MakeHolder<TEvHnswCache::TEvCheckReclaimable>();
+            request->Sample = ReclaimabilitySample;
+            request->Graphs = std::move(graphs);
+            Send(owner, request.Release());
+        }
         Counters->GetCounter("GraphReferences")->Set(references);
+    }
+
+    void UpdateReclaimable(TEntry& entry, bool reclaimable) {
+        const ui64 bytes = reclaimable ? entry.MemoryBytes : 0;
+        ReclaimableBytes = ReclaimableBytes - entry.ReclaimableBytes + bytes;
+        entry.ReclaimableBytes = bytes;
     }
 
     void EraseEntry(THashMap<TString, TEntry>::iterator it) {
         auto& entry = it->second;
+        UpdateReclaimable(entry, false);
         if (entry.Graph) {
             --GraphCount;
             GraphBytes -= entry.MemoryBytes;
@@ -106,6 +127,27 @@ private:
     static bool IsUnused(const TEntry& entry) {
         return (!entry.Graph || (entry.Graph->GraphUseCount() == 1 && entry.Graph.use_count() == 1))
             && (!entry.Journal || entry.Journal.use_count() == 1);
+    }
+
+    static bool CanCheckOwner(const TEntry& entry) {
+        // The tablet view can itself be shared by readers. Only the tablet can check those references.
+        return entry.MemoryOwner && entry.Graph && entry.Graph.use_count() == 1
+            && entry.Graph->GraphUseCount() == 2;
+    }
+
+    void Handle(TEvHnswCache::TEvReclaimableChecked::TPtr& ev) {
+        const auto& reply = *ev->Get();
+        if (reply.Sample != ReclaimabilitySample) {
+            return;
+        }
+        for (const auto& graph : reply.Graphs) {
+            if (auto* entry = Entries.FindPtr(graph.Key); entry && entry->Owner == ev->Sender) {
+                const bool confirmed = graph.Reclaimable && CanCheckOwner(*entry);
+                entry->OwnerConfirmation = confirmed ? reply.Sample : 0;
+                UpdateReclaimable(*entry, confirmed || IsUnused(*entry));
+            }
+        }
+        Tracker->SetReclaimable(ReclaimableBytes);
     }
 
     void Handle(NMemory::TEvConsumerLimit::TPtr& ev) {
@@ -202,9 +244,15 @@ private:
                 || (!request.Journal && !AreHnswIndexSettingsCompatible(it->second.Settings, request.Settings))) {
             response->Error = "Incompatible HNSW cache generation";
         } else {
-            it->second.LastAccess = TActivationContext::Monotonic();
-            response->Graph = it->second.Graph;
-            response->Journal = it->second.Journal;
+            auto& entry = it->second;
+            entry.LastAccess = TActivationContext::Monotonic();
+            entry.OwnerConfirmation = 0;
+            if (entry.ReclaimableBytes) {
+                UpdateReclaimable(entry, false);
+                Tracker->SetReclaimable(ReclaimableBytes);
+            }
+            response->Graph = entry.Graph;
+            response->Journal = entry.Journal;
             Counters->GetCounter("SharedAcquires", true)->Inc();
         }
         if (!response->Error.empty()) {
@@ -239,8 +287,7 @@ private:
                 entry.MemoryBytes = bytes;
             }
             // A tablet's private view adds one graph reference even when idle.
-            if (deficit && (unused || (entry.MemoryOwner && entry.Graph
-                    && entry.Graph.use_count() == 1 && entry.Graph->GraphUseCount() == 2))) {
+            if (deficit && (unused || CanCheckOwner(entry))) {
                 candidates.push_back(it);
             }
             ++it;
@@ -269,6 +316,7 @@ private:
 
     void PassAway() override {
         Entries.clear();
+        Tracker->SetReclaimable(0);
         if (Registered) {
             Send(NMemory::MakeMemoryControllerId(),
                 new NMemory::TEvConsumerUnregister(NMemory::EMemoryConsumerKind::SharedCache, true));
@@ -283,6 +331,7 @@ private:
             hFunc(TEvHnswCache::TEvPublish, Handle);
             hFunc(TEvHnswCache::TEvAcquire, Handle);
             hFunc(TEvHnswCache::TEvForget, Handle);
+            hFunc(TEvHnswCache::TEvReclaimableChecked, Handle);
             hFunc(NMemory::TEvConsumerRegistered, Handle);
             hFunc(NMemory::TEvConsumerLimit, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
@@ -297,6 +346,8 @@ private:
     THashMap<TActorId, THashSet<TString>> Clients;
     ui64 GraphCount = 0;
     ui64 GraphBytes = 0;
+    ui64 ReclaimabilitySample = 0;
+    ui64 ReclaimableBytes = 0;
     THashMap<TString, TEntry> Entries;
 };
 

@@ -197,6 +197,9 @@ namespace NKikimr {
     }
 
     void THullDbRecovery::UpdateBarrierCache(const TKeyBarrier& key) {
+        if (!key.Hard && HullDs->Barriers->AreSoftBarriersSuspended()) {
+            return;
+        }
         // take a snapshot of the database including new record's LSN
         auto snapshot = HullDs->Barriers->GetSnapshotForLocalRead();
 
@@ -208,7 +211,7 @@ namespace NKikimr {
         const TMemRecBarrier& memRec = merger.GetMemRec();
 
         // check if the record has quorum
-        if (!HullDs->HullCtx->GCOnlySynced || memRec.Ingress.IsQuorum(HullDs->HullCtx->IngressCache.Get()) || key.Hard) {
+        if (!HullDs->HullCtx->GCOnlySynced || key.Hard || memRec.Ingress.IsQuorum(HullDs->Barriers->GetGroupInfo())) {
             // apply new record to the barrier cache
             BarrierCache.Update(key.TabletId, key.Channel, key.Hard, memRec.CollectGen, memRec.CollectStep);
         }
@@ -431,6 +434,21 @@ namespace NKikimr {
         HullDs->LogoBlobs->ForEachStripeExtent(stripeChunks, callback);
         HullDs->Blocks->ForEachStripeExtent(stripeChunks, callback);
         HullDs->Barriers->ForEachStripeExtent(stripeChunks, callback);
+    }
+
+    void THullDbRecovery::UpdateBarrierGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info) {
+        HullDs->Barriers->UpdateGroupInfo(info, [this](ui64 tabletId, ui8 channel, const NBarriers::TCurrentBarrier& barrier) {
+            if (HullDs->HullCtx->BarrierValidation) {
+                BarrierCache.Update(tabletId, channel, false, barrier.CollectGen, barrier.CollectStep);
+            }
+        });
+    }
+
+    void THullDbRecovery::ResumeSoftBarriers() {
+        if (HullDs->Barriers->AreSoftBarriersSuspended()) {
+            HullDs->Barriers->ResumeSoftBarriers();
+            BuildBarrierCache();
+        }
     }
 
     void THullDbRecovery::BuildBarrierCache()

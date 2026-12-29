@@ -53,6 +53,7 @@ SRCS(
     dsproxy_strategy_get_m3of4.h
     dsproxy_strategy_get_min_iops_block.h
     dsproxy_strategy_get_min_iops_mirror.h
+    dsproxy_strategy_get_replication.h
     dsproxy_strategy_m3of4_base.h
     dsproxy_strategy_put_m3dc.h
     dsproxy_strategy_put_mirror3dc.h

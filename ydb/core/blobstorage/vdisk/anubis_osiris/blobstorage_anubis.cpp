@@ -102,7 +102,7 @@ namespace NKikimr {
                         // send a check message to proxy if have something to check
                         auto it = QueueActorMapPtr->find(x.VDiskIdShort);
                         Y_VERIFY_S(it != QueueActorMapPtr->end(), HullCtx->VCtx->VDiskLogPrefix);
-                        ctx.Send(it->second, new TEvAnubisVGet(std::move(checkIds)));
+                        ctx.Send(it->second, NActors::NewEvent<TEvAnubisVGet>(std::move(checkIds)));
                         ++MessagesSentToPeers;
                     }
                 }
@@ -171,7 +171,7 @@ namespace NKikimr {
                 const TLogoBlobID &id = BlobsToRemove.Get();
                 Y_VERIFY_S(id.PartId() == 0, HullCtx->VCtx->VDiskLogPrefix);
                 YDB_LOG_ERROR_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TAnubisQuantumActor: DELETE: id# %s", id.ToString().data()));
-                ctx.Send(SkeletonId, new TEvAnubisOsirisPut(id));
+                ctx.Send(SkeletonId, NActors::NewEvent<TEvAnubisOsirisPut>(id));
                 ++InFly;
 
                 BlobsToRemove.Next();
@@ -199,7 +199,7 @@ namespace NKikimr {
         // FINISH
         ////////////////////////////////////////////////////////////////////////
         void Finish(const TActorContext &ctx) {
-            ctx.Send(ParentId, new TEvAnubisQuantumDone(Result.Finished,
+            ctx.Send(ParentId, NActors::NewEvent<TEvAnubisQuantumDone>(Result.Finished,
                                                         Result.Pos,
                                                         Result.Issues));
             Die(ctx);
@@ -231,7 +231,7 @@ namespace NKikimr {
                 str << "Pos: " << Pos << "<br>";
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
         }
 
     public:
@@ -324,7 +324,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx) {
-            ctx.Send(ParentId, new TEvAnubisDone(Issues));
+            ctx.Send(ParentId, NActors::NewEvent<TEvAnubisDone>(Issues));
             Die(ctx);
         }
 
@@ -332,7 +332,7 @@ namespace NKikimr {
             // get snapshot from Skeleton
             ++Quantum;
             const bool indexSnap = true;
-            ctx.Send(SkeletonId, new TEvTakeHullSnapshot(indexSnap));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(indexSnap));
             Become(&TThis::WaitForSnapshotStateFunc);
         }
 
@@ -350,7 +350,7 @@ namespace NKikimr {
                 str << "StartTime: " << StartTime << "<br>";
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
         }
 
 

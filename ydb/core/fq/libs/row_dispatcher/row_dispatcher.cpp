@@ -313,9 +313,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
             if (state.Connected) {
                 return;
             }
-            auto connectEvent = MakeHolder<NActors::TEvInterconnect::TEvConnectNode>();
+            auto connectEvent = NActors::MakeEventUnique<NActors::TEvInterconnect::TEvConnectNode>();
             auto proxyId = NActors::TActivationContext::InterconnectProxy(nodeId);
-            NActors::TActivationContext::Send(new NActors::IEventHandle(proxyId, SelfId, connectEvent.Release(), 0, 0));
+            NActors::TActivationContext::Send(NActors::IEventHandle::Create(proxyId, SelfId, connectEvent.release(), 0, 0));
         }
 
         bool GetNodeConnected(ui32 nodeId) {
@@ -344,9 +344,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
                 return true;
             }
             state.RetryScheduled = true;
-            auto ev = MakeHolder<TEvPrivate::TEvTryConnect>(nodeId);
+            auto ev = NActors::MakeEventUnique<TEvPrivate::TEvTryConnect>(nodeId);
             auto delay = state.RetryState->GetNextDelay();
-            NActors::TActivationContext::Schedule(delay, new NActors::IEventHandle(SelfId, SelfId, ev.Release()));
+            NActors::TActivationContext::Schedule(delay, NActors::IEventHandle::Create(SelfId, SelfId, ev.release()));
             return false;
         }
 
@@ -584,11 +584,11 @@ void TRowDispatcher::Bootstrap() {
 
     CompileServiceActorId = Register(NRowDispatcher::CreatePurecalcCompileService(Config.GetCompileService(), Counters));
 
-    Schedule(TDuration::Seconds(CoordinatorPingPeriodSec), new TEvPrivate::TEvCoordinatorPing());
-    Schedule(TDuration::Seconds(UpdateMetricsPeriodSec), new NFq::TEvPrivate::TEvUpdateMetrics());
+    Schedule(TDuration::Seconds(CoordinatorPingPeriodSec), NActors::NewEvent<TEvPrivate::TEvCoordinatorPing>());
+    Schedule(TDuration::Seconds(UpdateMetricsPeriodSec), NActors::NewEvent<NFq::TEvPrivate::TEvUpdateMetrics>());
     // Schedule(TDuration::Seconds(PrintStateToLogPeriodSec), new NFq::TEvPrivate::TEvPrintStateToLog());  // Logs (InternalState) is too big
     Y_ENSURE(Config.GetSendStatusPeriod() > TDuration::Zero());
-    Schedule(Config.GetSendStatusPeriod(), new NFq::TEvPrivate::TEvSendStatistic());
+    Schedule(Config.GetSendStatusPeriod(), NActors::NewEvent<NFq::TEvPrivate::TEvSendStatistic>());
 
     if (Monitoring) {
         NLwTraceMonPage::ProbeRegistry().AddProbesList(LWTRACE_GET_PROBES(FQ_ROW_DISPATCHER_PROVIDER));
@@ -629,7 +629,7 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvCoordinatorChanged::TPtr& 
     CoordinatorGeneration = ev->Get()->Generation;
     Send(*CoordinatorActorId, new NActors::TEvents::TEvPing(), IEventHandle::FlagTrackDelivery);
     for (auto actorId : CoordinatorChangedSubscribers) {
-        Send(actorId, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(*CoordinatorActorId, CoordinatorGeneration),
+        Send(actorId, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(*CoordinatorActorId, CoordinatorGeneration),
             IEventHandle::FlagTrackDelivery);
     }
 }
@@ -693,7 +693,7 @@ void TRowDispatcher::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
 }
 
 void TRowDispatcher::Handle(TEvPrivate::TEvCoordinatorPing::TPtr&) {
-    Schedule(TDuration::Seconds(CoordinatorPingPeriodSec), new TEvPrivate::TEvCoordinatorPing());
+    Schedule(TDuration::Seconds(CoordinatorPingPeriodSec), NActors::NewEvent<TEvPrivate::TEvCoordinatorPing>());
     if (!CoordinatorActorId) {
         return;
     }
@@ -720,7 +720,7 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscrib
         return;
     }
     LWPROBE(CoordinatorChangesSubscribe, ev->Sender.ToString(), CoordinatorGeneration, CoordinatorActorId->ToString());
-    Send(ev->Sender, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(*CoordinatorActorId, CoordinatorGeneration),
+    Send(ev->Sender, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(*CoordinatorActorId, CoordinatorGeneration),
         IEventHandle::FlagTrackDelivery);
 }
 
@@ -1324,14 +1324,14 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvSessionError::TPtr& ev) {
 
 void TRowDispatcher::Handle(NFq::TEvPrivate::TEvUpdateMetrics::TPtr&) {
     LWPROBE(UpdateMetrics);
-    Schedule(TDuration::Seconds(UpdateMetricsPeriodSec), new NFq::TEvPrivate::TEvUpdateMetrics());
+    Schedule(TDuration::Seconds(UpdateMetricsPeriodSec), NActors::NewEvent<NFq::TEvPrivate::TEvUpdateMetrics>());
     UpdateMetrics();
 }
 
 void TRowDispatcher::Handle(NFq::TEvPrivate::TEvPrintStateToLog::TPtr&) {
     LWPROBE(PrintStateToLog, PrintStateToLogPeriodSec);
     PrintStateToLog();
-    Schedule(TDuration::Seconds(PrintStateToLogPeriodSec), new NFq::TEvPrivate::TEvPrintStateToLog());
+    Schedule(TDuration::Seconds(PrintStateToLogPeriodSec), NActors::NewEvent<NFq::TEvPrivate::TEvPrintStateToLog>());
 }
 
 void TRowDispatcher::PrintStateToLog() {
@@ -1349,7 +1349,7 @@ void TRowDispatcher::Handle(NFq::TEvPrivate::TEvSendStatistic::TPtr&) {
         {"logPrefix", LogPrefix});
 
     UpdateCpuTime();
-    Schedule(Config.GetSendStatusPeriod(), new NFq::TEvPrivate::TEvSendStatistic());
+    Schedule(Config.GetSendStatusPeriod(), NActors::NewEvent<NFq::TEvPrivate::TEvSendStatistic>());
     for (auto& [actorId, consumer] : Consumers) {
         if (!NodesTracker.GetNodeConnected(actorId.NodeId())) {
             continue;   // Wait Connected to prevent retry_queue increases.
@@ -1361,6 +1361,14 @@ void TRowDispatcher::Handle(NFq::TEvPrivate::TEvSendStatistic::TPtr&) {
         ui64 queuedBytes = 0;
         ui64 queuedRows = 0;
         for (auto& [partitionId, partition] : consumer->Partitions) {
+            // QueuedBytes/QueuedRows are snapshot (current state) values — always include them
+            // regardless of StatisticsUpdated so the read actor sees the full queue size.
+            // YQ-5407: previously, partitions with StatisticsUpdated=false were skipped entirely,
+            // causing the total QueuedBytes to be underreported when some partitions had not
+            // received a fresh TEvSessionStatistic in the current cycle.
+            queuedBytes += partition.Stat.QueuedBytes;
+            queuedRows += partition.Stat.QueuedRows;
+
             if (!partition.StatisticsUpdated) {
                 continue;
             }
@@ -1372,8 +1380,6 @@ void TRowDispatcher::Handle(NFq::TEvPrivate::TEvSendStatistic::TPtr&) {
             readBytes += partition.Stat.ReadBytes;
             filteredBytes += partition.Stat.FilteredBytes;
             filteredRows += partition.Stat.FilteredRows;
-            queuedBytes += partition.Stat.QueuedBytes;
-            queuedRows += partition.Stat.QueuedRows;
             partition.Stat.Clear();
             partition.StatisticsUpdated = false;
         }
@@ -1402,7 +1408,7 @@ void TRowDispatcher::Handle(const NMon::TEvHttpInfo::TPtr& ev) {
             str << Endl;
         }
     }
-    Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+    Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
 }
 
 void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvSessionStatistic::TPtr& ev) {

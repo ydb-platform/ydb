@@ -8,16 +8,17 @@
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
+#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/syncer/group_state.h>
 
 #include <ydb/core/protos/config.pb.h>
 
 #include <ydb/core/base/bridge.h>
 #include <ydb/core/util/backoff.h>
-#include <library/cpp/json/json_value.h>
 #include <util/generic/hash_multi_map.h>
 #include <ydb/core/mind/bscontroller/group_mapper.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -69,6 +70,12 @@ namespace NKikimr::NStorage {
 
     using TStorageConfigPtr = std::shared_ptr<const NKikimrBlobStorage::TStorageConfig>;
 
+    inline bool MatchesConfigOrParent(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& value) {
+        const TStorageConfigMeta meta(value);
+        return meta == TStorageConfigMeta(config) || meta == TStorageConfigMeta(config.GetPrevConfig());
+    }
+
     inline bool RequiresCommitBarrier(const NKikimrBlobStorage::TStorageConfig& config) {
         return config.GetPrevConfig().GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
@@ -77,6 +84,14 @@ namespace NKikimr::NStorage {
         return config.GetGeneration() && !config.HasClusterState() && config.GetSelfManagementConfig().GetEnabled()
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
+
+    inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+            && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
 
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
@@ -90,6 +105,13 @@ namespace NKikimr::NStorage {
 
     inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
         return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
+    inline bool ShouldStageLegacyCheckpoint(const TEvNodeWardenWriteMetadata& write,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& current) {
+        const auto& published = write.Record.GetCommittedStorageConfig();
+        return write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+            || IsVotingConfig(current.GetCommittedStorageConfig()) || (!HasConfigBallot(current) && HasConfigBallot(write.Record)));
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
@@ -157,6 +179,7 @@ namespace NKikimr::NStorage {
                EvLeasesRetired,
                EvBeat,
                EvPileLeaseGate,
+               EvPDiskRestarted,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -273,6 +296,7 @@ namespace NKikimr::NStorage {
             ui32 LastReportedRootNodeId;
             std::optional<ui32> ReportedSubtreeHeight;
             bool SupportsMetadataOnlyCollect = false;
+            std::optional<ui64> BridgeCapabilityTaskId;
             std::optional<std::tuple<ui64, TMonotonic>> LastBeatAck; // its cookie and the time it has come at
 
             TBoundNode(ui64 cookie, TActorId sessionId, ui32 lastReportedRootNodeId)
@@ -385,11 +409,11 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
-        TString MainConfigYaml; // the part we have to push (unless this is storage-only) to console
+        TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
+        TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
-        TString MainConfigFetchYaml; // the part we would get is we fetch from console
+        TString MainConfigFetchYaml; // YAML returned by Console
         ui64 MainConfigFetchYamlHash = 0;
-        std::optional<TString> StorageConfigYaml; // set if dedicated storage yaml is enabled; otherwise nullopt
 
         // base config from config file
         TStorageConfigPtr BaseConfig;
@@ -462,6 +486,7 @@ namespace NKikimr::NStorage {
         };
         THashMap<ui32, TBoundNode> DirectBoundNodes; // a set of nodes directly bound to this one
         std::multiset<ui32> BoundSubtreeHeights;
+        bool BridgeConfigCheckPending = false;
         bool ConfigPropagationRetryScheduled = false;
         TDuration ConfigPropagationRetryDelay = TDuration::Seconds(1);
         std::optional<TStorageConfigMeta> KnownAppliedConfig;
@@ -533,6 +558,8 @@ namespace NKikimr::NStorage {
         std::optional<TPreparedBallot> PreparedBallot;
         ui64 LastConfigRound = 0;
 
+        enum class EPropositionMode { Normal, Recovery, ResumeDataCenterFailover };
+
         struct TProposition {
             NKikimrBlobStorage::TStorageConfig StorageConfig; // storage config being proposed
             TStorageConfigPtr Base;
@@ -542,7 +569,7 @@ namespace NKikimr::NStorage {
             ui64 ConfigRecoveryGeneration;
             ui64 ScatterCookie = 0;
             bool AdvancesConflictingGeneration = false;
-            bool RecoveryProposition = false;
+            EPropositionMode Mode = EPropositionMode::Normal;
             bool Committing = false;
             std::optional<NKikimrBlobStorage::TConfigBallot> Ballot;
             std::vector<TNodeIdentifier> AddedNodes;
@@ -608,6 +635,12 @@ namespace NKikimr::NStorage {
     public:
         class TDistconfBridgeConnectionCheckerActor;
 
+        struct TEvPDiskRestarted : TEventLocal<TEvPDiskRestarted, TEvPrivate::EvPDiskRestarted> {
+            TString Path;
+            explicit TEvPDiskRestarted(const TString& path) : Path(path) {}
+        };
+        void CheckVoterAfterRestart(const TString& path);
+
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
             return NKikimrServices::TActivity::NODEWARDEN_DISTRIBUTED_CONFIG;
@@ -621,6 +654,7 @@ namespace NKikimr::NStorage {
         void HandleHalt();
         bool ApplyStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
         void ApplyCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
+        void StoreCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
@@ -686,9 +720,14 @@ namespace NKikimr::NStorage {
         void RequestConfigRefill();
         void CancelConfigRefill();
         bool DeferConfigRefill(const NKikimrBlobStorage::TStorageConfig& config);
-        void FanOutReversePush(const NKikimrBlobStorage::TStorageConfig *committedStorageConfig, bool onlyOutdated = false);
+        void ApplyDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig& config, ui64 taskId);
+        void FanOutReversePush(const NKikimrBlobStorage::TStorageConfig *committedStorageConfig, bool onlyOutdated = false,
+                               std::optional<ui64> recoveryTaskId = std::nullopt);
         bool NeedsConfigUpdate(ui32 refererNodeId, const TBoundNode& node,
                                const NKikimrBlobStorage::TStorageConfig& config) const;
+        std::optional<TStorageConfigMeta> GetDisconnectedPileConfig() const;
+        bool CanPropagateDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
+        void ScheduleConfigPropagationRetry();
         void HandleRetryConfigPropagation(STATEFN_SIG);
         bool RememberAppliedConfig(const TStorageConfigMeta& meta);
         void RequestConfigRecovery(bool invalidateInFlight);
@@ -738,14 +777,16 @@ namespace NKikimr::NStorage {
         };
         TProcessCollectConfigsResult ProcessCollectConfigs(TEvGather::TCollectConfigs *res,
             std::optional<TString> selfAssemblyUUID, bool dryRun = false, bool allowConflictingGenerationAdvance = false,
-            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false);
+            const NKikimrBlobStorage::TStorageConfig *collectionQuorumConfig = nullptr, bool bridgeFailover = false,
+            const THashSet<const NKikimrBlobStorage::TStorageConfig*> *verifiedCommittedConfigs = nullptr);
 
         void ProcessProposeStorageConfig(TEvGather::TProposeStorageConfig *res, bool afterLeaseGate = false);
         bool UsesConfigBallot(const NKikimrBlobStorage::TStorageConfig& base) const;
         bool HasPreparedBallot() const;
         bool CheckProposalResponse(const TEvGather::TProposeStorageConfig& response, const NKikimrBlobStorage::TStorageConfig& config,
             const NKikimrBlobStorage::TConfigBallot* ballot);
-        static std::vector<TSuccessfulDisk> GetProposalAcks(const TEvGather::TProposeStorageConfig& response, bool commit);
+        static std::vector<TSuccessfulDisk> GetProposalAcks(const TEvGather::TProposeStorageConfig& response,
+            const NKikimrBlobStorage::TStorageConfig& config, bool commit);
         void IssuePropositionScatter(std::span<const TNodeIdentifier> targets);
         struct TPrepareConfigResult {
             TStorageConfigPtr Checkpoint;
@@ -838,10 +879,12 @@ namespace NKikimr::NStorage {
 
         std::optional<TString> StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration = false, bool recoveryProposition = false);
+            bool advancesConflictingGeneration = false, EPropositionMode mode = EPropositionMode::Normal);
 
         void CheckForConfigUpdate();
 
+        static std::optional<TString> PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& parent);
         static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
@@ -934,6 +977,12 @@ namespace NKikimr::NStorage {
         std::weak_ptr<TFreshConfigQueryGroup> PendingFreshConfigQueryGroup;
         THashMap<ui32, std::weak_ptr<TFreshConfigQueryGroup>> PendingRefillQueryGroups;
 
+        struct TCollectDisconnectedPileConfig {
+            TStorageConfigMeta Expected;
+            ui64 CapabilityTaskId = 0;
+            bool Retry = true;
+        };
+
         struct TCollectConfigsAndPropose {
         };
 
@@ -951,29 +1000,36 @@ namespace NKikimr::NStorage {
 
         using TInvokeQuery = std::variant<
             TInvokeExternalOperation,
+            TCollectDisconnectedPileConfig,
             TCollectConfigsAndPropose,
             TProposeConfig,
             TPromoteStaticGroup
         >;
 
         struct TInvokeOperation {
-            enum class EKind { Regular, ConfigUpdate, Failover };
+            enum class EKind { Regular, ConfigUpdate, BridgeFailover, DataCenterFailover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
             EKind Kind = EKind::Regular;
+
+            bool IsFailover() const {
+                return Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover;
+            }
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
         std::deque<TInvokeOperation> InvokePending; // collected while in ERROR_TIMEOUT state
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
 
-        bool IsFailoverQueuedBehind(TActorId actor) const {
-            return InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor &&
-                InvokeQ.front().Kind != TInvokeOperation::EKind::Failover &&
-                InvokeQ[1].Kind == TInvokeOperation::EKind::Failover;
+        std::optional<TInvokeOperation::EKind> QueuedFailover(TActorId actor) const {
+            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && !InvokeQ.front().IsFailover() && InvokeQ[1].IsFailover()) {
+                return InvokeQ[1].Kind;
+            }
+            return std::nullopt;
         }
 
-        bool ShouldYieldToFailover(TActorId actor) const {
-            return IsFailoverQueuedBehind(actor) && InvokeQ.front().Kind == TInvokeOperation::EKind::ConfigUpdate;
+        bool ShouldYieldToBridgeFailover(TActorId actor) const {
+            using EKind = TInvokeOperation::EKind;
+            return QueuedFailover(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
         }
 
         class TInvokeRequestHandlerActor;
@@ -1010,6 +1066,7 @@ namespace NKikimr::NStorage {
 
         TBindQueue StaticBindQueue;
         THashMap<TActorId, TActorId> DynamicConfigSubscribers; // <session id> -> <actor id>
+        THashMap<ui32, TActorId> DisconnectConfigSessions; // last session sent the current DISCONNECTED config per dynamic node
         ui32 ConnectedToStaticNode = 0;
         TActorId StaticNodeSessionId;
         bool ReconnectScheduled = false;
@@ -1245,7 +1302,8 @@ namespace NKikimr::NStorage {
     std::optional<TString> DecomposeConfig(const TString& configComposite, TString *mainConfigYaml,
         ui64 *mainConfigVersion, TString *mainConfigFetchYaml);
 
-    std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config);
+    inline constexpr char UnsupportedStorageYaml[] = "Dedicated storage configuration (storage.yaml) is no longer supported. "
+        "Switch to a single config.yaml with the previous version before upgrading.";
 
     void UpdateClusterStateGuid(NKikimrBridge::TClusterState *clusterState);
 
@@ -1278,6 +1336,8 @@ namespace NKikimr::NStorage {
         BridgeFeatureLevelBackupPile = 7,
         // tablets confirm their leases within the local pile; once enabled, nodes not keeping pile leases can't come back
         BridgeFeatureLevelLocalLeases = 8,
+        // Advertised on the wire only. Level 8 in 26.4 supports local leases but skips hot standby and backup piles.
+        BridgeFeatureLevelCombined = 9,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
@@ -1294,6 +1354,34 @@ namespace NKikimr::NStorage {
             registry.GetPileListChanged() ? BridgeFeatureLevelPileList : 0);
     }
 
+    inline ui32 GetBridgeConfigWireLevel(const NKikimrBlobStorage::TStorageConfig& config) {
+        const ui32 required = GetRequiredBridgeFeatureLevel(config);
+        if (required == BridgeFeatureLevelLocalLeases) {
+            // The persisted maximum can hide features used together with local leases.
+            const auto& states = config.GetClusterState().GetPerPileState();
+            const auto& details = config.GetClusterStateDetails();
+            if (std::ranges::find(states, NKikimrBridge::TClusterState::HOT_STANDBY) != states.end()
+                    || std::ranges::any_of(details.GetPileRegistry().GetPiles(), [](const auto& pile) {
+                        return pile.GetType() == NKikimrBridge::BACKUP;
+                    }) || std::ranges::any_of(details.GetPileSyncState(), [](const auto& state) {
+                        return state.GetFromHotStandby();
+                    })) {
+                return BridgeFeatureLevelCombined;
+            }
+        }
+        return required;
+    }
+
+    inline bool SupportsBridgeFeatureLevel(ui32 level, ui32 required) {
+        return level >= required && (level != BridgeFeatureLevelLocalLeases ||
+            (required != BridgeFeatureLevelHotStandby && required != BridgeFeatureLevelBackupPile));
+    }
+
+    inline bool SupportsBridgeConfig(ui32 level, const NKikimrBlobStorage::TStorageConfig& config) {
+        return SupportsBridgeFeatureLevel(level, level == BridgeFeatureLevelLocalLeases
+            ? GetBridgeConfigWireLevel(config) : GetRequiredBridgeFeatureLevel(config));
+    }
+
     // bridge feature level of the node from its report (older versions report only PileListChangeCapable flag)
     inline ui32 GetReportedBridgeFeatureLevel(ui32 level, bool pileListChangeCapable) {
         return level ? level : pileListChangeCapable ? BridgeFeatureLevelPileList : 0;
@@ -1304,11 +1392,6 @@ namespace NKikimr::NStorage {
     // resolved.
     std::optional<TBridgePileId> ResolveNodePileId(const std::optional<NKikimrBridge::TPileRegistry>& registry,
         const TNodeLocation& location);
-
-    // Bridge config nodes get from the main config merged with the storage one, where the main config has precedence;
-    // storageConfig is null when there is no dedicated storage config. Empty when neither of them has the section.
-    NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
-        const NJson::TJsonValue *storageConfig, bool allowUnknownFields);
 
     std::optional<TString> ValidateBackupPileConfig(NKikimrBridge::EPileType type,
         const NKikimrBridge::TBackupPileConfig *backup);
@@ -1349,9 +1432,16 @@ namespace NKikimr::NStorage {
     void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
         ui64 becameUnsyncedGeneration);
 
+    bool HasExcludedDataCenters(const NKikimrBlobStorage::TStorageConfig& config);
+    enum class EDataCenterTransition { Unchanged, Exclude, ToSingle, Rejoin, Invalid };
+    EDataCenterTransition ClassifyDataCenterTransition(const NKikimrBlobStorage::TStorageConfig& current,
+        const NKikimrBlobStorage::TStorageConfig& proposed);
+
     // Applies DC availability to ordinary static mirror-3-dc groups on a private config copy.
     bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
         const NKikimrBlobStorage::TDataCenterStates& command);
+    bool ApplyStaticDataCenterStates(NKikimrBlobStorage::TStorageConfig *config,
+        const TDataCenterStates& previous, const TDataCenterStates& nextStates);
 
 } // NKikimr::NStorage
 

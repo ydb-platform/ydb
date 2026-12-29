@@ -37,6 +37,7 @@ class CompactionMode(StrEnum):
 
 
 class TpccSuiteBase(LoadSuiteBase):
+    reuse_only = False
     warehouses: int = 4500
     threads: int = 4
     time_s: float = 60 * float(getenv('TPCC_TIME_MINUTES', 30))
@@ -75,8 +76,11 @@ class TpccSuiteBase(LoadSuiteBase):
         try:
             wh_count = ScenarioTestHelper(None).get_table_rows_count(f'{cls.get_tpcc_path()}/warehouse')
         except Exception as e:
+            if cls.reuse_only:
+                raise
             logging.info(f'catch exception while check warehouse count: {e}. Data will be reimport.')
-            pass
+        if cls.reuse_only and wh_count != cls.warehouses:
+            raise RuntimeError(f'Expected {cls.warehouses} existing warehouses, got {wh_count}')
         if wh_count < cls.warehouses:
             logging.info(f'warehouse count {wh_count} less then need {cls.warehouses}. Data will be reimport.')
             YdbCliHelper.clear_tpcc(cls.get_tpcc_path())
@@ -241,6 +245,12 @@ class TestTpccW12000T0Serializable(TpccSuiteBase):
     warehouses: int = 12000
     threads: int = 0
     tx_mode = TxMode.SerializableRW
+
+
+# A dedicated filter prevents older test binaries from silently falling back to an import.
+if getenv('TPCC_REUSE_ONLY') == '1':
+    class TestTpccReuseW12000T0Serializable(TestTpccW12000T0Serializable):
+        reuse_only = True
 
 
 class TestTpccW16000T0Serializable(TpccSuiteBase):

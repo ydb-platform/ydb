@@ -154,6 +154,12 @@ Y_UNIT_TEST(Mirror3dcRestoreWithPostponedReadErrors) {
         queue.FlowRecord->RecoveryEpoch = i == 2 || i == 4 ? 0 : 1;
     }
     runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        // Accelerated writes would restore the quorum in advance and hide the lost part. The queues reset the delays.
+        for (auto* disk : env.GroupQueues->DisksByOrderNumber) {
+            for (auto* queue : {&disk->Queues.GetDiscover, &disk->Queues.PutAsyncBlob}) {
+                queue->FlowRecord->SetPredictedDelayNs(TDuration::Hours(1).NanoSeconds());
+            }
+        }
         if (ev->GetTypeRewrite() == BS::EvVGet) {
             const auto& record = ev->Get<BS::TEvVGet>()->Record;
             const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
@@ -184,15 +190,14 @@ Y_UNIT_TEST(Mirror3dcRestoreWithPostponedReadErrors) {
         runtime.Send(reply.Release());
     }
 
-    bool repaired = false;
+    ui32 numRepairs = 0;
     for (;;) {
         TAutoPtr<IEventHandle> handle;
         auto [put, status, result] = runtime.GrabEdgeEventsRethrow<BS::TEvVPut, BS::TEvVStatus, BS::TEvGetResult>(handle);
         if (put) {
             const auto disk = group.GetVDiskID(*put);
-            if (!std::exchange(repaired, true)) {
-                UNIT_ASSERT_VALUES_EQUAL(env.Info->GetIdxInSubgroup(disk, id.Hash()), 2);
-            }
+            // The part written to disk 2 is lost with the postponed read error, so another disk has to get it.
+            UNIT_ASSERT_VALUES_EQUAL(env.Info->GetIdxInSubgroup(disk, id.Hash()), numRepairs++ ? 5 : 2);
             BS::TEvVPut::TPtr request(static_cast<TEventHandle<BS::TEvVPut>*>(handle.Release()));
             auto reply = state.CreateEventResultPtr(request, group.OnVPut(*put), disk);
             reply->Get()->Record.SetIncarnationGuid(1);
@@ -201,7 +206,7 @@ Y_UNIT_TEST(Mirror3dcRestoreWithPostponedReadErrors) {
             continue;
         }
         if (result) {
-            UNIT_ASSERT(repaired);
+            UNIT_ASSERT_VALUES_EQUAL(numRepairs, 2);
             UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), state.BlobData);

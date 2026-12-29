@@ -5,6 +5,7 @@
 
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/actor_helpers.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
@@ -128,6 +129,88 @@ Y_UNIT_TEST(InvalidPayloadIndexCountsAsDiskError) {
             item->SetPayloadId(reply->Get()->GetPayloadCount());
         }
         runtime.Send(reply.Release());
+    }
+}
+
+Y_UNIT_TEST(Mirror3dcRestoreWithPostponedReadErrors) {
+    using BS = TEvBlobStorage;
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(5));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::ErasureMirror3dc, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState state(runtime, env.Info, 0, 101);
+    runtime.AdvanceCurrentTime(TDuration::MilliSeconds(1)); // A zero status timestamp means no request in flight.
+    const TLogoBlobID id(72075186224037908ull, 3, 3, 0, state.BlobSize, 0);
+    auto& group = state.GetGroupMock();
+    for (ui32 i : {0, 1, 3, 4}) {
+        group.PutPartAtSlot(id, i, 1 + i % 3, state.BlobData);
+    }
+
+    // Two Discover queues are still connecting. The repair queue is already available.
+    for (ui32 i = 0; i < 9; ++i) {
+        const auto disk = env.Info->GetVDiskInSubgroup(i, id.Hash());
+        auto& queue = env.GroupQueues->DisksByOrderNumber[env.Info->GetOrderNumber(disk)]->Queues.GetDiscover;
+        queue.FlowRecord->RecoveryEpoch = i == 2 || i == 4 ? 0 : 1;
+    }
+    runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == BS::EvVGet) {
+            const auto& record = ev->Get<BS::TEvVGet>()->Record;
+            const auto disk = VDiskIDFromVDiskID(record.GetVDiskID());
+            const ui32 idx = env.Info->GetIdxInSubgroup(disk, id.Hash());
+            if (idx == 2 || idx == 4) {
+                auto reply = std::make_unique<BS::TEvVGetResult>();
+                reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", record);
+                runtime.Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), 0, true);
+                return TTestActorRuntime::EEventAction::DROP;
+            }
+        }
+        return TTestActorRuntime::EEventAction::PROCESS;
+    });
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<BS::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::Discover, true)));
+    std::array<BS::TEvVGet::TPtr, 9> reads;
+    for (ui32 i = 0; i < 7; ++i) {
+        auto request = state.GrabEventPtr<BS::TEvVGet>();
+        const auto disk = group.GetVDiskID(*request->Get());
+        reads[env.Info->GetIdxInSubgroup(disk, id.Hash())] = std::move(request);
+    }
+    for (ui32 i : {0, 1, 3, 6, 7, 5, 8}) {
+        auto& read = reads[i];
+        auto reply = state.CreateEventResultPtr(read, NKikimrProto::UNKNOWN);
+        group.OnVGet(*read->Get(), *reply->Get());
+        reply->Get()->Record.SetIncarnationGuid(1);
+        reply->Get()->Record.SetRecoveryEpoch(1);
+        runtime.Send(reply.Release());
+    }
+
+    bool repaired = false;
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        auto [put, status, result] = runtime.GrabEdgeEventsRethrow<BS::TEvVPut, BS::TEvVStatus, BS::TEvGetResult>(handle);
+        if (put) {
+            const auto disk = group.GetVDiskID(*put);
+            if (!std::exchange(repaired, true)) {
+                UNIT_ASSERT_VALUES_EQUAL(env.Info->GetIdxInSubgroup(disk, id.Hash()), 2);
+            }
+            BS::TEvVPut::TPtr request(static_cast<TEventHandle<BS::TEvVPut>*>(handle.Release()));
+            auto reply = state.CreateEventResultPtr(request, group.OnVPut(*put), disk);
+            reply->Get()->Record.SetIncarnationGuid(1);
+            reply->Get()->Record.SetRecoveryEpoch(1);
+            runtime.Send(reply.Release());
+            continue;
+        }
+        if (result) {
+            UNIT_ASSERT(repaired);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), state.BlobData);
+            break;
+        }
+        UNIT_ASSERT(status);
+        auto reply = std::make_unique<BS::TEvVStatusResult>(NKikimrProto::OK,
+            VDiskIDFromVDiskID(status->Record.GetVDiskID()), true, true, false, 1);
+        runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
     }
 }
 

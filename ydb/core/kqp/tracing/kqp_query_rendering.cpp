@@ -79,13 +79,7 @@ bool TShardTraceEvents::Retain(const NWilson::TSpan& span, bool last) {
     if (!span || span.GetTraceId().GetVerbosity() < TComponentTracingLevels::TQueryProcessor::Diagnostic) {
         return false;
     }
-    if (Count_ >= NQueryTraceSettings::MAX_SHARD_EVENTS
-            || (Count_ >= NQueryTraceSettings::MAX_SHARD_EVENTS - 1 && !last)) {
-        ++Dropped_;
-        return false;
-    }
-    ++Count_;
-    return true;
+    return Quota_.TryTake(NQueryTraceSettings::MAX_SHARD_EVENTS, 1, last);
 }
 
 void TShardTraceEvents::Acknowledge(NWilson::TSpan& span, ui64 shardId, bool last) {
@@ -98,11 +92,10 @@ void TShardTraceEvents::Acknowledge(NWilson::TSpan& span, ui64 shardId, bool las
 }
 
 void TShardTraceEvents::Finish(NWilson::TSpan& span) {
-    if (span && Dropped_) {
-        span.Attribute("ydb.shard_events_dropped", static_cast<i64>(Dropped_));
+    if (span && Quota_.GetDropped()) {
+        span.Attribute("ydb.shard_events_dropped", static_cast<i64>(Quota_.GetDropped()));
     }
-    Count_ = 0;
-    Dropped_ = 0;
+    Quota_ = {};
 }
 
 bool TCommitTracePhase::StartSpan(const NWilson::TSpan& parent, const TQueryTraceSpanDescription& description) {

@@ -1609,6 +1609,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
                 cursor ? std::optional<ui64>(0) : std::nullopt,
                 cursor ? std::optional(std::tuple<ui64, ui8>{}) : std::nullopt, cursor, true, true);
+            request->IncludePartPlacement = true; // the syncer sets it for any target, and there are no parts to report here
             return send(std::move(request), fence, std::type_identity<TEvBlobStorage::TEvAssimilateResult>{});
         };
         auto first = scan(std::nullopt, generation);
@@ -1630,6 +1631,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Blobs.size() + next->Get()->Blobs.size(), 1025);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Blobs.back().Id, id);
         UNIT_ASSERT(next->Get()->Blobs.back().HasData);
+        UNIT_ASSERT(!next->Get()->Blobs.back().Complete); // so the syncer checks the blob with an index query
         UNIT_ASSERT(next->Get()->Blobs.back().Keep);
         UNIT_ASSERT(scan(id, generation)->Get()->Blobs.empty());
 

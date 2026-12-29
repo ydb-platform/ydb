@@ -2234,6 +2234,149 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
     }
 }
 
+Y_UNIT_TEST_SUITE(BridgeSyncerDataCheck) {
+    // The scan of the target tells which blobs have all their parts there. Only the others are checked with index queries,
+    // and flags are synced for all of them.
+    void CheckOnlyIncompleteBlobsQueried(TBlobStorageGroupType::EErasureSpecies erasure, bool reconcile) {
+        using namespace NBridgeTest;
+        const bool mirror = erasure == TBlobStorageGroupType::ErasureMirror3dc;
+        const ui32 nodesPerPile = mirror ? 9 : 8;
+        TEnvironmentSetup env{{
+            .NodeCount = 2 * nodesPerPile,
+            .Erasure = erasure,
+            .LocationGenerator = [=](ui32 nodeId) {
+                if (!mirror) {
+                    return GetBridgedLocation(nodeId);
+                }
+                NActorsInterconnect::TNodeLocation location;
+                location.SetBridgePileName(TStringBuilder() << "pile_" << (nodeId - 1) / nodesPerPile + 1);
+                location.SetDataCenter(TStringBuilder() << "dc_" << (nodeId - 1) / 3 + 1);
+                location.SetRack(TStringBuilder() << "rack_" << nodeId);
+                location.SetUnit(TStringBuilder() << "unit_" << nodeId);
+                return TNodeLocation(location);
+            },
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        auto group = GetGroupInfo(env, CreatePoolAndGetGroup(env));
+        auto *state = group.MutableBridgeGroupState();
+        const ui32 sourceGroup = state->GetPile(0).GetGroupId();
+        const ui32 targetGroup = state->GetPile(1).GetGroupId();
+        const ui32 targetNode = nodesPerPile + 1;
+        if (!reconcile) {
+            state->MutablePile(1)->SetStage(NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA);
+        }
+        const auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+        UNIT_ASSERT(info);
+
+        constexpr ui64 tabletId = 100500;
+        const TString data(1000, 'x');
+        auto makeId = [&](ui32 step) { return TLogoBlobID(tabletId, 1, step, 0, data.size(), 0); };
+        const TLogoBlobID complete = makeId(1);
+        const TLogoBlobID kept = makeId(2); // only the source has the Keep flag
+        const TLogoBlobID released = makeId(3); // only the source has the DoNotKeep flag
+        const TLogoBlobID incomplete = makeId(4); // the target lacks some parts
+        const TLogoBlobID missing = makeId(5); // the source only has it
+        const std::set<TLogoBlobID> all{complete, kept, released, incomplete, missing};
+        for (const auto& id : all) {
+            PutToPileGroup(env, sourceGroup, 1, id, data);
+        }
+        for (const auto& id : {complete, kept, released}) {
+            PutToPileGroup(env, targetGroup, targetNode, id, data);
+        }
+        const auto target = env.GetGroupInfo(targetGroup);
+        TDataPartSet parts;
+        target->Type.SplitData(static_cast<TBlobStorageGroupType::ECrcMode>(incomplete.CrcMode()), data, parts);
+        for (ui32 part = 0; part < target->Type.MinimalRestorablePartCount(); ++part) {
+            env.PutBlob(target->GetVDiskInSubgroup(part, incomplete.Hash()), TLogoBlobID(incomplete, part + 1),
+                parts.Parts[part].OwnedString.ConvertToString());
+        }
+
+        auto collect = [&](ui32 groupId, ui32 nodeId, ui32 counter, std::vector<TLogoBlobID> keep,
+                std::vector<TLogoBlobID> doNotKeep) {
+            const auto res = QueryPileGroup<TEvBlobStorage::TEvCollectGarbageResult>(env, groupId, nodeId,
+                NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, 1, counter, 0, false, 0, 0,
+                    new TVector<TLogoBlobID>(keep.begin(), keep.end()),
+                    new TVector<TLogoBlobID>(doNotKeep.begin(), doNotKeep.end()), TInstant::Max(), false));
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+        };
+        collect(sourceGroup, 1, 1, {kept, released}, {});
+        collect(sourceGroup, 1, 2, {}, {released});
+        collect(targetGroup, targetNode, 1, {released}, {});
+
+        auto scanTarget = [&] {
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(ui64(0), std::make_tuple(ui64(0), ui8(0)),
+                std::nullopt, true, true);
+            request->IncludePartPlacement = true;
+            const auto res = QueryPileGroup<TEvBlobStorage::TEvAssimilateResult>(env, targetGroup, targetNode, request.release());
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+            std::map<TLogoBlobID, TEvBlobStorage::TEvAssimilateResult::TBlob> blobs;
+            for (const auto& blob : res->Blobs) {
+                blobs.emplace(blob.Id, blob);
+            }
+            return blobs;
+        };
+        const auto before = scanTarget();
+        UNIT_ASSERT_VALUES_EQUAL(before.size(), 4);
+        UNIT_ASSERT(before.at(incomplete).HasData);
+        for (const auto& [id, blob] : before) {
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Complete, id != incomplete, id);
+        }
+        UNIT_ASSERT(!before.at(kept).Keep);
+        UNIT_ASSERT(!before.at(released).DoNotKeep);
+
+        TActorId syncer;
+        std::set<TLogoBlobID> queried;
+        std::unique_ptr<IEventHandle> completion;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender == syncer && ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                const auto *msg = ev->Get<TEvBlobStorage::TEvGet>();
+                for (ui32 i = 0; msg->IsIndexOnly && i < msg->QuerySize; ++i) {
+                    queried.insert(msg->Queries[i].Id);
+                }
+            } else if (ev->Sender == syncer && ev->GetTypeRewrite() == NStorage::TEvNodeWardenNotifySyncerFinished::EventType) {
+                completion = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        const auto stats = std::make_shared<NGroupSyncer::TSyncerDataStats>();
+        syncer = env.Runtime->Register(NGroupSyncer::CreateSyncerActor(info, TGroupId::FromValue(sourceGroup),
+            TGroupId::FromValue(targetGroup), stats, nullptr, reconcile, /*thorough=*/ reconcile), targetNode);
+        WaitUntil(env, [&] { return bool(completion); }, "sync completion", TDuration::Seconds(1), 60);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(!completion->Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->ErrorReason);
+
+        UNIT_ASSERT_VALUES_EQUAL(queried.size(), 2);
+        UNIT_ASSERT(queried.contains(incomplete));
+        UNIT_ASSERT(queried.contains(missing));
+        UNIT_ASSERT_VALUES_EQUAL(stats->BlobsTotal.load(), all.size());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BlobsDone.load(), all.size());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesTotal.load(), stats->BytesDone.load());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesToCopy.load(), missing.BlobSize());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesCopied.load(), missing.BlobSize());
+
+        const auto after = scanTarget();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), all.size());
+        for (const auto& [id, blob] : after) {
+            UNIT_ASSERT_C(blob.Complete, id);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Keep, id == kept || id == released, id);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.DoNotKeep, id == released, id);
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, targetGroup, targetNode, id, data), NKikimrProto::OK);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(OnlyIncompleteBlobsQueried, mirror) {
+        CheckOnlyIncompleteBlobsQueried(mirror ? TBlobStorageGroupType::ErasureMirror3dc
+            : TBlobStorageGroupType::Erasure4Plus2Block, false);
+    }
+
+    Y_UNIT_TEST(OnlyIncompleteBlobsQueriedByThoroughReconciliation) {
+        CheckOnlyIncompleteBlobsQueried(TBlobStorageGroupType::Erasure4Plus2Block, true);
+    }
+}
+
 Y_UNIT_TEST_SUITE(BridgeSyncerCopyEstimate) {
     Y_UNIT_TEST_TWIN(KeepWithoutDataDoesNotIncreaseEstimate, withBarriers) {
         using namespace NBridgeTest;

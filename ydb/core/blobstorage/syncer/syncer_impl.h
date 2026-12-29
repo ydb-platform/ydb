@@ -138,6 +138,7 @@ namespace NKikimr::NGroupSyncer {
         void ProcessRestoreQueue();
         TSourceBlobFlags TakeSourceBlobFlags(const TLogoBlobID& id);
         bool ScansBlobs() const; // whether the current step merges blobs
+        bool ChecksTargetData() const; // whether the data of every source blob gets checked in the target
         void CountToCopy(const TLogoBlobID& id);
         void CountCopied(const TLogoBlobID& id);
 

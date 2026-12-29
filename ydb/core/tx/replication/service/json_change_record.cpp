@@ -15,7 +15,6 @@
 #include <contrib/libs/zstd/include/zstd.h>
 
 #include <library/cpp/json/json_writer.h>
-#include <library/cpp/json/rapidjson_helpers.h>
 #include <library/cpp/string_utils/base64/base64.h>
 
 #include <util/generic/algorithm.h>
@@ -33,26 +32,23 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "cacheMode";
 }
 
-class TChangeRecordParser: public NJson::TParserCallbacks {
+class TChangeRecordParser: public NFormats::TJsonParserWithRawValues {
+    static constexpr size_t RecordKeyDepth = 1;
+    static constexpr size_t RowColumnDepth = RecordKeyDepth + 1;
+
 public:
-    TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema,
-            const NJson::TStringBufStreamWrapper& input, NFormats::TJsonNumberTokens& numbers)
-        : TParserCallbacks(value)
+    TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema)
+        : TJsonParserWithRawValues(value)
         , Schema(schema)
-        , Input(input)
-        , Numbers(numbers)
     {}
 
-    bool OnInteger(long long value) override {
-        return InJsonColumn ? SaveNumber() : TParserCallbacks::OnInteger(value);
-    }
+    bool ShouldHandleAsRawValue(TStringBuf key) const override {
+        if (!InRow || ValuesStack.size() != RowColumnDepth) {
+            return false;
+        }
 
-    bool OnUInteger(unsigned long long value) override {
-        return InJsonColumn ? SaveNumber() : TParserCallbacks::OnUInteger(value);
-    }
-
-    bool OnDouble(double value) override {
-        return InJsonColumn ? SaveNumber() : TParserCallbacks::OnDouble(value);
+        const auto* column = Schema->ValueColumns.FindPtr(key);
+        return column && column->Type.GetTypeId() == NScheme::NTypeIds::Json;
     }
 
     bool OnOpenMap() override {
@@ -80,14 +76,8 @@ public:
             return false;
         }
 
-        constexpr size_t RecordKeyDepth = 1;
-        constexpr size_t RowColumnDepth = RecordKeyDepth + 1;
         if (ValuesStack.size() == RecordKeyDepth) {
             InRow = Schema && (key == "update" || key == "reset");
-            InJsonColumn = false;
-        } else if (InRow && ValuesStack.size() == RowColumnDepth) {
-            const auto* column = Schema->ValueColumns.FindPtr(key);
-            InJsonColumn = column && column->Type.GetTypeId() == NScheme::NTypeIds::Json;
         }
 
         return TParserCallbacks::OnMapKey(key);
@@ -106,15 +96,8 @@ public:
     TString MapKind;
 
 private:
-    bool SaveNumber() {
-        return TParserCallbacks::OnInteger(Numbers.AddEndingAt(Input.Data, Input.Tell()));
-    }
-
     const TLightweightSchema* Schema;
-    const NJson::TStringBufStreamWrapper& Input;
-    NFormats::TJsonNumberTokens& Numbers;
     bool InRow = false;
-    bool InJsonColumn = false;
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
@@ -223,12 +206,10 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
 
 void TChangeRecord::ParseJsonBody() {
     JsonBody.SetType(NJson::JSON_UNDEFINED);
-    JsonNumbers = {};
     Key.Clear();
     JsonError.clear();
-    NJson::TStringBufStreamWrapper input(GetBody());
-    TChangeRecordParser parser(JsonBody, Schema.Get(), input, JsonNumbers);
-    JsonParsed = NFormats::ReadJsonWithFullPrecision(input, parser);
+    TChangeRecordParser parser(JsonBody, Schema.Get());
+    JsonParsed = NFormats::ReadJsonWithRawValues(GetBody(), parser);
     if (JsonParsed) {
         JsonParsed = ValidateYsonMetadata(JsonBody, JsonError);
         return;
@@ -377,9 +358,8 @@ bool TChangeRecord::TransformValue(NKikimrTxDataShard::TEvApplyReplicationChange
             continue;
         }
 
-        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
-            const TString text = JsonNumbers.Serialize(value, GetBody());
-            const auto bytes = pool.AppendString(TStringBuf(text));
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && value.IsString()) {
+            const auto bytes = pool.AppendString(TStringBuf(value.GetString()));
             cells.emplace_back(bytes.data(), bytes.size());
             continue;
         }

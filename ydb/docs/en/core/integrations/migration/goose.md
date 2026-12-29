@@ -1,6 +1,6 @@
 # Data schema versioning and migration in {{ ydb-short-name }} using "goose"
 
-The CLI output examples retain the labels `Mb` and `Kb` printed by the command. Here these labels denote binary byte units: MiB and KiB, respectively.
+In the `{{ ydb-cli }} scheme describe` output examples, the value of `Preferred partition size (Mb)` is in MiB.
 
 ## Introduction
 

@@ -831,13 +831,13 @@ For more details about the distributed configuration structure, see [{#T}](../co
 
 ### Distributed storage implementation {#distributed-storage-implementation}
 
-**Distributed storage** is a distributed fault-tolerant data storage layer that stores binary records called [LogoBlob](#logoblob), addressed using a specific type of identifier called [LogoBlobID](#logoblobid). Thus, distributed storage is a key-value store that maps LogoBlobID to a string of up to 10 MiB. Distributed storage consists of many [storage groups](#storage-group), each of which is an independent data repository.
+**Distributed storage** is a distributed fault-tolerant data storage layer that stores binary records called [LogoBlob](#logoblob), addressed using a specific type of identifier called [LogoBlobID](#logoblobid). Thus, distributed storage is a key-value store that maps each LogoBlobID to a binary string. Distributed storage consists of many [storage groups](#storage-group), each of which is an independent data repository.
 
 Distributed storage stores immutable data, with each immutable data block identified by a specific LogoBlobID key. The distributed storage API is very specific and is designed only for use by [tablets](#tablet) to store their data and change logs. Thus, it is not intended for general-purpose data storage. Data in distributed storage is deleted using special barrier commands. Because there are no mutations in its interface, distributed storage can be implemented without implementing [distributed consensus](https://en.wikipedia.org/wiki/Consensus_(computer_science)). Distributed storage is just one of the components that tablets use to implement distributed consensus.
 
 #### LogoBlob {#logoblob}
 
-**LogoBlob** is a set of binary immutable data identified by [LogoBlobID](#logoblobid) and stored in [distributed storage](#distributed-storage). The data block size is limited at the [VDisk](#vdisk) level and above in the stack. Currently, the maximum data block size that a VDisk can handle is 10 MiB.
+**LogoBlob** is a set of binary immutable data identified by [LogoBlobID](#logoblobid) and stored in [distributed storage](#distributed-storage). A [VDisk](#vdisk) accepts up to 10 MiB per LogoBlob part.
 
 #### LogoBlobID {#logoblobid}
 
@@ -867,7 +867,7 @@ PDisk stores data for its clients ([VDisks](#vdisk)) and manages their I/O. Each
 
 The maximum number of VDisks on a single PDisk is determined by the number of [VDisk slots](#slot), which depends on the physical device type. Each VDisk occupies a certain number of slots on a PDisk (usually one slot, and two in some configurations). When the free slots are exhausted, no additional VDisks can be placed on that PDisk.
 
-PDisk allocates storage space to VDisks in chunks, typically 130 MiB in size. Each chunk can belong to at most one VDisk at a time.
+PDisk allocates storage space to VDisks in chunks, typically 130 MiB on disk. Each chunk can belong to at most one VDisk at a time.
 
 PDisk keeps state-recovery logs for PDisk service records and for all VDisks. It detects data corruption using checksums. In addition, PDisk supports transparent encryption of all data on the disk.
 

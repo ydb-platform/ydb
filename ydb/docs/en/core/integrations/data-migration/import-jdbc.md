@@ -89,7 +89,7 @@ CREATE TABLE `blob_table`(
 
 The name of the BLOB supplemental table is generated based on the `table-options` / `blob-name-format` setting in the configuration file.
 
-Each BLOB field value is saved as a sequence of records in the BLOB supplemental table in {{ ydb-short-name }}. Actual data is stored in the `val` field, storing no more than 64K bytes. The order of blocks stored is defined by the values of the `pos` column, containing the integer values `1..N`.
+Each BLOB field value is saved as a sequence of records in the BLOB supplemental table in {{ ydb-short-name }}. Actual data is stored in the `val` field, storing no more than 64 KiB. The order of blocks stored is defined by the values of the `pos` column, containing the integer values `1..N`.
 
 For each source BLOB value, a unique value of type `Int64` is generated and stored in the `id` field of the BLOB supplemental table.
 This identifier is also stored in the "main" target table in a field that has the same name as the BLOB field in the source table.

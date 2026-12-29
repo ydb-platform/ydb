@@ -1,6 +1,6 @@
 # Getting information about schema objects
 
-The CLI output examples retain the labels `Mb` and `Kb` printed by the command. Here these labels denote binary byte units: MiB and KiB, respectively.
+In the following sample output from an earlier CLI version, `Mb` denotes MiB and `Kb` denotes KiB.
 
 Get information about a [schema object](../../../../concepts/glossary.md#scheme-object):
 

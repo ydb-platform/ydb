@@ -194,10 +194,10 @@ This configuration outputs logs in JSON format and sends them to Unified Agent.
 - Log levels are specified in the configuration as numeric values, not strings. Use the [table above](#log-levels) to map between numeric values and their meanings.
 - If the `backend_file_name` parameter is specified, logs are written to this file. If the `sys_log` parameter is true, logs are sent to the system logger.
 - The `format` parameter determines how log entries are formatted. The "full" format includes all available information, "short" provides a more compact format, and "json" outputs logs in JSON format, which is convenient for parsing by logging services.
-- The internal log buffer has the following size limits:
+- The internal log buffer (`TMemoryLog`) has the following size limits:
   - Default total size: 10 MiB (10 &ast; 1024 &ast; 1024 bytes)
   - Default grain size: 64 KiB (1024 &ast; 64 bytes)
-  - Maximum message size: 1 KiB (1024 bytes)
+  - Formatting buffer size for `MemLogVPrintF`, including the service prefix: 1 KiB (1024 bytes)
 
 ## See Also
 

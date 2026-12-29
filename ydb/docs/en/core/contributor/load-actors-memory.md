@@ -13,7 +13,7 @@ This ad-hoc actor is used for testing specific functionality. This is not a load
 | Parameter         | Description                                         |
 |-------------------|-----------------------------------------------------|
 | `DurationSeconds` | Load duration in seconds.                           |
-| `BlockSize`       | Allocated block size in bytes.                      |
+| `BlockSize`       | Average block size in bytes. The actor chooses a random size from 0 to `2 × BlockSize` inclusive. |
 | `IntervalUs`      | Interval between block allocations in microseconds. |
 
 ## Examples {#examples}

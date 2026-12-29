@@ -8,7 +8,7 @@ To accelerate data uploads, consider the following recommendations:
 * Shard a table when creating it. This lets you effectively use the system bandwidth as soon as you start uploading data.
 
   * By default, a new table consists of a single shard. {{ ydb-short-name }} supports automatic table sharding by data volume. This means that a table shard is divided into two shards when it reaches a certain size.
-  * The acceptable size for splitting a table shard is 2 GB. As the number of shards grows, the data upload bandwidth increases, but it remains low for some time at first. Therefore, when uploading a large amount of data for the first time, we recommend initially creating a table with the desired number of shards. You can calculate the number of shards based on 1 GB of data per shard in a resulting set.
+  * By default, a table shard may split when its size reaches 2 GiB. As the number of shards grows, the data upload bandwidth increases, but it remains low for some time at first. Therefore, when uploading a large amount of data for the first time, we recommend initially creating a table with the desired number of shards. You can calculate the number of shards based on 1 GB of data per shard in a resulting set.
 
 * Insert multiple rows in each transaction to reduce the overhead of the transactions themselves.
   * Each transaction in {{ ydb-short-name }} has some overhead. It is recommended to make transactions that insert multiple rows to reduce the total overhead. Good performance indicators terminate a transaction when it reaches 1 MB of data or 100,000 rows.

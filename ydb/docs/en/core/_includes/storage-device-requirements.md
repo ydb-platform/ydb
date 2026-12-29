@@ -1,6 +1,6 @@
-For {{ ydb-short-name }} to work efficiently, we recommend using physical (not virtual) disks larger than 800 GiB as block devices.
+For {{ ydb-short-name }} to work efficiently, we recommend using physical (not virtual) disks with a capacity of at least 800 GiB as block devices.
 
-The minimum disk size is 80 GiB, otherwise the {{ ydb-short-name }} node won't be able to use the device. Correct and uninterrupted operation with minimum-size disks is not guaranteed. We recommend using such disks exclusively for informational purposes.
+For evaluation deployments, we recommend disks with a capacity of at least 80 GiB. Correct and uninterrupted operation with disks of this size is not guaranteed.
 
 {% note warning %}
 

@@ -179,7 +179,7 @@ Total   30176           0               80267   784     0
 * `Window`: Sequence number of the statistics window.
 * `Lag`: Maximum consumer lag in the statistics window. Messages across all partitions are included.
 * `Lag time`: Percentile of the message lag time in milliseconds.
-* `Read`: Message read rate for the consumer (in messages per second and MiB/s).
+* `Read`: Total read rate across all consumers (in messages per second and MiB/s).
 * `Full time`: Percentile of the full message processing time (from writing by the producer to reading by the consumer), in milliseconds.
 
 ### Read and write load {#run-full}
@@ -256,7 +256,7 @@ Total   1814    17      5247            22              12150           28671   
 * `Inflight`: Maximum number of messages awaiting commit across all partitions.
 * `Lag`: Maximum number of messages awaiting reading, in the statistics window. Messages across all partitions are included.
 * `Lag time`: Percentile of the message lag time in milliseconds.
-* `Read`: Message read rate for the consumer (in messages per second and MiB/s).
+* `Read`: Total read rate across all consumers (in messages per second and MiB/s).
 * `Full time`: Percentile of the full message processing time, from writing by the producer to reading by the consumer, in milliseconds.
 
 ## Deleting a topic {#clean}

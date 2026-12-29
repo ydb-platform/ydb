@@ -5383,13 +5383,17 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             consumer.AddPortion(portionToDrop);
             consumer.AddPortion(portionToKeep);
             t.Runtime.Send(shard->SelfId(), t.Sender, new TEvPrivate::TEvAskTabletDataAccessors(std::move(portions), probe));
+            return probe;
+        };
+
+        const auto waitAccessors = [&](const std::shared_ptr<TAccessorsProbe>& probe) {
             t.Runtime.WaitFor("portion metadata fetched", [&] {
                 return probe->Result.has_value();
             }, TDuration::Seconds(10));
             return std::move(*probe->Result);
         };
 
-        auto beforeCleanup = askAccessors();
+        auto beforeCleanup = waitAccessors(askAccessors());
         UNIT_ASSERT_VALUES_EQUAL(beforeCleanup.size(), 2);
         auto cleanup = std::make_shared<TObservedCleanup>(shard->GetStoragesManager());
         cleanup->AddPortionToDrop(granule.GetPortionVerifiedPtr(portionToDrop));
@@ -5411,12 +5415,14 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         }, TDuration::Seconds(10));
         UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
 
-        const auto afterCleanup = askAccessors();
-        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.front()->GetPortionInfo().GetPortionId(), portionToKeep);
+        const auto probe = askAccessors();
         UNIT_ASSERT(granule.GetPortionOptional(portionToDrop));
+        UNIT_ASSERT(!probe->Result);
 
         commits.Stop().Unblock();
+        const auto afterCleanup = waitAccessors(probe);
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterCleanup.front()->GetPortionInfo().GetPortionId(), portionToKeep);
         t.Runtime.WaitFor("cleanup Complete", [&] {
             return !granule.GetPortionOptional(portionToDrop);
         }, TDuration::Seconds(10));

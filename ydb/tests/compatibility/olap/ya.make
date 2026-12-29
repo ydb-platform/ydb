@@ -14,6 +14,7 @@ TEST_SRCS(
     test_cut_history.py
     test_deferred_portion_loading.py
     test_encoding.py
+    test_not_null.py
     test_tiering.py
     test_ttl_types.py
 )

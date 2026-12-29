@@ -140,6 +140,16 @@ bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfig
     if (!commitTx)
         return true;
 
+    // A logical read can depend on NOT NULL even when the optimizer removed its scan.
+    for (const auto& table : physicalQuery.GetTableInfos()) {
+        if (table.HasNotNullSince()) {
+            const auto* operations = txCtx.TableOperations.FindPtr(table.GetTableName());
+            if (operations && (*operations & KikimrReadOps())) {
+                return true;
+            }
+        }
+    }
+
     size_t readPhases = 0;
     bool hasEffects = false;
     bool hasInsert = false;

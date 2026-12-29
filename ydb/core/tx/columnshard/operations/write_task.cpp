@@ -45,6 +45,12 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
         LWTRACK(WriteDequeued, *Orbit, PathId.GetInternalPathId().GetRawValue(), owner->TabletID(), TxId, Cookie, ctx.Monotonic() - Created);
     }
 
+    const auto& currentSchema = owner->TablesManager.GetPrimaryIndexSafe().GetVersionedIndex().GetLastSchema();
+    if (const auto compatibility = currentSchema->GetIndexInfo().CheckWriteCompatibility(Schema->GetIndexInfo()); compatibility.IsFail()) {
+        Abort(owner, compatibility.GetErrorMessage(), ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
+        return true;
+    }
+
     owner->RegisterLock(LockId, LockNodeId);
     auto writeOperation =
         owner->OperationsManager->CreateWriteOperation(PathId, LockId, Cookie, GranuleShardingVersionId, ModificationType, IsBulk);
@@ -56,6 +62,7 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
         {"sizeInFlight", NOverload::TOverloadManagerServiceOperator::GetShardWritesSizeInFly()});
 
     YDB_LOG_VERIFY(writeOperation);
+    writeOperation->SetSchemaVersion(Schema->GetVersion());
     writeOperation->SetBehaviour(Behaviour);
     writeOperation->SetDeadline(GetDeadline());
     const auto& index = owner->TablesManager.GetPrimaryIndexSafe();

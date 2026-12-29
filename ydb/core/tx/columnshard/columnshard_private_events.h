@@ -100,6 +100,8 @@ struct TEvPrivate {
         EvBackupExportReset,
 
         EvPassWriteGate,
+        EvColumnConstraintValidationFinished,
+        EvColumnConstraintWritesDrained,
         EvEnd
     };
 
@@ -550,6 +552,25 @@ struct TEvPrivate {
     };
 
     struct TEvRetryConfigSubscription: public TEventLocal<TEvRetryConfigSubscription, EvRetryConfigSubscription> {};
+
+    struct TEvColumnConstraintValidationFinished
+        : public TEventLocal<TEvColumnConstraintValidationFinished, EvColumnConstraintValidationFinished> {
+        const ui64 OperationId;
+
+        explicit TEvColumnConstraintValidationFinished(ui64 operationId)
+            : OperationId(operationId)
+        {
+        }
+    };
+
+    struct TEvColumnConstraintWritesDrained: public TEventLocal<TEvColumnConstraintWritesDrained, EvColumnConstraintWritesDrained> {
+        const NOlap::TSnapshot MaxCommittedNoTxSnapshot;
+
+        explicit TEvColumnConstraintWritesDrained(const NOlap::TSnapshot& maxCommittedNoTxSnapshot)
+            : MaxCommittedNoTxSnapshot(maxCommittedNoTxSnapshot)
+        {
+        }
+    };
 };
 
 }   // namespace NKikimr::NColumnShard

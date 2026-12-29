@@ -53,6 +53,12 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     MoveDataCoordinator->Stop(ctx);
     StopLocalDbBackup(ctx);
 
+    for (const auto& [_, validator] : ColumnConstraintValidators) {
+        validator.Stop(*this);
+    }
+
+    ColumnConstraintValidators.clear();
+
     StoragesManager->Stop();
     DataLocksManager->Stop();
     if (Tiers) {

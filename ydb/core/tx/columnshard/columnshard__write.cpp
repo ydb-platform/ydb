@@ -536,6 +536,12 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         return;
     }
 
+    if (const auto compatibility = versionedIndex.GetLastSchema()->GetIndexInfo().CheckWriteCompatibility(schema->GetIndexInfo());
+        compatibility.IsFail()) {
+        sendError(compatibility.GetErrorMessage(), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, 0, 0, "", operation.GetIsBulk());
+        return;
+    }
+
     const auto schemeShardLocalPathId = TSchemeShardLocalPathId::FromProto(operation.GetTableId());
     const auto& internalPathId = TablesManager.ResolveInternalPathId(schemeShardLocalPathId, false);
     if (!internalPathId) {

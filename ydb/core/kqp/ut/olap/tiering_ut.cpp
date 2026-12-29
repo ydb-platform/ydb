@@ -889,7 +889,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         testHelper.SetTiering(tablePath, DEFAULT_TIER_PATH, DEFAULT_COLUMN_NAME);
         controller->WaitActualization(TDuration::Seconds(5), true);
         tieringHelper.CheckAllDataInTier(DEFAULT_TIER_PATH);
-        UNIT_ASSERT_GT(storage->GetBucket("olap-tier1").GetSize(), 0);
+        UNIT_ASSERT(!storage->GetBucket("olap-tier1").GetObjectKeys().empty());
 
         const auto result = testHelper.GetSession().ExecuteSchemeQuery("TRUNCATE TABLE `" + tablePath + "`;").GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -899,7 +899,7 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("cnt")), 0);
         controller->WaitCondition(TDuration::Seconds(60), [storage]() {
-            return storage->GetBucket("olap-tier1").GetSize() == 0;
+            return storage->GetBucket("olap-tier1").GetObjectKeys().empty();
         });
     }
 

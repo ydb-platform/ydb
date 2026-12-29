@@ -105,12 +105,13 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTr
         activeTx->Abort(EExecutionUnitKind::FinishPropose);
         return EExecutionStatus::Executed;
     };
-    // CompleteTx can remove the body before releasing the slot. Only the incoming request is identifiable then.
     if (row.EndOfSet()) {
-        if (!generated) {
-            return std::nullopt;
+        // CompleteTx removes the body before releasing the schema slot. An ordinary ALTER
+        // detects another ALTER as a duplicate, but misses a committing Initiate or Finalize.
+        if (generated || (activeTx->GetSchemeTx().HasAlterTable() && !Pipeline.HasAlter())) {
+            return reject("The previous schema transaction is committing");
         }
-        return reject("The previous schema transaction is committing");
+        return std::nullopt;
     }
 
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
@@ -999,7 +1000,9 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
     };
     if (tx.HasInitiateBuildIndex()) {
         const auto& initiate = tx.GetInitiateBuildIndex();
-        if (DataShard.GetScanManager().Find(initiate.GetBuildIndexId())) {
+        const auto buildId = initiate.GetBuildIndexId();
+        // A reboot clears the live scan slot but keeps the report until the original build is finalized.
+        if (DataShard.GetScanManager().Find(buildId) || DataShard.GetBuildIndexScanManager().GetScans().contains(buildId)) {
             return reject("Generated column build ID is already in use by a scan");
         }
         return checkTarget(initiate, EPhase::Initiate);

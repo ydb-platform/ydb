@@ -9,7 +9,7 @@ TEST_SRCS(
     test_settings.py
 )
 
-SPLIT_FACTOR(8)
+SPLIT_FACTOR(22)
 
 IF (SANITIZER_TYPE)
     REQUIREMENTS(ram:16 cpu:2)

@@ -1,7 +1,7 @@
 UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(18)
+SPLIT_FACTOR(33)
 
 SIZE(MEDIUM)
 

@@ -3,7 +3,7 @@ UNITTEST_FOR(ydb/core/kqp/executer_actor)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 FORK_SUBTESTS()
-SPLIT_FACTOR(22)
+SPLIT_FACTOR(26)
 
 SRCS(
     kqp_compute_actor_creation_ut.cpp

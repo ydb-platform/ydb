@@ -47,6 +47,7 @@ ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGeneri
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
+ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.SharedVolatileBindingsUseExplicitFrontendFallback+CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
 ydb/core/kqp/ut/olap KqpOlapScanCleanup.OrphanedScanKeepsItsPortions
@@ -89,6 +90,7 @@ ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_RowTable
 ydb/core/transfer/ut/large unittest.sole chunk
+ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanConcurrentIndexes+BaseFinishesFirst
 ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperations
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.ShouldRemoveDroppedIndexTargetWhenReplicationResumesBeforeItsDropCompletes
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
@@ -177,6 +179,7 @@ ydb/tests/fq/generic/analytics py3test.sole chunk
 ydb/tests/fq/s3 test_s3_0.py.TestS3TopicJoin.test_checkpoints_on_join_s3_with_yds
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
+ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_read_topic_csv_with_names[True]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
 ydb/tests/functional/bridge test_skipper.py.TestSkipperSecondaryLoss.test_secondary_freeze_restores_loaded_writes_within_20_seconds[r3]
 ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_bridge_chaos

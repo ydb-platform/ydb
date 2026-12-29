@@ -258,6 +258,11 @@ public:
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;
 
+    ui64 GetCommitRedoLimitBytes() const {
+        // Reserve 1 MiB for additional writes by the executor and the tablet.
+        return (ui64(MaxCommitRedoMB) - 1) << 20;
+    }
+
     TSplitSettings SplitSettings;
 
     TBackupSettings BackupSettings;
@@ -994,7 +999,7 @@ public:
     void PersistShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx, const TChannelsBindings& bindedChannels);
     void PersistUnknownShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx);
     void PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, TShardIdx shardIdx, const TTxState::TShardStatus& status);
-    void PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
+    void PersistTableSchemeSnapshots(NIceDb::TNiceDb& db, const TDeque<TPathId>& pathIds, ui64 redoBytes);
     void RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistBackupSettings(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
     void PersistBackupDone(NIceDb::TNiceDb& db, TPathId pathId);

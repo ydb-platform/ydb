@@ -243,7 +243,7 @@ TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& export
         const auto copy = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
         const auto* snapshot = FindTableSchemeSnapshot(ss, copy);
         if (!snapshot) {
-            continue; // An older SchemeShard created this copy.
+            continue; // Older copies and exports over the snapshot budget use the live scheme.
         }
 
         const auto* planned = itemsByTable.FindPtr(itemIdx);
@@ -734,7 +734,7 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
 
     NKikimrSchemeOp::TBackupTask legacySnapshot;
     if (!snapshot) {
-        // Preserve recovery of exports whose copies predate schema snapshots.
+        // Use the source scheme for older copies and exports over the snapshot budget.
         if (!sourcePath.IsResolved() || sourcePath.IsDeleted()) {
             if (isYt) {
                 return true;

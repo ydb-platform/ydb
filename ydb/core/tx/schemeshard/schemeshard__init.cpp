@@ -2,6 +2,7 @@
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
 
 #include <ydb/core/base/path.h>
@@ -1037,10 +1038,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
     static TString ParseTableSchemeSnapshot(const TString& tableDesc, const TString& changefeedUnderlyingTopics,
             NKikimrSchemeOp::TPathDescription& description, NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
-        if (!ParseFromStringNoSizeLimit(description, tableDesc)) {
+        if (!ParseTableSchemeSnapshotField(tableDesc, description)) {
             return "Cannot parse persisted table scheme snapshot";
         }
-        if (changefeedUnderlyingTopics && !ParseFromStringNoSizeLimit(topics, changefeedUnderlyingTopics)) {
+        if (changefeedUnderlyingTopics && !ParseTableSchemeSnapshotField(changefeedUnderlyingTopics, topics)) {
             return "Cannot parse changefeed topics in persisted table scheme snapshot";
         }
         if (auto error = ValidateTableSchemeSnapshot(description, topics)) {

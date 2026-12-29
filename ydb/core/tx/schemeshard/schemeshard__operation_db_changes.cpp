@@ -183,8 +183,9 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
         ss->PersistTestShardSet(db, pId);
     }
 
-    for (const auto& pathId : TableSchemeSnapshots) {
-        ss->PersistTableSchemeSnapshot(db, pathId);
+    // Optional export snapshots get the redo budget left after writing the copies.
+    if (!TableSchemeSnapshots.empty()) {
+        ss->PersistTableSchemeSnapshots(db, TableSchemeSnapshots, txc.DB.GetCommitRedoBytes());
     }
 }
 

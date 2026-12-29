@@ -6,6 +6,7 @@
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard_table_scheme_snapshot.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/wrappers/abstract.h>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include <util/folder/tempdir.h>
+#include <util/random/fast.h>
 #include <util/stream/file.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
@@ -43,6 +45,7 @@ enum class EWideTableFeature {
     Sequence,
     SplitIndexes,
     FullCoverage,
+    RandomColumnNames,
 };
 
 // Substitute YT storage with the existing S3 mock, keeping backup execution and the data scan real.
@@ -192,12 +195,19 @@ struct TExportEnv {
             indexed.AddSequenceDescription()->SetName("seq");
         }
 
-        const bool fullCoverage = feature == EWideTableFeature::FullCoverage;
+        TFastRng64 rng(42);
+        const bool fullCoverage = feature == EWideTableFeature::FullCoverage || feature == EWideTableFeature::RandomColumnNames;
         const ui32 columnCount = fullCoverage ? 199 : 180;
         for (ui32 i = 0; i < columnCount; ++i) {
             auto& column = *table.AddColumns();
             const TString prefix = TStringBuilder() << "column" << i << '_';
-            column.SetName(prefix + TString(fullCoverage ? 255 - prefix.size() : 230, 'x'));
+            TString suffix(fullCoverage ? 255 - prefix.size() : 230, 'x');
+            if (feature == EWideTableFeature::RandomColumnNames) {
+                for (auto& ch : suffix) {
+                    ch = 'a' + rng.Uniform(26);
+                }
+            }
+            column.SetName(prefix + suffix);
             column.SetType("Utf8");
         }
 
@@ -459,7 +469,7 @@ TString ReadTableSchemeSnapshotField(TExportEnv& test, ui64 pathId, const TStrin
 
 NKikimrSchemeOp::TPathDescription ReadTableSchemeSnapshot(TExportEnv& test, ui64 pathId) {
     NKikimrSchemeOp::TPathDescription snapshot;
-    UNIT_ASSERT(snapshot.ParseFromString(ReadTableSchemeSnapshotField(test, pathId, "TableDescription")));
+    UNIT_ASSERT(NSchemeShard::ParseTableSchemeSnapshotField(ReadTableSchemeSnapshotField(test, pathId, "TableDescription"), snapshot));
     return snapshot;
 }
 
@@ -1096,7 +1106,7 @@ void InvalidChangefeedTopicsCancelExport(bool isFs, EChangefeedTopicMutation mut
 
     const auto pathId = test.TableCopyPathId(exportId);
     NKikimrSchemeOp::TChangefeedUnderlyingTopics snapshot;
-    UNIT_ASSERT(snapshot.ParseFromString(ReadTableSchemeSnapshotField(test, pathId, "ChangefeedUnderlyingTopics")));
+    UNIT_ASSERT(NSchemeShard::ParseTableSchemeSnapshotField(ReadTableSchemeSnapshotField(test, pathId, "ChangefeedUnderlyingTopics"), snapshot));
     auto& topics = *snapshot.MutableChangefeedUnderlyingTopics();
     UNIT_ASSERT_VALUES_EQUAL(topics.size(), 2);
     UNIT_ASSERT(topics.Get(0).GetSelf().GetParentPathId() != topics.Get(1).GetSelf().GetParentPathId());
@@ -1523,14 +1533,86 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_TWIN(ExportFitsCompressedSnapshotRedoBudget, IsFs) {
+        TExportEnv test(IsFs);
+        for (const auto& name : {"Table", "Second", "Third"}) {
+            test.CreateWideIndexedTable(name, 8, EWideTableFeature::FullCoverage);
+        }
+
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export("", {"Second", "Third"});
+        copy.WaitForProposal();
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        maxCommitRedoMB.Reset(2, 1, 4096);
+        copy.WaitForCopy();
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 3);
+        const auto data = ReadTableSchemeSnapshotField(test, test.TableCopyPathId(exportId), "TableDescription");
+        NKikimrSchemeOp::TPathDescription description;
+        UNIT_ASSERT(NSchemeShard::ParseTableSchemeSnapshotField(data, description));
+        const auto rawSize = description.ByteSizeLong();
+        Cerr << "Full coverage snapshot bytes: raw=" << rawSize << " stored=" << data.size() << Endl;
+        UNIT_ASSERT(rawSize * 3 > (1u << 20));
+        UNIT_ASSERT(data.size() < rawSize / 10);
+        UNIT_ASSERT(!NSchemeShard::ParseTableSchemeSnapshotField(data.substr(0, data.size() - 1), description));
+
+        // Without a persisted snapshot the export could no longer read this schema.
+        TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Table");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+        copy.RebootAndResume();
+        test.WaitForExport(exportId);
+        const auto scheme = test.ReadScheme();
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 8);
+        for (const auto& index : scheme.indexes()) {
+            UNIT_ASSERT_VALUES_EQUAL(index.data_columns_size(), 198);
+        }
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(ExportSkipsAllSnapshotsOverRedoBudget, IsFs) {
+        NSchemeShard::TSchemeShard* schemeShard = nullptr;
+        TExportEnv test(IsFs, [&](const TActorId& tablet, TTabletStorageInfo* info) {
+            schemeShard = static_cast<NSchemeShard::TSchemeShard*>(CreateFlatTxSchemeShard(tablet, info));
+            return schemeShard;
+        });
+        // The copies fit in 1 MiB, but even compressed snapshots of these long column names do not.
+        const TVector<TString> extraTables = {"T2", "T3", "T4", "T5", "T6", "T7", "T8"};
+        test.CreateWideIndexedTable("Table", 1, EWideTableFeature::RandomColumnNames);
+        for (const auto& name : extraTables) {
+            test.CreateWideIndexedTable(name, 1, EWideTableFeature::RandomColumnNames);
+        }
+        TDelayedCopy copy(test);
+        const ui64 exportId = test.Export("", extraTables);
+        copy.WaitForProposal();
+        TControlWrapper maxCommitRedoMB;
+        TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
+        maxCommitRedoMB.Reset(2, 1, 4096);
+        copy.WaitForCopy();
+        maxCommitRedoMB = initialMaxCommitRedoMB;
+
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        UNIT_ASSERT(schemeShard->TableSchemeSnapshots.empty());
+        copy.RebootAndResume();
+        test.WaitForExport(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 1);
+        for (const auto& name : extraTables) {
+            UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme("scheme.pb", name).indexes_size(), 1);
+        }
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(ExportRejectsCopyOverRedoBudget, IsFs) {
         NSchemeShard::TSchemeShard* schemeShard = nullptr;
         TExportEnv test(IsFs, [&](const TActorId& tablet, TTabletStorageInfo* info) {
             schemeShard = static_cast<NSchemeShard::TSchemeShard*>(CreateFlatTxSchemeShard(tablet, info));
             return schemeShard;
         });
-        test.CreateWideIndexedTable("Table", 16, EWideTableFeature::Sequence);
-        test.CreateWideIndexedTable("Other", 16, EWideTableFeature::Sequence);
+        test.CreateWideIndexedTable("Table", 1, EWideTableFeature::Sequence);
+        test.CreateWideIndexedTable("Other", 1, EWideTableFeature::Sequence);
 
         const auto sequenceCount = schemeShard->TabletCounters->Simple()[NSchemeShard::COUNTER_SEQUENCE_COUNT].Get();
         UNIT_ASSERT_VALUES_EQUAL(sequenceCount, 2);
@@ -1539,11 +1621,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         const ui64 exportId = test.Export("", {"Other"});
         copy.WaitForProposal();
 
-        // Even compact snapshots for these wide schemas exceed the effective 1 MiB limit.
+        // An effective zero-byte budget rejects the copies even without snapshots.
         TControlWrapper maxCommitRedoMB;
         TControlBoard::RegisterSharedControl(maxCommitRedoMB, test.Runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
         const auto initialMaxCommitRedoMB = ui64(maxCommitRedoMB);
-        maxCommitRedoMB.Reset(2, 1, 4096);
+        maxCommitRedoMB.Reset(1, 1, 4096);
         copy.ReleaseProposal();
 
         const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
@@ -1965,7 +2047,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         const auto pathId = test.TableCopyPathId(exportId);
 
         NKikimrSchemeOp::TChangefeedUnderlyingTopics topics;
-        UNIT_ASSERT(topics.ParseFromString(ReadTableSchemeSnapshotField(test, pathId, "ChangefeedUnderlyingTopics")));
+        UNIT_ASSERT(NSchemeShard::ParseTableSchemeSnapshotField(ReadTableSchemeSnapshotField(test, pathId, "ChangefeedUnderlyingTopics"), topics));
         UNIT_ASSERT_VALUES_EQUAL(topics.ChangefeedUnderlyingTopicsSize(), 1);
         auto& self = *topics.MutableChangefeedUnderlyingTopics(0)->MutableSelf();
         if (Effective) {

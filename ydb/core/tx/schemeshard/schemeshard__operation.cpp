@@ -460,10 +460,7 @@ void AbortOperation(TProposeContext& context, const TTxId txId, const TString& r
 }
 
 bool IsCommitRedoSizeOverLimit(TString* reason, TOperationContext& context) {
-    // MaxCommitRedoMB is the ICB control shared with NTabletFlatExecutor::TExecutor.
-    // We subtract from MaxCommitRedoMB additional 1MB for anything extra
-    // that executor/tablet may (or may not) add under the hood
-    const ui64 limitBytes = (context.SS->MaxCommitRedoMB - 1) << 20;  // MB to bytes
+    const ui64 limitBytes = context.SS->GetCommitRedoLimitBytes();
     const ui64 commitRedoBytes = context.GetTxc().DB.GetCommitRedoBytes();
     if (commitRedoBytes >= limitBytes) {
         *reason = TStringBuilder()

@@ -43,12 +43,15 @@
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_sysviews_update.h>
+#include <ydb/core/util/pb.h>
 
 #include <ydb/library/login/account_lockout/account_lockout.h>
 #include <ydb/library/login/password_checker/password_checker.h>
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
+
+#include <contrib/libs/zstd/include/zstd.h>
 
 #include <util/random/random.h>
 #include <util/system/byteorder.h>
@@ -4614,14 +4617,84 @@ NKikimrSchemeOp::TBackupTask& GetTableBackupSettings(TSchemeShard* ss, const TPa
     return *settings;
 }
 
-void TSchemeShard::PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
-    const auto& snapshot = TableSchemeSnapshots.at(pathId);
-    Y_ABORT_UNLESS(snapshot.HasTable());
+// A zero tag cannot start a serialized protobuf. Keep small and incompressible
+// fields in the original format and prefix Zstd frames with this marker.
+static constexpr char ZstdSnapshotMarker = '\0';
+// Bound allocations when reading a damaged frame header, independently of the current redo limit.
+static constexpr size_t MaxCompressedSnapshotInput = 256 << 20;
 
-    const auto topics = ConvertChangefeedUnderlyingTopics(snapshot.GetChangefeedUnderlyingTopics());
-    db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
-        NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(snapshot.GetTable().SerializeAsString()),
-        NIceDb::TUpdate<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(topics.SerializeAsString()));
+static TString SerializeTableSchemeSnapshotField(const google::protobuf::Message& message) {
+    auto data = message.SerializeAsString();
+    if (data.size() < 4 * 1024 || data.size() > MaxCompressedSnapshotInput) {
+        return data;
+    }
+
+    auto compressed = TString::Uninitialized(data.size());
+    compressed[0] = ZstdSnapshotMarker;
+    const auto size = ZSTD_compress(compressed.Detach() + 1, compressed.size() - 1, data.data(), data.size(), 1);
+    if (ZSTD_isError(size) || size + 1 >= data.size()) {
+        return data;
+    }
+    return TString(compressed.data(), size + 1);
+}
+
+bool ParseTableSchemeSnapshotField(const TString& data, google::protobuf::Message& message) {
+    if (data.empty() || data.front() != ZstdSnapshotMarker) {
+        return ParseFromStringNoSizeLimit(message, data);
+    }
+
+    const auto frame = TStringBuf(data).SubStr(1);
+    const auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
+    if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > MaxCompressedSnapshotInput) {
+        return false;
+    }
+    auto plain = TString::Uninitialized(size);
+    const auto written = ZSTD_decompress(plain.Detach(), plain.size(), frame.data(), frame.size());
+    return !ZSTD_isError(written) && written == size && ParseFromStringNoSizeLimit(message, plain);
+}
+
+void TSchemeShard::PersistTableSchemeSnapshots(NIceDb::TNiceDb& db, const TDeque<TPathId>& pathIds, ui64 redoBytes) {
+    struct TRow {
+        TPathId PathId;
+        TString Description;
+        TString Topics;
+    };
+    TVector<TRow> rows;
+    rows.reserve(pathIds.size());
+
+    const auto copyTxId = PathsById.at(pathIds.front())->CreateTxId;
+    const bool isExport = TxIdToExport.contains(copyTxId);
+    const ui64 limit = GetCommitRedoLimitBytes();
+    // Allow for redo record headers, keys and cell tags per row, plus the export's WaitTxId update.
+    constexpr ui64 rowOverhead = 128;
+    redoBytes += rowOverhead * (pathIds.size() + 1);
+    for (const auto& pathId : pathIds) {
+        const auto& snapshot = TableSchemeSnapshots.at(pathId);
+        Y_ABORT_UNLESS(snapshot.HasTable());
+        const auto topics = ConvertChangefeedUnderlyingTopics(snapshot.GetChangefeedUnderlyingTopics());
+        auto& row = rows.emplace_back(TRow{pathId, SerializeTableSchemeSnapshotField(snapshot.GetTable()),
+            SerializeTableSchemeSnapshotField(topics)});
+        redoBytes += row.Description.size() + row.Topics.size();
+        if (isExport && redoBytes >= limit) {
+            // Use the live scheme fallback for the whole export, including all index tables.
+            // No snapshot rows have been written yet, so a restart sees the same state.
+            for (const auto& id : pathIds) {
+                TableSchemeSnapshots.erase(id);
+            }
+            YDB_LOG_WARN_COMP(NKikimrServices::EXPORT, "Skipping table scheme snapshots to stay within the commit redo limit",
+                {"copyTxId", copyTxId},
+                {"tables", pathIds.size()},
+                {"limitBytes", limit},
+            );
+            return;
+        }
+    }
+
+    for (const auto& row : rows) {
+        db.Table<Schema::TableSchemeSnapshots>().Key(row.PathId.OwnerId, row.PathId.LocalPathId).Update(
+            NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(row.Description),
+            NIceDb::TUpdate<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(row.Topics));
+    }
 }
 
 void TSchemeShard::RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {

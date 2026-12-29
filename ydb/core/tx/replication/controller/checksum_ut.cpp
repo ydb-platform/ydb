@@ -2077,6 +2077,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             InvalidateTabletResolverCache(runtime, info.ControllerId);
             return ResolveTablet(runtime, info.ControllerId) != previous;
         }));
+        destination.WaitTabletActive(info.ControllerId);
         const auto restarted = DescribeReplication(destination, info);
         const auto& record = restarted->Get()->Record;
         UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());

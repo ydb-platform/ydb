@@ -118,7 +118,9 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         ui64 ResolveCookie = 0;
         ui64 RetryCookie = 0;
         TMonotonic RetryAt;
+        TMonotonic NextResolveAttempt;
         TMonotonic RefreshAt;
+        NTabletPipe::TClientRetryState ResolveRetryState;
     };
 
     struct TTabletState {
@@ -430,10 +432,14 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             // their terminal notification. That notification retries here.
             return;
         }
-        if (!refresh && !pool.Active.empty() && target <= pool.LastTarget && now < pool.RetryAt) {
+        auto retryAt = pool.NextResolveAttempt;
+        if (!refresh && !pool.Active.empty() && target <= pool.LastTarget) {
+            retryAt = pool.RetryAt;
+        }
+        if (now < retryAt) {
             if (!pool.RetryCookie) {
                 pool.RetryCookie = ++NextPoolCookie;
-                Schedule(pool.RetryAt - now, new TEvRetryPool(tabletId, pool.RetryCookie));
+                Schedule(retryAt - now, new TEvRetryPool(tabletId, pool.RetryCookie));
             }
             return;
         }
@@ -543,14 +549,25 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             }
         }
         if (!pool.Active.empty()) {
+            pool.ResolveRetryState = {};
+            pool.NextResolveAttempt = {};
             for (auto& pending : std::exchange(pool.Pending, {})) {
                 Handle(pending);
             }
             for (const auto& req : std::exchange(pool.NodeRequests, {})) {
                 ReplyTabletNode(tabletId, *PickPoolClient(pool, false), req.Sender, req.Cookie);
             }
-        } else if (result.Endpoints.empty()) {
-            FailPoolRequests(tabletId, *tablet);
+        } else if (result.Endpoints.empty() && (!pool.Pending.empty() || !pool.NodeRequests.empty())) {
+            // A new tablet may be registered before its followers become discoverable.
+            TDuration delay;
+            if (PipeConfig.RetryPolicy && pool.ResolveRetryState.IsAllowedToRetry(delay, PipeConfig.RetryPolicy)) {
+                pool.NextResolveAttempt = now + delay;
+                ResolvePool(tabletId, *tablet);
+            } else {
+                pool.ResolveRetryState = {};
+                pool.NextResolveAttempt = {};
+                FailPoolRequests(tabletId, *tablet);
+            }
         }
         MaybeForgetPool(tabletId, *tablet);
     }
@@ -597,6 +614,8 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             if (auto& pool = tabletState->Pool) {
                 pool->ResolveCookie = 0;
                 pool->RetryCookie = 0;
+                pool->ResolveRetryState = {};
+                pool->NextResolveAttempt = {};
                 while (!pool->Active.empty()) {
                     RetirePoolClient(*tabletState, *pool->Active.back());
                 }

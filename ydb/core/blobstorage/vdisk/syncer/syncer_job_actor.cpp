@@ -116,7 +116,7 @@ namespace NKikimr {
                 SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
                 ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
-            auto handle = IEventHandle::CreateUnique(to, SelfId(), request.release(),
+            auto handle = IEventHandle::MakeUnique(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags), cookie);
             if (transport) {
                 handle->Rewrite(TEvInterconnect::EvForward, transport);
@@ -286,7 +286,9 @@ namespace NKikimr {
         void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
                 const TActorContext& ctx) {
             if (Task->MarkGenerationSynced(reply, applied)) {
-                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId));
+                const bool hasSnapshot = Task->GetCurrent().HasSnapshot(Task->VDiskId.GroupGeneration, applied.Guid);
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(
+                    Task->VDiskId, hasSnapshot, reply.HasGenerationStartLsn()));
             }
         }
 

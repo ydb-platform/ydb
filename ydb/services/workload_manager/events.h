@@ -28,6 +28,7 @@ struct TWorkloadManagerEvents {
         EvFetchDatabaseResponse,
         EvWmStateChanged,
         EvEnsurePoolSubscribed,
+        EvTrackPool,
     };
 };
 
@@ -63,6 +64,17 @@ struct TEvSubscribeOnPoolChanges: public NActors::TEventLocal<TEvSubscribeOnPool
 
 struct TEvEnsurePoolSubscribed: public NActors::TEventLocal<TEvEnsurePoolSubscribed, TWorkloadManagerEvents::EvEnsurePoolSubscribed> {
     TEvEnsurePoolSubscribed(const TString& databaseId, const TString& poolId)
+        : DatabaseId(databaseId)
+        , PoolId(poolId)
+    {
+    }
+
+    const TString DatabaseId;
+    const TString PoolId;
+};
+
+struct TEvTrackPool: public NActors::TEventLocal<TEvTrackPool, TWorkloadManagerEvents::EvTrackPool> {
+    TEvTrackPool(const TString& databaseId, const TString& poolId)
         : DatabaseId(databaseId)
         , PoolId(poolId)
     {

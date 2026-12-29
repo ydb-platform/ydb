@@ -4976,6 +4976,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-spark_func_/sql.yql"
         }
     ],
+    "test_sql2yql.test[expr-spark_special_functions]": [
+        {
+            "checksum": "28eabd13877dc93b390bedda1e2462e6",
+            "size": 1997,
+            "uri": "https://{canondata_backend}/1937429/d94529326598fefa95a5b54bdee32772bbf624c5/resource.tar.gz#test_sql2yql.test_expr-spark_special_functions_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[expr-spreadmembers_null]": [
         {
             "checksum": "01e52abc3971138e91babf13e4708564",
@@ -12760,6 +12767,20 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_simple_pg-to_date_/sql.yql"
         }
     ],
+    "test_sql2yql.test[spark_catalog-aggregates]": [
+        {
+            "checksum": "a8b69c4af1fb6823673bb8c31037dcfe",
+            "size": 34100,
+            "uri": "https://{canondata_backend}/1817427/dfa173600560cfe5b8ceb36da4437affc4b4800f/resource.tar.gz#test_sql2yql.test_spark_catalog-aggregates_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[spark_catalog-functions]": [
+        {
+            "checksum": "be84c5e8fdce2747461fba4bcfab198c",
+            "size": 35113,
+            "uri": "https://{canondata_backend}/1937429/d94529326598fefa95a5b54bdee32772bbf624c5/resource.tar.gz#test_sql2yql.test_spark_catalog-functions_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[subselect-aggregate]": [
         {
             "checksum": "0167e9d0182dc92f63c21d8a87b72c42",
@@ -17974,6 +17995,11 @@
             "uri": "file://test_sql_format.test_expr-spark_func_/formatted.sql"
         }
     ],
+    "test_sql_format.test[expr-spark_special_functions]": [
+        {
+            "uri": "file://test_sql_format.test_expr-spark_special_functions_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[expr-spreadmembers_null]": [
         {
             "uri": "file://test_sql_format.test_expr-spreadmembers_null_/formatted.sql"
@@ -22007,6 +22033,16 @@
     "test_sql_format.test[simple_pg-to_date]": [
         {
             "uri": "file://test_sql_format.test_simple_pg-to_date_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[spark_catalog-aggregates]": [
+        {
+            "uri": "file://test_sql_format.test_spark_catalog-aggregates_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[spark_catalog-functions]": [
+        {
+            "uri": "file://test_sql_format.test_spark_catalog-functions_/formatted.sql"
         }
     ],
     "test_sql_format.test[subselect-aggregate]": [

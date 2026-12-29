@@ -340,7 +340,7 @@ void TSchemeShard::RetryNodeSubscribe(ui32 nodeId) {
         }
         nodeStates.erase(it);
 
-        Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), SelfId(),
+        Send(IEventHandle::New(TActivationContext::InterconnectProxy(nodeId), SelfId(),
             NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
         return;
     }
@@ -402,7 +402,7 @@ bool TSchemeShard::CheckOwnerUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
     itNodeStates->second.Owners.erase(itOwner);
     if (itNodeStates->second.Owners.empty()) {
         nodeStates.erase(itNodeStates);
-        Send(IEventHandle::Create(TActivationContext::InterconnectProxy(ownerActorId.NodeId()), SelfId(),
+        Send(IEventHandle::New(TActivationContext::InterconnectProxy(ownerActorId.NodeId()), SelfId(),
             NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
     }
 
@@ -473,7 +473,7 @@ void TSchemeShard::ClearTempDirsState() {
     if (BackgroundCleaningQueue) {
         auto& nodeStates = TempDirsState.NodeStates;
         for (const auto& [nodeId, nodeState] : nodeStates) {
-            Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), SelfId(),
+            Send(IEventHandle::New(TActivationContext::InterconnectProxy(nodeId), SelfId(),
                 NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
         }
         BackgroundCleaningQueue->Clear();

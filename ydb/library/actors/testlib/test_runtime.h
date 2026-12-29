@@ -258,7 +258,7 @@ namespace NActors {
 
         void Bootstrap() {
             Func();
-            Send(EdgeActor, new TEvents::TEvWakeup());
+            Send(EdgeActor, NActors::NewEvent<TEvents::TEvWakeup>());
             PassAway();
         }
 

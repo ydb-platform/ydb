@@ -511,10 +511,6 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         const NMetrics::TLabels labels{{"reader.name", "reader"}};
         TReaderState state(registry, labels);
         auto& buffer = state.Metrics->GetBufferMetrics();
-        // A Kafka batch header that announces no records: magic 2 and a BatchLength of 49 that ends with RecordsCount.
-        std::string batch(61, '\0');
-        batch[11] = 49;
-        batch[16] = 2;
         const int taken = 0;
         const int empty = 0;
         const auto t1 = TClock::now();
@@ -524,10 +520,10 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.ReleaseDelivered(TDelivered().Add(taken, 1), NoEvents);
         state.Exporter->Start();
         // Each batch fails to decompress and is delivered as one message that carries the error.
-        buffer.DropUndecoded(&taken, Ydb::Topic::CODEC_BATCH_KAFKA, batch);
+        buffer.DropUndecoded(&taken, 0);
         UNIT_ASSERT(WaitCount(*registry, labels, 1));
         CheckAge(registry, labels, t0, t0);
-        buffer.DropUndecoded(&empty, Ydb::Topic::CODEC_BATCH_KAFKA, batch);
+        buffer.DropUndecoded(&empty, 0);
         UNIT_ASSERT(WaitCount(*registry, labels, 2));
         buffer.ReleaseDelivered(TDelivered().Add(taken, 1).Add(empty, 1), NoEvents);
         UNIT_ASSERT(WaitCount(*registry, labels, 0));

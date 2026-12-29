@@ -778,7 +778,7 @@ private:
                     {"logPrefix", LogPrefix},
                     {"scheduleIn", alloc.first},
                     {"resources", PrintResources(*alloc.second)});
-                TAutoPtr<IEventHandle> h = IEventHandle::Create(SelfId(), SelfId(), alloc.second.Release(), 0, OfflineAllocationCookie);
+                TAutoPtr<IEventHandle> h = IEventHandle::New(SelfId(), SelfId(), alloc.second.Release(), 0, OfflineAllocationCookie);
                 TActivationContext::Schedule(alloc.first, std::move(h));
             }
         }

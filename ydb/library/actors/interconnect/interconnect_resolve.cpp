@@ -131,7 +131,7 @@ namespace NActors {
                 {"host", Host});
             auto reply = NActors::NewEvent<TEvAddressInfo>();
             reply->Address = std::move(addr);
-            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, reply));
+            TActivationContext::Send(IEventHandle::New(ReplyTo, ReplyFrom, reply));
             PassAway();
         }
 
@@ -143,7 +143,7 @@ namespace NActors {
             auto reply = NActors::MakeEventUnique<TEvLocalNodeInfo>();
             reply->NodeId = *NodeId;
             reply->Addresses = std::move(addresses);
-            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, reply.release()));
+            TActivationContext::Send(IEventHandle::New(ReplyTo, ReplyFrom, reply.release()));
             PassAway();
         }
 
@@ -156,7 +156,7 @@ namespace NActors {
             auto *event = NActors::NewEvent<TEvResolveError>();
             event->Explain = errorText;
             event->Host = Host;
-            TActivationContext::Send(IEventHandle::Create(ReplyTo, ReplyFrom, event));
+            TActivationContext::Send(IEventHandle::New(ReplyTo, ReplyFrom, event));
             PassAway();
         }
 

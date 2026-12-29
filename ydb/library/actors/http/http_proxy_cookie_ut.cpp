@@ -76,9 +76,9 @@ struct TSocketFixture {
         Caller = Runtime.AllocateEdgeActor();
         auto* listen = NActors::NewEvent<TEv::TEvAddListeningPort>(Port);
         listen->AllowHttp2 = protocol == EProtocol::Http2;
-        Runtime.Send(IEventHandle::Create(Proxy, Server, listen), 0, true);
+        Runtime.Send(IEventHandle::New(Proxy, Server, listen), 0, true);
         Receive<TEv::TEvConfirmListen>(Runtime, Server);
-        Runtime.Send(IEventHandle::Create(Proxy, Server, NActors::NewEvent<TEv::TEvRegisterHandler>("/cookie", Server)), 0, true);
+        Runtime.Send(IEventHandle::New(Proxy, Server, NActors::NewEvent<TEv::TEvRegisterHandler>("/cookie", Server)), 0, true);
     }
 
     THttpOutgoingRequestPtr Request(TStringBuf tag) {
@@ -98,12 +98,12 @@ struct TSocketFixture {
         auto* event = RequestEvent(request);
         event->Timeout = timeout;
         // Exercise the legacy omitted-cookie constructor as well.
-        Runtime.Send(cookie ? IEventHandle::Create(destination, Caller, event, 0, cookie)
-                            : IEventHandle::Create(destination, Caller, event), 0, true);
+        Runtime.Send(cookie ? IEventHandle::New(destination, Caller, event, 0, cookie)
+                            : IEventHandle::New(destination, Caller, event), 0, true);
     }
 
     void Reply(const TEv::TEvHttpIncomingRequest::TPtr& incoming, TStringBuf body) {
-        Runtime.Send(IEventHandle::Create(incoming->Sender, Server,
+        Runtime.Send(IEventHandle::New(incoming->Sender, Server,
             NActors::NewEvent<TEv::TEvHttpOutgoingResponse>(incoming->Get()->Request->CreateResponseOK(body, "text/plain"))), 0, true);
     }
 
@@ -266,8 +266,8 @@ void CheckCacheCookies(EBackendResult result) {
     for (size_t i = 0; i < requests.size(); ++i) {
         requests[i] = THttpOutgoingRequest::CreateRequestGet("http://example.com/cookie");
         auto* event = NActors::NewEvent<TEv::TEvHttpOutgoingRequest>(requests[i]);
-        runtime.Send(cookies[i] ? IEventHandle::Create(cache, caller, event, 0, cookies[i])
-                               : IEventHandle::Create(cache, caller, event), 0, true);
+        runtime.Send(cookies[i] ? IEventHandle::New(cache, caller, event, 0, cookies[i])
+                               : IEventHandle::New(cache, caller, event), 0, true);
     }
     auto fetch = Receive<TEv::TEvHttpOutgoingRequest>(runtime, backend);
     const auto fetchRequest = fetch->Get()->Request;
@@ -283,7 +283,7 @@ void CheckCacheCookies(EBackendResult result) {
     } else {
         error = "cookie-test backend failure";
     }
-    runtime.Send(IEventHandle::Create(fetch->Sender, backend,
+    runtime.Send(IEventHandle::New(fetch->Sender, backend,
         NActors::NewEvent<TEv::TEvHttpIncomingResponse>(fetchRequest, backendResponse, error), 0, BackendCookie), 0, true);
     auto assertReply = [&](THttpOutgoingRequestPtr request, ui64 cookie, const TEv::TEvHttpIncomingResponse* response, const IEventHandle& handle) {
         UNIT_ASSERT_VALUES_EQUAL(response->Request.Get(), request.Get());
@@ -314,8 +314,8 @@ void CheckCacheCookies(EBackendResult result) {
     for (ui64 cookie : {CookieB, ui64(0)}) {
         auto request = THttpOutgoingRequest::CreateRequestGet("http://example.com/cookie");
         auto* event = NActors::NewEvent<TEv::TEvHttpOutgoingRequest>(request);
-        runtime.Send(cookie ? IEventHandle::Create(cache, caller, event, 0, cookie)
-                            : IEventHandle::Create(cache, caller, event), 0, true);
+        runtime.Send(cookie ? IEventHandle::New(cache, caller, event, 0, cookie)
+                            : IEventHandle::New(cache, caller, event), 0, true);
         TAutoPtr<IEventHandle> handle;
         const auto* response = ReceiveReply<TEv::TEvHttpIncomingResponse>(runtime, caller, handle);
         assertReply(request, cookie, response, *handle);
@@ -359,7 +359,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         auto request = f.Request("retry-after-nondelivery");
         const TActorId missingConnection(0, TStringBuf("closed-http"));
         // Model a connection that has gone away before the proxy processes its closed notification.
-        f.Runtime.Send(IEventHandle::Create(f.Proxy, f.Caller,
+        f.Runtime.Send(IEventHandle::New(f.Proxy, f.Caller,
             NActors::NewEvent<TEv::TEvHttpOutgoingConnectionAvailable>(missingConnection, request->GetDestination())), 0, true);
 
         f.SendRequest(f.Proxy, request, CookieB);
@@ -441,11 +441,11 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         const auto caller = runtime.AllocateEdgeActor();
         auto request = THttpOutgoingRequest::CreateRequestGet("http://example.com/cookie");
         TEv::TEvHttpOutgoingRequest::TPtr envelope = static_cast<TEventHandle<TEv::TEvHttpOutgoingRequest>*>(
-            IEventHandle::Create(owner, caller, NActors::NewEvent<TEv::TEvHttpOutgoingRequest>(request), 0, CookieB));
+            IEventHandle::New(owner, caller, NActors::NewEvent<TEv::TEvHttpOutgoingRequest>(request), 0, CookieB));
         const auto connection = runtime.Register(CreateOutgoingConnectionActor(owner, envelope));
         auto resolve = Receive<TEv::TEvResolveHostRequest>(runtime, owner);
         UNIT_ASSERT_VALUES_EQUAL(resolve->Sender, connection);
-        runtime.Send(IEventHandle::Create(resolve->Sender, owner,
+        runtime.Send(IEventHandle::New(resolve->Sender, owner,
             NActors::NewEvent<TEv::TEvResolveHostResponse>("cookie-test resolver failure")), 0, true);
         TAutoPtr<IEventHandle> handle;
         const auto* response = ReceiveReply<TEv::TEvHttpIncomingResponse>(runtime, caller, handle);
@@ -519,7 +519,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         auto requestA = f.Request("coroutine-a");
         auto requestB = f.Request("coroutine-b");
         for (const auto& request : {requestA, requestB}) {
-            f.Runtime.Send(IEventHandle::Create(client, f.Caller, NActors::NewEvent<TEvRunRequest>(request, TDuration::Seconds(5))), 0, true);
+            f.Runtime.Send(IEventHandle::New(client, f.Caller, NActors::NewEvent<TEvRunRequest>(request, TDuration::Seconds(5))), 0, true);
         }
         auto incomingA = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
         auto incomingB = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
@@ -546,13 +546,13 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         const auto client = f.Runtime.Register(new TCoroutineClient(f.Proxy, lateReplies));
         auto firstRequest = f.Request("deadline-first");
         auto retryRequest = f.Request("deadline-retry");
-        f.Runtime.Send(IEventHandle::Create(client, f.Caller,
+        f.Runtime.Send(IEventHandle::New(client, f.Caller,
             NActors::NewEvent<TEvRunRequest>(firstRequest, TDuration::Seconds(1)), 0, CookieA), 0, true);
         auto first = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
         UNIT_ASSERT_VALUES_EQUAL(THeaders(first->Get()->Request->Headers).Get("X-Test-Request"), "deadline-first");
         UNIT_ASSERT_VALUES_EQUAL(Receive<TEvents::TEvWakeup>(f.Runtime, f.Caller)->Cookie, CookieA);
 
-        f.Runtime.Send(IEventHandle::Create(client, f.Caller,
+        f.Runtime.Send(IEventHandle::New(client, f.Caller,
             NActors::NewEvent<TEvRunRequest>(retryRequest, TDuration::Seconds(5))), 0, true);
         // Actual server arrival proves ActorRequest sent the retry; the client
         // cannot process an old reply until that same handler turn suspends.

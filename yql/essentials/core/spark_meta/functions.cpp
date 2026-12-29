@@ -86,7 +86,7 @@ private:
         {"bit_or", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .IsAggregate = true, .ArgNames = {"expr"}}},
         {"bit_xor", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .IsAggregate = true, .ArgNames = {"expr"}}},
         {"concat", {.BindingName = "", .MinArgs = 2, .MaxArgs = Max<ui32>(), .ArgNames = {"col1", "col2"}}},
-        {"raise_error", {.BindingName = "", .MinArgs = 1, .MaxArgs = 1, .ArgNames = {"expr"}}},
+        {"raise_error", {.BindingName = "raise_error_1", .MinArgs = 1, .MaxArgs = 1, .ArgNames = {"expr"}}},
         {"nullif", {.BindingName = "nullif", .MinArgs = 2, .MaxArgs = 2, .ArgNames = {"expr1", "expr2"}}},
         {"nullifzero", {.BindingName = "nullifzero", .MinArgs = 1, .MaxArgs = 1, .ArgNames = {"expr"}}},
         {"equal_null", {.BindingName = "equal_null", .MinArgs = 2, .MaxArgs = 2, .ArgNames = {"expr1", "expr2"}}},
@@ -237,6 +237,14 @@ const TFunction* FindFunction(const TString& name) {
 
 const TAggregateFunction& GetAggregateFunction(TStringBuf name) {
     return Singleton<TFunctionRegistry>()->GetAggregate(name);
+}
+
+const TFunction* FindYqlFunction(const TString& name) {
+    if (name == "raise_error") {
+        static const TFunction RaiseError{.BindingName = "raise_error", .MinArgs = 1, .MaxArgs = 2, .ArgNames = {"expr", "return_type"}};
+        return &RaiseError;
+    }
+    return FindFunction(name);
 }
 
 TString TFunction::GetBindingName(ui32 argumentCount) const {

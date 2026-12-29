@@ -332,8 +332,14 @@ namespace NActors {
         }
 
     public:
+#ifdef ACTORSLIB_STRICT_LOCAL_EVENTS
+        template <class TEv> requires requires { typename TEv::TLocalEventBase; }
+        IEventHandle(const TActorId&, const TActorId&, TEv*, TEventFlags = 0, ui64 = 0,
+                     const TActorId* = nullptr, NWilson::TTraceId = {}) = delete;
+#endif
+
         // Existing callers can still construct a separate envelope until they
-        // migrate to Create. Only Create can use a payload's reserved storage.
+        // migrate to New. Only the factories can use a payload's reserved storage.
         IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,
                      const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {})
             : IEventHandle(recipient, sender, std::unique_ptr<IEventBase>(ev), flags, cookie, forwardOnNondelivery, std::move(traceId), false)
@@ -341,18 +347,18 @@ namespace NActors {
 
         // Takes ownership of ev. Forwarding a detached payload may require another
         // envelope because the original handle can still be in use.
-        [[nodiscard]] static IEventHandle* Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
+        [[nodiscard]] static IEventHandle* New(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
                                     TEventFlags flags = 0, ui64 cookie = 0,
                                     const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {});
 
-        [[nodiscard]] static IEventHandle* Create(ui32 type, TEventFlags flags, const TActorId& recipient, const TActorId& sender,
+        [[nodiscard]] static IEventHandle* New(ui32 type, TEventFlags flags, const TActorId& recipient, const TActorId& sender,
                                     TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
                                     const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {}) {
             return new IEventHandle(type, flags, recipient, sender, std::move(buffer), cookie,
                 forwardOnNondelivery, std::move(traceId));
         }
 
-        [[nodiscard]] static IEventHandle* Create(const TActorId& session, ui32 type, TEventFlags flags,
+        [[nodiscard]] static IEventHandle* New(const TActorId& session, ui32 type, TEventFlags flags,
                                     const TActorId& recipient, const TActorId& sender,
                                     TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
                                     TScopeId originScopeId, NWilson::TTraceId traceId) {
@@ -361,8 +367,33 @@ namespace NActors {
         }
 
         template <class... TArgs>
+        static std::unique_ptr<IEventHandle> MakeUnique(TArgs&&... args) {
+            return std::unique_ptr<IEventHandle>(New(std::forward<TArgs>(args)...));
+        }
+
+        // Compatibility with callers that have not migrated to New and MakeUnique yet.
+        [[nodiscard]] static IEventHandle* Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
+                                    TEventFlags flags = 0, ui64 cookie = 0,
+                                    const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {}) {
+            return New(recipient, sender, ev, flags, cookie, forwardOnNondelivery, std::move(traceId));
+        }
+
+        [[nodiscard]] static IEventHandle* Create(ui32 type, TEventFlags flags, const TActorId& recipient, const TActorId& sender,
+                                    TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
+                                    const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {}) {
+            return New(type, flags, recipient, sender, std::move(buffer), cookie, forwardOnNondelivery, std::move(traceId));
+        }
+
+        [[nodiscard]] static IEventHandle* Create(const TActorId& session, ui32 type, TEventFlags flags,
+                                    const TActorId& recipient, const TActorId& sender,
+                                    TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
+                                    TScopeId originScopeId, NWilson::TTraceId traceId) {
+            return New(session, type, flags, recipient, sender, std::move(buffer), cookie, originScopeId, std::move(traceId));
+        }
+
+        template <class... TArgs>
         static std::unique_ptr<IEventHandle> CreateUnique(TArgs&&... args) {
-            return std::unique_ptr<IEventHandle>(Create(std::forward<TArgs>(args)...));
+            return MakeUnique(std::forward<TArgs>(args)...);
         }
 
         IEventHandle(ui32 type,
@@ -463,9 +494,9 @@ namespace NActors {
 
         TAutoPtr<IEventHandle> Forward(const TActorId& dest) {
             if (Event)
-                return Create(dest, Sender, Event.release(), Flags, Cookie, nullptr, std::move(TraceId));
+                return New(dest, Sender, Event.release(), Flags, Cookie, nullptr, std::move(TraceId));
             else
-                return Create(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
+                return New(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
         }
 
         TString GetTypeName() const;

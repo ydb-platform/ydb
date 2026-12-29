@@ -145,22 +145,38 @@ private:
     THolder<IActor> Installer;
 };
 
+// Drops schema round results until the reboot: a round commits in-memory NextTargetId and object rows over injected ones.
+class TRoundResultDropGate: public TDecorator {
+public:
+    using TDecorator::TDecorator;
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        return ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType;
+    }
+};
+
 // Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
-TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+TActorId InstallControllerGate(TSchemaSyncEnv& env, std::function<IActor*(THolder<IActor>)> makeGate) {
     auto& runtime = env.Destination.GetRuntime();
     const TActorId controller = ResolveTablet(runtime, env.ControllerId);
     const TActorId installed = runtime.AllocateEdgeActor();
-    THolder<IActor> installer(new TFunctorActor([controller, log] {
+    THolder<IActor> installer(new TFunctorActor([controller, makeGate] {
         TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
-        THolder<IActor> gate(new TStreamLimiterGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId())), log));
+        THolder<IActor> gate(makeGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
         DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
         mailbox.AttachActor(controller.LocalId(), gate.Release());
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
+}
+
+TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
+    return InstallControllerGate(env, [log](THolder<IActor> controller) -> IActor* {
+        return new TStreamLimiterGate(std::move(controller), log);
+    });
 }
 
 // Wraps a stream-creator actor on its own mailbox; it has no grant yet, so installing is race-free.
@@ -175,7 +191,7 @@ void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::share
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
 }
 
@@ -381,7 +397,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
     };
 
     // Persists targets of the blocked /Root/src/late object without a destination path id, as a restart would find them.
+    // No round result is applied until the caller reboots the controller.
     void InjectTargets(TSchemaSyncEnv& env, const TVector<TInjectedTarget>& targets) {
+        InstallControllerGate(env, [](THolder<IActor> controller) -> IActor* {
+            return new TRoundResultDropGate(std::move(controller));
+        });
         const auto rid = env.GetReplicationId();
         const auto replications = env.LocalQuery(R"((
             (let range '('('Id (Null) (Void))))
@@ -1338,10 +1358,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
                 "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
@@ -1376,7 +1396,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         }
 
         void Release() {
-            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+            Env.Source.GetRuntime().Send(IEventHandle::New(NResourceBroker::MakeResourceBrokerID(), Edge,
                 NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
@@ -1492,7 +1512,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+            env.Destination.GetRuntime().Send(IEventHandle::New(controller, env.Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.

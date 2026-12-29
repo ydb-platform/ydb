@@ -68,7 +68,7 @@ inline IEventHandle *CreateEventForBSProxy(TActorId sender, TActorId recipient, 
     std::unique_ptr<IEventBase> ptr(ev);
     const ui32 flags = NActors::IEventHandle::FlagTrackDelivery | NActors::IEventHandle::FlagForwardOnNondelivery;
     const TActorId nw = MakeBlobStorageNodeWardenID(sender.NodeId());
-    return IEventHandle::Create(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
+    return IEventHandle::New(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
 }
 
 inline IEventHandle *CreateEventForBSProxy(TActorId sender, ui32 groupId, IEventBase *ev, ui64 cookie, NWilson::TTraceId traceId = {}) {
@@ -2321,6 +2321,7 @@ struct TEvBlobStorage {
         bool IsMonitored = true;
 
         bool IgnoreBlock = false;
+        bool RequirePromotionQuorum = false; // Mirror3dc repair also needs the next configuration's acknowledgements
 
         bool Decommission = false;
         ui64 DecommissionTabletId = 0; // bind cleanup to the depot that issued it
@@ -2343,6 +2344,7 @@ struct TEvBlobStorage {
             , IsMultiCollectAllowed(origin.IsMultiCollectAllowed)
             , IsMonitored(origin.IsMonitored)
             , IgnoreBlock(origin.IgnoreBlock)
+            , RequirePromotionQuorum(origin.RequirePromotionQuorum)
             , Decommission(origin.Decommission)
             , DecommissionTabletId(origin.DecommissionTabletId)
             , WriteSource(origin.WriteSource)

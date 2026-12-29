@@ -23,7 +23,7 @@ class TExamplePublishReplicaActor : public TActorBootstrapped<TExamplePublishRep
     }
 
     void SomeSleep() {
-        Become(&TThis::StateSleep, TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
+        Become(&TThis::StateSleep, TDuration::MilliSeconds(250), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 public:
     static constexpr IActor::EActivityType ActorActivityType() {

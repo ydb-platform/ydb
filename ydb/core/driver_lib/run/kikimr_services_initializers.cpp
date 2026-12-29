@@ -203,9 +203,6 @@
 
 #include <ydb/core/backup/controller/tablet.h>
 
-#include <ydb/services/udf_store/service.h>
-#include <ydb/services/udf_store/compile_controller/compile_controller.h>
-
 #include <ydb/library/actors/protos/services_common.pb.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -1516,7 +1513,6 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::StatisticsAggregator, &NStat::CreateStatisticsAggregator, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::GraphShard, &NGraph::CreateGraphShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BackupController, &NBackup::CreateBackupController, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::WasmCompileController, &NUdfStore::CreateWasmCompileController, TMailboxType::ReadAsFilled, appData->UserPoolId);
 #if defined(YDB_EMBEDDED_NBS_ENABLED)
     addToLocalConfig(TTabletTypes::BlockStoreVolumeDirect, &NYdb::NBS::NStorage::CreateVolumeTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlockStorePartitionDirect, &NYdb::NBS::NBlockStore::NStorage::NPartitionDirect::CreatePartitionTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -3103,24 +3099,5 @@ void TNbsServiceInitializer::InitializeServices(NActors::TActorSystemSetup *setu
 }
 
 #endif
-
-TUdfStoreInitializer::TUdfStoreInitializer(const TKikimrRunConfig& runConfig, TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> functionRegistry)
-    : IKikimrServicesInitializer(runConfig)
-    , FunctionRegistry(std::move(functionRegistry)) {
-}
-
-void TUdfStoreInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    if (!Config.HasUdfStoreConfig()) {
-        return;
-    }
-    auto service = NUdfStore::CreateService(Config.GetUdfStoreConfig(), FunctionRegistry);
-    if (!service) {
-        return;
-    }
-    setup->LocalServices.push_back(std::make_pair(
-        NUdfStore::MakeServiceId(NodeId),
-        TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
 
 } // namespace NKikimr::NKikimrServicesInitializers

@@ -138,7 +138,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
         void Bootstrap(const TActorContext &) {
             ACTORLIB_DEBUG(EDebugLevel::Test, "TSendReceiveActor::Bootstrap: ", this->SelfId());
             this->Become(&TRegistratorActor<SendingType>::StateFunc);
-            this->Schedule(TDuration::MicroSeconds(1), new TEvents::TEvWakeup());
+            this->Schedule(TDuration::MicroSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void PassAway() override {
@@ -159,7 +159,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
             if (Iteration >= EndIteration) {
                 this->PassAway();
             } else {
-                this->Schedule(TDuration::MicroSeconds(1), new TEvents::TEvWakeup());
+                this->Schedule(TDuration::MicroSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -184,7 +184,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
         void Bootstrap() {
             Become(&TDelayedPassAwayActor::StateFunc);
             if (Delay--) {
-                Schedule(TDuration::MicroSeconds(1), new TEvents::TEvWakeup());
+                Schedule(TDuration::MicroSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 PassAway();
             }
@@ -193,7 +193,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
         STFUNC(StateFunc) {
             Y_UNUSED(ev);
             if (Delay--) {
-                Schedule(TDuration::MicroSeconds(1), new TEvents::TEvWakeup());
+                Schedule(TDuration::MicroSeconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 PassAway();
             }
@@ -434,7 +434,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
             for (ui32 poolId = 0; poolId < poolCount; ++poolId) {
                 producers[poolId] = std::thread([&, poolId] {
                     for (ui32 event = 0; event < eventsPerPool; ++event) {
-                        actorSystem.Send(actors[poolId][event % actorsPerPool], new TEvents::TEvWakeup());
+                        actorSystem.Send(actors[poolId][event % actorsPerPool], NActors::NewEvent<TEvents::TEvWakeup>());
                     }
                 });
             }
@@ -537,7 +537,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
                 // Exercise idle-to-activation transitions; the delay does not
                 // establish that either worker has reached a sleep state.
                 Sleep(TDuration::MilliSeconds(5));
-                actorSystem.Send(actor, new TEvents::TEvWakeup());
+                actorSystem.Send(actor, NActors::NewEvent<TEvents::TEvWakeup>());
                 ++expected;
                 const TInstant deadline = TInstant::Now() + TDuration::Seconds(5);
                 while (completed.load(std::memory_order_acquire) < expected && TInstant::Now() < deadline) {
@@ -581,7 +581,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
 
         void Bootstrap() {
             Become(&TContinuouslyActiveActor::StateWork);
-            Send(SelfId(), new TEvents::TEvWakeup());
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STFUNC(StateWork) {
@@ -592,7 +592,7 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
             if (Stop->load(std::memory_order_acquire)) {
                 PassAway();
             } else {
-                Send(SelfId(), new TEvents::TEvWakeup());
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 

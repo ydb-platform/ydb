@@ -336,7 +336,7 @@ public:
         WarmupGateOpen = !WarmupApplicable;
         if (WarmupApplicable) {
             const auto warmupHardDeadline = NKqp::ImportWarmupConfigFromProto(
-                TableServiceConfig.GetCompileCacheWarmupConfig()).HardDeadline;
+                TableServiceConfig.GetCompileCacheWarmupConfig()).GetEffectiveHardDeadline();
             Schedule(warmupHardDeadline, NActors::NewEvent<TEvPrivate::TEvWarmupGateFallback>());
         }
         // NOTE: some important actors are constructed within next call
@@ -1457,16 +1457,22 @@ public:
             Send(MakeKqpWarmupActorId(SelfId().NodeId()), NActors::NewEvent<TEvStartWarmup>(PeerProxyNodeResources.size(), std::move(nodeIds)));
         }
     }
-    // Warmup done (compiled/skipped/gave up): clear pending state so fast-poll winds down and we don't send TEvStartWarmup to a dead actor.
-    void Handle(NKqp::TEvKqpWarmupComplete::TPtr&) {
-        WarmupGateOpen = true;
+
+    void OpenWarmupGate(TAutoPtr<TEvKqpWarmupComplete> completion) {
+        // Stop polling for peers even if the fallback fired before TEvStartWarmup.
         WarmupStarted = true;
+        WarmupGateOpen = true;
+        Send(CompileService, completion.Release());
+    }
+
+    void Handle(NKqp::TEvKqpWarmupComplete::TPtr& ev) {
+        OpenWarmupGate(ev->Release());
     }
 
     void Handle(TEvPrivate::TEvWarmupGateFallback::TPtr&) {
         if (!WarmupGateOpen) {
             YDB_LOG_WARN("Warmup gate fallback fired: opening gate (no TEvKqpWarmupComplete received, warmup actor likely died)");
-            WarmupGateOpen = true;
+            OpenWarmupGate(new TEvKqpWarmupComplete(false, "Warmup gate timeout"));
         }
     }
 

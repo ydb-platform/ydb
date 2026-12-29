@@ -2234,7 +2234,7 @@ void TGRpcServicesInitializer::InitializeServices(NActors::TActorSystemSetup* se
         if (kqpEnabled && NKqp::IsCompileCacheWarmupEnabled(
                 Config.GetTableServiceConfig(), appData->TenantName, publisherDomainName)) {
             publishWarmupTimeout = NKqp::ImportWarmupConfigFromProto(
-                Config.GetTableServiceConfig().GetCompileCacheWarmupConfig()).HardDeadline;
+                Config.GetTableServiceConfig().GetCompileCacheWarmupConfig()).GetEffectiveHardDeadline();
         }
 
         setup->LocalServices.emplace_back(

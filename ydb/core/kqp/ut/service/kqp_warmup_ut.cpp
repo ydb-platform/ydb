@@ -8,6 +8,7 @@
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 #include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/library/aclib/aclib.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -937,6 +938,153 @@ namespace {
                 "At least some queries should be compiled. Loaded: " << warmupComplete->Get()->EntriesLoaded);
         }
 
+        // Warmup compilations have their own slots in the compile service: with one client slot,
+        // warmup still runs MaxConcurrentCompilations compilations at once.
+        Y_UNIT_TEST(WarmupCompilationsDoNotWaitForClientSlots) {
+            TWarmupTestParams params;
+            params.UseRealThreads = false;
+            params.FillCache = false;
+            params.FillImplicitParams = false;
+            auto settings = MakeWarmupTestSettings(params);
+            settings.AppConfig.MutableTableServiceConfig()->SetCompileMaxActiveRequests(1);
+            settings.AppConfig.MutableTableServiceConfig()->SetCompileMaxActiveTasks(3);
+            TKikimrRunner kikimr(settings);
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            GrantPermissions(kikimr, "/Root/KeyValue", {"warmup-user"}, true);
+
+            // Only node 1 caches the queries, so node 0 has to compile every one of them.
+            const NACLib::TUserToken token("warmup-user@builtin", {"all-users@well-known"});
+            constexpr ui32 QueryCount = 4;
+            for (ui32 i = 0; i < QueryCount; ++i) {
+                const TString query = TStringBuilder() << "SELECT Key, Value FROM `/Root/KeyValue` WHERE Key = " << i << "u";
+                UNIT_ASSERT_VALUES_EQUAL(ExecuteQueryWithToken(runtime, 1, token, query), Ydb::StatusIds::SUCCESS);
+            }
+            const auto peersObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+                [&](TEvKqp::TEvListProxyNodesResponse::TPtr& event) {
+                    event->Get()->ProxyNodes = {runtime.GetNodeId(1)};
+                });
+
+            // A compile actor's reply to the compile service frees its slot; holding the replies keeps the
+            // slots busy, so the number of held replies is the number of compilations running at once.
+            const auto compileServiceId = runtime.GetLocalServiceId(MakeKqpCompileServiceID(runtime.GetNodeId(0)), 0);
+            NActors::TBlockEvents<TEvKqp::TEvCompileResponse> compilations(runtime,
+                [&](const TEvKqp::TEvCompileResponse::TPtr& event) {
+                    const auto& result = event->Get()->CompileResult;
+                    return event->Recipient == compileServiceId && result && result->Query
+                        && result->Query->Text().Contains("/Root/KeyValue");
+                });
+
+            TKqpWarmupConfig config;
+            config.SoftDeadline = TDuration::Seconds(30);
+            config.HardDeadline = TDuration::Seconds(60);
+            config.MaxConcurrentCompilations = 3;
+            auto warmupEdge = runtime.AllocateEdgeActor(0);
+            auto warmupActorId = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {warmupEdge}), 0);
+            {
+                TDispatchOptions opts;
+                opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+                runtime.DispatchEvents(opts, TDuration::Seconds(1));
+            }
+            TWarmupTestEnv env{kikimr, runtime, true, 0, params.NodeCount, {}, 0};
+            runtime.Send(new IEventHandle(warmupActorId, warmupEdge,
+                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), 0);
+
+            {
+                TDispatchOptions opts;
+                opts.CustomFinalCondition = [&] { return compilations.size() >= config.MaxConcurrentCompilations; };
+                opts.FinalEvents.emplace_back([](IEventHandle&) { return false; });  // run the full simulation
+                runtime.DispatchEvents(opts, TDuration::Seconds(10));
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<ui32>(compilations.size()), config.MaxConcurrentCompilations,
+                "Warmup compilations must not wait for the single client compilation slot");
+
+            compilations.Stop().Unblock();
+            auto complete = runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(warmupEdge, config.HardDeadline);
+            UNIT_ASSERT(complete);
+            UNIT_ASSERT_C(complete->Get()->Success, complete->Get()->Message);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, QueryCount);
+        }
+
+        Y_UNIT_TEST(CompileQueueSharesQueriesAcrossIndependentSlots) {
+            TKikimrSettings settings;
+            settings.SetUseRealThreads(false).SetWithSampleTables(false);
+            auto* config = settings.AppConfig.MutableTableServiceConfig();
+            config->SetCompileMaxActiveRequests(1);
+            config->SetCompileMaxActiveTasks(3);
+            config->MutableCompileCacheWarmupConfig()->SetMaxConcurrentCompilations(1);
+            TKikimrRunner kikimr(settings);
+            UNIT_ASSERT(kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().IsSuccess(); }));
+
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            TKqpCounters counters(runtime.GetAppData().Counters);
+            const auto service = MakeKqpCompileServiceID(runtime.GetNodeId());
+            const auto serviceActor = runtime.GetLocalServiceId(service);
+            TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
+            auto guc = std::make_shared<TGUCSettings>();
+            auto context = MakeIntrusive<TUserRequestContext>("compile-slots", "/Root", "compile-slots");
+            auto prepare = [&](const TString& text, bool warmup) {
+                TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
+                    text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *guc);
+                auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(), std::move(query), true, true,
+                    TInstant::Max(), nullptr, guc, Nothing(), std::make_shared<std::atomic<bool>>(true), context);
+                request->IsWarmupCompilation = warmup;
+                const auto edge = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(service, edge, request.Release()));
+                return edge;
+            };
+            auto receive = [&](const TActorId& edge) {
+                auto reply = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(reply && reply->Get()->CompileResult);
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS);
+                return reply->Get()->CompileResult->Uid;
+            };
+            NActors::TBlockEvents<TEvKqp::TEvCompileResponse> held(runtime, [&](const auto& ev) {
+                const auto& result = ev->Get()->CompileResult;
+                return ev->GetRecipientRewrite() == serviceActor && result && result->Query
+                    && result->Query->Text().Contains("slot_probe");
+            });
+
+            const TString shared = "SELECT 1 AS slot_probe";
+            const auto client = prepare(shared, false);
+            runtime.WaitFor("client slot occupied", [&] { return held.size() == 1; }, TDuration::Seconds(30));
+            const auto nextClient = prepare("SELECT 2 AS slot_probe", false);
+            const auto duplicate = prepare(shared, true);
+            runtime.WaitFor("client and duplicate queued", [&] { return counters.CompileQueueSize->Val() == 2; }, TDuration::Seconds(30));
+
+            // A distinct warmup query can pass both waiters. The next one must wait for its own slot.
+            const auto warmup = prepare("SELECT 3 AS slot_probe", true);
+            runtime.WaitFor("warmup slot occupied", [&] { return held.size() == 2; }, TDuration::Seconds(30));
+            const auto nextWarmup = prepare("SELECT 4 AS slot_probe", true);
+            runtime.WaitFor("both slots occupied", [&] { return counters.CompileQueueSize->Val() == 3; }, TDuration::Seconds(30));
+
+            held.Unblock(1);
+            const auto uid = receive(client);
+            UNIT_ASSERT_VALUES_EQUAL(receive(duplicate), uid);
+            runtime.WaitFor("next client started", [&] { return held.size() == 2; }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(held.back()->Get()->CompileResult->Query->Text(), "SELECT 2 AS slot_probe");
+            held.Stop().Unblock();
+            receive(nextClient);
+            receive(warmup);
+            receive(nextWarmup);
+        }
+
+        // MaxConcurrentCompilations = 0 takes one compilation per user pool thread.
+        Y_UNIT_TEST(WarmupZeroConcurrencyUsesUserPoolThreads) {
+            TWarmupTestParams params;
+            params.UserSids = {"user0", "user1"};
+
+            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
+            TWarmupTestEnv env = PrepareWarmupTest(kikimr, params);
+
+            TKqpWarmupConfig config;
+            config.MaxConcurrentCompilations = 0;
+            auto warmupComplete = RunWarmup(env, config, config.HardDeadline + TDuration::Seconds(1));
+
+            UNIT_ASSERT_C(warmupComplete, "Warmup actor should complete");
+            UNIT_ASSERT_C(warmupComplete->Get()->Success, warmupComplete->Get()->Message);
+            UNIT_ASSERT_VALUES_EQUAL(warmupComplete->Get()->EntriesLoaded, env.ExpectedUniqueCount);
+        }
+
         Y_UNIT_TEST(WarmupRespectsHardDeadline) {
             TWarmupTestParams params;
             for (ui32 i = 0; i < 20; ++i) {
@@ -961,6 +1109,71 @@ namespace {
                 "Warmup should fail due to hard deadline: " << warmupComplete->Get()->Message);
         }
 
+        Y_UNIT_TEST_TWIN(WarmupDoesNotDispatchAfterDeadline, HardDeadline) {
+            TWarmupTestParams params;
+            params.UseRealThreads = false;
+            params.UserSids = {"user0"};
+            params.FillImplicitParams = false;
+            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
+            auto env = PrepareWarmupTest(kikimr, params);
+            UNIT_ASSERT(env.ExpectedUniqueCount > 1);
+            auto& runtime = env.Runtime;
+
+            TKqpWarmupConfig config;
+            config.SoftDeadline = TDuration::Seconds(5);
+            config.HardDeadline = TDuration::Seconds(15);
+            config.MaxConcurrentCompilations = 1;
+            const auto edge = runtime.AllocateEdgeActor(env.NodeId);
+            const auto actor = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {edge}), env.NodeId);
+            ui32 prepares = 0;
+            const auto observer = runtime.AddObserver<TEvKqp::TEvQueryRequest>(
+                [&](TEvKqp::TEvQueryRequest::TPtr& ev) {
+                    if (ev->Recipient == MakeKqpProxyID(runtime.GetNodeId(env.NodeId))
+                            && ev->Get()->Record.GetRequest().GetIsWarmupCompilation()) {
+                        ++prepares;
+                    }
+                });
+            NActors::TBlockEvents<TEvKqp::TEvQueryResponse> replies(runtime,
+                [&](const auto& ev) { return ev->Recipient == actor; });
+
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+            runtime.DispatchEvents(opts, TDuration::Seconds(1));
+            runtime.Send(new IEventHandle(actor, edge,
+                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), env.NodeId);
+            runtime.WaitFor("first warmup reply", [&] { return replies.size() == 1; }, config.SoftDeadline);
+
+            UNIT_ASSERT_VALUES_EQUAL(prepares, 1u);
+            // Free the only slot after the deadline, keeping timer events out of the mailbox.
+            NActors::TBlockEvents<IEventHandle> timers(runtime, [&](const auto& ev) {
+                return ev->Recipient == actor && ev->Sender == actor;
+            });
+            runtime.AdvanceCurrentTime(HardDeadline ? config.HardDeadline : config.SoftDeadline);
+            replies.Stop().Unblock();
+            auto complete = runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(edge, TDuration::Seconds(1));
+            UNIT_ASSERT(complete);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->Success, !HardDeadline);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, HardDeadline ? 0u : 1u);
+            UNIT_ASSERT_VALUES_EQUAL(prepares, 1u);
+        }
+
+        Y_UNIT_TEST(WarmupPoisonAfterDeadlineStopsSilently) {
+            TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            const auto edge = runtime.AllocateEdgeActor();
+            TKqpWarmupConfig config;
+            const auto actor = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {edge}));
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+            runtime.DispatchEvents(opts, TDuration::Seconds(1));
+
+            // Deliver shutdown before the overdue topology and deadline timers.
+            runtime.AdvanceCurrentTime(config.HardDeadline);
+            runtime.Send(actor, edge, new TEvents::TEvPoison());
+            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(edge, TDuration::MilliSeconds(10)));
+            UNIT_ASSERT(!runtime.FindActor(actor));
+        }
+
         Y_UNIT_TEST(WarmupFetchHardDeadline) {
             TWarmupTestParams params;
             params.UseRealThreads = false;
@@ -983,15 +1196,17 @@ namespace {
                     }
                 });
 
-            TKqpWarmupConfig config;
-            config.SoftDeadline = TDuration::Seconds(1);
-            config.HardDeadline = TDuration::Seconds(1);
+            NKikimrConfig::TTableServiceConfig::TCompileCacheWarmupConfig proto;
+            proto.SetSoftDeadlineSeconds(1);
+            proto.SetHardDeadlineSeconds(0);
+            const auto config = ImportWarmupConfigFromProto(proto);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetEffectiveHardDeadline(), config.SoftDeadline);
             const auto start = env.Runtime.GetCurrentTime();
             auto complete = RunWarmup(env, config, TDuration::Seconds(5), true);
             UNIT_ASSERT(complete);
             UNIT_ASSERT(!complete->Get()->Success);
             UNIT_ASSERT_VALUES_EQUAL(complete->Get()->Message, "Hard deadline exceeded");
-            UNIT_ASSERT(env.Runtime.GetCurrentTime() >= start + config.HardDeadline);
+            UNIT_ASSERT(env.Runtime.GetCurrentTime() >= start + config.SoftDeadline);
             UNIT_ASSERT(fetchRequests > 0);
             UNIT_ASSERT_VALUES_EQUAL(prepares, 0);
             UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, 0);

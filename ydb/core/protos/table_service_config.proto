@@ -264,7 +264,7 @@ message TTableServiceConfig {
     reserved 4; // obsolete: optional uint32 SessionQueryCacheSize = 4 [default = 1000];
     reserved 5; // UseCompileService (always true)
     optional uint32 CompileQueryCacheSize = 6 [default = 1000];
-    optional uint32 CompileMaxActiveRequests = 7 [default = 4];
+    optional uint32 CompileMaxActiveRequests = 7 [default = 4]; // Client compilations, including SPLIT.
     optional uint32 CompileRequestQueueSize = 8 [default = 1000];
     reserved 9; // optional bool UseSchemeCacheMetadata = 9 [default = true];
     reserved 10; // optional bool UseSessionBusyStatus = 10 [default = true];
@@ -542,7 +542,7 @@ message TTableServiceConfig {
 
     message TCompileCacheWarmupConfig {
         optional uint32 SoftDeadlineSeconds = 1 [default = 10];        // Soft deadline: stops new compilations, waits for in-flight ones to finish
-        optional uint32 MaxConcurrentCompilations = 2 [default = 5];
+        optional uint32 MaxConcurrentCompilations = 2 [default = 5]; // Zero uses the user pool thread count.
         optional uint32 HardDeadlineSeconds = 3 [default = 20];       // Hard deadline: forcefully terminates warmup, must be >= SoftDeadlineSeconds
         optional uint32 MaxQueriesToLoad = 4 [default = 1000];
         optional uint32 MaxNodesToRequest = 5 [default = 5];            // Max nodes to query for warmup (0 = all nodes, only affects warmup queries)
@@ -692,4 +692,7 @@ message TTableServiceConfig {
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
+
+    // Shared per-node limit. Zero uses max(client slots + validation slots, warmup slots).
+    optional uint32 CompileMaxActiveTasks = 166 [default = 0, (InvalidateCompileCache) = false];
 };

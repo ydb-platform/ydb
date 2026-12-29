@@ -229,6 +229,7 @@ private:
         try {
             switch (ev->GetTypeRewrite()) {
                 HFunc(TEvKqp::TEvContinueProcess, HandleCompile);
+                hFunc(TEvKqp::TEvAbortExecution, HandleAbort);
                 cFunc(TEvents::TSystem::Wakeup, HandleTimeout);
             default:
                 UnexpectedEvent("CompileState", ev->GetTypeRewrite());
@@ -801,6 +802,12 @@ private:
 
         auto cacheOutput = status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{};
         Reply(std::move(cacheOutput), std::move(kqpResult.PreCboSnapshot));
+    }
+
+    void HandleAbort(TEvKqp::TEvAbortExecution::TPtr& ev) {
+        if (ev->Sender == Owner) {
+            ReplyError(ev->Get()->Record.GetYdbStatusCode(), ev->Get()->GetIssues());
+        }
     }
 
     void HandleTimeout() {

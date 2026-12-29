@@ -165,8 +165,10 @@ def internalize(
         response.write_text('\n'.join(json.dumps(str(item), ensure_ascii=False) for item in inputs), encoding='utf-8')
         # LLD retains DWARF in relocatable links even with --strip-debug. Discard
         # it here to avoid carrying it through COMMON allocation and localization.
-        discard = temporary / 'discard-debug.ld'
-        discard.write_text('SECTIONS { /DISCARD/ : { *(.debug* .zdebug* .gdb_index) } }\n')
+        # Merge compiler comments despite --unique to avoid an invalid .symtab_shndx
+        # near the ELF section count limit in large UDFs such as JSON2.
+        script = temporary / 'partial-link.ld'
+        script.write_text('SECTIONS { .comment : { *(.comment) } /DISCARD/ : { *(.debug* .zdebug* .gdb_index) } }\n')
         started = report_stage(module_name, 'prepare inputs', started)
         subprocess.run(
             [
@@ -175,7 +177,7 @@ def internalize(
                 tools / 'ld.lld',
                 '-r',
                 '-T',
-                discard,
+                script,
                 '--force-group-allocation',
                 '--unique',
                 *[f'--undefined={name}' for name in exports],

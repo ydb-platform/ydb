@@ -435,6 +435,7 @@ private:
     bool CollectUsedClusters();
     void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
+    bool SuppressLangVersionWarnings() const;
     bool ValidateLangVersion();
 
     NThreading::TFuture<void> OpenSession(const TString& username);
@@ -480,6 +481,7 @@ private:
     TAdaptiveLock DataProvidersLock_;
     TVector<TDataProviderInfo> DataProviders_;
     TYqlOperationOptions OperationOptions_;
+    NYT::TNode OperationAttrs_;
     TCredentials::TPtr Credentials_;
     IUrlListerManagerPtr UrlListerManager_;
     IUdfResolver::TPtr UdfResolver_;
@@ -536,6 +538,7 @@ private:
 
     TQContext QContext_;
     TMaybe<TIssue> ParametersIssue_;
+    TMaybe<TIssue> OperationAttrsIssue_;
     bool EnableLineage_ = false;
     bool FuzzUntypedLambda_ = false;
     bool FuzzUniversal_ = false;

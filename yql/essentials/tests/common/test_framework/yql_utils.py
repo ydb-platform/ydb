@@ -605,6 +605,11 @@ def get_langver(cfg):
     return langver
 
 
+def get_langver_attrs(cfg):
+    # Keep warnings visible when a runner default needs to be bumped.
+    return {'suppress_langver_warnings': True} if get_langver(cfg) is not None else {}
+
+
 def get_envs(cfg):
     envs = dict()
     for item in cfg:

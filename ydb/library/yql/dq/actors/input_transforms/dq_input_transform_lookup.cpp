@@ -362,7 +362,7 @@ private:   //events
     )
 
 private:
-    void AddSingleReadyQueue(NUdf::TUnboxedValue& lookupKey, NUdf::TUnboxedValue& inputOther, const NUdf::TUnboxedValue* lookupPayload) {
+    void AddSingleReadyQueue(NUdf::TUnboxedValue& lookupKey, NUdf::TUnboxedValue& inputOther, const NUdf::TUnboxedValue* lookupPayload, bool firstRow = true) {
         NUdf::TUnboxedValue* outputRowItems;
         NUdf::TUnboxedValue outputRow = HolderFactory.CreateDirectArrayHolder(OutputRowColumnOrder.size(), outputRowItems);
         for (size_t i = 0; i != OutputRowColumnOrder.size(); ++i) {
@@ -370,9 +370,15 @@ private:
             switch (source) {
                 case EOutputRowItemSource::InputKey:
                     outputRowItems[i] = lookupKey.GetElement(index);
+                    if (!firstRow) {
+                        continue;
+                    }
                     break;
                 case EOutputRowItemSource::InputOther:
                     outputRowItems[i] = inputOther.GetElement(index);
+                    if (!firstRow) {
+                        continue;
+                    }
                     break;
                 case EOutputRowItemSource::LookupKey:
                     if (lookupPayload) {
@@ -402,13 +408,15 @@ private:
             lookupPayload = nullptr;
         }
         if (IsMultiMatches && lookupPayload) {
+            bool firstRow = true;
             auto ptr = lookupPayload->GetElements();
             Y_ENSURE(ptr);
             auto size = lookupPayload->GetListLength();
             Y_ENSURE(size > 0);
             // TODO consider by-column for large size
             for (; size--; ++ptr) {
-                AddSingleReadyQueue(lookupKey, inputOther, ptr);
+                AddSingleReadyQueue(lookupKey, inputOther, ptr, firstRow);
+                firstRow = false;
             }
             return;
         }

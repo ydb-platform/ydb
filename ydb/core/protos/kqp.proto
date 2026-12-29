@@ -1108,6 +1108,10 @@ message TKqpFullTextSourceSettings {
     optional NKikimrDataEvents.ELockMode LockMode = 22;
     optional uint64 QuerySpanId = 23;
     optional bool MainTableCovered = 24;
+    // Return candidates in ascending primary-key order.
+    optional bool Sorted = 25;
+    // Every required query term skipped by the probe is rechecked by a residual filter.
+    optional bool AllowProbe = 26;
 };
 
 message TKqpSysViewSourceSettings {

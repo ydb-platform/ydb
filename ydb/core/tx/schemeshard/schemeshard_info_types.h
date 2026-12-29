@@ -4203,6 +4203,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            WaitingForChildren,
         };
 
         enum class EChangefeedState: ui8 {

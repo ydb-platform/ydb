@@ -1477,6 +1477,25 @@ bool TPath::IsDomain() const {
     return Base()->IsDomainRoot();
 }
 
+bool TPath::IsInLiveImportScope(TPathId rootId) const {
+    // DatabaseName may name a directory. Pin that exact root as well as its owning database.
+    const auto root = Init(rootId, SS);
+    if (!root.IsResolved() || !root->IsLikeDirectory() || root.IsDeleted() || root.IsUnderDeleting() || !root.IsActive()) {
+        return false;
+    }
+
+    const auto existing = FirstExistedParent();
+    if (!existing.IsResolved() || existing.GetPathIdForDomain() != root.GetPathIdForDomain()
+            || root.Elements.size() > existing.Elements.size()
+            || existing.Elements[root.Elements.size() - 1]->PathId != rootId) {
+        return false;
+    }
+
+    const auto domain = Init(root.GetPathIdForDomain(), SS);
+    return domain.IsResolved() && domain.IsDomain() && !domain.IsDeleted()
+        && !domain.IsUnderDeleting() && domain.IsActive();
+}
+
 TPath& TPath::Dive(const TString& name) {
     if (!SS->IsSchemeShardConfigured()) {
         NameParts.push_back(name);

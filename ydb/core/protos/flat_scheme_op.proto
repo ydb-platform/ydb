@@ -2355,6 +2355,9 @@ message TModifyScheme {
 
     optional TPrepareVectorIndex PrepareVectorIndex = 98;
 
+    // Require the CREATE or RESTORE destination (WorkingDir + target name) to remain under the original import root and in its database.
+    optional NKikimrProto.TPathID ExpectedImportRootId = 99;
+
     // Some entries are grouped by semantics, so are out of order
 }
 

@@ -762,6 +762,11 @@ public:
         }
 
         TPath path = TPath::Resolve(parentPath, context.SS).Dive(name);
+        if (Transaction.HasExpectedImportRootId()
+                && !path.IsInLiveImportScope(TPathId::FromProto(Transaction.GetExpectedImportRootId()))) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Destination does not belong to the expected live database");
+            return result;
+        }
         {
             TPath::TChecker checks = path.Check();
             checks

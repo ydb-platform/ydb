@@ -235,6 +235,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     modifyScheme.SetInternal(true);
 
     const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    if (!IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+        error = "Import destination does not belong to the expected live database";
+        return nullptr;
+    }
+    importInfo.DomainPathId.ToProto(modifyScheme.MutableExpectedImportRootId());
 
     std::pair<TString, TString> wdAndPath;
     if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
@@ -438,6 +443,85 @@ static NKikimrSchemeOp::TTableDescription GetTableDescription(TSchemeShard* ss, 
     return record.GetPathDescription().GetTable();
 }
 
+void PersistAcceptedImportTableOperation(TSchemeShard* ss, NIceDb::TNiceDb& db, TTxId txId,
+        NKikimrSchemeOp::EOperationType operation) {
+    const auto* route = ss->TxIdToImport.FindPtr(txId);
+    if (!route) {
+        return;
+    }
+    const auto [importId, itemIdx] = *route;
+    auto info = ss->Imports.Value(importId, nullptr);
+    if (!info || info->IsFinished()) {
+        return;
+    }
+    auto& item = info->Items.at(itemIdx);
+    if (!item.Table || item.WaitTxId != InvalidTxId) {
+        return;
+    }
+
+    if (operation == NKikimrSchemeOp::ESchemeOpRestore) {
+        // Cancellation may already be waiting for this proposal's reply.
+        const auto* path = ss->PathsById.FindPtr(item.DstPathId);
+        if (item.State != TImportInfo::EState::Transferring || !path || (*path)->LastTxId != txId) {
+            return;
+        }
+    } else {
+        if ((operation != NKikimrSchemeOp::ESchemeOpCreateIndexedTable && operation != NKikimrSchemeOp::ESchemeOpCreateColumnTable)
+                || item.State != TImportInfo::EState::CreateSchemeObject) {
+            return;
+        }
+        THashMap<TPathId, ui32> destinations;
+        const auto collect = [&](ui32 idx) {
+            const auto path = TPath::Resolve(info->Items.at(idx).DstPathName, ss);
+            if (!path.IsResolved() || (!path->IsTable() && !path->IsColumnTable()) || path->CreateTxId != txId) {
+                return false;
+            }
+            return destinations.emplace(path->PathId, idx).second;
+        };
+        if (!collect(itemIdx) || !AllOf(item.ChildItems, collect)) {
+            return;
+        }
+
+        // Only the base item waits for CREATE. Its children start their own RESTOREs afterwards.
+        for (const auto& [pathId, idx] : destinations) {
+            info->Items.at(idx).DstPathId = pathId;
+            ss->PersistImportItemDstPathId(db, *info, idx);
+        }
+    }
+
+    // Write only fixed-size ids after the proposal's commit redo size check.
+    item.WaitTxId = txId;
+    db.Table<Schema::ImportItems>().Key(importId, itemIdx).Update(
+        NIceDb::TUpdate<Schema::ImportItems::WaitTxId>(txId));
+}
+
+static bool CheckRestoreTable(TSchemeShard* ss, const TImportInfo::TItem& item,
+        NKikimrSchemeOp::TModifyScheme& operation, TString& error) {
+    const auto path = TPath::Resolve(item.DstPathName, ss);
+    const bool columnTable = item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
+    const bool tableExists = columnTable ? ss->ColumnTables.contains(item.DstPathId) : ss->Tables.contains(item.DstPathId);
+    if (!tableExists || !path.IsResolved() || path.IsDeleted() || path.IsUnderDeleting() || path->PathId != item.DstPathId) {
+        error = "Import destination table is no longer available";
+        return false;
+    }
+
+    // A row table, a column table and an index impl table all start at version 1.
+    const auto version = columnTable ? ss->ColumnTables.at(item.DstPathId)->AlterVersion
+                                     : ss->Tables.at(item.DstPathId)->AlterVersion;
+    if (version != NEW_TABLE_ALTER_VERSION) {
+        error = "Import destination schema changed after CREATE";
+        return false;
+    }
+
+    // Check again when the queued RESTORE executes.
+    auto* applyIf = operation.AddApplyIf();
+    applyIf->SetPathOwnerId(item.DstPathId.OwnerId);
+    applyIf->SetPathId(item.DstPathId.LocalPathId);
+    applyIf->SetCheckEntityVersion(true);
+    applyIf->SetPathVersion(version);
+    return true;
+}
+
 static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     const NKikimrSchemeOp::TTableDescription& src,
     const Ydb::Table::CreateTableRequest& scheme
@@ -486,7 +570,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
-    ui32 itemIdx
+    ui32 itemIdx,
+    TString& error
 ) {
     Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
     const auto& item = importInfo.Items.at(itemIdx);
@@ -499,6 +584,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpRestore);
     modifyScheme.SetInternal(true);
 
+    if (!IsInLiveImportDatabase(ss, importInfo, item.DstPathName)) {
+        error = "Import destination does not belong to the expected live database";
+        return nullptr;
+    }
+    importInfo.DomainPathId.ToProto(modifyScheme.MutableExpectedImportRootId());
+    if (item.ParentIdx != Max<ui32>() && !CheckRestoreTable(ss, importInfo.Items.at(item.ParentIdx), modifyScheme, error)) {
+        return nullptr;
+    }
+    if (!CheckRestoreTable(ss, item, modifyScheme, error)) {
+        return nullptr;
+    }
     const TPath dstPath = TPath::Init(item.DstPathId, ss);
     Y_ABORT_UNLESS(dstPath.IsResolved());
 

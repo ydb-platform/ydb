@@ -16,6 +16,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/table_digest/table_digest.h>
@@ -10792,6 +10793,72 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_C(policy.GenerationSize() > 0, "the impl table compaction policy must stay complete");
     }
 
+    Y_UNIT_TEST(CompactFulltextCancelBeforeCreateAcceptance) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TCompactFulltextImportEnv import;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        TestImport(runtime, 100, "/MyRoot", import.Request());
+        runtime.WaitFor("CREATE queued", [&] { return !create.empty(); });
+        const auto createId = create.front()->Get()->Record.GetTxId();
+        TestCancelImport(runtime, 101, "/MyRoot", 100);
+        env.TestWaitNotification(runtime, 100);
+        TestGetImport(runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == createId;
+        });
+        create.Stop().Unblock();
+        runtime.WaitFor("cancelled CREATE rejected", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        replies.Stop().Unblock();
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(CompactFulltextCancelBeforeCreateReply, Reboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TCompactFulltextImportEnv import;
+        ui64 createId = 0;
+        auto create = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable) {
+                    createId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& ev) {
+            return createId && ev->Get()->Record.GetTxId() == createId;
+        });
+        TestImport(runtime, 100, "/MyRoot", import.Request());
+        runtime.WaitFor("CREATE accepted", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        env.TestWaitNotification(runtime, createId);
+        replies.Stop().clear();
+
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> notifications(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == createId;
+        });
+        TestCancelImport(runtime, 101, "/MyRoot", 100);
+        runtime.WaitFor("cancellation waits for CREATE", [&] { return !notifications.empty(); });
+        if constexpr (Reboot) {
+            notifications.Stop().clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        } else {
+            notifications.Stop().Unblock();
+        }
+        env.TestWaitNotification(runtime, 100);
+        TestGetImport(runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        AssertCompactFulltextEraseMarkersReset(runtime);
+    }
+
     // Cancelling mid-import must restore the temporary KeepEraseMarkers policy of the impl tables
     // left in place, but must not finalize the replica destination: it has to stay IMPORTING.
     Y_UNIT_TEST(CompactFulltextCancelRestoresEraseMarkersOnReplica) {
@@ -10855,24 +10922,16 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         TCompactFulltextImportEnv import;
 
-        ui64 restoreTxId = 0;
+        // A successful proposal already persists WaitTxId. Reject the operation
+        // itself, before the import can acquire that transaction.
         bool rejected = false;
         auto proposeObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
-            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
-                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore) {
-                    restoreTxId = ev->Get()->Record.GetTxId();
+            for (auto& tx : *ev->Get()->Record.MutableTransaction()) {
+                if (tx.HasRestore() && tx.GetRestore().GetTableName() == "Table") {
+                    UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 1);
+                    tx.MutableApplyIf(0)->SetPathVersion(0);
+                    rejected = true;
                 }
-            }
-        });
-        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
-            auto& record = ev->Get()->Record;
-            if (restoreTxId && record.GetTxId() == restoreTxId
-                    && record.GetStatus() == NKikimrScheme::StatusAccepted) {
-                // The restore proposal is rejected: its transaction mapping is erased, so nothing
-                // will ever acknowledge this item
-                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
-                record.SetReason("Injected restore rejection");
-                rejected = true;
             }
         });
 
@@ -10884,7 +10943,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_C(rejected, "the restore proposal must have been rejected");
 
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-            "Injected restore rejection");
+            "ApplyIf");
 
         AssertCompactFulltextEraseMarkersReset(runtime);
     }
@@ -10922,13 +10981,16 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImport(runtime, importId, "/MyRoot", import.Request());
         WaitForDelayed(runtime, delayed, prevObserver);
 
-        const ui64 restoreTxId = delayed->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record.GetTxId();
+        auto& proposal = delayed->Get<TEvSchemeShard::TEvModifySchemeTransaction>()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(proposal.GetTransaction(0).ApplyIfSize(), 1);
+        proposal.MutableTransaction(0)->MutableApplyIf(0)->SetPathVersion(0);
+        const ui64 restoreTxId = proposal.GetTxId();
         bool rejected = false;
-        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
-            auto& record = ev->Get()->Record;
-            if (record.GetTxId() == restoreTxId && record.GetStatus() == NKikimrScheme::StatusAccepted) {
-                record.SetStatus(NKikimrScheme::StatusPreconditionFailed);
-                record.SetReason("Injected restore rejection after cancel");
+        auto rejectObserver = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxId() == restoreTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+                UNIT_ASSERT_STRING_CONTAINS(record.GetReason(), "ApplyIf");
                 rejected = true;
             }
         });
@@ -13830,6 +13892,547 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             }
         }
     };
+
+    struct TTableImportEnv {
+        TTestBasicRuntime Runtime;
+        TTestEnv Env;
+        TImportEnv<false> Storage;
+
+        explicit TTableImportEnv(const TString& destination = "/MyRoot/Table")
+            : Env(Runtime)
+            , Storage(ConvertTestData(GenerateTestData(NTestSuiteTImportTests::Utf8KeyValueScheme())), {{"", destination}})
+        {}
+
+        TTableImportEnv(const THashMap<TString, TString>& archive, const TString& settings)
+            : Env(Runtime, TTestEnvOptions().EnableIndexMaterialization(true))
+            , Storage(archive, {{"table", "/MyRoot/Table"}}, settings)
+        {}
+
+        void Start() {
+            TestImport(Runtime, 100, "/MyRoot", Storage.Request);
+        }
+
+        auto Finish(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+            Env.TestWaitNotification(Runtime, 100);
+            return TestGetImport(Runtime, 100, "/MyRoot", status);
+        }
+    };
+
+    THashMap<TString, TString> MakeMaterializedIndexBackup(bool rebuildSecondIndex) {
+        TString scheme = NTestSuiteTImportTests::Utf8KeyValueScheme() + R"(
+            indexes { name: "by_value" index_columns: "value" global_index {} }
+        )";
+        if (rebuildSecondIndex) {
+            scheme += R"(
+                columns { name: "other" type { optional_type { item { type_id: UTF8 } } } }
+                indexes { name: "by_other" index_columns: "other" global_index {} }
+            )";
+        }
+        TTestDataWithScheme table(std::move(scheme), {
+            TTestData(rebuildSecondIndex ? "\"a1\",\"value1\",\"other1\"\n" : "\"a1\",\"value1\"\n", EmptyYsonStr)
+        });
+        TTestDataWithScheme index(R"(
+            columns { name: "value" type { optional_type { item { type_id: UTF8 } } } }
+            columns { name: "key" type { optional_type { item { type_id: UTF8 } } } }
+            primary_key: ["value", "key"]
+        )", {TTestData("\"indexValue\",\"b1\"\n", EmptyYsonStr)});
+        table.Metadata = R"({"version": 1})";
+        index.Metadata = R"({"version": 1})";
+        return ConvertTestData({{"/table", table}, {"/table/by_value/indexImplTable", index}});
+    }
+
+    Y_UNIT_TEST(ImportWithDirectoryAsDatabaseName) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions());
+        TestMkDir(runtime, 90, "/MyRoot", "Directory");
+        env.TestWaitNotification(runtime, 90);
+        const TString root = "/MyRoot/Directory";
+        const TString destination = root + "/Table";
+        const TTestDataWithScheme backup(R"(
+            columns { name: "key" type { optional_type { item { type_id: INT64 } } } }
+            primary_key: "key"
+        )", {TTestData("1\n", EmptyYsonStr)});
+        TImportEnv<false> storage(ConvertTestData(backup), {{"", destination}});
+        TestImport(runtime, 100, root, storage.Request);
+        env.TestWaitNotification(runtime, 100);
+        TestGetImport(runtime, 100, root, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, destination), 1);
+    }
+
+    Y_UNIT_TEST(ImportPlainTablePreservesCreateConflictAtShardLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions());
+        TSchemeLimits limits;
+        limits.MaxShards = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription().GetShardsInside() + 1;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        TTestDataWithScheme backup(R"(
+            columns {
+                name: "key"
+                type { optional_type { item { type_id: INT64 } } }
+                from_sequence { name: "key_sequence" data_type { type_id: INT64 } }
+            }
+            primary_key: "key"
+        )", {TTestData("1\n", EmptyYsonStr)});
+        TImportEnv<false> storage(ConvertTestData(backup), {{"", "/MyRoot/Table"}});
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        TestImport(runtime, 100, "/MyRoot", storage.Request);
+        runtime.WaitFor("plain import proposed CREATE", [&] { return !create.empty(); });
+        const auto& request = create.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(request.GetTransaction(0).GetCreateIndexedTable().SequenceDescriptionSize(), 1);
+        const auto txId = request.GetTxId();
+        TestCreateTable(runtime, 101, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Int64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 101);
+        bool conflict = false;
+        auto replies = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (result.GetTxId() == txId) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusAlreadyExists);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetPathCreateTxId(), 101);
+                conflict = true;
+            }
+        });
+        create.Stop().Unblock();
+        env.TestWaitNotification(runtime, 100);
+        UNIT_ASSERT(conflict);
+        const auto cancelled = TestGetImport(runtime, 100, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            "Import destination was not created by this import item");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Table"), 0);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportWaitsForMaterializedIndexBeforeBuild, Reboot) {
+        TTableImportEnv t(MakeMaterializedIndexBackup(true), "index_population_mode: INDEX_POPULATION_MODE_AUTO");
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> child(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.HasRestore() && tx.GetRestore().GetTableName() == "indexImplTable";
+            });
+        });
+        size_t builds = 0;
+        auto observer = t.Runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](const auto&) { ++builds; });
+        t.Start();
+        const auto waitForChild = [&] {
+            const auto* ss = dynamic_cast<TSchemeShard*>(t.Runtime.FindActor(ResolveTablet(t.Runtime, TTestTxConfig::SchemeShard)));
+            UNIT_ASSERT(ss);
+            t.Runtime.WaitFor("base data restored while the index RESTORE is blocked", [&] {
+                return !child.empty() && ss->Imports.at(100)->Items.front().SubState == TImportInfo::TItem::ESubState::WaitingForChildren;
+            });
+            UNIT_ASSERT_VALUES_EQUAL(builds, 0);
+            const auto& tx = child.front()->Get()->Record.GetTransaction(0);
+            const auto& items = ss->Imports.at(100)->Items;
+            UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathId(), items.at(0).DstPathId.LocalPathId);
+            UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(1).GetPathId(), items.at(1).DstPathId.LocalPathId);
+        };
+        waitForChild();
+        if constexpr (Reboot) {
+            child.clear();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            waitForChild();
+        }
+        child.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(builds, 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 1);
+        TestDescribeResult(DescribePrivatePath(t.Runtime, "/MyRoot/Table/by_other", true, true),
+            {NLs::PathExist, NLs::IndexState(EIndexStateReady)});
+    }
+
+    Y_UNIT_TEST_QUAD(ImportRejectsForeignCreate, SameSchema, InFlight) {
+        TTableImportEnv t;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        auto restore = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                UNIT_ASSERT_UNEQUAL(tx.GetOperationType(), ESchemeOpRestore);
+            }
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE", [&] { return !create.empty(); });
+
+        constexpr ui64 competingTxId = 101;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(t.Runtime, [](const auto& ev) {
+            return InFlight && ev->Get()->Record.GetTxId() == competingTxId;
+        });
+        auto table = create.front()->Get()->Record.GetTransaction(0).GetCreateIndexedTable().GetTableDescription();
+        table.ClearIsRestore();
+        if constexpr (!SameSchema) {
+            auto* extra = table.AddColumns();
+            extra->SetName("extra");
+            extra->SetType("Utf8");
+        }
+        TestCreateTable(t.Runtime, competingTxId, "/MyRoot", table.DebugString());
+        if constexpr (InFlight) {
+            t.Runtime.WaitFor("competing CREATE still in flight", [&] { return !shards.empty(); });
+        } else {
+            t.Env.TestWaitNotification(t.Runtime, competingTxId);
+        }
+
+        create.Stop().Unblock();
+        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            "Import destination was not created by this import item");
+        if constexpr (InFlight) {
+            shards.Stop().Unblock();
+            t.Env.TestWaitNotification(t.Runtime, competingTxId);
+        }
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetSelf().GetCreateTxId(), competingTxId);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportResumesAcceptedCreate, CreateCompleted) {
+        TTableImportEnv t(MakeMaterializedIndexBackup(false), "index_population_mode: INDEX_POPULATION_MODE_IMPORT");
+        auto& runtime = t.Runtime;
+        ui64 createTxId = 0;
+        size_t proposals = 0;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == ESchemeOpCreateIndexedTable) {
+                    UNIT_ASSERT_VALUES_EQUAL(tx.GetCreateIndexedTable().IndexDescriptionSize(), 1);
+                    createTxId = ev->Get()->Record.GetTxId();
+                    ++proposals;
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& ev) {
+            return createTxId && ev->Get()->Record.GetTxId() == createTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(runtime, [&](const auto& ev) {
+            return createTxId && ev->Get()->Record.GetTxId() == createTxId;
+        });
+        t.Start();
+        runtime.WaitFor("CREATE accepted with reply blocked", [&] { return !replies.empty() && !shards.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        if constexpr (CreateCompleted) {
+            shards.Stop().Unblock();
+            t.Env.TestWaitNotification(runtime, createTxId);
+        }
+        replies.Stop().clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        shards.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(proposals, 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Table"), 1);
+        const auto impl = DescribePrivatePath(runtime, "/MyRoot/Table/by_value/indexImplTable", true, true);
+        UNIT_ASSERT_VALUES_EQUAL(impl.GetPathDescription().GetSelf().GetCreateTxId(), createTxId);
+        const auto shard = impl.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        NKqp::CompareYson(R"([[[[[["b1"];["indexValue"]]];%false]]])",
+            ReadTable(runtime, shard, "indexImplTable", {"value", "key"}, {"key", "value"}));
+    }
+
+    Y_UNIT_TEST_FLAG(ImportChecksDelayedCreateReply, ReplaceTable) {
+        TTableImportEnv t;
+        ui64 createTxId = 0;
+        TTableDescription table;
+        auto observe = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                UNIT_ASSERT_UNEQUAL(tx.GetOperationType(), ESchemeOpRestore);
+                if (tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable) {
+                    table = tx.GetCreateIndexedTable().GetTableDescription();
+                    createTxId = ev->Get()->Record.GetTxId();
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(t.Runtime, [&](const auto& ev) {
+            return createTxId && ev->Get()->Record.GetTxId() == createTxId;
+        });
+        t.Start();
+        t.Runtime.WaitFor("CREATE reply blocked", [&] { return !replies.empty(); });
+        t.Env.TestWaitNotification(t.Runtime, createTxId);
+
+        if constexpr (ReplaceTable) {
+            TestDropTable(t.Runtime, 101, "/MyRoot", "Table");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+            table.ClearIsRestore();
+            TestCreateTable(t.Runtime, 102, "/MyRoot", table.DebugString());
+            t.Env.TestWaitNotification(t.Runtime, 102);
+        } else {
+            TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
+                Name: "Table"
+                Columns { Name: "extra" Type: "Utf8" }
+            )pb");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+        }
+        replies.Stop().Unblock();
+        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            ReplaceTable ? "Import destination table is no longer available"
+                         : "Import destination schema changed after CREATE");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportRestoreWithCheckedSchema, AlterBeforeRestore) {
+        TTableImportEnv t;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> restore(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued RESTORE after CREATE", [&] { return !restore.empty(); });
+        const auto pathId = DescribePath(t.Runtime, "/MyRoot/Table").GetPathId();
+        UNIT_ASSERT(pathId);
+
+        if constexpr (AlterBeforeRestore) {
+            const auto restoreTxId = restore.front()->Get()->Record.GetTxId();
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(t.Runtime, [restoreTxId](const auto& ev) {
+                return ev->Get()->Record.GetTxId() == restoreTxId;
+            });
+            TestAlterTable(t.Runtime, 101, "/MyRoot", R"pb(
+                Name: "Table"
+                Columns { Name: "extra" Type: "Utf8" }
+            )pb");
+            t.Env.TestWaitNotification(t.Runtime, 101);
+
+            restore.Stop().Unblock();
+            t.Runtime.WaitFor("queued RESTORE rejected after ALTER", [&] { return !result.empty(); });
+            const auto& reply = result.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(reply.GetStatus(), NKikimrScheme::StatusPreconditionFailed, reply.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(reply.GetReason(), "ApplyIf");
+            result.Stop().Unblock();
+            t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 0);
+        } else {
+            restore.clear();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            t.Runtime.WaitFor("RESTORE proposed again after reboot", [&] { return !restore.empty(); });
+            restore.Stop().Unblock();
+            t.Finish();
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(t.Runtime, "/MyRoot/Table").GetPathId(), pathId);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportRejectsForeignRestore, CancelOnReboot) {
+        TTableImportEnv t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        t.Storage.S3MockInstance->GetData()["/competing/data_00.csv"] = "\"b1\",\"otherDefault\"\n";
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> restore(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued RESTORE after CREATE", [&] { return !restore.empty(); });
+
+        constexpr ui64 competingTxId = 102;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> competingShards(t.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == competingTxId;
+        });
+        auto competing = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+        competing->Record.SetTxId(competingTxId);
+        auto& transaction = *competing->Record.AddTransaction();
+        transaction.CopyFrom(restore.front()->Get()->Record.GetTransaction(0));
+        transaction.SetInternal(false);
+        transaction.ClearApplyIf();
+        transaction.ClearExpectedImportRootId();
+        auto* task = transaction.MutableRestore();
+        task->MutableS3Settings()->SetObjectKeyPattern("competing");
+        task->SetValidateChecksums(false);
+        AsyncSend(t.Runtime, TTestTxConfig::SchemeShard, competing.Release());
+        TestModificationResult(t.Runtime, competingTxId);
+        t.Runtime.WaitFor("active competing RESTORE", [&] { return !competingShards.empty(); });
+
+        if constexpr (CancelOnReboot) {
+            auto cancel = t.Runtime.AddObserver<TEvSchemeShard::TEvCancelTx>([](const auto& ev) {
+                UNIT_ASSERT_C(ev->Get()->Record.GetTargetTxId() != competingTxId, "import cancelled a foreign RESTORE");
+            });
+            TestCancelImport(t.Runtime, 103, "/MyRoot", 100);
+            restore.clear();
+            RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+            t.Finish(Ydb::StatusIds::CANCELLED);
+        } else {
+            auto subscribe = t.Runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletion>([](const auto& ev) {
+                UNIT_ASSERT_C(ev->Get()->Record.GetTxId() != competingTxId, "import adopted a foreign RESTORE");
+            });
+            restore.Stop().Unblock();
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+                "Import destination has a RESTORE started outside this import item");
+        }
+        competingShards.Stop().Unblock();
+        t.Env.TestWaitNotification(t.Runtime, competingTxId);
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Table", true, true);
+        const auto shard = desc.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        const auto rows = ReadTable(t.Runtime, shard, "Table", {"key"}, {"key", "value"});
+        NKqp::CompareYson(R"([[[[[["b1"];["otherDefault"]]];%false]]])", rows);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportResumesAcceptedRestore, RestoreCompleted) {
+        TTableImportEnv t;
+        t.Runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        ui64 restoreTxId = 0;
+        size_t proposals = 0;
+        auto observe = t.Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            if (AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpRestore;
+            })) {
+                if (!restoreTxId) {
+                    restoreTxId = ev->Get()->Record.GetTxId();
+                }
+                ++proposals;
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(t.Runtime, [&](const auto& ev) {
+            return restoreTxId && ev->Get()->Record.GetTxId() == restoreTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(t.Runtime, [&](const auto& ev) {
+            return restoreTxId && ev->Get()->Record.GetTxId() == restoreTxId;
+        });
+        t.Start();
+        t.Runtime.WaitFor("restore accepted with reply blocked", [&] { return !replies.empty() && !shards.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        if constexpr (RestoreCompleted) {
+            shards.Stop().Unblock();
+            t.Env.TestWaitNotification(t.Runtime, restoreTxId);
+        }
+        replies.Stop().clear();
+        RebootTablet(t.Runtime, TTestTxConfig::SchemeShard, t.Runtime.AllocateEdgeActor());
+        shards.Stop().Unblock();
+        t.Finish();
+        UNIT_ASSERT_VALUES_EQUAL(proposals, 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(t.Runtime, "/MyRoot/Table"), 1);
+    }
+
+    Y_UNIT_TEST_FLAG(ImportChecksIndependentApplyIf, WrongVersion) {
+        TTableImportEnv t("/MyRoot/New/Table");
+        TestMkDir(t.Runtime, 90, "/MyRoot", "Other");
+        t.Env.TestWaitNotification(t.Runtime, 90);
+        const auto other = TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Other"), {NLs::PathExist});
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE", [&] { return !create.empty(); });
+        auto& tx = *create.front()->Get()->Record.MutableTransaction(0);
+        UNIT_ASSERT(tx.HasExpectedImportRootId());
+        UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 0);
+        auto* condition = tx.AddApplyIf();
+        condition->SetPathOwnerId(other.PathId.OwnerId);
+        condition->SetPathId(other.PathId.LocalPathId);
+        condition->SetPathVersion(other.Version + (WrongVersion ? 1 : 0));
+        create.Stop().Unblock();
+
+        if constexpr (WrongVersion) {
+            const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()), "ApplyIf");
+            TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/New"), {NLs::PathNotExist});
+        } else {
+            t.Finish();
+            TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/New/Table"), {NLs::PathExist, NLs::IsTable});
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(ImportRejectsNewNestedDatabase, TableExists) {
+        TTableImportEnv t("/MyRoot/Nested/Table");
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        t.Start();
+        t.Runtime.WaitFor("import queued CREATE", [&] { return !create.empty(); });
+
+        TestCreateSubDomain(t.Runtime, 101, "/MyRoot", R"(
+            Name: "Nested"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        t.Env.TestWaitNotification(t.Runtime, 101);
+        if constexpr (TableExists) {
+            TestCreateTable(t.Runtime, 102, "/MyRoot/Nested", R"(
+                Name: "Table"
+                Columns { Name: "other_key" Type: "Uint64" }
+                KeyColumnNames: ["other_key"]
+            )");
+            t.Env.TestWaitNotification(t.Runtime, 102);
+        }
+
+        const auto createTxId = create.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(t.Runtime, [createTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == createTxId;
+        });
+        create.Stop().Unblock();
+        t.Runtime.WaitFor("CREATE rejected in the nested database", [&] { return !result.empty(); });
+        const auto& reply = result.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(reply.GetStatus(), NKikimrScheme::StatusPreconditionFailed, reply.ShortDebugString());
+        result.Stop().Unblock();
+        t.Finish(Ydb::StatusIds::CANCELLED);
+        const auto desc = DescribePath(t.Runtime, "/MyRoot/Nested/Table");
+        if constexpr (TableExists) {
+            TestDescribeResult(desc, {NLs::PathExist});
+            const auto& table = desc.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(0).GetName(), "other_key");
+        } else {
+            TestDescribeResult(desc, {NLs::PathNotExist});
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(ImportColumnTableResumesAcceptedOperation, LoseCreateReply) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableColumnTablesBackup(true);
+        const auto data = GenerateTestData(TTypedScheme(EPathTypeColumnTable, R"(
+            columns { name: "ts" type { type_id: TIMESTAMP } not_null: true }
+            primary_key: "ts"
+            store_type: STORE_TYPE_COLUMN
+        )"), {{"", 0}});
+        TImportEnv<false> storage(ConvertTestData(data), DefaultImportItems());
+
+        ui64 blockedTxId = 0;
+        size_t creates = 0;
+        size_t restores = 0;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == ESchemeOpCreateColumnTable) {
+                    UNIT_ASSERT(tx.HasExpectedImportRootId());
+                    ++creates;
+                    if constexpr (LoseCreateReply) {
+                        blockedTxId = ev->Get()->Record.GetTxId();
+                    }
+                } else if (tx.GetOperationType() == ESchemeOpRestore) {
+                    UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 1);
+                    UNIT_ASSERT(tx.GetApplyIf(0).GetCheckEntityVersion());
+                    UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathVersion(), 1);
+                    ++restores;
+                    if constexpr (!LoseCreateReply) {
+                        blockedTxId = ev->Get()->Record.GetTxId();
+                    }
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& ev) {
+            return blockedTxId && ev->Get()->Record.GetTxId() == blockedTxId;
+        });
+        TestImport(runtime, 100, "/MyRoot", storage.Request);
+        runtime.WaitFor("column table proposal accepted", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        env.TestWaitNotification(runtime, blockedTxId);
+        replies.Stop().clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, 100);
+        TestGetImport(runtime, 100, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(creates, 1);
+        UNIT_ASSERT_VALUES_EQUAL(restores, 1);
+    }
 
     template <bool IsFs>
     void ShouldSucceed(

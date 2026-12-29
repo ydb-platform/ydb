@@ -161,6 +161,7 @@ public:
     TPathId GetPathIdForDomain() const;
     TPathId GetDomainKey() const;
     bool IsDomain() const;
+    bool IsInLiveImportScope(TPathId rootId) const;
     TPath& Dive(const TString& name);
     TPath Child(const TString& name) const;
     TPath Child(const TString& name, TSplitChildTag) const;

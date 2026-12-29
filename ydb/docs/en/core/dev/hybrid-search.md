@@ -4,6 +4,8 @@ Hybrid search combines [fulltext search](fulltext-indexes.md) and [vector search
 
 For the general idea of hybrid search, see [Hybrid search concept](../concepts/query_execution/hybrid_search.md).
 
+{% include [hybrid-search-flag](../_includes/hybrid-search-flag.md) %}
+
 Hybrid search is not a separate index type. It reuses two existing indexes on the same table:
 
 * a [fulltext_relevance](fulltext-indexes.md#relevance) index over the text column — provides the [BM25](https://en.wikipedia.org/wiki/Okapi_BM25) relevance signal;

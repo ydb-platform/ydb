@@ -61,6 +61,8 @@ results = retriever.retrieve("vector search")
 
 ### Hybrid search {#hybrid-search}
 
+{% include [hybrid-search-flag](../../_includes/hybrid-search-flag.md) %}
+
 Set `index_enabled=True`, `fulltext_index_enabled=True`, and `hybrid_search_enabled=True` in `YDBVectorStore`. The last setting defaults to `False`. Use `hybrid` mode to search by text and embedding in the same query. {{ ydb-short-name }} combines their rankings with [`HybridRank`](../../dev/hybrid-search.md).
 
 ```python

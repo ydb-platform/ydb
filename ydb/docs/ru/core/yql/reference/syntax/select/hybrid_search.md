@@ -1,5 +1,7 @@
 # Гибридный поиск (HybridRank)
 
+{% include [hybrid-search-flag](../../../../_includes/hybrid-search-flag.md) %}
+
 [Гибридный поиск](../../../../dev/hybrid-search.md) объединяет [полнотекстовое](../../../../dev/fulltext-indexes.md) и [векторное](../../../../dev/vector-indexes.md) ранжирование в едином результате. Гибридный запрос — это `SELECT` по основной таблице, у которого ключ `ORDER BY` представляет собой единственный вызов `HybridRank`:
 
 ```yql

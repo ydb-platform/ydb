@@ -2,6 +2,10 @@
 
 Секция `table_service_config` содержит параметры конфигурации для сервиса таблиц, включая настройки спиллинга.
 
+## enable_hybrid_search {#enable-hybrid-search}
+
+Значение `true` разрешает [гибридный поиск](../../dev/hybrid-search.md). При значении `false` запросы с [`HybridRank`](../../yql/reference/syntax/select/hybrid_search.md) завершаются ошибкой.
+
 ## resource_manager {#resource-manager}
 
 В подсекции `resource_manager` задаются параметры управления ресурсами сервиса таблиц.

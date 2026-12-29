@@ -1,5 +1,7 @@
 # Hybrid search (HybridRank)
 
+{% include [hybrid-search-flag](../../../../_includes/hybrid-search-flag.md) %}
+
 [Hybrid search](../../../../dev/hybrid-search.md) fuses [fulltext](../../../../dev/fulltext-indexes.md) and [vector](../../../../dev/vector-indexes.md) ranking into a single result. A hybrid query is a `SELECT` over the base table whose `ORDER BY` key is a single `HybridRank` call:
 
 ```yql

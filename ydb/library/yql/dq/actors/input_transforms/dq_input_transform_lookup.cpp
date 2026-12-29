@@ -680,8 +680,7 @@ private:   //events
                 }
                 FillOutputRow(output, subIndex, lookupPayload->first, lookupPayload->second);
             }
-            PayloadExtraSize += output.PayloadExtraSize;
-            ReadyQueue.PushRow(output.OutputRowItems, OutputRowType->GetElementsCount());
+            AddReadyQueue(output);
         }
         if (LastRequestedIncomplete) {
             Y_DEBUG_ABORT_UNLESS(AwaitingQueue.size() == 1);
@@ -701,8 +700,7 @@ private:   //events
                 FillOutputRow(output, subIndex, lookupPayload->first, lookupPayload->second);
             }
             if (LastRequestedIncomplete->ProcessedPosition == output.MissingKeysAndIndexes.size()) {
-                ReadyQueue.PushRow(output.OutputRowItems, OutputRowType->GetElementsCount());
-                PayloadExtraSize += output.PayloadExtraSize;
+                AddReadyQueue(output);
                 AwaitingQueue.pop_front();
                 LastRequestedIncomplete.reset();
                 PushReadyWatermark();
@@ -796,9 +794,7 @@ public:
                 }
             }
             if (KeysForLookup->empty()) {
-                const auto outputColumns = OutputRowType->GetElementsCount();
-                PayloadExtraSize += output.PayloadExtraSize;
-                ReadyQueue.PushRow(output.OutputRowItems, outputColumns);
+                AddReadyQueue(output);
                 AwaitingQueue.pop_front();
                 LastRequestedIncomplete.reset();
                 PushReadyWatermark();
@@ -814,13 +810,13 @@ public:
             LruCache->Prune(now);
             size_t rowLimit = std::numeric_limits<size_t>::max();
             size_t row = 0;
-            const auto outputColumns = OutputRowType->GetElementsCount();
             while (row < rowLimit && (KeysForLookup->size() < MaxKeysInRequest) &&
                    ((InputFlowFetchStatus = FetchWideInputValue(inputRowItems)) == NUdf::EFetchStatus::Ok)) {
                 NUdf::TUnboxedValue* keyItems;
                 NUdf::TUnboxedValue key = HolderFactory.CreateDirectArrayHolder(LookupInputIndexes.size(), keyItems);
                 NUdf::TUnboxedValue* otherItems;
                 NUdf::TUnboxedValue other = HolderFactory.CreateDirectArrayHolder(OtherInputIndexes.size(), otherItems);
+                auto& output = AwaitingQueue.emplace_back();
                 bool nullsInKey = false;
                 ui32 minKeyListLength = std::numeric_limits<ui32>::max();
                 for (size_t i = 0; i != LookupInputIndexes.size(); ++i) {
@@ -831,14 +827,13 @@ public:
                     } else {
                         ui32 listLength = key.GetListLength();
                         minKeyListLength = std::min(minKeyListLength, listLength);
-                        PayloadExtraSize += listLength * sizeof(NUdf::TUnboxedValue);
+                        output.PayloadExtraSize += listLength * sizeof(NUdf::TUnboxedValue);
                     }
                 }
-                PayloadExtraSize += minKeyListLength * RightOutputColumns * sizeof(NUdf::TUnboxedValue);
+                output.PayloadExtraSize += minKeyListLength * RightOutputColumns * sizeof(NUdf::TUnboxedValue);
                 for (size_t i = 0; i != OtherInputIndexes.size(); ++i) {
                     otherItems[i] = inputRowItems[OtherInputIndexes[i]];
                 }
-                auto& output = AwaitingQueue.emplace_back();
                 MakeOutputRow(key, other, minKeyListLength, output, nullsInKey);
                 for (ui32 subKeyIdx = 0; subKeyIdx != minKeyListLength; ++subKeyIdx) {
                     NUdf::TUnboxedValue* subKeyItems;
@@ -886,7 +881,7 @@ public:
                     }
                 }
                 if (output.MissingKeysAndIndexes.empty()) {
-                    ReadyQueue.PushRow(output.OutputRowItems, outputColumns);
+                    AddReadyQueue(output);
                     AwaitingQueue.pop_back();
                 } else {
                     if (AwaitingQueue.size() == 1) {
@@ -953,6 +948,12 @@ private:
         ui32 ProcessedPosition;
     };
 
+    void AddReadyQueue(TAwaitingRow& output) {
+        // Only charge bytes for rows that will be drained in the next batch.
+        PayloadExtraSize += output.PayloadExtraSize;
+        ReadyQueue.PushRow(output.OutputRowItems, OutputRowType->GetElementsCount());
+    }
+
     void MakeOutputRow(NUdf::TUnboxedValue& lookupKey, NUdf::TUnboxedValue& inputOther, ui32 listLength, TAwaitingRow& output, bool nullsInKey) {
         NUdf::TUnboxedValue* outputRowItems;
         NUdf::TUnboxedValue outputRow = HolderFactory.CreateDirectArrayHolder(OutputRowColumnOrder.size(), outputRowItems);
@@ -980,7 +981,7 @@ private:
                             output.OutputListItems[i] = rightRowItems;
                         }
                     }
-                    continue;   // Size accounted separetaly (header size is always added, boxed/string accounted in FillOutputRow)
+                    continue;   // List slots are already charged. FillOutputRow adds variable-size payloads.
                 case EOutputRowItemSource::None:
                     Y_ABORT();
                     break;

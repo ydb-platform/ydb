@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -219,8 +220,7 @@ void CreateOriginalRowsHintTables(TKikimrRunner& kikimr) {
 NKikimrConfig::TAppConfig CreateExpressionPrintingTestAppConfig() {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     return appConfig;
 }
 

@@ -46,8 +46,8 @@ public:
             case ETabletState::ReadyToWork:
                 status = NKikimrProto::ALREADY;
                 break;
+            case ETabletState::StoppingInGroupAssignment:
             case ETabletState::Stopped:
-                // Switch to ReadyToWork
                 if (tablet->ChannelProfileNewGroup.any()) {
                     NewState = ETabletState::GroupAssignment;
                 } else {
@@ -62,7 +62,6 @@ public:
                 status = NKikimrProto::ERROR;
                 break;
             case ETabletState::Stopping:
-            case ETabletState::StoppingInGroupAssignment:
             case ETabletState::Unknown:
                 status = NKikimrProto::ERROR;
                 break;

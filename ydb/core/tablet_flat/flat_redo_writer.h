@@ -12,6 +12,8 @@
 #include <util/system/sanitizers.h>
 #include <util/generic/list.h>
 
+#include <cstring>
+
 namespace NKikimr {
 namespace NTable {
 namespace NRedo {
@@ -59,7 +61,23 @@ namespace NRedo {
         using TOpsRef = TArrayRef<const TUpdateOp>;
         using IOut = TOutputMark;
 
+        enum class EMode {
+            Plain,
+            TransactionBody,
+        };
+
         TWriter() = default;
+
+        // A writer's logical size and slot state belong to its storage.
+        // Transfer the serialized bytes with Join/Finish, not the writer itself.
+        TWriter(const TWriter&) = delete;
+        TWriter& operator=(const TWriter&) = delete;
+        TWriter(TWriter&&) = delete;
+        TWriter& operator=(TWriter&&) = delete;
+
+        explicit TWriter(EMode mode)
+            : PrepareBeginSlot_(mode == EMode::TransactionBody)
+        { }
 
         explicit operator bool() const noexcept
         {
@@ -240,9 +258,23 @@ namespace NRedo {
 
         TWriter& Join(TWriter &&log)
         {
+            const size_t prefixSize = TotalSize;
+            const size_t bodySize = log.TotalSize;
             RequiredEvolution_ = Max(RequiredEvolution_, std::exchange(log.RequiredEvolution_, 0));
             TotalSize += std::exchange(log.TotalSize, 0);
-            Events.append(log.Events);
+            if (log.HasBeginSlot_) {
+                // Only a single, already finalized Begin event fits the slot.
+                // Other prefixes keep the normal concatenation order.
+                if (!HasBeginSlot_ && prefixSize == BeginSlotSize && IsBeginPrefix()) {
+                    std::memcpy(log.Events.Detach(), std::as_const(Events).data(), BeginSlotSize);
+                    Events.swap(log.Events);
+                } else {
+                    Events.append(std::as_const(log.Events).data() + BeginSlotSize, bodySize);
+                }
+                log.HasBeginSlot_ = false;
+            } else {
+                Events.append(log.Events);
+            }
             log.Events.clear();
 
             return *this;
@@ -250,6 +282,12 @@ namespace NRedo {
 
         TString Finish() &&
         {
+            // A transactional body finished without a prefix still exposes
+            // its logical bytes only. The normal commit path consumes the slot in Join.
+            if (HasBeginSlot_) {
+                Events.erase(0, BeginSlotSize);
+                HasBeginSlot_ = false;
+            }
             TString events;
             events.swap(Events);
 
@@ -261,10 +299,49 @@ namespace NRedo {
         }
 
     private:
+        static constexpr size_t BeginSlotSize = sizeof(TEvBegin_v1);
+        // Small transactions use the original allocation path. For a large
+        // transactional body, provision the slot only at a required growth.
+        static constexpr size_t MinSlotBodySize = 1 << 20;
+
+        bool IsBeginPrefix() const noexcept {
+            if (Events.size() != BeginSlotSize) {
+                return false;
+            }
+            TChunk label;
+            std::memcpy(&label, Events.data(), sizeof(label));
+            return label.Event == ERedo::Begin && label.Pad0_ == 0 &&
+                label.Pad1_ == 0x8000 && label.Size == BeginSlotSize;
+        }
+
         TOutputMark Begin(size_t bytes)
         {
             if ((Events.capacity() - Events.size()) < bytes) {
-                Events.reserve(FastClp2(Events.size() + bytes));
+                // Round logical bytes, not the extra physical slot, to keep
+                // the original growth boundaries for ordinary body events.
+                const size_t required = Events.size() - (HasBeginSlot_ ? BeginSlotSize : 0) + bytes;
+                const size_t capacity = FastClp2(required);
+                if (HasBeginSlot_) {
+                    if (capacity <= Events.max_size() - BeginSlotSize) {
+                        Events.reserve(capacity + BeginSlotSize);
+                    } else {
+                        // The advisory slot must not reduce the logical limit.
+                        Events.erase(0, BeginSlotSize);
+                        HasBeginSlot_ = false;
+                        Events.reserve(capacity);
+                    }
+                } else if (PrepareBeginSlot_ && required >= MinSlotBodySize &&
+                    capacity >= required && capacity <= Events.max_size() - BeginSlotSize) {
+                    // Add only the fixed slot to an already-required growth.
+                    TString replacement;
+                    replacement.reserve(capacity + BeginSlotSize);
+                    replacement.append(BeginSlotSize, '\0');
+                    replacement.append(Events);
+                    Events.swap(replacement);
+                    HasBeginSlot_ = true;
+                } else {
+                    Events.reserve(capacity);
+                }
             }
 
             return TOutputMark{};
@@ -274,7 +351,8 @@ namespace NRedo {
         {
             TotalSize += bytes;
 
-            Y_ENSURE(Events.size() == TotalSize, "Got an inconsistent redo entry size");
+            Y_ENSURE(Events.size() == TotalSize + (HasBeginSlot_ ? BeginSlotSize : 0),
+                "Got an inconsistent redo entry size");
 
             return *this;
         }
@@ -354,6 +432,8 @@ namespace NRedo {
     private:
         size_t TotalSize = 0;
         ui32 RequiredEvolution_ = 0;
+        bool PrepareBeginSlot_ = false;
+        bool HasBeginSlot_ = false;
         TString Events;
     };
 

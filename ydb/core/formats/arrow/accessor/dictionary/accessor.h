@@ -43,6 +43,11 @@ protected:
     virtual ui32 DoGetNullsCount() const override {
         return ArrayPositions->null_count();
     }
+<<<<<<< HEAD
+=======
+    virtual std::optional<bool> DoHasNulls() const override;
+
+>>>>>>> 53633ec53b7 (ttl, dictionary, min/max have been fixed or improved (#64189))
     virtual ui32 DoGetValueRawBytes() const override {
         return NArrow::GetArrayDataSize(ArrayDictionary) + NArrow::GetArrayDataSize(ArrayPositions);
     }

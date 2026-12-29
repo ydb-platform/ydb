@@ -1,3 +1,4 @@
+#include "data.h"
 #include "meta.h"
 
 #include <ydb/core/formats/arrow/program/functions.h>
@@ -40,12 +41,17 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
     TChunkedBatchReader& reader, const ui32 recordsCount) const {
     reader.Start();
     TChunkedColumnReader cReader = *reader.begin();
+<<<<<<< HEAD
     auto thisChunkIndex = NArrow::NAccessor::TMinMax::MakeNull(cReader.GetCurrentChunk()->GetDataType());
     AFL_VERIFY(reader.GetColumnsCount() == 1)("got_count", reader.GetColumnsCount());
+=======
+    TIndexData thisChunkIndex(NArrow::NAccessor::TMinMax::MakeNull(cReader.GetCurrentChunk()->GetDataType()), false, false);
+    YDB_LOG_VERIFY(reader.GetColumnsCount() == 1,
+        {"gotCount", reader.GetColumnsCount()});
+>>>>>>> 53633ec53b7 (ttl, dictionary, min/max have been fixed or improved (#64189))
     {
         for (; cReader.IsCorrect(); cReader.ReadNextChunk()) {
-            NArrow::NAccessor::TMinMax currentScalar = cReader.GetCurrentChunk()->GetMinMaxScalars();
-            thisChunkIndex.UniteWith(currentScalar);
+            thisChunkIndex.UniteWith(TIndexData::Build(cReader.GetCurrentChunk()));
         }
     }
 
@@ -71,8 +77,15 @@ bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescrip
 
 bool TIndexMeta::DoCheckValue(const TString& data, const std::optional<ui64> cat, const std::shared_ptr<arrow::Scalar>& requestValue,
     const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const {
+<<<<<<< HEAD
     AFL_VERIFY(!cat.has_value())("error", "category shouldn't be passed to min_max index");
     auto chunkValue = NArrow::NAccessor::TMinMax::FromBinaryString(data, info.GetColumnFeaturesVerified(GetColumnId()).GetArrowField()->type());
+=======
+    YDB_LOG_VERIFY(!cat.has_value(),
+        {"error", "category shouldn't be passed to min_max index"});
+    auto chunkValue =
+        TIndexData::FromBinaryString(data, info.GetColumnFeaturesVerified(GetColumnId()).GetArrowField()->type()).GetComparableBounds();
+>>>>>>> 53633ec53b7 (ttl, dictionary, min/max have been fixed or improved (#64189))
     if (chunkValue.ElementType()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO))) {
         chunkValue.Min() = chunkValue.Min()->CastTo(arrow::uint64()).ValueOrDie();
         chunkValue.Max() = chunkValue.Max()->CastTo(arrow::uint64()).ValueOrDie();
@@ -138,10 +151,15 @@ bool TIndexMeta::IsAvailableType(const NScheme::TTypeInfo type) {
 
 NJson::TJsonValue TIndexMeta::DoSerializeDataToJson(const TString& data, const TIndexInfo& indexInfo) const {
     const auto& colFeatures = indexInfo.GetColumnFeaturesVerified(GetColumnId());
-    const auto minmax = NArrow::NAccessor::TMinMax::FromBinaryString(data, colFeatures.GetArrowField()->type());
+    const auto indexData = TIndexData::FromBinaryString(data, colFeatures.GetArrowField()->type());
+    const auto& minmax = indexData.GetComparableBounds();
     const auto typeId = colFeatures.GetTypeInfo().GetTypeId();
 
     NJson::TJsonValue json;
+    json.InsertValue(
+        "has_nulls", indexData.HasNulls().has_value() ? NJson::TJsonValue(*indexData.HasNulls()) : NJson::TJsonValue(NJson::JSON_NULL));
+    json.InsertValue(
+        "has_nans", indexData.HasNaNs().has_value() ? NJson::TJsonValue(*indexData.HasNaNs()) : NJson::TJsonValue(NJson::JSON_NULL));
 
     if (minmax.IsNull()) {
         json.InsertValue("min", NJson::JSON_NULL);

@@ -2252,10 +2252,25 @@ TRestoreResult TRestoreClient::RestoreChangefeeds(const TFsPath& fsPath, const T
     auto topicDesc = TopicDescriptionFromProto(std::move(topicProto));
 
     changefeedDesc = changefeedDesc.WithRetentionPeriod(topicDesc.GetRetentionPeriod());
+    if (!changefeedDesc.GetPartitioningMode()) {
+        changefeedDesc.WithPartitioningMode(EChangefeedPartitioningMode::KeyHash);
+    }
 
-    auto result = TableClient.RetryOperationSync([&changefeedDesc, &dbPath](TSession session) {
-        return session.AlterTable(dbPath, TAlterTableSettings().AppendAddChangefeeds(changefeedDesc)).GetValueSync();
-    });
+    auto addChangefeed = [&] {
+        return TableClient.RetryOperationSync([&changefeedDesc, &dbPath](TSession session) {
+            return session.AlterTable(dbPath, TAlterTableSettings().AppendAddChangefeeds(changefeedDesc)).GetValueSync();
+        });
+    };
+
+    auto result = addChangefeed();
+    if (result.GetStatus() == EStatus::UNSUPPORTED
+        && changefeedDesc.GetPartitioningMode() == EChangefeedPartitioningMode::KeyRange)
+    {
+        LOG_W("Key range partitioning of changefeed topics is not supported by the server, restore "
+            << fsPath.GetPath().Quote() << " without it");
+        changefeedDesc.WithPartitioningMode(EChangefeedPartitioningMode::KeyHash);
+        result = addChangefeed();
+    }
     if (result.IsSuccess()) {
         LOG_D("Created " << fsPath.GetPath().Quote());
     } else {

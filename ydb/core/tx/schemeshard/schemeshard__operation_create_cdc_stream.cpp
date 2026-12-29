@@ -71,6 +71,10 @@ bool ShouldUseKeyRangePartitioning(
     ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags)
 {
+    if (op.HasRequestedPartitioningMode()) {
+        return op.GetRequestedPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
+    }
+
     const auto& streamDesc = op.GetStreamDescription();
     if (!featureFlags.GetEnableCdcKeyRangePartitioning()
         || !(IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning") || ShouldUseKeyRangeByDefault(op, featureFlags)))
@@ -773,6 +777,11 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags)
 {
+    const bool keyRangeRequested = op.GetRequestedPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
+    if (keyRangeRequested && !featureFlags.GetEnableCdcKeyRangePartitioning()) {
+        return {std::nullopt, "Changefeed key range partitioning is not supported yet"};
+    }
+
     if (!ShouldUseKeyRangePartitioning(op, tablePartitionCount, maxShardsInPath, featureFlags)) {
         return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
@@ -799,11 +808,14 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
     if (ShouldUseKeyRangePartitioning(op, tablePartitionCount, maxShardsInPath, featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
+        const ui64 maxPartitionCount = op.HasMaxPartitionCount()
+            ? std::min<ui64>(op.GetMaxPartitionCount(), maxPartitionCountLimit)
+            : maxPartitionCountLimit;
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,
             .KeyRangeAutoPartitioning = true,
             .MinPartitionCount = totalGroupCount,
-            .MaxPartitionCount = static_cast<ui32>(std::max<ui64>(totalGroupCount, maxPartitionCountLimit)),
+            .MaxPartitionCount = static_cast<ui32>(std::max<ui64>(totalGroupCount, maxPartitionCount)),
         };
     }
 

@@ -1387,6 +1387,15 @@ private:
             return false;
         }
 
+        const auto& changefeed = item.Changefeeds.GetChangefeeds()[item.NextChangefeedIdx].GetChangefeed();
+        if (ShouldRestoreKeyRangeTopicAsHash(changefeed)) {
+            const TString warning = TStringBuilder() << "changefeed '" << changefeed.name()
+                << "' is restored without key range partitioning of its topic, because it is disabled on this cluster";
+            if (!item.Issue.Contains(warning)) {
+                item.Issue += TStringBuilder() << (item.Issue ? "\n" : "") << warning;
+            }
+        }
+
         Send(Self->SelfId(), std::move(propose));
         return true;
     }

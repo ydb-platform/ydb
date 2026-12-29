@@ -3407,6 +3407,50 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    void CheckChangefeedPartitioningModeAfterRestore(EChangefeedPartitioningMode savedMode, bool keyRangeEnabled) {
+        // given
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableCdcKeyRangePartitioning(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        TTempDir tempDir;
+        const auto& pathToBackup = tempDir.Path();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/table` (Key Uint32, Value Utf8, PRIMARY KEY (Key));");
+        const auto changefeed = TChangefeedDescription("feed", EChangefeedMode::NewAndOldImages, EChangefeedFormat::Json)
+            .WithPartitioningMode(savedMode);
+        const auto created = session.AlterTable("/Root/table", TAlterTableSettings().AppendAddChangefeeds(changefeed)).ExtractValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        CreateBackupLambda(driver, pathToBackup)();
+        ExecuteDataDefinitionQuery(session, "DROP TABLE `/Root/table`;");
+        auto& runtime = *server.GetRuntime();
+        for (ui32 nodeIndex = 0; nodeIndex < runtime.GetNodeCount(); ++nodeIndex) {
+            auto& featureFlags = runtime.GetAppData(nodeIndex).FeatureFlags;
+            featureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
+            featureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        }
+
+        // when
+        CreateRestoreLambda(driver, pathToBackup)();
+
+        // then
+        const auto restored = DescribeChangefeeds(session, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(restored.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.front().GetName(), "feed");
+        UNIT_ASSERT_VALUES_EQUAL(
+            restored.front().GetPartitioningMode() == EChangefeedPartitioningMode::KeyRange,
+            savedMode == EChangefeedPartitioningMode::KeyRange && keyRangeEnabled);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRestoreKeyRangeChangefeedAccordingToFlag, keyRangeEnabled) {
+        CheckChangefeedPartitioningModeAfterRestore(EChangefeedPartitioningMode::KeyRange, keyRangeEnabled);
+    }
+
+    Y_UNIT_TEST(ShouldRestoreHashChangefeedWhenKeyRangeIsDefault) {
+        CheckChangefeedPartitioningModeAfterRestore(EChangefeedPartitioningMode::KeyHash, true);
+    }
+
     void TestReplicationBackupRestore(const TMaybe<ESecretType>& tokenSecretType) {
         TKikimrWithGrpcAndRootSchema server;
         server.GetRuntime()->GetAppData().FeatureFlags.SetDisableOldSecretCreation(false);

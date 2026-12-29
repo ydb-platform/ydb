@@ -305,6 +305,95 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
     }
 
+    Ydb::Table::AlterTableRequest AddChangefeedRequest(Ydb::Table::ChangefeedPartitioningMode::Mode partitioningMode) {
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        changefeed.set_partitioning_mode(partitioningMode);
+        return request;
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldAcceptKeyRangeChangefeedOnlyWhenFlagEnabled, KeyRangeEnabled) {
+        // given
+        TActorSystemStub actorSystem;
+        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(KeyRangeEnabled);
+        const auto request = AddChangefeedRequest(Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_RANGE);
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(accepted, KeyRangeEnabled, error);
+        if (KeyRangeEnabled) {
+            UNIT_ASSERT(result.GetCreateCdcStream().GetRequestedPartitioningMode()
+                == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+            UNIT_ASSERT(!result.GetCreateCdcStream().HasTopicPartitions());
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(error, "key range partitioning is not supported yet");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRequestHashPartitioningOnlyWhenChangefeedSetsIt, KeyHash) {
+        // given
+        TActorSystemStub actorSystem;
+        const auto request = AddChangefeedRequest(KeyHash
+            ? Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_HASH
+            : Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED);
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT_C(accepted, error);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetCreateCdcStream().HasRequestedPartitioningMode(), KeyHash);
+        UNIT_ASSERT(result.GetCreateCdcStream().GetRequestedPartitioningMode()
+            == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+    }
+
+    Y_UNIT_TEST(ShouldRejectChangefeedWhenPartitioningModeIsUnknown) {
+        // given
+        TActorSystemStub actorSystem;
+        const auto request = AddChangefeedRequest(static_cast<Ydb::Table::ChangefeedPartitioningMode::Mode>(100));
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT(!accepted);
+        UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Invalid changefeed partitioning mode");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldDescribeChangefeedPartitioningModeOnlyWhenKeyRange, KeyRange) {
+        // given
+        NKikimrSchemeOp::TCdcStreamDescription stream;
+        stream.SetPartitioningMode(KeyRange
+            ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
+            : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+
+        // when
+        Ydb::Table::ChangefeedDescription changefeed;
+        FillChangefeedDescription(changefeed, stream);
+
+        // then
+        UNIT_ASSERT(changefeed.partitioning_mode() == (KeyRange
+            ? Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_RANGE
+            : Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED));
+    }
+
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {
         TActorSystemStub actorSystem;
         for (const bool stored : {false, true}) {

@@ -593,6 +593,14 @@ message ChangefeedCompression {
     }
 }
 
+message ChangefeedPartitioningMode {
+    enum Mode {
+        MODE_UNSPECIFIED = 0;
+        MODE_KEY_HASH = 1;
+        MODE_KEY_RANGE = 2;
+    }
+}
+
 message Changefeed {
     // Name of the feed
     string name = 1;
@@ -622,6 +630,7 @@ message Changefeed {
     bool trace_ids = 13;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 14;
+    ChangefeedPartitioningMode.Mode partitioning_mode = 15;
 }
 
 message ChangefeedDescription {
@@ -671,6 +680,7 @@ message ChangefeedDescription {
     bool trace_ids = 12;
     // Compression applied to change records. Resolved timestamp messages remain uncompressed.
     ChangefeedCompression compression = 13;
+    ChangefeedPartitioningMode.Mode partitioning_mode = 14;
 }
 
 message StoragePool {

@@ -2972,6 +2972,102 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         CheckHashPartitioningWhenKeyRangeIsDefault(changefeed);
     }
 
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForChangefeedRequestingItWhenKeyRangeIsDefault) {
+        auto changefeed = OrdinaryChangefeed();
+        changefeed.SetRequestedPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        CheckHashPartitioningWhenKeyRangeIsDefault(changefeed);
+    }
+
+    NKikimrSchemeOp::TCreateCdcStream KeyRangeChangefeed() {
+        auto op = OrdinaryChangefeed();
+        op.SetRequestedPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+        return op;
+    }
+
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenChangefeedRequestsIt) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
+    }
+
+    Y_UNIT_TEST(ShouldRejectKeyRangeChangefeedWhenFlagDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(false));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString(),
+            {{NKikimrScheme::StatusInvalidParameter, "key range partitioning is not supported yet"}});
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldRejectKeyRangeChangefeedWhenTopicExceedsPathShardLimit) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 8
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TSchemeLimits limits;
+        limits.MaxShardsInPath = 4;
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", KeyRangeChangefeed().DebugString(),
+            {{NKikimrScheme::StatusResourceExhausted, "shards count limit exceeded"}});
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(ShouldRejectKeyRangeChangefeedWhenTopicPartitioningIsSet, topicAutoPartitioning) {
+        // given
+        TFeatureFlags featureFlags;
+        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+        auto changefeed = KeyRangeChangefeed();
+        if (topicAutoPartitioning) {
+            changefeed.SetTopicAutoPartitioning(true);
+        } else {
+            changefeed.SetTopicPartitions(4);
+        }
+
+        // when
+        const auto choice = NCdc::ChoosePartitioningMode(changefeed, 4, TSchemeLimits{}.MaxShardsInPath, featureFlags);
+
+        // then
+        UNIT_ASSERT(!choice.first);
+        UNIT_ASSERT_STRING_CONTAINS(choice.second, "key range partitioning");
+    }
+
     Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {
         // given
         TTestBasicRuntime runtime;

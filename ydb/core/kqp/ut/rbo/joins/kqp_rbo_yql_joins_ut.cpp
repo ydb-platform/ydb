@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2;
-            )", "b == 2", "", R"([[[2];3u;[1800];[2000]]])"},
+            )", "b = 2", "", R"([[[2];3u;[1800];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, s.total, t2.c
@@ -390,7 +390,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2 AND s.total > 500;
-            )", "b == 2", "> 500", R"([[[2];[1800];[2000]]])"},
+            )", "b = 2", "> 500", R"([[[2];[1800];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, t2.c
@@ -400,7 +400,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2;
-            )", "b == 2", "", R"([[[2];[2000]]])"},
+            )", "b = 2", "", R"([[[2];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, s.total, t2.c
@@ -411,7 +411,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.total = 1800;
-            )", "", "== 1800", R"([[[2];[1800];[2000]]])"},
+            )", "", "= 1800", R"([[[2];[1800];[2000]]])"},
         };
 
         for (const auto& testCase : testCases) {

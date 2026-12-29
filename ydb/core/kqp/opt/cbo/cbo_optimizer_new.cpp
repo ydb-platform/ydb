@@ -1,11 +1,14 @@
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 
+#include <library/cpp/iterator/zip.h>
+
 #include <array>
 #include <utility>
 
-#include <util/string/builder.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/string/builder.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
@@ -140,18 +143,51 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
     RightArg->Print(stream, ntabs + 1);
 }
 
-bool IsPKJoin(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys) {
-    if (!stats.KeyColumns) {
+bool TBaseProviderContext::IsPKJoin(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys) {
+    const auto& key = stats.KeyColumns;
+    if (!key || key->Data.empty()) {
         return false;
     }
 
-    for (const auto& name : stats.KeyColumns->Data) {
-        if (std::find_if(joinKeys.begin(), joinKeys.end(),
-                         [&](const TJoinColumn& c) { return c.AttributeName == name; }) == joinKeys.end()) {
+    for (size_t i = 0; i < key->Data.size(); ++i) {
+        if (!AnyOf(joinKeys, [&](const TJoinColumn& column) { return key->Matches(i, column); })) {
             return false;
         }
     }
     return true;
+}
+
+// If PS(part, supp) joins S on PS.supp = S.id, a later join on
+// (PS.part, S.id) still covers the key of PS. The physical plan may use
+// either comparison after removing redundant equalities.
+TIntrusivePtr<TOptimizerStatistics::TKeyColumns> TBaseProviderContext::PreserveKey(
+    const TOptimizerStatistics& input, const TJoinKeyList& own, const TJoinKeyList& other, EJoinKind kind) {
+    const auto& key = input.KeyColumns;
+    if (!key || key->Data.empty() || kind != InnerJoin) {
+        return key;
+    }
+    // A single-column id = id join already has the only name it needs.
+    if (key->Data.size() == 1 && other.size() == 1 && key->Matches(0, other[0])) {
+        return key;
+    }
+
+    auto result = key;
+    for (const auto& [from, to] : Zip(own, other)) {
+        if (IsEqualNullsKey(from, to)) {
+            continue;
+        }
+        for (size_t i = 0; i < key->Data.size(); ++i) {
+            if (!key->Matches(i, from) || AnyOf(result->Equivalents, [&](const auto& eq) { return eq.Matches(i, to); })) {
+                continue;
+            }
+            if (result == key) {
+                result = MakeIntrusive<TOptimizerStatistics::TKeyColumns>(*key);
+            }
+            const bool otherRelation = !to.RelName.empty() && to.RelName != from.RelName;
+            result->Equivalents.push_back({i, to.RelName, to.AttributeName, otherRelation});
+        }
+    }
+    return result;
 }
 
 bool TBaseProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerNode>& left,
@@ -234,8 +270,7 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
     TCardinalityHints::TCardinalityHint* maybeHint) const {
     double newCard{};
     EStatisticsType outputType;
-    bool leftKeyColumns = false;
-    bool rightKeyColumns = false;
+    TIntrusivePtr<TOptimizerStatistics::TKeyColumns> keyColumns;
     double selectivity = 1.0;
 
     bool isAntiOrSemiJoin = (joinKind == EJoinKind::LeftSemi || joinKind == EJoinKind::LeftOnly);
@@ -264,7 +299,7 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
         }
 
         selectivity = leftStats.Selectivity * rightStats.Selectivity;
-        leftKeyColumns = true;
+        keyColumns = PreserveKey(leftStats, leftJoinKeys, rightJoinKeys, joinKind);
         if (leftStats.Type == EStatisticsType::BaseTable) {
             outputType = EStatisticsType::FilteredFactTable;
         } else {
@@ -281,7 +316,7 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
         }
 
         selectivity = leftStats.Selectivity * rightStats.Selectivity;
-        rightKeyColumns = true;
+        keyColumns = PreserveKey(rightStats, rightJoinKeys, leftJoinKeys, joinKind);
         if (rightStats.Type == EStatisticsType::BaseTable) {
             outputType = EStatisticsType::FilteredFactTable;
         } else {
@@ -331,27 +366,7 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
         cost += rightStats.Nrows;
     }
 
-    TIntrusivePtr<TOptimizerStatistics::TKeyColumns> keyColumns;
-    if (leftKeyColumns) {
-        keyColumns = leftStats.KeyColumns;
-    } else if (rightKeyColumns) {
-        keyColumns = rightStats.KeyColumns;
-    } else {
-        // FIXME: the correct thing to do is to append the keys in case of non-PK join, however this
-        // needs to be done more efficiently, otherwise it severily slows down the optimizer
-        /*
-        if (leftStats.KeyColumns && leftStats.KeyColumns->Data.size() && rightStats.KeyColumns && rightStats.KeyColumns->Data.size()) {
-            TVector<TString> cols = leftStats.KeyColumns->Data;
-            cols.insert(cols.begin(), rightStats.KeyColumns->Data.begin(), rightStats.KeyColumns->Data.end());
-            keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>(new TOptimizerStatistics::TKeyColumns(cols));
-        } else {
-            keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>();
-        }
-        */
-        keyColumns = TIntrusivePtr<TOptimizerStatistics::TKeyColumns>();
-    }
-
-    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost, keyColumns);
+    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost, std::move(keyColumns));
     result.Selectivity = selectivity;
     return result;
 }

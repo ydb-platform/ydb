@@ -572,6 +572,56 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
     }
 
+    Y_UNIT_TEST(EquivalentJoinKeyPreservesCompositeKeyEstimate) {
+        using TKey = TOptimizerStatistics::TKeyColumns;
+        const auto& provider = TBaseProviderContext::Instance();
+        const TOptimizerStatistics parts(BaseTable, 1000, 3, 24000, 0,
+            MakeIntrusive<TKey>(TVector<TString>{"part", "supp"}));
+        const TOptimizerStatistics suppliers(BaseTable, 100, 2, 1600, 0,
+            MakeIntrusive<TKey>(TVector<TString>{"id"}));
+        const TOptimizerStatistics lines(BaseTable, 5000, 3, 120000);
+        const TVector<TJoinColumn> supp{{"ps", "supp"}}, id{{"s", "id"}};
+        const TVector<TJoinColumn> lineKeys{{"l", "part"}, {"l", "supp"}};
+        auto estimate = [&](const TOptimizerStatistics& input, const TVector<TJoinColumn>& keys) {
+            return provider.ComputeJoinStats(lines, input, lineKeys, keys, EJoinAlgoType::GraceJoin, InnerJoin);
+        };
+
+        // Q9 can reuse the supplier partition, leaving only s.id in the
+        // parent join for the supplier component of the partsupp key.
+        const auto joined = provider.ComputeJoinStats(parts, suppliers, supp, id, EJoinAlgoType::GraceJoin, InnerJoin);
+        const TVector<TJoinColumn> alternate{{"ps", "part"}, {"s", "id"}};
+        UNIT_ASSERT_VALUES_EQUAL(estimate(joined, alternate).Nrows, lines.Nrows);
+        UNIT_ASSERT_VALUES_EQUAL(estimate(joined, {{"ps", "part"}, {"ps", "supp"}}).Nrows, lines.Nrows);
+        UNIT_ASSERT(estimate(joined, {{"ps", "part"}, {"other", "id"}}).Type == ManyManyJoin);
+        UNIT_ASSERT(estimate(joined, {{"s", "part"}, {"s", "id"}}).Type == ManyManyJoin);
+        UNIT_ASSERT(estimate(joined, {{"ps", "supp"}, {"s", "id"}}).Type == ManyManyJoin);
+
+        // A competing plan using the same leaf must not inherit the equality.
+        const auto outer = provider.ComputeJoinStats(parts, suppliers, supp, id, EJoinAlgoType::GraceJoin, LeftJoin);
+        UNIT_ASSERT(estimate(outer, alternate).Type == ManyManyJoin);
+        UNIT_ASSERT(estimate(parts, alternate).Type == ManyManyJoin);
+
+        auto nullSafe = id;
+        nullSafe.front().EqualNulls = true;
+        const auto nullable = provider.ComputeJoinStats(parts, suppliers, supp, nullSafe, EJoinAlgoType::GraceJoin, InnerJoin);
+        UNIT_ASSERT(estimate(nullable, alternate).Type == ManyManyJoin);
+
+        const TVector<TJoinColumn> next{{"t", "id"}};
+        const auto chain = provider.ComputeJoinStats(joined, suppliers, id, next, EJoinAlgoType::GraceJoin, InnerJoin);
+        const TVector<TJoinColumn> transitive{{"ps", "part"}, {"t", "id"}};
+        UNIT_ASSERT_VALUES_EQUAL(estimate(chain, transitive).Nrows, lines.Nrows);
+        UNIT_ASSERT(estimate(joined, transitive).Type == ManyManyJoin);
+
+        // Reverse the inputs and give S.id the same name as PS.part.
+        // S.part and PS.supp still cover only one component of the key.
+        const TOptimizerStatistics renamed(BaseTable, 100, 2, 1600, 0,
+            MakeIntrusive<TKey>(TVector<TString>{"part"}));
+        const TVector<TJoinColumn> part{{"s", "part"}};
+        const auto reversed = provider.ComputeJoinStats(renamed, parts, part, supp, EJoinAlgoType::GraceJoin, InnerJoin);
+        UNIT_ASSERT_VALUES_EQUAL(estimate(reversed, {{"s", "part"}, {"ps", "part"}}).Nrows, lines.Nrows);
+        UNIT_ASSERT(estimate(reversed, {{"s", "part"}, {"ps", "supp"}}).Type == ManyManyJoin);
+    }
+
     Y_UNIT_TEST(CompositeExchangeKeepsItsHashArity) {
         TGraph graph;
         for (auto name : {"a", "b", "c"}) {

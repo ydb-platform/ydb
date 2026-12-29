@@ -362,6 +362,11 @@ struct TBaseProviderContext: public IProviderContext {
         TCardinalityHints::TCardinalityHint* maybeBytesHint) const override;
 
     static const TBaseProviderContext& Instance();
+
+protected:
+    static bool IsPKJoin(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys);
+    static TIntrusivePtr<TOptimizerStatistics::TKeyColumns> PreserveKey(
+        const TOptimizerStatistics& input, const TJoinKeyList& own, const TJoinKeyList& other, EJoinKind kind);
 };
 
 /**

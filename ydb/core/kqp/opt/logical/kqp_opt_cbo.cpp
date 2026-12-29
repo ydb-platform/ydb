@@ -361,20 +361,6 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV2(
     return stats;
 }
 
-bool IsPKJoin(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys) {
-    if (!stats.KeyColumns || stats.KeyColumns->Data.empty()) {
-        return false;
-    }
-
-    for (const auto& name : stats.KeyColumns->Data) {
-        if (std::find_if(joinKeys.begin(), joinKeys.end(),
-                         [&](const TJoinColumn& c) { return c.AttributeName == name; }) == joinKeys.end()) {
-            return false;
-        }
-    }
-    return true;
-}
-
 const TMultiColumnStatistics* FindJoinKeyTupleStats(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys) {
     if (!stats.ColumnStatistics || joinKeys.size() < 2) {
         return nullptr;
@@ -568,8 +554,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     TCardinalityHints::TCardinalityHint* maybeHint) const {
 
     EStatisticsType outputType;
-    bool leftKeyColumns = false;
-    bool rightKeyColumns = false;
+    TIntrusivePtr<TOptimizerStatistics::TKeyColumns> keyColumns;
     double newCard{};
     double newByteSize{};
     double selectivity = 1.0;
@@ -615,7 +600,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);
 
-        leftKeyColumns = true;
+        keyColumns = PreserveKey(leftStats, leftJoinKeys, rightJoinKeys, joinKind);
         if (leftStats.Type == EStatisticsType::BaseTable) {
             outputType = EStatisticsType::FilteredFactTable;
         } else {
@@ -640,7 +625,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);
 
-        rightKeyColumns = true;
+        keyColumns = PreserveKey(rightStats, rightJoinKeys, leftJoinKeys, joinKind);
         if (rightStats.Type == EStatisticsType::BaseTable) {
             outputType = EStatisticsType::FilteredFactTable;
         } else {
@@ -664,14 +649,14 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
             selectivity = leftStats.Selectivity;
             newCard = leftStats.Nrows * selectivity;
 
-            leftKeyColumns = true;
+            keyColumns = leftStats.KeyColumns;
             newNCols = leftStats.Ncols;
             newByteSize = ComputeOneSideByteSize(newCard, leftStats);
         } else {
             selectivity = rightStats.Selectivity;
             newCard = rightStats.Nrows * selectivity;
 
-            rightKeyColumns = true;
+            keyColumns = rightStats.KeyColumns;
             newNCols = rightStats.Ncols;
             newByteSize = ComputeOneSideByteSize(newCard, rightStats);
         }
@@ -731,8 +716,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         cost += CONSTS_CROSSJOIN_MULT * std::pow(crossJoin, CONSTS_CROSSJOIN_POW);
     }
 
-    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost,
-                                       leftKeyColumns ? leftStats.KeyColumns : (rightKeyColumns ? rightStats.KeyColumns : TIntrusivePtr<TOptimizerStatistics::TKeyColumns>()));
+    auto result = TOptimizerStatistics(outputType, newCard, newNCols, newByteSize, cost, std::move(keyColumns));
 
     result.JoinDepth = std::max(leftStats.JoinDepth, rightStats.JoinDepth) + 1;
 

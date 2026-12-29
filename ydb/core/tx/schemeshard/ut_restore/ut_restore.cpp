@@ -13908,13 +13908,13 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             , Storage(archive, {{"table", "/MyRoot/Table"}}, settings)
         {}
 
-        void Start() {
-            TestImport(Runtime, 100, "/MyRoot", Storage.Request);
+        void Start(const TString& database = "/MyRoot") {
+            TestImport(Runtime, 100, database, Storage.Request);
         }
 
-        auto Finish(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
+        auto Finish(Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS, const TString& database = "/MyRoot") {
             Env.TestWaitNotification(Runtime, 100);
-            return TestGetImport(Runtime, 100, "/MyRoot", status);
+            return TestGetImport(Runtime, 100, database, status);
         }
     };
 
@@ -14336,6 +14336,55 @@ Y_UNIT_TEST_SUITE(TImportWithRebootsTests) {
             t.Finish();
             TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/New/Table"), {NLs::PathExist, NLs::IsTable});
         }
+    }
+
+    Y_UNIT_TEST(ImportRejectsReplacedDatabase) {
+        const TString database = "/MyRoot/Tenant";
+        const TString destination = database + "/Table";
+        TTableImportEnv t(destination);
+        const auto createDatabase = [&](ui64 txId) {
+            TestCreateSubDomain(t.Runtime, txId, "/MyRoot", R"(
+                Name: "Tenant"
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+            )");
+            t.Env.TestWaitNotification(t.Runtime, txId);
+            return DescribePath(t.Runtime, database).GetPathId();
+        };
+        const auto oldId = createDatabase(90);
+        UNIT_ASSERT(oldId);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(t.Runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetInternal() && tx.GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+        });
+        t.Start(database);
+        t.Runtime.WaitFor("import queued CREATE", [&] { return !create.empty(); });
+        TestDropSubDomain(t.Runtime, 101, "/MyRoot", "Tenant");
+        t.Env.TestWaitNotification(t.Runtime, 101);
+        const auto newId = createDatabase(102);
+        UNIT_ASSERT(newId);
+        UNIT_ASSERT_VALUES_UNEQUAL(newId, oldId);
+
+        const auto createTxId = create.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(t.Runtime, [createTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == createTxId;
+        });
+        create.Stop().Unblock();
+        t.Runtime.WaitFor("CREATE rejected in the replacement database", [&] { return !result.empty(); });
+        const auto& reply = result.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(reply.GetStatus(), NKikimrScheme::StatusPreconditionFailed, reply.ShortDebugString());
+        result.Stop().Unblock();
+
+        // The import belongs to the deleted database and is only visible without a database filter.
+        const auto cancelled = t.Finish(Ydb::StatusIds::CANCELLED, "");
+        UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(cancelled.GetResponse().GetEntry().GetIssues()),
+            "Import destination does not belong to the expected live database");
+        TestGetImport(t.Runtime, 100, database, Ydb::StatusIds::NOT_FOUND);
+        TestDescribeResult(DescribePath(t.Runtime, destination), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(t.Runtime, "/MyRoot/Table"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST_FLAG(ImportRejectsNewNestedDatabase, TableExists) {

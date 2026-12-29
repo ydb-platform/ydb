@@ -2156,6 +2156,13 @@ private:
 
             YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
 
+            // DELETE ON forwards only primary keys. Filter missing base rows
+            // before writing erase markers to an index under construction.
+            if (mode == "delete" && columnsSet.size() == mainKeyColumnsSet.size()
+                && indexDescription.State == TIndexDescription::EIndexState::WriteOnly) {
+                return true;
+            }
+
             for (const auto& columnName : implTable->KeyColumnNames) {
                 if (mode == "insert") {
                     // In case of INSERT we assume that row doesn't exist (otherwise, query will fail),

@@ -1,12 +1,15 @@
 #include "kqp_sink_common.h"
 
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/base/tablet_pipecache.h>
+
+#include <util/generic/scope.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -784,6 +787,79 @@ Y_UNIT_TEST_SUITE(KqpSnapshotIsolation) {
         tester.SetIsOlap(false);
         tester.SetFillTables(false);
         tester.Execute();
+    }
+
+    template <class TWrites>
+    void CheckSnapshotIndexBackfill(bool streamWrite, const TString& addIndex, TWrites writes, const TString& expected) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(streamWrite);
+        settings.FeatureFlags.SetEnableAddUniqueIndex(true);
+        settings.FeatureFlags.SetEnableOnlineAddUniqueIndex(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        const auto execute = [&](const TString& sql, const TTxControl& tx = TTxControl::NoTx()) {
+            auto result = runtime.WaitFuture(session.ExecuteQuery(sql, tx, NoRetryExecuteQuerySettings()));
+            AssertSuccessResult(result);
+            return result;
+        };
+        execute(R"(
+            CREATE TABLE TestTable (
+                K1 Uint64 NOT NULL, K2 Uint64 NOT NULL, Tag Uint64 NOT NULL,
+                PRIMARY KEY (K1, K2)
+            );
+        )");
+        execute("INSERT INTO TestTable (K1, K2, Tag) VALUES (1u, 1u, 10u), (2u, 2u, 20u);");
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+        Y_DEFER { backfill.Stop().Unblock(); };
+        auto build = client.ExecuteQuery(addIndex, TTxControl::NoTx(), NoRetryExecuteQuerySettings());
+        runtime.WaitFor("index backfill", [&] {
+            return !backfill.empty() || build.HasValue() || build.HasException();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(!backfill.empty(), build.GetValueSync().GetIssues().ToString());
+        writes(execute, client, runtime);
+        backfill.Stop().Unblock();
+        AssertSuccessResult(runtime.WaitFuture(build));
+
+        const auto rows = execute("SELECT K1, K2, Tag FROM TestTable ORDER BY K1, K2;");
+        CompareYson(expected, FormatResultSetYson(rows.GetResultSet(0)));
+        const auto index = execute(R"(
+            SELECT COALESCE(K1, 0ul), COALESCE(K2, 0ul), COALESCE(Tag, 0ul)
+            FROM `/Root/TestTable/idx/indexImplTable` ORDER BY K1, K2;
+        )");
+        CompareYson(expected, FormatResultSetYson(index.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_TWIN(SnapshotErasesDuringIndexBackfill, StreamWrite) {
+        CheckSnapshotIndexBackfill(StreamWrite, "ALTER TABLE TestTable ADD INDEX idx GLOBAL SYNC ON (Tag);",
+            [](const auto& execute, auto&, auto&) {
+                const auto snapshot = TTxControl::BeginTx(TTxSettings::SnapshotRW()).CommitTx();
+                execute("DELETE FROM TestTable WHERE K1 = 1u AND K2 = 1u;", snapshot);
+                execute("UPDATE TestTable SET Tag = 30u WHERE K1 = 2u AND K2 = 2u;", snapshot);
+            }, "[[2u;2u;30u]]");
+    }
+
+    Y_UNIT_TEST_QUAD(SnapshotDeleteOnDuringIndexBackfill, StreamWrite, Unique) {
+        const auto addIndex = Unique
+            ? "ALTER TABLE TestTable ADD INDEX idx GLOBAL UNIQUE ON (K2) COVER (Tag);"
+            : "ALTER TABLE TestTable ADD INDEX idx GLOBAL SYNC ON (K2) COVER (Tag);";
+        CheckSnapshotIndexBackfill(StreamWrite, addIndex,
+            [](const auto& execute, TQueryClient& client, TTestActorRuntime& runtime) {
+                const auto snapshot = execute("SELECT K1 FROM TestTable WHERE K1 = 3u AND K2 = 3u;",
+                    TTxControl::BeginTx(TTxSettings::SnapshotRW()));
+                UNIT_ASSERT_VALUES_EQUAL(snapshot.GetResultSet(0).RowsCount(), 0u);
+                auto tx = snapshot.GetTransaction();
+                UNIT_ASSERT(tx);
+
+                // Only the first key exists in the snapshot. The concurrent insert must survive.
+                AssertSuccessResult(runtime.WaitFuture(client.ExecuteQuery(
+                    "INSERT INTO TestTable (K1, K2, Tag) VALUES (3u, 3u, 30u);",
+                    TTxControl::NoTx(), NoRetryExecuteQuerySettings())));
+                execute("DELETE FROM TestTable ON (K1, K2) VALUES (1u, 1u), (3u, 3u);",
+                    TTxControl::Tx(*tx).CommitTx());
+            }, "[[2u;2u;20u];[3u;3u;30u]]");
     }
 
     class TUpdateOrDeleteOnSnapshotCheck : public TTableDataModificationTester {

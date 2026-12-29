@@ -717,7 +717,8 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
-    ui64 TargetDescriberCursor[2] = {};
+    ui64 TopicLagCursor = 0;
+    ui64 DetailedStatsCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -862,11 +863,15 @@ const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
 }
 
 ui64 TReplication::GetTargetDescriberCursor(bool includeStats) const {
-    return Impl->TargetDescriberCursor[includeStats];
+    return includeStats ? Impl->DetailedStatsCursor : Impl->TopicLagCursor;
 }
 
 void TReplication::SetTargetDescriberCursor(bool includeStats, ui64 value) {
-    Impl->TargetDescriberCursor[includeStats] = value;
+    if (includeStats) {
+        Impl->DetailedStatsCursor = value;
+    } else {
+        Impl->TopicLagCursor = value;
+    }
 }
 
 ui64 TReplication::GetCredentialsRevision() const {

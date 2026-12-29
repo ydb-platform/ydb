@@ -8,6 +8,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -15,6 +16,7 @@
 
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/udf/udf_types.h>
 
 #include <util/datetime/base.h>
@@ -426,6 +428,17 @@ class TImportDataRPC: public TRpcRequestActor<TImportDataRPC, TEvImportDataReque
             return Reply(StatusIds::TIMEOUT, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         case NKikimrTxDataShard::TError::WRONG_SHARD_STATE:
             return Reply(StatusIds::OVERLOADED, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
+        case NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED:
+            if (record.IssuesSize()) {
+                return Reply(StatusIds::UNAVAILABLE, record.GetIssues());
+            }
+            if (record.GetStatus() == NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                auto operation = MakeOperation(StatusIds::UNAVAILABLE);
+                NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(false, true), operation.mutable_issues());
+                return Reply(operation);
+            }
+            [[fallthrough]];
         default:
             return Reply(StatusIds::INTERNAL_ERROR, TIssuesIds::DEFAULT_ERROR, record.GetErrorDescription());
         };

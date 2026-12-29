@@ -104,10 +104,10 @@ size_t SerializeTo(TWriterSettings::TMessage& item, ::NKikimrClient::TPersQueueP
         m->set_key(MESSAGE_ATTRIBUTE_DEDUPLICATION_ID);
         m->set_value(*item.MessageDeduplicationId);
     }
-    if (item.Delay != TDuration::Zero()) {
+    if (item.Delay) {
         auto* m = proto.AddMessageMeta();
         m->set_key(MESSAGE_ATTRIBUTE_DELAY_SECONDS);
-        m->set_value(ToString(item.Delay.Seconds()));
+        m->set_value(ToString(item.Delay->Seconds()));
     }
     for (auto&& [key, value] : item.Attributes) {
         totalSize += key.size() + value.size();

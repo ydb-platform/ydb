@@ -38,7 +38,7 @@ public:
     }
 
     template <class T>
-    T GetArithmetic(const TString& token) const {
+    static T ParseArithmetic(const TString& token, EPrimitiveType primitive) {
         size_t cnt;
         try {
             auto value = StringToArithmetic<T>(token, cnt);
@@ -47,8 +47,70 @@ public:
             }
             return static_cast<T>(value);
         } catch (std::exception& e) {
-            throw TCsvParseException() << "Expected " << Parser.GetPrimitive() << " value, received: \"" << token << "\".";
+            throw TCsvParseException() << "Expected " << primitive << " value, received: \"" << token << "\".";
         }
+    }
+
+    // The batch already carries the column types. Write simple values into
+    // the destination cell without building a separate typed TValue per field.
+    static bool TryWriteCell(Ydb::Value& cell, const Ydb::Type& type, TStringBuf token,
+                             const std::optional<TString>& nullValue) {
+        const auto& item = type.has_optional_type() ? type.optional_type().item() : type;
+        if (!item.has_type_id()) {
+            return false;
+        }
+        if (type.has_optional_type() && nullValue && token == *nullValue) {
+            cell.set_null_flag_value(google::protobuf::NULL_VALUE);
+            return true;
+        }
+
+        const auto primitive = static_cast<EPrimitiveType>(item.type_id());
+        switch (primitive) {
+        case EPrimitiveType::String:
+            cell.set_bytes_value(token.empty() ? "" : token.data(), token.size());
+            break;
+        case EPrimitiveType::Utf8:
+            cell.set_text_value(token.empty() ? "" : token.data(), token.size());
+            break;
+        case EPrimitiveType::Int8:
+            cell.set_int32_value(ParseArithmetic<i8>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Int16:
+            cell.set_int32_value(ParseArithmetic<i16>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Int32:
+            cell.set_int32_value(ParseArithmetic<i32>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Int64:
+            cell.set_int64_value(ParseArithmetic<i64>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Uint8:
+            cell.set_uint32_value(ParseArithmetic<ui8>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Uint16:
+            cell.set_uint32_value(ParseArithmetic<ui16>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Uint32:
+            cell.set_uint32_value(ParseArithmetic<ui32>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Uint64:
+            cell.set_uint64_value(ParseArithmetic<ui64>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Float:
+            cell.set_float_value(ParseArithmetic<float>(TString(token), primitive));
+            break;
+        case EPrimitiveType::Double:
+            cell.set_double_value(ParseArithmetic<double>(TString(token), primitive));
+            break;
+        default:
+            return false;
+        }
+        return true;
+    }
+
+    template <class T>
+    T GetArithmetic(const TString& token) const {
+        return ParseArithmetic<T>(token, Parser.GetPrimitive());
     }
 
     void BuildPrimitive(const TString& token) {
@@ -392,7 +454,7 @@ public:
 
 private:
     TTypeParser& Parser;
-    const std::optional<TString> NullValue = "";
+    const std::optional<TString>& NullValue;
     TValueBuilder Builder;
 };
 
@@ -540,10 +602,11 @@ TValue TCsvParser::BuildList(const std::vector<TString>& lines, const TString& f
     auto* listItems = listProtoValue.mutable_items();
     listItems->Reserve(lines.size());
 
+    TParseMetadata meta{row, filename};
     for (const auto& line : lines) {
-        ProcessCsvLine(line, listItems, columnTypeParsers, row, filename);
-        if (row.has_value()) {
-            ++row.value();
+        ProcessCsvLine(line, listItems, columnTypeParsers, meta);
+        if (meta.Line) {
+            ++*meta.Line;
         }
     }
 
@@ -570,10 +633,11 @@ TValue TCsvParser::BuildListOnArena(
     auto* listItems = listProtoValue->mutable_items();
     listItems->Reserve(lines.size());
 
+    TParseMetadata meta{row, filename};
     for (const auto& line : lines) {
-        ProcessCsvLine(line, listItems, columnTypeParsers, row, filename);
-        if (row.has_value()) {
-            ++row.value();
+        ProcessCsvLine(line, listItems, columnTypeParsers, meta);
+        if (meta.Line) {
+            ++*meta.Line;
         }
     }
 
@@ -586,18 +650,15 @@ void TCsvParser::ProcessCsvLine(
     const TString& line,
     google::protobuf::RepeatedPtrField<Ydb::Value>* listItems,
     const std::vector<std::unique_ptr<TTypeParser>>& columnTypeParsers,
-    std::optional<ui64> currentRow,
-    const TString& filename
+    const TParseMetadata& meta
 ) const {
     NCsvFormat::CsvSplitter splitter(line, Delimeter);
     auto* structItems = listItems->Add()->mutable_items();
     structItems->Reserve(ResultColumnCount);
 
-    const TParseMetadata meta {currentRow, filename};
-
     auto headerIt = Header.cbegin();
     auto skipIt = SkipBitMap.begin();
-    auto typeParserIt = columnTypeParsers.begin();
+    size_t column = 0;
 
     do {
         if (headerIt == Header.cend()) { // SkipBitMap has same size as Header
@@ -605,10 +666,18 @@ void TCsvParser::ProcessCsvLine(
         }
         TStringBuf nextField = Consume(splitter, meta, *headerIt);
         if (!*skipIt) {
-            TValue builtValue = FieldToValue(*typeParserIt->get(), nextField, NullValue, meta, *headerIt);
-            *structItems->Add() = std::move(builtValue.GetProto());
-
-            ++typeParserIt;
+            auto& cell = *structItems->Add();
+            const auto& type = ResultLineTypesSorted[column]->GetProto();
+            try {
+                if (!TCsvToYdbConverter::TryWriteCell(cell, type, nextField, NullValue)) {
+                    TCsvToYdbConverter converter(*columnTypeParsers[column], NullValue);
+                    TValue builtValue = converter.Convert(nextField);
+                    cell = std::move(builtValue.GetProto());
+                }
+            } catch (const std::exception& e) {
+                throw FormatError(e, meta, *headerIt);
+            }
+            ++column;
         }
         ++headerIt;
         ++skipIt;

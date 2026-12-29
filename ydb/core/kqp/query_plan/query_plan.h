@@ -2,8 +2,11 @@
 
 #include <library/cpp/json/json_value.h>
 
+#include <util/generic/strbuf.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
+
+#include <functional>
 
 namespace NKqpProto {
 class TKqpStatsQuery;
@@ -15,6 +18,9 @@ class TDqExecutionStats;
 
 namespace NKikimr::NKqp {
 
+using TColumnNameResolver = std::function<TStringBuf(ui32 columnId)>;
+using TColumnResolverFactory = std::function<TColumnNameResolver(ui32 stageId)>;
+
 TString SerializeTxPlans(const TVector<const TString>& txPlans, const TString commonPlanInfo = "",
     const TString& queryStats = "", const NJson::TJsonValue& optimizerStats = {});
 
@@ -22,7 +28,8 @@ TString SerializeTxPlans(const TVector<const TString>& txPlans, const TString co
  * Fill stages in given txPlan with ExecutionStats fields. Each plan stage stores StageGuid which is
  * used to find corresponding TKqpStatsExecution object.
  */
-TString AddExecStatsToTxPlan(const TString& txPlan, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled);
+TString AddExecStatsToTxPlan(const TString& txPlan, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled,
+                             const TColumnResolverFactory& makeColumnResolver = {});
 
 // Select the serializer from the actual transaction plan format, which may
 // differ from the configured optimizer after fallback. Callers supply plans

@@ -151,11 +151,29 @@ message TActorSystemConfig {
     // Maximum idle coroutine allocation bytes per actor-system worker. Zero disables caching.
     optional uint64 AsyncFrameCacheSizeBytes = 26 [default = 4194304];
 
+    message TInMemoryMetricPool {
+        optional string Name = 1;
+        repeated string Prefix = 2;
+        optional uint64 MemoryBytes = 3;
+        optional uint32 ChunkSizeBytes = 4 [default = 4096];
+        optional uint32 MaxLines = 5;
+        // A private tmpfs file prefix. The node appends its ID to the path.
+        // Leave empty for a volatile heap-backed pool.
+        optional string SharedMemoryPath = 6;
+    }
+    repeated TInMemoryMetricPool InMemoryMetricPool = 27;
+    optional uint64 DefaultMetricPoolBytes = 28 [default = 8388608];
+
     optional bool MonitorStuckActors = 15;
     optional EActorSystemProfile ActorSystemProfile = 16;
 
     optional uint32 MinLocalQueueSize = 20;
     optional uint32 MaxLocalQueueSize = 21;
+
+    // Do not count the time threads spend spinning in active wait for events (see SpinThreshold) as pool usage.
+    // Affects the usage published to whiteboard and everything derived from it: metrics reported to Hive,
+    // health check, viewer, .sys/nodes, KQP resource manager.
+    optional bool ExcludeSpinFromPoolUsage = 29 [default = true];
 }
 
 message TStaticNameserviceConfig {
@@ -1143,9 +1161,8 @@ message TSqsConfig {
 
     optional THttpServerConfig HttpServerConfig = 4;
 
-    // Turn on queue leaders option
-    optional bool EnableQueueMaster = 6 [default = true]; // TODO: remove
-    optional bool EnableQueueLeader = 68 [default = true];
+    optional bool EnableQueueMaster = 6 [default = true]; // not used, TODO: remove from config
+    optional bool EnableQueueLeader = 68 [default = true]; // not used, TODO: remove from config
 
     // Time to live for queue attributes cache
     optional uint64 QueueAttributesCacheTimeMs = 8 [default = 60000];
@@ -1175,12 +1192,11 @@ message TSqsConfig {
     repeated string MeteringCloudNetCidr = 53;
     repeated string MeteringYandexNetCidr = 54;
 
-    // TODO: remove both
-    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000];
-    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000];
+    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000]; // TODO: remove
+    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000]; // not used, TODO: remove from config
 
     optional uint32 LeadersDescriberUpdateTimeMs = 69 [default = 10000];
-    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000];
+    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000]; // not used, TODO: remove from config
 
     optional uint64 MinMessageRetentionPeriodMs = 19 [default = 60000];
 
@@ -1330,7 +1346,7 @@ message TSqsConfig {
 
     optional TYcSearchEventsConfig YcSearchEventsConfig = 66;
     optional TYdbAuthConfig AuthConfig = 67;
-    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500];
+    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500]; // not used, TODO: remove from config
     optional TCloudEventsConfig CloudEventsConfig = 73;
 }
 
@@ -3095,6 +3111,7 @@ message THiveConfig {
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
     optional uint64 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
+    optional uint32 ReassignRecoveryInflight = 105 [default = 100, (ParamDescription) = "Maximum number of tablets whose pending storage group assignments or storage blocks Hive resumes concurrently after restart. Zero is treated as one."];
 }
 
 message THealthCheckConfig {
@@ -3213,7 +3230,7 @@ message TColumnShardConfig {
     optional uint32 ProxyMaxRetriesPerShard = 60 [default = 10];
 
     oneof DefaultCompaction {
-        string DefaultCompactionPreset = 61 [default = "tiling++"];
+        string DefaultCompactionPreset = 61 [default = "tiling-s"];
         NKikimrSchemeOp.TCompactionPlannerConstructorContainer DefaultCompactionConstructor = 62;
     }
 

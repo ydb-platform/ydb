@@ -3,6 +3,7 @@
 #include "sql_checksum.h"
 #include "sql_ddl_backup.h"
 #include "sql_ddl_identity.h"
+#include "sql_ddl_module.h"
 #include "sql_ddl_resource_pool.h"
 #include "sql_ddl_session.h"
 #include "sql_ddl_streaming_query.h"
@@ -1850,6 +1851,22 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             AddStatementToBlocks(blocks, node);
             break;
         }
+        case TRule_sql_stmt_core::kAltSqlStmtCore75: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core75().GetRule_create_module_stmt1());
+            if (!node) {
+                return false;
+            }
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
+        case TRule_sql_stmt_core::kAltSqlStmtCore76: {
+            auto node = TModuleTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core76().GetRule_drop_module_stmt1());
+            if (!node) {
+                return false;
+            }
+            AddStatementToBlocks(blocks, node);
+            break;
+        }
         case TRule_sql_stmt_core::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -2885,6 +2902,27 @@ THashMap<TString, TPragmaDescr>::value_type TableElemExt(TPragmaDescr pragma) {
     PAIRED_TABLE_ELEM_WITH_LIMIT(name, param, isYqlSelectCompatible, isAllowedForProject, 0)
 // clang-format on
 
+auto MakeFixPragma(const TString& name) {
+    return TableElemExt({
+        .CanonicalName = name,
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
+        .Cb = [name](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() != 1 || pragmaValueDefault || !values[0].GetLiteral(mode, ctx) || (mode != "legacy" && mode != "fail" && mode != "new")) {
+                query.Error() << "Expected `legacy|fail|new' argument for: " << pragma;
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "flags",
+                               TVector<TDeferredAtom>{TDeferredAtom(ctx.Pos(), "Impl_" + name), values[0]},
+                               /*valueDefault=*/false);
+        },
+    });
+}
+
 THashMap<TString, TPragmaDescr> PragmaDescrs{
     TableElemExt({
         .CanonicalName = "DynamicLibrary",
@@ -3027,24 +3065,8 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "AddFolderByUrl", values, /*valueDefault=*/false);
         },
     }),
-    TableElemExt({
-        .CanonicalName = "EmptyStructDistinctFix",
-        .IsYqlSelectCompatible = true,
-        .IsAllowedForProject = false,
-        .MinValues = 1,
-        .MaxValues = 1,
-        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
-            auto& ctx = query.Context();
-            TString mode;
-            if (values.size() != 1 || pragmaValueDefault || !values[0].GetLiteral(mode, ctx) || (mode != "legacy" && mode != "fail" && mode != "new")) {
-                query.Error() << "Expected `legacy|fail|new' argument for: " << pragma;
-                return {};
-            }
-            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "flags",
-                               TVector<TDeferredAtom>{TDeferredAtom(ctx.Pos(), TString("EmptyStructDistinctFix")), values[0]},
-                               /*valueDefault=*/false);
-        },
-    }),
+    MakeFixPragma("EmptyStructDistinctFix"),
+    MakeFixPragma("StructMergeFix"),
     TableElemExt({
         .CanonicalName = "UdfBridge",
         .IsYqlSelectCompatible = true,

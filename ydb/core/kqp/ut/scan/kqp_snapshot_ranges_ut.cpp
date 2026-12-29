@@ -431,19 +431,19 @@ Y_UNIT_TEST_SUITE(KqpSnapshotRanges) {
         TDispatchOptions bootstrapOptions;
         bootstrapOptions.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
         runtime.DispatchEvents(bootstrapOptions);
-        runtime.Send(new IEventHandle(manager, sender, new TEvKqpSnapshot::TEvCreateSnapshotRequest(tables, 1)));
+        runtime.Send(IEventHandle::Create(manager, sender, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotRequest>(tables, 1)));
         auto response = runtime.GrabEdgeEventRethrow<TEvKqpSnapshot::TEvCreateSnapshotResponse>(sender);
         UNIT_ASSERT_EQUAL_C(response->Get()->Status, NKikimrIssues::TStatusIds::SUCCESS, NKikimrIssues::TStatusIds::EStatusCode_Name(response->Get()->Status));
         UNIT_ASSERT_VALUES_EQUAL(proposals, 1);
 
         // Trigger refresh directly to avoid depending on wall-clock timing.
-        runtime.Send(new IEventHandle(manager, sender, new TEvents::TEvWakeup()));
+        runtime.Send(IEventHandle::Create(manager, sender, NActors::NewEvent<TEvents::TEvWakeup>()));
         TDispatchOptions refreshOptions;
         refreshOptions.CustomFinalCondition = [&] { return refreshes != 0; };
         runtime.DispatchEvents(refreshOptions);
         UNIT_ASSERT_VALUES_EQUAL(refreshes, 1);
 
-        runtime.Send(new IEventHandle(manager, sender, new TEvKqpSnapshot::TEvDiscardSnapshot()));
+        runtime.Send(IEventHandle::Create(manager, sender, NActors::NewEvent<TEvKqpSnapshot::TEvDiscardSnapshot>()));
         TDispatchOptions discardOptions;
         discardOptions.CustomFinalCondition = [&] { return discards != 0; };
         runtime.DispatchEvents(discardOptions);

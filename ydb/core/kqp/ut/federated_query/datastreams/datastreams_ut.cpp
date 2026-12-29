@@ -4,6 +4,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
+#include <ydb/core/kqp/script_executions/run_script_actor/kqp_run_script_actor.h>
 #include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -623,7 +624,32 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         UNIT_ASSERT_VALUES_EQUAL(GetUncommittedUploadsCount(writeBucket), 0);
     }
 
-    Y_UNIT_TEST_F(RestoreScriptPhysicalGraphOnRetryWithCheckpoints, TStreamingTestFixture) {
+    Y_UNIT_TEST(SavedGraphWithPgKeyBound) {
+        NKikimrKqp::TQueryPhysicalGraph graph;
+        auto* stage = graph.MutablePreparedQuery()->MutablePhysicalQuery()->AddTransactions()->AddStages();
+        auto* tableRange = stage->AddTableOps()->MutableReadRange()->MutableKeyRange();
+        auto* sourceRange = stage->AddSources()->MutableReadRangesSource()->MutableKeyRange();
+        auto* sysViewRange = stage->AddSources()->MutableSysViewSource()->MutableKeyRange();
+
+        for (auto* range : { tableRange, sourceRange, sysViewRange }) {
+            auto* lower = range->MutableFrom()->AddValues()->MutableLiteralValue();
+            auto* upper = range->MutableTo()->AddValues()->MutableLiteralValue();
+            lower->mutable_type()->set_type_id(Ydb::Type::INT32);
+            upper->mutable_type()->set_type_id(Ydb::Type::INT32);
+            UNIT_ASSERT(CanRunSavedGraphWithoutPg(graph));
+
+            lower->mutable_type()->mutable_pg_type()->set_oid(23);
+            UNIT_ASSERT(!CanRunSavedGraphWithoutPg(graph));
+
+            lower->mutable_type()->set_type_id(Ydb::Type::INT32);
+            upper->mutable_type()->mutable_pg_type()->set_oid(23);
+            UNIT_ASSERT(!CanRunSavedGraphWithoutPg(graph));
+
+            upper->mutable_type()->set_type_id(Ydb::Type::INT32);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN_F(RestoreScriptPhysicalGraphOnRetryWithCheckpoints, UsesPg, TStreamingTestFixture) {
         SetupAppConfig().MutableFeatureFlags()->SetDisablePgCompatibility(false);
         const auto pqGateway = SetupMockPqGateway();
 
@@ -637,7 +663,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
 
         auto& runtime = GetRuntime();
         const TString checkpointId = CreateGuidAsString();
-        const auto& [executionId, operationId] = ExecScriptNative(fmt::format(R"(
+        const auto& [executionId, operationId] = ExecScriptNative(
+            fmt::format(R"(
                 $input = SELECT key, value FROM `{source}`.`{input_topic}` WITH (
                     STREAMING = "TRUE",
                     FORMAT = "json_each_row",
@@ -647,9 +674,11 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                     )
                 );
                 INSERT INTO `{source}`.`{output_topic}`
-                    SELECT key || value FROM $input;)", "source"_a = sourceName, "input_topic"_a = inputTopicName,
-                                                                      "output_topic"_a = outputTopicName),
-            { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST }), .CheckpointId = checkpointId });
+                    SELECT key || value FROM $input WHERE {predicate};)", "source"_a = sourceName, "input_topic"_a = inputTopicName,
+                "output_topic"_a = outputTopicName,
+                "predicate"_a = UsesPg ? "(FromPg(Pg::abs(ToPg(CAST(Length(value) AS Int32)))) ?? 0) > 0" : "Length(value) > 0"),
+            { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST, Ydb::StatusIds::UNSUPPORTED }),
+                .CheckpointId = checkpointId });
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
         ExecQuery("GRANT ALL ON `/Root/.metadata` TO `" BUILTIN_ACL_ROOT "`");
@@ -669,22 +698,39 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         const auto edge = runtime.AllocateEdgeActor();
         runtime.Register(CreateSaveScriptExecutionPhysicalGraphActor(
             edge, TEST_DATABASE, TString{ executionId }, std::move(graph), 1, runtime.GetAppData().QueryServiceConfig));
-        const auto saved = runtime.GrabEdgeEvent<TEvSaveScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
+        const auto saved = runtime.template GrabEdgeEvent<TEvSaveScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
         UNIT_ASSERT(saved);
         UNIT_ASSERT_VALUES_EQUAL_C(saved->Get()->Status, Ydb::StatusIds::SUCCESS, saved->Get()->Issues.ToString());
         UNIT_ASSERT(!LoadPhysicalGraph(executionId).HasCompiledWithPgCompatibilityDisabled());
 
+        const auto restored = GetCounters()->GetSubgroup("subsystem", "checkpoint_coordinator")->GetCounter("RestoredFromSavedCheckpoint", true);
+        const auto initialRestores = restored->Val();
         NKikimrConfig::TFeatureFlags flags = runtime.GetAppData().FeatureFlags;
         flags.SetDisablePgCompatibility(true);
         runtime.GetAppData().UpdateRuntimeFlags(flags);
         readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
 
-        WaitScriptExecution(operationId, EExecStatus::Failed, true);
+        if constexpr (UsesPg) {
+            WaitFor(TEST_OPERATION_TIMEOUT, "PG graph rejected during retry", [&](TString& error) {
+                const auto operation = GetScriptExecutionOperation(operationId);
+                UNIT_ASSERT(!operation.Ready());
+                error = operation.Status().GetIssues().ToOneLineString();
+                return error.Contains("failed with code UNSUPPORTED") &&
+                       error.Contains("PostgreSQL compatibility is disabled for the saved plan");
+            });
+            UNIT_ASSERT_VALUES_EQUAL(restored->Val(), initialRestores);
+            flags.SetDisablePgCompatibility(false);
+            runtime.GetAppData().UpdateRuntimeFlags(flags);
+        } else {
+            WaitScriptExecution(operationId, EExecStatus::Failed, true);
+        }
+
         WaitCheckpointUpdate(checkpointId);
 
         pqGateway->WaitReadSession(inputTopicName)->AddDataReceivedEvent(4, R"({"key": "key4", "value": "value4"})");
         writeSession = pqGateway->WaitWriteSession(outputTopicName);
         writeSession->ExpectMessage("key4value4");
+        UNIT_ASSERT_GT(restored->Val(), initialRestores);
 
         CancelScriptExecution(operationId);
     }

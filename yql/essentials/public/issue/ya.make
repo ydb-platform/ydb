@@ -11,6 +11,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/protobuf
     library/cpp/colorizer
     library/cpp/resource
     library/cpp/containers/cow_string

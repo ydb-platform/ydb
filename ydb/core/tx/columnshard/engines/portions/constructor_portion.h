@@ -162,7 +162,7 @@ public:
 
     TCompactedPortionInfoConstructor(const TCompactedPortionInfo& portion, const bool withMetadata)
         : TBase(portion, withMetadata)
-        , AppearanceSnapshot(portion.GetAppeared())
+        , AppearanceSnapshot(portion.GetAppearanceSnapshotVerified())
     {
         RemoveSnapshot = portion.GetRemoveSnapshotOptional();
     }

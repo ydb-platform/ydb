@@ -72,6 +72,7 @@ namespace NKikimr {
         using THullSegLoadedLogoBlob = THullSegLoaded<TLogoBlobsSst>;
 
         TIntrusivePtr<TVDiskConfig> Config;
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         // generation independent self VDiskId (it is required for Yard init only)
         const TVDiskID SelfVDiskId;
         const TActorId SkeletonId;
@@ -606,6 +607,7 @@ namespace NKikimr {
                 Y_VERIFY_S(LocRecCtx->VCtx && LocRecCtx->VCtx->Top, LocRecCtx->VCtx->VDiskLogPrefix);
                 auto hullCtx = MakeIntrusive<THullCtx>(
                         LocRecCtx->VCtx,
+                        GroupInfo,
                         Config,
                         ui32(LocRecCtx->PDiskCtx->Dsk->ChunkSize),
                         ui32(LocRecCtx->PDiskCtx->Dsk->PrefetchSizeBytes),
@@ -624,6 +626,12 @@ namespace NKikimr {
                             && Config->FreshCompaction && !Config->BaseInfo.ReadOnly,
                         LocRecCtx->PDiskCtx->Dsk->AppendBlockSize,
                         AppData(ctx)->FeatureFlags.GetEnableCollectByCompleteDeletionBlock());
+
+                // Donors and read-only disks cannot fetch a missing Keep. Leave soft
+                // barriers suspended for as long as they serve in either mode.
+                hullCtx->WaitForMetadataOnStartup = (Config->BaseInfo.DonorMode || Config->BaseInfo.ReadOnly
+                        || (Config->RunSyncer && Config->RunRepl))
+                    && LocRecCtx->VCtx->Top->IsMirror3dc3x3();
 
                 // create THullDbRecovery, which creates THullDs
                 LocRecCtx->HullDbRecovery = std::make_shared<THullDbRecovery>(hullCtx);
@@ -703,7 +711,7 @@ namespace NKikimr {
         }
 
         void SendYardInit(const TActorContext &ctx, TDuration yardInitDelay) {
-            auto handle = IEventHandle::CreateUnique(Config->BaseInfo.PDiskActorID, SelfId(),
+            auto handle = IEventHandle::MakeUnique(Config->BaseInfo.PDiskActorID, SelfId(),
                 NActors::NewEvent<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
                     Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
                     Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits),
@@ -823,6 +831,7 @@ namespace NKikimr {
 
         TDatabaseLocalRecovery(
                 const TIntrusivePtr<TVDiskContext> &vctx,
+                const TIntrusivePtr<TBlobStorageGroupInfo>& groupInfo,
                 const TIntrusivePtr<TVDiskConfig> &config,
                 const TVDiskID &selfVDiskId,
                 const TActorId &skeletonId,
@@ -830,6 +839,7 @@ namespace NKikimr {
                 std::shared_ptr<TRopeArena> arena)
             : TActorBootstrapped<TDatabaseLocalRecovery>()
             , Config(config)
+            , GroupInfo(groupInfo)
             , SelfVDiskId(selfVDiskId)
             , SkeletonId(skeletonId)
             , SkeletonFrontId(skeletonFrontId)
@@ -842,12 +852,13 @@ namespace NKikimr {
 
     IActor* CreateDatabaseLocalRecoveryActor(
             const TIntrusivePtr<TVDiskContext> &vctx,
+            const TIntrusivePtr<TBlobStorageGroupInfo>& groupInfo,
             const TIntrusivePtr<TVDiskConfig> &config,
             const TVDiskID &selfVDiskId,
             const TActorId &skeletonId,
             const TActorId skeletonFrontId,
             std::shared_ptr<TRopeArena> arena) {
-        return new TDatabaseLocalRecovery(vctx, config, selfVDiskId, skeletonId, skeletonFrontId, std::move(arena));
+        return new TDatabaseLocalRecovery(vctx, groupInfo, config, selfVDiskId, skeletonId, skeletonFrontId, std::move(arena));
     }
 
 } // NKikimr

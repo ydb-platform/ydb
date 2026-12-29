@@ -555,8 +555,9 @@ public:
     void CopyTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId srcSchemeShardLocalPathId,
         const TSchemeShardLocalPathId dstSchemeShardLocalPathId);
 
-    void TruncateTablePropose(const TSchemeShardLocalPathId schemeShardLocalPathId);
-    void TruncateTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId);
+    void TruncateTableOnExecute(NTable::TDatabase& db, const NOlap::TSnapshot& version, TSchemeShardLocalPathId schemeShardLocalPathId);
+    void TruncateTableOnComplete(
+        TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& version, const TTabletCountersHandle& counters);
 
     void AddTableInfo(const NKikimr::NColumnShard::TUnifiedPathId unifiedPathId, TTableInfo&& tableInfo);
 

@@ -8,7 +8,6 @@ test_interactive() {
     docker run \
         --interactive \
         --pull never \
-        --platform linux/amd64 \
         --no-healthcheck \
         --hostname localhost \
         --name "$container" \

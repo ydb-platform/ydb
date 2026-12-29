@@ -282,7 +282,7 @@ void TYqlJobBase::Init() {
 
 void TYqlJobBase::Finish() {
     if (JobStats) {
-        JobStats->SetStat(Job_ThreadsCount, GetRunnigThreadsCount());
+        JobStats->SetStat(Job_ThreadsCount, GetRunningThreadsCount());
     }
 }
 

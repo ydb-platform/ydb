@@ -1374,6 +1374,8 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
 
     const bool exhausted = subDomainInfo->GetStorageSpaceExhausted();
     const bool separate = subDomainInfo->GetSeparateStorageSpaceErrors();
+    // Enable separate reporting on the controller only after DataShard, ColumnShard,
+    // Topics and the gRPC proxy all enforce StorageSpaceExhausted independently.
     if (subDomainInfo->GetDiskQuotaExceeded() || (exhausted && !separate)) {
         entry->MutableDomainState()->SetDiskQuotaExceeded(true);
     }

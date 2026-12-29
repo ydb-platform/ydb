@@ -16,12 +16,14 @@
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/library/actors/core/executor_pool_base.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
 #include <util/system/mutex.h>
 
@@ -389,7 +391,7 @@ public:
     }
 
     void PokeDropStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
     }
 
     // Source stream creates wait for permission while the limit is zero; Poke re-runs the queue.
@@ -398,7 +400,7 @@ public:
     }
 
     void PokeCreateStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
     }
 
     // Another replication into /Root/dst, without schema sync.
@@ -411,8 +413,8 @@ public:
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseSchemaResultsTag)));
+            Destination.GetRuntime().Send(IEventHandle::New(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseSchemaResultsTag)));
         }
     }
 
@@ -429,8 +431,8 @@ public:
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
+            Destination.GetRuntime().Send(IEventHandle::New(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseTag)));
         }
     }
 
@@ -449,8 +451,8 @@ public:
         }
         AllocateHeld->store(hold);
         if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
+            runtime.Send(IEventHandle::New(TxProxyGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TTxProxyGate::ReleaseTag)));
         }
     }
 
@@ -604,7 +606,7 @@ private:
     ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
+        runtime.Send(IEventHandle::New(MakeStateStorageProxyID(), edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }
@@ -622,6 +624,73 @@ public:
     std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
     TActorId TxProxyGate;
+};
+
+
+class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
+public:
+    explicit TRegisterGateInstaller(THolder<IActor> installer)
+        : Installer(std::move(installer))
+    {}
+
+    void DoRun(IActor* controller) noexcept {
+        const std::unique_ptr<TRegisterGateInstaller> self(this);
+        if (controller) {
+            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
+        }
+    }
+
+private:
+    THolder<IActor> Installer;
+};
+
+// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
+inline TActorId InstallControllerGate(TSchemaSyncEnv& env, std::function<IActor*(THolder<IActor>)> makeGate) {
+    auto& runtime = env.Destination.GetRuntime();
+    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
+    const TActorId installed = runtime.AllocateEdgeActor();
+    THolder<IActor> installer(new TFunctorActor([controller, makeGate] {
+        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
+        THolder<IActor> gate(makeGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
+        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
+        mailbox.AttachActor(controller.LocalId(), gate.Release());
+    }, installed));
+    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
+    request->Item = new TRegisterGateInstaller(std::move(installer));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
+    return controller;
+}
+
+
+// Drops schema round results after the first one that lists Path as not replicated with a reason starting with Reason.
+class TRoundsAfterSkipGate: public TDecorator {
+public:
+    TRoundsAfterSkipGate(THolder<IActor> actor, TString path, TString reason, std::shared_ptr<std::atomic<bool>> seen)
+        : TDecorator(std::move(actor))
+        , Path(std::move(path))
+        , Reason(std::move(reason))
+        , Seen(std::move(seen))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+        if (ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType) {
+            return true;
+        }
+        if (Seen->load()) {
+            return false;
+        }
+        const auto* result = ev->Get<TEvPrivate::TEvSchemaRoundResult>();
+        if (AnyOf(result->NotReplicatedObjects, [&](const auto& e) { return e.SrcPath == Path && e.Reason.StartsWith(Reason); })) {
+            Seen->store(true);
+        }
+        return true;
+    }
+
+private:
+    const TString Path;
+    const TString Reason;
+    std::shared_ptr<std::atomic<bool>> Seen;
 };
 
 }

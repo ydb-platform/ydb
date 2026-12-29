@@ -5,10 +5,6 @@ namespace NKikimr::NKqp {
 
 namespace {
 
-bool PreservesPartitioning(const TConnection& connection) {
-    return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
-}
-
 // Stage assignment has already decided which inputs to shuffle. Choose the hash
 // for each remaining shuffle so equal join keys reach the same task.
 //

@@ -107,6 +107,8 @@ THashMap<TStringBuf, TPragmaMaybeField> CTX_PRAGMA_MAYBE_FIELDS = {
 const THashSet<TStringBuf> KNOWN_SIMPLE_FLAGS = {
     "AutoYqlSelect",
     "ForceYqlSelect",
+    "YqlSelectEmitCrossJoin",
+    "DisableYqlSelectForTests",
     "AnsiOrderByLimitInUnionAll",
 };
 
@@ -747,6 +749,7 @@ TMaybe<EColumnRefState> GetFunctionArgColumnStatus(TContext& ctx, const TString&
         {{"weakfield", 1}, EColumnRefState::Deny},
 
         {{"Yson::ConvertTo", 1}, EColumnRefState::Deny},
+        {{"Spark::raise_error", 1}, EColumnRefState::Deny},
     };
 
     TString normalized;
@@ -754,6 +757,8 @@ TMaybe<EColumnRefState> GetFunctionArgColumnStatus(TContext& ctx, const TString&
         normalized = to_lower(func);
     } else if (to_upper(module) == "YQL") {
         normalized = "YQL::" + func;
+    } else if (to_upper(module) == "SPARK") {
+        normalized = "Spark::" + to_lower(func);
     } else {
         normalized = module + "::" + func;
     }

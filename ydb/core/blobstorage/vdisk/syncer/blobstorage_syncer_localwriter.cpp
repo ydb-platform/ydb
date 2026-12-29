@@ -189,7 +189,7 @@ namespace NKikimr {
                 {"dataSize", Ev->Data.size()},
                 {"duration", (finishTime - startTime)});
 
-            ctx.Send(IEventHandle::Create(TargetId, ParentId, Ev.release()));
+            ctx.Send(IEventHandle::New(TargetId, ParentId, Ev.release()));
             PassAway();
         }
 

@@ -3,12 +3,14 @@
 #include <ydb/library/wasm/api/function.h>
 #include <ydb/library/wasm/api/memory_pool.h>
 #include <ydb/library/wasm/api/pointer.h>
+#include <ydb/library/wasm/engine/stack_bounds.h>
 #include <ydb/library/wasm/engine/wavm_private_imports.h>
 
 #include <WAVM/IR/Module.h>
 #include <WAVM/WASM/WASM.h>
 #include <library/cpp/testing/gtest/gtest.h>
 #include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
 
 using NYT::Format;
 
@@ -1670,6 +1672,50 @@ TEST_F(TWebAssemblyTest, DLMalloc)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+TEST(TStackBoundsTest, ChecksEveryFrameWithOneLookupPerStack)
+{
+    NDetail::TStackBounds bounds;
+    NDetail::TStackBounds current{ 0x10000, 0x10000 };
+    int lookups = 0;
+    const auto check = [&](uintptr_t frame) {
+        return bounds.CheckFreeSpace(frame, 8_KB, [&] {
+            ++lookups;
+            return current;
+        });
+    };
+
+    EXPECT_TRUE(check(0x1ffff));
+    EXPECT_TRUE(check(0x12000));
+    EXPECT_FALSE(check(0x11fff));
+    EXPECT_FALSE(check(0x10000));
+    EXPECT_EQ(lookups, 1);
+
+    // The upper bound is exclusive. Refresh on a switch in either direction.
+    current = { 0x20000, 0x10000 };
+    EXPECT_FALSE(check(0x20000));
+    EXPECT_TRUE(check(0x22000));
+    EXPECT_EQ(lookups, 2);
+
+    current = { 0x10000, 0x10000 };
+    EXPECT_FALSE(check(0x10001));
+    EXPECT_EQ(lookups, 3);
+}
+
+TEST(TStackBoundsTest, UnknownStackDoesNotPoisonCache)
+{
+    NDetail::TStackBounds bounds;
+    const auto check = [&](NDetail::TStackBounds current) {
+        return bounds.CheckFreeSpace(0x11000, 8_KB, [&] {
+            return current;
+        });
+    };
+
+    EXPECT_TRUE(check({ 0, 0x20000 }));
+    EXPECT_TRUE(check({ 0x10000, 0 }));
+    EXPECT_TRUE(check({ 0x30000, 0x10000 }));
+    EXPECT_FALSE(check({ 0x10000, 0x10000 }));
+}
 
 TEST_F(TWebAssemblyTest, InfiniteRecursion)
 {

@@ -6,7 +6,9 @@
 #include <ydb/library/actors/http/http_proxy.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
+#include <util/string/ascii.h>
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 #include <util/generic/yexception.h>
 #include <library/cpp/cgiparam/cgiparam.h>
 #include <library/cpp/string_utils/quote/quote.h>
@@ -66,7 +68,7 @@ void Respond(NActors::TActorSystem* system, NActors::TActorId recipient, ui64 co
     }
     auto outgoing = request->CreateResponse(::ToString(response.Status), TString(StatusText(response.Status)), headers,
         request->Method == "HEAD" ? TString() : response.Body);
-    system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(std::move(outgoing)), 0, cookie));
+    system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(std::move(outgoing)), 0, cookie));
 }
 
 TStringBuf HeaderValue(TStringBuf value) {
@@ -300,7 +302,10 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
         error = Error(413, "BODY_TOO_LARGE");
         return {};
     }
-    if (contentType.Before(';') != "application/json") {
+    const auto mediaType = StripString(contentType.Before(';'), [](const char* pos) {
+        return *pos == ' ' || *pos == '\t';
+    });
+    if (!AsciiEqualsIgnoreCase(mediaType, "application/json")) {
         error = Error(400, "JSON_REQUIRED");
         return {};
     }

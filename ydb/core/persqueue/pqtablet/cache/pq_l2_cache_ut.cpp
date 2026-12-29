@@ -52,7 +52,7 @@ struct TCacheProbe {
     }
 
     void Send(THolder<TCacheL2Request> request) {
-        Runtime.Send(new IEventHandle(Cache, Edge, new TEvPqCache::TEvCacheL2Request(request.Release())), 0, true);
+        Runtime.Send(IEventHandle::Create(Cache, Edge, NActors::NewEvent<TEvPqCache::TEvCacheL2Request>(std::move(request))), 0, true);
     }
 
     void Add(TCacheBlobL2 blob) {
@@ -80,7 +80,7 @@ struct TCacheProbe {
     }
 
     void Sync() {
-        Runtime.Send(new IEventHandle(Cache, Edge, new TEvPqCache::TEvCacheKeysRequest()), 0, true);
+        Runtime.Send(IEventHandle::Create(Cache, Edge, NActors::NewEvent<TEvPqCache::TEvCacheKeysRequest>()), 0, true);
         auto response = Runtime.GrabEdgeEvent<TEvPqCache::TEvCacheKeysResponse>(Edge, TDuration::Seconds(5));
         UNIT_ASSERT_C(response, "L2 cache actor did not answer");
     }

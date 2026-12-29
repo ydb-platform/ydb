@@ -204,7 +204,7 @@ namespace NKikimr {
                 {"typeName", TypeName(*event)},
                 {"event", event->ToString()},
                 {"cookie", cookie});
-            TActivationContext::Send(IEventHandle::Create(queueActorId, actor.SelfId(), event.release(),
+            TActivationContext::Send(IEventHandle::New(queueActorId, actor.SelfId(), event.release(),
                 userChecksumming ? IEventHandle::FlagDisablePayloadChecksums : 0,
                 cookie, nullptr, std::move(traceId)));
         }

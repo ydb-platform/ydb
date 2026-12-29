@@ -13,6 +13,10 @@ namespace NKikimrConfig {
 
 namespace NKikimr {
 
+    namespace NMiniKQL {
+        class IMutableFunctionRegistry;
+    } // namespace NMiniKQL
+
     namespace NKqp {
         class IQueryReplayBackendFactory;
     } // namespace NKqp
@@ -22,7 +26,7 @@ namespace NKikimr {
     };
 
     struct TServiceInitializerContext {
-        const NKikimrConfig::TAppConfig& AppConfig;
+        NKikimrConfig::TAppConfig& AppConfig;
         const TBasicKikimrServicesMask& ServicesMask;
         ui32 NodeId;
         TAppData* AppData;
@@ -30,6 +34,7 @@ namespace NKikimr {
         IGlobalObjectStorage* GlobalObjects = nullptr;
         std::shared_ptr<NKqp::IQueryReplayBackendFactory> QueryReplayBackendFactory = {};
         NActors::TActorId GrpcServersManagerId = {};
+        NMiniKQL::IMutableFunctionRegistry* FunctionRegistry = nullptr;
     };
 
     struct TAppDataInitializerContext {

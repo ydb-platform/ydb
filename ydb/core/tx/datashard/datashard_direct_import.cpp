@@ -52,9 +52,6 @@ namespace NDataShard {
 using namespace NTabletFlatExecutor;
 
 bool TDataShard::IsActiveDirectImport(ui64 txId, ui64 tableId, const TActorId& sender) {
-    if (IsUserTableWriteBlocked()) {
-        return false;
-    }
     auto op = Pipeline.FindOp(txId);
     if (!op || !op->IsSchemeTx() || !op->IsWaitingForAsyncJob()) {
         return false;
@@ -71,8 +68,7 @@ TString TDataShard::CheckDirectImportSpace() {
         return TStringBuilder() << "Cannot perform writes: out of disk space at tablet " << TabletID();
     }
     if (IsSubDomainOutOfSpace()) {
-        IncCounter(COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
-        return "Cannot perform writes: database is out of disk space";
+        return RecordSubDomainSpaceRejection();
     }
     return {};
 }
@@ -162,7 +158,6 @@ TDataShard::TTxS3DirectWriteFinish::TTxS3DirectWriteFinish(TDataShard* ds, TEvDa
     : TBase(ds)
     , Ev(std::move(ev))
 {
-    ++Self->DatabaseFreezeLocalWrites;
 }
 
 bool TDataShard::TTxS3DirectWriteFinish::Execute(TTransactionContext& txc, const TActorContext&) {
@@ -222,7 +217,6 @@ bool TDataShard::TTxS3DirectWriteFinish::Execute(TTransactionContext& txc, const
 }
 
 void TDataShard::TTxS3DirectWriteFinish::Complete(const TActorContext& ctx) {
-    --Self->DatabaseFreezeLocalWrites;
     auto* msg = Ev->Get();
     ctx.Send(Ev->Sender, new TEvDataShard::TEvS3DirectWriteFinishResult(msg->TxId, Success, Error), 0, Ev->Cookie);
 

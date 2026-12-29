@@ -421,6 +421,8 @@ public:
 
     IRawClientPtr Clone(const TClientContext& context) override;
 
+    bool SupportsIOStatistics(EIOStatistics statistics) const override;
+
 private:
     void InitPingClient();
 

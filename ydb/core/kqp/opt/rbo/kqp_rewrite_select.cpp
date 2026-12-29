@@ -1,4 +1,5 @@
 #include "kqp_rbo_transformer.h"
+#include "kqp_rbo_utils.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_log_rules.h>
@@ -570,15 +571,18 @@ TExprNode::TPtr BuildOpReadSettings(const TKqlReadTableRangesBase& read, TExprCo
 // lookup join. Null for an index which only the expansion of the read here reads.
 TExprNode::TPtr BuildViewIndexOpRead(const TKqlReadTableIndexRanges& read, TStringBuf alias, const TKqpOptimizeContext& kqpCtx,
                                      ui64& uniqueSourceIdCounter, TExprContext& ctx, TPositionHandle pos) {
-    if (!read.Ranges().Maybe<TCoVoid>()) {
-        return nullptr;
-    }
     const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
     if (tableDesc.Metadata->Kind != EKikimrTableKind::Datashard) {
         return nullptr;
     }
     const auto [indexMeta, index] = tableDesc.Metadata->GetIndex(read.Index().Value());
     if (!indexMeta || !index) {
+        return nullptr;
+    }
+    Y_ENSURE(!TIndexDescription::IsVectorIndex(index->Type), "Vector index reads require the YQL optimizer");
+    Y_ENSURE(index->Type != TIndexDescription::EType::GlobalJson && index->Type != TIndexDescription::EType::GlobalJsonCompact,
+        "JSON index reads require the YQL optimizer");
+    if (!read.Ranges().Maybe<TCoVoid>()) {
         return nullptr;
     }
     switch (index->Type) {
@@ -1757,6 +1761,112 @@ bool ValidateHiddenStarReferences(const TExprNode::TPtr& item, const TVector<TSt
     return valid;
 }
 
+bool ReadsRowTable(const TExprNode::TPtr& source, const TKqpOptimizeContext& kqpCtx) {
+    return !!FindNode(source, [&](const TExprNode::TPtr& expr) {
+        if (auto read = TMaybeNode<TKqlReadTableRangesBase>(expr)) {
+            const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Cast().Table().Path());
+            return table.Metadata->Kind == EKikimrTableKind::Datashard;
+        }
+        return false;
+    });
+}
+
+bool JsonReadsRowTable(const TExprNode& json, const TExprNode& from, const TKqpOptimizeContext& kqpCtx) {
+    // In a mixed join the JSON column can belong to the column table.
+    const auto& sources = from.Child(1)->Children();
+    if (sources.size() > 1 && json.IsCallable("Member") && json.Head().IsArgument()) {
+        const auto alias = SplitAliasedMemberName(TString(json.Tail().Content())).first;
+        for (const auto& source : sources) {
+            if (source->Child(1)->Content() == alias) {
+                return ReadsRowTable(source->HeadPtr(), kqpCtx);
+            }
+        }
+    }
+    return ReadsRowTable(from.ChildPtr(1), kqpCtx);
+}
+
+bool OrdersByVectorMetric(const TExprNode& item) {
+    const auto sort = GetSetting(item.Tail(), "sort");
+    if (!sort) {
+        return false;
+    }
+    if (FindNode(sort, IsVectorSearchMetric)) {
+        return true;
+    }
+    // ORDER BY may refer to a projected score by its alias.
+    const auto result = GetSetting(item.Tail(), "result");
+    if (!result) {
+        return false;
+    }
+    for (const auto& key : sort->Tail().Children()) {
+        const auto& body = key->Child(1)->Tail();
+        if (!body.IsCallable("Member")) {
+            continue;
+        }
+        for (const auto& projection : result->Tail().Children()) {
+            if (projection->Head().IsAtom(body.Tail().Content()) && FindNode(projection->TailPtr(), IsVectorSearchMetric)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// SQL translates INSERT/UPSERT ... VALUES through a generated SELECT *.
+// Its identity projection must leave PG values to the write constraint checks.
+bool IsValuesWrapper(const TExprNode& item, const TExprNode::TPtr& from, const TExprContext& ctx) {
+    if (!from || from->Child(1)->ChildrenSize() != 1 || HasSetting(item.Tail(), "distinct_all")) {
+        return false;
+    }
+    const auto& source = from->Child(1)->Head().Head();
+    if (!source.IsCallable("YqlSelect")) {
+        return false;
+    }
+    const auto& items = GetSetting(source.Head(), "set_items")->Tail();
+    const auto result = GetSetting(item.Tail(), "result");
+    if (items.ChildrenSize() != 1 || !GetSetting(items.Head().Tail(), "values") || !result || result->Tail().ChildrenSize() != 1) {
+        return false;
+    }
+    const auto& projection = result->Tail().Head();
+    return projection.Head().IsList() && projection.Pos(ctx) == projection.Head().Pos(ctx);
+}
+
+void CheckSelectSupport(const TExprNode::TPtr& item, const TExprNode::TPtr& from, bool hasLimit,
+                        const TKqpOptimizeContext& kqpCtx, const TExprContext& ctx) {
+    // A PG value used as a DISTINCT key can otherwise fail in MiniKQL after compilation.
+    const auto isPg = [](const TTypeAnnotationNode* type) {
+        return type && RemoveOptionalType(type)->GetKind() == ETypeAnnotationKind::Pg;
+    };
+    constexpr TStringBuf pgError = "PG types in SELECT require the YQL optimizer";
+    // SELECT * can project the entire row without a Member expression for each column.
+    if (const auto type = item->GetTypeAnn()) {
+        const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+        if (std::ranges::any_of(row->GetItems(), isPg, &TItemExprType::GetItemType)) {
+            Y_ENSURE(IsValuesWrapper(*item, from, ctx), pgError);
+        }
+    }
+
+    // Check each SELECT against its own FROM, including separate UNION arms.
+    bool hasVectorMetric = false;
+    VisitExpr(item, [&](const TExprNode::TPtr& expr) {
+        if (IsNestedSelectNode(expr)) {
+            return false;
+        }
+        Y_ENSURE(!isPg(expr->GetTypeAnn()), pgError);
+        Y_ENSURE(!expr->IsCallable("HybridRank"), "HybridRank requires the YQL optimizer");
+        if (from && TCoJsonQueryBase::Match(expr.Get())) {
+            Y_ENSURE(!JsonReadsRowTable(expr->Head(), *from, kqpCtx), "JSON functions on row tables require the YQL optimizer");
+        }
+        hasVectorMetric |= hasLimit && IsVectorSearchMetric(expr);
+        return true;
+    });
+
+    // A vector top-K can read a posting table directly, without VIEW.
+    if (from && hasVectorMetric && OrdersByVectorMetric(*item)) {
+        Y_ENSURE(!ReadsRowTable(from, kqpCtx), "Vector search on row tables requires the YQL optimizer");
+    }
+}
+
 bool HasSplitOrderByAndLimit(const TExprNode& from, const TExprNode& projection, const TExprContext& ctx) {
     // ToTableExpression builds SELECT * at a single SQL position. In an
     // explicit SELECT * the star has its own position. The source position
@@ -2224,6 +2334,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         auto correlatedCols = GetSetting(setItem->Tail(), "final_ext_types");
 
         auto from = GetSetting(setItem->Tail(), "from");
+        CheckSelectSupport(setItem, from, bool(limit), kqpCtx, ctx);
         THashMap<TString, TExprNode::TPtr> aliasToInputMap;
         TVector<TExprNode::TPtr> inputsInOrder;
         TVector<TString> fromAliases;

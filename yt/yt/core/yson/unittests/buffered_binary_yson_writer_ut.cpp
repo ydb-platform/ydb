@@ -6,6 +6,7 @@
 
 #include <util/stream/buffered.h>
 #include <util/stream/mem.h>
+
 #include <util/system/filemap.h>
 
 #include <functional>
@@ -31,13 +32,13 @@ public:
         std::vector<TOperation> operations;
 
         if (type == EYsonType::Node) {
-            GenerateNode(&operations, 0);
+            GenerateNode(&operations, /*depth*/ 0);
         } else if (type == EYsonType::ListFragment) {
             int count = Rng_() % 20;
 
             for (int index = 0; index < count; ++index) {
                 operations.push_back([] (IYsonConsumer* consumer) { consumer->OnListItem(); });
-                GenerateNode(&operations, 1);
+                GenerateNode(&operations, /*depth*/ 1);
             }
         } else {
             int count = Rng_() % 20;
@@ -45,7 +46,7 @@ public:
             for (int index = 0; index < count; ++index) {
                 auto key = GenerateString();
                 operations.push_back([key] (IYsonConsumer* consumer) { consumer->OnKeyedItem(key); });
-                GenerateNode(&operations, 1);
+                GenerateNode(&operations, /*depth*/ 1);
             }
         }
 
@@ -60,6 +61,7 @@ private:
         static const int Lengths[] = {
             0, 1, 3, 5, 15, 16, 17, 32, 33, 44, 57, 58, 63, 64, 65, 100, 447, 448, 500, 511, 512, 600, 1000, 5000,
         };
+
         int length = Rng_() % 3 == 0 ? Lengths[Rng_() % std::size(Lengths)] : Rng_() % 10;
         std::string result(length, 'x');
 
@@ -86,6 +88,7 @@ private:
         }
 
         int kind = Rng_() % (depth < 6 ? 10 : 8);
+
         switch (kind) {
             case 0: {
                 i64 value = static_cast<i64>(Rng_() | (static_cast<ui64>(Rng_()) << 32)) >> (Rng_() % 64);
@@ -123,12 +126,12 @@ private:
             }
 
             case 7: {
-                // A raw node goes through the plain data path.
                 std::string raw;
                 TStdStringOutput output(raw);
                 TBufferedYsonWriter writer(static_cast<IOutputStream*>(&output), EYsonFormat::Binary);
                 writer.OnStringScalar(GenerateString());
                 writer.Flush();
+
                 operations->push_back([raw] (IYsonConsumer* consumer) { consumer->OnRaw(raw, EYsonType::Node); });
                 break;
             }
@@ -172,12 +175,13 @@ std::string WriteReference(const std::vector<TOperation>& operations, EYsonType 
     for (const auto& operation : operations) {
         operation(&writer);
     }
+
     writer.Flush();
 
     return result;
 }
 
-// |result| is the string behind |output|, if any; it must match #GetTotalWrittenSize() after each flush.
+// |result| is the string behind |output|, if any.
 void RunWriter(
     const std::vector<TOperation>& operations,
     EYsonType type,
@@ -215,6 +219,7 @@ TEST(TBufferedBinaryYsonWriterFuzzTest, MatchesReference)
                 std::string result;
                 TStdStringOutput output(result);
                 RunWriter(operations, type, &output, flushEvery, &result);
+
                 ASSERT_EQ(expected, result) << "seed " << seed << " flushEvery " << flushEvery;
             }
 
@@ -235,6 +240,7 @@ TEST(TBufferedBinaryYsonWriterFuzzTest, MatchesReference)
                 std::string result(expected.size(), '\0');
                 TMemoryOutput output(result.data(), result.size());
                 RunWriter(operations, type, &output, flushEvery);
+
                 ASSERT_EQ(output.Buf(), result.data() + result.size());
                 ASSERT_EQ(expected, result) << "seed " << seed << " memory, flushEvery " << flushEvery;
             }
@@ -271,6 +277,7 @@ TEST(TBufferedBinaryYsonWriterTest, DepthLimit)
         writer.OnBeginList();
         writer.OnListItem();
         writer.OnBeginMap();
+
         EXPECT_EQ(writer.GetDepth(), 2);
         EXPECT_ANY_THROW(writer.OnBeginList());
         EXPECT_EQ(writer.GetDepth(), 2);
@@ -282,11 +289,15 @@ TEST(TBufferedBinaryYsonWriterTest, EmptyRawFragments)
     std::string result;
     TStdStringOutput output(result);
     TBufferedBinaryYsonWriter writer(&output);
+
     writer.OnRaw(TStringBuf{}, EYsonType::ListFragment);
     writer.OnRaw(TStringBuf{}, EYsonType::MapFragment);
+
     EXPECT_EQ(writer.GetTotalWrittenSize(), 0u);
+
     writer.OnEntity();
     writer.Flush();
+
     EXPECT_EQ(result, "#");
 }
 
@@ -300,9 +311,12 @@ TEST(TBufferedBinaryYsonWriterTest, StringLengthLimit)
     std::string result;
     TStdStringOutput output(result);
     TBufferedBinaryYsonWriter writer(&output, EYsonType::MapFragment);
+
     EXPECT_THROW_WITH_SUBSTRING(writer.OnKeyedItem(oversizedValue), "signed 32-bit limit");
     EXPECT_THROW_WITH_SUBSTRING(writer.OnStringScalar(oversizedValue), "signed 32-bit limit");
+
     writer.Flush();
+
     EXPECT_TRUE(result.empty());
 }
 

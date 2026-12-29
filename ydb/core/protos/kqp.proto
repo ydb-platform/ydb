@@ -13,6 +13,7 @@ import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/core/protos/kqp_physical.proto";
 import "ydb/core/protos/kqp_physical_types.proto";
 import "ydb/core/protos/kqp_stats.proto";
+import "ydb/core/protos/cs_scan_stats.proto";
 import "ydb/core/protos/data_events.proto";
 import "ydb/public/api/protos/ydb_common.proto";
 import "ydb/public/api/protos/ydb_formats.proto";
@@ -938,12 +939,19 @@ message TEvRemoteScanData {
     optional bool RequestedBytesLimitReached = 11 [default = false];
     optional uint32 AvailablePacks = 12;
     optional TEvKqpScanCursor LastCursor = 13;
+    optional NKikimr.NColumnShard.TScanStats CsScanStats = 14;
 }
 
 message TEvRemoteScanDataAck {
     optional uint64 FreeSpace = 1;
     optional uint32 Generation = 2;
     optional uint32 MaxChunksCount = 3;
+}
+
+message TEvSendCsScanStats {
+    optional uint32 StageId = 1;
+    // Delta accumulated by one scan fetcher since its previous report.
+    optional NKikimr.NColumnShard.TScanStats Stats = 3;
 }
 
 message TEvRemoteCostData {
@@ -1019,6 +1027,8 @@ message TKqpStreamLookupSettings {
     // is only emitted once every node in the cluster understands it.
     optional uint32 CookieFormatVersion = 23 [default = 0];
     optional bool LookupJoinUniqueKeys = 24;
+    // Input rows per fetch for this lookup; unset means the node-wide MaxRowsProcessingStreamLookup.
+    optional uint64 MaxRowsProcessing = 25;
 }
 
 message TKqpFullTextSourceSettings {
@@ -1089,6 +1099,8 @@ message TKqpFullTextSourceSettings {
     optional bool MainTableCovered = 24;
     // Return candidates in ascending primary-key order.
     optional bool Sorted = 25;
+    // Every required query term skipped by the probe is rechecked by a residual filter.
+    optional bool AllowProbe = 26;
 };
 
 message TKqpSysViewSourceSettings {

@@ -261,9 +261,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                         // it and trigger the disconnect on the first drop.
                         if (!deliveryProblemSent) {
                             deliveryProblemSent = true;
-                            runtime.Send(new IEventHandle(
+                            runtime.Send(IEventHandle::Create(
                                 fetcherActorId, sender,
-                                new TEvPipeCache::TEvDeliveryProblem(
+                                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(
                                     tabletId, /* notDelivered = */ true)));
                         }
                         return TTestActorRuntime::EEventAction::DROP;

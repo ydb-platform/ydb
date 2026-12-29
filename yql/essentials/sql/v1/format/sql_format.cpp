@@ -1594,6 +1594,16 @@ private:
         VisitAllFields(TRule_upsert_object_stmt::GetDescriptor(), msg);
     }
 
+    void VisitCreateModule(const TRule_create_module_stmt& msg) {
+        NewLine();
+        VisitAllFields(TRule_create_module_stmt::GetDescriptor(), msg);
+    }
+
+    void VisitDropModule(const TRule_drop_module_stmt& msg) {
+        NewLine();
+        VisitAllFields(TRule_drop_module_stmt::GetDescriptor(), msg);
+    }
+
     void VisitCreateObject(const TRule_create_object_stmt& msg) {
         NewLine();
         VisitAllFields(TRule_create_object_stmt::GetDescriptor(), msg);
@@ -3315,6 +3325,8 @@ TStaticData::TStaticData()
           {TRule_id_table::GetDescriptor(), EScope::Identifier},
           {TRule_id_without::GetDescriptor(), EScope::Identifier},
           {TRule_id_hint::GetDescriptor(), EScope::Identifier},
+          {TRule_id_pattern::GetDescriptor(), EScope::Identifier},
+          {TRule_id_skip::GetDescriptor(), EScope::Identifier},
           {TRule_identifier::GetDescriptor(), EScope::Identifier},
           {TRule_id_table_or_type::GetDescriptor(), EScope::Identifier},
           {TRule_bind_parameter::GetDescriptor(), EScope::Identifier},
@@ -3417,6 +3429,8 @@ TStaticData::TStaticData()
           {TRule_alter_group_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterGroup)},
           {TRule_drop_role_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropRole)},
           {TRule_upsert_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitUpsertObject)},
+          {TRule_create_module_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateModule)},
+          {TRule_drop_module_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropModule)},
           {TRule_create_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitCreateObject)},
           {TRule_alter_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitAlterObject)},
           {TRule_drop_object_stmt::GetDescriptor(), MakePrettyFunctor(&TPrettyVisitor::VisitDropObject)},

@@ -13,10 +13,8 @@
 
 #include <ydb/core/ymq/actor/auth_factory.h>
 
-#include <ydb/library/folder_service/folder_service.h>
 #include <ydb/library/folder_service/proto/config.pb.h>
 #include <ydb/library/pdisk_io/aio.h>
-#include <ydb/core/fq/libs/config/protos/audit.pb.h>
 
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <ydb/library/yql/providers/pq/cm_client/client.h>
@@ -73,7 +71,6 @@ struct TModuleFactories {
     std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
 
     // Initializers are created after the runner configuration is available.
-    // An empty list temporarily selects the legacy defaults for existing entry points.
     TVector<TAppDataInitializersFactory> AppDataInitializerFactories;
     TVector<TServiceInitializersFactory> ServiceInitializerFactories;
 

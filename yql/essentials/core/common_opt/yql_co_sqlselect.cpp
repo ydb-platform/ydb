@@ -501,7 +501,7 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> RewriteSubLinksPartial(
     const TNodeMap<ui32>& subLinks,
     const THashMap<ui32, const TExprNode*>& originalSubLinks,
     const TVector<TString>& inputAliases,
-    const TExprNode::TListType& cleanedInputs,
+    const TSubLinkInputs& cleanedInputs,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql,
@@ -1131,7 +1131,7 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> RewriteSubLinks(
     const TNodeMap<ui32>& subLinks,
     const THashMap<ui32, const TExprNode*> subLinkAnns,
     const TVector<TString>& inputAliases,
-    const TExprNode::TListType& cleanedInputs,
+    const TSubLinkInputs& cleanedInputs,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql,
@@ -1163,7 +1163,7 @@ TExprNode::TPtr BuildFilter(
     const TExprNode::TPtr& list,
     const TExprNode::TPtr& filter,
     const TVector<TString>& inputAliases,
-    const TExprNode::TListType& cleanedInputs,
+    const TSubLinkInputs& cleanedInputs,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql)
@@ -1579,9 +1579,9 @@ void FillInputIndices(const TExprNode::TPtr& from, const TExprNode::TPtr& finalE
     }
 }
 
-TExprNode::TListType BuildCleanedColumns(TPositionHandle pos, const TExprNode::TPtr& from, const TUsedColumns& usedColumns,
-    TVector<TString>& inputAliases, THashMap<TString, ui32>& memberToInput, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, TOptimizeContext& optCtx) {
-    TExprNode::TListType cleanedInputs;
+TSubLinkInputs BuildCleanedColumns(TPositionHandle pos, const TExprNode::TPtr& from, const TUsedColumns& usedColumns,
+                                   TVector<TString>& inputAliases, THashMap<TString, ui32>& memberToInput, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, TOptimizeContext& optCtx) {
+    TSubLinkInputs cleanedInputs;
     for (ui32 i = 0; i < from->Tail().ChildrenSize(); ++i) {
         const auto& source = *from->Tail().Child(i);
         auto list = source.HeadPtr();
@@ -1710,7 +1710,7 @@ TExprNode::TListType BuildCleanedColumns(TPositionHandle pos, const TExprNode::T
             .Build();
         // clang-format on
 
-        cleanedInputs.push_back(cleaned);
+        cleanedInputs.push_back({.Rows = cleaned});
     }
 
     return cleanedInputs;
@@ -2127,7 +2127,7 @@ TExprNode::TPtr BuildUsingMap(
 
 std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
     TPositionHandle pos,
-    const TExprNode::TListType& cleanedInputs,
+    TSubLinkInputs& cleanedInputs,
     const TExprNode::TPtr& joinOps,
     THashMap<TString, ui32> memberToInput,
     const THashSet<TString>& usedUsingColumns,
@@ -2143,7 +2143,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
     for (ui32 groupNo = 0; groupNo < joinOps->Tail().ChildrenSize(); ++groupNo) {
         auto groupTuple = joinOps->Tail().Child(groupNo);
         if (groupTuple->ChildrenSize() == 0) {
-            joinGroups.push_back(cleanedInputs[inputIndex++]);
+            joinGroups.push_back(cleanedInputs[inputIndex++].Rows);
             continue;
         }
         TVector<TExprNode::TPtr> stack;
@@ -2156,7 +2156,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
             if (joinType == "push") {
                 stackInputIdxs.emplace_back();
                 stackInputIdxs.back().emplace(inputIndex);
-                stack.push_back(cleanedInputs[inputIndex++]);
+                stack.push_back(cleanedInputs[inputIndex++].Rows);
                 groupForIndex.push_back(groupNo);
                 continue;
             }
@@ -2177,10 +2177,31 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
 
             auto cartesian = JoinColumns(pos, current, with, nullptr, {}, ctx);
             if (joinType == "cross") {
+                for (const auto index : newIndexes) {
+                    cleanedInputs[index].CheckCrossJoinPresence = true;
+                }
                 stackInputIdxs.emplace_back(std::move(newIndexes));
                 stack.push_back(cartesian);
                 continue;
             }
+
+            // Correlation needs the rows after a conditional join, including any added NULLs.
+            // A CROSS JOIN leaves its two sides independent, so keep their existing sources.
+            auto pushJoined = [&](TExprNode::TPtr joined) {
+                if (isYql) {
+                    for (const auto index : newIndexes) {
+                        cleanedInputs[index] = {.Rows = joined};
+                    }
+                    if (joinType == "left" || joinType == "right") {
+                        const bool left = joinType == "left";
+                        for (const auto index : left ? leftIdxs : rightIdxs) {
+                            cleanedInputs[index].Preserved = left ? current : with;
+                        }
+                    }
+                }
+                stackInputIdxs.emplace_back(std::move(newIndexes));
+                stack.push_back(std::move(joined));
+            };
 
             YQL_ENSURE(
                 (join->ChildrenSize() == 1 &&
@@ -2260,7 +2281,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     }
                 }
 
-                current = BuildEquiJoin(pos, joinType, left, right, leftColumns, rightColumns, ctx);
+                auto joined = BuildEquiJoin(pos, joinType, left, right, leftColumns, rightColumns, ctx);
 
                 const bool hasPhysicalUsingNames = join->ChildrenSize() > 4;
                 auto secondStruct = BuildUsingCoalesceLambda(pos, leftColumns.size(), [&](size_t i) {
@@ -2270,9 +2291,9 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                         rightColumns[i]);
                 }, ctx, ansiJoins ? joinType : "full", isYql && !ansiJoins ? &usedUsingColumns : nullptr);
 
-                current = BuildUsingMap(
+                joined = BuildUsingMap(
                     pos,
-                    std::move(current),
+                    std::move(joined),
                     secondStruct,
                     std::move(toRemove),
                     ctx);
@@ -2283,8 +2304,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     }
                 }
 
-                stackInputIdxs.emplace_back(std::move(newIndexes));
-                stack.push_back(current);
+                pushJoined(std::move(joined));
                 continue;
             }
 
@@ -2319,10 +2339,18 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
 
             auto predicate = join->Child(1)->TailPtr();
             if (!IsDepended(predicate->Tail(), predicate->Head().Head())) {
-                stackInputIdxs.emplace_back(std::move(newIndexes));
                 auto joined = BuildConstPredicateJoin(pos, joinType, predicate, cartesian, current, with, ctx);
+                // Legacy v1 encodes comma and CROSS joins as INNER JOIN ON TRUE.
+                // Keep correlation keys on their original inputs so computing them
+                // does not materialize the Cartesian product before WHERE filtering.
+                if (isYql && !ansiJoins && joinType == "inner" && !implicitUsing &&
+                    predicate->Tail().IsCallable("Bool") && FromString<bool>(predicate->Tail().Head().Content())) {
+                    stackInputIdxs.emplace_back(std::move(newIndexes));
+                    stack.push_back(std::move(joined));
+                    continue;
+                }
                 joined = applyImplicitUsing(std::move(joined));
-                stack.push_back(std::move(joined));
+                pushJoined(std::move(joined));
                 continue;
             }
 
@@ -2334,8 +2362,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     auto joined = BuildSingleInputPredicateJoin(pos, joinType, predicate, current, with, ctx);
                     joined = applyImplicitUsing(std::move(joined));
 
-                    stackInputIdxs.emplace_back(std::move(newIndexes));
-                    stack.push_back(std::move(joined));
+                    pushJoined(std::move(joined));
                     continue;
                 } else if (!hasLeftInput && hasRightInput) {
                     auto reverseJoinType = joinType;
@@ -2348,8 +2375,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     auto joined = BuildSingleInputPredicateJoin(pos, reverseJoinType, predicate, with, current, ctx);
                     joined = applyImplicitUsing(std::move(joined));
 
-                    stackInputIdxs.emplace_back(std::move(newIndexes));
-                    stack.push_back(std::move(joined));
+                    pushJoined(std::move(joined));
                     continue;
                 } else if (hasLeftInput && hasRightInput) {
                     TExprNode::TListType andTerms;
@@ -2474,8 +2500,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
 
                         joined = applyImplicitUsing(std::move(joined));
 
-                        stackInputIdxs.emplace_back(std::move(newIndexes));
-                        stack.push_back(std::move(joined));
+                        pushJoined(std::move(joined));
                         continue;
                     }
                 }
@@ -2485,12 +2510,10 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
             filteredCartesian = applyImplicitUsing(filteredCartesian);
 
             if (joinType == "inner") {
-                stackInputIdxs.emplace_back(std::move(newIndexes));
-                stack.push_back(filteredCartesian);
+                pushJoined(filteredCartesian);
             } else if (joinType == "left") {
-                stackInputIdxs.emplace_back(std::move(newIndexes));
                 // clang-format off
-                stack.push_back(ctx.Builder(pos)
+                pushJoined(ctx.Builder(pos)
                     .Callable("UnionAll")
                         .Add(0, filteredCartesian)
                         .Add(1, BuildMinus(pos, current, with, predicate, ctx))
@@ -2498,9 +2521,8 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     .Build());
                 // clang-format on
             } else if (joinType == "right") {
-                stackInputIdxs.emplace_back(std::move(newIndexes));
                 // clang-format off
-                stack.push_back(ctx.Builder(pos)
+                pushJoined(ctx.Builder(pos)
                     .Callable("UnionAll")
                         .Add(0, filteredCartesian)
                         .Add(1, BuildMinus(pos, with, current, predicate, ctx))
@@ -2509,9 +2531,8 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                 // clang-format on
             } else {
                 YQL_ENSURE(joinType == "full");
-                stackInputIdxs.emplace_back(std::move(newIndexes));
                 // clang-format off
-                stack.push_back(ctx.Builder(pos)
+                pushJoined(ctx.Builder(pos)
                     .Callable("UnionAll")
                         .Add(0, filteredCartesian)
                         .Add(1, BuildMinus(pos, current, with, predicate, ctx))
@@ -3294,7 +3315,7 @@ TExprNode::TPtr BuildHaving(
     const TExprNode::TPtr& having,
     const TAggregationMap& aggId,
     const TVector<TString>& inputAliases,
-    const TExprNode::TListType& cleanedInputs,
+    const TSubLinkInputs& cleanedInputs,
     bool isYql,
     TExprContext& ctx,
     TOptimizeContext& optCtx)
@@ -4530,22 +4551,44 @@ TExprNode::TPtr RemoveExtraSortColumns(const TExprNode::TPtr& list, const TExprN
     // clang-format on
 }
 
-std::pair<TExprNode::TPtr, TExprNode::TPtr> JoinOuter(TPositionHandle pos, TExprNode::TPtr list,
-    const TExprNode::TPtr& finalExtTypes, const TExprNode::TListType& outerInputs,
-    const TVector<TString>& outerInputAliases,
-    TExprNode::TListType& cleanedInputs, TVector<TString>& inputAliases, TExprContext& ctx) {
+std::pair<TExprNode::TPtr, TExprNode::TPtr> JoinOuter(const TExprNode::TPtr& select, TExprNode::TPtr list,
+                                                      const TExprNode::TPtr& finalExtTypes, const TSubLinkInputs& outerInputs,
+                                                      const TVector<TString>& outerInputAliases,
+                                                      TSubLinkInputs& cleanedInputs, TVector<TString>& inputAliases, TExprContext& ctx) {
+    const auto pos = select->Pos();
     YQL_ENSURE(finalExtTypes);
     YQL_ENSURE(outerInputs.size() == finalExtTypes->Tail().ChildrenSize());
+    TExprNode::TListType unusedInputs;
     TExprNode::TPtr joinedUniqueExt;
+    TExprNode::TPtr commonPreserved;
+    TVector<TString> columns;
     for (ui32 index = 0; index < finalExtTypes->Tail().ChildrenSize(); ++index) {
         const auto& input = finalExtTypes->Tail().Child(index);
         const auto& inputAlias = input->Head().Content();
         YQL_ENSURE(inputAlias == outerInputAliases[index]);
         inputAliases.push_back(TString(inputAlias));
-        cleanedInputs.push_back(outerInputs[index]);
+        const auto& outer = outerInputs[index];
+        cleanedInputs.push_back(outer);
 
         auto type = input->Tail().GetTypeAnn()->Cast<TTypeExprType>()->GetType()->Cast<TStructExprType>();
-        if (type->GetSize() == 0) {
+        if (type->GetSize()) {
+            if (columns.empty()) {
+                commonPreserved = outer.Preserved;
+            } else if (commonPreserved != outer.Preserved) {
+                commonPreserved = nullptr;
+            }
+        }
+        for (const auto& item : type->GetItems()) {
+            columns.push_back(NTypeAnnImpl::MakeAliasedColumn(inputAlias, item->GetName()));
+        }
+        // Keep columns from the same row together instead of cross joining their domains.
+        if (index + 1 < outerInputs.size() && outer.Rows == outerInputs[index + 1].Rows) {
+            continue;
+        }
+        if (columns.empty()) {
+            if (select->IsCallable("YqlSelect") && outer.CheckCrossJoinPresence) {
+                unusedInputs.push_back(outer.Rows);
+            }
             continue;
         }
 
@@ -4554,8 +4597,8 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> JoinOuter(TPositionHandle pos, TExpr
             .List()
             .Do([&](TExprNodeBuilder &parent) -> TExprNodeBuilder & {
                 ui32 i = 0;
-                for (const auto& item : type->GetItems()) {
-                    parent.Atom(i++, NTypeAnnImpl::MakeAliasedColumn(inputAlias, item->GetName()));
+                for (const auto& column : columns) {
+                    parent.Atom(i++, column);
                 }
 
                 return parent;
@@ -4564,10 +4607,14 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> JoinOuter(TPositionHandle pos, TExpr
             .Build();
         // clang-format on
 
+        // Deduplicate before the outer join only when every key comes from the
+        // same preserved input. Rows is the joined source shared by all aliases.
+        const auto& keySource = commonPreserved ? commonPreserved : outer.Rows;
+        columns.clear();
         // clang-format off
         auto outerInput = ctx.Builder(pos)
             .Callable("ExtractMembers")
-            .Add(0, outerInputs[index])
+            .Add(0, keySource)
             .Add(1, colList)
             .Seal()
             .Build();
@@ -4592,6 +4639,29 @@ std::pair<TExprNode::TPtr, TExprNode::TPtr> JoinOuter(TPositionHandle pos, TExpr
     }
 
     if (joinedUniqueExt) {
+        // Extra keys cannot reach the result when a CROSS JOIN input is empty.
+        // Only non-strict subqueries need a guard against errors on those keys.
+        if (!unusedInputs.empty() && IsStrict(select)) {
+            unusedInputs.clear();
+        }
+        for (const auto& input : unusedInputs) {
+            // clang-format off
+            joinedUniqueExt = ctx.Builder(pos)
+                .Callable("If")
+                    .Callable(0, "HasItems")
+                        .Callable(0, "Take")
+                            .Add(0, input)
+                            .Callable(1, "Uint64")
+                                .Atom(0, "1")
+                            .Seal()
+                        .Seal()
+                    .Seal()
+                    .Add(1, joinedUniqueExt)
+                    .Callable(2, "EmptyList").Seal()
+                .Seal()
+                .Build();
+            // clang-format on
+        }
         list = JoinColumns(pos, list, joinedUniqueExt, nullptr, {}, ctx);
     }
 
@@ -4846,7 +4916,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     TMaybe<ui32> subLinkId,
-    const TExprNode::TListType& outerInputs,
+    const TSubLinkInputs& outerInputs,
     const TVector<TString>& outerInputAliases) {
     struct TColumnOrderInfo {
         TColumnOrder Node;
@@ -4973,7 +5043,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             const TExprNode::TPtr originalProjectionRoot = originalResult->TailPtr();
 
             TVector<TString> inputAliases;
-            TExprNode::TListType cleanedInputs;
+            TSubLinkInputs cleanedInputs;
             TWindowsCtx winCtx;
             if (window) {
                 GatherUsedWindows(window, projectionLambda, winCtx);
@@ -4982,7 +5052,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             if (oneRow) {
                 list = BuildOneRow(node->Pos(), ctx);
                 inputAliases.push_back("");
-                cleanedInputs.push_back(list);
+                cleanedInputs.push_back({.Rows = list});
             } else {
                 // extract all used columns
                 TVector<std::pair<TString, TString>> joinUsingColumns;
@@ -5009,7 +5079,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 THashMap<TString, ui32> memberToInput;
                 cleanedInputs = BuildCleanedColumns(node->Pos(), from, usedColumns, inputAliases, memberToInput, ctx, *optCtx.Types, optCtx);
                 if (cleanedInputs.size() == 1) {
-                    list = cleanedInputs.front();
+                    list = cleanedInputs.front().Rows;
                 } else {
                     TVector<ui32> groupForIndex;
                     TExprNode::TListType joinGroups;
@@ -5025,7 +5095,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
 
             TExprNode::TPtr joinedUniqueExt;
             if (!outerInputs.empty() && finalExtTypes && 0 < finalExtTypes->Tail().ChildrenSize()) {
-                std::tie(list, joinedUniqueExt) = JoinOuter(node->Pos(), list, finalExtTypes, outerInputs, outerInputAliases, cleanedInputs, inputAliases, ctx);
+                std::tie(list, joinedUniqueExt) = JoinOuter(node, list, finalExtTypes, outerInputs, outerInputAliases, cleanedInputs, inputAliases, ctx);
             }
 
             TExprNode::TListType groupKeysItems;
@@ -5332,7 +5402,7 @@ TExprNode::TPtr ExpandSqlSelectSublink(
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     ui32 subLinkId,
-    const TExprNode::TListType& outerInputs,
+    const TSubLinkInputs& outerInputs,
     const TVector<TString>& outerInputAliases)
 {
     return ExpandSqlSelectImpl(node, originalNode, ctx, optCtx, subLinkId, outerInputs, outerInputAliases);

@@ -17,6 +17,7 @@ from ydb.tests.functional.security.lib.security_test_helpers import (
     tablet_devui_sid_matrix,
 )
 from ydb.tests.library.clients.kikimr_http_client import DEFAULT_HIVE_ID
+from ydb.tests.library.common.types import TabletTypes
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 # MakeBSControllerID(): (1 << 56) | 0x1001
@@ -357,7 +358,7 @@ def _hive_pages(node_id, tablet_id, domain_ss, domain_path):
         (f'page=SetFreeze&node={node_id}&freeze=0', 200),
         (f'page=KickNode&node={node_id}', 200),
         (f'page=DrainNode&node={node_id}&wait=0', 200),
-        (f'page=TabletAvailability&node={node_id}&resettype=Dummy', 200),
+        (f'page=TabletAvailability&node={node_id}&resettype={int(TabletTypes.FLAT_DATASHARD)}', 200),
         ('page=Rebalance', HIVE_BALANCER_STATUSES),
         ('page=RebalanceFromScratch', 400),  # missing tenant name confirmation
         ('page=StorageRebalance', HIVE_BALANCER_STATUSES),

@@ -204,6 +204,14 @@ void TPersQueueReadBalancer::HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TA
             ProcessPartitionsLocationQueue(ctx);
             break;
         }
+        case YMQ_QUOTAS_WAKEUP_TAG: {
+            --YmqQuotasWakeupsScheduled;
+            if (!YmqQuotasWakeupsScheduled || (YmqQuotasWakeupAt && ctx.Now() >= *YmqQuotasWakeupAt)) {
+                YmqQuotasWakeupAt.reset();
+            }
+            SendYmqQuotaResponses(YmqQuotas.Process(ctx.Now()), ctx);
+            break;
+        }
         default: {
             ProcessPartitionsLocationQueue(ctx);
             GetStat(ctx); //TODO: do it only on signals from outerspace right now
@@ -1041,6 +1049,7 @@ void TPersQueueReadBalancer::ProcessMLPGetPartitionRequests(const TActorContext&
         const auto prepared = MLPBalancer->PrepareGetPartitionResponse(
             ev->Get()->GetConsumer(),
             ev->Get()->GetReceiveAttemptId(),
+            ev->Get()->GetMaxNumberOfMessages(),
             now
         );
         if (prepared.IsError || !prepared.Node) {
@@ -1127,6 +1136,30 @@ void TPersQueueReadBalancer::ProcessPendingMLPRequests(const TActorContext& ctx)
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, const TActorContext& ctx) {
     Y_UNUSED(ctx);
     TopicMetricsHandler->AddSqsActionMetrics(ev->Get()->Record);
+}
+
+void TPersQueueReadBalancer::Handle(TEvPQ::TEvYmqQuotaRequest::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    SendYmqQuotaResponses(YmqQuotas.Request({
+        .Sender = ev->Sender,
+        .Cookie = ev->Cookie,
+        .Resource = record.GetResource(),
+        .Rate = record.GetRate(),
+        .Amount = record.GetAmount(),
+    }, ctx.Now()), ctx);
+}
+
+void TPersQueueReadBalancer::SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx) {
+    for (const auto& response : responses) {
+        Send(response.Recipient, new TEvPQ::TEvYmqQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
+    }
+
+    const auto nextProcessTime = YmqQuotas.GetNextProcessTime();
+    if (nextProcessTime && (!YmqQuotasWakeupAt || *nextProcessTime < *YmqQuotasWakeupAt)) {
+        YmqQuotasWakeupAt = nextProcessTime;
+        ++YmqQuotasWakeupsScheduled;
+        ctx.Schedule(Max(*nextProcessTime - ctx.Now(), TDuration::MilliSeconds(1)), new TEvents::TEvWakeup(YMQ_QUOTAS_WAKEUP_TAG));
+    }
 }
 
 //
@@ -1385,6 +1418,7 @@ STFUNC(TPersQueueReadBalancer::StateInit) {
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         // From kafka
         HFunc(TEvPersQueue::TEvBalancingSubscribe, Handle);
         HFunc(TEvPersQueue::TEvBalancingUnsubscribe, Handle);
@@ -1435,6 +1469,7 @@ STFUNC(TPersQueueReadBalancer::StateWork) {
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         default:
             HandleDefaultEvents(ev, SelfId());
             break;

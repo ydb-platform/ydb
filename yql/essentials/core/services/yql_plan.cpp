@@ -118,7 +118,17 @@ struct TProviderInfo {
     }
 };
 
-using TProviderInfoMap = TMap<TString, TProviderInfo>;
+enum class EProviderKind {
+    DataSink,
+    DataSource,
+};
+
+using TProviderKey = std::pair<TString, EProviderKind>;
+using TProviderInfoMap = TMap<TProviderKey, TProviderInfo>;
+
+TProviderKey GetProviderKey(const TExprNode& node, IDataProvider& provider, EProviderKind kind) {
+    return {provider.GetPlanFormatter().GetProviderPath(node), kind};
+}
 
 void WriteProviders(const TString& tag, const TProviderInfoMap& providers, NYson::TYsonWriter& writer) {
     writer.OnKeyedItem(tag);
@@ -595,21 +605,21 @@ public:
         }
     }
 
-    void UpdateProviders(TProviderInfoMap& providers, const TExprNode* node, IDataProvider* provider) {
-        auto path = provider->GetPlanFormatter().GetProviderPath(*node);
-        if (providers.FindPtr(path)) {
+    void UpdateProviders(TProviderInfoMap& providers, const TExprNode* node, IDataProvider* provider, EProviderKind kind) {
+        auto key = GetProviderKey(*node, *provider, kind);
+        if (providers.FindPtr(key)) {
             return;
         }
 
         ui32 providerId = 0;
-        if (auto p = ProviderIds_.FindPtr(path)) {
+        if (auto p = ProviderIds_.FindPtr(key)) {
             providerId = *p;
         } else {
             providerId = static_cast<ui32>(ProviderIds_.size() + 1);
-            ProviderIds_.insert({path, providerId});
+            ProviderIds_.insert({key, providerId});
         }
 
-        providers.insert(std::make_pair(path, TProviderInfo(providerId, node, provider)));
+        providers.insert(std::make_pair(key, TProviderInfo(providerId, node, provider)));
     }
 
     void UpdateProviders(TProviderInfoMap& providers, const TVector<TPinInfo>& pins) {
@@ -618,14 +628,14 @@ public:
                 auto providerName = pin.DataSource->Child(0)->Content();
                 auto providerPtr = Types_.DataSourceMap.FindPtr(providerName);
                 YQL_ENSURE(providerPtr);
-                UpdateProviders(providers, pin.DataSource, providerPtr->Get());
+                UpdateProviders(providers, pin.DataSource, providerPtr->Get(), EProviderKind::DataSource);
             }
 
             if (pin.DataSink) {
                 auto providerName = pin.DataSink->Child(0)->Content();
                 auto providerPtr = Types_.DataSinkMap.FindPtr(providerName);
                 YQL_ENSURE(providerPtr);
-                UpdateProviders(providers, pin.DataSink, providerPtr->Get());
+                UpdateProviders(providers, pin.DataSink, providerPtr->Get(), EProviderKind::DataSink);
             }
         }
     }
@@ -653,7 +663,7 @@ public:
             auto providerName = pin.DataSource->Child(0)->Content();
             auto providerPtr = Types_.DataSourceMap.FindPtr(providerName);
             YQL_ENSURE(providerPtr && *providerPtr);
-            auto infoPtr = providers.FindPtr((*providerPtr)->GetPlanFormatter().GetProviderPath(*pin.DataSource));
+            auto infoPtr = providers.FindPtr(GetProviderKey(*pin.DataSource, **providerPtr, EProviderKind::DataSource));
             YQL_ENSURE(infoPtr);
             return *infoPtr;
         }
@@ -662,7 +672,7 @@ public:
             auto providerName = pin.DataSink->Child(0)->Content();
             auto providerPtr = Types_.DataSinkMap.FindPtr(providerName);
             YQL_ENSURE(providerPtr && *providerPtr);
-            auto infoPtr = providers.FindPtr((*providerPtr)->GetPlanFormatter().GetProviderPath(*pin.DataSink));
+            auto infoPtr = providers.FindPtr(GetProviderKey(*pin.DataSink, **providerPtr, EProviderKind::DataSink));
             YQL_ENSURE(infoPtr);
             return *infoPtr;
         }
@@ -713,7 +723,7 @@ public:
 private:
     TTypeAnnotationContext& Types_;
     THashMap<TPinKey, ui32, TPinKey::THash> PinMap_;
-    TMap<TString, ui32> ProviderIds_;
+    TMap<TProviderKey, ui32> ProviderIds_;
     ui32 NextId_ = 0;
 };
 

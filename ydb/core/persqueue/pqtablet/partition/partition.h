@@ -268,7 +268,6 @@ private:
     void Handle(TEvPQ::TEvReadTimeout::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvReserveBytes::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvSetClientInfo::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvPQ::TEvUpdateWriteTimestamp::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPersQueue::TEvHasDataInfo::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvTxCalcPredicate::TPtr& ev, const TActorContext& ctx);
@@ -731,7 +730,6 @@ private:
             HFuncTraced(TEvPQ::TEvGetMaxSeqNoRequest, Handle);
             HFuncTraced(TEvPQ::TEvChangePartitionConfig, Handle);
             HFuncTraced(TEvPQ::TEvGetClientOffset, Handle);
-            HFuncTraced(TEvPQ::TEvUpdateWriteTimestamp, Handle);
             HFuncTraced(TEvPQ::TEvSetClientInfo, Handle);
             HFuncTraced(TEvPQ::TEvPartitionOffsets, Handle);
             HFuncTraced(TEvPQ::TEvPartitionStatus, Handle);
@@ -1104,6 +1102,7 @@ private:
     bool SubDomainDiskQuotaExceeded;
     bool SubDomainStorageSpaceExhausted;
     bool SubDomainStorageSpaceKnown;
+    bool LegacySubDomainClear = false;
     bool SubDomainSpaceStatusDirty = false;
 
     TSet<THasDataReq> HasDataRequests;
@@ -1139,7 +1138,6 @@ private:
 
     TInstant WriteTimestamp;
     TInstant WriteTimestampEstimate;
-    bool ManageWriteTimestampEstimate = true;
     NSlidingWindow::TSlidingWindow<NSlidingWindow::TMaxOperation<ui64>> WriteLagMs;
     NSlidingWindow::TSlidingWindow<NSlidingWindow::TMaxOperation<ui64>> WriteInitThrottledMs;
     NSlidingWindow::TSlidingWindow<NSlidingWindow::TSumOperation<ui64>> WriteInitSessions;

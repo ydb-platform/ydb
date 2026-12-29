@@ -35,7 +35,8 @@ enum class ESchemaObjectState: ui8 {
 struct TNotReplicatedObject {
     TString SrcPath; // an index: its name
     TString Reason;
-    bool Topic = false;
+    std::optional<TReplication::ETargetKind> Kind = std::nullopt; // a skipped table or topic, kept as a row at DONE
+    TString SrcIdentity = {}; // of that object; empty if stored by an earlier version
 
     bool operator==(const TNotReplicatedObject&) const = default;
 };
@@ -69,6 +70,8 @@ struct TSchemaSyncState {
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
     TString RoundIssue;
+    TString SourceDatabaseIdentity; // the source database the objects were seen in; empty: unknown
+    TMap<TString, TString> SourceRootIdentities; // the scope roots with a plan step
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TNotReplicatedObject> NotReplicatedObjects; // the last walk's; kept as topic rows at DONE
@@ -104,8 +107,19 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
 TVector<TString> SrcPaths(const TVector<TNotReplicatedObject>& entries);
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes); // nullopt: unknown, keep
 bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked); // sorted; false: unchanged
+// Rows kept at DONE. An entry names a kept object only with the same creation; one stored without it matches by path and kind.
+class TKeptObjects {
+public:
+    void Add(const TString& path, TReplication::ETargetKind kind, const TString& identity);
+    bool Contains(const TNotReplicatedObject& entry) const;
+
+private:
+    THashSet<TString> Objects; // identity:kind:path
+    THashSet<TString> Paths; // kind:path
+};
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);
 void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId);
+TMap<TString, TString> ParseRootIdentities(const TString& value);
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state); // the SchemaSync row only
 void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicatedObject>& entries);
 TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data);

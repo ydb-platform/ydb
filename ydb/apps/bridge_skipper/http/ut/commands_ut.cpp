@@ -37,7 +37,7 @@ struct THttpFixture {
         request->EnsureEnoughSpaceAvailable(wire.size());
         memcpy(request->Pos(), wire.data(), wire.size());
         request->Advance(wire.size());
-        Runtime.Send(NActors::IEventHandle::Create(Http, Sender,
+        Runtime.Send(NActors::IEventHandle::New(Http, Sender,
             NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0, 39), 0, true);
     }
 
@@ -72,7 +72,7 @@ struct THttpSecurityFixture : THttpFixture {
             ++Forwarded;
             TCommandResult result;
             result.Body["accepted"] = true;
-            Runtime.Send(NActors::IEventHandle::Create(event->Sender, Controller,
+            Runtime.Send(NActors::IEventHandle::New(event->Sender, Controller,
                 NActors::NewEvent<TEvSkipper::TEvCommandResult>(std::move(result)), 0, event->Cookie));
             event.Reset();
         });
@@ -104,6 +104,18 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         const TString query(record.SubStr(0, end));
         const auto filtered = snapshot.Diagnostics->ReadLogs({}, {}, query);
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"].GetArray().size(), 1);
+    }
+
+    Y_UNIT_TEST(ParserAcceptsJsonMediaTypeCaseAndOptionalWhitespace) {
+        THttpResponse error;
+        for (const TStringBuf contentType : {"Application/JSON", "application/json ; charset=utf-8",
+                " Application/JSON\t; charset=utf-8"})
+        {
+            UNIT_ASSERT_C(ParseCommand("/api/mode", contentType, ModeBody, error), contentType);
+        }
+        UNIT_ASSERT(!ParseCommand("/api/mode", "application /json", ModeBody, error));
+        UNIT_ASSERT_VALUES_EQUAL(error.Status, 400);
+        UNIT_ASSERT_STRING_CONTAINS(error.Body, "JSON_REQUIRED");
     }
 
     Y_UNIT_TEST(ParserRejectsUnsupportedActionsBodiesAndNonDecimalRevisions) {
@@ -291,7 +303,7 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         result.Status = 409;
         result.Body["error"] = "REJECTED_AT_GENERATION";
         result.Body["status"] = "INTERNAL_ERROR";
-        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, f.Controller,
+        f.Runtime.Send(NActors::IEventHandle::New(command->Sender, f.Controller,
             NActors::NewEvent<TEvSkipper::TEvCommandResult>(result), 0, command->Cookie), 0, true);
         UNIT_ASSERT_STRING_CONTAINS(f.Response("409"), "INTERNAL_ERROR");
     }
@@ -320,7 +332,7 @@ Y_UNIT_TEST_SUITE(THttpCommands) {
         UNIT_ASSERT_STRING_CONTAINS(f.Response("504"), "COMMAND_OUTCOME_UNKNOWN");
         // Timeout ends the HTTP actor only, leaving the original command valid.
         TCommandResult result;
-        f.Runtime.Send(NActors::IEventHandle::Create(command->Sender, f.Controller,
+        f.Runtime.Send(NActors::IEventHandle::New(command->Sender, f.Controller,
             NActors::NewEvent<TEvSkipper::TEvCommandResult>(result), 0, command->Cookie), 0, true);
         const auto missing = f.Runtime.Register(CreateHttpActor(f.Store, f.Runtime.AllocateEdgeActor(), THttpConfig{}));
         Y_UNUSED(missing);

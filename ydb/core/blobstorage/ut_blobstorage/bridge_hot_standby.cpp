@@ -139,7 +139,7 @@ namespace {
                     auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(status, "standby failure",
                         TGroupId::FromValue(piles[1]));
                     result->RacingGeneration = Max<ui32>();
-                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                    env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                     return false;
                 }
             }
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                         auto error = ev->Get<TGet>()->MakeErrorResponse(failure, "standby failure",
                             TGroupId::FromValue(piles[1]));
                         error->RacingGeneration = Max<ui32>();
-                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
+                        env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, error.release(), 0, ev->Cookie), nodeId);
                         return false;
                     }
                     requiredReads += ev->Recipient == MakeBlobStorageProxyID(piles[0]) && ev->Get<TGet>()->ForceGroupGeneration;
@@ -464,7 +464,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
                 auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(NKikimrProto::RACE, "lagging proxy",
                     TGroupId::FromValue(piles[1]));
                 result->RacingGeneration = 0;
-                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
                 return false;
             }
             return true;
@@ -1068,7 +1068,7 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         auto deliver = [&](const NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate& record) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
             ev->Record = record;
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), {}, ev.release()), nodeId);
         };
         deliver(assignment);
         env.Sim(TDuration::Seconds(10));

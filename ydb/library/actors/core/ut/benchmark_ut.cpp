@@ -268,7 +268,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
                 return false;
             }
             auto targetActorId = actorSystemParams->ActorIds[actorIdIndex];
-            Send(targetActorId, new TEvQuickSort(params, ActiveEventRegistry_));
+            Send(targetActorId, NActors::NewEvent<TEvQuickSort>(params, ActiveEventRegistry_));
             return true;
         }
 
@@ -339,7 +339,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
 
             TEvQuickSort::TActorSystemParameters actorSystemParams(actorIds, 1);
             TEvQuickSort::TParameters params(numbers, 0, numbers.size() - 1, &actorSystemParams);
-            auto ev3 = new TEvQuickSort(params, activeEventRegistry);
+            auto ev3 = NActors::NewEvent<TEvQuickSort>(params, activeEventRegistry);
 
             BENCH_START(qs);
 
@@ -509,7 +509,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
                 auto actorId = evPtr->SearchActorIds[actorIdx];
                 actorIdx = (actorIdx + 1) % evPtr->SearchActorIds.size();
 
-                Send(actorId, new TEvKvSearch(key));
+                Send(actorId, NActors::NewEvent<TEvKvSearch>(key));
             }
         }
     };
@@ -649,7 +649,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
             auto kvSendRequestActorId = actorSystem->Register(new TKvSendRequestActor());
 
             BENCH_START(kvSearch);
-            actorSystem->Send(kvSendRequestActorId, new TEvKvSendRequests(keysToSearch, std::move(kvSearchActorIds)));
+            actorSystem->Send(kvSendRequestActorId, NActors::NewEvent<TEvKvSendRequests>(keysToSearch, std::move(kvSearchActorIds)));
 
             // CondVar logic gives too much of overhead (2-10 times more than just sleep_for)
             while (CalculateCompletedEvents(kvSearchActors) < keysToSearch.size()) {
@@ -680,7 +680,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
             BENCH_START(kvSearch);
             ui32 actorIdToUseIndex = 0;
             for (auto& key : keysToSearch) {
-                actorSystem->Send(kvSearchActorIds[actorIdToUseIndex], new TEvKvSearch(key));
+                actorSystem->Send(kvSearchActorIds[actorIdToUseIndex], NActors::NewEvent<TEvKvSearch>(key));
                 actorIdToUseIndex = (actorIdToUseIndex + 1) % kvSearchActorIds.size();
             }
 
@@ -934,7 +934,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
 
         bool SendVectorIfNeeded() {
             if (NumberOfResults_ < ExpectedResults_) {
-                Send(NextActorId(), new TEvSumVector(prepareVectorToSum(VectorSize_)));
+                Send(NextActorId(), NActors::NewEvent<TEvSumVector>(prepareVectorToSum(VectorSize_)));
                 return true;
             }
             return false;
@@ -989,7 +989,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
             auto evPtr = ev->Get();
             auto oddSum = CalculateOddSum(evPtr->Numbers);
 
-            Send(ev->Sender, new TEvSumVectorResult(oddSum));
+            Send(ev->Sender, NActors::NewEvent<TEvSumVectorResult>(oddSum));
         }
     };
 
@@ -1054,7 +1054,7 @@ Y_UNIT_TEST_SUITE(ActorSystemBenchmark) {
         BENCH_START(sumVectorActor);
 
         for (auto proxyActorId : proxyActorIds) {
-            actorSystem->Send(proxyActorId, new TEvSumSendRequests(vectorSize, iterations, sumActorIds));
+            actorSystem->Send(proxyActorId, NActors::NewEvent<TEvSumSendRequests>(vectorSize, iterations, sumActorIds));
         }
 
         UNIT_ASSERT_C(WaitForSumActorResult(proxyActors, timeout), "timeout");

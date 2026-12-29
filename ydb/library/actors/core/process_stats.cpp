@@ -227,7 +227,7 @@ namespace {
 
         void Bootstrap(const TActorContext& ctx) {
             TryUpdateCounters();
-            ctx.Schedule(Interval, new TEvents::TEvWakeup());
+            ctx.Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
             static_cast<TDerived*>(this)->Become(&TDerived::StateWork);
         }
 
@@ -240,7 +240,7 @@ namespace {
     private:
         void Wakeup(const TActorContext& ctx) {
             TryUpdateCounters();
-            ctx.Schedule(Interval, new TEvents::TEvWakeup());
+            ctx.Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void TryUpdateCounters() {

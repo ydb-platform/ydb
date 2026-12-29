@@ -102,8 +102,8 @@ struct TFixture {
     }
 
     void InjectClassifiers(const TString& poolId) {
-        Runtime.Send(new IEventHandle(StateActor, Sender,
-            new NMetadata::NProvider::TEvRefreshSubscriberData(MakeClassifierSnapshot({
+        Runtime.Send(IEventHandle::Create(StateActor, Sender,
+            NActors::NewEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(MakeClassifierSnapshot({
                 MakeClassifierConfig(TEST_DB, "c1", /*rank=*/1, poolId),
             }))));
     }
@@ -111,11 +111,12 @@ struct TFixture {
     void InjectPoolInfo(const TString& poolId) {
         NResourcePool::TPoolSettings poolSettings;
         poolSettings.ConcurrentQueryLimit = 10;
-        Runtime.Send(new IEventHandle(StateActor, Sender, new TEvUpdatePoolInfo(TEST_DB, poolId, poolSettings, std::nullopt)));
+        Runtime.Send(
+            IEventHandle::Create(StateActor, Sender, NActors::NewEvent<TEvUpdatePoolInfo>(TEST_DB, poolId, poolSettings, std::nullopt)));
     }
 
     void Sync(const TString& probePoolId) {
-        Runtime.Send(new IEventHandle(StateActor, Sender, new TEvEnsurePoolSubscribed(TEST_DB, probePoolId)));
+        Runtime.Send(IEventHandle::Create(StateActor, Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>(TEST_DB, probePoolId)));
         WaitAddPool(probePoolId);
     }
 };
@@ -215,7 +216,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
         fx.Init();
 
         // First EnsurePoolSubscribed fires TEvAddPool + TEvSubscribeOnPoolChanges.
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvEnsurePoolSubscribed("/Root/db1", "poolA")));
+        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolA")));
         auto firstAdd = fx.Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(fx.ServicesEdge, WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL(firstAdd->Get()->PoolId, "poolA");
         auto firstSub = fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);
@@ -223,8 +224,8 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
 
         // Duplicate EnsurePoolSubscribed for the same key should be deduped;
         // a subscribe for a different pool must still proceed.
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvEnsurePoolSubscribed("/Root/db1", "poolA")));
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvEnsurePoolSubscribed("/Root/db1", "poolB")));
+        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolA")));
+        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolB")));
 
         auto nextAdd = fx.Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(fx.ServicesEdge, WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(nextAdd->Get()->PoolId, "poolB", "Duplicate EnsurePoolSubscribed must not fire TEvAddPool");
@@ -240,21 +241,23 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
         fx.Init();
 
         // Populate cache: subscribe, then feed the config update.
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvEnsurePoolSubscribed("/Root/db1", "poolA")));
+        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolA")));
         fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);
 
-        fx.Runtime.Send(new IEventHandle(
-            fx.StateActor, fx.Sender, new TEvUpdatePoolInfo("/Root/db1", "poolA", NResourcePool::TPoolSettings{}, std::nullopt)));
+        fx.Runtime.Send(IEventHandle::Create(
+            fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", NResourcePool::TPoolSettings{}, std::nullopt)));
 
         // First deletion signal marks expired and re-subscribes (in-flight was empty).
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvUpdatePoolInfo("/Root/db1", "poolA", std::nullopt, std::nullopt)));
+        fx.Runtime.Send(IEventHandle::Create(
+            fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
         auto resub = fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL(resub->Get()->PoolId, "poolA");
 
         // Second deletion signal (or duplicate expiration) should not fire another
         // subscribe. Probe with a different pool to force a next event.
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvUpdatePoolInfo("/Root/db1", "poolA", std::nullopt, std::nullopt)));
-        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvEnsurePoolSubscribed("/Root/db1", "poolB")));
+        fx.Runtime.Send(IEventHandle::Create(
+            fx.StateActor, fx.Sender, NActors::NewEvent<TEvUpdatePoolInfo>("/Root/db1", "poolA", std::nullopt, std::nullopt)));
+        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, NActors::NewEvent<TEvEnsurePoolSubscribed>("/Root/db1", "poolB")));
 
         auto next = fx.Runtime.GrabEdgeEvent<TEvSubscribeOnPoolChanges>(fx.ServicesEdge, WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(next->Get()->PoolId, "poolB", "Repeated deletion signals must not fire duplicate resubscribes");

@@ -223,13 +223,13 @@ namespace NKikimr::NDataShard {
             const auto& entry = *cached;
             finish = [replyTo = SelfId(), localTid, indexId, token,
                       memoryOwner = entry.MemoryOwner](THnswSnapshotScanResult&& result) {
-                auto event = MakeHolder<TEvPrivate::TEvHnswSnapshotFinished>();
+                auto event = NActors::MakeEventUnique<TEvPrivate::TEvHnswSnapshotFinished>();
                 event->LocalTid = localTid;
                 event->IndexId = indexId;
                 event->BuildToken = token;
                 event->MemoryOwner = memoryOwner;
                 event->Result = std::move(result);
-                TActivationContext::Send(new IEventHandle(replyTo, TActorId(), event.Release()));
+                TActivationContext::Send(IEventHandle::Create(replyTo, TActorId(), event.release()));
             };
         }
         PromoteImmediatePostExecuteEdges(base, EPromotePostExecuteEdges::RepeatableRead, txc);
@@ -246,7 +246,7 @@ namespace NKikimr::NDataShard {
                          completion, control = std::move(control)]() mutable {
             // QueueScan may flush memtables and emit redo. Starting it inside
             // DB.Commit would nest those records in the unfinished transaction.
-            auto event = MakeHolder<TEvPrivate::TEvStartHnswSnapshotScan>();
+            auto event = NActors::MakeEventUnique<TEvPrivate::TEvStartHnswSnapshotScan>();
             event->LocalTid = localTid;
             event->IndexId = indexId;
             event->Table = std::move(table);
@@ -254,7 +254,7 @@ namespace NKikimr::NDataShard {
             event->BuildToken = token;
             event->Finish = std::move(*completion);
             event->Control = std::move(control);
-            Send(SelfId(), event.Release());
+            Send(SelfId(), event.release());
         });
     }
 
@@ -400,8 +400,8 @@ namespace NKikimr::NDataShard {
 
         void Complete(const TActorContext& ctx) override {
             if (WaitVolatile) {
-                auto event = std::make_unique<IEventHandle>(Self->SelfId(), Self->SelfId(),
-                    new TEvPrivate::TEvRebuildHnswIndex(LocalTid, InitialBuild, IndexId, WaitingBase));
+                auto event = IEventHandle::CreateUnique(Self->SelfId(), Self->SelfId(),
+                    NActors::NewEvent<TEvPrivate::TEvRebuildHnswIndex>(LocalTid, InitialBuild, IndexId, WaitingBase));
                 if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
                     entry->RebuildScheduled = true;
                 }
@@ -411,7 +411,7 @@ namespace NKikimr::NDataShard {
             if (Retry) {
                 if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
                     entry->RebuildScheduled = true;
-                    ctx.Schedule(TDuration::Seconds(1), new TEvPrivate::TEvRebuildHnswIndex(LocalTid, InitialBuild, IndexId));
+                    ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPrivate::TEvRebuildHnswIndex>(LocalTid, InitialBuild, IndexId));
                 }
             }
         }
@@ -545,7 +545,7 @@ namespace NKikimr::NDataShard {
             }
             if (!entry.RebuildScheduled) {
                 entry.RebuildScheduled = true;
-                Schedule(TDuration::MilliSeconds(100), new TEvPrivate::TEvRebuildHnswIndex(localTid, !entry.Index, indexId));
+                Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvPrivate::TEvRebuildHnswIndex>(localTid, !entry.Index, indexId));
             }
             return false;
         }
@@ -655,7 +655,7 @@ namespace NKikimr::NDataShard {
         }
         entry.MemoryOwner = THnswCacheMemoryTracker::AllocateOwner();
         if (!entry.GraphKey.empty()) {
-            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::exchange(entry.GraphKey, TString{})));
+            Send(MakeHnswCacheId(), NActors::NewEvent<TEvHnswCache::TEvForget>(std::exchange(entry.GraphKey, TString{})));
         }
         // Readers may still own a graph. They must stop using it if its journal
         // no longer receives every write (including eviction on memory pressure).
@@ -711,7 +711,7 @@ namespace NKikimr::NDataShard {
 
     void TDataShard::Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&) {
         auto& request = *ev->Get();
-        auto response = MakeHolder<TEvHnswCache::TEvReclaimableChecked>();
+        auto response = THolder(NActors::NewEvent<TEvHnswCache::TEvReclaimableChecked>());
         response->Sample = request.Sample;
         response->Graphs.reserve(request.Graphs.size());
         for (auto& graph : request.Graphs) {
@@ -797,10 +797,10 @@ namespace NKikimr::NDataShard {
     void TDataShard::PublishHnswGraph(ui32 localTid, const TPathId& indexId) {
         auto& entry = *FindHnswIndexEntry(localTid, indexId);
         if (!entry.GraphKey.empty()) {
-            Send(MakeHnswCacheId(), new TEvHnswCache::TEvForget(std::move(entry.GraphKey)));
+            Send(MakeHnswCacheId(), NActors::NewEvent<TEvHnswCache::TEvForget>(std::move(entry.GraphKey)));
         }
         entry.GraphKey = TStringBuilder() << SelfId() << ':' << localTid << ':' << ++NextHnswGraphId;
-        auto event = MakeHolder<TEvHnswCache::TEvPublish>();
+        auto event = NActors::MakeEventUnique<TEvHnswCache::TEvPublish>();
         event->Key = entry.GraphKey;
         const auto base = entry.Index->GetBaseVersion();
         event->Graph = entry.Index->CreateView(base, std::make_shared<THnswIndexChanges>(), base);
@@ -808,7 +808,7 @@ namespace NKikimr::NDataShard {
         event->MemoryOwner = entry.MemoryOwner;
         event->LocalTid = localTid;
         event->IndexId = indexId;
-        Send(MakeHnswCacheId(), event.Release());
+        Send(MakeHnswCacheId(), event.release());
     }
 
     void TDataShard::RefreshHnswSnapshotPins(THnswIndexCacheEntry& entry) {
@@ -1167,7 +1167,7 @@ namespace NKikimr::NDataShard {
                 }
                 entry->InitialBuildAttemptsLeft = 30;
                 entry->RebuildScheduled = true;
-                Send(SelfId(), new TEvPrivate::TEvRebuildHnswIndex(table->LocalTid, true, indexId));
+                Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRebuildHnswIndex>(table->LocalTid, true, indexId));
             }
         }
     }
@@ -1185,7 +1185,7 @@ namespace NKikimr::NDataShard {
         const bool initialBuild = !entry.Index && entry.InitialBuildAttemptsLeft;
         if (!entry.Building && !entry.RebuildScheduled && entry.NextScanAttemptAt != TInstant::Max() && (initialBuild || (entry.Index && entry.Changes->Valid && entry.Index->NeedsRebuild(GetHnswDeltaRows(entry.Settings))))) {
             entry.RebuildScheduled = true;
-            Send(SelfId(), new TEvPrivate::TEvRebuildHnswIndex(localTid, initialBuild, indexId));
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRebuildHnswIndex>(localTid, initialBuild, indexId));
         }
     }
 

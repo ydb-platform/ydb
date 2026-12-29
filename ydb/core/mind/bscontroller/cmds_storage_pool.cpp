@@ -554,6 +554,8 @@ namespace NKikimr::NBsController {
             MakeStoragePoolGroupsBridged(id);
         } else {
             MakeStoragePoolGroupsOrdinary(id, cmd.GetRetainPileName());
+            // the pile may have been waiting only for the parts that don't need to be synced anymore
+            Callbacks.push_back([&self = Self] { self.CheckUnsyncedBridgePiles(); });
         }
         Callbacks.push_back([&self = Self] { self.CheckBridgeGroupModes(); });
     }
@@ -1531,6 +1533,8 @@ namespace NKikimr::NBsController {
             TMirror3dcGroupConfiguration previous = isNew
                 ? TMirror3dcGroupConfiguration{} : existing->second->GetMirror3dcConfiguration();
             TMirror3dcGroupConfiguration current = group->GetMirror3dcConfiguration();
+            // Direct DefineGroupState is a debug override for tests and manual repair.
+            // Only the group state actor waits for metadata readiness before proposing a change.
             if (parameters.FromGroupStateActor && previous != current) {
                 TGroupPolicyStepResult step = Self.GetGroupPolicyStep(*group, previous);
                 if (!step) {
@@ -1573,7 +1577,8 @@ namespace NKikimr::NBsController {
                 if (!IsValidMirror3dcGroupConfiguration(current)) {
                     return std::unexpected<TString>(TStringBuilder() << "unsupported mirror-3-dc state for group# " << groupId);
                 }
-                if (!isNew && !parameters.FromGroupStateActor && RecoveringComplete(previous) == current) {
+                if (!isNew && !parameters.FromGroupStateActor
+                        && (RecoveringComplete(previous) == current || ChangesMirror3dcInvariant(previous, current))) {
                     return std::unexpected<TString>(TStringBuilder() << "group# " << groupId
                         << ": group state transition requires recovery confirmation");
                 }

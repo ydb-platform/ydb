@@ -367,11 +367,11 @@ TString GetJobStderrWithRetriesAndIgnoreErrors(
             [&rawClient, &operationId, &jobId, &options] (TMutationId /*mutationId*/) {
                 return rawClient->GetJobStderr(operationId, jobId, options)->ReadAll();
             });
-    } catch (const TErrorResponse& e) {
+    } catch (const TErrorResponse& ex) {
         YT_TLOG_ERROR("Cannot get job stderr")
             .With("OperationId", operationId)
             .With("JobId", jobId)
-            .With("Error", e.what());
+            .With("Error", ex.what());
     }
     if (jobStderr.size() > stderrTailSize) {
         jobStderr = jobStderr.substr(jobStderr.size() - stderrTailSize, stderrTailSize);
@@ -2405,12 +2405,12 @@ public:
             } else {
                 OperationImpl_->UpdateBriefProgress(attributes.BriefProgress);
             }
-        } catch (const TErrorResponse& e) {
-            if (!IsRetriable(e)) {
+        } catch (const TErrorResponse& ex) {
+            if (!IsRetriable(ex)) {
                 OperationImpl_->FinishWithException(std::current_exception());
                 return PollBreak;
             }
-        } catch (const std::exception& e) {
+        } catch (const std::exception& ex) {
             OperationImpl_->FinishWithException(std::current_exception());
             return PollBreak;
         }
@@ -2854,12 +2854,12 @@ void TOperation::TOperationImpl::SyncFinishOperationImpl(const TOperationAttribu
             // so we call `GetJobStatistics' in order to get it from server
             // and cache inside object.
             GetJobStatistics();
-        } catch (const std::exception& e) {
+        } catch (const std::exception& ex) {
             // But if for any reason we failed to get attributes
             // we complete operation using what we have.
             YT_TLOG_ERROR("Failed to get job statistics for operation")
                 .With("OperationId", *Id_)
-                .With("Error", e.what());
+                .With("Error", ex.what());
             auto g = Guard(Lock_);
             Attributes_ = attributes;
         }
@@ -2880,9 +2880,9 @@ void TOperation::TOperationImpl::SyncFinishOperationImpl(const TOperationAttribu
         if (*attributes.BriefState == EOperationBriefState::Failed) {
             try {
                 failedJobStderrInfo = NYT::NDetail::GetFailedJobInfo(ClientRetryPolicy_, RawClient_, *Id_, TGetFailedJobInfoOptions());
-            } catch (const std::exception& e) {
+            } catch (const std::exception& ex) {
                 additionalExceptionText = "Cannot get job stderrs: ";
-                additionalExceptionText += e.what();
+                additionalExceptionText += ex.what();
             }
         }
         CompletePromise_->SetException(

@@ -68,6 +68,9 @@ protected:
         } else {
             BitsStorageConstructor =
                 std::shared_ptr<IBitsStorageConstructor>(IBitsStorageConstructor::TFactory::Construct(proto.GetBitsStorage().GetClassName()));
+            if (!BitsStorageConstructor) {
+                return TConclusionStatus::Fail("Unknown bits_storage_type: " + proto.GetBitsStorage().GetClassName());
+            }
             return BitsStorageConstructor->DeserializeFromProto(proto.GetBitsStorage());
         }
     }

@@ -1,6 +1,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/base/tablet_pipecache.h>
-#include <ydb/core/base/tablet_vector_read_pipecache.h>
+#include <ydb/core/base/tablet_resolver.h>
+#include <ydb/core/testlib/actors/block_events.h>
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -22,10 +23,12 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         struct TEvHelloResponse : public TEventLocal<TEvHelloResponse, EvHelloResponse> {
             TActorId ServerId;
             TActorId ClientId;
+            TActorId Replica;
 
-            TEvHelloResponse(const TActorId& serverId, const TActorId& clientId)
+            TEvHelloResponse(const TActorId& serverId, const TActorId& clientId, TActorId replica = {})
                 : ServerId(serverId)
                 , ClientId(clientId)
+                , Replica(replica)
             {}
         };
     };
@@ -135,7 +138,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         UNIT_ASSERT_C(observedConnects > 10, "Observed only " << observedConnects << " tablet reconnects");
     }
 
-    Y_UNIT_TEST(VectorReadCacheExpiresAfterLastUnlink) {
+    Y_UNIT_TEST(CacheExpiresAfterLastUnlink) {
         TTestBasicRuntime runtime;
         SetupTabletServices(runtime);
         const ui64 tablet = TTestTxConfig::TxTablet0;
@@ -149,7 +152,8 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         auto config = MakeIntrusive<TPipePerNodeCacheConfig>();
         config->PipeConfig.AllowFollower = true;
-        const auto cache = runtime.Register(CreateVectorReadFollowerPipeCache(config));
+        config->PipeIdleTimeout = TDuration::Seconds(30);
+        const auto cache = runtime.Register(CreatePipePerNodeCache(config));
         runtime.EnableScheduleForActor(cache);
         const auto first = runtime.AllocateEdgeActor();
         const auto second = runtime.AllocateEdgeActor();
@@ -179,6 +183,251 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         runtime.SimulateSleep(TDuration::Seconds(20));
         UNIT_ASSERT(disconnected);
         UNIT_ASSERT_UNEQUAL(read(second), client);
+    }
+
+    class TReplica : public TActor<TReplica> {
+    public:
+        TReplica(ui64 tablet, bool leader)
+            : TActor(&TThis::StateWork)
+            , Leader(leader)
+            , Acceptor(NTabletPipe::CreateConnectAcceptor(tablet))
+        {}
+
+    private:
+        STFUNC(StateWork) {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(TEvTabletPipe::TEvConnect, Handle);
+                hFunc(TEvTabletPipe::TEvServerConnected, Handle);
+                hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
+                hFunc(TEvTabletPipe::TEvServerDestroyed, Handle);
+                hFunc(TEvCustomTablet::TEvHelloRequest, Handle);
+            }
+        }
+
+        void Handle(TEvTabletPipe::TEvConnect::TPtr& ev) {
+            Acceptor->Accept(ev, SelfId(), SelfId(), Leader);
+        }
+
+        void Handle(TEvTabletPipe::TEvServerConnected::TPtr& ev) {
+            Clients[ev->Get()->ServerId] = ev->Get()->ClientId;
+        }
+
+        void Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
+            Clients.erase(ev->Get()->ServerId);
+        }
+
+        void Handle(TEvTabletPipe::TEvServerDestroyed::TPtr& ev) {
+            Acceptor->Erase(ev);
+        }
+
+        void Handle(TEvCustomTablet::TEvHelloRequest::TPtr& ev) {
+            Send(ev->Sender, new TEvCustomTablet::TEvHelloResponse(ev->Recipient, Clients.at(ev->Recipient), SelfId()));
+        }
+
+        const bool Leader;
+        const THolder<NTabletPipe::IConnectAcceptor> Acceptor;
+        THashMap<TActorId, TActorId> Clients;
+    };
+
+    struct TPoolFixture {
+        static constexpr ui64 Tablet = TTestTxConfig::TxTablet0;
+        using TEndpoint = TEvTabletResolver::TEvForwardResult::TEndpoint;
+
+        TTestBasicRuntime Runtime;
+        TVector<TEndpoint> Endpoints;
+        TActorId Cache;
+        TTestActorRuntime::TEventObserverHolder Resolver;
+
+        TPoolFixture() {
+            SetupTabletServices(Runtime);
+            Resolver = Runtime.AddObserver<TEvTabletResolver::TEvForward>([this](auto& ev) {
+                const auto& request = *ev->Get();
+                if (ev->Sender != Cache) {
+                    return;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(request.MaxEndpoints, 3u);
+                UNIT_ASSERT(!Endpoints.empty());
+                const auto& first = Endpoints.front();
+                auto result = MakeHolder<TEvTabletResolver::TEvForwardResult>(Tablet, first.TabletActor, first.Tablet, 1);
+                for (const auto& endpoint : Endpoints) {
+                    if (result->Endpoints.size() == request.MaxEndpoints) {
+                        break;
+                    }
+                    result->Endpoints.push_back(endpoint);
+                }
+                Runtime.SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result.Release(), 0, ev->Cookie));
+                ev.Reset();
+            });
+            auto config = MakeIntrusive<TPipePerNodeCacheConfig>();
+            config->PipeConfig.AllowFollower = true;
+            config->MaxActiveClients = 3;
+            config->PipeIdleTimeout = TDuration::Seconds(10);
+            config->PipeRefreshTime = TDuration::Seconds(2);
+            Cache = Runtime.Register(CreatePipePerNodeCache(config));
+            Runtime.EnableScheduleForActor(Cache);
+        }
+
+        TEndpoint AddReplica(bool leader = false) {
+            const auto actor = Runtime.Register(new TReplica(Tablet, leader));
+            Endpoints.push_back({actor, actor, leader});
+            return Endpoints.back();
+        }
+
+        void Send(TActorId peer, IEventBase* ev) {
+            Runtime.Send(new IEventHandle(Cache, peer, ev), 0, true);
+        }
+
+        TActorId Subscribe(ui64 cookie = 0) {
+            const auto peer = Runtime.AllocateEdgeActor();
+            Send(peer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, Tablet, true, cookie));
+            return peer;
+        }
+
+        THolder<TEvCustomTablet::TEvHelloResponse> Receive(TActorId peer) {
+            return Runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(peer)->Release();
+        }
+
+        void Unlink(TActorId peer) {
+            Send(peer, new TEvPipeCache::TEvUnlink(Tablet));
+        }
+    };
+
+    Y_UNIT_TEST(PoolBoundsConnectingPipesAndBalancesNewSubscriptions) {
+        TPoolFixture f;
+        for (size_t i = 0; i < 100; ++i) {
+            f.AddReplica();
+        }
+        TBlockEvents<TEvTabletPipe::TEvConnect> connects(f.Runtime);
+        TVector<TActorId> peers;
+        for (size_t i = 0; i < 32; ++i) {
+            peers.push_back(f.Subscribe());
+        }
+        f.Runtime.WaitFor("three concurrent connects", [&] { return connects.size() >= 3; }, TDuration::Seconds(5));
+        f.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(connects.size(), 3u);
+        THashSet<TActorId> endpoints;
+        THashSet<TActorId> clients;
+        for (const auto& ev : connects) {
+            endpoints.insert(ev->GetRecipientRewrite());
+            clients.insert(ev->Sender);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(endpoints.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(clients.size(), 3u);
+        connects.Stop().Unblock();
+        for (const auto& peer : peers) {
+            f.Receive(peer);
+        }
+
+        THashMap<TActorId, size_t> distribution;
+        for (size_t i = 0; i < 12; ++i) {
+            const auto peer = peers.emplace_back(f.Subscribe(42));
+            const auto result = f.Receive(peer);
+            UNIT_ASSERT(endpoints.contains(result->Replica));
+            UNIT_ASSERT_VALUES_EQUAL(result->Replica.NodeId(), f.Runtime.GetNodeId());
+            ++distribution[result->Replica];
+            f.Send(peer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+                {.AutoConnect = false, .Subscribe = false}));
+            UNIT_ASSERT_VALUES_EQUAL(f.Receive(peer)->ClientId, result->ClientId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(distribution.size(), 3u);
+        for (const auto& [_, count] : distribution) {
+            UNIT_ASSERT_VALUES_EQUAL(count, 4u);
+        }
+
+        THashSet<TActorId> disconnected;
+        auto observer = f.Runtime.AddObserver<TEvTabletPipe::TEvClientDestroyed>([&](const auto& ev) {
+            disconnected.insert(ev->Get()->ClientId);
+        });
+        for (const auto& peer : peers) {
+            f.Unlink(peer);
+        }
+        f.Runtime.SimulateSleep(TDuration::Seconds(11));
+        UNIT_ASSERT(disconnected == clients);
+    }
+
+    Y_UNIT_TEST(PoolRefreshKeepsSubscriptionsAndFallsBackToLeader) {
+        TPoolFixture f;
+        const auto first = f.AddReplica();
+        const auto peer = f.Subscribe(77);
+        const auto client = f.Receive(peer)->ClientId;
+        const auto other = f.Subscribe();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(other)->ClientId, client);
+
+        const auto second = f.AddReplica();
+        f.Runtime.SimulateSleep(TDuration::Seconds(3));
+        const auto third = f.Subscribe();
+        f.Receive(third);
+        THashSet<TActorId> replicas;
+        for (size_t i = 0; i < 6; ++i) {
+            const auto subscriber = f.Subscribe();
+            replicas.insert(f.Receive(subscriber)->Replica);
+            f.Unlink(subscriber);
+        }
+        UNIT_ASSERT(replicas.contains(first.Tablet));
+        UNIT_ASSERT(replicas.contains(second.Tablet));
+
+        f.Endpoints.clear();
+        const auto leader = f.AddReplica(true);
+        f.Runtime.SimulateSleep(TDuration::Seconds(3));
+        const auto refresh = f.Subscribe();
+        const auto refreshClient = f.Receive(refresh)->ClientId;
+        f.Unlink(refresh);
+        const auto fallback = f.Subscribe();
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(fallback)->Replica, leader.Tablet);
+
+        f.Send(peer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+            {.AutoConnect = false, .Subscribe = false}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(peer)->ClientId, client);
+
+        f.Runtime.Send(new IEventHandle(client, peer, new TEvents::TEvPoisonPill()), 0, true);
+        auto failure = f.Runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(peer);
+        UNIT_ASSERT_VALUES_EQUAL(failure->Cookie, 77u);
+        UNIT_ASSERT(failure->Get()->Connected);
+        UNIT_ASSERT(!failure->Get()->NotDelivered);
+        f.Send(peer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+            {.AutoConnect = false, .Subscribe = false}));
+        UNIT_ASSERT(!f.Runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(peer, TDuration::MilliSeconds(10)));
+
+        const auto current = f.Subscribe();
+        const auto currentClient = f.Receive(current)->ClientId;
+        f.Send(current, new TEvPipeCache::TEvForcePipeReconnect(f.Tablet));
+        f.Unlink(fallback);
+        f.Unlink(current);
+        const auto renewed = f.Subscribe();
+        const auto renewedClient = f.Receive(renewed)->ClientId;
+        UNIT_ASSERT_UNEQUAL(currentClient, renewedClient);
+        UNIT_ASSERT_UNEQUAL(refreshClient, renewedClient);
+        f.Runtime.Send(new IEventHandle(f.Cache, currentClient,
+            new TEvTabletPipe::TEvClientDestroyed(f.Tablet, currentClient, {})), 0, true);
+        f.Send(renewed, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+            {.AutoConnect = false, .Subscribe = false}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(renewed)->ClientId, renewedClient);
+    }
+
+    Y_UNIT_TEST(PoolExpiresConnectingPipeAfterUnlink) {
+        TPoolFixture f;
+        const auto replica = f.AddReplica();
+        TBlockEvents<TEvTabletPipe::TEvConnect> connects(f.Runtime);
+        const auto peer = f.Subscribe();
+        f.Runtime.WaitFor("connection attempt", [&] { return !connects.empty(); }, TDuration::Seconds(5));
+        const auto expiredClient = connects.front()->Sender;
+
+        bool retired = false;
+        const auto failures = f.Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](const auto& ev) {
+            if (ev->Get()->ClientId == expiredClient) {
+                UNIT_ASSERT_UNEQUAL(ev->Get()->Status, NKikimrProto::OK);
+                retired = true;
+            }
+        });
+        f.Unlink(peer);
+        f.Runtime.SimulateSleep(TDuration::Seconds(11));
+        UNIT_ASSERT(retired);
+
+        connects.Stop().Unblock();
+        const auto nextPeer = f.Subscribe();
+        const auto reply = f.Receive(nextPeer);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Replica, replica.Tablet);
+        UNIT_ASSERT_UNEQUAL(reply->ClientId, expiredClient);
     }
 
     Y_UNIT_TEST(TestTabletNode) {

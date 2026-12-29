@@ -1,11 +1,14 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/set.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <ydb/library/actors/core/hfunc.h>
 
 namespace NKikimr {
@@ -15,13 +18,28 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
     NTabletPipe::TClientConfig PipeConfig;
     const TDuration IdleTimeout;
 
-    struct TEvExpireIdle : TEventLocal<TEvExpireIdle, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+    enum EEv {
+        EvExpireIdle = EventSpaceBegin(TEvents::ES_PRIVATE),
+        EvRetryPool,
+    };
+
+    struct TEvExpireIdle : TEventLocal<TEvExpireIdle, EvExpireIdle> {
         const ui64 TabletId;
         const TActorId Client;
 
         TEvExpireIdle(ui64 tabletId, TActorId client)
             : TabletId(tabletId)
             , Client(client)
+        {}
+    };
+
+    struct TEvRetryPool : TEventLocal<TEvRetryPool, EvRetryPool> {
+        const ui64 TabletId;
+        const ui64 Cookie;
+
+        TEvRetryPool(ui64 tabletId, ui64 cookie)
+            : TabletId(tabletId)
+            , Cookie(cookie)
         {}
     };
 
@@ -78,6 +96,9 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
     struct TClientState {
         TActorId Client;
+        // The leader fallback owns a single slot even if its pipe retries
+        // against a different leader incarnation.
+        TActorId ReplicaKey;
         THashMap<TActorId, TClientSubscription> Peers;
         ui64 LastSentSeqNo = 0;
         ui64 MaxForwardedSeqNo = Max<ui64>();
@@ -85,6 +106,20 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         TMonotonic IdleDeadline = TMonotonic::Zero();
         ui32 NodeId = 0;
         bool Connected = false;
+        bool PoolActive = false;
+        bool Closing = false;
+    };
+
+    struct TPoolState {
+        TStackVec<TClientState*, 3> Active;
+        TVector<TEvPipeCache::TEvForward::TPtr> Pending;
+        TVector<TNodeRequest> NodeRequests;
+        size_t NextClient = 0;
+        size_t LastTarget = 0;
+        ui64 ResolveCookie = 0;
+        ui64 RetryCookie = 0;
+        TMonotonic RetryAt;
+        TMonotonic RefreshAt;
     };
 
     struct TTabletState {
@@ -95,6 +130,7 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
         TActorId LastClient;
         TInstant LastCreated;
+        THolder<TPoolState> Pool;
 
         TClientState* FindClient(const TActorId& clientId) {
             auto it = ByClient.find(clientId);
@@ -109,14 +145,26 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         }
 
         bool IsActive(const TActorId& client) const {
+            if (Pool) {
+                const auto* state = ByClient.FindPtr(client);
+                return state && state->PoolActive;
+            }
             return client == LastClient;
         }
 
         bool IsActive(TClientState* clientState) const {
-            return clientState->Client == LastClient;
+            return Pool ? clientState->PoolActive : clientState->Client == LastClient;
         }
 
         void Deactivate(const TActorId& client) {
+            if (Pool) {
+                if (auto* state = FindClient(client); state && state->PoolActive) {
+                    state->PoolActive = false;
+                    auto& active = Pool->Active;
+                    active.erase(Find(active, state));
+                }
+                return;
+            }
             if (LastClient == client) {
                 LastClient = TActorId();
             }
@@ -129,9 +177,15 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
     using TByTablet = THashMap<ui64, TTabletState>;
     using TByPeer = THashMap<TActorId, TPeerState>;
+    using TEndpoint = TEvTabletResolver::TEvForwardResult::TEndpoint;
+
+    static TActorId ReplicaKey(const TEndpoint& endpoint) {
+        return endpoint.Leader ? TActorId{} : endpoint.Tablet;
+    }
 
     TByTablet ByTablet;
     TByPeer ByPeer;
+    ui64 NextPoolCookie = 0;
 
     TTabletState* FindTablet(ui64 tablet) {
         auto it = ByTablet.find(tablet);
@@ -149,7 +203,12 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         if (Counters) {
             Counters.Tablets->Inc();
         }
-        return &ByTablet[tabletId];
+        auto& state = ByTablet[tabletId];
+        if (Config->MaxActiveClients > 1 && !PipeConfig.ConnectToUserTablet
+                && !PipeConfig.FollowerId && !PipeConfig.HintTablet && !PipeConfig.HintTabletActor) {
+            state.Pool = MakeHolder<TPoolState>();
+        }
+        return &state;
     }
 
     void ForgetTablet(ui64 tabletId) {
@@ -174,11 +233,13 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         if (!tabletState || !tabletState->IsActive(request.Client)) {
             return;
         }
-        auto& client = *tabletState->GetActive();
+        auto& client = *tabletState->FindClient(request.Client);
         if (client.Peers || client.NodeRequests) {
             client.IdleDeadline = TMonotonic::Zero();
         } else if (const auto now = TActivationContext::Monotonic(); now < client.IdleDeadline) {
             Schedule(client.IdleDeadline - now, new TEvExpireIdle(request.TabletId, request.Client));
+        } else if (tabletState->Pool) {
+            RetirePoolClient(*tabletState, client);
         } else {
             NTabletPipe::CloseClient(SelfId(), request.Client);
             DropClient(request.TabletId, request.Client, client.Connected, false, false);
@@ -190,6 +251,10 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
         // Remove old clients that no longer have any peers
         if (clientState->Peers.empty() && !tabletState->IsActive(clientState)) {
+            if (tabletState->Pool) {
+                ClosePoolClient(*clientState);
+                return;
+            }
             TActorId client = clientState->Client;
             if (Counters) {
                 if (clientState->Connected) {
@@ -213,8 +278,15 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             return;
 
         auto *clientState = byPeerIt->second;
-        Y_ABORT_UNLESS(clientState, "Unexpected nullptr in tablet's ByPeer links");
         tabletState->ByPeer.erase(byPeerIt);
+
+        if (!clientState) {
+            Y_ABORT_UNLESS(tabletState->Pool);
+            auto& pending = tabletState->Pool->Pending;
+            pending.erase(std::remove_if(pending.begin(), pending.end(),
+                [&](const auto& event) { return event->Sender == peer; }), pending.end());
+            return;
+        }
 
         const bool active = tabletState->IsActive(clientState);
         RemoveClientPeer(tabletState, clientState, peer);
@@ -266,13 +338,222 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             }
         }
 
-        tabletState->ByClient.erase(client);
+        const bool closedByCache = clientState->Closing;
+        if (tabletState->Pool && clientState->PoolActive && clientState->ReplicaKey) {
+            Send(MakeTabletResolverID(),
+                new TEvTabletResolver::TEvTabletProblem(tablet, clientState->ReplicaKey));
+        }
         tabletState->Deactivate(client);
+        tabletState->ByClient.erase(client);
 
         // Avoid keeping dead tablets forever
+        if (tabletState->Pool) {
+            if (!closedByCache || !tabletState->Pool->Pending.empty() || !tabletState->Pool->NodeRequests.empty()) {
+                ResolvePool(tablet, *tabletState);
+            }
+            MaybeForgetPool(tablet, *tabletState);
+            return;
+        }
         if (tabletState->ByClient.empty()) {
             ForgetTablet(tablet);
         }
+    }
+
+    void ClosePoolClient(TClientState& client) {
+        if (!client.Closing) {
+            client.Closing = true;
+            if (client.Connected) {
+                NTabletPipe::CloseClient(SelfId(), client.Client);
+            } else {
+                // A normal shutdown waits for the connect. An idle pipe
+                // with no subscribers can abandon that connect immediately.
+                Send(client.Client, new TEvents::TEvPoisonPill);
+            }
+        }
+    }
+
+    void RetirePoolClient(TTabletState& tablet, TClientState& client) {
+        Y_ABORT_UNLESS(client.PoolActive);
+        tablet.Deactivate(client.Client);
+        if (Counters && client.Connected) {
+            Counters.PipesActive->Dec();
+            Counters.PipesInactive->Inc();
+        }
+        if (client.Peers.empty()) {
+            ClosePoolClient(client);
+        }
+    }
+
+    void MaybeForgetPool(ui64 tabletId, const TTabletState& tablet) {
+        if (tablet.ByClient.empty() && tablet.Pool->Pending.empty() && tablet.Pool->NodeRequests.empty()
+                && !tablet.Pool->ResolveCookie) {
+            ForgetTablet(tabletId);
+        }
+    }
+
+    TClientState* PickPoolClient(TPoolState& pool, bool subscribe) {
+        // Prefer pipes that have connected. While the first connect is in
+        // flight, its client actor ensures either delivery or a failure.
+        auto& active = pool.Active;
+        if (active.empty()) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < active.size(); ++i) {
+            const size_t index = (pool.NextClient + i) % active.size();
+            if (active[index]->Connected) {
+                if (subscribe) {
+                    pool.NextClient = index + 1;
+                }
+                return active[index];
+            }
+        }
+        return active.front();
+    }
+
+    size_t PoolTarget(const TTabletState& tablet, bool additionalRequest) const {
+        return Min<size_t>(Config->MaxActiveClients, Max<size_t>(1, tablet.ByPeer.size() + additionalRequest));
+    }
+
+    void ResolvePool(ui64 tabletId, TTabletState& tablet, bool additionalRequest = false) {
+        auto& pool = *tablet.Pool;
+        if (pool.ResolveCookie || (tablet.ByPeer.empty() && pool.Pending.empty() && pool.NodeRequests.empty() && !additionalRequest)) {
+            return;
+        }
+
+        const auto now = TActivationContext::Monotonic();
+        const size_t target = PoolTarget(tablet, additionalRequest);
+        const bool refresh = !pool.Active.empty() && Config->PipeRefreshTime && now >= pool.RefreshAt;
+        if (pool.Active.size() >= target && !refresh) {
+            return;
+        }
+        if (!refresh && tablet.ByClient.size() >= Config->MaxActiveClients) {
+            // Connecting and retiring clients retain their slots until
+            // their terminal notification. That notification retries here.
+            return;
+        }
+        if (!refresh && !pool.Active.empty() && target <= pool.LastTarget && now < pool.RetryAt) {
+            if (!pool.RetryCookie) {
+                pool.RetryCookie = ++NextPoolCookie;
+                Schedule(pool.RetryAt - now, new TEvRetryPool(tabletId, pool.RetryCookie));
+            }
+            return;
+        }
+
+        TEvTabletResolver::TEvForward::TResolveFlags flags;
+        flags.SetAllowFollower(PipeConfig.AllowFollower);
+        flags.SetForceFollower(PipeConfig.ForceFollower);
+        flags.SetPreferLocal(PipeConfig.PreferLocal);
+        flags.SetForceLocal(PipeConfig.ForceLocal);
+        auto request = MakeHolder<TEvTabletResolver::TEvForward>(tabletId, nullptr, flags);
+        request->MaxEndpoints = Config->MaxActiveClients;
+        for (const auto* client : pool.Active) {
+            if (client->ReplicaKey) {
+                request->PreferredTablets.push_back(client->ReplicaKey);
+            }
+        }
+        pool.RetryCookie = 0;
+        pool.ResolveCookie = ++NextPoolCookie;
+        pool.LastTarget = target;
+        Send(MakeTabletResolverID(), request.Release(), 0, pool.ResolveCookie);
+    }
+
+    void Handle(TEvRetryPool::TPtr& ev) {
+        const auto& request = *ev->Get();
+        if (auto* tablet = FindTablet(request.TabletId); tablet && tablet->Pool && tablet->Pool->RetryCookie == request.Cookie) {
+            tablet->Pool->RetryCookie = 0;
+            ResolvePool(request.TabletId, *tablet);
+        }
+    }
+
+    void StartPoolClient(ui64 tabletId, TTabletState& tablet, const TEndpoint& endpoint) {
+        auto config = PipeConfig;
+        config.HintTablet = endpoint.Tablet;
+        config.HintTabletActor = endpoint.TabletActor;
+        config.AllowFollower = !endpoint.Leader;
+        config.ForceFollower = !endpoint.Leader;
+        if (!endpoint.Leader) {
+            // Follower retries go through the pool to avoid opening a
+            // second connection to an already-reserved replica.
+            config.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithoutRetries();
+        }
+        const TActorId id = Register(NTabletPipe::CreateClient(SelfId(), tabletId, config));
+        auto& client = tablet.ByClient[id];
+        client.Client = id;
+        client.ReplicaKey = ReplicaKey(endpoint);
+        client.PoolActive = true;
+        tablet.Pool->Active.push_back(&client);
+        if (Counters) {
+            Counters.PipesConnecting->Inc();
+            Counters.EventCreate->Inc();
+        }
+    }
+
+    void FailPoolRequests(ui64 tabletId, TTabletState& tablet) {
+        auto& pool = *tablet.Pool;
+        // Like an established pipe, report the latest subscription for
+        // each sender. None of these requests reached the tablet.
+        for (auto it = pool.Pending.rbegin(); it != pool.Pending.rend(); ++it) {
+            const auto& ev = *it;
+            const auto& options = ev->Get()->Options;
+            if (options.Subscribe && tablet.ByPeer.erase(ev->Sender)) {
+                Send(ev->Sender, new TEvPipeCache::TEvDeliveryProblem(tabletId, false, true, false), 0, options.SubscribeCookie);
+                RemovePeerTablet(ev->Sender, tabletId);
+            }
+        }
+        pool.Pending.clear();
+        for (const auto& req : pool.NodeRequests) {
+            Send(req.Sender, new TEvPipeCache::TEvGetTabletNodeResult(tabletId, 0), 0, req.Cookie);
+        }
+        pool.NodeRequests.clear();
+    }
+
+    void Handle(TEvTabletResolver::TEvForwardResult::TPtr& ev) {
+        const auto& result = *ev->Get();
+        const ui64 tabletId = result.TabletID;
+        auto* tablet = FindTablet(tabletId);
+        if (!tablet || !tablet->Pool || tablet->Pool->ResolveCookie != ev->Cookie) {
+            return;
+        }
+        auto& pool = *tablet->Pool;
+        pool.ResolveCookie = 0;
+        const auto now = TActivationContext::Monotonic();
+        pool.RetryAt = now + TDuration::Seconds(5);
+        pool.RefreshAt = now + Config->PipeRefreshTime;
+        if (result.Status == NKikimrProto::OK) {
+            const auto& endpoints = result.Endpoints;
+            for (size_t i = pool.Active.size(); i > 0; --i) {
+                auto& client = *pool.Active[i - 1];
+                if (std::none_of(endpoints.begin(), endpoints.end(), [&](const auto& endpoint) {
+                        return ReplicaKey(endpoint) == client.ReplicaKey;
+                })) {
+                    RetirePoolClient(*tablet, client);
+                }
+            }
+            if (!tablet->ByPeer.empty() || !pool.Pending.empty() || !pool.NodeRequests.empty()) {
+                const size_t target = PoolTarget(*tablet, false);
+                for (const auto& endpoint : endpoints) {
+                    if (pool.Active.size() >= target || tablet->ByClient.size() >= Config->MaxActiveClients) {
+                        break;
+                    }
+                    if (std::none_of(tablet->ByClient.begin(), tablet->ByClient.end(), [&](const auto& item) {
+                            return item.second.ReplicaKey == ReplicaKey(endpoint);
+                    })) {
+                        StartPoolClient(tabletId, *tablet, endpoint);
+                    }
+                }
+            }
+        }
+        if (!pool.Active.empty()) {
+            for (auto& pending : std::exchange(pool.Pending, {})) {
+                Handle(pending);
+            }
+            for (const auto& req : std::exchange(pool.NodeRequests, {})) {
+                ReplyTabletNode(tabletId, *PickPoolClient(pool, false), req.Sender, req.Cookie);
+            }
+        } else if (result.Endpoints.empty()) {
+            FailPoolRequests(tabletId, *tablet);
+        }
+        MaybeForgetPool(tabletId, *tablet);
     }
 
     TClientState* EnsureClient(TTabletState *tabletState, ui64 tabletId) {
@@ -314,23 +595,43 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
     void Handle(TEvPipeCache::TEvForcePipeReconnect::TPtr &ev) {
         const ui64 tablet = ev->Get()->TabletId;
         if (auto* tabletState = ByTablet.FindPtr(tablet)) {
-            tabletState->ForceReconnect = true;
+            if (auto& pool = tabletState->Pool) {
+                pool->ResolveCookie = 0;
+                pool->RetryCookie = 0;
+                while (!pool->Active.empty()) {
+                    RetirePoolClient(*tabletState, *pool->Active.back());
+                }
+                ResolvePool(tablet, *tabletState);
+                MaybeForgetPool(tablet, *tabletState);
+            } else {
+                tabletState->ForceReconnect = true;
+            }
         }
     }
 
     void Handle(TEvPipeCache::TEvGetTabletNode::TPtr &ev) {
         const ui64 tablet = ev->Get()->TabletId;
-
         auto *tabletState = EnsureTablet(tablet);
-        auto *clientState = EnsureClient(tabletState, tablet);
-
-        if (clientState->Connected) {
-            Send(ev->Sender, new TEvPipeCache::TEvGetTabletNodeResult(tablet, clientState->NodeId), 0, ev->Cookie);
-            RefreshIdleDeadline(tablet, *clientState);
-            return;
+        if (auto& pool = tabletState->Pool) {
+            if (auto* client = PickPoolClient(*pool, false)) {
+                ResolvePool(tablet, *tabletState, true);
+                ReplyTabletNode(tablet, *client, ev->Sender, ev->Cookie);
+            } else {
+                pool->NodeRequests.emplace_back(ev->Sender, ev->Cookie);
+                ResolvePool(tablet, *tabletState);
+            }
+        } else {
+            ReplyTabletNode(tablet, *EnsureClient(tabletState, tablet), ev->Sender, ev->Cookie);
         }
+    }
 
-        clientState->NodeRequests.emplace_back(ev->Sender, ev->Cookie);
+    void ReplyTabletNode(ui64 tablet, TClientState& client, TActorId sender, ui64 cookie) {
+        if (client.Connected) {
+            Send(sender, new TEvPipeCache::TEvGetTabletNodeResult(tablet, client.NodeId), 0, cookie);
+            RefreshIdleDeadline(tablet, client);
+        } else {
+            client.NodeRequests.emplace_back(sender, cookie);
+        }
     }
 
     TPeerState* EnsurePeer(const TActorId& peer) {
@@ -367,7 +668,6 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         const ui64 subscribeCookie = msg->Options.SubscribeCookie;
         const TActorId peer = ev->Sender;
         const ui64 cookie = ev->Cookie;
-        NWilson::TTraceId traceId = std::move(ev->TraceId);
 
         // Don't create an empty tablet record that won't be used
         if (Y_UNLIKELY(!msg->Options.AutoConnect && !ByTablet.contains(tablet))) {
@@ -381,15 +681,41 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
 
         TClientState *clientState = nullptr;
 
-        // Use the same pipe after subscription unless resubscribing
-        if (!subscribe) {
+        // Pooled subscriptions keep their endpoint for their whole lifetime,
+        // including resubscriptions that update the delivery cookie.
+        if (!subscribe || tabletState->Pool) {
             auto it = tabletState->ByPeer.find(peer);
             if (it != tabletState->ByPeer.end()) {
                 clientState = it->second;
             }
         }
 
-        // Ensure there's a valid pipe for sending messages
+        if (!clientState && tabletState->Pool) {
+            auto& pool = *tabletState->Pool;
+            const bool waiting = tabletState->ByPeer.contains(peer);
+            if (msg->Options.AutoConnect || subscribe || waiting) {
+                clientState = PickPoolClient(pool, subscribe);
+            }
+            if (msg->Options.AutoConnect) {
+                ResolvePool(tablet, *tabletState, !waiting);
+            }
+            if (!clientState && (msg->Options.AutoConnect || waiting)) {
+                if (subscribe && !waiting) {
+                    tabletState->ByPeer[peer] = nullptr;
+                    EnsurePeer(peer)->ConnectedToTablet.insert(tablet);
+                }
+                pool.Pending.push_back(std::move(ev));
+                return;
+            }
+            if (!clientState) {
+                if (subscribe) {
+                    Send(peer, new TEvPipeCache::TEvDeliveryProblem(tablet, false, true, false), 0, subscribeCookie);
+                }
+                return;
+            }
+        }
+
+        // Keep the single-client cache's refresh and resubscription behavior.
         if (!clientState) {
             if (Y_LIKELY(msg->Options.AutoConnect)) {
                 clientState = EnsureClient(tabletState, tablet);
@@ -422,9 +748,9 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             }
             const ui64 seqNo = ++clientState->LastSentSeqNo;
             clientState->Peers[peer] = { seqNo, subscribeCookie };
-            NTabletPipe::SendDataWithSeqNo(peer, clientState->Client, msg->Ev.Release(), seqNo, cookie, std::move(traceId));
+            NTabletPipe::SendDataWithSeqNo(peer, clientState->Client, msg->Ev.Release(), seqNo, cookie, std::move(ev->TraceId));
         } else {
-            NTabletPipe::SendData(peer, clientState->Client, msg->Ev.Release(), cookie, std::move(traceId));
+            NTabletPipe::SendData(peer, clientState->Client, msg->Ev.Release(), cookie, std::move(ev->TraceId));
             RefreshIdleDeadline(tablet, *clientState);
         }
     }
@@ -471,7 +797,7 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
         auto *tabletState = FindTablet(msg->TabletId);
         if (tabletState) {
             auto *clientState = tabletState->FindClient(msg->ClientId);
-            if (clientState) {
+            if (clientState && !clientState->Connected) {
                 clientState->NodeId = msg->ServerId.NodeId();
                 clientState->Connected = true;
                 if (Counters) {
@@ -482,13 +808,18 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
                     }
                     Counters.PipesConnecting->Dec();
                 }
-                auto nodeRequests = std::move(clientState->NodeRequests);
-                for (auto &req : nodeRequests) {
-                    Send(req.Sender, new TEvPipeCache::TEvGetTabletNodeResult(msg->TabletId, clientState->NodeId), 0, req.Cookie);
+                if (!clientState->Closing) {
+                    auto nodeRequests = std::move(clientState->NodeRequests);
+                    for (auto &req : nodeRequests) {
+                        Send(req.Sender, new TEvPipeCache::TEvGetTabletNodeResult(msg->TabletId, clientState->NodeId), 0, req.Cookie);
+                    }
                 }
                 if (tabletState->IsActive(clientState)) {
                     RefreshIdleDeadline(msg->TabletId, *clientState);
                 }
+                return;
+            }
+            if (clientState) {
                 return;
             }
         }
@@ -509,6 +840,13 @@ class TPipePerNodeCache : public TActor<TPipePerNodeCache> {
             TClientState *clientState = tabletState->FindClient(msg->ClientId);
             if (clientState) {
                 clientState->MaxForwardedSeqNo = msg->MaxForwardedSeqNo;
+            }
+            if (tabletState->Pool) {
+                if (clientState && clientState->PoolActive) {
+                    RetirePoolClient(*tabletState, *clientState);
+                    ResolvePool(msg->TabletId, *tabletState);
+                }
+                return;
             }
             if (tabletState->IsActive(msg->ClientId)) {
                 Y_ABORT_UNLESS(clientState, "Missing expected client state for active client");
@@ -552,14 +890,17 @@ public:
         return NKikimrServices::TActivity::TABLET_PIPE_SERVER;
     }
 
-    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config, TDuration idleTimeout = TDuration::Zero())
+    TPipePerNodeCache(const TIntrusivePtr<TPipePerNodeCacheConfig> &config, TDuration idleTimeout = {})
         : TActor(&TThis::StateWork)
         , Config(config)
         , PipeConfig(Config->PipeConfig)
-        , IdleTimeout(idleTimeout)
+        , IdleTimeout(idleTimeout ? idleTimeout : Config->PipeIdleTimeout)
         , Counters(Config->Counters)
     {
         PipeConfig.ExpectShutdown = true;
+        if (Config->MaxActiveClients > 1) {
+            SetActivityType("PooledTabletPipeCache");
+        }
     }
 
     STFUNC(StateWork) {
@@ -569,6 +910,8 @@ public:
             hFunc(TEvPipeCache::TEvForward, Handle);
             hFunc(TEvPipeCache::TEvUnlink, Handle);
             hFunc(TEvExpireIdle, Handle);
+            hFunc(TEvRetryPool, Handle);
+            hFunc(TEvTabletResolver::TEvForwardResult, Handle);
             hFunc(TEvTabletPipe::TEvClientConnected, Handle);
             hFunc(TEvTabletPipe::TEvClientShuttingDown, Handle);
             hFunc(TEvTabletPipe::TEvClientDestroyed, Handle);

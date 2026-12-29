@@ -964,7 +964,10 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
         }
     }
 
-    std::pair<TActorId, TActorId> SelectForward(const TEntry& entry, TResolveInfo& info, ui64 tabletId, bool considerLeader) {
+    std::pair<TActorId, TActorId> SelectForward(const TEntry& entry, TResolveInfo& info,
+            const TEvTabletResolver::TEvForward& request, bool considerLeader,
+            TVector<TEvTabletResolver::TEvForwardResult::TEndpoint>& endpoints) {
+        const ui64 tabletId = request.TabletID;
         const ui32 selfNode = SelfId().NodeId();
         const std::optional<TString> selfDc = FindNodeDc(selfNode);
         const std::optional<TString> leaderDc = FindNodeDc(entry.KnownLeader.NodeId());
@@ -1052,6 +1055,29 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         if (!winners.empty()) {
             size_t winnerIndex = (winners.size() == 1 ? 0 : (AppData()->RandomProvider->GenRand64() % winners.size()));
+            if (request.MaxEndpoints > 1) {
+                // KnownFollowers is keyed by system tablet actor, so this also
+                // distinguishes replicas placed on the same node.
+                const auto addEndpoint = [&](const TCandidate& candidate) {
+                    if (endpoints.size() < request.MaxEndpoints) {
+                        endpoints.push_back({candidate.KnownLeader, candidate.KnownLeaderTablet, candidate.IsLeader});
+                    }
+                };
+                const auto isPreferred = [&](const TCandidate& candidate) {
+                    return Find(request.PreferredTablets, candidate.KnownLeader) != request.PreferredTablets.end();
+                };
+                for (const auto& candidate : winners) {
+                    if (isPreferred(candidate)) {
+                        addEndpoint(candidate);
+                    }
+                }
+                for (size_t i = 0; i < winners.size() && endpoints.size() < request.MaxEndpoints; ++i) {
+                    const auto& candidate = winners[(winnerIndex + i) % winners.size()];
+                    if (!isPreferred(candidate)) {
+                        addEndpoint(candidate);
+                    }
+                }
+            }
             const TCandidate& winner = winners[winnerIndex];
 
             YDB_LOG_DEBUG("Selecting forward node",
@@ -1112,12 +1138,15 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                      bool* needFollowerUpdate = nullptr, bool considerLeader = true, bool* pendingVerification = nullptr) {
         auto* msg = ev->Get();
         TResolveInfo info(*msg, entry.LastResolved, needFollowerUpdate); // fills needFollowerUpdate in dtor
-        const std::pair<TActorId, TActorId> endpoint = SelectForward(entry, info, msg->TabletID, considerLeader);
+        TVector<TEvTabletResolver::TEvForwardResult::TEndpoint> endpoints;
+        const auto endpoint = SelectForward(entry, info, *msg, considerLeader, endpoints);
         if (pendingVerification) {
             *pendingVerification = info.PendingVerification;
         }
         if (endpoint.first) {
-            Send(ev->Sender, new TEvTabletResolver::TEvForwardResult(msg->TabletID, endpoint.second, endpoint.first, LastCacheEpoch), 0, ev->Cookie);
+            auto result = MakeHolder<TEvTabletResolver::TEvForwardResult>(msg->TabletID, endpoint.second, endpoint.first, LastCacheEpoch);
+            result->Endpoints = std::move(endpoints);
+            Send(ev->Sender, result.Release(), 0, ev->Cookie);
             if (!!msg->Ev) {
                 Send(IEventHandle::Forward(std::move(msg->Ev), msg->SelectActor(endpoint.second, endpoint.first)));
             }

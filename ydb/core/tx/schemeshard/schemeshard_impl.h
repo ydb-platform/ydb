@@ -301,6 +301,7 @@ public:
     ui64 MaxIncompatibleChange = 0;
     THashMap<TPathId, TPathElement::TPtr> PathsById;
     TLocalPathId NextLocalPathId = 0;
+    TLocalPathId PersistedNextLocalPathId = 0;
     ui64 DatabaseSchemaVersion = 0;
 
     // Every TDbRefMap below registers here from its constructor (it takes
@@ -378,6 +379,7 @@ public:
     THashSet<TOperationId> FailedIncrementalRestoreOperations;
 
     ui64 NextLocalShardIdx = 0;
+    ui64 PersistedNextLocalShardIdx = 0;
     THashMap<TShardIdx, TShardInfo> ShardInfos;
     THashMap<TShardIdx, THashMap<TPathId, TTxId>> SharedShards; // Maps shard to all paths that share it, with per-entry LastTxId
     THashMap<TShardIdx, TAdoptedShard> AdoptedShards;
@@ -968,8 +970,8 @@ public:
 
 
     void PersistShardTx(NIceDb::TNiceDb& db, TShardIdx shardIdx, TTxId txId);
-    void PersistUpdateNextPathId(NIceDb::TNiceDb& db) const;
-    void PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) const;
+    void PersistUpdateNextPathId(NIceDb::TNiceDb& db);
+    void PersistUpdateNextShardIdx(NIceDb::TNiceDb& db);
     void BumpDatabaseSchemaVersion(NIceDb::TNiceDb& db);
     void PersistParentDomain(NIceDb::TNiceDb& db, TPathId parentDomain) const;
     void PersistParentDomainEffectiveACL(NIceDb::TNiceDb& db, const TString& owner, const TString& effectiveACL, ui64 effectiveACLVersion) const;

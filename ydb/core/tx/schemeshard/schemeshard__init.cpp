@@ -1389,7 +1389,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_NextPathId, Self->NextLocalPathId));
+        Self->PersistedNextLocalPathId = Self->NextLocalPathId;
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_NextShardIdx, Self->NextLocalShardIdx));
+        Self->PersistedNextLocalShardIdx = Self->NextLocalShardIdx;
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_DatabaseSchemaVersion, Self->DatabaseSchemaVersion));
 
         {

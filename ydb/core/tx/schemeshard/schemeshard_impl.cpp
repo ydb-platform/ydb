@@ -4419,14 +4419,30 @@ void TSchemeShard::PersistRemoveTxShard(NIceDb::TNiceDb& db, TOperationId opId, 
     db.Table<Schema::MigratedTxShards>().Key(opId.GetTxId(), opId.GetSubTxId(), shardIdx.GetOwnerId(), shardIdx.GetLocalId()).Delete();
 }
 
-void TSchemeShard::PersistUpdateNextPathId(NIceDb::TNiceDb& db) const {
+void TSchemeShard::PersistUpdateNextPathId(NIceDb::TNiceDb& db) {
+    if (NextLocalPathId == PersistedNextLocalPathId) {
+        return;
+    }
+
     db.Table<Schema::SysParams>().Key(Schema::SysParam_NextPathId).Update(
-                NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalPathId)));
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalPathId)));
+    db.GetDatabase().OnRollback([this, previous = PersistedNextLocalPathId] {
+        PersistedNextLocalPathId = previous;
+    });
+    PersistedNextLocalPathId = NextLocalPathId;
 }
 
-void TSchemeShard::PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) const {
+void TSchemeShard::PersistUpdateNextShardIdx(NIceDb::TNiceDb& db) {
+    if (NextLocalShardIdx == PersistedNextLocalShardIdx) {
+        return;
+    }
+
     db.Table<Schema::SysParams>().Key(Schema::SysParam_NextShardIdx).Update(
-                NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalShardIdx)));
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(NextLocalShardIdx)));
+    db.GetDatabase().OnRollback([this, previous = PersistedNextLocalShardIdx] {
+        PersistedNextLocalShardIdx = previous;
+    });
+    PersistedNextLocalShardIdx = NextLocalShardIdx;
 }
 
 void TSchemeShard::BumpDatabaseSchemaVersion(NIceDb::TNiceDb& db) {

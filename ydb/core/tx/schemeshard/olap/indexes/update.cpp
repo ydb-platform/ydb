@@ -59,18 +59,27 @@ void TOlapIndexUpsert::SerializeToProto(NKikimrSchemeOp::TOlapIndexRequested& re
     IndexConstructor.SerializeToProto(requestedProto);
 }
 
-bool TOlapIndexUpsert::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexRequested& indexSchema) {
+TConclusionStatus TOlapIndexUpsert::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexRequested& indexSchema) {
     Name = indexSchema.GetName();
+    if (Name.empty()) {
+        return TConclusionStatus::Fail("Index name cannot be empty");
+    }
     if (!!indexSchema.GetStorageId()) {
         StorageId = indexSchema.GetStorageId();
     }
     if (indexSchema.HasInheritPortionStorage()) {
         InheritPortionStorage = indexSchema.GetInheritPortionStorage();
     }
-    YDB_LOG_VERIFY(IndexConstructor.DeserializeFromProto(indexSchema),
-        {"incorrectProto", indexSchema.DebugString()}
-    );
-    return true;
+    std::shared_ptr<NOlap::NIndexes::IIndexMetaConstructor> constructor(
+        NOlap::NIndexes::IIndexMetaConstructor::TFactory::Construct(indexSchema.GetClassName()));
+    if (!constructor) {
+        return TConclusionStatus::Fail("Unknown index class: " + indexSchema.GetClassName());
+    }
+    if (auto status = constructor->DeserializeFromProto(indexSchema); status.IsFail()) {
+        return status;
+    }
+    IndexConstructor = decltype(IndexConstructor)(constructor);
+    return TConclusionStatus::Success();
 }
 
 bool TOlapIndexesUpdate::Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& alterRequest, IErrorCollector& errors) {
@@ -94,7 +103,14 @@ bool TOlapIndexesUpdate::Parse(const NKikimrSchemeOp::TAlterColumnTableSchema& a
     TSet<TString> upsertIndexNames;
     for (auto& indexSchema : alterRequest.GetUpsertIndexes()) {
         TOlapIndexUpsert index;
-        YDB_LOG_VERIFY(index.DeserializeFromProto(indexSchema));
+        if (auto status = index.DeserializeFromProto(indexSchema); status.IsFail()) {
+            YDB_LOG_ERROR_COMP(NKikimrServices::FLAT_TX_SCHEMESHARD, "",
+                {"incorrectProto", indexSchema.DebugString()},
+                {"indexParsing", status.GetErrorMessage()});
+            errors.AddError(NKikimrScheme::StatusInvalidParameter,
+                TStringBuilder() << "Invalid index '" << indexSchema.GetName() << "': " << status.GetErrorMessage());
+            return false;
+        }
         if (!upsertIndexNames.emplace(index.GetName()).second) {
             errors.AddError(NKikimrScheme::StatusAlreadyExists, TStringBuilder() << "index '" << index.GetName() << "' duplication for add");
             return false;

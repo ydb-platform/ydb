@@ -6,6 +6,7 @@ PEERDIR(
     ydb/library/yql/dq/comp_nodes/ut/join_perf
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg_dummy
+    yql/essentials/udfs/common/set
 
     library/cpp/testing/unittest
     library/cpp/dwarf_backtrace

@@ -246,9 +246,14 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                                         userTypes);
         }
 
+        const TSides<const NPackedTuple::TTupleLayout*> tupleLayouts{
+            .Build = layouts.Build->GetTupleLayout(),
+            .Probe = layouts.Probe->GetTupleLayout(),
+        };
         return ctx.HolderFactory.Create<TStreamValue>(
             ctx, Streams_, std::move(layouts), std::move(markConverter), std::move(markKeys), Meta_.get(),
-            TPackedTuplePairFilter::TryCreate(ctx, Filters_, userTypes, Meta_->KeyColumns, Meta_->ColumnPermutation));
+            TPackedTuplePairFilter::TryCreate(ctx, Filters_, userTypes, Meta_->KeyColumns, Meta_->ColumnPermutation,
+                                              tupleLayouts));
     }
 
   private:

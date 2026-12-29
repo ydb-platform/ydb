@@ -71,7 +71,7 @@ TNodesManager::TProcessResult TNodesManager::ProcessResponse(TEvDiscovery::TEvDi
     result.RemovedNodes = std::move(curNodes);
     curNodes = std::move(newNodes);
 
-    ctx.Schedule(UpdateInternal, new TEvPrivate::TEvUpdateTenantNodes(it->second));
+    ctx.Schedule(UpdateInternal, NActors::NewEvent<TEvPrivate::TEvUpdateTenantNodes>(it->second));
     NodeDiscoverers.erase(it);
 
     return result;
@@ -83,7 +83,7 @@ void TNodesManager::ProcessResponse(TEvDiscovery::TEvError::TPtr& ev, const TAct
         return;
     }
 
-    ctx.Schedule(RetryInternal, new TEvPrivate::TEvUpdateTenantNodes(it->second));
+    ctx.Schedule(RetryInternal, NActors::NewEvent<TEvPrivate::TEvUpdateTenantNodes>(it->second));
     NodeDiscoverers.erase(it);
 }
 

@@ -91,10 +91,10 @@ Y_UNIT_TEST(MultiPutReportsPartialAndFinalLatencies) {
     for (ui32 step = 1; step <= 4; ++step) {
         const TLogoBlobID id(100500, 1, step, 0, data.size(), 0);
         expected[id] = step <= 2 ? NKikimrProto::BLOCKED : NKikimrProto::OK;
-        bunch->Bunch.emplace_back(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        bunch->Bunch.emplace_back(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
             NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
     }
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, bunch.release()));
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, bunch.release()));
     auto put = state.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
     const auto& record = put->Get()->Record;
     TVector<NKikimrProto::EReplyStatus> statuses;
@@ -140,7 +140,7 @@ Y_UNIT_TEST(FastReadLatencyWithDeathNote) {
     });
 
     const TLogoBlobID id(100500, 1, 1, 0, state.BlobSize, 0);
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, id.BlobSize(), TInstant::Max(), NKikimrBlobStorage::FastRead)));
     state.HandleVGetsWithMock(1);
     auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();

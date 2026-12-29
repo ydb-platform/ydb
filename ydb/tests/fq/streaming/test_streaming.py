@@ -4,6 +4,7 @@ import pytest
 import random
 import string
 import time
+from operator import add
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -2439,7 +2440,8 @@ FROM `{table_name}`"""
                 ;
                 $in = SELECT foo.bar AS bar, foo.baz AS baz, foo.bat AS bat, foo.bet AS bet, foo.bum AS bum, test FROM $in;
                 -- $in = SELECT * FROM $in FLATTEN LIST BY baz; -- prevents pushdown
-                INSERT INTO {out} SELECT UNWRAP(Yson::SerializeJson(Yson::From(TableRow()))) FROM $in;
+                INSERT INTO {out}
+                SELECT "{query_name}:" || ToBytes(UNWRAP(Yson::SerializeJson(Yson::From(TableRow())))) FROM $in;
             END DO;'''
 
         query_name1 = f"test_structured_json1_{local_topics!s:.1}"
@@ -2457,7 +2459,10 @@ FROM `{table_name}`"""
 
         longstr = '23456789876543212345678987654321'  # so that it won't fit SSO/embedded
         data = [
+            # Only the second query accepts six elements. Neither accepts exactly five.
             '{"foo":{"bar":"before lunch", "bat":[0]}}',
+            '{"foo":{"bar":"before lunch", "bat":[0], "baz":[1,2,3,4,5]}}',
+            '{"foo":{"bar":"before lunch", "bat":[0,"x"], "baz":[1,2,3,4,5,6], "bet":{}, "bum":{}},"test":"list-only"}',
             '{"fo\\u006f":{"bar":"lunch time", "baz":[1,2], "bat":[1,"{longstr}"],"bet":{"a":1,"b{longstr}c":2},"bum":{"\\u043fолдни\\u043a":null,"обед":true}},"test":"xy{longstr}z"}',
             '{"foo":{"bar":"after lunch", "baz":[], "bat":[2,"t{longstr}a"],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false}},"test":"x{longstr}yz"}',
         ]
@@ -2465,8 +2470,17 @@ FROM `{table_name}`"""
         expected_data = [
             '{"bar":"lunch time","bat":[1,"{longstr}"],"baz":[1,2],"bet":{"a":1,"b{longstr}c":2},"bum":{"обед":true,"полдник":null},"test":"xy{longstr}z"}',
             '{"bar":"after lunch","bat":[2,"t{longstr}a"],"baz":[],"bet":{"a":2,"c{longstr}d":3},"bum":{"supper":false},"test":"x{longstr}yz"}',
-        ] * 2
-        expected_data = [*map(lambda x: x.replace('{longstr}', longstr), expected_data)]
+        ]
+        # Both readers write to the same topic. Identify the producer of each result.
+        expected_data = [
+            f"{query}:{row.replace('{longstr}', longstr)}"
+            for query in (query_name1, query_name2)
+            for row in expected_data
+        ]
+        expected_data.append(
+            query_name2
+            + ':{"bar":"before lunch","bat":[0,"x"],"baz":[1,2,3,4,5,6],"bet":{},"bum":{},"test":"list-only"}'
+        )
 
         self.write_stream(data, endpoint=endpoint)
         assert sorted(self.read_stream(len(expected_data), topic_path=self.output_topic, endpoint=endpoint)) == sorted(
@@ -4008,18 +4022,16 @@ FROM `{table_name}`"""
                 GRANT 'ydb.database.connect' ON `{database}` TO `{username}`;
             """)
 
-        def revoke_permissions(username: str, skip1: bool = False, skip2: bool = False) -> None:
+        def revoke_permissions(username: str, what: str, skip1: bool = False, skip2: bool = False) -> None:
             if not skip1:
                 # Note: revoking only SELECT ROW results in Retrievable error;
                 # Eventually, it fails query, but it takes too much time to complete test
                 kikimr.ydb_client.query(f"""
-                    REVOKE SELECT ROW ON {join_table} FROM `{username}`;
-                    REVOKE DESCRIBE SCHEMA ON {join_table} FROM `{username}`;
+                    REVOKE {what} ON {join_table} FROM `{username}`;
                 """)
             if not skip2:
                 kikimr.ydb_client.query(f"""
-                    REVOKE SELECT ROW ON {join_table2} FROM `{username}`;
-                    REVOKE DESCRIBE SCHEMA ON {join_table2} FROM `{username}`;
+                    REVOKE {what} ON {join_table2} FROM `{username}`;
                 """)
 
         def get_is_revoked(client: YdbClient, skip1: bool, skip2: bool) -> Callable[[], bool]:
@@ -4049,10 +4061,12 @@ FROM `{table_name}`"""
             UPSERT INTO `{join_table}`
                 (Data, Value)
             VALUES
+                ("test_data4", "-Value-j"),
                 ("test_data2", "-value-j");
             UPSERT INTO `{join_table2}`
                 (Data, Value)
             VALUES
+                ("TEST_DATA4", "-vALUE-J"),
                 ("TEST_DATA2", "-VALUE-J");
         """)
 
@@ -4086,13 +4100,46 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
 
         self.write_stream(["test_data2"], endpoint=endpoint)
+
         assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data2-value-j-VALUE-J"]
 
         assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
         self.wait_completed_checkpoints(kikimr, query_name)
 
+        # Validate internal retries and Retries counter
+        # Potentially unstable:
+        # Relies on revoking SELECT ROW premission result in retriable errors
+        def get_retries():
+            return sum(
+                get_sensors(kikimr.cluster, node_id, "kqp")
+                .find_sensors(
+                    labels={"subsystem": "DqLookup", "component": "LookupSrc"},
+                    key_label="sensor",
+                    combine=add,
+                )
+                .get("Retries", 0)
+                for node_id in kikimr.cluster.slots
+            )
+
+        before = get_retries()
+        logger.debug("Retries before: %r", before)  # informational only, cannot assert
+
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
+        self.wait_completed_checkpoints(kikimr, query_name)
+
+        self.write_stream(["test_data4"], endpoint=endpoint)
+
+        assert wait_for(lambda: get_retries() > before, timeout_seconds=timeout, step_seconds=1)
+        logger.debug("Retries after: %r", get_retries())
+        grant_permissions(usernames[0])
+        assert self.read_stream(1, topic_path=self.output_topic, endpoint=endpoint) == ["test_data4-Value-j-vALUE-J"]
+
+        assert wait_for(lambda: query_state()['Status'] == 'RUNNING', timeout_seconds=timeout, step_seconds=1)
+
         # Revoke permission and (somewhat) ensure ACL change propagated
-        revoke_permissions(usernames[0], skip1, skip2)
+        revoke_permissions(usernames[0], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[0], 'DESCRIBE SCHEMA', skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 
@@ -4139,7 +4186,8 @@ FROM `{table_name}`"""
         self.wait_completed_checkpoints(kikimr, query_name)
 
         # Revoke permission and (somewhat) ensure ACL change propagated
-        revoke_permissions(usernames[1], skip1, skip2)
+        revoke_permissions(usernames[1], 'SELECT ROW', skip1, skip2)
+        revoke_permissions(usernames[1], 'DESCRIBE SCHEMA', skip1, skip2)
         assert wait_for(get_is_revoked(client, skip1, skip2), timeout_seconds=timeout, step_seconds=1)
         client.stop()
 

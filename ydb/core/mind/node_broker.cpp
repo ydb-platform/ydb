@@ -492,7 +492,7 @@ void TNodeBroker::ScheduleEpochUpdate(const TActorContext &ctx)
     if (now >= Committed.Epoch.End) {
         ctx.Schedule(TDuration::Zero(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
     } else {
-        auto *ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
+        auto *ev = IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>());
         EpochTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, Committed.Epoch.End - now, ev, AppData(ctx)->SystemPoolId,
                         EpochTimerCookieHolder.Get());

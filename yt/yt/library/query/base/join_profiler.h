@@ -25,8 +25,6 @@ EJoinSubqueryMode GetJoinSubqueryMode(const TJoinClause& joinClause, const NLogg
 
 ////////////////////////////////////////////////////////////////////////////////
 
-using TConsumeSubqueryStatistics = std::function<void(TQueryStatistics statistics)>;
-
 using TGetPrefetchJoinDataSource = std::function<std::optional<TDataSource>()>;
 
 using TExecutePlan = std::function<TFuture<TQueryStatistics>(
@@ -41,6 +39,8 @@ struct IJoinRowsProducer
     virtual ISchemafulUnversionedReaderPtr FetchJoinedRows(
         std::vector<TRow> joinKeys,
         TRowBufferPtr buffer) = 0;
+
+    virtual std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IJoinRowsProducer)
@@ -51,6 +51,8 @@ struct IJoinProfiler
     : public virtual TRefCounted
 {
     virtual IJoinRowsProducerPtr Profile() = 0;
+
+    virtual std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IJoinProfiler)
@@ -60,7 +62,6 @@ DEFINE_REFCOUNTED_TYPE(IJoinProfiler)
 IJoinProfilerPtr CreateJoinSubqueryProfiler(
     TConstJoinClausePtr joinClause,
     TExecutePlan executePlan,
-    TConsumeSubqueryStatistics consumeSubqueryStatistics,
     TGetPrefetchJoinDataSource getPrefetchJoinDataSource,
     IMemoryChunkProviderPtr memoryChunkProvider,
     bool useOrderByInJoinSubqueries,
@@ -79,11 +80,11 @@ IJoinProfilerPtr CreateJoinRowsetProfiler(
 ////////////////////////////////////////////////////////////////////////////////
 
 class TJoinProfilerRegistry
+    : public TRefCounted
 {
 public:
     TJoinProfilerRegistry(
         TExecutePlan executePlan,
-        TConsumeSubqueryStatistics consumeSubqueryStatistics,
         IMemoryChunkProviderPtr memoryChunkProvider,
         NLogging::TLogger logger);
 
@@ -92,15 +93,28 @@ public:
 
     // TODO(dtorilov): Consider exposing a generic lookup-join API here.
     IJoinRowsProducerPtr CreateHierarchicalJoinRowsProducer(
-        TConstHierarchicalJoinClausePtr hierarchicalJoinClause) const;
+        TConstHierarchicalJoinClausePtr hierarchicalJoinClause);
+
+    TFuture<std::vector<TErrorOr<TQueryStatistics>>> GetStatistics() const;
 
 private:
     THashMap<size_t, IJoinProfilerPtr> Profilers_;
+    std::vector<IJoinRowsProducerPtr> CreatedProducers_;
     TExecutePlan ExecutePlan_;
-    TConsumeSubqueryStatistics ConsumeSubqueryStatistics_;
     IMemoryChunkProviderPtr MemoryChunkProvider_;
     NLogging::TLogger Logger_;
 };
+
+DEFINE_REFCOUNTED_TYPE(TJoinProfilerRegistry)
+
+////////////////////////////////////////////////////////////////////////////////
+
+std::vector<TQueryStatistics> WaitForStatistics(
+    TFuture<std::vector<TErrorOr<TQueryStatistics>>> statisticsFuture);
+
+////////////////////////////////////////////////////////////////////////////////
+
+TJoinProfilerRegistryPtr CreateNullJoinProfilerRegistry();
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -30,10 +30,7 @@ private:
 
 
 private:
-    enum EEventCookie : ui64 {
-        WRITE_REQUEST_COOKIE = 1,
-        UPDATE_WRITE_TIMESTAMP = 2
-    };
+    static constexpr ui64 WRITE_REQUEST_COOKIE = 1;
 
 private:
 
@@ -91,7 +88,7 @@ private:
 
     void ProcessError(const TActorContext& ctx, const TString& msg);
     void ProcessError(const TActorContext& ctx, const TString& msg, const NKikimrClient::TResponse& response);
-    void AfterSuccesWrite(const TActorContext& ctx);
+    void AfterSuccesWrite();
     void ProcessWriteResponse(
         const TActorContext& ctx,
         const NKikimrClient::TPersQueuePartitionResponse& response
@@ -142,7 +139,6 @@ public:
     void HandleRewindCommit(TEvPQ::TEvRewindCommitResult::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus(TEvPQ::TEvRequestPartitionStatus::TPtr& ev, const TActorContext& ctx);
     void RequestSourcePartitionStatus();
-    void TryUpdateWriteTimetsamp(const TActorContext &ctx);
     void AddMessagesToQueue(std::vector<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage>&& messages);
     void StartWaitNextReaderEvent(const TActorContext& ctx);
 

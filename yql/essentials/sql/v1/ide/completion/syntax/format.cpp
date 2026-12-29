@@ -35,6 +35,18 @@ const THashSet<std::string> Separated = [] {
     return keywords;
 }();
 
+const THashSet<TStringBuf> FunctionalKeywords = {
+    "CAST",
+    "BITCAST",
+};
+
+bool IsSeparated(TStringBuf prev, TStringBuf next) {
+    if (next == "(") {
+        return !FunctionalKeywords.contains(prev);
+    }
+    return Separated.contains(next);
+}
+
 } // namespace
 
 TString FormatKeywords(const TVector<TString>& seq) {
@@ -45,7 +57,7 @@ TString FormatKeywords(const TVector<TString>& seq) {
     TString text = seq[0];
     for (size_t i = 1; i < seq.size(); ++i) {
         const auto& token = seq[i];
-        if (Separated.contains(token)) {
+        if (IsSeparated(seq[i - 1], token)) {
             text += " ";
         }
         text += token;

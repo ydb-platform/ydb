@@ -281,8 +281,7 @@ private:
         }
 
         const ui64 tabletId = pathDescription.GetBlockStoreVolumeDescription()
-            .GetPartitions(0)
-            .GetTabletId();
+            .GetVolumeTabletId();
         result.SetTabletId(ToString(tabletId));
         ReplyWithResult(CreateStatus, result, ctx);
     }
@@ -393,10 +392,9 @@ private:
         }
 
         DiskId = GetProtoRequest()->GetDiskId();
-        const auto& partition = volumeDescription.GetPartitions(0);
-        const ui64 tabletId = partition.GetTabletId();
+        const ui64 tabletId = volumeDescription.GetVolumeTabletId();
 
-        YDB_LOG_DEBUG_CTX(ctx, "DeletePartition: extracted partition tablet id, creating pipe",
+        YDB_LOG_DEBUG_CTX(ctx, "DeletePartition: extracted volume tablet id, creating pipe",
             {"tabletId", tabletId},
             {"diskId", DiskId});
 
@@ -799,10 +797,9 @@ private:
             return;
         }
 
-        const auto& partition = volumeDescription.GetPartitions(0);
-        ui64 tabletId = partition.GetTabletId();
+        const ui64 tabletId = volumeDescription.GetVolumeTabletId();
 
-        YDB_LOG_DEBUG_CTX(ctx, "GetLoadActorAdapterActorId: extracted partition tablet id, creating pipe",
+        YDB_LOG_DEBUG_CTX(ctx, "GetLoadActorAdapterActorId: extracted volume tablet id, creating pipe",
             {"tabletId", tabletId});
 
         Become(&TThis::StateWork);

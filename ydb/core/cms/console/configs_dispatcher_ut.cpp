@@ -403,18 +403,18 @@ TActorId AddSubscriber(TTenantTestRuntime &runtime, TVector<ui32> kinds, bool ho
 void HoldSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
     TAutoPtr<IEventHandle> handle;
-    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(true)));
+    runtime.Send(IEventHandle::New(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(true)));
     runtime.GrabEdgeEventRethrow<TEvPrivate::TEvComplete>(handle);
 }
 
 void UnholdSubscriber(TTenantTestRuntime &runtime, TActorId aid)
 {
-    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(false)));
+    runtime.Send(IEventHandle::New(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvHoldResponse>(false)));
 }
 
 void SetSubscriptions(TTenantTestRuntime &runtime, TActorId aid, TVector<ui32> kinds)
 {
-    runtime.Send(IEventHandle::Create(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvSetSubscription>(kinds)));
+    runtime.Send(IEventHandle::New(aid, runtime.Sender, NActors::NewEvent<TEvPrivate::TEvSetSubscription>(kinds)));
 }
 
 } // anonymous namespace
@@ -545,7 +545,7 @@ config:
             UNIT_ASSERT(received.GetPileupReplicas());
 
             // Process the subscriber's ACK before adding another subscriber.
-            runtime.Send(IEventHandle::Create(dispatcher, runtime.Sender,
+            runtime.Send(IEventHandle::New(dispatcher, runtime.Sender,
                 NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
             runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         }
@@ -1737,7 +1737,7 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
     }
 
     TConfigsDispatcherState QueryState(TTenantTestRuntime& runtime, TActorId dispatcherId) {
-        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
+        runtime.Send(IEventHandle::New(dispatcherId, runtime.Sender, NActors::NewEvent<TEvConfigsDispatcher::TEvGetStateRequest>()));
         TAutoPtr<IEventHandle> handle;
         auto response = runtime.GrabEdgeEventRethrow<TEvConfigsDispatcher::TEvGetStateResponse>(handle);
         return response->State;
@@ -2105,7 +2105,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
+        runtime.Send(IEventHandle::New(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
         const TString& answer = response->Answer;
@@ -2151,7 +2151,7 @@ selector_config: []
         auto request = MakeHolder<THttpRequest>(HTTP_METHOD_GET);
         request->HttpHeaders.AddHeader("Content-Type", "application/json");
         NMonitoring::TMonService2HttpRequest monReq(nullptr, request.Get(), nullptr, nullptr, "", nullptr);
-        runtime.Send(IEventHandle::Create(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
+        runtime.Send(IEventHandle::New(dispatcherId, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
@@ -2219,7 +2219,7 @@ config:
         auto subscriptionState = [&]() {
             THttpRequest request(HTTP_METHOD_GET);
             NMonitoring::TMonService2HttpRequest monReq(nullptr, &request, nullptr, nullptr, "", nullptr);
-            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
+            runtime.Send(IEventHandle::New(dispatcherId, runtime.Sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             TAutoPtr<IEventHandle> responseHandle;
             const auto* response = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(responseHandle);
             const auto& answer = response->Answer;

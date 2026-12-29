@@ -9,15 +9,6 @@
 
 #include <memory.h>
 
-/*
- * This header contains MakeJoinHypergraph function to construct the hypergraph from inner optimizer nodes.
- * Pipeline works as follows:
- *      1) MakeJoinHypergraph calls MakeJoinHypergraphRec recursively.
- *      2) MakeJoinHypergraphRec calls MakeHyperedge for each join node.
- *      3) MakeHyperedge finds conflicts with TConflictRulesCollector and collect them into TES.
- * If join has conflicts or complex predicate, then MakeHyperedge will create a complex edge.
- */
-
 namespace NKikimr::NKqp {
 
 inline TVector<TString> GetConditionUsedRelationNames(const TVector<TJoinColumn>& lhs, const TVector<TJoinColumn>& rhs) {
@@ -32,6 +23,10 @@ inline TVector<TString> GetConditionUsedRelationNames(const TVector<TJoinColumn>
     return res;
 }
 
+// Start with the relations named in the predicate (SES). Keep an entire
+// input if it has no key here, is marked ANY, or belongs to a fixed join.
+// Then apply conflict rules and split the resulting TES along the original
+// join. For (A LEFT JOIN B) INNER JOIN C ON B.k = C.k this gives AB -> C.
 template <typename TNodeSet>
 typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
     TJoinHypergraph<TNodeSet>& graph,
@@ -59,6 +54,9 @@ typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
 
     TNodeSet TES = ConvertConflictRulesIntoTES(SES, conflictRules);
 
+    // Only the endpoints carry these conflicts into DPHyp. Any rules left
+    // after closure are discarded here. Compare the separate applicability
+    // check in Moerkotte, Fender and Eich (SIGMOD 2013), Section 6.1.
     TNodeSet left = TES & subtreeNodes[joinNode->LeftArg];
     TNodeSet right = TES & subtreeNodes[joinNode->RightArg];
 
@@ -83,7 +81,10 @@ void AddHyperedges(
     const TVector<TJoinColumn>& leftJoinKeys,
     const TVector<TJoinColumn>& rightJoinKeys
 ) {
-    // ANY selects a representative using the entire tuple of ON keys.
+    // Group ordinary inner equalities by relation pair. A.x = C.x and
+    // B.y = C.y can then connect different cuts. Keep the keys together
+    // for other join kinds and for ANY, which selects a representative
+    // using the entire tuple of ON keys.
     if (joinNode->JoinType != EJoinKind::InnerJoin || joinNode->LeftAny || joinNode->RightAny || leftJoinKeys.size() <= 1) {
         graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys));
         return;
@@ -156,14 +157,16 @@ void MakeJoinHypergraphRec(
     AddHyperedges<TNodeSet>(graph, joinNode, subtreeNodes, joinNode->LeftJoinKeys, joinNode->RightJoinKeys);
 }
 
+// A hyperedge can merge two components once each endpoint lies in one
+// component. For example, an explicit A CROSS JOIN B can enable AB -> C
+// on the next pass. Keep only the cross joins that merged components.
 template<typename TNodeSet>
 void AddCrossJoins(TJoinHypergraph<TNodeSet>& graph,
                    TVector<typename TJoinHypergraph<TNodeSet>::TEdge>& crossJoins) {
 
     TDisjointSets connectedComponents(graph.GetNodes().size());
 
-    // If all nodes in nodeSet lie in the same connected component returns
-    // canonical element of that component, otherwise -1
+    // Return the common component ID or -1 if this endpoint spans several.
     auto getCommonComponent = [&connectedComponents](TNodeSet nodeSet) -> i32 {
         i32 previousComponent = -1;
         for (ui32 i = 0; i < nodeSet.size(); ++ i) {
@@ -181,22 +184,17 @@ void AddCrossJoins(TJoinHypergraph<TNodeSet>& graph,
     };
 
     auto applyEdgeIfEnabled = [&](const typename TJoinHypergraph<TNodeSet>::TEdge& edge) {
-        // For edge to become "active", lhs nodes have to form a connected
-        // hypersubgraph and rhs nodes also have to form connected hypersubgraph
-
         i32 componentLHS = getCommonComponent(edge.Left);
         if (componentLHS == -1) {
-            return false; // lhs nodes are not connected, can't enable the edge
+            return false;
         }
 
         i32 componentRHS = getCommonComponent(edge.Right);
         if (componentRHS == -1) {
-            return false; // rhs nodes are not connected, can't enable the edge
+            return false;
         }
 
         if (componentLHS == componentRHS) {
-            // Enabling the edge wouldn't change anything, both sides are already
-            // in the same connected component -- nothing changes
             return false;
         }
 
@@ -211,7 +209,7 @@ void AddCrossJoins(TJoinHypergraph<TNodeSet>& graph,
     do {
         hasChanged = false;
 
-        // Try to re-enable any of the hyperedges that might have become active
+        // Try predicate edges before cross joins on each pass.
         for (ui32 i = 0; i < graph.GetEdges().size(); ++ i) {
             if (isEdgeActive[i]) {
                 continue;
@@ -220,12 +218,10 @@ void AddCrossJoins(TJoinHypergraph<TNodeSet>& graph,
             auto& edge = graph.GetEdge(i);
             bool wasEdgeApplied = applyEdgeIfEnabled(edge);
 
-            // Mark edge as active not to recheck on every iteration:
             isEdgeActive[i] |= wasEdgeApplied;
             hasChanged |= wasEdgeApplied;
         }
 
-        // Check if any of the cross joins reduce number of connected components
         for (auto& edge : crossJoins) {
             bool wasEdgeApplied = applyEdgeIfEnabled(edge);
             if (wasEdgeApplied) {
@@ -236,17 +232,16 @@ void AddCrossJoins(TJoinHypergraph<TNodeSet>& graph,
         }
     } while (hasChanged);
 
-
-    // After all missing cross joins have been added, the graph
-    // has to become fully connected:
     Y_ENSURE(connectedComponents.SetCount() == 1);
 
-    // Add all missing cross joins to the hypergraph
     for (auto& edge : enabledCrossJoins) {
         graph.AddEdge(edge);
     }
 }
 
+// Build predicate edges bottom-up, infer equalities, then connect remaining
+// components with cross joins from the input tree. Apply join order hints
+// last so they also constrain inferred edges.
 template <typename TNodeSet>
 TJoinHypergraph<TNodeSet> MakeJoinHypergraph(
     const std::shared_ptr<IBaseOptimizerNode>& joinTree,

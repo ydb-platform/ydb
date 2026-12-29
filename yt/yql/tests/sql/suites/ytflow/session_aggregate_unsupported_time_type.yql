@@ -1,0 +1,13 @@
+use plato;
+
+pragma Engine = "ytflow";
+
+insert into Output
+select
+    key,
+    count(*) as count_values,
+    0ul as count_if_values
+from Input
+group by
+    key,
+    SessionWindow(Unwrap(ts), Interval("PT5S"));

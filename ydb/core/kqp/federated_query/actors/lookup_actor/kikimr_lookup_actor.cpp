@@ -203,8 +203,9 @@ public:
         , IsMultiMatches(args.IsMultiMatches)
         , SelectBody(MakeSelect())
         , SelectWithKeys(MakeSelectWithKeys())
+        , StatsLevel(args.StatsLevel)
     {
-        switch (args.StatsLevel) {
+        switch (StatsLevel) {
             // Shift priorities by one level (minimum level is Basic)
 #define TRANSLATE(DQ, PROTO)                        \
     case TCollectStatsLevel::DQ:                    \
@@ -252,6 +253,11 @@ private:
         CpuTime = component->GetCounter("CpuUs", true);
         InFlight = component->GetCounter("InFlight");
         ActiveSessions = component->GetCounter("Sessions");
+        ErrorsGroup = component;
+        if (StatsLevel != TCollectStatsLevel::Profile) {
+            // We don't need detailed by-query/by-task error statistics
+            ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "")->GetSubgroup("tx_id", "");
+        }
     }
 
 public:
@@ -395,7 +401,12 @@ private:   // events
     }
 
     void SendRetryOrError(TLookupState::TPtr state, Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
-        if (IsRetryableError(status) && state->Backoff.HasMore()) {
+        auto isRetry = IsRetryableError(status) && state->Backoff.HasMore();
+        if (ErrorsGroup) {
+            // assumed to be rare, not performance-critical
+            ErrorsGroup->GetSubgroup("Status", ToString(status))->GetCounter((isRetry ? "Retries" : "Errors"), true)->Inc();
+        }
+        if (isRetry) {
             auto delay = state->Backoff.Next();
             YDB_LOG_WARN("Retrievable error",
                     COMMON_LOG,
@@ -1035,6 +1046,7 @@ private:
     NYql::NUdf::ITypeInfoHelper::TPtr TypeInfoHelper = new NKikimr::NMiniKQL::TTypeInfoHelper();
     const TString SelectBody;
     const TString SelectWithKeys;
+    const TCollectStatsLevel StatsLevel;
     TVector<TSessionState::TPtr> Sessions;
     TSet<TLookupState::TPtr> InflightRequests;
     ui64 InflightCreateSession = 0;
@@ -1050,6 +1062,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr CpuTime;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr ActiveSessions;
+    ::NMonitoring::TDynamicCounterPtr ErrorsGroup;
     static constexpr size_t MaxSupportedFullscanRequest = 20000;
 };   // namespace NYql::NDq
 

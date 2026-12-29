@@ -50,7 +50,7 @@ void ExternalNodesFromInputTuple(const TComputationNodeFactoryContext& ctx, TCal
 
 } // namespace NDqHashOperatorCommon
 
-// Has to be consistent with TDqProgramBuilder::BuildCommonCombinerParams
+// Has to be consistent with TDqProgramBuilder::BuildHashOperator
 namespace NDqHashOperatorParams
 {
     enum : ui32 {
@@ -75,6 +75,7 @@ namespace NDqHashOperatorParams
 
     enum : ui32 {
         AggregateParamEnableSpilling = 0,
+        AggregateParamEnableSetSpilling = 2,
     };
 };
 

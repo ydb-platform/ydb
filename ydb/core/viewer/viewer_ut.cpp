@@ -2209,6 +2209,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
     struct TClusterBridgeOptions {
         bool OffloadMerge = false;
         bool IncludeSyncInfo = false;
+        bool IncludeNotEstimatedGroup = false;
         std::optional<ui64> DatabaseCountsGeneration;
         bool DatabaseCountsUnattributedPool = false;
         bool DatabaseCountsMixedOwner = false;
@@ -2406,6 +2407,13 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         info->SetBridgeSyncRemainingBytes(1200);
                         info->SetBridgeSyncCopyBytesPerSecond(100);
                         info->SetBridgeSyncRemainingBytesComplete(true);
+                        if (options.IncludeNotEstimatedGroup) {
+                            auto* waiting = record.AddEntries();
+                            waiting->MutableKey()->SetGroupId(2);
+                            bridgeInfo->Piles[2].BridgePileId.CopyToProto(waiting->MutableInfo(),
+                                &NKikimrSysView::TGroupInfo::SetBridgePileId);
+                            waiting->MutableInfo()->SetBridgeSyncStage("BLOCKS");
+                        }
                     }
                     if (options.DropClusterResponses && isClusterActor(ev->GetRecipientRewrite())) {
                         return TTestActorRuntime::EEventAction::DROP;
@@ -2650,6 +2658,19 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(pools.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(pools[0]["Name"].GetStringSafe(), "static");
         UNIT_ASSERT_VALUES_EQUAL(pools[0]["Sync"]["BytesRemaining"].GetStringRobust(), "1200");
+    }
+
+    Y_UNIT_TEST(ClusterBridgeSyncHasNoTimeLeftUntilAllGroupsAreEstimated) {
+        const auto json = GetClusterBridgeInfo({.IncludeSyncInfo = true, .IncludeNotEstimatedGroup = true});
+        const auto& pile = json["BridgeInfo"]["Piles"].GetArraySafe().at(1);
+        const auto& pools = pile["StoragePools"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(pools.size(), 1);
+        for (const auto* sync : {&pile["Sync"], &pools[0]["Sync"]}) {
+            UNIT_ASSERT_VALUES_EQUAL((*sync)["BytesRemaining"].GetStringRobust(), "1200");
+            UNIT_ASSERT_VALUES_EQUAL((*sync)["BytesPerSecond"].GetStringRobust(), "100");
+            UNIT_ASSERT_VALUES_EQUAL((*sync)["GroupsNotEstimated"].GetUIntegerSafe(), 1);
+            UNIT_ASSERT(!sync->Has("SecondsLeft"));
+        }
     }
 
     Y_UNIT_TEST_TWIN(ClusterBridgeDatabaseCounts, staleGeneration) {

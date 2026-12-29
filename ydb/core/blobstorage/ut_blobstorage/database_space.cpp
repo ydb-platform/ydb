@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
 
         void SendToNodeWarden(std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> ev, ui32 nodeId) {
-            Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
+            Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
         }
 
         // report VDisk's space color through its NodeWarden the way VDisk does
@@ -299,6 +299,53 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         for (size_t i = unblocked; i < subscriber.States->size(); ++i) {
             UNIT_ASSERT(!subscriber.States->at(i).GetExhausted());
         }
+    }
+
+    Y_UNIT_TEST(SeparateDatabaseSpaceErrors) {
+        TTestContext ctx;
+        const ui32 nodeId = ctx.Env.Settings.ControllerNodeId + 1;
+        const TSubscriber subscriber = ctx.Subscribe(nodeId);
+        const auto timeout = TDuration::Seconds(10);
+        UNIT_ASSERT(!ctx.WaitState(subscriber, false, timeout).HasSeparateStorageSpaceErrors());
+
+        const auto [diskNodeId, pdiskId] = ctx.GetSomePDisk();
+        ctx.Env.SetPDiskStatusFlags(diskNodeId, pdiskId, TColor::YELLOW);
+        UNIT_ASSERT(!ctx.WaitState(subscriber, true, timeout).HasSeparateStorageSpaceErrors());
+
+        auto setSeparateErrors = [&](bool enabled) {
+            const size_t numStates = subscriber.States->size();
+            NKikimrBlobStorage::TConfigRequest request;
+            request.AddCommand()->MutableUpdateSettings()->AddEnableSeparateDatabaseSpaceErrors(enabled);
+            const auto response = ctx.Env.Invoke(request);
+            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+            const auto& state = ctx.WaitState(subscriber, true, timeout, numStates);
+            UNIT_ASSERT_VALUES_EQUAL(state.HasSeparateStorageSpaceErrors(), enabled);
+            UNIT_ASSERT_VALUES_EQUAL(state.GetSeparateStorageSpaceErrors(), enabled);
+        };
+
+        setSeparateErrors(true);
+        // A second subscriber on the same node receives the cached state from NodeWarden.
+        const auto second = ctx.Subscribe(nodeId);
+        UNIT_ASSERT(ctx.WaitState(second, true, timeout).GetSeparateStorageSpaceErrors());
+        setSeparateErrors(false);
+
+        // A single settings update must publish the new block and its reporting mode together.
+        ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
+        ctx.WaitState(subscriber, false, timeout);
+        const size_t numStates = subscriber.States->size();
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* settings = request.AddCommand()->MutableUpdateSettings();
+        settings->AddDatabaseSpaceBlockColor(TColor::YELLOW);
+        settings->AddEnableSeparateDatabaseSpaceErrors(true);
+        const auto response = ctx.Env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        UNIT_ASSERT(ctx.WaitState(subscriber, true, timeout, numStates).GetSeparateStorageSpaceErrors());
+        UNIT_ASSERT((*subscriber.States)[numStates].GetSeparateStorageSpaceErrors());
+
+        ctx.RestartControllerKeepingBlocked(subscriber, "BS_CONTROLLER restart with separate errors");
+        UNIT_ASSERT(subscriber.States->back().GetSeparateStorageSpaceErrors());
+        ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
+        UNIT_ASSERT(!ctx.WaitState(subscriber, false, timeout).HasSeparateStorageSpaceErrors());
     }
 
     Y_UNIT_TEST(InvalidThresholds) {

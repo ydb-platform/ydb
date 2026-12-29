@@ -22,7 +22,7 @@ import ydb
 from library.python import resource
 
 from ydb.tests.stress.common.common import (
-    _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase, drop_table_if_exists, idempotent_ddl_retry_settings,
+    _WORKER_SHUTDOWN_TIMEOUT, WorkloadBase, drop_table_if_exists, idempotent_retry_settings,
 )
 from ydb.tests.stress.oltp_workload.workload.type.secondary_index_schema import (
     DEFAULT_ONLINE_PROBABILITY, generate_table, schema_schedule,
@@ -282,7 +282,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
             try:
                 with self._stats_lock:
                     self._pending_drops.add(path)
-                self.client.query(ddl, is_ddl=True, retry_settings=idempotent_ddl_retry_settings())
+                self.client.query(ddl, is_ddl=True, retry_settings=idempotent_retry_settings())
                 if self.is_stop_requested():
                     return
                 try:

@@ -3,9 +3,7 @@ UNITTEST_FOR(ydb/services/ydb)
 FORK_SUBTESTS()
 
 # Discard .debug_aranges to avoid DWARF32 relocation overflow
-IF (OS_LINUX)
-    LINKER_SCRIPT(${ARCADIA_ROOT}/ydb/apps/ydbd/strip_debug.ld)
-ENDIF()
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
 
 REQUIREMENTS(cpu:1)
 IF (SANITIZER_TYPE)

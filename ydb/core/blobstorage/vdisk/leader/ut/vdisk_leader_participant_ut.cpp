@@ -142,7 +142,7 @@ struct TParticipantFixture {
 
     TEvBlobStorage::TEvVDiskLeaderElectionHello::TPtr PrepareConnection(ui32 orderNumber) {
         auto readiness = GrabReadiness(orderNumber);
-        Runtime.Send(IEventHandle::Create(readiness->Sender, ServiceIds[orderNumber],
+        Runtime.Send(IEventHandle::New(readiness->Sender, ServiceIds[orderNumber],
             new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false,
                 VDiskLeaderElectionProtocolVersion), 0, readiness->Cookie));
         auto hello = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVDiskLeaderElectionHello>(
@@ -168,7 +168,7 @@ struct TParticipantFixture {
         record.SetCookie(hello->Get()->Record.GetCookie());
         record.MutableState()->CopyFrom(MakeState(NKikimrBlobStorage::EVDiskStatus::READY));
         record.SetStateSeq(70 + orderNumber);
-        Runtime.SendAsync(IEventHandle::Create(hello->Sender, RemoteParticipants[orderNumber], result.release(),
+        Runtime.SendAsync(IEventHandle::New(hello->Sender, RemoteParticipants[orderNumber], result.release(),
             0, hello->Cookie));
         TDispatchOptions options;
         options.OnlyMailboxes.emplace_back(hello->Sender.NodeId(), hello->Sender.Hint());
@@ -188,13 +188,13 @@ struct TParticipantFixture {
     }
 
     void Reconnect(ui32 orderNumber) {
-        Runtime.SendAsync(IEventHandle::Create(PeerActors[orderNumber], ServiceIds[orderNumber],
+        Runtime.SendAsync(IEventHandle::New(PeerActors[orderNumber], ServiceIds[orderNumber],
             NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(ServiceIds[orderNumber].NodeId())));
         TDispatchOptions options;
         options.OnlyMailboxes.emplace_back(PeerActors[orderNumber].NodeId(), PeerActors[orderNumber].Hint());
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
         UNIT_ASSERT(Runtime.DispatchEvents(options, WaitTimeout));
-        Runtime.Send(IEventHandle::Create(PeerActors[orderNumber], ServiceIds[orderNumber],
+        Runtime.Send(IEventHandle::New(PeerActors[orderNumber], ServiceIds[orderNumber],
             new TEvBlobStorage::TEvVReadyNotify()));
         Connect(orderNumber);
     }
@@ -209,7 +209,7 @@ struct TParticipantFixture {
 
     void CompleteMetadata(const TEvCommitVDiskMetadata::TPtr& request,
             NKikimrProto::EReplyStatus status = NKikimrProto::OK, const TActorId& participant = {}) {
-        Runtime.Send(IEventHandle::Create(participant ? participant : Participant, Metadata,
+        Runtime.Send(IEventHandle::New(participant ? participant : Participant, Metadata,
             NActors::NewEvent<TEvCommitVDiskMetadataDone>(status), 0, request->Cookie));
     }
 
@@ -246,12 +246,12 @@ struct TParticipantFixture {
 
     void SendHello(std::unique_ptr<TEvBlobStorage::TEvVDiskLeaderElectionHello> hello, ui32 replyTo,
             ui64 envelopeCookie) {
-        Runtime.Send(IEventHandle::Create(Participant, RemoteParticipants[replyTo], hello.release(), 0, envelopeCookie));
+        Runtime.Send(IEventHandle::New(Participant, RemoteParticipants[replyTo], hello.release(), 0, envelopeCookie));
     }
 
     void SendRequest(std::unique_ptr<TRequestVote> request, ui32 replyTo, ui64 envelopeCookie,
             const TActorId& participant = {}) {
-        Runtime.Send(IEventHandle::Create(participant ? participant : Participant, RemoteParticipants[replyTo],
+        Runtime.Send(IEventHandle::New(participant ? participant : Participant, RemoteParticipants[replyTo],
             request.release(), 0, envelopeCookie));
     }
 
@@ -290,13 +290,13 @@ struct TParticipantFixture {
         if (mutate) {
             mutate(result->Record);
         }
-        Runtime.Send(IEventHandle::Create(request->Sender, RemoteParticipants[voter], result.release(),
+        Runtime.Send(IEventHandle::New(request->Sender, RemoteParticipants[voter], result.release(),
             0, request->Cookie));
     }
 
     void SendWrappedVoteResult(const TRequestVote::TPtr& request, ui32 voter, ui64 runGuid, ui64 epoch) {
         auto result = MakeVoteResult(request, voter);
-        Runtime.Send(IEventHandle::Create(Participant, PeerActors[voter],
+        Runtime.Send(IEventHandle::New(Participant, PeerActors[voter],
             NActors::NewEvent<TEvVDiskLeaderPeerMessage>(Info->GetVDiskId(voter), runGuid, epoch,
                 ConnectionCookies[voter], std::move(result))));
     }
@@ -331,14 +331,14 @@ struct TParticipantFixture {
         if (mutate) {
             mutate(result->Record);
         }
-        Runtime.Send(IEventHandle::Create(request->Sender, RemoteParticipants[orderNumber], result.release(),
+        Runtime.Send(IEventHandle::New(request->Sender, RemoteParticipants[orderNumber], result.release(),
             0, request->Cookie));
     }
 
     void SendWrappedHeartbeatResult(const THeartbeat::TPtr& request, ui32 orderNumber, ui64 runGuid,
             ui64 epoch, ui64 connectionCookie) {
         auto result = MakeHeartbeatResult(request, orderNumber);
-        Runtime.Send(IEventHandle::Create(Participant, PeerActors[orderNumber],
+        Runtime.Send(IEventHandle::New(Participant, PeerActors[orderNumber],
             NActors::NewEvent<TEvVDiskLeaderPeerMessage>(Info->GetVDiskId(orderNumber), runGuid, epoch,
                 connectionCookie, std::move(result))));
     }
@@ -451,7 +451,7 @@ struct TParticipantFixture {
     void SendRemoteHeartbeat(std::unique_ptr<THeartbeat> request, ui32 source,
             ui64 connectionEpoch, const TActorId& participant = {}) {
         const auto recipient = participant ? participant : Participant;
-        Runtime.Send(IEventHandle::Create(recipient, RemoteParticipants[source], request.release(), 0, connectionEpoch));
+        Runtime.Send(IEventHandle::New(recipient, RemoteParticipants[source], request.release(), 0, connectionEpoch));
     }
 
     THeartbeatResult::TPtr GrabHeartbeatResult(ui32 source) {
@@ -471,7 +471,7 @@ struct TParticipantFixture {
         UNIT_ASSERT(!commit->Get()->ElectionState->HasVotedFor());
         AssertNoEvents(RemoteParticipants[source]);
         AssertNoEvents(skeleton ? skeleton : Skeleton);
-        Runtime.Send(IEventHandle::Create(participant ? participant : Participant, metadata ? metadata : Metadata,
+        Runtime.Send(IEventHandle::New(participant ? participant : Participant, metadata ? metadata : Metadata,
             NActors::NewEvent<TEvCommitVDiskMetadataDone>(NKikimrProto::OK), 0, commit->Cookie));
         auto elected = GrabLeader(skeleton);
         UNIT_ASSERT(elected->Get()->Token.LeaderId == Info->GetVDiskId(source));
@@ -487,7 +487,7 @@ struct TParticipantFixture {
     }
 
     void Disconnect(ui32 voter) {
-        Runtime.Send(IEventHandle::Create(Participant, PeerActors[voter],
+        Runtime.Send(IEventHandle::New(Participant, PeerActors[voter],
             NActors::NewEvent<TEvVDiskLeaderVDiskDisconnected>(Info->GetVDiskId(voter), RemoteRunGuid(voter), PeerEpochs[voter])));
     }
 
@@ -539,7 +539,7 @@ Y_UNIT_TEST(ReplacementRunHelloResetsOutgoingSession) {
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetPeerRunGuid(), replacementRunGuid);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.PeerActors[1], fixture.ServiceIds[1],
+    fixture.Runtime.Send(IEventHandle::New(fixture.PeerActors[1], fixture.ServiceIds[1],
         new TEvBlobStorage::TEvVReadyNotify()));
     fixture.GrabReadiness(1);
     UNIT_ASSERT(fixture.PeerEpochs[1] > oldEpoch);
@@ -558,7 +558,7 @@ Y_UNIT_TEST(ReverseHelloBeforeOldOutgoingCompletionResetsSession) {
 
     fixture.CompleteConnection(outgoing, 1);
     fixture.DispatchConnected();
-    fixture.Runtime.Send(IEventHandle::Create(fixture.PeerActors[1], fixture.ServiceIds[1],
+    fixture.Runtime.Send(IEventHandle::New(fixture.PeerActors[1], fixture.ServiceIds[1],
         new TEvBlobStorage::TEvVReadyNotify()));
     fixture.GrabReadiness(1);
     UNIT_ASSERT(fixture.PeerEpochs[1] > outgoing->Cookie);
@@ -582,7 +582,7 @@ Y_UNIT_TEST(LateOldReverseHelloDoesNotPinReplacementSession) {
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetPeerRunGuid(), oldRunGuid);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.PeerActors[1], fixture.ServiceIds[1],
+    fixture.Runtime.Send(IEventHandle::New(fixture.PeerActors[1], fixture.ServiceIds[1],
         new TEvBlobStorage::TEvVReadyNotify()));
     fixture.Connect(1);
     fixture.DispatchConnected();
@@ -599,7 +599,7 @@ Y_UNIT_TEST(UpdateStateIsForwardedAcrossReconnectAndRejectsStaleSequences) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.LastHello.GetStateSeq(), InitialStateSeq);
     CheckState(fixture.LastHello.GetState(), NKikimrBlobStorage::EVDiskStatus::READY);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq + 1,
             MakeState(NKikimrBlobStorage::EVDiskStatus::REPLICATING))));
     TDispatchOptions options;
@@ -607,9 +607,9 @@ Y_UNIT_TEST(UpdateStateIsForwardedAcrossReconnectAndRejectsStaleSequences) {
     options.FinalEvents.emplace_back(TEvBlobStorage::EvVDiskLeaderUpdateState);
     UNIT_ASSERT(fixture.Runtime.DispatchEvents(options, WaitTimeout));
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq + 1, MakeState(NKikimrBlobStorage::EVDiskStatus::ERROR))));
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq, MakeState(NKikimrBlobStorage::EVDiskStatus::ERROR))));
     const ui64 oldEpoch = fixture.PeerEpochs[1];
     fixture.Reconnect(1);
@@ -625,7 +625,7 @@ Y_UNIT_TEST(IneligibleStateUpdatesCancelPendingCampaigns) {
         fixture.Connect(1);
         fixture.AdvanceElection();
         auto commit = fixture.GrabMetadata();
-        fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+        fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
             NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq + 1, MakeState(status))));
         fixture.CompleteMetadata(commit);
         fixture.AssertNoEvents(fixture.ServiceIds[1]);
@@ -669,7 +669,7 @@ Y_UNIT_TEST(HigherTermGrantWaitsForDurableVoteAndIgnoresStaleCompletion) {
     fixture.SendRequest(fixture.MakeRequest(1, 4, TParticipantFixture::RemoteRunGuid(1), 31), 1, 41);
     fixture.AssertNoEvents(fixture.RemoteParticipants[1]);
     fixture.AssertNoEvents(fixture.Metadata);
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Metadata,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Metadata,
         NActors::NewEvent<TEvCommitVDiskMetadataDone>(NKikimrProto::OK), 0, commit->Cookie + 1));
     fixture.AssertNoEvents(fixture.RemoteParticipants[1]);
 
@@ -701,7 +701,7 @@ Y_UNIT_TEST(NewGenerationSupersedesInflightResetAndStaleDone) {
     UNIT_ASSERT(!firstReset->Get()->ElectionState->HasVotedFor());
 
     auto newInfo = MakeInfo(3, fixture.ServiceIds);
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVGenerationChange>(newInfo->GetVDiskId(0), newInfo)));
     fixture.AssertNoEvents(fixture.Metadata);
     fixture.CompleteMetadata(firstReset);
@@ -709,7 +709,7 @@ Y_UNIT_TEST(NewGenerationSupersedesInflightResetAndStaleDone) {
     UNIT_ASSERT_VALUES_EQUAL(secondReset->Get()->ElectionState->GetGroupGeneration(), 3u);
     UNIT_ASSERT(secondReset->Cookie != firstReset->Cookie);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Metadata,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Metadata,
         NActors::NewEvent<TEvCommitVDiskMetadataDone>(NKikimrProto::OK), 0, firstReset->Cookie));
     fixture.AssertNoEvents(fixture.Metadata);
     fixture.AssertNoEvents(fixture.ServiceIds[1]);
@@ -767,7 +767,7 @@ Y_UNIT_TEST(CompetingSameTermCandidatesCannotBothWin) {
     const ui64 firstRun = firstCommit->Get()->ElectionState->GetCandidateRunGuid();
     const ui64 secondRun = secondCommit->Get()->ElectionState->GetCandidateRunGuid();
     fixture.CompleteMetadata(firstCommit);
-    fixture.Runtime.Send(IEventHandle::Create(second, secondMetadata,
+    fixture.Runtime.Send(IEventHandle::New(second, secondMetadata,
         NActors::NewEvent<TEvCommitVDiskMetadataDone>(NKikimrProto::OK), 0, secondCommit->Cookie));
 
     fixture.SendRequest(fixture.MakeRequest(2, 1, secondRun, 71), 2, 81);
@@ -836,7 +836,7 @@ Y_UNIT_TEST(SplitVoteLoserAndItsVoterFollowTheSameTermLeader) {
         const ui64 run = TParticipantFixture::RemoteRunGuid(winner);
         for (ui64 seq = 1; seq <= 4; ++seq) {
             auto heartbeat = fixture.MakeRemoteHeartbeat(winner, 0, 1, run, 90 + seq, seq, 1, {2, 3, 4, 5}, true);
-            fixture.Runtime.Schedule(IEventHandle::Create(fixture.Participant, fixture.RemoteParticipants[winner],
+            fixture.Runtime.Schedule(IEventHandle::New(fixture.Participant, fixture.RemoteParticipants[winner],
                 heartbeat.release(), 0, 81), ElectionTimeout / 2);
             UNIT_ASSERT_VALUES_EQUAL(fixture.GrabHeartbeatResult(winner)->Get()->Record.GetHeartbeatSeq(), seq);
             if (seq == 1) {
@@ -1107,7 +1107,7 @@ Y_UNIT_TEST(ExplicitRemovalTimeoutAndDelayedHeartbeatAreFenced) {
     record.SetCookie(777);
     record.SetTerm(3);
     record.SetReason(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.RemoteParticipants[1], removal.release(), 0, 500));
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.RemoteParticipants[1], removal.release(), 0, 500));
     auto removed = fixture.GrabRemoved();
     CheckRemovalReason(removed->Get()->Reason,
         NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::QUORUM_LOST);
@@ -1212,7 +1212,7 @@ Y_UNIT_TEST(StateReportsAreFencedAndDoNotCreateConnections) {
         return report;
     };
     auto sendReport = [&](std::unique_ptr<TStateReport> report, ui32 source, ui64 epoch) {
-        fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.RemoteParticipants[source],
+        fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.RemoteParticipants[source],
             report.release(), 0, epoch));
     };
 
@@ -1248,7 +1248,7 @@ Y_UNIT_TEST(FollowerReportsStateOnLeaderAcceptanceAndLocalChanges) {
     UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetLeaderRunGuid(), TParticipantFixture::RemoteRunGuid(1));
     UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetCookie(), fixture.ConnectionCookies[1]);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq + 1,
             MakeState(NKikimrBlobStorage::EVDiskStatus::REPLICATING))));
     report = fixture.Runtime.GrabEdgeEventRethrow<TStateReport>(fixture.ServiceIds[1], WaitTimeout);
@@ -1275,7 +1275,7 @@ Y_UNIT_TEST(HigherTermAndIneligibleStateRemoveSelfLeader) {
     {
         TParticipantFixture fixture;
         fixture.ElectSelf();
-        fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+        fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
             NActors::NewEvent<TEvVDiskLeaderUpdateState>(InitialStateSeq + 1,
                 MakeState(NKikimrBlobStorage::EVDiskStatus::ERROR))));
         auto removed = fixture.GrabRemoved();
@@ -1289,7 +1289,7 @@ Y_UNIT_TEST(GenerationChangeRemovesRemoteLeaderBeforeReset) {
     TParticipantFixture fixture;
     fixture.AcceptRemoteLeader(1, 0, 3, 3001, 1);
     auto newInfo = MakeInfo(3, fixture.ServiceIds);
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Participant, fixture.Skeleton,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Participant, fixture.Skeleton,
         NActors::NewEvent<TEvVGenerationChange>(newInfo->GetVDiskId(0), newInfo)));
     auto removed = fixture.GrabRemoved();
     CheckRemovalReason(removed->Get()->Reason,

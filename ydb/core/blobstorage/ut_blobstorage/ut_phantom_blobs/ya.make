@@ -1,7 +1,9 @@
 UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(33)
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(33)
+ENDIF()
 
 SIZE(MEDIUM)
 

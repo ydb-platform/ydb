@@ -2,7 +2,9 @@ PY3TEST()
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 
 FORK_SUBTESTS()
-SPLIT_FACTOR(12)
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(12)
+ENDIF()
 
 TEST_SRCS(
     set_compression.py

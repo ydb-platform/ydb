@@ -145,6 +145,11 @@ message TActorSystemConfig {
 
     optional uint32 MinLocalQueueSize = 20;
     optional uint32 MaxLocalQueueSize = 21;
+
+    // Do not count the time threads spend spinning in active wait for events (see SpinThreshold) as pool usage.
+    // Affects the usage published to whiteboard and everything derived from it: metrics reported to Hive,
+    // health check, viewer, .sys/nodes, KQP resource manager.
+    optional bool ExcludeSpinFromPoolUsage = 29 [default = true];
 }
 
 message TStaticNameserviceConfig {

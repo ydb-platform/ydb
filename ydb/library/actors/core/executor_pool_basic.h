@@ -160,7 +160,6 @@ namespace NActors {
         TAtomic MaxUtilizationCounter = 0;
         TAtomic MaxUtilizationAccumulator = 0;
         TAtomic WrongWakenedThreadCount = 0;
-        std::atomic<ui64> SpinningTimeUs;
 
         TAtomic ThreadCount;
         std::atomic<float> SharedCpuQuota = 0.0;

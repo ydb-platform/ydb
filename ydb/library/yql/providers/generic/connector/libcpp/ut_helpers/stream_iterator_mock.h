@@ -9,9 +9,8 @@ class TStreamIteratorMock: public IStreamIterator<TResponse> {
 public:
     using TPtr = typename std::shared_ptr<TStreamIteratorMock<TResponse>>;
 
-    TStreamIteratorMock<TResponse>()
-        : Responses_({})
-        , Index_(0)
+    explicit TStreamIteratorMock(NYdbGrpc::TGrpcStatus finalStatus = { grpc::StatusCode::OUT_OF_RANGE, "Read EOF" })
+        : FinalStatus_(std::move(finalStatus))
     {
     }
 
@@ -23,11 +22,7 @@ public:
             return future;
         }
 
-        // special message - mark of the end of the stream
-        auto future = NThreading::MakeFuture<TResult<TResponse>>(
-            { NYdbGrpc::TGrpcStatus("Read EOF", grpc::StatusCode::OUT_OF_RANGE, false), std::nullopt });
-
-        return future;
+        return NThreading::MakeFuture<TResult<TResponse>>({ FinalStatus_, std::nullopt });
     }
 
     TVector<TResponse>& Responses() {
@@ -39,7 +34,8 @@ public:
 
 private:
     TVector<TResponse> Responses_;
-    std::size_t Index_;
+    std::size_t Index_ = 0;
+    NYdbGrpc::TGrpcStatus FinalStatus_;
 };
 
 using TListSplitsStreamIteratorMock = TStreamIteratorMock<NApi::TListSplitsResponse>;

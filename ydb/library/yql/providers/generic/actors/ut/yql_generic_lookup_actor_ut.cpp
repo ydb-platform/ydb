@@ -7,6 +7,7 @@
 #include <ydb/library/yql/providers/generic/connector/libcpp/ut_helpers/test_creds.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/minikql/computation/mkql_key_payload_value_lru_cache.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
@@ -325,6 +326,83 @@ Y_UNIT_TEST_SUITE(GenericProviderLookupActor) {
         auto callLookupActor = new TCallLookupActor(std::move(alloc), std::move(lookupActorFactory), std::move(callback), edge, fullscanLimit);
         runtime.Register(callLookupActor);
         runtime.GrabEdgeEventRethrow<NActors::TEvents::TEvWakeup>(edge);
+    }
+
+    Y_UNIT_TEST_QUAD(LookupRetryAfterPartialRead, MultiMatches, Fullscan) {
+        using TLookup = NYql::NDq::IDqAsyncLookupSource;
+        using namespace NKikimr::NMiniKQL;
+
+        auto connector = std::make_shared<TConnectorClientMock>();
+        auto interrupted = std::make_shared<TReadSplitsStreamIteratorMock>(NYdbGrpc::TGrpcStatus(grpc::UNAVAILABLE, "Stream interrupted"));
+        TConnectorClientMock::TReadSplitsResultBuilder<>(interrupted).AddResponse(
+            MakeRecordBatch(
+                MakeArray<arrow::UInt64Builder, uint64_t>("id", {42}, arrow::uint64()),
+                MakeArray<arrow::StringBuilder, std::string>("value", {"stale"}, arrow::utf8())),
+            NewSuccess());
+        {
+            ::testing::InSequence seq;
+            for (auto stream : {interrupted, std::make_shared<TReadSplitsStreamIteratorMock>()}) {
+                connector->ExpectListSplits().ValidateArgs(TConnectorClientMock::EArgsValidation::Off)
+                    .Result().AddResponse(NewSuccess()).Description("split");
+                EXPECT_CALL(*connector, ReadSplitsImpl(::testing::_))
+                    .WillOnce(::testing::Return(TIteratorResult<IReadSplitsStreamIterator>{{}, stream}));
+            }
+        }
+
+        auto alloc = std::make_shared<TScopedAlloc>(__LOCATION__);
+        TMemoryUsageHolder memUsage("TestMemUsage");
+        THolderFactory holderFactory(alloc->Ref(), memUsage);
+        TTypeEnvironment typeEnv(*alloc);
+        TTypeBuilder types(typeEnv);
+        TStructTypeBuilder keys(typeEnv);
+        keys.Add("id", types.NewDataType(NYql::NUdf::EDataSlot::Uint64, false));
+        TStructTypeBuilder payload(typeEnv);
+        payload.Add("value", types.NewDataType(NYql::NUdf::EDataSlot::String, false));
+        const auto* keyType = keys.Build();
+        auto helper = std::make_shared<TLookup::TKeyTypeHelper>(keyType);
+        auto request = std::make_shared<TLookup::TUnboxedValueMap>(1, helper->GetValueHash(), helper->GetValueEqual());
+        auto key = CreateStructValue(holderFactory, {42});
+        if (!Fullscan) {
+            request->emplace(key, NYql::NUdf::TUnboxedValue{});
+        }
+
+        constexpr size_t fullscanLimit = Fullscan ? 2 : 0;
+        const auto* payloadType = payload.Build();
+        TLookup::TEvLookupResult::TPtr result;
+        {
+            auto unguard = Unguard(*alloc);
+            TTestActorRuntimeBase runtime(1, 1, true);
+            runtime.Initialize();
+            runtime.SetDispatchTimeout(TDuration::Seconds(5));
+            const auto edge = runtime.AllocateEdgeActor();
+            NYql::Generic::TLookupSource settings;
+            settings.Settable("lookup_test");
+            auto [source, actor] = NYql::NDq::CreateGenericLookupActor(connector, CreateMockStructuredTokenCredentialsFactory("token", {}),
+                edge, nullptr, alloc, helper, std::move(settings), keyType, payloadType, typeEnv, holderFactory, 1, {}, MultiMatches);
+            const auto id = runtime.Register(actor);
+            runtime.Send(id, edge, new TLookup::TEvLookupRequest(request, fullscanLimit));
+            result = runtime.GrabEdgeEventRethrow<TLookup::TEvLookupResult>(edge, TDuration::Seconds(5));
+        }
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(result->Get()->Result.lock() == request);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResultRows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->FullscanLimit, fullscanLimit);
+        if (Fullscan) {
+            UNIT_ASSERT(request->empty());
+            return;
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(request->size(), 1);
+        auto* value = request->FindPtr(key);
+        UNIT_ASSERT(value);
+        UNIT_ASSERT(!*value);
+
+        // The lookup transform caches missing keys too.
+        TUnboxedKeyValueLruCacheWithTtl cache(1, keyType);
+        const auto now = std::chrono::steady_clock::now();
+        cache.Update(NYql::NUdf::TUnboxedValue(key), std::move(*value), now + std::chrono::seconds(1));
+        const auto cached = cache.Get(key, now);
+        UNIT_ASSERT(cached && !*cached);
     }
 
     Y_UNIT_TEST(LookupWithErrors) {

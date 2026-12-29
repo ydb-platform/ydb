@@ -1,6 +1,6 @@
 # LocalDB B-tree indexes
 
-{% if feature_flags.enable_local_db_btree_index_v2 %}
+{% include [localdb-btree-v2-experimental-warning](../../_includes/localdb-btree-v2-experimental-warning.md) %}
 
 [LocalDB](../../concepts/glossary.md#local-database) uses internal B-tree indexes to find data in [sorted string tables (SSTs)](../../concepts/glossary.md#sst). Switching to version 2 (V2) requires no changes to application code.
 
@@ -48,5 +48,3 @@ To return to the V1 read path for SSTs written with both indexes, set `enable_lo
 A V1-only YDB binary can read SSTs with V1 indexes, including dual-written SSTs.
 
 If any V2-only SSTs remain, keep running a YDB version that supports V2. With the settings above, LocalDB reads those SSTs through V2 and writes new SSTs with V1 indexes during compaction. You can roll back to a version without V2 support only after all V2-only SSTs are gone.
-
-{% endif %}

@@ -99,6 +99,7 @@ struct TStressSettings {
     ui32 MaxTableKeyColumns = 30;
     // The caller runs the final checker unless --skip-check was requested.
     bool RequireIndex = true;
+    bool AllowColumnExpressions = false;
     TString LogPath;
     // When this file appears, finish in-flight work and return to the checker.
     TString StopFile;

@@ -75,7 +75,12 @@ TGenerator::TGenerator(const TString& table, const NTable::TTableDescription& de
     const auto& proto = TProtoAccessor::GetProto(description);
     const auto& primary = description.GetPrimaryKeyColumns();
     for (const auto& col : proto.columns()) {
-        Y_ENSURE(!col.has_generated_from_expression(), "Generated columns are not supported: " << col.name());
+        const bool generated = col.has_generated_from_expression();
+        const bool expressionDefault = col.has_default_from_expression();
+        Y_ENSURE(settings.AllowColumnExpressions || (!generated && !expressionDefault),
+            "Column expressions require opt-in: " << col.name());
+        Y_ENSURE(!generated || col.generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED,
+            "Only STORED generated columns are supported: " << col.name());
         TTypeParser parser(TType(col.type()));
         const bool optional = parser.GetKind() == TTypeParser::ETypeKind::Optional;
         if (optional) {
@@ -90,11 +95,12 @@ TGenerator::TGenerator(const TString& table, const NTable::TTableDescription& de
             IndexCandidates.push_back(Columns.size());
         }
         const bool pk = IsIn(primary, col.name());
-        if (!pk) {
+        Y_ENSURE(!generated || !pk, "Generated primary key column: " << col.name());
+        if (!pk && !generated) {
             NonPk.push_back(Columns.size());
         }
         Columns.push_back({col.name(), type, optional && !col.not_null(), pk,
-            col.has_from_sequence(), col.has_from_literal() || col.has_default_from_expression()});
+            col.has_from_sequence(), col.has_from_literal() || expressionDefault, expressionDefault, generated});
     }
     auto ids = [&](const std::vector<std::string>& names) {
         TIds result;
@@ -131,14 +137,16 @@ TGenerator::TGenerator(const TString& table, const NTable::TTableDescription& de
         }
         for (auto id : info.Key) {
             Columns[id].IndexKey = true;
-            if (!Columns[id].Primary) {
+            if (!Columns[id].Primary && !Columns[id].Generated) {
                 info.MutableKey.push_back(id);
             }
         }
-        for (auto id : info.Cover) {
+        for (auto id : info.MutableCover) {
             Columns[id].Cover = true;
         }
+        EraseIf(info.MutableCover, [&](size_t id) { return Columns[id].Generated; });
         if (index.GetIndexType() == NTable::EIndexType::GlobalUnique && settings.MaxOperations >= 4
+                && AllOf(info.Key, [&](size_t id) { return !Columns[id].Generated; })
                 && settings.MaxRows >= 2 && settings.KeyPoolSize >= 3) {
             // PK components in ON must stay fixed when a key changes owners.
             // The remaining parts of both keys must each encode three values.
@@ -235,6 +243,9 @@ struct TGenerator::TBuilder {
         TIds ids;
         for (size_t id = 0; id < G.Columns.size(); ++id) {
             const auto& col = G.Columns[id];
+            if (col.Generated) {
+                continue;
+            }
             if (col.Primary) {
                 if (partial && col.Serial && !keepPk && !update && Chance(S.OmitSerialPk)) {
                     continue;
@@ -295,7 +306,7 @@ struct TGenerator::TBuilder {
         if (!complete) {
             return "partial_source";
         }
-        if (op == EDml::Replace && ids.size() != G.Columns.size()) {
+        if (op == EDml::Replace && ids.size() != G.Pk.size() + G.NonPk.size()) {
             return "partial_replace";
         }
         if (mutableIds.empty()) {
@@ -323,7 +334,7 @@ struct TGenerator::TBuilder {
         add("toggle_null", nullable);
         for (const auto& index : G.Indexes) {
             add("index_key", index.MutableKey);
-            add("cover", index.Cover);
+            add("cover", index.MutableCover);
             if (!index.OtherPk.empty() && AllOf(index.Key, [&](auto id) { return row[id].has_value(); })) {
                 choices.emplace_back("new_pk", index.OtherPk);
             }
@@ -427,13 +438,15 @@ struct TGenerator::TBuilder {
         TInputCoverage result;
         result.Rows = batch.size();
         if (op != EDml::Delete && op != EDml::DeleteOn) {
-            result.FullWrite = ids.size() == G.Columns.size();
+            result.FullWrite = ids.size() == G.Pk.size() + G.NonPk.size();
             result.PartialWrite = !result.FullWrite;
+            const bool canInsert = op != EDml::Update && op != EDml::UpdateOn;
             // All rows in AS_TABLE have the same projection. Count omitted cells.
             for (size_t id = 0; id < G.Columns.size(); ++id) {
                 if (!batch.front()[id]) {
                     const auto& col = G.Columns[id];
                     result.OmittedDefault += col.HasDefault ? batch.size() : 0;
+                    result.OmittedExpressionDefault += canInsert && col.ExpressionDefault ? batch.size() : 0;
                     result.OmittedSerial += col.Serial && !col.Primary ? batch.size() : 0;
                     result.OmittedSerialPk += col.Serial && col.Primary ? batch.size() : 0;
                 }
@@ -618,7 +631,7 @@ struct TGenerator::TBuilder {
         }
         Vary(rows, index.OtherPk);
         Vary(rows, index.MutableKey);
-        Vary(rows, index.Cover);
+        Vary(rows, index.MutableCover);
 
         // Establish 1:A and 2:B in the same transaction. Move 1 to C, move
         // 2 to A, then insert 3 with B. Each UPDATE preserves its owner's COVER.
@@ -725,10 +738,9 @@ NTable::TIndexDescription TGenerator::MakeIndex(ui64 seed, bool unique) const {
         key.push_back(Columns[id].Name);
     }
     if (rng.Uniform(2)) {
-        for (auto id : NonPk) {
-            const auto& name = Columns[id].Name;
-            if (!IsIn(key, name) && rng.Uniform(2)) {
-                cover.push_back(name);
+        for (const auto& column : Columns) {
+            if (!column.Primary && !IsIn(key, column.Name) && rng.Uniform(2)) {
+                cover.push_back(column.Name);
             }
         }
     }

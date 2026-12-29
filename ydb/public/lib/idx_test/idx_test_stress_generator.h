@@ -18,6 +18,7 @@ struct TInputCoverage {
     size_t NullIndexKey = 0;
     size_t NullCover = 0;
     size_t OmittedDefault = 0;
+    size_t OmittedExpressionDefault = 0;
     size_t OmittedSerial = 0;
     size_t OmittedSerialPk = 0;
     bool FullWrite = false;
@@ -56,6 +57,8 @@ private:
         bool Primary;
         bool Serial;
         bool HasDefault;
+        bool ExpressionDefault;
+        bool Generated;
         bool IndexKey = false;
         bool Cover = false;
     };
@@ -63,7 +66,7 @@ private:
     using TIds = TVector<size_t>;
     struct TIndex {
         TIds Key;
-        TIds Cover;
+        TIds MutableCover;
         TIds OtherPk;
         TIds MutableKey;
     };

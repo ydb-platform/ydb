@@ -185,6 +185,8 @@ int main(int argc, char** argv) {
     opts.AddLongOption("key-pool", "Number of generated keys before adding split points").RequiredArgument("N").StoreResult(&stress.KeyPoolSize);
     opts.AddLongOption("online-indexes", "Number of online sync index builds").RequiredArgument("N").StoreResult(&stress.OnlineIndexes);
     opts.AddLongOption("online-unique-indexes", "Number of online unique index build attempts").RequiredArgument("N").StoreResult(&stress.OnlineUniqueIndexes);
+    opts.AddLongOption("column-expressions", "Allow DEFAULT expressions and STORED generated columns in stress mode")
+        .NoArgument().StoreTrue(&stress.AllowColumnExpressions);
     opts.AddLongOption("max-table-key-columns", "Database key column limit for online index builds (default 30)")
         .RequiredArgument("N").StoreResult(&stress.MaxTableKeyColumns);
     opts.AddLongOption("query-log", "Log stress transactions with parameters").RequiredArgument("PATH").StoreResult(&stress.LogPath);

@@ -12,7 +12,7 @@ INDUCED_DEPS(
     ${ARCADIA_ROOT}/contrib/libs/flatbuffers/include/flatbuffers/flatbuffers_iter.h
 )
 
-VERSION(24.3.25)
+VERSION(24.12.23)
 
 ADDINCL(
     contrib/libs/flatbuffers/grpc
@@ -36,6 +36,7 @@ SRCS(
     grpc/src/compiler/python_generator.cc
     grpc/src/compiler/swift_generator.cc
     grpc/src/compiler/ts_generator.cc
+    include/codegen/python.cc
     src/annotated_binary_text_gen.cpp
     src/bfbs_gen_lua.cpp
     src/bfbs_gen_nim.cpp

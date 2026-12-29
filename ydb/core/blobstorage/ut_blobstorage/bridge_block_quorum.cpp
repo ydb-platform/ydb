@@ -75,7 +75,7 @@ public:
                             nullptr, vdisk, Env.Runtime->GetClock(), ev->Get<TEvBlobStorage::TEvVBlock>()->GetCachedByteSize(),
                             &record, nullptr, nullptr, nullptr, 0);
                         const ui32 flags = IEventHandle::MakeFlags(result->GetChannelToSend(), 0);
-                        Env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), flags,
+                        Env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), flags,
                             ev->Cookie), nodeId);
                         return false;
                     } else if (order > NumErrors) {
@@ -120,7 +120,7 @@ public:
     void BlockReplica(const TIntrusivePtr<TBlobStorageGroupInfo>& info, ui32 generation = Generation) {
         const auto queue = info == Target ? BlockQueue
             : Env.CreateQueueActor(info->GetVDiskId(0), NKikimrBlobStorage::PutTabletLog, 1001);
-        Env.Runtime->Send(IEventHandle::Create(queue, Edge, new TEvBlobStorage::TEvVBlock(TabletId, generation,
+        Env.Runtime->Send(IEventHandle::New(queue, Edge, new TEvBlobStorage::TEvVBlock(TabletId, generation,
             info->GetVDiskId(0), TInstant::Max())), Edge.NodeId());
         auto result = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(Edge, false,
             Env.Runtime->GetClock() + TDuration::Seconds(5));

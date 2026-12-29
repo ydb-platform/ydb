@@ -1,4 +1,5 @@
 #include "dq_program_builder.h"
+#include "dq_hash_set_spilling.h"
 #include "type_utils.h"
 
 #include <yql/essentials/minikql/mkql_node.h>
@@ -39,11 +40,12 @@ TDqProgramBuilder::TDqProgramBuilder(const TTypeEnvironment& env, const IFunctio
     : TProgramBuilder(env, functionRegistry)
 {}
 
-TCallableBuilder TDqProgramBuilder::BuildCommonCombinerParams(
-    const TStringBuf operatorName, const TRuntimeNode operatorParams, const TRuntimeNode flowOrStream,
-    const TProgramBuilder::TWideLambda& keyExtractor, const TProgramBuilder::TBinaryWideLambda& init,
-    const TProgramBuilder::TTernaryWideLambda& update, const TProgramBuilder::TBinaryWideLambda& finish)
+TRuntimeNode TDqProgramBuilder::BuildHashOperator(
+    TRuntimeNode flowOrStream, std::optional<ui64> combineMemLimit, bool spilling,
+    const TWideLambda& keyExtractor, const TBinaryWideLambda& init,
+    const TTernaryWideLambda& update, const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
+    ValidateNativeParams(native);
     const auto wideComponents = GetWideComponents(flowOrStream.GetStaticType());
     const bool isFlow = flowOrStream.GetStaticType()->IsFlow();
 
@@ -102,10 +104,27 @@ TCallableBuilder TDqProgramBuilder::BuildCommonCombinerParams(
 
     TType* const returnWideType = NewMultiType(outputWideComponents);
     TType* const returnType = isFlow ? NewFlowType(returnWideType) : NewStreamType(returnWideType);
-    TCallableBuilder callableBuilder(GetTypeEnvironment(), operatorName, returnType);
+    TCallableBuilder callableBuilder(GetTypeEnvironment(), combineMemLimit ? "DqHashCombine"sv : "DqHashAggregate"sv, returnType);
 
+    const bool spillSets = !combineMemLimit && spilling && std::any_of(first.begin(), first.end(), [](TRuntimeNode state) {
+        return GetDqHashSetResource(state.GetStaticType());
+    });
+    TRuntimeNode::TList operatorParams;
+    if (combineMemLimit) {
+        operatorParams.push_back(NewDataLiteral<ui64>(*combineMemLimit));
+    } else {
+        // Older runtimes read only the first flag and cannot pack Set resources
+        operatorParams.push_back(NewDataLiteral<bool>(spilling && !spillSets));
+    }
+    if (native.Version || spillSets) {
+        // IMPORTANT: store 0u at index 1 here when backporting the spillSets PR separately from native aggregations
+        operatorParams.push_back(NewDataLiteral<ui32>(native.Version));
+    }
+    if (spillSets) {
+        operatorParams.push_back(NewDataLiteral<bool>(true));
+    }
     callableBuilder.Add(flowOrStream);
-    callableBuilder.Add(operatorParams);
+    callableBuilder.Add(NewTuple(operatorParams));
     callableBuilder.Add(NewTuple(keyArgs));
     callableBuilder.Add(NewTuple(stateArgs));
     callableBuilder.Add(NewTuple(itemArgs));
@@ -116,49 +135,24 @@ TCallableBuilder TDqProgramBuilder::BuildCommonCombinerParams(
     callableBuilder.Add(NewTuple(finishStateArgs));
     callableBuilder.Add(NewTuple(output));
 
-    return callableBuilder;
+    if (native.Version) {
+        callableBuilder.Add(SerializeNativeAggregations(*this, native));
+    }
+    return TRuntimeNode(callableBuilder.Build(), false);
 }
 
 TRuntimeNode TDqProgramBuilder::DqHashCombine(TRuntimeNode flow, ui64 memLimit, const TWideLambda& keyExtractor,
                                               const TBinaryWideLambda& init, const TTernaryWideLambda& update,
                                               const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
-    ValidateNativeParams(native);
-    TRuntimeNode::TList operatorParamsList;
-    operatorParamsList.push_back(NewDataLiteral<ui64>(memLimit));
-    if (native.Version) {
-        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
-    }
-    TRuntimeNode operatorParams = NewTuple(operatorParamsList);
-
-    TCallableBuilder callableBuilder =
-        BuildCommonCombinerParams("DqHashCombine"sv, operatorParams, flow, keyExtractor, init, update, finish);
-
-    if (native.Version) {
-        callableBuilder.Add(SerializeNativeAggregations(*this, native));
-    }
-    return TRuntimeNode(callableBuilder.Build(), false);
+    return BuildHashOperator(flow, memLimit, false, keyExtractor, init, update, finish, native);
 }
 
 TRuntimeNode TDqProgramBuilder::DqHashAggregate(TRuntimeNode flow, const bool spilling, const TWideLambda& keyExtractor,
                                                 const TBinaryWideLambda& init, const TTernaryWideLambda& update,
                                                 const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
-    ValidateNativeParams(native);
-    TRuntimeNode::TList operatorParamsList;
-    operatorParamsList.push_back(NewDataLiteral<bool>(spilling));
-    if (native.Version) {
-        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
-    }
-    TRuntimeNode operatorParams = NewTuple(operatorParamsList);
-
-    TCallableBuilder callableBuilder =
-        BuildCommonCombinerParams("DqHashAggregate"sv, operatorParams, flow, keyExtractor, init, update, finish);
-
-    if (native.Version) {
-        callableBuilder.Add(SerializeNativeAggregations(*this, native));
-    }
-    return TRuntimeNode(callableBuilder.Build(), false);
+    return BuildHashOperator(flow, std::nullopt, spilling, keyExtractor, init, update, finish, native);
 }
 
 TRuntimeNode TDqProgramBuilder::AsTuple(TArrayRef<const ui32> nums) {

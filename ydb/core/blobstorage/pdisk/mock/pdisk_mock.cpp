@@ -448,7 +448,7 @@ struct TPDiskMockState::TImpl {
     void TrimQuery() {
         for (auto& [ownerId, owner] : Owners) {
             if (!owner.Log.empty()) {
-                TActivationContext::Send(IEventHandle::Create(owner.CutLogId, {}, NActors::NewEvent<NPDisk::TEvCutLog>(ownerId,
+                TActivationContext::Send(IEventHandle::New(owner.CutLogId, {}, NActors::NewEvent<NPDisk::TEvCutLog>(ownerId,
                     owner.OwnerRound, owner.Log.back().Lsn + 1, 0, 0, 0, 0)));
             }
         }
@@ -561,7 +561,9 @@ TString& TPDiskMockState::GetStateErrorReason() {
 ui32 TPDiskMockState::GetNumActiveSlots() const {
     size_t sum = 0;
     for (auto& [ownerId, owner] : Impl->Owners) {
-        sum += owner.Weight;
+        if (!owner.Slain) {
+            sum += owner.Weight;
+        }
     }
     return sum;
 }
@@ -865,7 +867,7 @@ public:
     void Handle(NPDisk::TEvLog::TPtr ev) {
         Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(ev->Get()));
         if (LogQ.empty()) {
-            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         std::unique_ptr<NPDisk::TEvLog> log(ev->Release().Release());
         LogQ.emplace_back(ev->Sender, std::move(log));
@@ -873,7 +875,7 @@ public:
 
     void Handle(NPDisk::TEvMultiLog::TPtr ev) {
         if (LogQ.empty()) {
-            TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         for (auto& [msg, _] : ev->Get()->Logs) {
             Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.get()));
@@ -902,7 +904,7 @@ public:
             auto addRes = [&](NKikimrProto::EReplyStatus status, const TString& errorReason = TString()) {
                 auto p = NActors::MakeEventUnique<NPDisk::TEvLogResult>(status, GetStatusFlags(), errorReason, 0);
                 res = p.get();
-                results.emplace_back(IEventHandle::Create(recipient, SelfId(), p.release()));
+                results.emplace_back(IEventHandle::New(recipient, SelfId(), p.release()));
             };
             if (const auto it = Impl.Owners.find(msg->Owner); it == Impl.Owners.end()) {
                 Y_ABORT("invalid Owner");
@@ -1549,6 +1551,9 @@ public:
         auto res = NActors::MakeEventUnique<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, GetStatusFlags(),
             Impl.GetNumFreeChunks(), Impl.TotalChunks, Impl.TotalChunks - Impl.GetNumFreeChunks(),
             Impl.Owners.size(), 0u, Impl.ExpectedSlotCount, TString());
+        // TEvLogResult uses the same space flags as chunk operations in this mock.
+        // The authoritative poll must also be able to clear a previously observed log RED.
+        res->LogStatusFlags = res->StatusFlags;
         res->NormalizedOccupancy = GetOccupancy();
         res->Headroom = GetSpaceHeadroom();
         Impl.FindOwner(msg, res); // to ensure correct owner/round
@@ -1742,7 +1747,7 @@ public:
 
     void FinishShredding() {
         Impl.Shred.Phase = TImpl::TShredState::EPhase::None;
-        Send(IEventHandle::Create(Impl.Shred.Requester, SelfId(),
+        Send(IEventHandle::New(Impl.Shred.Requester, SelfId(),
                 NActors::NewEvent<NPDisk::TEvShredPDiskResult>(NKikimrProto::OK, Impl.Shred.Generation, ""), 0, Impl.Shred.Cookie));
     }
 

@@ -6,6 +6,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
+#include <cmath>
 #include <vector>
 
 #include <ranges>
@@ -173,15 +174,12 @@ static bool RetentionExpired(const TStorage::TMessage& message, const std::optio
     return retentionDeadlineDelta && message.WriteTimestampDelta <= retentionDeadlineDelta.value();
 }
 
-bool TStorage::IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const {
-    return message.HasMessageGroupId && (!CanReadMessageGroupIdHash(message.MessageGroupIdHash) || skipMessageGroups.contains(message.MessageGroupIdHash));
+bool TStorage::IsMessageGroupLocked(const TMessage& message) const {
+    return message.HasMessageGroupId && !CanReadMessageGroupIdHash(message.MessageGroupIdHash);
 };
 
-TStorage::TTryGetMessageResult TStorage::TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups, const char* caseDescription) {
-    auto isMessageGroupSkipped = [&](const TMessage& message) {
-        return message.HasMessageGroupId && skipMessageGroups.contains(message.MessageGroupIdHash);
-    };
-    // checks if message is eligible for return: it is not expired & not skipped
+TStorage::TTryGetMessageResult TStorage::TryGetMessage(ui64 offset, const std::optional<ui32> retentionDeadlineDelta, const char* caseDescription) {
+    // checks if message is eligible for return: it is not expired
     const auto& [message, _] = GetMessageInt(offset);
     YDB_LOG_ENSURE(message != nullptr,
         {"offset", offset},
@@ -205,20 +203,13 @@ TStorage::TTryGetMessageResult TStorage::TryGetMessage(ui64 offset, const std::o
             .Usable = false,
         };
     }
-    if (isMessageGroupSkipped(*message)) {
-        return TTryGetMessageResult{
-            .Message = message,
-            .TryNextInGroup = false,
-            .Usable = false,
-        };
-    }
     return TTryGetMessageResult{
         .Message = message,
         .TryNextInGroup = false,
         .Usable = true,
     };
 }
-TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta, const absl::flat_hash_set<ui32>& skipMessageGroups) {
+TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optional<ui32> retentionDeadlineDelta) {
     auto& unlockedList = MessageGroups.GetUnlockedMessageGroupsIdViewOrder();
     for (auto firstIt = unlockedList.begin(); firstIt != unlockedList.end(); ++firstIt) {
         const ui32 groupId{*firstIt};
@@ -228,7 +219,7 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
         ui64 offset = group->FirstOffset;
 
         while (true) {
-            TTryGetMessageResult result = TryGetMessage(offset, retentionDeadlineDelta, skipMessageGroups, "unlocked");
+            TTryGetMessageResult result = TryGetMessage(offset, retentionDeadlineDelta, "unlocked");
             if (result.Usable) {
                 return TNextMessageResult{
                     .Message = result.Message,
@@ -256,7 +247,7 @@ TStorage::TNextMessageResult TStorage::SearchForEligibleMessage(const std::optio
     };
 };
 
-std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups) {
+std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& position) {
     const std::optional<ui32> retentionDeadlineDelta = GetRetentionDeadlineDelta();
 
     if (!position.SlowPosition) {
@@ -266,7 +257,7 @@ std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& positio
     // If any of messages has a MessageGroupId, then use fairness selection, otherwise use a sequential offset scan
     if (!MessageGroups.Groups.empty()) {
         auto takeGroup = [&]() -> std::optional<TReadMessage> {
-            TNextMessageResult nextMessage = SearchForEligibleMessage(retentionDeadlineDelta, skipMessageGroups);
+            TNextMessageResult nextMessage = SearchForEligibleMessage(retentionDeadlineDelta);
             if (!nextMessage.Message) {
                 return std::nullopt;
             }
@@ -279,7 +270,7 @@ std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& positio
         };
         auto takeGroupless = [&]() -> std::optional<TReadMessage> {
             for (ui64 offset : MessageGroups.UnorderedOffsets) {
-                TTryGetMessageResult result = TryGetMessage(offset, retentionDeadlineDelta, skipMessageGroups, "unordered");
+                TTryGetMessageResult result = TryGetMessage(offset, retentionDeadlineDelta, "unordered");
                 if (!result.Usable) {
                     continue;
                 }
@@ -310,7 +301,7 @@ std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& positio
                 continue;
             }
 
-            if (IsMessageGroupLocked(message, skipMessageGroups)) {
+            if (IsMessageGroupLocked(message)) {
                 continue;
             }
 
@@ -330,7 +321,7 @@ std::optional<TReadMessage> TStorage::Next(TInstant deadline, TPosition& positio
                 continue;
             }
 
-            if (IsMessageGroupLocked(message, skipMessageGroups)) {
+            if (IsMessageGroupLocked(message)) {
                 moveUnlockedOffset = false;
                 continue;
             }
@@ -364,7 +355,7 @@ std::optional<TReadMessage> TStorage::ReadForReplay(ui64 offset, TInstant deadli
         case EMessageStatus::Unprocessed: {
             // The message returned to the queue (deadline expired) between reads. Re-lock it,
             // unless its group is currently blocked by another in-flight message.
-            if (IsMessageGroupLocked(*message, {})) {
+            if (IsMessageGroupLocked(*message)) {
                 return std::nullopt;
             }
             DoLock(offset, *message, deadline);
@@ -433,7 +424,6 @@ TStorage::TReadResult TStorage::Read(
     TInstant now,
     TInstant visibilityDeadline,
     TPosition& position,
-    const absl::flat_hash_set<ui32>& skipMessageGroups,
     size_t maxCount,
     const TString& receiveAttemptId
 ) {
@@ -470,7 +460,7 @@ TStorage::TReadResult TStorage::Read(
     }
 
     for (size_t count = maxCount; count; --count) {
-        auto result = Next(visibilityDeadline, position, skipMessageGroups);
+        auto result = Next(visibilityDeadline, position);
         if (!result) {
             break;
         }
@@ -1842,6 +1832,69 @@ size_t TStorage::GetMessageCount() const {
 
 ui64 TStorage::GetLastOffset() const {
     return FirstOffset + Messages.size();
+}
+
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
+}
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
+    const auto& metrics = storage.GetMetrics();
+    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
+    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
+    return uncommited + unreaded;
+}
+
+ui64 TStorage::GetExpiredReadyMessageCount() const {
+    const auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta) {
+        return 0;
+    }
+
+    // Write timestamps are not monotonic, so Compact may leave expired messages behind a live one.
+    ui64 count = 0;
+    auto process = [&](ui64 offset, const TMessage& message) {
+        if (message.GetStatus() != EMessageStatus::Unprocessed || !RetentionExpired(message, retentionDeadlineDelta)) {
+            return;
+        }
+        if (message.HasMessageGroupId && (!CanReadMessageGroupIdHash(message.MessageGroupIdHash) || IsBehindHeadOfOrderedGroup(offset, message))) {
+            return;
+        }
+        ++count;
+    };
+
+    for (const auto& [offset, message] : SlowMessages) {
+        process(offset, message);
+    }
+    for (size_t i = 0; i < Messages.size(); ++i) {
+        process(FirstOffset + i, Messages[i]);
+    }
+    return count;
+}
+
+ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
+    if (KeepMessageOrder) {
+        if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
+            return 0;
+        }
+        return SaturatedDiff(MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size(), GetExpiredReadyMessageCount());
+    }
+
+    const ui64 ready = SaturatedDiff(Metrics.UnprocessedMessageCount, GetExpiredReadyMessageCount());
+    const ui64 notFetched = SaturatedDiff(partitionEndOffset, GetLastOffset());
+    if (notFetched == 0 || Metrics.InflightMessageCount >= MaxMessages) {
+        // There is nothing to fetch or no room for it.
+        return ready;
+    }
+
+    const ui64 uncommitted = SaturatedDiff(Metrics.InflightMessageCount, Metrics.CommittedMessageCount);
+    if (uncommitted == 0) {
+        return ready + notFetched;
+    }
+
+    // Locked messages are taken into account: when readers keep up with fetching, all inflight messages are locked.
+    const ui64 notDelayed = SaturatedDiff(uncommitted, Metrics.DelayedMessageCount);
+    return ready + static_cast<ui64>(std::ceil(static_cast<double>(notFetched) * notDelayed / uncommitted));
 }
 
 ui64 TStorage::GetFirstUncommittedOffset() const {

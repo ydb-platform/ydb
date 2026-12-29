@@ -13,6 +13,7 @@
 #include <util/string/cast.h>
 
 #include <cstdlib>
+#include <latch>
 
 using namespace NActors;
 
@@ -75,10 +76,8 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
     template <EChainCoroStackKind StackKind>
     class TChainCoroActor;
 
-    struct TChainCoroCompletion;
-
     template <EChainCoroStackKind StackKind>
-    IActor* CreateChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength);
+    IActor* CreateChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength);
 
     class TBasicResponderActor: public TActorBootstrapped<TBasicResponderActor> {
         TDeque<TActorId> RespondTo;
@@ -101,11 +100,11 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
         void Handle(TEvRequest::TPtr& ev, const TActorContext& ctx) {
             RespondTo.push_back(ev->Sender);
-            ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvents::TEvWakeup::TPtr& /*ev*/, const TActorContext& ctx) {
-            ctx.Send(RespondTo.front(), new TEvResponse());
+            ctx.Send(RespondTo.front(), NActors::NewEvent<TEvResponse>());
             RespondTo.pop_front();
         }
 
@@ -115,26 +114,6 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
     };
 
     static constexpr ui32 ChainCoroStackSize = 64 * 1024;
-
-    struct TChainCoroCompletion {
-        explicit TChainCoroCompletion(ui32 chainCount) {
-            AtomicSet(RemainingChains, chainCount);
-        }
-
-        void CompleteChain() {
-            if (AtomicDecrement(RemainingChains) == 0) {
-                DoneEvent.Signal();
-            }
-        }
-
-        void Wait() {
-            DoneEvent.WaitI();
-        }
-
-    private:
-        TManualEvent DoneEvent;
-        TAtomic RemainingChains = 0;
-    };
 
     template <EChainCoroStackKind StackKind>
     struct TChainCoroStackArg;
@@ -157,12 +136,12 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
     template <EChainCoroStackKind StackKind>
     class TChainCoroActor: public TActorCoroImpl {
-        TChainCoroCompletion& Completion;
+        std::latch& Completion;
         const ui32 Step;
         const ui32 ChainLength;
 
     public:
-        TChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength)
+        TChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength)
             : TActorCoroImpl(TChainCoroStackArg<StackKind>::Create())
             , Completion(completion)
             , Step(step)
@@ -174,7 +153,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
                 THolder<IEventHandle> ev = WaitForEvent();
                 UNIT_ASSERT_VALUES_EQUAL(ev->GetTypeRewrite(), TEvChainMessage::EventType);
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvChainMessage>()->Step, Step);
-                Send(ev->Sender, new TEvChainMessageReceived(Step));
+                Send(ev->Sender, NActors::NewEvent<TEvChainMessageReceived>(Step));
             }
 
             if (Step == ChainLength) {
@@ -183,21 +162,19 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
             const ui32 nextStep = Step + 1;
             const TActorId nextActor = Register(CreateChainCoroActor<StackKind>(Completion, nextStep, ChainLength));
-            Send(nextActor, new TEvChainMessage(nextStep));
+            Send(nextActor, NActors::NewEvent<TEvChainMessage>(nextStep));
 
             THolder<IEventHandle> ev = WaitForEvent();
             UNIT_ASSERT_VALUES_EQUAL(ev->GetTypeRewrite(), TEvChainMessageReceived::EventType);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvChainMessageReceived>()->Step, nextStep);
             UNIT_ASSERT_C(ev->Sender == nextActor, "TEvChainMessageReceived sender mismatch");
 
-            if (nextStep == ChainLength) {
-                Completion.CompleteChain();
-            }
+            Completion.count_down();
         }
     };
 
     template <EChainCoroStackKind StackKind>
-    IActor* CreateChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength) {
+    IActor* CreateChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength) {
         return new TActorCoro(MakeHolder<TChainCoroActor<StackKind>>(completion, step, chainLength));
     }
 
@@ -222,7 +199,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
             ui32 itemsProcessed = 0;
             try {
                 while (!Finish) {
-                    GetActorContext().Send(child, new TEvRequest());
+                    GetActorContext().Send(child, NActors::NewEvent<TEvRequest>());
                     THolder<IEventHandle> resp = WaitForSpecificEvent<TEvResponse>(&TCoroActor::ProcessUnexpectedEvent);
                     UNIT_ASSERT_EQUAL(resp->GetTypeRewrite(), TEvResponse::EventType);
                     ++itemsProcessed;
@@ -244,7 +221,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         }
     };
 
-    void Check(THolder<IEventBase> && message) {
+    void Check(std::unique_ptr<IEventBase> message) {
         THolder<TActorSystemSetup> setup = MakeHolder<TActorSystemSetup>();
         setup->NodeId = 0;
         setup->ExecutorsCount = 1;
@@ -262,7 +239,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         TAtomic itemsProcessed = 0;
         TActorId actor = actorSystem.Register(new TActorCoro(MakeHolder<TCoroActor>(doneEvent, itemsProcessed)));
         NanoSleep(3UL * 1000 * 1000 * 1000);
-        actorSystem.Send(actor, message.Release());
+        actorSystem.Send(actor, message.release());
         doneEvent.WaitI();
 
         UNIT_ASSERT(AtomicGet(itemsProcessed) >= 2);
@@ -275,11 +252,11 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
             // TODO https://st.yandex-team.ru/DEVTOOLS-3154
             return;
         }
-        Check(MakeHolder<TEvEnough>());
+        Check(NActors::MakeEventUnique<TEvEnough>());
     }
 
     Y_UNIT_TEST(PoisonPill) {
-        Check(MakeHolder<TEvents::TEvPoisonPill>());
+        Check(std::make_unique<TEvents::TEvPoisonPill>());
     }
 
     class TNotBootstrappedCoroActor: public TActorCoroImpl {
@@ -372,14 +349,18 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         TActorSystem actorSystem(setup);
         actorSystem.Start();
 
-        TChainCoroCompletion completion(chainCount);
+        // On parallel executors the last link can finish before earlier actors
+        // receive their replies. Drain every acknowledgement before Stop().
+        const ui64 replies = ui64(chainCount) * chainLength;
+        UNIT_ASSERT(replies <= ui64(std::latch::max()));
+        std::latch completion(replies);
 
         THPTimer timer;
         timer.Reset();
         for (ui32 chain = 0; chain < chainCount; ++chain) {
             actorSystem.Register(CreateChainCoroActor<StackKind>(completion, 0, chainLength));
         }
-        completion.Wait();
+        completion.wait();
         const double elapsedUs = timer.Passed() * 1000000.0;
         const double perChainStepUs = elapsedUs / chainLength;
 

@@ -166,8 +166,7 @@ public:
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
-        replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-            << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(
@@ -197,7 +196,7 @@ public:
             if (auto replication = Self->Find(WorkerId.ReplicationId())) {
                 replication->Progress(ctx);
                 if (replication->ScheduleHeldRecheck()) {
-                    ctx.Schedule(HeldRecheckDelay, new TEvPrivate::TEvRunSchemaSyncRound(WorkerId.ReplicationId(), true));
+                    ctx.Schedule(HeldRecheckDelay, NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(WorkerId.ReplicationId(), true));
                 }
             }
             return;

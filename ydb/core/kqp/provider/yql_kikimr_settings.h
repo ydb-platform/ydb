@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/kqp/common/simple/table_bindings.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
@@ -43,6 +44,10 @@ public:
     NCommon::TConfSetting<bool, Static> _KqpAllowUnsafeCommit;
     NCommon::TConfSetting<ui32, Static> _KqpMaxComputeActors;
     NCommon::TConfSetting<bool, Static> _KqpEnableSpilling;
+    // Enable only after all KQP compute nodes support the HNSW score column layout.
+    NCommon::TConfSetting<bool, Static> _KqpEnableHnswScoreTransport;
+    // Internal until the executor supports multiple map inputs per stage.
+    NCommon::TConfSetting<bool, Static> _KqpShuffleEliminationBothSides;
     NCommon::TConfSetting<bool, Static> _KqpDisableLlvmForUdfStages;
     NCommon::TConfSetting<ui64, Static> _KqpYqlCombinerMemoryLimit;
     NCommon::TConfSetting<bool, Static> _KqpYqlConstraintsTransformerEnabled;
@@ -89,9 +94,12 @@ public:
 
     NCommon::TConfSetting<TString, Static> OptOverrideStatistics;
     NCommon::TConfSetting<NKikimr::NKqp::TOptimizerHints, Static> OptimizerHints;
+    // Logical table names of this request bound to physical paths; see TTableBindings.
+    NCommon::TConfSetting<NKikimr::NKqp::TTableBindings::TPtr, Static> TableBindings;
 
     /* Disable optimizer rules */
     NCommon::TConfSetting<bool, Static> OptDisableTopSort;
+    NCommon::TConfSetting<bool, Static> OptOrderedIndexLookupStream;
     NCommon::TConfSetting<bool, Static> OptDisableAutoIndexSelection;
     NCommon::TConfSetting<bool, Static> EnableAutoIndexSelectionForIndexLookupJoin;
     NCommon::TConfSetting<bool, Static> OptDisableSqlInToJoin;
@@ -179,6 +187,7 @@ public:
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSidePow;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputPow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinMaxRightBytes;
 
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSideMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSidePow;
@@ -273,6 +282,7 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     NYql::EBackportCompatibleFeaturesMode GetYqlBackportMode() const;
     NSQLTranslation::EBindingsMode GetYqlBindingsMode() const;
     NDq::EHashShuffleFuncType GetDqDefaultHashShuffleFuncType() const;
+    bool GetEnableShuffleElimination() const;
 
     ui64 GetEnabledSpillingNodes() const;
     bool GetEnableOlapPushdownProjections() const;

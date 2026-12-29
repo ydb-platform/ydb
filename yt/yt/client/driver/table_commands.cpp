@@ -920,9 +920,9 @@ void TSelectRowsCommand::DoExecute(ICommandContextPtr context)
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 
@@ -1218,8 +1218,9 @@ void TLookupRowsCommand::DoExecute(ICommandContextPtr context)
             .ValueOrThrow();
         produceResponseParameters(result);
         auto writer = CreateVersionedWriterForFormat(format, result.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     } else {
         auto resultFuture = clientBase->LookupRows(
@@ -1231,8 +1232,9 @@ void TLookupRowsCommand::DoExecute(ICommandContextPtr context)
             .ValueOrThrow();
         produceResponseParameters(result);
         auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     }
 }
@@ -1302,13 +1304,15 @@ void TPullRowsCommand::DoExecute(ICommandContextPtr context)
 
     if (pullResult.Versioned) {
         auto writer = CreateVersionedWriterForFormat(format, pullResult.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(ReinterpretCastRange<TVersionedRow>(pullResult.Rowset->GetRows())));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(ReinterpretCastRange<TVersionedRow>(pullResult.Rowset->GetRows())))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     } else {
         auto writer = CreateSchemafulWriterForFormat(format, pullResult.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(ReinterpretCastRange<TUnversionedRow>(pullResult.Rowset->GetRows())));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(ReinterpretCastRange<TUnversionedRow>(pullResult.Rowset->GetRows())))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     }
 }

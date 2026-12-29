@@ -176,7 +176,7 @@ namespace NKikimr {
                     {"marker", "BSVDD01"});
                 ParentId = parentId;
                 // sample the stripe chunks before taking the snapshot: the set has to stay fixed for the whole scan
-                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryStripeChunks, 0,
+                TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvHugeQueryStripeChunks, 0,
                     DCtx->HugeKeeperId, SelfId(), nullptr, 0));
                 Become(&TThis::StateFunc);
             }
@@ -268,7 +268,7 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Sender == PlannerId, DCtx->VCtx->VDiskLogPrefix);
             PlannerId = {};
             if (ev->Get()->ChunksToDefrag) {
-                ctx.Send(IEventHandle::Create(DefragActorId, SelfId(), ev->ReleaseBase().Release()));
+                ctx.Send(IEventHandle::New(DefragActorId, SelfId(), ev->ReleaseBase().Release()));
             } else {
                 ctx.Schedule(GeneratePause(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
@@ -281,10 +281,10 @@ namespace NKikimr {
 
         void Die(const TActorContext& ctx) override {
             if (PlannerId) {
-                ctx.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, PlannerId, {}, nullptr, 0));
+                ctx.Send(IEventHandle::New(TEvents::TSystem::Poison, 0, PlannerId, {}, nullptr, 0));
             }
             if (CompactionManagerId) {
-                ctx.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, CompactionManagerId, {}, nullptr, 0));
+                ctx.Send(IEventHandle::New(TEvents::TSystem::Poison, 0, CompactionManagerId, {}, nullptr, 0));
             }
             TActorBootstrapped::Die(ctx);
         }

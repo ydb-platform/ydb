@@ -196,8 +196,12 @@ public:
 
     virtual ~IPlannedTxs() = default;
 
-    // Includes transactions that have executed and are waiting for Complete().
-    virtual std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const = 0;
+    bool HasPendingTx() const {
+        return GetFirstPlannedSnapshot() || GetFirstPendingNoTxSnapshot();
+    }
+
+    // Both queues include transactions that have executed and are waiting for Complete().
+    virtual std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const = 0;
     virtual std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const = 0;
     virtual const std::set<NOlap::TSnapshot>& GetQueuedPlannedTxs() const = 0;
@@ -262,8 +266,10 @@ public:
         virtual void DoSendReply(TColumnShard& owner, const TActorContext& ctx) = 0;
         virtual bool DoCheckAllowUpdate(const TFullTxInfo& currentTxInfo) const = 0;
 
-        virtual bool DoCheckTxInfoForReply(const TFullTxInfo& /*originalTxInfo*/) const {
-            return true;
+        // After a tablet restart: whether something is going to finish the propose of this tx and send the reply.
+        // Otherwise the reply could have been sent before the restart and is sent again on a repeated propose.
+        virtual bool DoIsProposeFinishPendingOnTabletInit(TColumnShard& /*owner*/) const {
+            return DoIsAsync();
         }
 
         virtual bool DoPingTimeout(TColumnShard& /*owner*/, const TMonotonic /*now*/) {
@@ -287,10 +293,6 @@ public:
         virtual void DoOnTabletInit(TColumnShard& /*owner*/) {
         }
 
-        void ResetStatusOnUpdate() {
-            Status = {};
-        }
-
         virtual TString DoDebugString() const = 0;
 
     public:
@@ -306,8 +308,8 @@ public:
             return DoPingTimeout(owner, now);
         }
 
-        bool CheckTxInfoForReply(const TFullTxInfo& originalTxInfo) const {
-            return DoCheckTxInfoForReply(originalTxInfo);
+        bool IsReplySent() const {
+            return Status == EStatus::ReplySent;
         }
 
         TString DebugString() const {
@@ -483,6 +485,8 @@ public:
             YDB_LOG_VERIFY(!StartedAsync);
             StartedAsync = true;
             DoOnTabletInit(owner);
+            YDB_LOG_VERIFY(!Status);
+            Status = DoIsProposeFinishPendingOnTabletInit(owner) ? EStatus::ProposeStartedOnExecute : EStatus::ReplySent;
         }
     };
 
@@ -507,7 +511,6 @@ private:
     THashMap<ui64, ITransactionOperator::TPtr> CompletingOperators;
 
 private:
-    std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const;
     void PingTimeouts(TMonotonic now);
     void UpdateNoTxWaitTimes(TMonotonic now) const;
     void QueuePlannedTx(const NOlap::TSnapshot& snapshot);
@@ -580,7 +583,7 @@ public:
     void ProgressOnExecute(const ui64 txId, NTabletFlatExecutor::TTransactionContext& txc);
     THashSet<ui64> GetTxs() const;
 
-    std::optional<NOlap::TSnapshot> GetFirstPendingSnapshot() const override;
+    std::optional<NOlap::TSnapshot> GetFirstPendingNoTxSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetLastPendingNoTxSnapshot() const override;
     std::optional<NOlap::TSnapshot> GetFirstPlannedSnapshot() const override;
 

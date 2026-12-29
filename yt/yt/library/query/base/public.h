@@ -131,7 +131,7 @@ DECLARE_REFCOUNTED_CLASS(TFunctionImplCache)
 DECLARE_REFCOUNTED_STRUCT(IJoinProfiler)
 DECLARE_REFCOUNTED_STRUCT(IJoinRowsProducer)
 
-class TJoinProfilerRegistry;
+DECLARE_REFCOUNTED_CLASS(TJoinProfilerRegistry)
 
 using NTableClient::ISchemafulUnversionedReader;
 using NTableClient::ISchemafulUnversionedReaderPtr;

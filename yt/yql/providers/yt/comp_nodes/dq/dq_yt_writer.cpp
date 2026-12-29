@@ -5,6 +5,7 @@
 #include <yt/cpp/mapreduce/interface/client.h>
 #include <yt/cpp/mapreduce/interface/common.h>
 #include <yt/cpp/mapreduce/interface/errors.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
 #include <yt/yql/providers/yt/codec/yt_codec_io.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_codegen.h> // Y_IGNORE
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
@@ -136,10 +137,10 @@ public:
         const std::string_view& clusterUrl,
         const std::string_view& token,
         const TRichYPath& path,
-        const NYT::TNode& outSpec,
-        const NYT::TNode& writerOptions,
+        NYT::TNode outSpec,
+        NYT::TNode writerOptions,
         const std::string_view& optLLVM,
-        bool rpcRequested,
+        NYT::TNode dqWriterOptions,
         THolder<NCommon::TCodecContext>&& codecCtx,
         IStatsRegistry* jobStats
     )
@@ -149,10 +150,10 @@ public:
         , ClusterUrl(clusterUrl)
         , Token(token)
         , Path(path)
-        , OutSpec(outSpec)
-        , WriterOptions(writerOptions)
+        , OutSpec(std::move(outSpec))
+        , WriterOptions(std::move(writerOptions))
         , OptLLVM(optLLVM)
-        , RpcRequested(rpcRequested)
+        , DqWriterOptions(std::move(dqWriterOptions))
         , CodecCtx(std::move(codecCtx))
         , JobStats(jobStats)
         , Logger(mutables)
@@ -279,7 +280,7 @@ private:
                 token = tokenRef;
             }
 
-            const bool useRpcWriter = ShouldUseRpcWriter(RpcRequested);
+            const bool useRpcWriter = ShouldUseRpcWriter(DqWriterOptions["use_rpc_writer"].AsBool());
             NYT::IClientPtr client;
             NYT::ITransactionPtr transaction;
             if (!useRpcWriter) {
@@ -298,7 +299,7 @@ private:
             NYT::TRawTableWriterPtr outStream;
             if (useRpcWriter) {
                 outStream = CreateRpcTableWriter(
-                    ClusterUrl, token, Path, specs->MakeOutputFormat(), WriterOptions);
+                    ClusterUrl, token, Path, specs->MakeOutputFormat(), WriterOptions, DqWriterOptions);
             } else {
                 auto path = Path;
                 path.TransactionId_.Clear();
@@ -349,7 +350,7 @@ private:
     const NYT::TNode OutSpec;
     const NYT::TNode WriterOptions;
     const TString OptLLVM;
-    const bool RpcRequested;
+    const NYT::TNode DqWriterOptions;
     const THolder<NCommon::TCodecContext> CodecCtx;
     IStatsRegistry* const JobStats;
     const TMutableDataOnContext<NUdf::TLoggerPtr> Logger;
@@ -364,15 +365,15 @@ private:
 IComputationNode* WrapYtDqRowsWideWrite(TCallable& callable, IStatsRegistry* jobStats, const TComputationNodeFactoryContext& ctx) {
     YQL_ENSURE(callable.GetInputsCount() == 8, "Expected eight args.");
 
-    const bool rpcRequested = ParseDqWriterOptions(AS_VALUE(TDataLiteral, callable.GetInput(7))->AsValue().AsStringRef());
+    auto dqWriterOptions = ParseDqWriterOptions(AS_VALUE(TDataLiteral, callable.GetInput(7))->AsValue().AsStringRef());
     const auto& clusterUrl = AS_VALUE(TDataLiteral, callable.GetInput(1))->AsValue().AsStringRef();
     const auto& token = AS_VALUE(TDataLiteral, callable.GetInput(2))->AsValue().AsStringRef();
 
     TRichYPath richYPath;
     Deserialize(richYPath, NYT::NodeFromYsonString(TString(AS_VALUE(TDataLiteral, callable.GetInput(3))->AsValue().AsStringRef())));
 
-    const NYT::TNode outSpec(NYT::NodeFromYsonString((AS_VALUE(TDataLiteral, callable.GetInput(4))->AsValue().AsStringRef())));
-    const NYT::TNode writerOptions(NYT::NodeFromYsonString((AS_VALUE(TDataLiteral, callable.GetInput(5))->AsValue().AsStringRef())));
+    auto outSpec = NYT::NodeFromYsonString(AS_VALUE(TDataLiteral, callable.GetInput(4))->AsValue().AsStringRef());
+    auto writerOptions = NYT::NodeFromYsonString(AS_VALUE(TDataLiteral, callable.GetInput(5))->AsValue().AsStringRef());
     const TString optLLVM(AS_VALUE(TDataLiteral, callable.GetInput(6))->AsValue().AsStringRef());
     const auto node = LocateNode(ctx.NodeLocator, callable, 0);
 
@@ -384,7 +385,19 @@ IComputationNode* WrapYtDqRowsWideWrite(TCallable& callable, IStatsRegistry* job
     }
 
     auto codecCtx = MakeHolder<NCommon::TCodecContext>(ctx.Env, &ctx.HolderFactory);
-    return new TYtDqWideWriteWrapper(ctx.Mutables, static_cast<IComputationWideFlowNode*>(node), std::move(representations), clusterUrl, token, richYPath, outSpec, writerOptions, optLLVM, rpcRequested, std::move(codecCtx), jobStats);
+    return new TYtDqWideWriteWrapper(
+        ctx.Mutables,
+        static_cast<IComputationWideFlowNode*>(node),
+        std::move(representations),
+        clusterUrl,
+        token,
+        richYPath,
+        std::move(outSpec),
+        std::move(writerOptions),
+        optLLVM,
+        std::move(dqWriterOptions),
+        std::move(codecCtx),
+        jobStats);
 }
 
 } // NYql

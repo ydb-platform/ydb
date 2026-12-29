@@ -37,18 +37,6 @@ ui64 TTxController::GetMemoryUsage() const {
            NoTxQueue.size() * sizeof(decltype(NoTxQueue)::value_type) + DeadlineQueue.size() * sizeof(TPlanQueueItem);
 }
 
-std::optional<NOlap::TSnapshot> TTxController::GetFirstPendingSnapshot() const {
-    const auto planned = GetFirstPlannedSnapshot();
-    const auto noTx = GetFirstPendingNoTxSnapshot();
-    if (!planned) {
-        return noTx;
-    }
-    if (!noTx) {
-        return planned;
-    }
-    return std::min(*planned, *noTx);
-}
-
 std::optional<NOlap::TSnapshot> TTxController::GetFirstPlannedSnapshot() const {
     if (!RunningPlannedTxs.empty()) {
         return *RunningPlannedTxs.begin();
@@ -145,7 +133,6 @@ bool TTxController::Load(NTabletFlatExecutor::TTransactionContext& txc) {
 std::shared_ptr<TTxController::ITransactionOperator> TTxController::UpdateTxSourceInfo(
     const TFullTxInfo& tx, NTabletFlatExecutor::TTransactionContext& txc) {
     auto op = GetTxOperator(tx.GetTxId(), ETxOperatorStatus::InProgress);
-    op->ResetStatusOnUpdate();
     auto& txInfo = op->MutableTxInfo();
     txInfo.Source = tx.Source;
     txInfo.MinStep = tx.MinStep;
@@ -255,7 +242,7 @@ bool TTxController::MustQueueNoTxWrite(const NOlap::TSnapshot& snapshot, NEvWrit
     // 3. The UPSERT commits. The newer DELETE still hides K from readers.
     // 4. Compaction publishes its result without the DELETE. Readers see K again.
     if (modificationType == NEvWrite::EModificationType::Delete) {
-        return GetFirstPendingSnapshot().has_value();
+        return HasPendingTx();
     }
 
     // An earlier schema change can still invalidate the write until it completes.

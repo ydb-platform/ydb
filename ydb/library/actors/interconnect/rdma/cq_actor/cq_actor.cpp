@@ -83,7 +83,7 @@ public:
 
     void operator()(TQueuePair* qp) noexcept {
         ActorSystem->Send(DestroyerActorId,
-            new TEvPrivateDestroyQp(std::unique_ptr<TQueuePair>(qp)));
+            NActors::NewEvent<TEvPrivateDestroyQp>(std::unique_ptr<TQueuePair>(qp)));
     }
 
 private:
@@ -123,7 +123,7 @@ public:
 
         Counters->Misses->Inc();
         FillRequested.store(true, std::memory_order_release);
-        if (!actorCtx.Send(CacheFiller, new TEvPrivateFillCache(std::move(cq)))) {
+        if (!actorCtx.Send(CacheFiller, NActors::NewEvent<TEvPrivateFillCache>(std::move(cq)))) {
             return ICq::TQpCacheError();
         }
         return ICq::TQpCacheEmpty();
@@ -140,7 +140,7 @@ public:
             Y_DEBUG_ABORT_UNLESS(cachedQps > 0);
             qp.reset();
         }
-        ActorSystem->Send(CacheFiller, new TEvPrivateStopCache);
+        ActorSystem->Send(CacheFiller, NActors::NewEvent<TEvPrivateStopCache>());
     }
 
     bool IsStopped() const noexcept {
@@ -245,7 +245,7 @@ private:
         if (!FillScheduled) {
             FillScheduled = true;
             FillCq = std::move(ev->Get()->Cq);
-            Send(SelfId(), new TEvPrivateDoFillCache);
+            Send(SelfId(), NActors::NewEvent<TEvPrivateDoFillCache>());
         }
     }
 
@@ -294,7 +294,7 @@ private:
         // retry and request the next cycle after the cache is drained.
         NotifyWaiters(LastFillStatus);
         if (terminalError) {
-            Send(CqActorId, new TEvPrivateInvalidateCq(Ctx, std::move(cq), terminalError));
+            Send(CqActorId, NActors::NewEvent<TEvPrivateInvalidateCq>(Ctx, std::move(cq), terminalError));
         }
     }
 
@@ -320,13 +320,13 @@ private:
     void Notify(TActorId waiter, TQpCache::EFillStatus status) {
         switch (status) {
             case TQpCache::EFillStatus::Ready:
-                Send(waiter, new TEvQpCacheReady);
+                Send(waiter, NActors::NewEvent<TEvQpCacheReady>());
                 break;
             case TQpCache::EFillStatus::NoResources:
-                Send(waiter, new TEvQpCacheNoResources);
+                Send(waiter, NActors::NewEvent<TEvQpCacheNoResources>());
                 break;
             case TQpCache::EFillStatus::Error:
-                Send(waiter, new TEvQpCacheError);
+                Send(waiter, NActors::NewEvent<TEvQpCacheError>());
                 break;
         }
     }
@@ -425,7 +425,7 @@ public:
         VerbsDestroyerActorId = Register(new TVerbsDestroyerActor(),
                 TMailboxType::HTSwap, RdmaActorParams.QpActorPoolId);
 
-        Schedule(PeriodicActionInterval, new TEvents::TEvWakeup());
+        Schedule(PeriodicActionInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STRICT_STFUNC(StateFunc,
@@ -443,7 +443,7 @@ public:
             return false;
         }
         auto rv = Send(MakePollerActorId(),
-            new NActors::TEvPollerRegister(new TAsyncEventDesctiptor(ctx), SelfId(), SelfId()));
+            NActors::NewEvent<NActors::TEvPollerRegister>(new TAsyncEventDesctiptor(ctx), SelfId(), SelfId()));
         Y_ABORT_UNLESS(rv, "actor system poller service must present");
         return true;
     }
@@ -491,14 +491,14 @@ public:
             const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
             qpCache = std::make_shared<TQpCache>(RdmaActorParams.KeepQpPreinited,
                 fillerActor, actorSystem, QpCacheCounters);
-            Send(fillerActor, new TEvPrivateRegisterCache(qpCache));
+            Send(fillerActor, NActors::NewEvent<TEvPrivateRegisterCache>(qpCache));
         }
 
         const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
         const TActorId destroyerActorId = VerbsDestroyerActorId;
         TCqDestroyer cqDestroyer = [actorSystem, destroyerActorId](ICq* cq) noexcept {
             actorSystem->Send(destroyerActorId,
-                new TEvPrivateDestroyCq(std::unique_ptr<ICq>(cq)));
+                NActors::NewEvent<TEvPrivateDestroyCq>(std::unique_ptr<ICq>(cq)));
         };
         auto cqPtr = CqFactory(rdmaCtx, MemPool, qpCache, std::move(cqDestroyer));
         auto it = CqMap.find(rdmaCtx);
@@ -508,6 +508,7 @@ public:
         if (cqPtr) {
             it->second = TCtxData {
                 .Cq = cqPtr,
+                .AsyncEventDescriptor = ev->Get()->Socket,
                 .AsyncEventToken = ev->Get()->PollerToken,
             };
             for (auto p : waiters) {
@@ -528,16 +529,19 @@ public:
 
     void Handle(NActors::TEvPollerReady::TPtr& ev) {
         auto* desc = static_cast<TAsyncEventDesctiptor*>(ev->Get()->Socket.Get());
+        auto it = CqMap.find(desc->GetContext());
+        auto* data = it != CqMap.end() ? std::get_if<TCtxData>(&it->second) : nullptr;
+        // A queued notification can outlive the registration, even when the same fd is registered again.
+        if (!data || data->AsyncEventDescriptor != ev->Get()->Socket) {
+            return;
+        }
         for (;;) {
-            switch (ProcessIbvAsyncEvent(desc)) {
+            switch (ProcessIbvAsyncEvent(it)) {
                 case EProcessAsyncEventResult::Processed:
                     continue;
 
                 case EProcessAsyncEventResult::WouldBlock: {
-                    auto it = CqMap.find(desc->GetContext());
-                    Y_ABORT_UNLESS(it != CqMap.end());
-                    Y_ABORT_UNLESS(it->second.index() == 0);
-                    if (std::get<0>(it->second).AsyncEventToken->RequestReadNotificationAfterWouldBlock()) {
+                    if (data->AsyncEventToken->RequestReadNotificationAfterWouldBlock()) {
                         continue;
                     }
                     return;
@@ -555,7 +559,7 @@ public:
             MemPool->Tick(time);
         }
 
-        Schedule(PeriodicActionInterval, new TEvents::TEvWakeup());
+        Schedule(PeriodicActionInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 private:
 
@@ -650,8 +654,8 @@ private:
         ContextRemoved,
     };
 
-    EProcessAsyncEventResult ProcessIbvAsyncEvent(const TAsyncEventDesctiptor* desc) {
-        auto rdmaCtx = desc->GetContext();
+    EProcessAsyncEventResult ProcessIbvAsyncEvent(auto it) {
+        auto rdmaCtx = it->first;
         ibv_async_event async_event;
         for (;;) {
             if (!ibv_get_async_event(rdmaCtx->GetContext(), &async_event)) {
@@ -666,18 +670,16 @@ private:
             return EProcessAsyncEventResult::WouldBlock;
         }
 
-        auto it = CqMap.find(rdmaCtx);
-        Y_ABORT_UNLESS(it != CqMap.end());
-
         YDB_LOG_DEBUG("RDMA async event issued on ctx",
             {"logPrefix", LogPrefix},
             {"marker", "ICRDMA"},
             {"rdmaCtx", rdmaCtx->ToString().data()},
             {"eventDbg", GetAsyncEventDbg(rdmaCtx, async_event).data()});
 
-        switch (async_event.event_type) {
-            case IBV_EVENT_CQ_ERR:
-            case IBV_EVENT_SRQ_ERR:
+        // The context's async_fd can still contain errors for an invalidated CQ or SRQ.
+        const auto& cq = std::get<TCtxData>(it->second).Cq;
+        if ((async_event.event_type == IBV_EVENT_CQ_ERR && async_event.element.cq == cq->GetCq()) ||
+            (async_event.event_type == IBV_EVENT_SRQ_ERR && async_event.element.srq == cq->GetSrq())) {
             /*  Docs say:
                 All async events that ibv_get_async_event() returns must be
                 acknowledged using ibv_ack_async_event().  To avoid races,
@@ -688,12 +690,10 @@ private:
 
                 So, to avoid deadlock we need ack event before decrementing refcount
             */
-                ProcessCqErr(it);
-                ibv_ack_async_event(&async_event);
-                CqMap.erase(it);
-                return EProcessAsyncEventResult::ContextRemoved;
-            default:
-                break;
+            ProcessCqErr(it);
+            ibv_ack_async_event(&async_event);
+            CqMap.erase(it);
+            return EProcessAsyncEventResult::ContextRemoved;
         }
         ibv_ack_async_event(&async_event);
         return EProcessAsyncEventResult::Processed;
@@ -701,6 +701,7 @@ private:
 
     struct TCtxData {
         ICq::TPtr Cq;
+        TIntrusivePtr<TSharedDescriptor> AsyncEventDescriptor;
         NActors::TPollerToken::TPtr AsyncEventToken;
     };
     struct TWaitPollerReg {

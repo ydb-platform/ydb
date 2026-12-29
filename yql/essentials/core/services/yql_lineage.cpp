@@ -27,6 +27,7 @@ bool IsYqlSystemField(TStringBuf name) {
 enum class ETransformsType {
     Copy,
     Math,
+    Filter,
     None
 };
 
@@ -214,6 +215,7 @@ public:
         , Writes_(Allocator_.get())
         , ReadIds_(Allocator_.get())
         , Lineages_(Allocator_.get())
+        , AlwaysProducesRowsCache_(Allocator_.get())
         , HasReads_(Allocator_.get())
         , StringPool_(4096, TMemoryPool::TExpGrow::Instance(), Allocator_.get())
         , Strings_(Allocator_.get())
@@ -223,6 +225,7 @@ public:
         , IndexSets_(Allocator_.get())
         , SchemaRefs_(Allocator_.get())
         , LineageRefs_(Allocator_.get())
+        , DependencyRefs_(Allocator_.get())
     {
         if (Options_.Version < 1 || Options_.Version > 3) {
             throw yexception() << "Unsupported LineageVersion is provided: " << Options_.Version;
@@ -298,6 +301,7 @@ public:
             WriteSchemaRef(writer, {w.first, 0});
             WriteProviderSchemaRef(writer, {w.first, 0});
             WriteLineageRef(writer, w.first);
+            WriteBaseDependencies(writer, w.first);
             writer.OnEndMap();
         }
         writer.OnEndList();
@@ -354,6 +358,7 @@ private:
 
         void Reset() {
             Data_.emplace<std::monostate>();
+            BaseDependencies_.Clear();
         }
 
         bool IsCalculated() const {
@@ -376,8 +381,30 @@ private:
             return std::get<TFieldsLineage>(Data_);
         }
 
+        const TFieldLineageSet* BaseDependencies() const {
+            return BaseDependencies_.Get();
+        }
+
+        void MergeBaseDependencies(const TFieldLineageSet& from) {
+            // An absent set keeps writes without filters from serializing an empty Dependencies section.
+            if (from.empty()) {
+                return;
+            }
+            if (!BaseDependencies_) {
+                BaseDependencies_.ConstructInPlace(from.get_allocator());
+            }
+            BaseDependencies_->insert(from.begin(), from.end());
+        }
+
+        void MergeBaseDependencies(const TLineage& from) {
+            if (from.BaseDependencies_) {
+                MergeBaseDependencies(*from.BaseDependencies_);
+            }
+        }
+
     private:
         std::variant<std::monostate, TColumnsLineage, TFieldsLineage> Data_;
+        TMaybe<TFieldLineageSet> BaseDependencies_;
     };
 
     void CollectAllItems(const TLineage& src, TFieldLineageSet& dst,
@@ -479,6 +506,11 @@ private:
             return;
         }
         YQL_ENSURE(lineage.IsColumnBased(), "Columnless lineage for write target " << tableName << " that already has columns");
+        if (const auto* dependencies = lineage.BaseDependencies()) {
+            auto& items = DependencyRefs_.try_emplace(tableName, Allocator_.get()).first->second;
+            items.assign(dependencies->begin(), dependencies->end());
+            Sort(items);
+        }
         auto& lineageFields = LineageRefs_.emplace(tableName, TMapLimited<TStringBuf, const TVectorLimited<TFieldLineage>*>(Allocator_.get())).first->second;
         for (const auto& fi : lineage.Columns()) {
             TVectorLimited<TFieldLineage> items(Allocator_.get());
@@ -504,39 +536,53 @@ private:
     }
 
     void WriteSchemaSet(NYson::TYsonWriter& writer) {
-        bool isDuplicate = false;
-        size_t index = 1;
-        TVectorLimited<std::pair<const TStructExprType*, ui32>> items(Allocator_.get());
+        TVectorLimited<TSchemaMapLimited::value_type*> items(Allocator_.get());
         items.reserve(SchemaSets_.size());
-        for (auto& [value, count] : SchemaSets_) {
-            if (count > 1) {
-                count = ++index;
-                isDuplicate = true;
-                items.push_back({value, count});
+        for (auto& item : SchemaSets_) {
+            if (item.second > 1) {
+                items.push_back(&item);
             }
         }
-        if (Options_.Version > 1 && isDuplicate) {
+        if (items.size() > 1) {
+            TVectorLimited<std::pair<TStringBuf, TSchemaMapLimited::value_type*>> keyedItems(Allocator_.get());
+            keyedItems.reserve(items.size());
+            for (auto* item : items) {
+                TLimitedStringStream stream(Ctx_.LineageSettings.LineageOutputLimit);
+                NYson::TYsonWriter schemaWriter(&stream, NYson::EYsonFormat::Binary);
+                WriteSchema(schemaWriter, *item->first, /*formatter=*/nullptr);
+                keyedItems.emplace_back(AppendString(stream.Str()), item);
+            }
+            SortBy(keyedItems, [](const auto& item) { return item.first; });
+            for (size_t index = 0; index < items.size(); ++index) {
+                items[index] = keyedItems[index].second;
+            }
+        }
+        size_t index = 1;
+        for (auto* item : items) {
+            item->second = ++index;
+        }
+        if (Options_.Version > 1 && !items.empty()) {
             writer.OnKeyedItem("SchemaSets");
             writer.OnBeginList();
-            for (auto& [value, ind] : items) {
+            for (const auto* item : items) {
                 writer.OnListItem();
                 writer.OnBeginMap();
                 writer.OnKeyedItem("Id");
-                writer.OnInt64Scalar(ind - 1);
+                writer.OnInt64Scalar(item->second - 1);
                 writer.OnKeyedItem("Schema");
-                WriteSchema(writer, *value, /*formatter=*/nullptr);
+                WriteSchema(writer, *item->first, /*formatter=*/nullptr);
                 writer.OnEndMap();
             }
             writer.OnEndList();
             writer.OnKeyedItem("YtSchemaSets");
             writer.OnBeginList();
-            for (auto& [value, ind] : items) {
+            for (const auto* item : items) {
                 writer.OnListItem();
                 writer.OnBeginMap();
                 writer.OnKeyedItem("Id");
-                writer.OnInt64Scalar(ind - 1);
+                writer.OnInt64Scalar(item->second - 1);
                 writer.OnKeyedItem("YtSchema");
-                WriteSchema(writer, *value, GetFormatter());
+                WriteSchema(writer, *item->first, GetFormatter());
                 writer.OnEndMap();
             }
             writer.OnEndList();
@@ -544,27 +590,27 @@ private:
     }
 
     void WriteLineageSet(NYson::TYsonWriter& writer) {
-        bool isDuplicate = false;
-        size_t index = 1;
-        TVectorLimited<std::pair<const TVectorLimited<TFieldLineage>*, ui32>> items(Allocator_.get());
-        for (auto& [value, count] : LineageSets_) {
-            if (count > 1) {
-                count = ++index;
-                isDuplicate = true;
-                items.push_back({&value, count});
+        TVectorLimited<TLineageMapLimited::value_type*> items(Allocator_.get());
+        for (auto& item : LineageSets_) {
+            if (item.second > 1) {
+                items.push_back(&item);
             }
         }
-        if (Options_.Version > 1 && isDuplicate) {
-            SortBy(items, [](const auto& x) { return x.second; });
+        Sort(items, [](const auto* left, const auto* right) { return left->first < right->first; });
+        size_t index = 1;
+        for (auto* item : items) {
+            item->second = ++index;
+        }
+        if (Options_.Version > 1 && !items.empty()) {
             writer.OnKeyedItem("LineageSets");
             writer.OnBeginList();
-            for (auto& [value, ind] : items) {
+            for (const auto* item : items) {
                 writer.OnListItem();
                 writer.OnBeginMap();
                 writer.OnKeyedItem("Id");
-                writer.OnInt64Scalar(ind - 1);
+                writer.OnInt64Scalar(item->second - 1);
                 writer.OnKeyedItem("Lineage");
-                WriteLineageSection(writer, value);
+                WriteLineageSection(writer, &item->first);
                 writer.OnEndMap();
             }
             writer.OnEndList();
@@ -633,7 +679,15 @@ private:
         writer.OnEndMap();
     }
 
-    void WriteLineageSection(NYson::TYsonWriter& writer, const TVectorLimited<TFieldLineage>* fieldLineage) {
+    void WriteBaseDependencies(NYson::TYsonWriter& writer, TStringBuf tableName) {
+        if (const auto dependencies = DependencyRefs_.find(tableName); dependencies != DependencyRefs_.end()) {
+            writer.OnKeyedItem("Dependencies");
+            WriteLineageSection(writer, &dependencies->second, "Base");
+        }
+    }
+
+    void WriteLineageSection(NYson::TYsonWriter& writer, const TVectorLimited<TFieldLineage>* fieldLineage,
+                             TStringBuf dependency = "Direct") {
         TMapLimited<std::pair<TStringBuf, ETransformsType>, TSetLimited<ui32>> inputSets(Allocator_.get());
         if (Options_.Version > 1) {
             // if several indices have the save (Field, Transforms), replace them with new syntetic index which is stored into IndexSets_
@@ -683,8 +737,15 @@ private:
                 case ETransformsType::Math:
                     writer.OnStringScalar("Math");
                     break;
+                case ETransformsType::Filter:
+                    writer.OnStringScalar("Filter");
+                    break;
                 default:
                     writer.OnEntity();
+            }
+            if (Options_.Version >= 3) {
+                writer.OnKeyedItem("Dependency");
+                writer.OnStringScalar(dependency);
             }
             writer.OnEndMap();
         }
@@ -957,6 +1018,7 @@ private:
         }
 
         auto& columns = lineage.InitColumns(Allocator_.get());
+        lineage.MergeBaseDependencies(innerLineage);
         for (const auto& atom : members.Children()) {
             TStringBuf fieldName(atom->Content());
             auto it = innerLineage.Columns().find(fieldName);
@@ -970,7 +1032,8 @@ private:
 
     TMaybe<TFieldsLineage> ScanExprLineage(const TExprNode& node, const TExprNode* arg, const TLineage* src,
                                            TNodeMap<TMaybe<TFieldsLineage>>& visited,
-                                           const TFieldsLineageMap& flattenColumns) {
+                                           const TFieldsLineageMap& flattenColumns,
+                                           TFieldLineageSet* filterDependencies = nullptr) {
         if (&node == arg) {
             return Nothing();
         }
@@ -999,6 +1062,7 @@ private:
                 auto lineage = CollectLineage(node.Head().Head());
                 if (lineage && lineage->IsColumnBased()) {
                     TFieldsLineage result(Allocator_.get());
+                    CollectSubqueryFilterDependencies(*lineage, filterDependencies);
                     for (const auto& f : lineage->Columns()) {
                         result.MergeFrom(f.second);
                     }
@@ -1007,7 +1071,7 @@ private:
                 }
             }
 
-            auto inner = ScanExprLineage(node.Head(), arg, src, visited, nestedFlattenColumns);
+            auto inner = ScanExprLineage(node.Head(), arg, src, visited, nestedFlattenColumns, filterDependencies);
             if (!inner) {
                 return Nothing();
             }
@@ -1030,6 +1094,12 @@ private:
                 if (lineage && lineage->IsCalculated()) {
                     TFieldsLineage result(Allocator_.get());
                     CollectAllItems(*lineage, result.Items);
+                    CollectSubqueryFilterDependencies(*lineage, filterDependencies);
+                    if (filterDependencies) {
+                        YQL_ENSURE(arg && src, "Filter predicate must have a bound input");
+                        MergeLineageFromUsedFields(*node.Child(1), *arg, *src, *filterDependencies,
+                                                   flattenColumns, ETransformsType::Filter);
+                    }
                     return it->second = result;
                 }
             }
@@ -1051,7 +1121,7 @@ private:
                 continue;
             }
 
-            auto inner = ScanExprLineage(*child, arg, src, visited, nestedFlattenColumns);
+            auto inner = ScanExprLineage(*child, arg, src, visited, nestedFlattenColumns, filterDependencies);
             if (!inner) {
                 return Nothing();
             }
@@ -1077,11 +1147,21 @@ private:
         return it->second = result;
     }
 
+    void CollectSubqueryFilterDependencies(const TLineage& source, TFieldLineageSet* dependencies) {
+        if (dependencies) {
+            const auto* base = source.BaseDependencies();
+            if (base) {
+                dependencies->insert(base->begin(), base->end());
+            }
+        }
+    }
+
     void MergeLineageFromUsedFields(const TExprNode& expr, const TExprNode& arg, const TLineage& src,
                                     TFieldLineageSet& dst, const TFieldsLineageMap& flattenColumns,
                                     ETransformsType newTransforms = ETransformsType::None) {
         TNodeMap<TMaybe<TFieldsLineage>> visited;
-        auto res = ScanExprLineage(expr, &arg, &src, visited, flattenColumns);
+        auto res = ScanExprLineage(expr, &arg, &src, visited, flattenColumns,
+                                   newTransforms == ETransformsType::Filter ? &dst : nullptr);
         if (!res) {
             CollectAllItems(src, dst, newTransforms);
         } else {
@@ -1126,6 +1206,7 @@ private:
 
     void FillStructLineage(TLineage& lineage, const TExprNode* value, const TExprNode& arg, const TLineage& innerLineage,
                            const TTypeAnnotationNode* extType, const TFieldsLineageMap& flattenColumns) {
+        lineage.MergeBaseDependencies(innerLineage);
         while (value && value->IsCallable("Variant")) {
             value = &value->Head();
         }
@@ -1218,12 +1299,15 @@ private:
     }
 
     const TExprNode* CollectFlattenChain(const TExprNode& body, const TExprNode& arg, const TLineage& innerLineage,
-                                         TFieldsLineageMap& flattenColumns) {
+                                         TFieldsLineageMap& flattenColumns, TFieldLineageSet* filterDependencies = nullptr) {
         const TExprNode* value = &body;
         // Later flatten inputs may refer to arguments bound by earlier stages.
         const TFieldsLineageMap emptyFlattenColumns(Allocator_.get());
         const auto& chainColumns = Ctx_.LineageSettings.FixFlattenColumns() ? flattenColumns : emptyFlattenColumns;
         while (value->IsCallable({"FlatMap", "OrderedFlatMap"})) {
+            if (filterDependencies) {
+                CollectRowFilterDependencies(*filterDependencies, value->Head(), arg, innerLineage, flattenColumns);
+            }
             TNodeMap<TMaybe<TFieldsLineage>> visited;
             auto res = ScanExprLineage(value->Head(), &arg, &innerLineage, visited, chainColumns);
             if (!res) {
@@ -1233,6 +1317,9 @@ private:
             }
             flattenColumns.emplace(value->Tail().Head().HeadPtr().Get(), res);
             value = &value->Tail().Tail();
+        }
+        if (filterDependencies) {
+            CollectRowFilterDependencies(*filterDependencies, *value, arg, innerLineage, flattenColumns);
         }
         if (value->IsCallable("Just")) {
             value = &value->Head();
@@ -1244,6 +1331,73 @@ private:
 
     void CollectLambdaBodyLineage(TLineage& lineage, const TExprNode& body, const TExprNode& arg,
                                   const TLineage& innerLineage, bool strict = true) {
+        CollectLambdaBodyLineageImpl(lineage, body, arg, innerLineage, strict);
+        CollectLambdaDependencies(lineage, body, arg, innerLineage);
+    }
+
+    void CollectFilterFields(TFieldLineageSet& dependencies, const TExprNode& predicate, const TExprNode& arg,
+                             const TLineage& innerLineage, const TFieldsLineageMap& flattenColumns) {
+        if (Options_.Version >= 3) {
+            MergeLineageFromUsedFields(predicate, arg, innerLineage, dependencies, flattenColumns, ETransformsType::Filter);
+        }
+    }
+
+    void CollectLambdaDependencies(TLineage& lineage, const TExprNode& body, const TExprNode& arg,
+                                   const TLineage& innerLineage) {
+        if (Options_.Version < 3 || !lineage.IsCalculated()) {
+            return;
+        }
+        lineage.MergeBaseDependencies(innerLineage);
+        TFieldLineageSet dependencies(Allocator_.get());
+        TFieldsLineageMap flattenColumns(Allocator_.get());
+        CollectRowFilterDependencies(dependencies, body, arg, innerLineage, flattenColumns);
+        lineage.MergeBaseDependencies(dependencies);
+    }
+
+    // Choosing between non-empty branches does not suppress the input row.
+    // Unknown shapes remain eligible for conservative Filter dependency collection.
+    bool AlwaysProducesRows(const TExprNode& node) {
+        if (!node.IsCallable("If")) {
+            return node.IsCallable("Just") || (node.IsCallable("AsList") && node.ChildrenSize() > 0) || (node.IsCallable("List") && node.ChildrenSize() > 1);
+        }
+
+        const auto cached = AlwaysProducesRowsCache_.find(&node);
+        if (cached != AlwaysProducesRowsCache_.end()) {
+            return cached->second;
+        }
+
+        const bool producesRows = AlwaysProducesRows(*node.Child(1)) && AlwaysProducesRows(node.Tail());
+        AlwaysProducesRowsCache_.emplace(&node, producesRows);
+        return producesRows;
+    }
+
+    void CollectRowFilterDependencies(TFieldLineageSet& dependencies, const TExprNode& body, const TExprNode& arg,
+                                      const TLineage& innerLineage, const TFieldsLineageMap& flattenColumns) {
+        if (body.IsCallable({"OptionalIf", "FlatOptionalIf", "FlatListIf", "ListIf"})) {
+            CollectFilterFields(dependencies, body.Head(), arg, innerLineage, flattenColumns);
+            if (body.IsCallable({"FlatOptionalIf", "FlatListIf"})) {
+                CollectRowFilterDependencies(dependencies, body.Tail(), arg, innerLineage, flattenColumns);
+            }
+        } else if (body.IsCallable("If")) {
+            if (!AlwaysProducesRows(body)) {
+                CollectFilterFields(dependencies, body.Head(), arg, innerLineage, flattenColumns);
+            }
+            CollectRowFilterDependencies(dependencies, *body.Child(1), arg, innerLineage, flattenColumns);
+            CollectRowFilterDependencies(dependencies, body.Tail(), arg, innerLineage, flattenColumns);
+        } else if (body.IsCallable({"FlatMap", "OrderedFlatMap"})) {
+            auto chainColumns = flattenColumns;
+            CollectFlattenChain(body, arg, innerLineage, chainColumns, &dependencies);
+        } else if (body.IsCallable({"Extend", "OrderedExtend", "Merge"})) {
+            for (const auto& child : body.Children()) {
+                CollectRowFilterDependencies(dependencies, *child, arg, innerLineage, flattenColumns);
+            }
+        } else if (body.IsCallable({"ToList", "ToStream", "ToFlow", "FromFlow", "Iterator", "ForwardList", "ExtractMembers", "Unordered"})) {
+            CollectRowFilterDependencies(dependencies, body.Head(), arg, innerLineage, flattenColumns);
+        }
+    }
+
+    void CollectLambdaBodyLineageImpl(TLineage& lineage, const TExprNode& body, const TExprNode& arg,
+                                      const TLineage& innerLineage, bool strict) {
         if (body.IsCallable({"Extend", "OrderedExtend", "Merge"})) {
             TVectorLimited<TLineage> inners(Allocator_.get());
             for (const auto& child : body.Children()) {
@@ -1372,6 +1526,7 @@ private:
         }
 
         auto& columns = lineage.InitColumns(Allocator_.get());
+        lineage.MergeBaseDependencies(innerLineage);
         for (const auto& key : node.Child(1)->Children()) {
             auto it = innerLineage.Columns().find(key->Content());
             if (it != innerLineage.Columns().end()) {
@@ -1511,6 +1666,7 @@ private:
                                    /*produceStruct=*/false, TFieldsLineageMap(Allocator_.get()));
 
         auto& columns = lineage.InitColumns(Allocator_.get());
+        lineage.MergeBaseDependencies(innerLineage);
         for (const auto& i : stateType->Cast<TStructExprType>()->GetItems()) {
             columns.insert_or_assign(i->GetName(), source);
         }
@@ -1560,6 +1716,7 @@ private:
                                    /*produceStruct=*/false, TFieldsLineageMap(Allocator_.get()));
 
         auto& columns = lineage.InitColumns(Allocator_.get());
+        lineage.MergeBaseDependencies(mappedLineage);
         for (const auto& i : itemType->Cast<TStructExprType>()->GetItems()) {
             columns.insert_or_assign(i->GetName(), source);
         }
@@ -1571,6 +1728,9 @@ private:
         }
 
         auto& columns = lineage.InitColumns(Allocator_.get());
+        for (const auto& inner : inners) {
+            lineage.MergeBaseDependencies(inner);
+        }
         for (const auto& x : inners.front().Columns()) {
             auto& res = columns.try_emplace(x.first, TFieldsLineage(Allocator_.get())).first->second;
             TMaybe<bool> hasStructItems;
@@ -1775,6 +1935,9 @@ private:
 
         auto& columns = lineage.InitColumns(Allocator_.get());
         auto structType = node.GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+        for (const auto& inner : inners) {
+            lineage.MergeBaseDependencies(inner);
+        }
         THashMapLimited<TStringBuf, TMaybe<bool>> hasStructItems(Allocator_.get());
         for (const auto& field : structType->GetItems()) {
             TStringBuf originalName = field->GetName();
@@ -1919,6 +2082,7 @@ private:
     ui32 NextWriteId_ = 0;
     TNodeMapLimited<TVectorLimited<ui32>> ReadIds_;
     TNodeMapLimited<TLineage> Lineages_;
+    TNodeMapLimited<bool> AlwaysProducesRowsCache_;
     TNodeSetLimited HasReads_;
     TMemoryPool StringPool_;
     THashSetLimited<TStringBuf> Strings_;
@@ -1929,11 +2093,12 @@ private:
     TIndexMapLimited IndexSets_;
     THashMapLimited<TTableKey, const TStructExprType*> SchemaRefs_;
     THashMapLimited<TStringBuf, TMapLimited<TStringBuf, const TOrderedLineageVector*>> LineageRefs_;
+    THashMapLimited<TStringBuf, TOrderedLineageVector> DependencyRefs_;
 };
 
 using TReadNames = TVectorLimited<TStringBuf>;
-// Field name and transform; an absent transform means unknown.
-using TDependencyKey = std::pair<TStringBuf, TMaybe<TStringBuf>>;
+// Field name, transform and dependency kind; an absent transform means unknown.
+using TDependencyKey = std::tuple<TStringBuf, TMaybe<TStringBuf>, TMaybe<TStringBuf>>;
 // Dependency key -> input IDs, referring to individual reads or read sets.
 using TDependencyGroups = TMapLimited<TDependencyKey, TVectorLimited<i64>>;
 // Schema node pairs already found equal, so shared schemas need not be compared again.
@@ -2054,7 +2219,7 @@ const TDependencyGroups& NormalizeDependencies(const NYT::TNode& entries, TLinea
     const auto [cached, inserted] = references.Dependencies.try_emplace(&resolved, references.Allocator);
     if (inserted) {
         for (const auto& entry : resolved.AsList()) {
-            YQL_ENSURE(entry.AsMap().size() == 3, "Unexpected lineage dependency fields");
+            YQL_ENSURE(entry.AsMap().size() == 3 + entry.HasKey("Dependency"), "Unexpected lineage dependency fields");
             const auto input = entry["Input"].AsInt64();
             if (NormalizeInputNames(input, references).empty()) {
                 continue;
@@ -2063,7 +2228,11 @@ const TDependencyGroups& NormalizeDependencies(const NYT::TNode& entries, TLinea
             if (!entry["Transforms"].IsNull()) {
                 transforms = entry["Transforms"].AsString();
             }
-            const TDependencyKey key{entry["Field"].AsString(), transforms};
+            TMaybe<TStringBuf> dependency;
+            if (entry.HasKey("Dependency")) {
+                dependency = entry["Dependency"].AsString();
+            }
+            const TDependencyKey key{entry["Field"].AsString(), transforms, dependency};
             cached->second.try_emplace(key, references.Allocator).first->second.push_back(input);
         }
         for (auto& [key, inputs] : cached->second) {
@@ -2117,6 +2286,15 @@ bool DependenciesEqual(const NYT::TNode& first, const NYT::TNode& second,
     return true;
 }
 
+void CompareBaseDependencies(const NYT::TNode& first, const NYT::TNode& second,
+                             TLineageReferences& firstReferences, TLineageReferences& secondReferences) {
+    YQL_ENSURE(first.HasKey("Dependencies") == second.HasKey("Dependencies"), "'Writes' dependency sections are different");
+    if (first.HasKey("Dependencies")) {
+        YQL_ENSURE(DependenciesEqual(first["Dependencies"], second["Dependencies"], firstReferences, secondReferences),
+                   "'Writes' dependencies are different");
+    }
+}
+
 void CompareFieldLineages(const NYT::TNode& first, const NYT::TNode& second,
                           TLineageReferences& firstReferences, TLineageReferences& secondReferences) {
     YQL_ENSURE(first.HasKey("Lineage") == second.HasKey("Lineage"), "'Writes' lineage sections are different");
@@ -2139,7 +2317,7 @@ void CompareFieldLineages(const NYT::TNode& first, const NYT::TNode& second,
 
 void CompareTableMetadata(const NYT::TNode& first, const NYT::TNode& second) {
     for (const auto& [key, value] : first.AsMap()) {
-        if (key == "Id" || key == "Schema" || key == "SchemaRef" || key == "YtSchema" || key == "YtSchemaRef" || key == "Lineage") {
+        if (key == "Id" || key == "Schema" || key == "SchemaRef" || key == "YtSchema" || key == "YtSchemaRef" || key == "Lineage" || key == "Dependencies") {
             continue;
         }
         YQL_ENSURE(second.HasKey(key) && value == second[key], "Table metadata differs for '" << key << "'");
@@ -2172,6 +2350,7 @@ void CompareTables(const NYT::TNode& first, const NYT::TNode& second, TStringBuf
         }
         if (section == "Writes") {
             CompareFieldLineages(firstTable, secondTable, firstReferences, secondReferences);
+            CompareBaseDependencies(firstTable, secondTable, firstReferences, secondReferences);
         }
     }
 }

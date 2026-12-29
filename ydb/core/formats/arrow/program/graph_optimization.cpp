@@ -514,6 +514,82 @@ TConclusion<bool> TGraph::OptimizeForFetchDictionaryOnly(TGraphNode* node, const
     return SetDictionaryOnlyOnFetch(columnId);
 }
 
+namespace {
+
+bool IsFalseScalar(const arrow::Scalar& scalar) {
+    if (!scalar.is_valid) {
+        return false;
+    }
+    bool result = false;
+    NArrow::SwitchType(scalar.type->id(), [&](const auto& type) {
+        using TWrap = std::decay_t<decltype(type)>;
+        using T = typename TWrap::T;
+        using TScalar = typename arrow::TypeTraits<T>::ScalarType;
+        const auto& typedScalar = static_cast<const TScalar&>(scalar);
+        if constexpr (arrow::has_c_type<T>()) {
+            result = (typedScalar.value == 0);
+        }
+        return true;
+    });
+    return result;
+}
+
+}   // namespace
+
+bool TGraph::IsNonNullableIndexPredicate(const TGraphNode* node) const {
+    if (!node->Is(EProcessorType::Calculation)) {
+        return false;
+    }
+    const auto calc = node->GetProcessorAs<TCalculationProcessor>();
+    if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->IsResultNonNullableForNonNullableInputs() || calc->GetInput().size() != 2) {
+        return false;
+    }
+    const auto* data = GetProducerVerified(calc->GetInput()[0].GetColumnId());
+    const auto* secondInput = GetProducerVerified(calc->GetInput()[1].GetColumnId());
+    if (!data->Is(EProcessorType::AssembleOriginalData) || data->GetProcessor()->HasSubColumns() ||
+        !Resolver.IsColumnNotNull(data->GetProcessorAs<TOriginalColumnAccessorProcessor>()->GetDataAddress().GetColumnId()) ||
+        !secondInput->Is(EProcessorType::Const)) {
+        return false;
+    }
+    const auto scalar = secondInput->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
+    return scalar && scalar->is_valid;
+}
+
+bool TGraph::CanUseIndexDenyAsFalse(const TGraphNode* node) const {
+    if (node->GetOutputEdges().size() != 1) {
+        return false;
+    }
+    if (IsNonNullableIndexPredicate(node)) {
+        return true;
+    }
+    const auto* consumer = node->GetOutputEdges().begin()->second;
+    if (consumer->Is(EProcessorType::Filter)) {
+        return true;
+    }
+    if (consumer->Is(EProcessorType::Calculation)) {
+        const auto calc = consumer->GetProcessorAs<TCalculationProcessor>();
+        if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->GetYqlOperationId() ||
+            (NYql::TKernelRequestBuilder::EBinaryOp)*calc->GetKernelLogic()->GetYqlOperationId() !=
+                NYql::TKernelRequestBuilder::EBinaryOp::Coalesce ||
+            calc->GetInput().size() != 2 ||
+            calc->GetInput()[0].GetColumnId() != node->GetOutputEdges().begin()->first.GetResourceId()) {
+            return false;
+        }
+        const auto* fallback = GetProducerVerified(calc->GetInput()[1].GetColumnId());
+        if (!fallback->Is(EProcessorType::Const)) {
+            return false;
+        }
+        const auto scalar = fallback->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
+        return scalar && IsFalseScalar(*scalar);
+    }
+    if (!consumer->Is(EProcessorType::ShortCircuitLogic)) {
+        return false;
+    }
+    const auto operation = consumer->GetProcessorAs<TShortCircuitLogicProcessor>()->GetOperation();
+    return (operation == NKernels::EOperation::And || operation == NKernels::EOperation::Or) &&
+        CanUseIndexDenyAsFalse(consumer);
+}
+
 std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode) const {
     if (condNode->GetProcessor()->GetProcessorType() == EProcessorType::AssembleOriginalData) {
         const auto proc = condNode->GetProcessorAs<TOriginalColumnAccessorProcessor>();
@@ -554,8 +630,12 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
         auto constProc = nodePath->GetProcessorAs<TConstProcessor>();
         if (constProc->GetScalarConstant()->type->id() == arrow::utf8()->id() ||
             constProc->GetScalarConstant()->type->id() == arrow::binary()->id()) {
+            const auto path = constProc->GetScalarConstant()->ToString();
+            if (!NAccessor::NSubColumns::IsValidSubcolumnPath(path)) {
+                return std::nullopt;
+            }
             return TResourceAddress(nodeData->GetProcessor()->GetOutput()[0].GetColumnId(),
-                NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(constProc->GetScalarConstant()->ToString()));
+                NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path));
         } else {
             return std::nullopt;
         }
@@ -564,12 +644,13 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
     }
 }
 
-// ANDs one index check per hint into the kernel result. A check yields a constant column: all false
-// when the index denies the probe, all true otherwise. A deny means no row of the portion contains
-// the probe, and the kernel is false on every such row, so the AND changes no value. The rewrite
-// moves the kernel's only output edge, hence the single-consumer requirement.
+// ANDs one index check per hint into the kernel result when false and NULL are equivalent
+// for its consumer. The rewrite moves the kernel's only output edge.
 TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
+        return false;
+    }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
         return false;
     }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
@@ -577,13 +658,9 @@ TConclusion<bool> TGraph::OptimizeConditionsForPatternHints(TGraphNode* condNode
         return false;
     }
     const auto& hints = calc->GetKernelLogic()->GetIndexHints();
-    if (hints.empty() || condNode->GetOutputEdges().size() != 1) {
+    if (hints.empty() || !CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
-    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
-        return false;
-    }
-
     struct TResolved {
         TResourceAddress Addr;
         TIndexCheckOperation Operation;
@@ -655,22 +732,26 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     if (condNode->GetProcessor()->GetProcessorType() != EProcessorType::Calculation) {
         return false;
     }
+    if (IndexesConstructed.contains(condNode->GetIdentifier())) {
+        return false;
+    }
     auto calc = condNode->GetProcessorAs<TCalculationProcessor>();
     if (!calc->GetKernelLogic()) {
         return false;
     }
-    if (condNode->GetProcessor()->GetInput().size() != 2) {
+    if (condNode->GetProcessor()->GetInput().size() != 2 || !calc->GetKernelLogic()->IsBoolInResult()) {
         return false;
     }
-    if (condNode->GetOutputEdges().size() != 1) {
+    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
+    if (!indexChecker) {
+        return false;
+    }
+    if (!CanUseIndexDenyAsFalse(condNode)) {
         return false;
     }
     auto dataNode = GetProducerVerified(calc->GetInput().front().GetColumnId());
     auto constNode = GetProducerVerified(calc->GetInput().back().GetColumnId());
     if (constNode->GetProcessor()->GetProcessorType() != EProcessorType::Const) {
-        return false;
-    }
-    if (!calc->GetKernelLogic()->IsBoolInResult()) {
         return false;
     }
     std::optional<TResourceAddress> dataAddr = GetOriginalAddress(dataNode);
@@ -679,10 +760,6 @@ TConclusion<bool> TGraph::OptimizeConditionsForIndexes(TGraphNode* condNode) {
     }
     auto* dest = condNode->GetOutputEdges().begin()->second;
     const ui32 destResourceId = condNode->GetOutputEdges().begin()->first.GetResourceId();
-    auto indexChecker = calc->GetKernelLogic()->GetIndexCheckerOperation();
-    if (!indexChecker) {
-        return false;
-    }
     if (!IndexesConstructed.emplace(condNode->GetIdentifier()).second) {
         return false;
     }
@@ -766,21 +843,11 @@ TConclusion<bool> TGraph::OptimizeFilterWithCoalesce(TGraphNode* cNode) {
         }
         filterNode = filterNode->GetOutputEdges().begin()->second;
     }
-    if (scalar) {
-        bool doOptimize = false;
-        NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
-            using TWrap = std::decay_t<decltype(type)>;
-            using T = typename TWrap::T;
-            using TScalar = typename arrow::TypeTraits<T>::ScalarType;
-            auto& typedScalar = static_cast<const TScalar&>(*scalar);
-            if constexpr (arrow::has_c_type<T>()) {
-                doOptimize = (typedScalar.value == 0);
-            }
-            return true;
-        });
-        if (!doOptimize) {
-            return false;
-        }
+    if (!CanUseIndexDenyAsFalse(cNode)) {
+        return false;
+    }
+    if (!IsFalseScalar(*scalar)) {
+        return false;
     }
     nextNode->GetProcessor()->ExchangeInput(cNode->GetProcessor()->GetOutputColumnIdOnce(), dataNode->GetProcessor()->GetOutputColumnIdOnce());
     AddEdge(dataNode, nextNode, dataNode->GetProcessor()->GetOutputColumnIdOnce());

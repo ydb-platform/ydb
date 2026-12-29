@@ -503,6 +503,19 @@ Y_UNIT_TEST_SUITE(KqpNewYqlNameResolution) {
             TNewYqlParserFallback);
     }
 
+    Y_UNIT_TEST(MultilinePragmaValues) {
+        TFixture f;
+        f.Ok(R"(PRAGMA config.flags(@@OptimizerFlags@@, @@line 1
+line 2 @@@@ end@@); SELECT 1;)");
+        const auto& pragma = std::get<TPragmaStatement>(f.Ast->Statements.front().Value);
+        const auto collected = CollectTableReferences(*f.Ast, {});
+        UNIT_ASSERT_C(collected.IsOk(), collected.Issues.ToString());
+        const auto& values = f.Result.Names->ProviderPragmas.at(&pragma).Values;
+        UNIT_ASSERT_VALUES_EQUAL(values.at(0), "OptimizerFlags");
+        UNIT_ASSERT_VALUES_EQUAL(values.at(1), "line 1\nline 2 @@ end");
+        UNIT_ASSERT(collected.ProviderPragmas.at(&pragma).Values == values);
+    }
+
     Y_UNIT_TEST(GenericProviderPragmas) {
         TFixture f;
         f.Ok("PRAGMA ydb.Opt_Disable_Top_Sort = 'true'; "

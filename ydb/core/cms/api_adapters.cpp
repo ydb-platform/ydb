@@ -762,6 +762,11 @@ public:
             return;
         }
 
+        // ConvertRequest sends drain and cordon actions to Hive before CMS checks the user.
+        if (user.empty()) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, "Missing user in request");
+        }
+
         ConvertRequest(user, request, CmsRequest->Record);
 
         Become(&TThis::StateWaitHive);

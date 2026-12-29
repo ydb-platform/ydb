@@ -21,6 +21,7 @@
 #include <ydb/core/fq/libs/read_rule/read_rule_creator.h>
 #include <ydb/core/fq/libs/read_rule/read_rule_deleter.h>
 #include <ydb/core/fq/libs/tasks_packer/tasks_packer.h>
+#include <ydb/core/fq/libs/wasm_services/query/query.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -42,6 +43,8 @@
 #include <ydb/library/yql/providers/dq/provider/yql_dq_gateway.h>
 #include <ydb/library/yql/providers/dq/provider/yql_dq_provider.h>
 #include <ydb/library/yql/providers/dq/worker_manager/interface/events.h>
+#include <ydb/library/yql/providers/function/proto/dq_function.pb.h>
+#include <ydb/library/yql/providers/function/provider/dq_function_provider.h>
 #include <ydb/library/yql/providers/generic/provider/yql_generic_provider.h>
 #include <ydb/library/yql/providers/pq/common/pq_meta_fields.h>
 #include <ydb/library/yql/providers/pq/common/yql_names.h>
@@ -320,9 +323,11 @@ public:
     using NActors::TActorBootstrapped<TRunActor>::Register;
     using NActors::TActorBootstrapped<TRunActor>::Send;
 
-    explicit TRunActor(const TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& queryCounters, TRunActorParams&& params)
+    explicit TRunActor(const TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& queryCounters, TRunActorParams&& params,
+        std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules)
         : FetcherId(fetcherId)
         , Params(std::move(params))
+        , WasmModules(std::move(wasmModules))
         , CreatedAt(Params.CreatedAt)
         , QueryCounters(queryCounters)
         , MaxTasksPerStage(Params.Config.GetCommon().GetMaxTasksPerStage() ? Params.Config.GetCommon().GetMaxTasksPerStage() : 500)
@@ -1559,6 +1564,47 @@ private:
         return false;
     }
 
+    void ConfigureServiceGraph(const NFq::NProto::TGraphParams& graph, TDqConfiguration& settings) const {
+        if (!WasmModules) {
+            return;
+        }
+        // Only the sync compute actor wires output transforms to their downstream
+        // consumers. The service actor continues to wait for I/O asynchronously.
+        for (const auto& task : graph.GetTasks()) {
+            for (const auto& output : task.GetOutputs()) {
+                if (output.HasTransform() && output.GetTransform().GetType() == NWasmServices::ServiceTransformType) {
+                    settings.EnableComputeActor = true;
+                    settings.ComputeActorType = TString("sync");
+                    return;
+                }
+            }
+        }
+    }
+
+    void FillServiceConnectionParams(Yql::DqsProto::ExecuteGraphRequest& request) {
+        if (!Params.Config.GetWasmServices().GetEnabled()) {
+            return;
+        }
+        for (const auto& task : request.GetTask()) {
+            for (const auto& output : task.GetOutputs()) {
+                if (!output.HasTransform() || output.GetTransform().GetType() != NWasmServices::ServiceTransformType) {
+                    continue;
+                }
+                NYql::NProto::TFunctionTransform settings;
+                if (!output.GetTransform().GetSettings().UnpackTo(&settings)) {
+                    continue;
+                }
+                const auto id = NWasmServices::ServiceInvocationConnection(settings.GetInvokeUrl());
+                const auto connection = YqConnections.find(id);
+                Y_ENSURE(connection != YqConnections.end(), "External service connection is inaccessible");
+                // Credentials are added only to the private execution request,
+                // never to persisted graph metadata or public function settings.
+                (*request.MutableSecureParams())[NWasmServices::ServiceConnectionKey(id)] =
+                    NWasmServices::PrepareServiceConnection(connection->second, Params.AuthToken);
+            }
+        }
+    }
+
     TEvaluationGraphInfo RunEvalDqGraph(NFq::NProto::TGraphParams& dqGraphParams) {
         YDB_LOG_DEBUG("RunEvalDqGraph",
             {"queryId", Params.QueryId});
@@ -1567,6 +1613,7 @@ private:
 
         TDqConfiguration::TPtr dqConfiguration = MakeIntrusive<TDqConfiguration>();
         dqConfiguration->Dispatch(dqGraphParams.GetSettings());
+        ConfigureServiceGraph(dqGraphParams, *dqConfiguration);
         dqConfiguration->FreezeDefaults();
         dqConfiguration->FallbackPolicy = EFallbackPolicy::Never;
 
@@ -1607,6 +1654,7 @@ private:
         *request.MutableColumns() = dqGraphParams.GetColumns();
         PrepareResultFormatSettings(info.ResultFormatSettings, dqGraphParams, *dqConfiguration);
         NTasksPacker::UnPack(*request.MutableTask(), dqGraphParams.GetTasks(), dqGraphParams.GetStageProgram());
+        FillServiceConnectionParams(request);
         Send(info.ExecuterId, new NYql::NDqs::TEvGraphRequest(request, info.ControlId, info.ResultId));
         YDB_LOG_DEBUG("Evaluation",
             {"queryId", Params.QueryId},
@@ -1620,6 +1668,7 @@ private:
         auto& dqGraphParams = DqGraphParams.at(DqGraphIndex);
         TDqConfiguration::TPtr dqConfiguration = MakeIntrusive<TDqConfiguration>();
         dqConfiguration->Dispatch(dqGraphParams.GetSettings());
+        ConfigureServiceGraph(dqGraphParams, *dqConfiguration);
         dqConfiguration->FreezeDefaults();
         dqConfiguration->FallbackPolicy = EFallbackPolicy::Never;
 
@@ -1692,6 +1741,7 @@ private:
         request.SetStatsMode(StatsMode);
 
         NTasksPacker::UnPack(*request.MutableTask(), dqGraphParams.GetTasks(), dqGraphParams.GetStageProgram());
+        FillServiceConnectionParams(request);
         Send(ExecuterId, new NYql::NDqs::TEvGraphRequest(request, ControlId, resultId));
         YDB_LOG_DEBUG("Dump queryId, executer, controller, resultIdActor",
             {"queryId", Params.QueryId},
@@ -2054,6 +2104,10 @@ private:
             gatewaysConfig, clusters);
 
         TVector<TDataProviderInitializer> dataProvidersInit;
+        if (WasmModules && Params.QueryType == FederatedQuery::QueryContent::ANALYTICS) {
+            dataProvidersInit.push_back(GetDqFunctionDataProviderInitializer(
+                nullptr, NWasmServices::CreateServiceGatewayFactory(*WasmModules, Params.Config.GetWasmServices(), YqConnections)));
+        }
         const std::shared_ptr<IDatabaseAsyncResolver> dbResolver = std::make_shared<TDatabaseAsyncResolverImpl>(
             NActors::TActivationContext::ActorSystem(), Params.DatabaseResolver, Params.Config.GetCommon().GetYdbMvpCloudEndpoint(),
             Params.Config.GetCommon().GetMdbGateway(), Params.MdbEndpointGenerator, Params.QueryId);
@@ -2375,6 +2429,7 @@ private:
     TActorId FetcherId;
     TActorId ProgramRunnerId;
     TRunActorParams Params;
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> WasmModules;
     THashMap<TString, FederatedQuery::Connection> YqConnections;
 
     TProgramPtr Program;
@@ -2443,9 +2498,10 @@ private:
 
 }   // anonymous namespace
 
-IActor* CreateRunActor(const NActors::TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& serviceCounters, TRunActorParams&& params) {
+IActor* CreateRunActor(const NActors::TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& serviceCounters, TRunActorParams&& params,
+    std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules) {
     auto queryId = params.QueryId;
-    return new NYql::NDq::TLogWrapReceive(new TRunActor(fetcherId, serviceCounters, std::move(params)), queryId);
+    return new NYql::NDq::TLogWrapReceive(new TRunActor(fetcherId, serviceCounters, std::move(params), std::move(wasmModules)), queryId);
 }
 
 }   // namespace NFq

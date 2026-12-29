@@ -71,7 +71,7 @@ namespace {
 
                         TReplQuoter::QuoteMessage(
                             Quoter,
-                            IEventHandle::CreateUnique(PDiskCtx->PDiskId, selfId, ev.release()),
+                            IEventHandle::MakeUnique(PDiskCtx->PDiskId, selfId, ev.release()),
                             diskPart.Size,
                             0,
                             QuoterThrottledCounter
@@ -153,7 +153,7 @@ namespace {
             auto& queue = (*QueueActorMapPtr)[vDiskId];
             TReplQuoter::QuoteMessage(
                 Ctx->VCtx->ReplNodeRequestQuoter,
-                IEventHandle::CreateUnique(queue, selfId, ev),
+                IEventHandle::MakeUnique(queue, selfId, ev),
                 dataSize,
                 0,
                 ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr()

@@ -8,8 +8,16 @@
 
 struct TRunResult
 {
+    struct TExecutionStats {
+        TDuration ThreadTime = TDuration::Zero();
+        ui64 Cycles = 0;
+        ui64 Instructions = 0;
+
+        Y_SAVELOAD_DEFINE(ThreadTime, Cycles, Instructions);
+    };
+
     TDuration GeneratorTime = TDuration::Zero();
-    TDuration ResultTime = TDuration::Zero();
+    std::optional<TExecutionStats> Execution;
     TDuration ReferenceTime = TDuration::Zero();
     size_t MaxRSSDelta = 0;
     size_t ReferenceMaxRSSDelta = 0;
@@ -20,14 +28,14 @@ struct TRunResult
 
     TRunResult(TDuration generatorTime, TDuration resultTime, TDuration referenceTime, size_t maxRSSDelta, size_t referenceMaxRSSDelta = -1)
         : GeneratorTime(generatorTime)
-        , ResultTime(resultTime)
+        , Execution(TExecutionStats{.ThreadTime = resultTime})
         , ReferenceTime(referenceTime)
         , MaxRSSDelta(maxRSSDelta)
         , ReferenceMaxRSSDelta(referenceMaxRSSDelta)
     {
     }
 
-    Y_SAVELOAD_DEFINE(GeneratorTime, ResultTime, ReferenceTime, MaxRSSDelta, ReferenceMaxRSSDelta);
+    Y_SAVELOAD_DEFINE(GeneratorTime, Execution, ReferenceTime, MaxRSSDelta, ReferenceMaxRSSDelta);
 };
 
 void MergeRunResults(const TRunResult& src, TRunResult& dst);

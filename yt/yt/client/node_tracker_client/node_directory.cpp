@@ -105,6 +105,31 @@ TNodeDescriptor::TNodeDescriptor(
     , LastSeenTime_(lastSeenTime ? InstantToCpuInstant(*lastSeenTime) : 0)
 { }
 
+template <class TTags>
+TNodeDescriptor::TNodeDescriptor(const TNodeDescriptorView<TTags>& descriptor)
+    : Addresses_(descriptor.Addresses)
+    , DefaultAddress_(NNodeTrackerClient::GetDefaultAddress(Addresses_))
+    , Host_(descriptor.Host)
+    , Rack_(descriptor.Rack)
+    , DataCenter_(descriptor.DataCenter)
+    , Tags_(descriptor.Tags.begin(), descriptor.Tags.end())
+    , LastSeenTime_(descriptor.LastSeenTime ? InstantToCpuInstant(*descriptor.LastSeenTime) : 0)
+{ }
+
+template TNodeDescriptor::TNodeDescriptor(const TNodeDescriptorView<std::vector<std::string>>& descriptor);
+template TNodeDescriptor::TNodeDescriptor(const TNodeDescriptorView<THashSet<std::string>>& descriptor);
+
+TNodeDescriptorView<std::vector<std::string>> TNodeDescriptor::GetView() const
+{
+    return TNodeDescriptorView(
+        Addresses_,
+        Host_,
+        Rack_,
+        DataCenter_,
+        Tags_,
+        GetLastSeenTime());
+}
+
 bool TNodeDescriptor::IsNull() const
 {
     return Addresses_.empty();
@@ -312,8 +337,8 @@ void ToProto(NNodeTrackerClient::NProto::TAddressMap* protoAddresses, const NNod
 {
     for (const auto& [networkName, networkAddress] : addresses) {
         auto* entry = protoAddresses->add_entries();
-        entry->set_network(NYT::ToProto(networkName));
-        entry->set_address(NYT::ToProto(networkAddress));
+        entry->set_network(networkName.data(), networkName.size());
+        entry->set_address(networkAddress.data(), networkAddress.size());
     }
 }
 
@@ -349,18 +374,49 @@ void FromProto(NNodeTrackerClient::TNodeAddressMap* nodeAddresses, const NNodeTr
 
 void ToProto(NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor, const NNodeTrackerClient::TNodeDescriptor& descriptor)
 {
+    ToProto(protoDescriptor, descriptor.GetView());
+}
+
+template <class TTags>
+void ToProto(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    const NNodeTrackerClient::TNodeDescriptorView<TTags>& descriptor)
+{
     using NYT::ToProto;
 
-    ToProto(protoDescriptor->mutable_addresses(), descriptor.Addresses());
+    protoDescriptor->Clear();
 
-    YT_OPTIONAL_SET_PROTO(protoDescriptor, host, descriptor.GetHost());
-    YT_OPTIONAL_SET_PROTO(protoDescriptor, rack, descriptor.GetRack());
-    YT_OPTIONAL_SET_PROTO(protoDescriptor, data_center, descriptor.GetDataCenter());
+    ToProto(protoDescriptor->mutable_addresses(), descriptor.Addresses);
 
-    ToProto(protoDescriptor->mutable_tags(), descriptor.GetTags());
+    if (auto host = descriptor.Host) {
+        protoDescriptor->set_host(host->data(), host->size());
+    }
 
-    YT_OPTIONAL_SET_PROTO(protoDescriptor, last_seen_time, descriptor.GetLastSeenTime());
+    if (auto rack = descriptor.Rack) {
+        protoDescriptor->set_rack(rack->data(), rack->size());
+    }
+
+    if (auto dataCenter = descriptor.DataCenter) {
+        protoDescriptor->set_data_center(dataCenter->data(), dataCenter->size());
+    }
+
+    protoDescriptor->mutable_tags()->Reserve(descriptor.Tags.size());
+
+    for (const auto& tag : descriptor.Tags) {
+        protoDescriptor->add_tags(tag.data(), tag.size());
+    }
+
+    if (auto lastSeenTime = descriptor.LastSeenTime) {
+        protoDescriptor->set_last_seen_time(ToProto(*lastSeenTime));
+    }
 }
+
+template void ToProto(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    const NNodeTrackerClient::TNodeDescriptorView<std::vector<std::string>>& descriptor);
+template void ToProto(
+    NNodeTrackerClient::NProto::TNodeDescriptor* protoDescriptor,
+    const NNodeTrackerClient::TNodeDescriptorView<THashSet<std::string>>& descriptor);
 
 void FromProto(NNodeTrackerClient::TNodeDescriptor* descriptor, const NNodeTrackerClient::NProto::TNodeDescriptor& protoDescriptor)
 {

@@ -24,6 +24,12 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     static constexpr TDuration RetryDelay = TDuration::Seconds(10);
+    static constexpr ui32 MaxStalePathVersionRetries = 3;
+
+    static bool IsStalePathVersion(const NYdb::TStatus& status) {
+        return status.GetStatus() == NYdb::EStatus::PRECONDITION_FAILED
+            && status.GetIssues().ToOneLineString().contains("ApplyIf section");
+    }
 
     static NYdb::NTable::TChangefeedDescription MakeChangefeed(
             const TString& name,
@@ -67,7 +73,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void RequestPermission() {
-        Send(Parent, new TEvPrivate::TEvRequestCreateStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvRequestCreateStream>());
         Become(&TThis::StateRequestPermission);
     }
 
@@ -102,6 +108,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 ++RequestCookie);
             break;
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::CdcTopic:
         case TReplication::ETargetKind::Topic:
             return CreateConsumer();
         }
@@ -162,7 +169,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         switch (operation) {
         case ETopicOperation::CreateConsumer: {
             auto& consumer = settings.BeginAddConsumer(SrcConsumerName);
-            if (Kind == TReplication::ETargetKind::Topic) {
+            if (IsTopicTarget(Kind)) {
                 consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
             }
@@ -222,6 +229,13 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             if (IsRetryableError(result)) {
                 YDB_LOG_DEBUG("Retry AlterTopic");
                 return Retry();
+            }
+
+            if (IsStalePathVersion(result) && StalePathVersionRetries++ < MaxStalePathVersionRetries) {
+                // Another alter (e.g. of a creator stopped by an alter) committed after the source described the topic.
+                YDB_LOG_INFO("Retry AlterTopic on a stale path version",
+                    {"issues", result.GetIssues().ToOneLineString()});
+                return AlterTopic(TopicOperation);
             }
 
             YDB_LOG_ERROR("Error",
@@ -367,10 +381,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Retry() {
         if (std::exchange(Permitted, false)) {
             // Give the slot to other creators while the source is unavailable.
-            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
             Released = true;
         }
-        Schedule(RetryDelay, new TEvents::TEvWakeup(RequestCookie));
+        Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>(RequestCookie));
     }
 
     void Resume() {
@@ -420,7 +434,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         // Cancellation only releases the limiter; it must not change the
         // persisted stream state as a successful or failed creation would.
         if (!Released) {
-            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
         }
         PassAway();
     }
@@ -500,6 +514,7 @@ private:
     const bool ConsumerImportant;
     ETopicOperation TopicOperation = ETopicOperation::CreateConsumer;
     bool VerifyConsumerSettings = false;
+    ui32 StalePathVersionRetries = 0;
     bool Permitted = false;
     bool Released = false; // gave the slot back for a retry
     TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again
@@ -525,11 +540,10 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
     Y_ABORT_UNLESS(target);
 
     const auto& config = replication->GetConfig();
-    const auto& consistency = config.GetConsistencySettings();
     const auto resolvedTimestamps = GetStreamResolvedTimestamps(*replication, *target);
     const bool needCreate = !config.HasTransferSpecific() || !config.GetTransferSpecific().GetTarget().HasConsumerName();
     const bool supportsTopicAutopartitioning = !resolvedTimestamps && AppData()->FeatureFlags.GetEnableTopicAutopartitioningForReplication();
-    const bool supportsKeyRangeAutopartitioning = consistency.HasGlobal() && !target->IsIndexBuild()
+    const bool supportsKeyRangeAutopartitioning = !target->IsIndexBuild()
         && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
     const bool schemaChanges = AppData()->FeatureFlags.GetEnableAsyncReplicationSchemaChanges();
     const bool initialScan = config.GetInitialScan() || target->IsIndexBuild();

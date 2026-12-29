@@ -1,0 +1,6 @@
+{"key"="foo";"category"="a";"ts"=110;"value"=1};
+{"key"="foo";"category"="a";"ts"=115;"value"=10};
+{"key"="foo";"category"="a";"ts"=130;"value"=100};
+{"key"="foo";"category"="b";"ts"=112;"value"=7};
+{"key"="bar";"category"="a";"ts"=111;"value"=3};
+{"key"="bar";"category"="a";"ts"=114;"value"=4};

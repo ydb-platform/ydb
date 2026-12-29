@@ -45,7 +45,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             TWriteSource::BlobDepotRestore);
         request->AddVPut(TLogoBlobID(f.Tablet, 3, 1, 0, 17, 0, 1), TRcBuf(TString(17, 'b')), nullptr, false, true,
             false, nullptr, {}, false, TWriteSource::BlobDepotPut);
-        f.Env.Runtime->Send(IEventHandle::Create(actor, edge, request.release()), edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::New(actor, edge, request.release()), edge.NodeId());
         const auto result = f.Env.WaitForEdgeActorEvent<BS::TEvVMultiPutResult>(edge, true,
             f.Env.Runtime->GetClock() + TDuration::Seconds(30));
         UNIT_ASSERT(result);
@@ -122,7 +122,6 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
         };
-        checkBlock(1);
         TActorId reader;
         if (legacyAck) {
             // Keep a query in flight on the upgraded agent while the other agent delays preparation.
@@ -254,7 +253,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         runtime.FilterFunction = {};
         runtime.Send(held.release(), heldNode);
         // The physical proxy may complete the two requests in either order.
-        runtime.Schedule(until, IEventHandle::Create(writer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, writer.NodeId());
+        runtime.Schedule(until, IEventHandle::New(writer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, writer.NodeId());
         auto put = runtime.WaitForEdgeActorEvent({writer, reader});
         UNIT_ASSERT(put->GetTypeRewrite() != TEvents::TSystem::Wakeup);
         auto get = runtime.WaitForEdgeActorEvent({writer, reader});

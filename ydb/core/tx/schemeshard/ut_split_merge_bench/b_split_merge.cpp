@@ -214,17 +214,9 @@ static TRoundStat DoFullCopyRound(const NKikimrTxDataShard::TSplitMergeDescripti
     // Production: `DoBindMsg` serialized per message, parked the wire and
     // released the parsed holder — all within one `ApplyOnComplete` pass.
     const auto materializeStart = std::chrono::steady_clock::now();
-    THashSet<size_t> seen;
     parked.resize(holders.size());
     for (size_t i = 0; i < parked.size(); ++i) {
         parked[i].Fragments.push_back(MakePipeMessageFragment(holders[i].SerializeAsString()));
-
-        for (const TRcBuf& fragment : parked[i].Fragments) {
-            stat.grossFragmentBytes += fragment.GetSize();
-            if (seen.insert(reinterpret_cast<size_t>(fragment.GetData())).second) {
-                stat.uniqueFragmentBytes += fragment.GetSize();
-            }
-        }
 
         MaterializeInPlace(parked[i]);
         holders[i] = NKikimrTxDataShard::TEvSplit();
@@ -234,6 +226,17 @@ static TRoundStat DoFullCopyRound(const NKikimrTxDataShard::TSplitMergeDescripti
     stat.materialize = i64(afterMaterialize.AllocatedMemory) - i64(steady.AllocatedMemory);
     stat.materializeNs = i64(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - materializeStart).count());
+
+    // Byte accounting after the timers (the staged form counts untimed too):
+    // the wire size is recovered from the materialized messages - the
+    // fragments were consumed by MaterializeInPlace, and the old form shares
+    // nothing across messages, so unique == gross.
+    ui64 wireBytes = 0;
+    for (const auto& msg : parked) {
+        wireBytes += msg.Data->GetSize();
+    }
+    stat.grossFragmentBytes = wireBytes;
+    stat.uniqueFragmentBytes = wireBytes;
 
     TVector<TParkedMessage>().swap(parked);
     TVector<NKikimrTxDataShard::TEvSplit>().swap(holders);

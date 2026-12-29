@@ -38,7 +38,7 @@ Y_UNIT_TEST_SUITE(NodeDisconnected) {
         ui32 ctr = 0;
 
         for (const TActorId actorId : queues) {
-            env.Runtime->Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvBSQueueResetConnection>()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::New(actorId, edge, NActors::NewEvent<TEvBSQueueResetConnection>()), edge.NodeId());
         }
 
         env.Sim(TDuration::Seconds(60));
@@ -53,7 +53,7 @@ Y_UNIT_TEST_SUITE(NodeDisconnected) {
         };
 
         for (const TActorId actorId : queues) {
-            env.Runtime->Send(IEventHandle::Create(actorId, edge, NActors::NewEvent<TEvBSQueueResetConnection>()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::New(actorId, edge, NActors::NewEvent<TEvBSQueueResetConnection>()), edge.NodeId());
             // env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatus>(edge, false, TInstant::Max());
         }
 

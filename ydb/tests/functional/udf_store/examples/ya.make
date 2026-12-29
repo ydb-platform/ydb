@@ -3,9 +3,13 @@ RECURSE(
     ctx
     helpers
     md5
+    native_math
+    native_http
     oob
     prefix
     sdk
     throw
     with_helpers
+    with_native_host
+    with_native_http
 )

@@ -1664,16 +1664,6 @@ void TPersQueue::HandleGetClientOffsetRequest(const ui64 responseCookie, NWilson
     }
 }
 
-void TPersQueue::HandleUpdateWriteTimestampRequest(const ui64 responseCookie, NWilson::TTraceId traceId, const TActorId& partActor,
-                                          const NKikimrClient::TPersQueuePartitionRequest& req, const TActorContext& ctx)
-{
-    PQ_ENSURE(req.HasCmdUpdateWriteTimestamp());
-    const auto& cmd = req.GetCmdUpdateWriteTimestamp();
-    InitResponseBuilder(responseCookie, 1, COUNTER_LATENCY_PQ_GET_OFFSET);
-    THolder<TEvPQ::TEvUpdateWriteTimestamp> event = MakeHolder<TEvPQ::TEvUpdateWriteTimestamp>(responseCookie, cmd.GetWriteTimeMS());
-    ctx.Send(partActor, event.Release(), 0, 0, std::move(traceId));
-}
-
 void TPersQueue::FillBatchInfo(
     const NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmd,
     TEvPQ::TEvWrite::TMsg& msg) const
@@ -2717,7 +2707,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
         + req.HasCmdGetOwnership()
         + (req.CmdWriteSize() > 0 ? 1 : 0)
         + req.HasCmdReserveBytes()
-        + req.HasCmdUpdateWriteTimestamp()
         + req.HasCmdRegisterMessageGroup()
         + req.HasCmdDeregisterMessageGroup()
         + req.HasCmdSplitMessageGroup()
@@ -2793,8 +2782,6 @@ void TPersQueue::Handle(TEvPersQueue::TEvRequest::TPtr& ev, const TActorContext&
     } else if (req.CmdWriteSize()) {
         const auto mirrorer = ev->Get()->FromMirrorer ? ev->Sender : TActorId{};
         HandleWriteRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, mirrorer);
-    } else if (req.HasCmdUpdateWriteTimestamp()) {
-        HandleUpdateWriteTimestampRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx);
     } else if (req.HasCmdRead()) {
         HandleReadRequest(responseCookie, NWilson::TTraceId(ev->TraceId), partActor, req, ctx, pipeClient, ev->Sender);
     } else if (req.HasCmdPublishRead()) {
@@ -5401,7 +5388,7 @@ IActor* TPersQueue::CreatePartitionActor(const TPartitionId& partitionId,
                           IsServerless,
                           config,
                           Counters,
-                          SubDomainOutOfSpace,
+                          SubDomainStatus,
                           (ui32)channels,
                           GetPartitionQuoter(partitionId),
                           BatchProcessorActor,
@@ -5609,11 +5596,15 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     const bool readBalancerChanged = ReadBalancerActorId != ev->Sender;
     ReadBalancerActorId = ev->Sender;
 
-    const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
-    SubDomainOutOfSpace = event.SubDomainOutOfSpace();
+    const bool spaceStatusKnown = ev->Get()->Record.GetSpaceStatusKnown();
+    if (spaceStatusKnown) {
+        SubDomainStatus.CopyFrom(ev->Get()->Record);
+    }
 
     for (auto& p : Partitions) {
-        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        if (spaceStatusKnown) {
+            ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(SubDomainStatus));
+        }
         if (readBalancerChanged) {
             ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
         }

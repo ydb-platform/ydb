@@ -285,6 +285,7 @@ void TConfig::Reset()
         "get_job_input",
         "concatenate",
         "partition_tables",
+        "execute_batch",
     };
 }
 

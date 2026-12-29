@@ -170,7 +170,11 @@ namespace NKikimr::NBlobDepot {
 
         void Complete(const TActorContext&) override {
             if (Response) {
-                TActivationContext::Send(Response.release());
+                // A new leader may have already accepted newer blocks if this one has been superseded.
+                Self->Executor()->ConfirmReadOnlyLease(
+                        [response = std::make_shared<std::unique_ptr<IEventHandle>>(std::move(Response))] {
+                    TActivationContext::Send(response->release());
+                });
             }
         }
     };
@@ -262,7 +266,7 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             IssueNotificationsToAgents();
-            Become(&TThis::StateFunc, AgentsWaitTime, new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, AgentsWaitTime, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void IssueNotificationsToAgents() {
@@ -371,7 +375,7 @@ namespace NKikimr::NBlobDepot {
                 {"blockedGeneration", Request.BlockedGeneration},
                 {"groupId", groupId},
                 {"issuerGuid", Request.IssuerGuid});
-            auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(Request.TabletId, Request.BlockedGeneration,
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(Request.TabletId, Request.BlockedGeneration,
                 TInstant::Max(), Request.IssuerGuid, TWriteSource::BlobDepotBlock, Request.Version);
             ev->IsProxySubrequest = Request.SkipBridgeAccountingForSubrequests;
             SendToBSProxy(SelfId(), groupId, ev.release(), groupId);

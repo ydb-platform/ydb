@@ -174,7 +174,7 @@ public:
                     NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             PDisk = nullptr;
-            Runtime->Send(IEventHandle::Create(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
+            Runtime->Send(IEventHandle::New(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
         }
 
         if (reformat) {
@@ -194,7 +194,7 @@ public:
     }
 
     void Send(IEventBase* ev, ui64 cookie = 0) {
-        auto evh = IEventHandle::Create(*PDiskActor, Sender, ev, 0, cookie);
+        auto evh = IEventHandle::New(*PDiskActor, Sender, ev, 0, cookie);
         // trace all events to check there is no VERIFY could happen
         evh->TraceId = NWilson::TTraceId::NewTraceId(NWilson::TTraceId::MAX_VERBOSITY, 4095);
         Runtime->Send(evh);

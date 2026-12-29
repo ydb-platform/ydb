@@ -375,7 +375,7 @@ void TGuardActor::DoGc()
             TActor::PassAway();
         },
         [this](const TAgain&) {
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
+            Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         },
         [this](const TZcSendResult& res) {
             Confirmed += res.SendNum;
@@ -384,7 +384,7 @@ void TGuardActor::DoGc()
                 Pool->Trim();
                 TActor::PassAway();
             } else {
-                Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
+                Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }}, res);
 }

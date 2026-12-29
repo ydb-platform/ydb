@@ -58,6 +58,12 @@ TString TPersQueueReadBalancer::GenerateStat() {
                             PROPERTY("PathId", PathId);
                             PROPERTY("Version", Version);
                             PROPERTY("Generation", Generation);
+                            if (SubDomainStatus.HasSubDomainStorageSpaceExhausted()) {
+                                PROPERTY("Database disk quota exceeded", SubDomainStatus.GetSubDomainDiskQuotaExceeded());
+                                PROPERTY("Database storage space exhausted", SubDomainStatus.GetSubDomainStorageSpaceExhausted());
+                            } else if (SubDomainStatus.GetSubDomainDiskQuotaExceeded()) {
+                                PROPERTY("Database out of space", true);
+                            }
                         }
                     }
                     LAYOUT_COLUMN() {

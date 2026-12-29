@@ -125,11 +125,14 @@ namespace NKikimr {
         TVDiskContextPtr VCtx;
         const TIntrusivePtr<TVDiskConfig> VCfg;
         const TIntrusivePtr<TIngressCache> IngressCache;
+        // Only used to initialize the barrier view before local log replay.
+        const TIntrusivePtr<TBlobStorageGroupInfo> InitialGroupInfo;
         const ui32 ChunkSize;
         // Granularity PDisk appends in; the SST writer pads to it (see TFreshOutputGeometry).
         const ui32 AppendBlockSize;
         const ui32 CompWorthReadSize;
         const bool FreshCompaction;
+        bool WaitForMetadataOnStartup = false;
         const bool GCOnlySynced;
         const bool AllowKeepFlags;
         const bool BarrierValidation;
@@ -154,6 +157,7 @@ namespace NKikimr {
 
         THullCtx(
                 TVDiskContextPtr vctx,
+                TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
                 const TIntrusivePtr<TVDiskConfig> vcfg,
                 ui32 chunkSize,
                 ui32 compWorthReadSize,

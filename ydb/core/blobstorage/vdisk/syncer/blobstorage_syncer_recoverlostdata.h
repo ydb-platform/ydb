@@ -15,6 +15,18 @@ namespace NKikimr {
         std::optional<ui32> FullSyncGeneration;
     };
 
+    struct TEvSyncerFullSyncQuorumReady
+        : TEventLocal<TEvSyncerFullSyncQuorumReady, TEvBlobStorage::EvSyncerFullSyncQuorumReady>
+    {
+        const ui32 Generation;
+        const THashMap<TVDiskIdShort, TRecoveredPeer> Peers;
+
+        TEvSyncerFullSyncQuorumReady(ui32 generation, const THashMap<TVDiskIdShort, TRecoveredPeer>& peers)
+            : Generation(generation)
+            , Peers(peers)
+        {}
+    };
+
     ////////////////////////////////////////////////////////////////////////////
     // TEvSyncerLostDataRecovered
     ////////////////////////////////////////////////////////////////////////////
@@ -24,11 +36,8 @@ namespace NKikimr {
     {
         NSyncer::TLocalSyncerState LocalSyncerState;
 
-        THashMap<TVDiskIdShort, TRecoveredPeer> Peers;
-
-        TEvSyncerLostDataRecovered(const NSyncer::TLocalSyncerState &lss, THashMap<TVDiskIdShort, TRecoveredPeer> peers)
+        explicit TEvSyncerLostDataRecovered(const NSyncer::TLocalSyncerState &lss)
             : LocalSyncerState(lss)
-            , Peers(std::move(peers))
         {}
     };
 

@@ -169,13 +169,13 @@ struct TScriptExecutionsYdbSetup {
 
     TEvKqp::TEvScriptResponse::TPtr RunQueryInDb(const TString& query = "SELECT 42", TDuration resultsTtl = TestResultsTtl,
         const std::vector<NKikimrKqp::TScriptExecutionRetryState::TMapping> retryMapping = {}) {
-        auto ev = MakeHolder<TEvKqp::TEvScriptRequest>();
+        auto ev = NActors::MakeEventUnique<TEvKqp::TEvScriptRequest>();
         ev->Record = GetQueryRequest(query);
         ev->ResultsTtl = resultsTtl;
         ev->RetryMapping = retryMapping;
 
         const auto edgeActor = GetRuntime()->AllocateEdgeActor();
-        GetRuntime()->Send(new IEventHandle(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.Release()));
+        GetRuntime()->Send(IEventHandle::Create(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.release()));
 
         const auto reply = GetRuntime()->GrabEdgeEvent<TEvKqp::TEvScriptResponse>(edgeActor, TestTimeout);
         UNIT_ASSERT_C(reply, "CreateScript response is empty");

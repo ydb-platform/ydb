@@ -154,8 +154,9 @@ namespace {
 
     TDDiskActor::TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
-            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
+            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequence,
+            TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
 #endif
@@ -163,15 +164,15 @@ namespace {
         : TDDiskActor(std::move(baseInfo), std::move(info), std::move(pbFormat), std::move(ddiskConfig), counters, true)
     {
         PersistentBufferUniqueId = persistentBufferUniqueId;
+        PersistentBufferWriteSequence = persistentBufferWriteSequence;
         PDiskParams = pDiskParams;
         DiskFormat = std::move(diskFormat);
 #if defined(__linux__)
         UringRouter = std::move(uringRouter);
 #endif
         InitPersistentBuffer();
-        for (auto idx : initPersistentBufferChunks) {
-            auto [it, inserted] = PersistentBufferDataSectorChecksums.insert({idx, {}});
-            it->second.resize(SectorInChunk);
+        for (const auto& [idx, ignoreHeadersThroughSequence] : initPersistentBufferChunks) {
+            auto [it, inserted] = PersistentBufferRestoreChunks.try_emplace(idx);
             if (!inserted) {
                 YDB_LOG_ERROR("TDDiskActor::TDDiskActor persistent buffer has duplicated chunk index in log",
                     {"marker", "BSDD10"},
@@ -180,6 +181,8 @@ namespace {
                     {"chunkIdx", idx});
                 continue;
             }
+            it->second.IgnoreHeadersThroughSequence = ignoreHeadersThroughSequence;
+            it->second.DataSectorChecksums.resize(SectorInChunk);
             PersistentBufferSpaceAllocator.AddNewChunk(idx);
             ++*Counters.Chunks.ChunksOwned;
         }
@@ -454,6 +457,9 @@ namespace {
             PendingPersistentBufferEvents.pop();
             RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
         }
+        // An unfinished restore never resumes, and its candidates can take gigabytes.
+        PersistentBufferRestoreRecords.clear();
+        PersistentBufferRestoreChunks.clear();
 
         // Complete actor-owned fallback operations immediately. Submitted io_uring operations
         // post their result events later; the actor normalizes those to ERROR because Broken is

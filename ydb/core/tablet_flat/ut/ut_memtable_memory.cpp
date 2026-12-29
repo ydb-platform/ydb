@@ -48,7 +48,7 @@ namespace {
 
     private:
         void Handle(NMemory::TEvMemTableRegister::TPtr& ev) {
-            Send(ev->Sender, new NMemory::TEvMemTableRegistered(ev->Get()->Table, Consumer));
+            Send(ev->Sender, NActors::NewEvent<NMemory::TEvMemTableRegistered>(ev->Get()->Table, Consumer));
         }
 
         void Handle(NMemory::TEvMemTableCompacted::TPtr&) {
@@ -58,11 +58,11 @@ namespace {
         void Handle(NMemory::TEvMemTableUnregister::TPtr&) {}
 
         void Handle(TEvents::TEvWakeup::TPtr& ev) {
-            Send(ev->Sender, new TEvents::TEvWakeup);
+            Send(ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvents::TEvPoison::TPtr& ev) {
-            Send(ev->Sender, new TEvents::TEvGone);
+            Send(ev->Sender, NActors::NewEvent<TEvents::TEvGone>());
             PassAway();
         }
 
@@ -100,7 +100,7 @@ namespace {
         }
 
         void Complete(const TActorContext& ctx) override {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -179,7 +179,7 @@ namespace {
         void CheckCompactionFinished() {
             WaitFor<NFake::TEvCompacted>();
             // Fence the controller mailbox so an extra rollback acknowledgement cannot remain queued
-            Env.SingleSys()->Send(new IEventHandle(NMemory::MakeMemoryControllerId(), Edge, new TEvents::TEvWakeup));
+            Env.SingleSys()->Send(IEventHandle::Create(NMemory::MakeMemoryControllerId(), Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
             WaitForWakeUp();
             UNIT_ASSERT_VALUES_EQUAL(Consumer->Consumption.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(Consumer->Compactions.load(), 1);

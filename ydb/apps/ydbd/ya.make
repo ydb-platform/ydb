@@ -19,8 +19,9 @@ ENDIF()
 
 IF (OS_LINUX)
     ALLOCATOR(TCMALLOC_256K)
-    LINKER_SCRIPT(strip_debug.ld)
 ENDIF()
+
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
 
 IF (OS_DARWIN)
     STRIP()
@@ -46,11 +47,14 @@ ENDIF()
 PEERDIR(
     ydb/apps/version
     ydb/apps/ydbd/export
+    ydb/core/driver_lib/columnshard/init
     ydb/core/driver_lib/federated_query/grpc
     ydb/core/driver_lib/federated_query/init
     ydb/core/driver_lib/http_proxy/init
     ydb/core/driver_lib/kqp/init
+    ydb/core/driver_lib/long_tx_service/init
     ydb/core/driver_lib/run
+    ydb/core/driver_lib/udf_store/init
     ydb/core/driver_lib/workload_manager/init
     ydb/core/http_proxy
     ydb/core/protos

@@ -70,6 +70,23 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
+    Y_UNIT_TEST(RepeatedSortKeysKeepTheFirstOrder) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TSortIUs order{{a, {false, true}}, {b, {true, false}}, {a, {true, false}}};
+        TIntrusivePtr<IOperator> input = MakeIntrusive<TOpSort>(f.Read({a, b}), f.Pos, std::move(order));
+        TEliminateDuplicateSortKeysRule rule;
+        UNIT_ASSERT(rule.QuickMatch(input));
+        UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+        const auto& keys = CastOperator<TOpSort>(*input).GetSortElements().Items();
+        UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(keys[0].first, a);
+        UNIT_ASSERT(!keys[0].second.Ascending && keys[0].second.NullsFirst);
+        UNIT_ASSERT_VALUES_EQUAL(keys[1].first, b);
+        UNIT_ASSERT(keys[1].second.Ascending && !keys[1].second.NullsFirst);
+        UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+    }
+
     Y_UNIT_TEST(FuseFiltersRevisitsTheReplacement) {
         TIdTestContext f;
         const auto a = f.Id(), b = f.Id(), c = f.Id();
@@ -87,6 +104,17 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
         UNIT_ASSERT(filter->GetInput() == read);
         UNIT_ASSERT_VALUES_EQUAL(filter->GetFilterExpression().SplitConjunct().size(), 3);
         UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == read->GetOutputIUs());
+    }
+
+    Y_UNIT_TEST(EliminateLeftJoinMatchesOnlyLeftJoins) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TEliminateLeftJoinRule rule;
+        UNIT_ASSERT(!rule.QuickMatch(f.Read({a})));
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{});
+            UNIT_ASSERT_VALUES_EQUAL_C(rule.QuickMatch(join), kind == "Left", kind);
+        }
     }
 
     Y_UNIT_TEST(KeylessInnerJoinBecomesCrossOnce) {
@@ -162,10 +190,35 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
 }
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
-    Y_UNIT_TEST(KeylessJoinKeysPreserveInputsAndFilters) {
+    Y_UNIT_TEST(RemoveTrueJoinFilters) {
+        TSimplifyJoinFiltersRule rule;
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            TIdTestContext f;
+            const auto a = f.Id(), b = f.Id();
+            const auto always = MakeConstant("Bool", "true", f.Pos, &f.ExprCtx);
+            const auto predicate = MakeBinaryPredicate("<", f.Column(a), f.Column(b));
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{},
+                TVector<TExpression>{always, predicate, always});
+            TIntrusivePtr<IOperator> input = join;
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
+            UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
+            UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+
+            join->JoinFilters = {always};
+            UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+            UNIT_ASSERT(join->JoinFilters.empty());
+            UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind == "Inner" ? TString("Cross") : kind);
+            UNIT_ASSERT(join->JoinKeys.Items().empty());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(KeylessJoinKeysPreserveInputsAndFilters, UseBlockHashJoin) {
         for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {
                 TIdTestContext f;
+                f.Config->SetUseBlockHashJoin(UseBlockHashJoin);
                 const auto a = f.Id(), b = f.Id();
                 const auto left = f.Read({a}), right = f.Read({b});
                 TJoinIUs keys;
@@ -176,14 +229,16 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, std::move(keys), TVector<TExpression>{predicate});
                 TIntrusivePtr<IOperator> input = join;
                 TAddKeylessJoinKeysRule rule;
-                const bool expected = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
-                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), expected);
+                const bool candidate = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
+                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), candidate);
+                const bool expected = candidate && !UseBlockHashJoin;
                 UNIT_ASSERT_VALUES_EQUAL(rule.MatchAndApply(input, f.RboCtx, f.Props), expected);
                 UNIT_ASSERT(input == join);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
                 UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
                 if (!expected) {
+                    UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().empty(), !keyed);
                     UNIT_ASSERT(join->GetLeftInput() == left && join->GetRightInput() == right);
                     continue;
                 }
@@ -210,7 +265,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
         }
     }
 
-    Y_UNIT_TEST(ExpandReplicateReplacesAllPorts) {
+    Y_UNIT_TEST(ExpandReplicateReplacesAllOutputs) {
         TIdTestContext f;
         f.Config->_KqpEnableSpilling = false;
         const auto source = f.Id(), call = f.Id(), result = f.Id();
@@ -265,7 +320,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 // Consumers keep their IDs; a copy Map may also forward the producer's.
                 UNIT_ASSERT(outputs.IsSubsetOf(root->GetInput()->GetOutputIUs()));
                 NTests::AssertIdInvariants(*root, root->PlanProps);
-                // A consumer keeps the original read, even without the primary port.
+                // A consumer keeps the original read, even without the primary output.
                 bool keepsRead = false;
                 for (const auto& item : *root) {
                     keepsRead |= item.Current == read.Get();
@@ -498,6 +553,14 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                     SELECT Unwrap(CAST(SUM(l.Value + r.Value) AS Uint64)) FROM $shared AS l
                     INNER JOIN $shared AS r ON l.Key = r.Key;
                 )", "[[6u]]"},
+                // Q15 uses the rounded revenue both to find the maximum and to select the matching rows.
+                {R"(
+                    PRAGMA YqlSelect = 'force';
+                    $revenue = (SELECT Key, Math::Round(SUM(CAST(Key AS Double)) / 3.0, 0) AS Value
+                                FROM `/Root/KeyValue` GROUP BY Key);
+                    $maximum = (SELECT MAX(Value) AS Value FROM $revenue);
+                    SELECT Unwrap(r.Key) FROM $revenue AS r INNER JOIN $maximum AS m ON r.Value = m.Value;
+                )", "[[2u]]"},
                 // Copy elimination renames the read column in the second consumer.
                 {R"(
                     PRAGMA YqlSelect = 'force';
@@ -516,20 +579,20 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), expected);
             }
-            const TString query = R"(
-                PRAGMA YqlSelect = 'force';
-                $shared = (SELECT Key, AVG(Key) AS Value FROM `/Root/KeyValue` GROUP BY Key);
-                SELECT SUM(l.Value + r.Value) FROM $shared AS l INNER JOIN $shared AS r ON l.Key = r.Key;
-            )";
-            auto result = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), spilling, query << result.GetIssues().ToString());
-            if (!spilling) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "with channel spilling disabled");
+            for (const TStringBuf value : {"AVG(Key)", "Math::Round(Math::Rint(SUM(CAST(Key AS Double))), 0)"}) {
+                const TString query = TStringBuilder() << "PRAGMA YqlSelect = 'force';"
+                    << "$shared = (SELECT Key, " << value << " AS Value FROM `/Root/KeyValue` GROUP BY Key);"
+                    << "SELECT SUM(l.Value + r.Value) FROM $shared AS l INNER JOIN $shared AS r ON l.Key = r.Key;";
+                auto result = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), spilling, query << result.GetIssues().ToString());
+                if (!spilling) {
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "with channel spilling disabled");
+                }
             }
         }
     }
 
-    Y_UNIT_TEST(SingletonReplicateCollapsesEitherPortAndIgnoresHubReferences) {
+    Y_UNIT_TEST(SingletonReplicateCollapsesEitherOutputAndIgnoresHubReferences) {
         for (const bool secondary : {false, true}) {
             TIdTestContext f;
             const auto source = f.Id();
@@ -549,7 +612,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             NTests::AssertIdInvariants(*root, root->PlanProps);
         }
 
-        // Collapsing the input of another replication must preserve its port
+        // Collapsing the input of another replication must preserve its output
         // list while the sibling consumer is still waiting to be visited.
         for (const bool secondary : {false, true}) {
             TIdTestContext f;
@@ -563,7 +626,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             const auto rightId = *right->GetOutputIUs().begin();
             auto root = f.Root(MakeIntrusive<TOpJoin>(left, right, f.Pos, "Cross", TJoinIUs{}),
                 {{leftId, "left"}, {rightId, "right"}});
-            // The outer input now owns the inner port alone; collapse destroys
+            // The outer input now owns the inner output alone; collapse destroys
             // that operator while the shared binding itself remains alive.
             retained.Reset();
             unused.Reset();
@@ -1069,9 +1132,9 @@ Y_UNIT_TEST_SUITE(KqpRboRebindConsumers) {
         auto hub = TReplicate::Create(plan.Source({first, second}), plan.Pos, plan.Root.PlanProps.InfoUnitRegistry);
         auto left = hub->AddOutput();
         auto right = hub->AddOutput();
-        auto* port = right.get();
-        const auto localFirst = *port->GetRebindings().Find(first);
-        const auto localSecond = *port->GetRebindings().Find(second);
+        auto* replicateOutput = right.get();
+        const auto localFirst = *replicateOutput->GetRebindings().Find(first);
+        const auto localSecond = *replicateOutput->GetRebindings().Find(second);
         auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), plan.Pos, "Inner",
             TPairedIUs{{first, localFirst}, {second, localSecond}});
         auto* consumer = join.get();
@@ -1081,8 +1144,8 @@ Y_UNIT_TEST_SUITE(KqpRboRebindConsumers) {
         RebindConsumers(*hub->GetInput(), {{first, second}, {second, first}}, plan.Root.PlanProps.Subplans);
         hub->SetInput(plan.Source({first, second}));
 
-        UNIT_ASSERT_VALUES_EQUAL(*port->GetRebindings().Find(second), localFirst);
-        UNIT_ASSERT_VALUES_EQUAL(*port->GetRebindings().Find(first), localSecond);
+        UNIT_ASSERT_VALUES_EQUAL(*replicateOutput->GetRebindings().Find(second), localFirst);
+        UNIT_ASSERT_VALUES_EQUAL(*replicateOutput->GetRebindings().Find(first), localSecond);
         UNIT_ASSERT(consumer->JoinKeys.Contains(second, localFirst));
         UNIT_ASSERT(consumer->JoinKeys.Contains(first, localSecond));
         UNIT_ASSERT(consumer->GetOutputIUs() == (TUnorderedIUs{first, second, localFirst, localSecond}));

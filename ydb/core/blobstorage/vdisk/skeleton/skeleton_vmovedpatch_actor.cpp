@@ -19,9 +19,6 @@ namespace NKikimr {
             TString Buffer;
             TString ErrorReason;
 
-            ui32 DiffCount = 0;
-            std::unique_ptr<TEvBlobStorage::TEvPatch::TDiff[]> Diffs;
-
             TActorIDPtr SkeletonFrontIDPtr;
             ::NMonitoring::TDynamicCounters::TCounterPtr MovedPatchResMsgsPtr;
 
@@ -63,14 +60,9 @@ namespace NKikimr {
                     Deadline = TInstant::Seconds(record.GetMsgQoS().GetDeadlineSeconds());
                 }
 
-                DiffCount = record.DiffsSize();
-                Diffs.reset(new TEvBlobStorage::TEvPatch::TDiff[DiffCount]);
-                for (ui32 idx = 0; idx < DiffCount; ++idx) {
-                    const NKikimrBlobStorage::TDiffBlock &diff = record.GetDiffs(idx);
+                for (const NKikimrBlobStorage::TDiffBlock &diff : record.GetDiffs()) {
                     Y_VERIFY_S(diff.HasOffset(), VCtx->VDiskLogPrefix);
-                    Diffs[idx].Offset = diff.GetOffset();
                     Y_VERIFY_S(diff.HasBuffer(), VCtx->VDiskLogPrefix);
-                    Diffs[idx].Buffer = TRcBuf(diff.GetBuffer());
                 }
             }
 
@@ -113,9 +105,9 @@ namespace NKikimr {
             }
 
             void ApplyDiffs() {
-                for (ui32 idx = 0; idx < DiffCount; ++idx) {
-                    const TEvBlobStorage::TEvPatch::TDiff &diff = Diffs[idx];
-                    memcpy(Buffer.begin() + diff.Offset, diff.Buffer.begin(), diff.Buffer.size());
+                for (const NKikimrBlobStorage::TDiffBlock &diff : Event->Get()->Record.GetDiffs()) {
+                    ui32 offset = static_cast<ui32>(diff.GetOffset());
+                    memcpy(Buffer.begin() + offset, diff.GetBuffer().data(), diff.GetBuffer().size());
                 }
             }
 

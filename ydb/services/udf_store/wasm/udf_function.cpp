@@ -283,7 +283,13 @@ TWasmBridgeFunction::TWasmBridgeFunction(TWasmCompartmentStatePtr state, const T
     , ResultType_(resultType)
     , TypeInfoHelper_(std::move(typeInfoHelper))
     , ResultShape_(DeclaredResultShape(ResultType_, TypeInfoHelper_.Get()))
+    , ExportName_(PlainWasmExport(Descriptor_))
+    , ExportKey_(State_ ? MakeExportKey(State_->ModuleName, ExportName_) : TString())
 {
+    ArgKinds_.reserve(ArgTypes_.size());
+    for (const auto* type : ArgTypes_) {
+        ArgKinds_.push_back(BridgeKindsFromType(type, TypeInfoHelper_.Get()));
+    }
 }
 
 void TWasmBridgeFunction::EnsureResultFamily(const TWasmBridgeNodeTable::TNode& node) const {
@@ -388,10 +394,9 @@ TUnboxedValue TWasmBridgeFunction::Invoke(const IValueBuilder* valueBuilder, con
         resident.BeginRun();
     }
 
-    const TString exportName(PlainWasmExport(Descriptor_));
-    const auto exportKey = MakeExportKey(State_->ModuleName, exportName);
-    auto* exportIt = queryHandle->Exports.FindPtr(exportKey);
-    Y_ENSURE(exportIt, "Missing WASM export binding for " << exportKey);
+    // The key is stable, but the resolved function belongs to this query's compartment.
+    auto* exportIt = queryHandle->Exports.FindPtr(ExportKey_);
+    Y_ENSURE(exportIt, "Missing WASM export binding for " << ExportKey_);
 
     StartUdfDeadlineUnlessNested(compartment);
     TCurrentCompartmentGuard compartmentGuard(compartment);
@@ -408,12 +413,11 @@ TUnboxedValue TWasmBridgeFunction::Invoke(const IValueBuilder* valueBuilder, con
     // by taking its own ref with BridgeRef.
     TBridgeRunScopeGuard runScope(table);
 
-    TVector<uintptr_t> argHandles;
-    argHandles.reserve(argc);
+    NYT::TCompactVector<uintptr_t, 8> argHandles;
+    argHandles.reserve(argc + Descriptor_.IsObjectConstructor);
 
     for (size_t i = 0; i < argc; ++i) {
-        const auto kinds =
-            args[i] ? BridgeKindsFromType(ArgTypes_[i], TypeInfoHelper_.Get()) : TBridgeKinds{ EBridgeNodeKind::Scalar, EBridgeValueKind::Null };
+        const auto kinds = args[i] ? ArgKinds_[i] : TBridgeKinds{ EBridgeNodeKind::Scalar, EBridgeValueKind::Null };
         argHandles.push_back(table.RegisterOrReuse(kinds.Node, kinds.Value, ArgTypes_[i], args[i]));
     }
 
@@ -430,7 +434,7 @@ TUnboxedValue TWasmBridgeFunction::Invoke(const IValueBuilder* valueBuilder, con
     };
     *PtrFromVM(compartment, std::bit_cast<ui64*>(resultOffset)) = NullBridgeHandle;
 
-    InvokeUdfExport(compartment, *exportIt, exportName, std::bit_cast<uintptr_t>(&context), resultOffset, argHandles);
+    InvokeUdfExport(compartment, *exportIt, ExportName_, std::bit_cast<uintptr_t>(&context), resultOffset, argHandles);
 
     const ui64 resultHandle = *PtrFromVM(compartment, std::bit_cast<ui64*>(resultOffset));
     TUnboxedValue result;

@@ -25,7 +25,7 @@ class TestMoveData(RollingUpgradeAndDowngradeFixture):
         scenario.wait_for_move_data()
 
         for _ in self.roll():
-            scenario.assert_rows(self.driver)
+            scenario.write_and_read(self.driver)
 
         scenario.wait_for_shrink(self.driver, timeout_seconds=600)
         scenario.grow()

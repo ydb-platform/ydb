@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "build_index/build_kind.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
@@ -34,7 +35,9 @@ public:
         const auto pathId = TPathId::FromProto(params.GetPathId());
         Y_ENSURE(pathId.OwnerId == DataShard.GetPathOwnerId());
 
-        const bool generated = !params.GetBuildColumnIds().empty();
+        const auto kind = GetBuildKind(params);
+        Y_ENSURE(kind != EBuildKind::Invalid);
+        const bool generated = kind == EBuildKind::StoredColumn;
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
         Y_ENSURE(tx->GetStep());

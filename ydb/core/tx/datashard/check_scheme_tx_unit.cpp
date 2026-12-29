@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "build_index/build_kind.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
 
@@ -17,15 +18,6 @@
 
 namespace NKikimr {
 namespace NDataShard {
-
-static bool HasGeneratedBuildMarker(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
-    const auto& initiate = tx.GetInitiateBuildIndex();
-    const auto& finalize = tx.GetFinalizeBuildIndex();
-    const auto& outcome = finalize.GetOutcome();
-    return initiate.HasBuildIndexId() || initiate.BuildColumnIdsSize()
-        || finalize.BuildColumnIdsSize()
-        || (outcome.HasApply() && !outcome.GetApply().HasIndexPathId());
-}
 
 class TCheckSchemeTxUnit : public TExecutionUnit {
 public:
@@ -133,6 +125,12 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTr
 
     const auto normalize = [](auto& body) {
         body.ClearSeqNo();
+        // A SchemeShard upgrade can add the discriminator to an otherwise identical retry.
+        if (GetBuildKind(body.GetInitiateBuildIndex()) == EBuildKind::StoredColumn) {
+            body.MutableInitiateBuildIndex()->SetIsStoredColumnBuild(true);
+        } else if (GetBuildKind(body.GetFinalizeBuildIndex()) == EBuildKind::StoredColumn) {
+            body.MutableFinalizeBuildIndex()->SetIsStoredColumnBuild(true);
+        }
         if (body.GetAlterTable().DropColumnsSize() > 1) {
             auto& drops = *body.MutableAlterTable()->MutableDropColumns();
             SortBy(drops.pointer_begin(), drops.pointer_end(), [](const auto* column) { return column->GetId(); });
@@ -891,9 +889,13 @@ bool TCheckSchemeTxUnit::HasGeneratedBuildOwner(ui64 buildId) const {
 }
 
 bool TCheckSchemeTxUnit::IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) const {
-    // Build progress is keyed by build ID across the shard, independent of the requested path.
-    if (HasGeneratedBuildMarker(tx) || HasGeneratedBuildOwner(tx.GetFinalizeBuildIndex().GetBuildIndexId())) {
-        return true;
+    if (tx.HasInitiateBuildIndex()) {
+        return GetBuildKind(tx.GetInitiateBuildIndex()) != EBuildKind::Snapshot;
+    }
+    if (tx.HasFinalizeBuildIndex()) {
+        // Build progress is keyed by build ID across the shard, independent of the requested path.
+        const auto& finalize = tx.GetFinalizeBuildIndex();
+        return GetBuildKind(finalize) != EBuildKind::Snapshot || HasGeneratedBuildOwner(finalize.GetBuildIndexId());
     }
 
     const auto& alter = tx.GetAlterTable();
@@ -986,8 +988,8 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
 
     using EPhase = TUserTable::EColumnBuildPhase;
     const auto checkTarget = [&](const auto& build, EPhase phase) {
-        if (build.BuildColumnIdsSize() != 1) {
-            return reject("Generated column builds require exactly one target column");
+        if (GetBuildKind(build) != EBuildKind::StoredColumn) {
+            return reject("Invalid STORED column build target or outcome");
         }
         const auto table = nextVersion(TPathId::FromProto(build.GetPathId()), build.GetTableSchemaVersion());
         if (!table || !table->CheckGeneratedColumnBuild(build.GetBuildColumnIds(0), build.GetBuildIndexId(), phase)) {
@@ -997,23 +999,13 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuild(TActiveTransaction* activeTx) {
     };
     if (tx.HasInitiateBuildIndex()) {
         const auto& initiate = tx.GetInitiateBuildIndex();
-        if (initiate.HasIndexDescription() || initiate.HasSnapshotName()) {
-            return reject("Generated column initiation does not create an index or snapshot");
-        }
         if (DataShard.GetScanManager().Find(initiate.GetBuildIndexId())) {
             return reject("Generated column build ID is already in use by a scan");
         }
         return checkTarget(initiate, EPhase::Initiate);
     }
 
-    const auto& finalize = tx.GetFinalizeBuildIndex();
-    const auto& outcome = finalize.GetOutcome();
-    if (!outcome.HasApply() || outcome.GetApply().HasIndexPathId() || finalize.HasSnapshotStep()
-        || finalize.HasSnapshotTxId() || finalize.HasExtraSnapshotStep() || finalize.HasExtraSnapshotTxId())
-    {
-        return reject("Generated column finalization expects an empty Apply and no snapshot");
-    }
-    return checkTarget(finalize, EPhase::Finalize);
+    return checkTarget(tx.GetFinalizeBuildIndex(), EPhase::Finalize);
 }
 
 bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
@@ -1029,7 +1021,7 @@ bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     const auto pathId = GetPathId(finalize);
     const auto snapshotKey = TSnapshotKey(pathId, finalize.GetSnapshotStep(), finalize.GetSnapshotTxId());
 
-    if (finalize.GetBuildColumnIds().empty() && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
+    if (GetBuildKind(finalize) == EBuildKind::Snapshot && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
             {"tabletId", DataShard.TabletID()},
             {"activeTxId", activeTx->GetTxId()},

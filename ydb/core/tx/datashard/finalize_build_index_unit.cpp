@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "build_index/build_kind.h"
 #include "cdc_schema_change.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
@@ -62,9 +63,11 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
-        const bool generated = !params.GetBuildColumnIds().empty();
+        const auto kind = GetBuildKind(params);
+        Y_ENSURE(kind != EBuildKind::Invalid);
+        const bool generated = kind == EBuildKind::StoredColumn;
         const auto& outcome = params.GetOutcome();
-        Y_ENSURE(generated ? outcome.HasApply() : params.GetSnapshotStep() != 0);
+        Y_ENSURE(generated || params.GetSnapshotStep() != 0);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (!generated && outcome.HasApply()) {

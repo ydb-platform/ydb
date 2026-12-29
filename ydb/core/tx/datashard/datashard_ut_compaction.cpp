@@ -152,9 +152,13 @@ Y_UNIT_TEST_SUITE(DataShardCompaction) {
 
     Y_UNIT_TEST(ShouldNotCompactWhenBorrowed) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -172,7 +176,6 @@ Y_UNIT_TEST_SUITE(DataShardCompaction) {
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1UL);
         const auto originalShard = shards.at(0);
 
-        SetSplitMergePartCountLimit(&runtime, -1);
         ui64 txId = AsyncSplitTable(server, sender, "/Root/table-1", shards.at(0), 3);
         WaitTxNotification(server, sender, txId);
 

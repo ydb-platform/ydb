@@ -3582,8 +3582,7 @@ void TTableInfo::FinishSplitMergeOp(TOperationId opId) {
 
 
 
-bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
-                                    const TForceShardSplitSettings& forceShardSplitSettings,
+bool TTableInfo::TryAddShardToMerge(const TSplitMergeSettings& splitSettings,
                                     TShardIdx shardIdx, TVector<TShardIdx>& shardsToMerge,
                                     THashSet<TTabletId>& partOwners, ui64& totalSize, float& totalLoad,
                                     float cpuUsageThreshold, const TTableInfo* mainTableForIndex,
@@ -3619,8 +3618,8 @@ bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
     bool canMerge = false;
 
     // Check if we can try merging by size
-    const auto sizeToMerge = GetSizeToMerge(forceShardSplitSettings);
-    if (IsMergeBySizeEnabled(forceShardSplitSettings) && stats->DataSize + totalSize <= sizeToMerge) {
+    const auto sizeToMerge = GetSizeToMerge(splitSettings);
+    if (IsMergeBySizeEnabled(splitSettings) && stats->DataSize + totalSize <= sizeToMerge) {
         reason = TStringBuilder() << "merge by size ("
             << "shardSize: " << stats->DataSize << ")";
         mergeByLoad = false;
@@ -3640,7 +3639,7 @@ bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
         return false;
 
     // Check that total size doesn't exceed the limits
-    if (IsSplitBySizeEnabled(forceShardSplitSettings) && stats->DataSize + totalSize >= GetShardSizeToSplit(forceShardSplitSettings)*0.9) {
+    if (IsSplitBySizeEnabled(splitSettings) && stats->DataSize + totalSize >= GetShardSizeToSplit(splitSettings)*0.9) {
         return false;
     }
 
@@ -3673,8 +3672,7 @@ bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
     return true;
 }
 
-bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
-                                         const TForceShardSplitSettings& forceShardSplitSettings,
+bool TTableInfo::CheckCanMergePartitions(const TSplitMergeSettings& splitSettings,
                                          TShardIdx shardIdx, const TTabletId& tabletId,
                                          TVector<TShardIdx>& shardsToMerge, const TTableInfo* mainTableForIndex,
                                          TInstant now,
@@ -3718,7 +3716,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     bool shardMergeByLoad = false;
 
     // Make sure we can actually merge current shard first
-    if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, shardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+    if (!TryAddShardToMerge(splitSettings, shardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
         return false;
     }
     // The threshold-cross reason of the whole merge wave follows its first shard.
@@ -3738,7 +3736,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
     }
@@ -3750,7 +3748,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
     }
@@ -3758,7 +3756,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     reason += TStringBuilder()
         << ", shardToMergeCount: " << shardsToMerge.size()
         << ", totalSize: " << totalSize
-        << ", sizeToMerge: " << GetSizeToMerge(forceShardSplitSettings)
+        << ", sizeToMerge: " << GetSizeToMerge(splitSettings)
         << ", totalLoad: " << totalLoad
         << ", loadThreshold: " << cpuMergeThreshold;
     if (widthCapped) {
@@ -3769,7 +3767,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
 }
 
 bool TTableInfo::CheckSplitByLoad(
-    const TSplitSettings& splitSettings,
+    const TSplitMergeSettings& splitSettings,
     const TShardIdx& shardIdx,
     ui64 currentCpuUsage,
     const TTableInfo* mainTableForIndex,

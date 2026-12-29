@@ -209,6 +209,12 @@ class TTestWithSchemeshard: public NUnitTest::TTestBase {
         AddDomain(runtime, app, "Root", 0, TTestTxConfig::Hive, RootSchemeshardTabletId);
         SetupChannelProfiles(app, 1);
         SetupTabletServices(runtime, &app, true);
+
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot. Disable it before the schemeshard boots: it
+        // requires the source datashard to report its stats (ShardState ==
+        // Ready) first, which is not guaranteed in this environment.
+        SetSplitMergePartCountLimit(&runtime, -1);
     }
 
     static void BootSchemeShard(TTestActorRuntime& runtime, ui64 tabletId) {

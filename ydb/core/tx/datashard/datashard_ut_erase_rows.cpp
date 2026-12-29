@@ -1244,10 +1244,14 @@ Y_UNIT_TEST_SUITE(DistributedEraseTests) {
         using TEvResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
 
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings
             .SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -1261,7 +1265,6 @@ Y_UNIT_TEST_SUITE(DistributedEraseTests) {
 
         if (shardsConfig) {
             SimulateSleep(server, TDuration::Seconds(1));
-            SetSplitMergePartCountLimit(&runtime, -1);
         }
 
         for (const auto& [path, splitKey] : shardsConfig) {
@@ -1720,10 +1723,14 @@ tkey = 100, key = 4
         using TEvResponse = TEvDataShard::TEvConditionalEraseRowsResponse;
 
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings
             .SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -1746,7 +1753,6 @@ tkey = 100, key = 4
             tableId, 4, currentTime, indexes);
 
         SimulateSleep(server, TDuration::Seconds(1));
-        SetSplitMergePartCountLimit(&runtime, -1);
         auto tabletIds = GetTableShards(server, sender, "/Root/table-1");
         UNIT_ASSERT_VALUES_EQUAL(tabletIds.size(), 1);
         const ui64 txId = AsyncSplitTable(server, sender, "Root/table-1", tabletIds[0], 2);

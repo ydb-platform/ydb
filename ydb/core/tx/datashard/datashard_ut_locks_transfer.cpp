@@ -35,10 +35,14 @@ struct TTestEnv {
 
     TTestEnv(const TVector<ui32>& splitPoints, bool transferEnabled = true, bool wsnEnabled = true) {
         NKikimrConfig::TAppConfig app;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split/merge proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(PortManager.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetAppConfig(app);
+            .SetAppConfig(app)
+            .SetControls(controls);
         serverSettings.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(transferEnabled);
         serverSettings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(wsnEnabled);
 
@@ -49,8 +53,6 @@ struct TTestEnv {
         runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
 
         InitRoot(Server, Sender);
-
-        SetSplitMergePartCountLimit(&GetRuntime(), -1);
 
         TStringBuilder partitionAtKeys;
         if (!splitPoints.empty()) {

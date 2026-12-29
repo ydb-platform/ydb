@@ -34,6 +34,17 @@ struct TSchemeShardMonResponse {
 // to the given SchemeShard tablet and return whichever reply it produced.
 TSchemeShardMonResponse SendSchemeShardMonRequest(NActors::TTestActorRuntime& runtime, ui64 schemeShard, const TString& query, HTTP_METHOD method);
 
+// Send a SchemeShard DevUI request with ExtendedQuery set — the shape the
+// tablet-monitoring proxy produces for a real form POST (query params and
+// form-urlencoded body may each carry params; they are merged server-side).
+// Returns whichever reply the SchemeShard produced.
+TSchemeShardMonResponse SendSchemeShardMonRequestExtended(
+    NActors::TTestActorRuntime& runtime,
+    ui64 schemeShard,
+    const TVector<std::pair<TString, TString>>& queryParams,
+    const TVector<std::pair<TString, TString>>& postParams
+);
+
 // POST the TablePartitionsFormatSwitch admin action; returns the raw response body.
 TString PostSwitchAction(NActors::TTestActorRuntime& runtime, ui64 schemeShard, TPathId pathId, TStringBuf format);
 

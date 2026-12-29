@@ -5403,7 +5403,12 @@ CREATE TABLE TestTable (
         auto& writeActorSettings = *appConfig.MutableTableServiceConfig()->MutableWriteActorSettings();
         writeActorSettings.SetStartRetryDelayMs(100);
         writeActorSettings.SetMaxRetryDelayMs(1000);
-        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetUseRealThreads(false));
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: the control goes through the settings
+        // before the runner starts.
+        NKikimrConfig::TImmediateControlsConfig immediateControls;
+        immediateControls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetUseRealThreads(false).SetControls(immediateControls));
         auto client = kikimr.GetQueryClient();
 
         auto create = kikimr.RunCall([&] {
@@ -5494,7 +5499,6 @@ CREATE TABLE TestTable (
 
         UNIT_ASSERT_C(heldWrite, "no in-flight write to the original shard was intercepted");
 
-        SetSplitMergePartCountLimit(&runtime, -1);
         ui64 splitTxId = 0;
         for (ui32 attempt = 0; attempt < 120 && splitTxId == 0; ++attempt) {
             auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();

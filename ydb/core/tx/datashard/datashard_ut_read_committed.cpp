@@ -31,10 +31,14 @@ struct TTestEnv {
 
     TTestEnv() {
         NKikimrConfig::TAppConfig app;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(PortManager.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetAppConfig(app);
+            .SetAppConfig(app)
+            .SetControls(controls);
 
         Server = new TServer(serverSettings);
         auto& runtime = GetRuntime();
@@ -459,7 +463,6 @@ Y_UNIT_TEST(ReadAfterSplit) {
 
     TBlockEvents<TEvDataShard::TEvSplit> blockedSplit(runtime);
 
-    SetSplitMergePartCountLimit(&runtime, -1);
     ui64 splitTxId = AsyncSplitTable(server, sender, "/Root/table", shards.at(0), 10);
 
     runtime.WaitFor("TEvSplit", [&]{ return !blockedSplit.empty(); });

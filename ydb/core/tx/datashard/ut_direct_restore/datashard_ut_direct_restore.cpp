@@ -62,6 +62,13 @@ struct TTestEnv {
         : Server([&] {
             TServerSettings settings(PortManager.GetPort(2134));
             settings.SetDomainName("Root").SetUseRealThreads(false);
+            // Splits proposed by the tests would fail otherwise: the
+            // part-count gate reads the schemeshard's resolved snapshot,
+            // which is baked at boot, so the control must be set before the
+            // server starts, not mid-test.
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            settings.SetControls(controls);
             return new TServer(settings);
         }())
         , Runtime(*Server->GetRuntime())
@@ -839,7 +846,6 @@ Y_UNIT_TEST(SplitAfterRestore) {
     UNIT_ASSERT_VALUES_EQUAL(result.GetRowsProcessed(), 10u);
     UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, shards, tableId), ExpectedUint32TableState(10));
 
-    SetSplitMergePartCountLimit(&env.Runtime, -1);
     const ui64 splitTxId = AsyncSplitTable(env.Server, env.Sender, "/Root/Table", shardId, /*splitKey=*/5);
     WaitTxNotification(env.Server, env.Sender, splitTxId);
 

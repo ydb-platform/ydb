@@ -815,10 +815,14 @@ Y_UNIT_TEST_SUITE(TObjectStorageListingTest) {
     Y_UNIT_TEST(Split) {
         TPortManager pm;
         ui16 port = pm.GetPort(2134);
-        TServer cleverServer = TServer(MakeObjectStorageServerSettings(port));
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        Tests::TServerSettings::TControls controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        TServer cleverServer = TServer(MakeObjectStorageServerSettings(port).SetControls(controls));
         GRPC_PORT = pm.GetPort(2135);
         cleverServer.EnableGRpc(GRPC_PORT);
-        SetSplitMergePartCountLimit(cleverServer.GetRuntime(), -1);
 
         TFlatMsgBusClient annoyingClient(port);
 

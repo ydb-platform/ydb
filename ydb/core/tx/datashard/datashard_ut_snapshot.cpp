@@ -164,9 +164,13 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(VolatileSnapshotSplit) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
         RegisterFormats(serverSettings);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
@@ -207,9 +211,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         }
         UNIT_ASSERT_GT_C(released(), 0, "TxReleaseSnaphotReference not counted after 100 ms");
 
-        // Split/merge would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
-
         // Split table in two shards
         {
             //Cerr << "----Split Begin----" << Endl;
@@ -228,9 +229,13 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(VolatileSnapshotMerge) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split/merge proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
         RegisterFormats(serverSettings);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
@@ -244,9 +249,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         CreateShardedTable(server, sender, "/Root", "table-2", 1);
-
-        // Split/merge would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         // Split table in two shards (before it has any data)
         {
@@ -812,6 +814,8 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
     Y_UNIT_TEST(MvccSnapshotAndSplit) {
         TPortManager pm;
         TServerSettings::TControls controls;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
@@ -906,9 +910,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             return TTestActorRuntime::EEventAction::PROCESS;
         };
         auto prevObserverFunc = runtime.SetObserverFunc(captureEvents);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         // Start splitting table into two shards
         auto senderSplit = runtime.AllocateEdgeActor();
@@ -2858,6 +2859,8 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         TPortManager pm;
         TServerSettings::TControls controls;
         controls.MutableDataShardControls()->SetEnableLockedWrites(1);
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split/merge proposals are not rejected
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
 
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
@@ -2922,9 +2925,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(checkSender);
             UNIT_ASSERT_C(!ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
-
-        // Split/merge would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         // Split table in two shards
         {
@@ -4377,11 +4377,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(RepeatableReadAfterSplitRace) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetNodeCount(2)
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100);
+            .SetDomainPlanResolution(100)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -4435,7 +4439,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Start split of table-1 at key 10
         auto splitSender = runtime.AllocateEdgeActor();
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         Cerr << "... starting split of table-1" << Endl;
         ui64 splitTxId = AsyncSplitTable(server, splitSender, "/Root/table-1", shards1.at(0), 10);
 
@@ -4495,11 +4498,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(DelayedWriteReadableAfterSplit) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetNodeCount(2)
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100);
+            .SetDomainPlanResolution(100)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -4568,7 +4575,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Start split of table-1 at key 10
         auto splitSender = runtime.AllocateEdgeActor();
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         Cerr << "... starting split of table-1" << Endl;
         ui64 splitTxId = AsyncSplitTable(server, splitSender, "/Root/table-1", shards1.at(0), 10);
 
@@ -4634,6 +4640,8 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         // still for such a short time. We disable volatile planning to make
         // coordinator ticks are 100ms apart.
         controls.MutableCoordinatorControls()->SetVolatilePlanLeaseMs(0);
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetNodeCount(2)
@@ -4712,7 +4720,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Start split of table-1 at key 10
         auto splitSender = runtime.AllocateEdgeActor();
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         Cerr << "... starting split of table-1" << Endl;
         ui64 splitTxId = AsyncSplitTable(server, splitSender, "/Root/table-1", shards1.at(0), 10);
 
@@ -4786,10 +4793,14 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(PostMergeNotCompactedTooEarly) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so merge proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100);
+            .SetDomainPlanResolution(100)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -4844,7 +4855,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             });
 
         Cerr << "... merging table" << Endl;
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         ui64 txId = AsyncMergeTable(server, sender, "/Root/table", shards);
         Cerr << "... started merge " << txId << Endl;
         WaitFor(runtime, [&]{ return snapshots.size() >= 2; }, "both src tablet snapshots");
@@ -5763,11 +5773,15 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
     Y_UNIT_TEST(DelayedWriteReadableAfterSplitAndReboot) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetNodeCount(2)
             .SetUseRealThreads(false)
-            .SetDomainPlanResolution(100);
+            .SetDomainPlanResolution(100)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -5833,7 +5847,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Start split of table-1 at key 10
         auto splitSender = runtime.AllocateEdgeActor();
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         Cerr << "... starting split of table-1" << Endl;
         ui64 splitTxId = AsyncSplitTable(server, splitSender, "/Root/table-1", shards1.at(0), 10);
 

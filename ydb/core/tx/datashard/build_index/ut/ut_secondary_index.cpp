@@ -238,6 +238,14 @@ Y_UNIT_TEST_SUITE(TTxDataShardBuildIndexScan) {
         serverSettings
             .SetDomainName("Root")
             .SetUseRealThreads(false);
+        // Split would fail otherwise: the part-count gate reads the
+        // schemeshard's resolved snapshot, which is baked at boot, so the
+        // control must be set before the server starts, not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -275,9 +283,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardBuildIndexScan) {
         // Split index
         auto shards1 = GetTableShards(server, sender, kIndexTable);
         UNIT_ASSERT_VALUES_EQUAL(shards1.size(), 1u);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         auto senderSplit = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, senderSplit, kIndexTable, shards1.at(0), 300);

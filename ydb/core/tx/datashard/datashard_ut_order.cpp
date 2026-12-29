@@ -1913,9 +1913,13 @@ Y_UNIT_TEST(TestOutOfOrderRestartImmediateLongTail) {
 
 Y_UNIT_TEST(TestPlannedTimeoutSplit) {
     TPortManager pm;
+    // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+    NKikimrConfig::TImmediateControlsConfig controls;
+    controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
     TServerSettings serverSettings(pm.GetPort(2134));
     serverSettings.SetDomainName("Root")
-        .SetUseRealThreads(false);
+        .SetUseRealThreads(false)
+        .SetControls(controls);
 
     Tests::TServer::TPtr server = new TServer(serverSettings);
     auto &runtime = *server->GetRuntime();
@@ -1985,9 +1989,6 @@ Y_UNIT_TEST(TestPlannedTimeoutSplit) {
     };
     runtime.SetObserverFunc(observeSplits);
 
-    // Split would fail otherwise :(
-    SetSplitMergePartCountLimit(server->GetRuntime(), -1);
-
     // Start split for table-1 and table-2
     auto senderSplit = runtime.AllocateEdgeActor();
     ui64 txId1 = AsyncSplitTable(server, senderSplit, "/Root/table-1", shards1[0], 100);
@@ -2033,11 +2034,15 @@ Y_UNIT_TEST(TestPlannedTimeoutSplit) {
 
 Y_UNIT_TEST(TestPlannedHalfOverloadedSplit) {
     TPortManager pm;
+    // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+    NKikimrConfig::TImmediateControlsConfig controls;
+    controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
     TServerSettings serverSettings(pm.GetPort(2134));
     NKikimrConfig::TAppConfig app;
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
-        .SetAppConfig(app);
+        .SetAppConfig(app)
+        .SetControls(controls);
 
     Tests::TServer::TPtr server = new TServer(serverSettings);
     auto &runtime = *server->GetRuntime();
@@ -2125,9 +2130,6 @@ Y_UNIT_TEST(TestPlannedHalfOverloadedSplit) {
         return TTestActorRuntime::EEventAction::PROCESS;
     };
     runtime.SetObserverFunc(observeSplits);
-
-    // Split would fail otherwise :(
-    SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
     // Start split for table-1 and table-2
     auto senderSplit = runtime.AllocateEdgeActor();
@@ -2469,11 +2471,15 @@ Y_UNIT_TEST(TestReadTableSingleShardImmediate) {
 
 Y_UNIT_TEST(TestImmediateQueueThenSplit) {
     TPortManager pm;
+    // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+    NKikimrConfig::TImmediateControlsConfig controls;
+    controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
     TServerSettings serverSettings(pm.GetPort(2134));
     NKikimrConfig::TAppConfig app;
     serverSettings.SetDomainName("Root")
         .SetUseRealThreads(false)
-        .SetAppConfig(app);
+        .SetAppConfig(app)
+        .SetControls(controls);
 
     Tests::TServer::TPtr server = new TServer(serverSettings);
     auto &runtime = *server->GetRuntime();
@@ -2547,9 +2553,6 @@ Y_UNIT_TEST(TestImmediateQueueThenSplit) {
         SendSQL(server, writeSender, Q_(Sprintf("UPSERT INTO `/Root/table-1` (key, value) VALUES (%d, %d);", i, i)));
         writeSenders.push_back(writeSender);
     }
-
-    // Split would fail otherwise :(
-    SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
     // Start split for table-1
     TInstant splitStart = TInstant::Now();

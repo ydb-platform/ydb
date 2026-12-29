@@ -107,6 +107,14 @@ TServer::TPtr StartServer(TPortManager& pm, TActorId& sender) {
     serverSettings
         .SetDomainName("Root")
         .SetUseRealThreads(false);
+    // Splits below would fail otherwise: the part-count gate reads the
+    // schemeshard's resolved snapshot, which is baked at boot, so the
+    // control must be set before the server starts, not mid-test.
+    {
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        serverSettings.SetControls(controls);
+    }
     TServer::TPtr server = new TServer(serverSettings);
     auto& runtime = *server->GetRuntime();
     sender = runtime.AllocateEdgeActor();
@@ -219,9 +227,6 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
         auto shards = GetTableShards(server, sender, kReaderTable);
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
 
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(&runtime, -1);
-
         auto splitSender = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, splitSender, kReaderTable, shards.at(0), 3);
         WaitTxNotification(server, splitSender, txId);
@@ -261,9 +266,6 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
 
         auto shards = GetTableShards(server, sender, kReaderTable);
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         auto splitSender = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, splitSender, kReaderTable, shards.at(0), 3);

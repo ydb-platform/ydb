@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/http/http.h>
+#include <ydb/library/actors/protos/actors.pb.h>
 
 #include <util/string/builder.h>
 
@@ -17,6 +18,36 @@ using namespace NActors;
 TSchemeShardMonResponse SendSchemeShardMonRequest(TTestActorRuntime& runtime, ui64 schemeShard, const TString& query, HTTP_METHOD method) {
     auto sender = runtime.AllocateEdgeActor();
     runtime.SendToPipe(schemeShard, sender, new NMon::TEvRemoteHttpInfo(query, method), 0, {});
+
+    TAutoPtr<IEventHandle> handle;
+    auto [http, json, bin] = runtime.GrabEdgeEventsRethrow<NMon::TEvRemoteHttpInfoRes, NMon::TEvRemoteJsonInfoRes, NMon::TEvRemoteBinaryInfoRes>(handle);
+
+    if (http) {
+        return {TSchemeShardMonResponse::EKind::Http, http->Html};
+    }
+    if (json) {
+        return {TSchemeShardMonResponse::EKind::Json, json->Json};
+    }
+    return {TSchemeShardMonResponse::EKind::Binary, bin->Blob};
+}
+
+TSchemeShardMonResponse SendSchemeShardMonRequestExtended(TTestActorRuntime& runtime, ui64 schemeShard, const TVector<std::pair<TString, TString>>& queryParams, const TVector<std::pair<TString, TString>>& postParams) {
+    NActorsProto::TRemoteHttpInfo info;
+    info.SetMethod(HTTP_METHOD_POST);
+    info.SetPath("/app");
+    for (const auto& [key, value] : queryParams) {
+        auto* param = info.AddQueryParams();
+        param->SetKey(key);
+        param->SetValue(value);
+    }
+    for (const auto& [key, value] : postParams) {
+        auto* param = info.AddPostParams();
+        param->SetKey(key);
+        param->SetValue(value);
+    }
+
+    auto sender = runtime.AllocateEdgeActor();
+    runtime.SendToPipe(schemeShard, sender, new NMon::TEvRemoteHttpInfo(info), 0, {});
 
     TAutoPtr<IEventHandle> handle;
     auto [http, json, bin] = runtime.GrabEdgeEventsRethrow<NMon::TEvRemoteHttpInfoRes, NMon::TEvRemoteJsonInfoRes, NMon::TEvRemoteBinaryInfoRes>(handle);

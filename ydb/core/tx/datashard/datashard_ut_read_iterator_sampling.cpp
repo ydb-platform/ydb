@@ -52,8 +52,12 @@ struct TSamplingTestHelper {
 
     explicit TSamplingTestHelper(const TSamplingOptions& options = {}) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
-        serverSettings.SetDomainName("Root").SetUseRealThreads(false);
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false)
+            .SetControls(controls);
         if (options.ColdCache) {
             serverSettings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
         }
@@ -521,7 +525,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorSampling) {
         }
         UNIT_ASSERT(!candidates.empty());
         if (split) {
-            SetSplitMergePartCountLimit(&helper.Runtime(), -1);
             WaitTxNotification(helper.Server, helper.Sender,
                 AsyncSplitTable(helper.Server, helper.Sender, "/Root/table-1", helper.TabletId(), 16));
             helper.TabletIds = GetTableShards(helper.Server, helper.Sender, "/Root/table-1");

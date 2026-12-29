@@ -818,6 +818,11 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     }
 
     TActorId sender = runtime.AllocateEdgeActor();
+    // Set node-level split/merge controls before the schemeshard boots: the
+    // boot-time resolution bakes them into the resolved snapshot, so tests
+    // that propose right after env creation see these values (a post-boot
+    // SetValue would sit in the snapshot until the next recompute trigger).
+    SetSplitMergePartCountLimit(&runtime, -1);
     //CreateTestBootstrapper(runtime, CreateTestTabletInfo(MakeBSControllerID(TTestTxConfig::DomainUid), TTabletTypes::BSController), &CreateFlatBsController);
     BootSchemeShard(runtime, schemeRoot);
     BootTxAllocator(runtime, txAllocator);
@@ -854,8 +859,6 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
 
     TxReliablePropose = runtime.Register(new TTxReliablePropose(schemeRoot));
     CreateFakeMetering(runtime);
-
-    SetSplitMergePartCountLimit(&runtime, -1);
 }
 
 NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime &runtime, ui32 nchannels, bool enablePipeRetries,

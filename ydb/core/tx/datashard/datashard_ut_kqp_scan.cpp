@@ -400,6 +400,14 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             .SetNodeCount(2)
             .SetAppConfig(appCfg)
             .SetUseRealThreads(false);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -407,8 +415,6 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         auto senderSplit = runtime.AllocateEdgeActor();
 
         EnableLogging(runtime);
-
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         InitRoot(server, sender);
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
@@ -515,6 +521,14 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             .SetNodeCount(2)
             .SetAppConfig(appCfg)
             .SetUseRealThreads(false);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -522,8 +536,6 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         auto senderSplit = runtime.AllocateEdgeActor();
 
         EnableLogging(runtime);
-
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         InitRoot(server, sender);
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
@@ -646,6 +658,14 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             .SetNodeCount(2)
             .SetAppConfig(appCfg)
             .SetUseRealThreads(false);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -653,8 +673,6 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         auto senderSplit = runtime.AllocateEdgeActor();
 
         EnableLogging(runtime);
-
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         InitRoot(server, sender);
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
@@ -905,6 +923,14 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             .SetNodeCount(2)
             .SetAppConfig(appCfg)
             .SetUseRealThreads(false);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -962,8 +988,6 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL(*result, 596400);
-
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         auto shards = GetTableShards(server, sender, "/Root/table-1");
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);

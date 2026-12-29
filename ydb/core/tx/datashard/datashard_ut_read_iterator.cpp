@@ -315,9 +315,13 @@ struct TTestHelper {
     explicit TTestHelper(bool withFollower = false) {
         WithFollower = withFollower;
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
         Init(serverSettings);
     }
 
@@ -527,7 +531,6 @@ struct TTestHelper {
 
     void SplitTable1() {
         auto& table1 = Tables["table-1"];
-        SetSplitMergePartCountLimit(Server->GetRuntime(), -1);
         ui64 txId = AsyncSplitTable(Server, Sender, "/Root/table-1", table1.TabletId, 5);
         WaitTxNotification(Server, Sender, txId);
     }
@@ -6139,9 +6142,13 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorLatency) {
 
     Y_UNIT_TEST(ReadSplitLatency) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
         TServer::TPtr server = new TServer(serverSettings);
 
         auto& runtime = *server->GetRuntime();
@@ -6178,7 +6185,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorLatency) {
 
         {
             Cerr << "... splitting table-1" << Endl;
-            SetSplitMergePartCountLimit(server->GetRuntime(), -1);
             auto shards1before = GetTableShards(server, sender, "/Root/table-1");
             ui64 txId = AsyncSplitTable(server, sender, "/Root/table-1", shards1before.at(0), 5);
             Cerr << "... split txId# " << txId << " started" << Endl;
@@ -7570,6 +7576,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         static TServerSettings Configure(TPortManager& ports) {
             TServerSettings settings(ports.GetPort(2134));
             settings.SetDomainName("Root").SetEnableHnswIndex(true).SetEnableForceImmediateEffectsExecution(true).SetUseRealThreads(false).SetNeedStatsCollectors(true);
+            // The part-count gate reads the boot-baked snapshot: bake -1 so split/merge proposals are not rejected
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            settings.SetControls(controls);
             settings.AppConfig = std::make_shared<NKikimrConfig::TAppConfig>();
             settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
             settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
@@ -8406,7 +8416,6 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto sourceFirst = fixture.Graph(0);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
         auto& table = fixture.Helper.Tables.at("hnsw-lifecycle");
-        SetSplitMergePartCountLimit(&runtime, -1);
         const auto tx = AsyncSplitTable(fixture.Helper.Server, fixture.Helper.Sender,
             "/Root/hnsw-lifecycle", table.TabletId, 2);
         WaitTxNotification(fixture.Helper.Server, fixture.Helper.Sender, tx);

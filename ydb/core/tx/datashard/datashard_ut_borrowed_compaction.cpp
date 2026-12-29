@@ -17,8 +17,12 @@ using namespace Tests;
 Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
     Y_UNIT_TEST(BorrowedPartDataGroupAfterSplitAndReboot) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings settings(pm.GetPort(2134));
-        settings.SetDomainName("Root").SetUseRealThreads(false).AddStoragePool("cold");
+        settings.SetDomainName("Root").SetUseRealThreads(false).AddStoragePool("cold")
+            .SetControls(controls);
         settings.FeatureFlags.SetEnableDataTiering(true);
         settings.FeatureFlags.SetEnableBorrowedSplitCompaction(false);
         settings.FeatureFlags.SetEnableBackgroundCompaction(false);
@@ -73,7 +77,6 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
         const auto compaction = CompactTable(runtime, owner, ResolveTableId(server, sender, path));
         UNIT_ASSERT_VALUES_EQUAL(compaction.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
 
-        SetSplitMergePartCountLimit(&runtime, -1);
         const auto txId = AsyncSplitTable(server, sender, path, owner, 3);
         WaitTxNotification(server, sender, txId);
         const auto children = GetTableShards(server, sender, path);
@@ -122,9 +125,13 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
 
     Y_UNIT_TEST(CompactBorrowed) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -141,9 +148,6 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
 
         auto shards1 = GetTableShards(server, sender, "/Root/table-1");
         UNIT_ASSERT_VALUES_EQUAL(shards1.size(), 1u);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         auto senderSplit = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, senderSplit, "/Root/table-1", shards1.at(0), 3);
@@ -201,9 +205,13 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
 
     Y_UNIT_TEST(CompactBorrowedTxStatus) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -232,9 +240,6 @@ Y_UNIT_TEST_SUITE(DataShardBorrowedCompaction) {
             TChange{ .Offset = 2, .WriteTxId = 123, .Key = 3, .Value = 300 },
             TChange{ .Offset = 3, .WriteTxId = 123, .Key = 4, .Value = 400 },
         });
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         // Redundant split, so we get an sst with uncommitted changes
         auto senderSplit = runtime.AllocateEdgeActor();

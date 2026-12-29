@@ -536,6 +536,14 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetAppConfig(app);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -562,8 +570,6 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             TChange{ .Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 11 },
             TChange{ .Offset = 1, .WriteTxId = 0, .Key = 5, .Value = 55 },
         });
-
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         auto senderSplit = runtime.AllocateEdgeActor();
         ui64 txId = AsyncSplitTable(server, senderSplit, "/Root/table-1", srcShard, 5);
@@ -641,6 +647,14 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             .SetUseRealThreads(false);
         serverSettings.FeatureFlags.SetEnableDataShardLocksTransferOnSplit(true);
         serverSettings.FeatureFlags.SetEnableDataShardUncommittedWriteSeqNum(true);
+        // The part-count gate reads the schemeshard's resolved snapshot,
+        // which is baked at boot: set the control before the server starts,
+        // not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -693,9 +707,6 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             TChange{ .Offset = 2, .WriteTxId = 123, .Key = 5, .Value = 33 },
             TChange{ .Offset = 3, .WriteTxId = 123, .Key = 5, .Value = 44 },
         });
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         auto snapshotObserver = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshot>([&](auto& ev) {
             auto& snapshot = ev->Get()->Record;

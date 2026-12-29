@@ -134,6 +134,8 @@ struct TEvPipeCache {
 struct TPipePerNodeCacheConfig : public TAtomicRefCount<TPipePerNodeCacheConfig>{
     ui64 TabletCacheLimit = 500000;
     TDuration PipeRefreshTime = TDuration::Zero();
+    TDuration PipeIdleTimeout = TDuration::Zero();
+    ui32 MaxActiveClients = 1;
     NTabletPipe::TClientConfig PipeConfig = DefaultPipeConfig();
     ::NMonitoring::TDynamicCounterPtr Counters;
 

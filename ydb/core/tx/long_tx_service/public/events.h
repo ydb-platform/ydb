@@ -210,10 +210,6 @@ namespace NLongTxService {
             TString DatabaseName;
             TVector<NKikimr::TTableId> TableIds;
             TString SessionId;
-            // Resolve a missing database from the domain, or from the table's
-            // domain if the caller has not resolved the table already.
-            TPathId DatabaseDomainHint;
-            TTableId DatabaseTableHint;
             // Register this exact version within the local promotion window; locking must be enabled.
             // Readers must still check that its history exists.
             TMaybe<TRowVersion> Snapshot;

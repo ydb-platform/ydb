@@ -8,7 +8,6 @@
 
 #include <ydb/library/actors/core/actor.h>
 
-#include <optional>
 
 namespace NKikimr {
 namespace NKqp {
@@ -62,8 +61,7 @@ struct TEvKqpSnapshot {
     };
 };
 
-NActors::IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout,
-    std::optional<TTableId> databaseTable = std::nullopt);
+NActors::IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout);
 
 } // namespace NKqp
 } // namespace NKikimr

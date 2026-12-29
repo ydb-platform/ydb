@@ -102,6 +102,15 @@ bool HasWrites(const TKqpPhyTxHolder& tx) {
     return false;
 }
 
+bool HasHnswVectorSearch(const NKqpProto::TKqpPhyTx& tx, bool allowPrefix = true) {
+    return AnyOf(tx.GetStages(), [allowPrefix](const auto& stage) {
+        return AnyOf(stage.GetInputs(), [allowPrefix](const auto& input) {
+            return input.HasVectorSearch() && input.GetVectorSearch().HasHnswEfSearch()
+                && (allowPrefix || !input.GetVectorSearch().GetHasPrefix());
+        });
+    });
+}
+
 class TRequestFail : public yexception {
 public:
     Ydb::StatusIds::StatusCode Status;
@@ -1276,6 +1285,13 @@ public:
             co_return ReplyPrepareResult();
         }
 
+        if (QueryState->GetDatabase().empty() && AnyOf(
+                QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions(),
+                [](const auto& tx) { return HasHnswVectorSearch(tx); })) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Database is required for HNSW search");
+            co_return;
+        }
+
         if (!PrepareQueryContext()) {
             co_return;
         }
@@ -1312,9 +1328,9 @@ public:
             AcquirePersistentSnapshot();
             co_return;
         }
-        if (const auto* posting = FindHnswSnapshotTable()) {
+        if (NeedsHnswQuerySnapshot()) {
             QueryState->ResetSnapshotOnCleanup = true;
-            AcquireMvccSnapshot(TTableId(posting->GetOwnerId(), posting->GetTableId(), posting->GetVersion()));
+            AcquireMvccSnapshot();
             co_return;
         }
         if (QueryState->NeedSnapshot(*Config)) {
@@ -1365,13 +1381,13 @@ public:
         }
     }
 
-    const NKqpProto::TKqpPhyTableId* FindHnswSnapshotTable() const {
+    bool NeedsHnswQuerySnapshot() const {
         const auto& txCtx = *QueryState->TxCtx;
         const auto& transactions = QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions();
         if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
                 || transactions.size() < 2 || !AppData()->FeatureFlags.GetEnableHnswIndex() || txCtx.GetSnapshot().IsValid()
                 || QueryState->UserRequestContext->IsStreamingQuery) {
-            return nullptr;
+            return false;
         }
 
         // A snapshot selected by the vector reader is local to that physical
@@ -1379,13 +1395,8 @@ public:
         bool hasLaterTableRead = false;
         for (auto tx = transactions.rbegin(); tx != transactions.rend(); ++tx) {
             if (hasLaterTableRead) {
-                for (const auto& stage : tx->GetStages()) {
-                    for (const auto& input : stage.GetInputs()) {
-                        if (input.HasVectorSearch() && input.GetVectorSearch().HasHnswEfSearch()
-                                && !input.GetVectorSearch().GetHasPrefix()) {
-                            return &input.GetVectorSearch().GetPostingTable();
-                        }
-                    }
+                if (HasHnswVectorSearch(*tx, /* allowPrefix */ false)) {
+                    return true;
                 }
             } else {
                 hasLaterTableRead = AnyOf(tx->GetTables(), [](const auto& table) {
@@ -1393,10 +1404,10 @@ public:
                 });
             }
         }
-        return nullptr;
+        return false;
     }
 
-    void AcquireMvccSnapshot(std::optional<TTableId> databaseTable = std::nullopt) {
+    void AcquireMvccSnapshot() {
         QueryState->AcquireSnapshotSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::SessionAcquireSnapshot,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Acquire snapshot",
@@ -1410,7 +1421,7 @@ public:
             {"traceId", TraceId()});
         auto timeout = QueryState->QueryDeadlines.TimeoutAt - TAppData::TimeProvider->Now();
 
-        auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout, databaseTable);
+        auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout);
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
         auto ev = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));

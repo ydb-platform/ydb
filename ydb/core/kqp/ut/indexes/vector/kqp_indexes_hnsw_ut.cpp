@@ -208,6 +208,20 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_GT(selectedCaches.size(), reads);
     }
 
+    void CheckHnswSearchRequiresDatabase(NActors::TTestActorRuntime& runtime, TActorId sender,
+            THolder<TEvKqp::TEvQueryRequest> request) {
+        bool acquiredSnapshot = false;
+        const auto snapshots = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto&) {
+            acquiredSnapshot = true;
+        });
+        runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST, record.GetResponse().DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(record.GetResponse().DebugString(), "Database is required for HNSW search");
+        UNIT_ASSERT(!acquiredSnapshot);
+    }
+
     Y_UNIT_TEST_TWIN(HnswRemotePlacementUsesSnapshot, ExhaustMemory) {
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false).SetNodeCount(2);
         auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
@@ -270,6 +284,11 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         }, TDuration::Seconds(30));
 
         std::optional<TRowVersion> remoteSnapshot;
+        bool requestedSnapshot = false;
+        const auto snapshots = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DatabaseName, "/Root");
+            requestedSnapshot = true;
+        });
         const auto tasks = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
             for (const auto& task : ev->Get()->Record.GetTasks()) {
                 for (const auto& input : task.GetInputs()) {
@@ -293,6 +312,10 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             query.SetDatabase(database);
             query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL);
             query.MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            if (database.empty()) {
+                CheckHnswSearchRequiresDatabase(runtime, sender, std::move(request));
+                continue;
+            }
             runtime.Send(MakeKqpProxyID(node), sender, request.Release());
             const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
             const auto& record = response->Get()->Record;
@@ -300,6 +323,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetResponse().YdbResultsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(NYdb::TResultSet(record.GetResponse().GetYdbResults(0))), "[[1u]]");
             UNIT_ASSERT(remoteSnapshot);
+            UNIT_ASSERT(requestedSnapshot);
         }
     }
 
@@ -353,6 +377,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         const auto observeSnapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
             if (ev->Get()->Snapshot) {
                 UNIT_ASSERT(expectFollower);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DatabaseName, "/Root");
                 registeredStaleSnapshot = true;
             }
         });
@@ -467,6 +492,59 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         };
         writeVector(1);
 
+        const auto sender = runtime.AllocateEdgeActor();
+        if (database.empty()) {
+            auto request = MakeSQLRequest(HnswDependentSearchQuery);
+            request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            CheckHnswSearchRequiresDatabase(runtime, sender, std::move(request));
+
+            const auto proxy = MakeKqpProxyID(runtime.GetNodeId());
+            runtime.Send(proxy, sender, new TEvKqp::TEvCreateSessionRequest());
+            const auto createdSession = runtime.GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(createdSession->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
+            const auto& sessionId = createdSession->Get()->Record.GetResponse().GetSessionId();
+
+            auto prepare = MakeSQLRequest(HnswDependentSearchQuery);
+            auto& prepareQuery = *prepare->Record.MutableRequest();
+            prepareQuery.SetSessionId(sessionId);
+            prepareQuery.SetAction(NKikimrKqp::QUERY_ACTION_PREPARE);
+            prepareQuery.ClearTxControl();
+            runtime.Send(proxy, sender, prepare.Release());
+            const auto prepared = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& compiled = prepared->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(compiled.GetYdbStatus(), Ydb::StatusIds::SUCCESS, compiled.GetResponse().DebugString());
+            UNIT_ASSERT(compiled.GetResponse().GetPreparedQuery());
+
+            auto execute = MakeSQLRequest("");
+            auto& executeQuery = *execute->Record.MutableRequest();
+            executeQuery.SetSessionId(sessionId);
+            executeQuery.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE_PREPARED);
+            executeQuery.SetType(NKikimrKqp::QUERY_TYPE_PREPARED_DML);
+            executeQuery.SetPreparedQuery(compiled.GetResponse().GetPreparedQuery());
+            executeQuery.MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            CheckHnswSearchRequiresDatabase(runtime, sender, std::move(execute));
+
+            runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = true;
+            auto regular = MakeSQLRequest("SELECT id FROM `/Root/Vectors` WHERE id = 1u;");
+            auto& regularQuery = *regular->Record.MutableRequest();
+            regularQuery.SetSessionId(sessionId);
+            regularQuery.MutableTxControl()->mutable_begin_tx()->mutable_snapshot_read_only();
+            regularQuery.MutableTxControl()->set_commit_tx(false);
+            bool requestedLegacySnapshot = false;
+            const auto legacySnapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+                UNIT_ASSERT(ev->Get()->DatabaseName.empty());
+                requestedLegacySnapshot = true;
+            });
+            runtime.Send(proxy, sender, regular.Release());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result.GetResponse().DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().YdbResultsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(TResultSet(result.GetResponse().GetYdbResults(0))), "[[1u]]");
+            UNIT_ASSERT(requestedLegacySnapshot);
+            return;
+        }
+
         THashSet<TActorId> postingReaders;
         std::optional<TRowVersion> postingSnapshot;
         const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
@@ -490,7 +568,6 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             }
             return false;
         });
-        const auto sender = runtime.AllocateEdgeActor();
         NActors::TBlockEvents<TEvKqp::TEvQueryResponse> queryResult(runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == sender;
         });

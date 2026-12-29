@@ -1027,7 +1027,7 @@ private:
             if (!AnyOf(TableIdsForSnapshot, [&](const auto& id) { return id.HasSamePath(postingTable); })) {
                 TableIdsForSnapshot.push_back(postingTable);
             }
-            AcquireSnapshot(postingTable);
+            AcquireSnapshot();
             return;
         }
 
@@ -1040,7 +1040,7 @@ private:
     }
 
 private:
-    void AcquireSnapshot(const TTableId& databaseTableHint = {}) {
+    void AcquireSnapshot() {
         ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
             ExecuterSpan.GetTraceId(), {
                 .Name = "Acquire snapshot",
@@ -1051,7 +1051,6 @@ private:
             });
         auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
             Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId);
-        request->DatabaseTableHint = databaseTableHint;
         Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), request.Release(), 0, 0, ExecuterStateSpan.GetTraceId());
 
         YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",

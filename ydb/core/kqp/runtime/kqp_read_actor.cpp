@@ -896,16 +896,6 @@ public:
                 UseLeaderSnapshot();
             }
             if (!Snapshot.IsValid()) {
-                if (!Settings->GetDatabase()) {
-                    // Legacy requests can omit the database even for tables in a subdomain.
-                    const auto& domain = request->ResultSet.front().DomainInfo;
-                    if (!domain) {
-                        RuntimeError("Cannot determine the database for the HNSW posting read",
-                            NDqProto::StatusIds::SCHEME_ERROR);
-                        return;
-                    }
-                    SnapshotDomainHint = domain->DomainKey;
-                }
                 AcquireReadSnapshot();
             }
         }
@@ -956,7 +946,6 @@ public:
         WaitingForSnapshot = true;
         auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
             Settings->GetDatabase(), TVector<TTableId>{TableId});
-        request->DatabaseDomainHint = SnapshotDomainHint;
         if (UseSharedHnswFollowerSnapshot) {
             // Leave time for the repeatable read edge to reach the replicas.
             const auto staleStep = (AppData()->TimeProvider->Now() - HnswFollowerSnapshotLag).MilliSeconds();
@@ -985,7 +974,6 @@ public:
         Snapshot = IKqpGateway::TKqpSnapshot(result.Snapshot.Step, result.Snapshot.TxId);
         SnapshotHandle = std::move(result.SnapshotHandle);
         WaitingForSnapshot = false;
-        SnapshotDomainHint = {};
         StartShards();
     }
 
@@ -2056,7 +2044,6 @@ private:
     IKqpGateway::TKqpSnapshot Snapshot;
     TSnapshotHandle SnapshotHandle;
     bool WaitingForSnapshot = false;
-    TPathId SnapshotDomainHint;
 
     ui32 MaxInFlight = 1024;
     TString LogPrefix;

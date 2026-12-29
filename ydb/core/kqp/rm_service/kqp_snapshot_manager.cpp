@@ -23,9 +23,8 @@ namespace {
 
 class TSnapshotManagerActor: public TActorBootstrapped<TSnapshotManagerActor> {
 public:
-    TSnapshotManagerActor(const TString& database, TDuration queryTimeout, std::optional<TTableId> databaseTable)
+    TSnapshotManagerActor(const TString& database, TDuration queryTimeout)
         : Database(database)
-        , DatabaseTable(databaseTable)
         , RequestTimeout(queryTimeout)
         , SnapshotTimeout(MultiplyWithSaturation(RequestTimeout, SnapshotToRequestTimeoutRatio))
         , RefreshInterval(Min(MultiplyWithSaturation(RequestTimeout, RefreshToRequestTimeoutRatio), MaxRefreshDuration))
@@ -63,12 +62,11 @@ private:
 
         if (MvccSnapshot) {
             YDB_LOG_ENSURE(ev->Get()->Tables.empty());
-            auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-                Database, ev->Get()->TableIds, std::move(Orbit), std::move(ev->Get()->SessionId));
-            if (DatabaseTable) {
-                request->DatabaseTableHint = *DatabaseTable;
-            }
-            Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), request.Release(), 0, 0, std::move(ev->TraceId));
+            auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
+            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                Database, std::move(ev->Get()->TableIds), std::move(Orbit), std::move(ev->Get()->SessionId)),
+                0, 0, std::move(ev->TraceId));
+
             Become(&TThis::StateAwaitAcquireResult);
         } else {
             YDB_LOG_ENSURE(ev->Get()->TableIds.empty());
@@ -136,11 +134,7 @@ private:
             YDB_LOG_ERROR("KqpSnapshotManager: CreateSnapshot got unexpected",
                 {"status", msg->Status},
                 {"issues", issues});
-            auto status = NKikimrIssues::TStatusIds::ERROR;
-            if (Database.empty() && DatabaseTable && msg->Status == Ydb::StatusIds::SCHEME_ERROR) {
-                status = NKikimrIssues::TStatusIds::SCHEME_ERROR;
-            }
-            ReplyErrorAndDie(status, std::move(issues));
+            ReplyErrorAndDie(NKikimrIssues::TStatusIds::ERROR, std::move(issues));
         }
     }
 
@@ -318,7 +312,6 @@ private:
 
 private:
     const TString Database;
-    const std::optional<TTableId> DatabaseTable;
     TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> Tables;
     TActorId ClientActorId;
     IKqpGateway::TKqpSnapshot Snapshot;
@@ -339,8 +332,8 @@ private:
 
 } // anonymous namespace
 
-IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout, std::optional<TTableId> databaseTable) {
-    return new TSnapshotManagerActor(database, queryTimeout, databaseTable);
+IActor* CreateKqpSnapshotManager(const TString& database, TDuration queryTimeout) {
+    return new TSnapshotManagerActor(database, queryTimeout);
 }
 
 } // namespace NKqp

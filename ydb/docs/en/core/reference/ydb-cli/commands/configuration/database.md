@@ -1,38 +1,83 @@
 # Database configuration
 
-Administrators can use `admin database config` to override cluster settings for a single database. For example, they can shorten the query compilation timeout for one database without affecting the others. These overrides are stored in a separate YAML document, `DatabaseConfig`. You can save and restore this document without changing the cluster configuration.
+Databases in the same cluster may need different settings. For example, a database that runs complex analytical queries may need a longer query compilation timeout.
 
-{% note info "Before changing the configuration" %}
+A cluster administrator can use [selectors](../../../../devops/configuration-management/configuration-v2/dynamic-config-selectors.md#selectors-example) in the cluster configuration (`MainConfig`) to specify settings for one database. In this case, the rules for that database are stored alongside the cluster-wide settings.
 
-The [`fetch`](#fetch) command returns the stored `DatabaseConfig` without settings inherited from the cluster. The [`replace`](#replace) command replaces the entire document, even when you change only one setting. If a dedicated command is available for that setting, use it instead.
+To back up and restore settings for one database independently of the cluster configuration, you can store them in a separate YAML document, `DatabaseConfig`. Use `admin database config` to [fetch](#fetch) or [replace](#replace) this document.
 
-{% endnote %}
+## Settings available through admin database config {#settings}
+
+Examples of settings you can specify in `DatabaseConfig` include query execution service settings (`table_service_config`) and [feature flags](../../../configuration/feature_flags.md) (`feature_flags`).
+
+The following settings are stored separately. Replacing `DatabaseConfig` does not change them:
+
+Setting | How to change it
+--- | ---
+Data size quotas | The `AlterDatabase` method of the [CMS](../../../../concepts/glossary.md#cms) API or [`admin database quotas set`](../admin-database.md#quotas-set)
+Number of storage groups | The `AlterDatabase` method of the CMS API or [`admin database storage-units add`](../admin-database.md#storage-units-add) and [`admin database storage-units remove`](../admin-database.md#storage-units-remove)
+Limits on the number of schema objects, tablets, and child objects in a directory | The [`ALTER DATABASE ... SET`](../../../../yql/reference/syntax/alter_database/settings.md) YQL statement
+Database owner | The [`ALTER DATABASE ... OWNER TO`](../../../../yql/reference/syntax/alter_database/owner.md) YQL statement
+
+## Permissions {#access}
+
+Cluster administrators can read the `DatabaseConfig` of any database. When `enable_database_admin` is enabled, the database owner has database administrator privileges and can read the configuration of that database. If a group owns the database, its members have these privileges.
+
+Both cluster and database administrators need the `database_yaml_config_allowed` flag to replace `DatabaseConfig`. Both flags are disabled by default. [Check feature availability](../../../configuration/feature_flags.md#check-availability).
 
 ## How a database inherits cluster settings {#inheritance}
 
-Each node applies the cluster configuration (`MainConfig`) first, then the database configuration (`DatabaseConfig`). The cluster configuration can include [rules for specific nodes](../../../../devops/configuration-management/configuration-v2/dynamic-config-selectors.md#selectors-example), for example, based on the hostname. As a result, nodes serving the same database can have different effective settings.
-
-Suppose the cluster’s `table_service_config` section sets a query compilation timeout of 60 seconds and a cache size of 5,000 queries. To shorten only the timeout to 30 seconds, specify `compile_timeout_ms` in milliseconds and add the [`!inherit`](../../../../devops/configuration-management/configuration-v2/dynamic-config-selectors.md#inherit) tag to the section as shown in this `DatabaseConfig` excerpt:
+Suppose the cluster administrator sets a query compilation timeout of 60 seconds and a cache size of 5,000 queries in `MainConfig`. The following excerpt shows these settings:
 
 ```yaml
 config:
-  table_service_config: !inherit
-    compile_timeout_ms: 30000
+  table_service_config:
+    compile_timeout_ms: 60000
+    compile_query_cache_size: 5000
 ```
 
-With `!inherit`, the database inherits the other fields in the section. If the cluster administrator increases the cache size to 10,000 queries, the node’s effective configuration reflects the new cache size while the timeout remains 30 seconds.
+The database administrator increases the timeout to 90 seconds for `/Root/analytics` and uses the [`!inherit`](../../../../devops/configuration-management/configuration-v2/dynamic-config-selectors.md#inherit) tag to keep the other settings in the section. After the administrator saves the configuration for the first time, [`fetch`](#fetch) returns the following document:
 
-Without `!inherit`, the `table_service_config` section in `DatabaseConfig` replaces the entire section from the cluster configuration. The database inherits neither the current cache size nor subsequent changes to it.
+```yaml
+metadata:
+  kind: DatabaseConfig
+  database: /Root/analytics
+  version: 1
+config:
+  table_service_config: !inherit
+    compile_timeout_ms: 90000
+```
 
-## Permissions and connection settings {#access}
+Setting | In `MainConfig` | In `DatabaseConfig` | Result for `/Root/analytics`
+--- | --- | --- | ---
+Query compilation timeout | 60 s | 90 s | 90 s
+Query cache size | 5,000 | Not set | 5,000
 
-Cluster administrators can read the `DatabaseConfig` of any database. If `enable_database_admin` is enabled, the database owner or members of the group that owns the database can also read their database’s configuration. In both cases, replacing `DatabaseConfig` also requires the `database_yaml_config_allowed` flag. [Check feature availability](../../../configuration/feature_flags.md#check-availability).
+If the cluster administrator increases the cache size in `MainConfig` to 10,000 queries, the database inherits the new value. The timeout remains 90 seconds.
+
+{% note warning %}
+
+Without `!inherit`, the `table_service_config` section in `DatabaseConfig` replaces the entire section from `MainConfig`. The database inherits neither the current cache size nor subsequent changes to it in the cluster configuration.
+
+{% endnote %}
+
+Each node applies the cluster settings first, then the database settings. If `MainConfig` includes rules for specific nodes, for example, based on the hostname, nodes serving the same database can have different effective settings.
+
+## Connection settings {#connection}
 
 Specify the [connection parameters](../../connect.md): the endpoint and database path (`-e` and `-d`) or a [profile](../../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
 
 ## Fetch the configuration {#fetch}
 
-When you connect to an individual database, `fetch` (aliases: `get`, `dump`) prints the stored `DatabaseConfig` without inherited settings and preserves `metadata.version`. In the [timeout example](#inheritance), the output shows the timeout but not the cache size. If the database has no separate configuration, the command fails even if `MainConfig` contains rules for that database.
+When you connect to an individual database, `fetch` (aliases: `get`, `dump`) prints the stored `DatabaseConfig` without inherited settings and preserves `metadata.version`. In the [timeout example](#inheritance), the output shows the timeout but not the cache size.
+
+If the database has no separate `DatabaseConfig` yet, the command exits with a nonzero status and prints the following message:
+
+```text
+No config returned.
+```
+
+Selectors in `MainConfig` can still specify settings for that database.
 
 When you connect to the domain root, the command may print a `DatabaseConfig` for one of the databases alongside `MainConfig`. To fetch only the cluster configuration, use [`admin cluster config fetch`](cluster/fetch.md).
 

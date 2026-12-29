@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 
 namespace NKikimr::NDataShard {

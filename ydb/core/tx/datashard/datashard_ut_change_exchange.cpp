@@ -8783,6 +8783,198 @@ Y_UNIT_TEST_SUITE(Cdc) {
         AssertFamily(familyTable, "archive", "lz4", "regular");
     }
 
+    class TIdleSendersEnv: public TTestPqEnv {
+    public:
+        static constexpr TDuration IdleTimeout = TDuration::Seconds(30);
+
+        explicit TIdleSendersEnv(
+                const TCdcStream& stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson),
+                TDuration idleTimeout = IdleTimeout)
+            : TTestPqEnv(SimpleTable(), stream, false)
+            , Runtime(*GetServer()->GetRuntime())
+        {
+            Runtime.GetAppData().DataShardConfig.SetCdcSenderIdleTimeoutSeconds(idleTimeout.Seconds());
+            RebootTablet(Runtime, GetTableShards(GetServer(), GetEdgeActor(), "/Root/Table").at(0), GetEdgeActor());
+
+            ReadyObserver = Runtime.AddObserver<NChangeExchange::TEvChangeExchangePrivate::TEvReady>([this](auto& ev) {
+                if (!ev->HasEvent()) {
+                    return;
+                }
+                MainSender = ev->GetRecipientRewrite();
+                PartitionId = ev->Get()->PartitionId;
+                if (Find(PartitionSenders, ev->Sender) == PartitionSenders.end()) {
+                    PartitionSenders.push_back(ev->Sender);
+                }
+            });
+            ReleaseObserver = Runtime.AddObserver<TEvents::TEvPoison>([this](auto& ev) {
+                if (Find(PartitionSenders, ev->GetRecipientRewrite()) != PartitionSenders.end()) {
+                    ReleasedSenders.insert(ev->GetRecipientRewrite());
+                }
+            });
+        }
+
+        void Upsert(ui32 key) {
+            ExecSQL(GetServer(), GetEdgeActor(), Sprintf(R"(
+                UPSERT INTO `/Root/Table` (key, value) VALUES (%u, %u);
+            )", key, key * 10));
+        }
+
+        void WaitForRecords(ui32 count) {
+            TVector<TString> expected;
+            for (ui32 key = 1; key <= count; ++key) {
+                expected.push_back(Sprintf(R"({"update":{"value":%u},"key":[%u]})", key * 10, key));
+            }
+            WaitForContent(GetServer(), GetEdgeActor(), "/Root/Table/Stream", expected);
+        }
+
+        void WaitForRelease(size_t count = 1) {
+            Runtime.WaitFor("release of idle partition senders", [&] {
+                return ReleasedSenders.size() >= count;
+            }, IdleTimeout * 10);
+        }
+
+        TTestActorRuntime& Runtime;
+        TActorId MainSender;
+        ui64 PartitionId = 0;
+        TVector<TActorId> PartitionSenders;
+        THashSet<TActorId> ReleasedSenders;
+
+    private:
+        TTestActorRuntime::TEventObserverHolder ReadyObserver;
+        TTestActorRuntime::TEventObserverHolder ReleaseObserver;
+    };
+
+    Y_UNIT_TEST(ShouldRecreatePartitionSenderWhenWriteFollowsIdleTimeout) {
+        // given
+        TIdleSendersEnv env;
+        env.Upsert(1);
+        env.WaitForRecords(1);
+        env.WaitForRelease();
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 1);
+
+        // when
+        env.Upsert(2);
+
+        // then
+        env.WaitForRecords(2);
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldKeepPartitionSenderWhenWriteIsNotAcknowledged) {
+        // given
+        TIdleSendersEnv env;
+        env.Upsert(1);
+        env.WaitForRecords(1);
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteResponse> responses(env.Runtime);
+        env.Upsert(2);
+        env.Runtime.WaitFor("unacknowledged write", [&] { return !responses.empty(); });
+
+        // when
+        env.Runtime.SimulateSleep(env.IdleTimeout * 3);
+
+        // then
+        UNIT_ASSERT(env.ReleasedSenders.empty());
+        responses.Stop().Unblock();
+        env.WaitForRecords(2);
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 1);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldKeepIdlePartitionSenderWhenReleaseIsDisabled, ResolvedTimestamps) {
+        // given
+        const auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+        TIdleSendersEnv env(
+            ResolvedTimestamps ? WithResolvedTimestamps(TDuration::Hours(1), stream) : stream,
+            ResolvedTimestamps ? TIdleSendersEnv::IdleTimeout : TDuration::Zero());
+        env.Upsert(1);
+        env.Runtime.WaitFor("partition sender", [&] { return !env.PartitionSenders.empty(); });
+
+        // when
+        env.Runtime.SimulateSleep(env.IdleTimeout * 3);
+
+        // then
+        UNIT_ASSERT(env.ReleasedSenders.empty());
+    }
+
+    Y_UNIT_TEST(ShouldKeepNewPartitionSenderWhenReleasedOneReportsGone) {
+        // given
+        TIdleSendersEnv env;
+        env.Upsert(1);
+        env.WaitForRecords(1);
+        env.WaitForRelease();
+        env.Upsert(2);
+        env.WaitForRecords(2);
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 2);
+
+        // when
+        env.Runtime.Send(new IEventHandle(env.MainSender, env.PartitionSenders.front(),
+            new NChangeExchange::TEvChangeExchangePrivate::TEvGone(env.PartitionId)), 0, true);
+
+        // then
+        env.Upsert(3);
+        env.WaitForRecords(3);
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangesWhenTopicPartitionSplitsAfterSenderRelease) {
+        // given
+        TIdleSendersEnv env(WithTopicAutoPartitioning(true, Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        env.Upsert(1);
+        env.WaitForRecords(1);
+        env.WaitForRelease();
+        const ui64 parentPartitionId = env.PartitionId;
+        const ui64 txId = 100;
+        AsyncSend(env.Runtime, 72057594046644480ull, InternalTransaction(AlterPQGroupRequest(txId, "/Root/Table/Stream", R"(
+            Name: "streamImpl"
+            Split {
+                Partition: 0
+                SplitBoundary: 'a'
+            }
+        )")));
+        TestModificationResults(env.Runtime, txId, {NKikimrScheme::StatusAccepted});
+        WaitTxNotification(env.GetServer(), env.GetEdgeActor(), txId);
+
+        // when
+        env.Upsert(2);
+
+        // then
+        env.WaitForRecords(2);
+        UNIT_ASSERT_VALUES_UNEQUAL(env.PartitionId, parentPartitionId);
+    }
+
+    Y_UNIT_TEST(ShouldRemoveBroadcastOnceWhenSendersAreRecreated) {
+        using TExchange = NChangeExchange::TEvChangeExchange;
+
+        // given
+        auto stream = Updates(NKikimrSchemeOp::ECdcStreamFormatJson);
+        stream.TopicPartitions = 2;
+        TIdleSendersEnv env(stream);
+        auto& runtime = env.Runtime;
+        const auto edge = env.GetEdgeActor();
+        const auto streamId = Ls(runtime, edge, "/Root/Table/Stream")->ResultSet.at(0).TableId.PathId;
+        const auto shard = GetTableShards(env.GetServer(), edge, "/Root/Table").at(0);
+        const auto sender = runtime.Register(CreateCdcStreamChangeSender({ shard, 1, edge }, streamId, {}));
+        auto broadcast = [&](ui64 order) {
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvEnqueueRecords>(
+                TVector<TExchange::TEvEnqueueRecords::TRecordInfo>{ { order, streamId, 0 } })), 0, true);
+            UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5)));
+            auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).Build();
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvRecords>(
+                TVector<NChangeExchange::IChangeRecord::TPtr>{ record })), 0, true);
+            auto removed = runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(5));
+            UNIT_ASSERT(removed);
+            UNIT_ASSERT_VALUES_EQUAL(removed->Get()->Records, (TVector<ui64>{ order }));
+        };
+        broadcast(1);
+        env.WaitForRelease(2);
+
+        // when
+        broadcast(2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(env.PartitionSenders.size(), 4);
+        UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRemoveRecords>(edge, TDuration::Seconds(1)));
+    }
+
 } // Cdc
 
 } // NKikimr

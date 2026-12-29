@@ -17,6 +17,7 @@ struct TEvChangeExchangePrivate {
     enum EEv {
         EvReady = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
         EvGone,
+        EvReleaseIdleSenders,
         EvEnd,
     };
 
@@ -53,6 +54,9 @@ struct TEvChangeExchangePrivate {
                 << " HardError: " << HardError
             << " }";
         }
+    };
+
+    struct TEvReleaseIdleSenders: public TEventLocal<TEvReleaseIdleSenders, EvReleaseIdleSenders> {
     };
 
 }; // TEvChangeExchangePrivate
@@ -101,6 +105,7 @@ class TChangeSender {
     struct TSender {
         TActorId ActorId;
         bool Ready = false;
+        bool RecentlyUsed = false;
         TVector<TIncompleteRecord> Pending;
         TVector<IChangeRecord::TPtr> Prepared;
         TVector<ui64> Broadcasting;
@@ -118,6 +123,7 @@ class TChangeSender {
     void RegisterSender(ui64 partitionId);
     void CreateMissingSenders(const TVector<ui64>& partitionIds);
     void RecreateSenders(const TVector<ui64>& partitionIds);
+    void ScheduleReleaseIdleSenders();
 
     static ui64 GetRecordMemUsage(ui64 bodySize);
     void RequestRecords();
@@ -155,6 +161,10 @@ protected:
     void CreateSenders(const TVector<ui64>& partitionIds); // creates senders after partitioning changes
     void CreateSenders(); // creates senders after connection loss
     void KillSenders();
+
+    void SetIdleSenderTimeout(TDuration timeout);
+    void ReleaseIdleSenders();
+    bool IsRunningSender(ui64 partitionId, const TActorId& actorId) const;
 
     void EnqueueRecords(TVector<TEvChangeExchange::TEvEnqueueRecords::TRecordInfo>&& records);
     void ProcessRecords(TVector<IChangeRecord::TPtr>&& records);
@@ -206,6 +216,8 @@ private:
     THashMap<ui64, TSender> Senders; // ui64 is partition id
     ui64 ReadySenders = 0;
     ui64 UninitSenders = 0;
+    TDuration IdleSenderTimeout;
+    bool ReleaseIdleSendersScheduled = false;
     TSet<TEnqueuedRecord> Enqueued;
     TSet<TIncompleteRecord> PendingBody;
     TMap<ui64, IChangeRecord::TPtr> PendingSent; // ui64 is order

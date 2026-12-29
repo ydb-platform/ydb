@@ -44,4 +44,5 @@ message TDataShardConfig {
     optional uint32 KeyAccessSampleCollectionMaxIntervalSeconds = 28 [default = 60];
     optional uint32 KeyAccessSampleValidityIntervalSeconds = 29 [default = 30];
     optional TGeneratedColumnBuildConfig GeneratedColumnBuild = 34;
+    optional uint64 CdcSenderIdleTimeoutSeconds = 35 [default = 900];
 }

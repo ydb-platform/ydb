@@ -69,7 +69,7 @@ LWTRACE_USING(DQ_PQ_PROVIDER);
 }   // namespace
 
 struct TRowDispatcherReadActorMetrics {
-    explicit TRowDispatcherReadActorMetrics(const TTxId& txId, ui64 taskId, const ::NMonitoring::TDynamicCounterPtr& counters,
+    explicit TRowDispatcherReadActorMetrics(const TTxId& txId, ui64 taskId, ::NMonitoring::TDynamicCounterPtr counters,
         const NPq::NProto::TDqPqTopicSource& sourceParams, bool enableStreamingQueriesCounters, bool enableCountersPerTask = false)
         : TxId(std::visit(
               [](auto arg) {
@@ -77,18 +77,17 @@ struct TRowDispatcherReadActorMetrics {
               }, txId))
         , Counters(counters)
     {
-        if (Counters) {
-            SubGroup = Counters->GetSubgroup("source", "RdPqRead");
+        ::NMonitoring::TDynamicCounterPtr task;
+        if (counters) {
+            task = counters = counters->GetSubgroup("source", "RdPqRead");
         } else {
-            SubGroup = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+            task = MakeIntrusive<::NMonitoring::TDynamicCounters>();
         }
-
-        auto task = SubGroup;
-        if (enableStreamingQueriesCounters) {
+        if (enableStreamingQueriesCounters && counters) {
             for (const auto& sensor : sourceParams.GetTaskSensorLabel()) {
-                SubGroup = SubGroup->GetSubgroup(sensor.GetLabel(), sensor.GetValue());
+                counters = counters->GetSubgroup(sensor.GetLabel(), sensor.GetValue());
             }
-            Source = SubGroup->GetSubgroup("tx_id", TxId);
+            Source = counters->GetExpiringSubgroup("tx_id", TxId);
             if (enableCountersPerTask) {
                 task = Source->GetSubgroup("task_id", ToString(taskId));
             } else {
@@ -100,16 +99,8 @@ struct TRowDispatcherReadActorMetrics {
         ReInit = task->GetCounter("ReInit", true);
     }
 
-    ~TRowDispatcherReadActorMetrics() {
-        if (!Counters) {
-            return;
-        }
-        SubGroup->RemoveSubgroup("tx_id", TxId);
-    }
-
     TString TxId;
     ::NMonitoring::TDynamicCounterPtr Counters;
-    ::NMonitoring::TDynamicCounterPtr SubGroup;
     ::NMonitoring::TDynamicCounterPtr Source;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlyGetNextBatch;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlyAsyncInputData;

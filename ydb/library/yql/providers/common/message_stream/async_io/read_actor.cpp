@@ -142,19 +142,20 @@ class TMessageStreamReadActor: public TActor<TMessageStreamReadActor>, public ID
                   }, txId))
             , Counters(counters)
         {
+            ::NMonitoring::TDynamicCounterPtr subGroup;
             if (counters) {
-                SubGroup = Counters->GetSubgroup("source", settings.MetricsSource);
+                subGroup = Counters->GetSubgroup("source", settings.MetricsSource);
             } else {
-                SubGroup = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+                subGroup = MakeIntrusive<::NMonitoring::TDynamicCounters>();
             }
 
-            Source = SubGroup;
-            Task = SubGroup;
+            Source = subGroup;
+            Task = subGroup;
             if (enableStreamingQueriesCounters) {
                 for (const auto& [label, value] : settings.SensorLabels) {
-                    SubGroup = SubGroup->GetSubgroup(label, value);
+                    subGroup = subGroup->GetSubgroup(label, value);
                 }
-                Source = SubGroup->GetSubgroup("tx_id", TxId);
+                Source = subGroup->GetExpiringSubgroup("tx_id", TxId);
                 if (enableCountersPerTask) {
                     Task = Source->GetSubgroup("task_id", ToString(taskId));
                 } else {
@@ -170,15 +171,8 @@ class TMessageStreamReadActor: public TActor<TMessageStreamReadActor>, public ID
             WaitEventTimeMs = Source->GetHistogram("WaitEventTimeMs", NMonitoring::ExplicitHistogram({ 5, 20, 100, 500, 2000 }));
         }
 
-        ~TMetrics() {
-            if (SubGroup) {
-                SubGroup->RemoveSubgroup("tx_id", TxId);
-            }
-        }
-
         TString TxId;
         ::NMonitoring::TDynamicCounterPtr Counters;
-        ::NMonitoring::TDynamicCounterPtr SubGroup;
         ::NMonitoring::TDynamicCounterPtr Task;
         ::NMonitoring::TDynamicCounterPtr Source;
         ::NMonitoring::TDynamicCounters::TCounterPtr InFlyAsyncInputData;

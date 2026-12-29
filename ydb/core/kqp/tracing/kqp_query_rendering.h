@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ydb/core/protos/kqp.pb.h>
-#include <ydb/library/actors/wilson/wilson_span.h>
+#include <ydb/library/actors/wilson/wilson_event_budget.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <util/generic/maybe.h>
@@ -73,8 +73,7 @@ private:
     bool Retain(const NWilson::TSpan& span, bool last = false);
 
 private:
-    ui64 Count_ = 0;
-    ui64 Dropped_ = 0;
+    NWilson::TEventQuota Quota_;
 };
 
 class TCommitTracePhase {

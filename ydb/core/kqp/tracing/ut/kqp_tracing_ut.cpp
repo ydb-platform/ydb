@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/tracing/kqp_commit_wait.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
@@ -13,6 +14,7 @@
 #include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 #include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
 
+#include <map>
 #include <thread>
 #include <stdexcept>
 
@@ -23,6 +25,43 @@ using namespace NKqp::NTest;
 
 Y_UNIT_TEST_SUITE(TKqpTrace) {
     TFakeWilsonUploader* RegisterUploader(NActors::TTestActorRuntimeBase& runtime);
+
+    Y_UNIT_TEST(CommitWaitCountsOnlyOutstandingResultsAfterPlanning) {
+        using TWait = NKqp::TCommitResultWait;
+        using ERole = TWait::ERole;
+        for (const bool indexLast : {true, false}) {
+            TWait wait;
+            wait.Add(1, ERole::Primary);
+            wait.Add(2, ERole::SyncIndex);
+            wait.Planned(100);
+            wait.Result(indexLast ? 1 : 2, 140);
+            UNIT_ASSERT(!wait.Complete());
+            wait.Result(indexLast ? 2 : 1, 165);
+            UNIT_ASSERT(wait.Complete());
+            UNIT_ASSERT_VALUES_EQUAL(wait.SharedUs, 40);
+            UNIT_ASSERT_VALUES_EQUAL(wait.IndexOnlyUs, indexLast ? 25 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(wait.PrimaryOnlyUs, indexLast ? 0 : 25);
+            UNIT_ASSERT_VALUES_EQUAL(TString(wait.LastRole()), indexLast ? "sync_index" : "primary");
+        }
+        TWait early;
+        early.Add(1, ERole::Primary);
+        early.Add(2, ERole::SyncIndex);
+        early.Result(2, 10);
+        early.Planned(20);
+        early.Result(1, 30);
+        UNIT_ASSERT(early.Complete());
+        UNIT_ASSERT_VALUES_EQUAL(early.PrimaryOnlyUs, 10);
+        UNIT_ASSERT_VALUES_EQUAL(early.SharedUs, 0);
+
+        TWait unknown;
+        unknown.Add(1, ERole::Unknown);
+        unknown.Planned(50);
+        unknown.Result(1, 65);
+        UNIT_ASSERT_VALUES_EQUAL(unknown.UnknownUs, 15);
+        UNIT_ASSERT_VALUES_EQUAL(TString(unknown.LastRole()), "unknown");
+        unknown.Result(1, 66);
+        UNIT_ASSERT(!unknown.Complete());
+    }
 
     Y_UNIT_TEST(RegionsPreserveParentsAcrossRestarts) {
         NActors::TTestActorRuntimeBase runtime;
@@ -495,6 +534,67 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         }
     }
 
+    Y_UNIT_TEST(RankedTaskSummaryPreservesSeparateWaitsWithoutTaskSpans) {
+        NActors::TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        auto* uploader = RegisterUploader(runtime);
+        for (const auto& [inputUs, outputUs] : {
+                std::pair<ui64, ui64>{0, 0}, {18151, 0}, {0, 26720}, {(ui64{1} << 32) + 7, 11}, {13, (ui64{1} << 32) + 11}}) {
+            ClearUploader(*uploader);
+            NKqp::TExecutionTrace diagnostics(TComponentTracingLevels::TQueryProcessor::Detailed, true);
+            NKqpProto::TKqpPhyStage stage;
+            NWilson::TSpan span(TComponentTracingLevels::TQueryProcessor::Basic,
+                NWilson::TTraceId::NewTraceId(TComponentTracingLevels::TQueryProcessor::Detailed, 4095), "Execute plan", NWilson::EFlags::NONE, runtime.GetActorSystem(0));
+            diagnostics.StartStage(span, {0, 0}, stage, 1);
+
+            NYql::NDqProto::TEvComputeActorState state;
+            state.SetState(NYql::NDqProto::COMPUTE_STATE_FINISHED);
+            auto& task = *state.MutableStats()->AddTasks();
+            task.SetTaskId(31);
+            task.SetStageId(0);
+            // Leave zero counters absent, as in a report with no corresponding wait.
+            if (inputUs) {
+                task.SetWaitInputTimeUs(inputUs);
+            }
+            if (outputUs) {
+                task.SetWaitOutputTimeUs(outputUs);
+            }
+            NYql::NDqProto::TEvComputeActorState received;
+            UNIT_ASSERT(received.ParseFromString(state.SerializeAsString()));
+            diagnostics.OnTaskFinished({0, 0}, 1, received, 2);
+            NYql::NDqProto::TDqExecutionStats stats;
+            diagnostics.Finish(span, stats, Ydb::StatusIds::SUCCESS);
+            span.EndOk();
+            runtime.SimulateSleep(TDuration::MilliSeconds(1));
+
+            // Only the coordinator exports spans: no remote Task span is needed.
+            UNIT_ASSERT_VALUES_EQUAL(uploader->Spans.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(std::ranges::distance(StageSpans(*uploader)), 1);
+            const auto& summary = *StageSpans(*uploader).begin();
+            const auto* ranked = FindAttribute(summary, "ydb.ranked_tasks");
+            UNIT_ASSERT(ranked);
+            UNIT_ASSERT_VALUES_EQUAL(ranked->value().array_value().values_size(), 1);
+            std::map<TString, i64> waits;
+            for (const auto& attr : ranked->value().array_value().values(0).kvlist_value().values()) {
+                if (attr.key() == "ydb.wait_us" || attr.key() == "ydb.wait_input_us" || attr.key() == "ydb.wait_output_us") {
+                    UNIT_ASSERT(attr.value().has_int_value());
+                    UNIT_ASSERT(waits.emplace(attr.key(), attr.value().int_value()).second);
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(waits.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_input_us"), inputUs);
+            UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_output_us"), outputUs);
+            UNIT_ASSERT_VALUES_EQUAL(waits.at("ydb.wait_us"), inputUs + outputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_input_us")->value().int_value(), inputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_output_us")->value().int_value(), outputUs);
+            UNIT_ASSERT_VALUES_EQUAL(FindAttribute(summary, "ydb.wait_us")->value().int_value(), inputUs + outputUs);
+            NKqpProto::TKqpExecutionExtraStats extra;
+            UNIT_ASSERT(stats.GetExtra().UnpackTo(&extra));
+            UNIT_ASSERT_VALUES_EQUAL(extra.GetWaitTimeUs(), inputUs + outputUs);
+            UNIT_ASSERT(uploader->BuildTraceTrees());
+        }
+    }
+
     Y_UNIT_TEST(StageDiagnosticsPreserveAnomaliesAndTotals) {
         NActors::TTestActorRuntimeBase runtime;
         runtime.Initialize();
@@ -510,7 +610,8 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
             task.SetTaskId(id);
             task.SetStageId(0);
             task.SetCpuTimeUs(5);
-            task.SetWaitInputTimeUs(10);
+            task.SetWaitInputTimeUs(id);
+            task.SetWaitOutputTimeUs(id * 2);
             task.SetSpillingComputeWriteBytes(id == 2 ? 200 : 0);
             diagnostics.AddTask(0, 10, task, id * 100, id <= 5 ? 1 : 2,
                 id == 1 ? Ydb::StatusIds::ABORTED : Ydb::StatusIds::SUCCESS);
@@ -524,6 +625,10 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         UNIT_ASSERT_VALUES_EQUAL(std::ranges::distance(StageSpans(*uploader)), 1);
         const auto& event = *StageSpans(*uploader).begin();
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.reported_tasks")->value().int_value(), 10);
+        // All ten tasks contribute even though the ranked list retains only five.
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_input_us")->value().int_value(), 55);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_output_us")->value().int_value(), 110);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.wait_us")->value().int_value(), 165);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.failed_tasks")->value().int_value(), 1);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_min_us")->value().int_value(), 100);
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(event, "ydb.task_duration_avg_us")->value().int_value(), 550);
@@ -535,16 +640,24 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         bool hasFailed = false;
         bool hasSpill = false;
         for (const auto& task : tasks.values()) {
+            std::map<TString, i64> values;
             for (const auto& attr : task.kvlist_value().values()) {
                 hasFailed |= attr.key() == "ydb.failed" && attr.value().bool_value();
                 hasSpill |= attr.key() == "ydb.spilled_bytes" && attr.value().int_value() == 200;
+                if (attr.value().has_int_value()) {
+                    values.emplace(attr.key(), attr.value().int_value());
+                }
             }
+            const auto id = values.at("ydb.task_id");
+            UNIT_ASSERT_VALUES_EQUAL(values.at("ydb.wait_input_us"), id);
+            UNIT_ASSERT_VALUES_EQUAL(values.at("ydb.wait_output_us"), id * 2);
+            UNIT_ASSERT_VALUES_EQUAL(values.at("ydb.wait_us"), id * 3);
         }
         UNIT_ASSERT(hasFailed && hasSpill);
         NKqpProto::TKqpExecutionExtraStats extra;
         UNIT_ASSERT(stats.GetExtra().UnpackTo(&extra));
         UNIT_ASSERT(!extra.GetTaskStatsIncomplete());
-        UNIT_ASSERT_VALUES_EQUAL(extra.GetWaitTimeUs(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(extra.GetWaitTimeUs(), 165);
         UNIT_ASSERT_VALUES_EQUAL(extra.GetSpilledBytes(), 200);
 
         NKqpProto::TKqpStatsQuery queryStats;
@@ -559,7 +672,7 @@ Y_UNIT_TEST_SUITE(TKqpTrace) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         const auto* result = FindSpan(*uploader, "Query");
         UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*result, "ydb.spilled_bytes")->value().int_value(), 200);
-        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*result, "ydb.wait_us")->value().int_value(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*result, "ydb.wait_us")->value().int_value(), 165);
     }
 
     Y_UNIT_TEST(BasicDiagnosticsKeepTotalsWithoutStageSpans) {

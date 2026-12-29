@@ -1190,29 +1190,6 @@ private:
         return InvalidTxId;
     }
 
-    TTxId GetActiveBackupTxId(const TExportInfo& exportInfo, ui32 itemIdx) {
-        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
-        const auto& item = exportInfo.Items.at(itemIdx);
-
-        Y_ABORT_UNLESS(item.State == EState::Transferring);
-
-        const auto itemPathId = ItemPathId(Self, exportInfo, itemIdx);
-        if (!itemPathId) {
-            return InvalidTxId;
-        }
-
-        if (!Self->PathsById.contains(itemPathId)) {
-            return InvalidTxId;
-        }
-
-        auto path = Self->PathsById.at(itemPathId);
-        if (path->PathState != NKikimrSchemeOp::EPathStateBackup) {
-            return InvalidTxId;
-        }
-
-        return path->LastTxId;
-    }
-
     void Cancel(TExportInfo& exportInfo, ui32 itemIdx, TStringBuf marker, NIceDb::TNiceDb& db) {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
@@ -1394,7 +1371,6 @@ private:
 
         case EState::Cancellation:
             exportInfo->State = EState::Cancelled;
-            // will be switched back to Cancellation if there is any active backup tx
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 auto& item = exportInfo->Items.at(itemIdx);
 
@@ -1402,16 +1378,8 @@ private:
                     continue;
                 }
 
-                if (!CancelTransferring(*exportInfo, itemIdx)) {
-                    const TTxId txId = GetActiveBackupTxId(*exportInfo, itemIdx);
-
-                    if (txId == InvalidTxId) {
-                        item.State = EState::Cancelled;
-                    } else {
-                        item.WaitTxId = txId;
-                        CancelTransferring(*exportInfo, itemIdx);
-                    }
-
+                if (!CancelTransferring(*exportInfo, itemIdx) && !WaitForActiveBackup(*exportInfo, itemIdx)) {
+                    item.State = EState::Cancelled;
                     Self->PersistExportItemState(db, *exportInfo, itemIdx);
                 }
             }
@@ -1571,6 +1539,12 @@ private:
 
         if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
+            // A rejected replacement proposal does not complete the original backup.
+            if (exportInfo->IsCancelling() && itemIdx < exportInfo->Items.size()
+                && exportInfo->Items[itemIdx].SubState == ESubState::WaitingForBackup)
+            {
+                return;
+            }
             txId = InvalidTxId;
 
             const auto status = record.GetStatus();
@@ -1926,6 +1900,17 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         switch (exportInfo->State) {
+        case EState::Cancellation:
+            if (itemIdx < exportInfo->Items.size() && exportInfo->Items[itemIdx].SubState == ESubState::WaitingForBackup) {
+                auto& item = exportInfo->Items[itemIdx];
+                item.State = EState::Cancelled;
+                Self->PersistExportItemState(db, *exportInfo, itemIdx);
+                if (!AnyOf(exportInfo->Items, &TExportInfo::TItem::IsCancellationPending)) {
+                    EndExport(exportInfo, EState::Cancelled, db);
+                }
+            }
+            return;
+
         case EState::CreateExportDir: {
             exportInfo->WaitTxId = InvalidTxId;
 

@@ -4021,6 +4021,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            WaitingForBackup, // An older version lost the backup id. Wait without cancelling it.
         };
 
         TString SourcePathName;
@@ -4049,6 +4050,11 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
         }
 
         TString ToString(ui32 idx) const;
+
+        static bool IsCancellationPending(const TItem& item) {
+            return item.State == EState::Transferring
+                && (item.WaitTxId != InvalidTxId || item.SubState == ESubState::WaitingForBackup);
+        }
 
         static bool IsDone(const TItem& item);
         static bool IsDropped(const TItem& item);

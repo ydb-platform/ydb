@@ -3703,11 +3703,11 @@ Y_UNIT_TEST(FulltextRejectsAllowProbeArgument) {
     )sql");
     AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
 
-    for (const auto* value : {"false", "true"}) {
+    for (const auto* option : {"false AS AllowProbe", "true AS AllowProbe", "1ul AS ItemsLimit"}) {
         auto result = db.ExecuteQuery(Sprintf(R"sql(
             SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
-            WHERE FulltextMatch(Text, 'foo bar', 'and' AS DefaultOperator, %s AS AllowProbe);
-        )sql", value), NQuery::TTxControl::NoTx()).ExtractValueSync();
+            WHERE FulltextMatch(Text, '%%foo%%bar%%', 'Wildcard' AS Mode, %s);
+        )sql", option), NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Unsupported index access");
     }

@@ -255,8 +255,13 @@ private:
         for (const auto& arg : NamedOptions->Children()) {
             const auto option = TExprBase(arg).Cast<TCoNameValueTuple>();
             const auto name = option.Name().StringValue();
-            if (name == TKqpReadTableFullTextIndexSettings::AllowProbeSettingName) {
-                // Internal optimizer marker, not a user-supplied option.
+            // Reject internal settings (ItemsLimit, SkipLimit, PrefixColumn, AllowProbe, etc.).
+            const bool supported = name == TKqpReadTableFullTextIndexSettings::ModeSettingName ||
+                name == TKqpReadTableFullTextIndexSettings::BFactorSettingName ||
+                name == TKqpReadTableFullTextIndexSettings::K1FactorSettingName ||
+                name == TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName ||
+                name == TKqpReadTableFullTextIndexSettings::MinimumShouldMatchSettingName;
+            if (!supported) {
                 return false;
             }
 

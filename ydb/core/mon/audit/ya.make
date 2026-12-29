@@ -16,7 +16,6 @@ PEERDIR(
     library/cpp/monlib/service
     library/cpp/protobuf/json
     ydb/library/actors/http
-    ydb/library/net
     ydb/core/audit
 )
 

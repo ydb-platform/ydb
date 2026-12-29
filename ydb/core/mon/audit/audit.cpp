@@ -7,7 +7,6 @@
 #include <ydb/core/util/address_classifier.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/actors/core/log.h>
-#include <ydb/library/net/source_address.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
@@ -16,6 +15,7 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/stream/str.h>
+#include <util/string/strip.h>
 
 namespace NMonitoring::NAudit {
 
@@ -116,7 +116,7 @@ TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
 }
 
 TString ExtractRemoteAddress(const IMonHttpRequest& request) {
-    TString remoteAddress = NKikimr::NNet::ExtractFirstForwardedForAddress(request.GetHeader(X_FORWARDED_FOR_HEADER));
+    TString remoteAddress(StripString(request.GetHeader(X_FORWARDED_FOR_HEADER).Before(',')));
     if (remoteAddress.empty()) {
         remoteAddress = NKikimr::NAddressClassifier::ExtractAddress(request.GetRemoteAddr());
     }

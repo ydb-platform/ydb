@@ -217,22 +217,12 @@ namespace NKikimr::NCertTestUtils {
 
 Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
-<<<<<<< HEAD
-=======
-    Y_UNIT_TEST(MonitoringPageIncludesRequestId) {
-        const TString requestId = "monitoring-request-id";
-        const TString infoHtml = TTicketParserWithCustomExpireTime::RenderTokenRecordInfoForMonitoring(requestId);
-        const TString valuesHtml = TTicketParserWithCustomExpireTime::RenderTokenRecordValuesForMonitoring(requestId);
-
-        UNIT_ASSERT_STRING_CONTAINS(infoHtml, "Request ID");
-        UNIT_ASSERT_STRING_CONTAINS(infoHtml, requestId);
-        UNIT_ASSERT_STRING_CONTAINS(valuesHtml, requestId);
-    }
-
     struct TClearCachedErrorsFixture {
         using TAccessService = NCloud::TEvAccessService;
         using TBlockedReplies = TBlockEvents<TAccessService::TEvAuthenticateResponse>;
         using TResult = TEvTicketParser::TEvAuthorizeTicketResult;
+
+        static constexpr char PEER_NAME[] = "192.168.0.101";
 
         std::vector<std::string> AuditLines;
         NKikimr::TAccessServiceMock Mock;
@@ -266,10 +256,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         }
 
         void SendAuthorize(const TString& token) {
-            Runtime.SendAsync(new IEventHandle(ParserId, Sender, new TEvAuthorizeTicket({
+            Runtime.SendAsync(new IEventHandle(ParserId, Sender, new TEvTicketParser::TEvAuthorizeTicket({
                 .Ticket = "Bearer " + token,
                 .Database = "/Root/test",
-                .TraceContext = {PEER_NAME, REQUEST_ID},
+                .PeerName = PEER_NAME,
             })));
         }
 
@@ -443,7 +433,6 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         }
     }
 
->>>>>>> 5262c2a7249 (add ticket parser clear cached errors button (#63841))
     Y_UNIT_TEST(LoginGood) {
         using namespace Tests;
         TPortManager tp;

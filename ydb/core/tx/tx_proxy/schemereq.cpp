@@ -1796,26 +1796,15 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
             }
         }
 
-        // A missing directory may have become a database since CREATE TABLE validation.
-        auto& target = navigate->ResultSet.front();
-        const auto& proposal = GetRequestProto();
-        if (proposal.HasExpectedDomainKey() &&
-            (!target.DomainInfo || target.DomainInfo->DomainKey != TPathId::FromProto(proposal.GetExpectedDomainKey()))) {
-            const auto issue = MakeIssue(NKikimrIssues::TIssuesIds::RESOLVE_LOOKUP_ERROR,
-                "Target database changed after column expression validation. Retry CreateTable.");
-            ReportStatus(TEvTxUserProxy::TResultStatus::ProxyShardNotAvailable, nullptr, &issue, ctx);
-            return Die(ctx);
-        }
-
-        SchemeshardIdToRequest = GetShardToRequest(target, ResolveForACL.front());
+        SchemeshardIdToRequest = GetShardToRequest(*navigate->ResultSet.begin(), *ResolveForACL.begin());
 
         YDB_LOG_DEBUG_CTX(ctx, "Handle TEvNavigateKeySetResult",
             {"selfId", ctx.SelfID},
             {"txId", TxId},
             {"shardToRequest", SchemeshardIdToRequest},
-            {"domainKey", target.DomainInfo->DomainKey},
-            {"domainInfoParams", target.DomainInfo->Params.ShortDebugString()},
-            {"redirectRequired", (target.RedirectRequired ? "true" : "false")});
+            {"domainKey", navigate->ResultSet.begin()->DomainInfo->DomainKey},
+            {"domainInfoParams", navigate->ResultSet.begin()->DomainInfo->Params.ShortDebugString()},
+            {"redirectRequired", (navigate->ResultSet.begin()->RedirectRequired ? "true" : "false")});
 
         // TSchemeTransactionalReq can't contain AlterLogin operations since it's used only for RenameTables requests
         if (GetRequestEv().HasModifyScheme()

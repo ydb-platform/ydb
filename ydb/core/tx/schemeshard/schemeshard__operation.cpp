@@ -1113,6 +1113,18 @@ TOperation::TSplitTransactionsResult TOperation::SplitIntoTransactions(const TTx
             return result;
         }
 
+        TPath path = TPath::Resolve(JoinPath(tx.GetWorkingDir(), targetName), context.SS);
+        if (tx.HasExpectedDomainKey()) {
+            // The working directory or a missing prefix may have changed since validation.
+            auto parent = path.Parent();
+            parent.RiseUntilExisted();
+            if (!parent.IsResolved() || parent.GetDomainKey() != TPathId::FromProto(tx.GetExpectedDomainKey())) {
+                result.Status = NKikimrScheme::StatusMultipleModifications;
+                result.Reason = "Target database changed after column expression validation. Retry CreateTable.";
+                return result;
+            }
+        }
+
         const TPath parentPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
         {
             TPath::TChecker checks = parentPath.Check();
@@ -1131,7 +1143,6 @@ TOperation::TSplitTransactionsResult TOperation::SplitIntoTransactions(const TTx
             }
         }
 
-        TPath path = TPath::Resolve(JoinPath(tx.GetWorkingDir(), targetName), context.SS);
         {
             TPath::TChecker checks = path.Check();
             checks.IsAtLocalSchemeShard();

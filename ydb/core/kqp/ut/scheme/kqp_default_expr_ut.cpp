@@ -6921,7 +6921,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
 
         const auto rejected = runtime.WaitFuture(pending, TableRpcWait).operation();
-        CheckRpcStatus(rejected, StatusIds::UNAVAILABLE);
+        CheckRpcStatus(rejected, StatusIds::OVERLOADED);
         CheckTableRpcIssue(rejected, "Target database changed after column expression validation");
 
         using TNavigate = NSchemeCache::TSchemeCacheNavigate;

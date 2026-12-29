@@ -2,7 +2,6 @@ import "ydb/core/protos/change_exchange.proto";
 import "ydb/core/protos/export.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/query_stats.proto";
-import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/mkql_proto/protos/minikql.proto";
 import "ydb/library/ydb_issue/proto/issue_id.proto";
 
@@ -207,7 +206,6 @@ message TEvProposeTransaction {
     optional string DatabaseName = 7;
     optional string RequestType = 8;
     optional string PeerName = 9;
-    optional NKikimrProto.TPathID ExpectedDomainKey = 10;
 }
 
 message TTxProxyTimings {

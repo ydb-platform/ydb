@@ -2355,6 +2355,8 @@ message TModifyScheme {
 
     optional TPrepareVectorIndex PrepareVectorIndex = 98;
 
+    optional NKikimrProto.TPathID ExpectedDomainKey = 99;
+
     // Some entries are grouped by semantics, so are out of order
 }
 

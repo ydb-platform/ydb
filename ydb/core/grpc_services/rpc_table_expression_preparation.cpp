@@ -224,7 +224,7 @@ private:
 
         const auto& domainKey = source.DomainInfo->DomainKey;
         if (purpose == ESchemaLookup::CreateDirectory) {
-            domainKey.ToProto(Proposal->Record.MutableExpectedDomainKey());
+            domainKey.ToProto(MutableModifyScheme().MutableExpectedDomainKey());
         }
 
         auto navigate = MakeHolder<TNavigate>();

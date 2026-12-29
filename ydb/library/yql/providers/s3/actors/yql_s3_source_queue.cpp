@@ -173,7 +173,7 @@ public:
         ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
         IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
         NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-        IDqSchedulableWorkFactoryPtr workFactory, bool prefetchOnBootstrap)
+        IDqSchedulableWorkFactoryPtr workFactory, bool deferredListing)
         : TxId(std::move(txId))
         , PrefetchSize(prefetchSize)
         , FileSizeLimit(fileSizeLimit)
@@ -181,7 +181,7 @@ public:
         , MaybeIssues(Nothing())
         , FatalCode(NYql::NDqProto::StatusIds::EXTERNAL_ERROR)
         , UseRuntimeListing(useRuntimeListing)
-        , PrefetchOnBootstrap(prefetchOnBootstrap)
+        , DeferredListing(deferredListing)
         , ConsumersCount(consumersCount)
         , BatchSizeLimit(batchSizeLimit)
         , BatchObjectCountLimit(batchObjectCountLimit)
@@ -207,6 +207,7 @@ public:
             } else {
                 object.SetSize(paths[i].Size);
                 Objects.emplace_back(std::move(object));
+                ObjectsTotalSize += paths[i].Size;
             }
         }
     }
@@ -220,7 +221,7 @@ public:
             Become(&TS3FileQueueActor::NoMoreDirectoriesState);
         } else {
             LOG_I("TS3FileQueueActor", "Bootstrap there are directories to list, consumersCount=" << ConsumersCount);
-            if (PrefetchOnBootstrap) {
+            if (!DeferredListing) {
                 TryPreFetch();
             }
             Become(&TS3FileQueueActor::ThereAreDirectoriesToListState);
@@ -258,7 +259,7 @@ public:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        if (!Objects.empty()) {
+        if (HasEnoughToSend()) {
             LOG_D("TS3FileQueueActor", "HandleGetNextBatch sending right away");
             TrySendObjects(ev->Sender, ev->Get()->Record.GetTransportMeta());
             TryPreFetch();
@@ -322,6 +323,7 @@ public:
             objectPath.SetSize(bytesUsed);
             objectPath.SetPathIndex(CurrentDirectoryPathIndex);
             Objects.emplace_back(std::move(objectPath));
+            ObjectsTotalSize += bytesUsed;
         }
         return true;
     }
@@ -473,20 +475,26 @@ public:
             StartDisconnectDeadline(ev->Sender.NodeId());
         }
         if (state == TRetryEventsQueue::ESessionState::SessionClosed) {
+            FinishConsumer(ev->Sender);
+        }
+    }
+
+    void FinishConsumer(const NActors::TActorId& consumer) {
+        if (auto it = ConsumerQueues.find(consumer); it != ConsumerQueues.end()) {
             // Interconnect subscriptions belong to the actor, so readers on the same node share one.
             const bool lastConsumerOnNode = std::none_of(ConsumerQueues.begin(), ConsumerQueues.end(), [&](const auto& entry) {
-                return entry.first != ev->Sender && entry.first.NodeId() == ev->Sender.NodeId();
+                return entry.first != consumer && entry.first.NodeId() == consumer.NodeId();
             });
             if (lastConsumerOnNode) {
-                DisconnectTimers.erase(ev->Sender.NodeId());
+                DisconnectTimers.erase(consumer.NodeId());
                 it->second.Events.Unsubscribe();
             }
             ConsumerByQueueId.erase(it->second.Id);
             ConsumerQueues.erase(it);
-            PendingRequests.erase(ev->Sender);
-            FinishedConsumers.insert(ev->Sender);
-            MaybeFinish();
         }
+        PendingRequests.erase(consumer);
+        FinishedConsumers.insert(consumer);
+        MaybeFinish();
     }
 
     // A retry interval is not a lifetime bound. Keep one deadline per node,
@@ -543,17 +551,29 @@ public:
     }
 
     void HandleUpdateConsumersCount(TEvS3Provider::TEvUpdateConsumersCount::TPtr& ev) {
+        const auto delta = ev->Get()->Record.GetConsumersCountDelta();
+        if (ev->Get()->Record.GetConsumerFinished()) {
+            if (DeferredListing) {
+                // This notification can arrive before the reader's initial range-count update.
+                UpdateConsumersCount(ev->Sender, delta);
+                FinishConsumer(ev->Sender);
+            }
+            return;
+        }
         if (!CheckConsumerEvent(ev)) {
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        if (!UpdatedConsumers.contains(ev->Sender)) {
-            LOG_D("TS3FileQueueActor", "HandleUpdateConsumersCount Reducing ConsumersCount by " << ev->Get()->Record.GetConsumersCountDelta()
-                                                                                                << ", recieved from " << ev->Sender);
-            UpdatedConsumers.insert(ev->Sender);
-            ConsumersCount -= ev->Get()->Record.GetConsumersCountDelta();
-        }
+        UpdateConsumersCount(ev->Sender, delta);
         GetConsumerQueue(ev->Sender).Send(new TEvS3Provider::TEvAck(ev->Get()->Record.GetTransportMeta()));
+    }
+
+    void UpdateConsumersCount(const NActors::TActorId& consumer, ui64 delta) {
+        if (UpdatedConsumers.insert(consumer).second) {
+            Y_ENSURE(delta < ConsumersCount);
+            ConsumersCount -= delta;
+            LOG_D("TS3FileQueueActor", "Updated ConsumersCount=" << ConsumersCount << " for consumer " << consumer);
+        }
     }
 
     void HandleRoundRobinStageTimeout() {
@@ -565,7 +585,8 @@ public:
     }
 
     void HandlePoison(NActors::TEvents::TEvPoison::TPtr& ev) {
-        if (ev->Sender != SelfId()) {
+        // The scheduled startup timeout has no sender.
+        if (ev->Sender && ev->Sender != SelfId()) {
             LOG_I("TS3FileQueueActor", "HandlePoison: owner passed away, shutting down");
             PassAway();
             return;
@@ -613,12 +634,14 @@ private:
                 Objects.pop_back();
                 totalSize += result.back().GetSize();
             } while (Objects.size() > 0 && result.size() < BatchObjectCountLimit && totalSize < BatchSizeLimit);
+            ObjectsTotalSize -= totalSize;
         }
 
+        const bool noMoreItems = HasNoMoreItems();
         LOG_T("TS3FileQueueActor", "SendObjects Sending " << result.size() << " objects to consumer with id " << consumer);
-        GetConsumerQueue(consumer).Send(new TEvS3Provider::TEvObjectPathBatch(std::move(result), HasNoMoreItems(), transportMeta));
+        GetConsumerQueue(consumer).Send(new TEvS3Provider::TEvObjectPathBatch(std::move(result), noMoreItems, transportMeta));
 
-        if (HasNoMoreItems()) {
+        if (noMoreItems) {
             TryFinish(consumer, transportMeta.GetSeqNo());
         }
 
@@ -627,11 +650,15 @@ private:
                 Schedule(RoundRobinStageTimeout, new TEvPrivatePrivate::TEvRoundRobinStageTimeout());
             }
             StartedConsumers.insert(consumer);
-            if ((StartedConsumers.size() == ConsumersCount || HasNoMoreItems()) && !IsRoundRobinFinishScheduled) {
+            if ((StartedConsumers.size() == ConsumersCount || noMoreItems) && !IsRoundRobinFinishScheduled) {
                 IsRoundRobinFinishScheduled = true;
                 Send(SelfId(), new TEvPrivatePrivate::TEvRoundRobinStageTimeout());
             }
         }
+    }
+
+    bool HasEnoughToSend() const {
+        return DeferredListing ? !Objects.empty() : Objects.size() >= BatchObjectCountLimit || ObjectsTotalSize >= BatchSizeLimit;
     }
 
     bool CanSendToConsumer(const NActors::TActorId& consumer) {
@@ -640,7 +667,7 @@ private:
     }
 
     bool HasNoMoreItems() const {
-        return !(MaybeLister.Defined() && (*MaybeLister)->HasNext()) && Directories.empty() && Objects.empty();
+        return !FetchingInProgress() && Directories.empty() && Objects.empty() && !(MaybeLister.Defined() && (*MaybeLister)->HasNext());
     }
 
     bool TryPreFetch() {
@@ -709,7 +736,7 @@ private:
             bool isEmpty = true;
             handledRequest = false;
             for (auto& [consumer, requests] : PendingRequests) {
-                if (!CanSendToConsumer(consumer) || (earlyStop && Objects.empty())) {
+                if (!CanSendToConsumer(consumer) || (earlyStop && !HasEnoughToSend())) {
                     if (!requests.empty()) {
                         isEmpty = false;
                     }
@@ -768,10 +795,11 @@ private:
     TMaybe<TIssues> MaybeIssues;
     NYql::NDqProto::StatusIds::StatusCode FatalCode;
     bool UseRuntimeListing;
-    const bool PrefetchOnBootstrap;
+    const bool DeferredListing;
     ui64 ConsumersCount;
     ui64 BatchSizeLimit;
     ui64 BatchObjectCountLimit;
+    ui64 ObjectsTotalSize = 0;
     THashMap<NActors::TActorId, ui64> FinishingConsumerToLastSeqNo;
     THashSet<NActors::TActorId> FinishedConsumers;
     bool RoundRobinStageFinished = false;
@@ -799,10 +827,10 @@ NActors::IActor* CreateS3FileQueueActor(TTxId txId, NS3Details::TPathList paths,
     bool useRuntimeListing, ui64 consumersCount, ui64 batchSizeLimit, ui64 batchObjectCountLimit, IHTTPGateway::TPtr gateway,
     IHTTPGateway::TRetryPolicy::TPtr retryPolicy, TString url, const TS3Credentials& credentials, TString pattern,
     NS3Lister::ES3PatternVariant patternVariant, NS3Lister::ES3PatternType patternType, bool allowLocalFiles,
-    IDqSchedulableWorkFactoryPtr workFactory, bool prefetchOnBootstrap) {
+    IDqSchedulableWorkFactoryPtr workFactory, bool deferredListing) {
     return new TS3FileQueueActor(txId, paths, prefetchSize, fileSizeLimit, readLimit, useRuntimeListing, consumersCount, batchSizeLimit,
         batchObjectCountLimit, gateway, retryPolicy, url, credentials, pattern, patternVariant, patternType, allowLocalFiles,
-        std::move(workFactory), prefetchOnBootstrap);
+        std::move(workFactory), deferredListing);
 }
 
 }   // namespace NYql::NDq

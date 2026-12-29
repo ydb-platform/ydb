@@ -46,8 +46,8 @@ public:
         NYql::NS3Details::TPathList&& paths, bool addPathIndex, const NActors::TActorId& computeActorId, ui64 sizeLimit,
         const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy, const TS3ReadActorFactoryConfig& readActorFactoryCfg,
         ::NMonitoring::TDynamicCounterPtr counters, ::NMonitoring::TDynamicCounterPtr taskCounters, ui64 fileSizeLimit,
-        std::optional<ui64> rowsLimitHint, bool useRuntimeListing, NActors::TActorId fileQueueActor, bool ownsFileQueue,
-        ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta, bool allowLocalFiles)
+        std::optional<ui64> rowsLimitHint, bool useRuntimeListing, NActors::TActorId fileQueueActor, ui64 fileQueueBatchSizeLimit,
+        ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta, bool allowLocalFiles)
         : TSourceErrorHandler(inputIndex)
         , ReadActorFactoryCfg(readActorFactoryCfg)
         , Gateway(std::move(gateway))
@@ -71,7 +71,6 @@ public:
         , FileSizeLimit(fileSizeLimit)
         , FilesRemained(rowsLimitHint)
         , UseRuntimeListing(useRuntimeListing)
-        , OwnsFileQueue(ownsFileQueue)
         , FileQueueBatchSizeLimit(fileQueueBatchSizeLimit)
         , FileQueueBatchObjectCountLimit(fileQueueBatchObjectCountLimit)
         , FileQueueConsumersCountDelta(fileQueueConsumersCountDelta)
@@ -446,7 +445,8 @@ private:
 
         ClearMkqlData();
         FileQueueEvents.Unsubscribe();
-        if (OwnsFileQueue && FileQueueActor) {
+        if (!UseRuntimeListing && FileQueueActor) {
+            // The local file queue is our child: it does not die with us on its own.
             Send(FileQueueActor, new NActors::TEvents::TEvPoison());
         }
         TActorBootstrapped<TS3ReadActor>::PassAway();
@@ -506,7 +506,6 @@ private:
     std::optional<ui64> FilesRemained;
 
     bool UseRuntimeListing;
-    const bool OwnsFileQueue;
     ui64 FileQueueBatchSizeLimit;
     ui64 FileQueueBatchObjectCountLimit;
     ui64 FileQueueConsumersCountDelta;
@@ -527,12 +526,12 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, NActors::IActor*> CreateRawRead
     const NActors::TActorId& computeActorId, ui64 sizeLimit, const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy,
     const TS3ReadActorFactoryConfig& readActorFactoryCfg, ::NMonitoring::TDynamicCounterPtr counters,
     ::NMonitoring::TDynamicCounterPtr taskCounters, ui64 fileSizeLimit, std::optional<ui64> rowsLimitHint, bool useRuntimeListing,
-    NActors::TActorId fileQueueActor, bool ownsFileQueue, ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit,
-    ui64 fileQueueConsumersCountDelta, bool allowLocalFiles) {
+    NActors::TActorId fileQueueActor, ui64 fileQueueBatchSizeLimit, ui64 fileQueueBatchObjectCountLimit, ui64 fileQueueConsumersCountDelta,
+    bool allowLocalFiles) {
     const auto actor = new TS3ReadActor(inputIndex, statsLevel, txId, std::move(gateway), holderFactory, std::move(alloc), url, credentials,
         pattern, patternVariant, std::move(paths), addPathIndex, computeActorId, sizeLimit, retryPolicy, readActorFactoryCfg, counters,
-        taskCounters, fileSizeLimit, rowsLimitHint, useRuntimeListing, fileQueueActor, ownsFileQueue, fileQueueBatchSizeLimit,
-        fileQueueBatchObjectCountLimit, fileQueueConsumersCountDelta, allowLocalFiles);
+        taskCounters, fileSizeLimit, rowsLimitHint, useRuntimeListing, fileQueueActor, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit,
+        fileQueueConsumersCountDelta, allowLocalFiles);
 
     return { actor, actor };
 }

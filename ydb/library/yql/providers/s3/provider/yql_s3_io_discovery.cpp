@@ -72,6 +72,11 @@ bool operator<(const TListRequest& a, const TListRequest& b) {
 
 using TPendingRequests = TMap<TListRequest, NThreading::TFuture<NS3Lister::TListResult>>;
 
+struct TDirectoryListing {
+    NS3Lister::TListingRequest Request;
+    NThreading::TFuture<NS3Lister::TListResult> Result;
+};
+
 struct TGeneratedColumnsConfig {
     TVector<TString> Columns;
     TPathGeneratorPtr Generator;
@@ -94,6 +99,7 @@ public:
     void Rewind() final {
         PendingRequests_.clear();
         RequestsByNode_.clear();
+        DirectoryListingsByNode_.clear();
         GenColumnsByNode_.clear();
         AllFuture_ = {};
     }
@@ -158,8 +164,8 @@ private:
         return AllFuture_;
     }
 
-    TStatus ApplyDirectoryListing(const TDqSourceWrap& source, const TPendingRequests& pendingRequests, const TVector<TListRequest>& requests,
-        TNodeOnNodeOwnedMap& replaces, TExprContext& ctx)
+    TStatus ApplyDirectoryListing(
+        const TDqSourceWrap& source, const TVector<TDirectoryListing>& listings, TNodeOnNodeOwnedMap& replaces, TExprContext& ctx)
     {
         TS3ParseSettings parse = source.Input().Maybe<TS3ParseSettings>().Cast();
         TExprNodeList newPaths;
@@ -170,19 +176,14 @@ private:
             NS3Details::UnpackPathsList(
                 generatedPathsPack.Data().Literal().Value(), FromString<bool>(generatedPathsPack.IsText().Literal().Value()), directories);
 
-            YQL_ENSURE(dirIndex + directories.size() <= requests.size());
+            YQL_ENSURE(dirIndex + directories.size() <= listings.size());
             NS3Details::TPathList listedPaths;
             for (size_t i = 0; i < directories.size(); ++i) {
-                const auto& req = requests[dirIndex + i];
-
-                auto it = pendingRequests.find(req);
-                YQL_ENSURE(it != pendingRequests.end());
-                YQL_ENSURE(it->second.HasValue());
-
-                const auto& listResult = it->second.GetValue();
+                const auto& listing = listings[dirIndex + i];
+                const auto& listResult = listing.Result.GetValue();
                 if (listResult.index() == 1) {
                     const auto& error = std::get<NS3Lister::TListError>(listResult);
-                    YQL_CLOG(INFO, ProviderS3) << "Discovery " << req.S3Request.Url << req.S3Request.Pattern << " error "
+                    YQL_CLOG(INFO, ProviderS3) << "Discovery " << listing.Request.Url << listing.Request.Pattern << " error "
                                                << error.Issues.ToString();
                     std::for_each(
                         error.Issues.begin(), error.Issues.end(), std::bind(&TExprContext::AddError, std::ref(ctx), std::placeholders::_1));
@@ -238,7 +239,7 @@ private:
             // clang-format on
         }
 
-        YQL_ENSURE(dirIndex == requests.size());
+        YQL_ENSURE(dirIndex == listings.size());
 
         if (newPaths.empty()) {
             // clang-format off
@@ -289,21 +290,22 @@ private:
 
         TPendingRequests pendingRequests;
         TNodeMap<TVector<TListRequest>> requestsByNode;
+        TNodeMap<TVector<TDirectoryListing>> directoryListingsByNode;
         TNodeMap<TGeneratedColumnsConfig> genColumnsByNode;
 
         pendingRequests.swap(PendingRequests_);
         requestsByNode.swap(RequestsByNode_);
+        directoryListingsByNode.swap(DirectoryListingsByNode_);
         genColumnsByNode.swap(GenColumnsByNode_);
 
         TNodeOnNodeOwnedMap replaces;
-        for (auto& [node, requests] : requestsByNode) {
-            if (auto maybeSource = TMaybeNode<TDqSourceWrap>(node)) {
-                auto status = ApplyDirectoryListing(maybeSource.Cast(), pendingRequests, requests, replaces, ctx);
-                if (status != TStatus::Ok) {
-                    return status;
-                }
-                continue;
+        for (const auto& [node, listings] : directoryListingsByNode) {
+            auto status = ApplyDirectoryListing(TDqSourceWrap(node), listings, replaces, ctx);
+            if (status != TStatus::Ok) {
+                return status;
             }
+        }
+        for (auto& [node, requests] : requestsByNode) {
             const TS3Read read(node);
             const auto& object = read.Arg(2).Ref();
             YQL_ENSURE(object.IsCallable("MrTableConcat"));
@@ -592,10 +594,15 @@ private:
 
         const auto resultSetLimit =
             std::max(State_->Configuration->MaxDiscoveryFilesPerQuery, State_->Configuration->MaxDirectoriesAndFilesPerQuery);
-        const auto resultSetLimitPerPath = std::min(resultSetLimit, State_->Configuration->MaxDiscoveryFilesPerDirectory.Get().GetOrElse(
-                                                                        State_->Configuration->MaxListingResultSizePerPhysicalPartition));
+        const bool sharedBudget = State_->Configuration->UseRuntimeListing.GetOrDefault();
+        auto resultSetLimitPerPath = resultSetLimit;
+        if (!sharedBudget && !s3ParseSettings.Paths().Empty()) {
+            resultSetLimitPerPath /= s3ParseSettings.Paths().Size();
+        }
+        resultSetLimitPerPath = std::min(resultSetLimitPerPath, State_->Configuration->MaxDiscoveryFilesPerDirectory.Get().GetOrElse(
+                                                                    State_->Configuration->MaxListingResultSizePerPhysicalPartition));
         // Prefixes may be empty or have uneven numbers of files. Share the discovery budget across their results.
-        auto listedPathCount = std::make_shared<std::atomic<ui64>>(0);
+        auto listedPathCount = sharedBudget ? std::make_shared<std::atomic<ui64>>(0) : nullptr;
         const auto accountListedPaths = [listedPathCount, resultSetLimit](
                                             const NThreading::TFuture<NS3Lister::TListResult>& future) -> NS3Lister::TListResult {
             const auto& result = future.GetValue();
@@ -623,15 +630,18 @@ private:
             for (auto& dir : directories) {
                 YQL_CLOG(DEBUG, ProviderS3) << "directory: path{" << dir.Path << "} size {" << dir.Size << "}";
 
-                auto req = TListRequest{ .S3Request{ .Url = url, .Credentials = credentials,
+                auto request = NS3Lister::TListingRequest{ .Url = url, .Credentials = credentials,
                     .Pattern = NS3::NormalizePath(TStringBuilder() << dir.Path << "/" << effectiveFilePattern),
                     .PatternType = NS3Lister::ES3PatternType::Wildcard,
-                    .Prefix = dir.Path } };
+                    .Prefix = dir.Path };
 
-                auto future = ListingStrategy_->List(req.S3Request, options).Apply(accountListedPaths);
+                auto future = ListingStrategy_->List(request, options);
+                if (sharedBudget) {
+                    future = future.Apply(accountListedPaths);
+                }
 
-                RequestsByNode_[source.Raw()].push_back(req);
-                PendingRequests_[req] = future;
+                // A budget error belongs to this source even if another source lists the same prefix.
+                DirectoryListingsByNode_[source.Raw()].push_back({ std::move(request), future });
                 futures.push_back(std::move(future));
             }
         }
@@ -850,6 +860,7 @@ private:
 
     TPendingRequests PendingRequests_;
     TNodeMap<TVector<TListRequest>> RequestsByNode_;
+    TNodeMap<TVector<TDirectoryListing>> DirectoryListingsByNode_;
     TNodeMap<TGeneratedColumnsConfig> GenColumnsByNode_;
     std::unordered_map<TString, TS3Credentials> S3Credentials_;
     NThreading::TFuture<void> AllFuture_;

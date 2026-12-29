@@ -108,8 +108,17 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
 
         auto queryClient = kikimr->GetQueryClient();
-        const auto makeQuery = [](const char* path, int projectedHours, const char* columns, const TString& filter,
-                                   const char* suffix) -> TString {
+        const auto source = [](const char* path) -> TString {
+            return fmt::format(R"sql(projected_s3.`{}` WITH (
+                    FORMAT = json_each_row,
+                    FILE_PATTERN = "/*.json",
+                    SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
+                    PARTITIONED_BY = (hour),
+                    projection = $projection
+                ))sql", path);
+        };
+        const auto makeQuery = [&](const char* path, int projectedHours, const char* columns, const TString& filter,
+                                   const TString& suffix) -> TString {
             return fmt::format(R"sql(
                 PRAGMA s3.UseRuntimeListing = "true";
                 $projection = @@{{
@@ -119,16 +128,11 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
                     "projection.hour.max": "{projected_hours}",
                     "storage.location.template": "hour=${{hour}}"
                 }}@@;
-                SELECT {columns} FROM projected_s3.`{path}` WITH (
-                    FORMAT = json_each_row,
-                    FILE_PATTERN = "/*.json",
-                    SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
-                    PARTITIONED_BY = (hour),
-                    projection = $projection
-                )
+                SELECT {columns} FROM {source}
                 {filter}
                 {suffix};
-            )sql", "path"_a = path, "projected_hours"_a = projectedHours, "columns"_a = columns, "filter"_a = filter, "suffix"_a = suffix);
+            )sql", "source"_a = source(path), "projected_hours"_a = projectedHours, "columns"_a = columns, "filter"_a = filter,
+                "suffix"_a = suffix);
         };
         const auto makeFilter = [](int lastHour) -> TString {
             return fmt::format(R"sql(WHERE hour <= {} AND value = "trololo")sql", lastHour);
@@ -167,6 +171,19 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         checkRead("events/", 2, { 1, 1, 2, 2 });
         // Four prefixes exceed the limit, but the only occupied partition fits in the shared discovery budget.
         checkRead("sparse/", 4, { 2, 2 });
+
+        // The first input exceeds its discovery budget. The two other inputs fit and each shares a prefix with it.
+        const TString overlappingInputs = fmt::format(R"sql(
+            UNION ALL SELECT key FROM {0} WHERE hour = 1
+            UNION ALL SELECT key FROM {0} WHERE hour = 2
+        )sql", source("events/"));
+        const auto overBudget =
+            queryClient
+                .ExecuteQuery(makeQuery("events/", 4, "key", "WHERE hour <= 2 OR hour = 4", overlappingInputs), TTxControl::BeginTx().CommitTx())
+                .GetValueSync();
+        UNIT_ASSERT(!overBudget.IsSuccess());
+        const auto issues = overBudget.GetIssues().ToString();
+        UNIT_ASSERT_C(issues.find("The number of S3 listing entries exceeds the limit of 3") != TString::npos, issues);
 
         // A pushed-down LIMIT creates one range even with a stage limit of 42.
         const auto limitedQuery = TString(R"sql(PRAGMA ydb.MaxTasksPerStage = "42";)sql") + makeQuery("events/", 2, "*", {}, "LIMIT 1");

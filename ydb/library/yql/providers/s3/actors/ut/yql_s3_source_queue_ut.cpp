@@ -7,6 +7,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <future>
+
 using namespace NActors;
 using namespace NYql;
 using namespace NYql::NDq;
@@ -72,13 +74,14 @@ struct TFixture: public NUnitTest::TBaseFixture {
         Runtime.SimulateSleep(TDuration::MilliSeconds(1));
     }
 
-    void Start(ui32 items, ui64 consumers = 1, bool useRuntimeListing = true) {
+    void Start(ui32 items, ui64 consumers = 1, bool useRuntimeListing = true, bool deferredListing = false) {
         NS3Details::TPathList paths;
         for (ui32 i = 0; i < items; ++i) {
             paths.emplace_back(TStringBuilder() << "object-" << i, 100, false, i);
         }
         QueueId = Runtime.Register(CreateS3FileQueueActor("test", std::move(paths), 1000, 1000, 1000, useRuntimeListing, consumers, 1000, 1,
-            nullptr, nullptr, "", TS3Credentials{}, "*", NS3Lister::ES3PatternVariant::FilePattern, NS3Lister::ES3PatternType::Wildcard, false));
+            nullptr, nullptr, "", TS3Credentials{}, "*", NS3Lister::ES3PatternVariant::FilePattern, NS3Lister::ES3PatternType::Wildcard, false,
+            nullptr, deferredListing));
         Pump();
     }
 
@@ -359,7 +362,7 @@ Y_UNIT_TEST_SUITE(TS3SourceQueueRetry) {
         NS3Details::TPathList prefixes{ { "empty/", 0, true, 0 }, { "prefix/", 0, true, 1 } };
         QueueId = Runtime.Register(CreateS3FileQueueActor("test", std::move(prefixes), 0, 1000, 1000, true, 1, 1000, 2, gateway,
             IHTTPGateway::TRetryPolicy::GetNoRetryPolicy(), "http://bucket/", TS3Credentials{}, "*", NS3Lister::ES3PatternVariant::FilePattern,
-            NS3Lister::ES3PatternType::Wildcard, false, nullptr, /* prefetchOnBootstrap */ false));
+            NS3Lister::ES3PatternType::Wildcard, false, nullptr, /* deferredListing */ true));
         Pump();
         UNIT_ASSERT_VALUES_EQUAL(requests, 0);
 
@@ -370,8 +373,78 @@ Y_UNIT_TEST_SUITE(TS3SourceQueueRetry) {
         UNIT_ASSERT_VALUES_EQUAL(Item(*data), "prefix/object");
         UNIT_ASSERT(!Finished(*data));
 
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvents::TEvPoison()));
+        Send(new TUpdate(0, /* finished */ true), 0);
+        AssertStopped();
+    }
+
+    Y_UNIT_TEST_F(BufferedBatchDoesNotWaitForOutstandingListing, TFixture) {
+        Consumer = Runtime.AllocateEdgeActor(0);
+        auto gateway = IHTTPMockGateway::Make();
+        std::deque<IHTTPGateway::TOnResult> listRequests;
+        gateway->SetDefaultDownloadHandler([&listRequests](TString, IHTTPGateway::THeaders, TString, IHTTPGateway::TOnResult callback) {
+            listRequests.push_back(std::move(callback));
+        });
+        NS3Details::TPathList prefixes{ { "last/", 0, true, 0 }, { "first/", 0, true, 1 } };
+        QueueId = Runtime.Register(CreateS3FileQueueActor("test", std::move(prefixes), 3, 1000, 1000, true, 1, 1000, 1, gateway,
+            IHTTPGateway::TRetryPolicy::GetNoRetryPolicy(), "http://bucket/", TS3Credentials{}, "*", NS3Lister::ES3PatternVariant::FilePattern,
+            NS3Lister::ES3PatternType::Wildcard, false, nullptr, /* deferredListing */ true));
+
+        Send(new TRequest(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(listRequests.size(), 1);
+        auto first = std::move(listRequests.front());
+        listRequests.pop_front();
+        first(
+            IHTTPGateway::TResult(IHTTPGateway::TContent("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                                                         "<IsTruncated>false</IsTruncated><MaxKeys>1000</MaxKeys><KeyCount>2</KeyCount>"
+                                                         "<Contents><Key>first/a</Key><Size>100</Size></Contents>"
+                                                         "<Contents><Key>first/b</Key><Size>100</Size></Contents></ListBucketResult>", 200)));
         Pump();
+        UNIT_ASSERT_VALUES_EQUAL(Item(*Pop(0, 0)), "first/b");
+        UNIT_ASSERT_VALUES_EQUAL(listRequests.size(), 1);
+
+        // Release the S3 response after the second batch. The timeout prevents a regression from hanging the test.
+        auto release = NThreading::NewPromise();
+        auto response = std::async(std::launch::async, [ready = release.GetFuture(), last = std::move(listRequests.front())] {
+            const bool released = ready.Wait(TDuration::Seconds(5));
+            last(
+                IHTTPGateway::TResult(IHTTPGateway::TContent("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+                                                             "<IsTruncated>false</IsTruncated><MaxKeys>1000</MaxKeys><KeyCount>1</KeyCount>"
+                                                             "<Contents><Key>last/c</Key><Size>100</Size></Contents></ListBucketResult>", 200)));
+            return released;
+        });
+        listRequests.pop_front();
+        Send(new TRequest(), 0);
+        const auto second = Pop(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(Item(*second), "first/a");
+        UNIT_ASSERT(!Finished(*second));
+
+        release.SetValue();
+        UNIT_ASSERT_C(response.get(), "The second batch waited for the outstanding LIST");
+        Pump();
+        Send(new TRequest(), 0);
+        const auto last = Pop(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(Item(*last), "last/c");
+        UNIT_ASSERT(Finished(*last));
+        Send(new TRequest(), 0);
+        Pop(0, 0);
+        AssertStopped();
+    }
+
+    Y_UNIT_TEST_F(QueueStopsWhenAllReadersLeaveBeforeEof, TFixture) {
+        Consumer = Runtime.AllocateEdgeActor(0);
+        const auto second = Runtime.AllocateEdgeActor(0);
+        Start(4, 3, /* useRuntimeListing */ true, /* deferredListing */ true);
+        Send(new TRequest(), 0);
+        UNIT_ASSERT(!Finished(*Pop(0, 0)));
+        Send(new TRequest(), 0, 0, second);
+        UNIT_ASSERT(!Finished(*Pop(0, 0, second)));
+
+        Send(new TUpdate(1, /* finished */ true), 0);
+        // The departed reader owned two ranges. Its delayed initial update must not charge the same range twice.
+        Send(new TUpdate(1), 0);
+        UNIT_ASSERT(Responses.empty());
+        UNIT_ASSERT(Runtime.FindActor(QueueId));
+        Send(new TUpdate(0, /* finished */ true), 0, 0, second);
         AssertStopped();
     }
 
@@ -419,7 +492,7 @@ Y_UNIT_TEST_SUITE(TS3FileQueue) {
         Send(new TRequest(), 1);
         Connect();
         Pop(1, 1);
-        Runtime.Send(new IEventHandle(QueueId, QueueId, new TEvents::TEvPoison()));
+        Runtime.Send(new IEventHandle(QueueId, TActorId(), new TEvents::TEvPoison()));
         Pump();
         Send(new TRequest(), 2, 1);
         UNIT_ASSERT_VALUES_EQUAL(Count(*Pop(2, 2)), 1);

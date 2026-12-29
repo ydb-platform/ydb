@@ -182,7 +182,7 @@ public:
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;
-    std::optional<IKqpGateway::TKqpSnapshotHandle> QuerySnapshot;
+    bool ResetSnapshotOnCleanup = false;
     TQueryData::TPtr QueryData;
     NKikimrKqp::EQueryAction QueryAction;
     NKikimrKqp::EQueryType QueryType;
@@ -506,10 +506,6 @@ public:
 
     bool NeedSnapshot(const NYql::TKikimrConfiguration& config) const {
         return ::NKikimr::NKqp::NeedSnapshot(*TxCtx, config, /*rollback*/ false, Commit, PreparedQuery->GetPhysicalQuery());
-    }
-
-    const IKqpGateway::TKqpSnapshot& GetSnapshot() const {
-        return QuerySnapshot ? QuerySnapshot->Snapshot : TxCtx->GetSnapshot();
     }
 
     TVector<NKikimr::TTableId> GetTableIdsForSnapshot() const {

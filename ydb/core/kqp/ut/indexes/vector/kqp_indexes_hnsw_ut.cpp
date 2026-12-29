@@ -208,9 +208,11 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT_GT(selectedCaches.size(), reads);
     }
 
-    Y_UNIT_TEST_TWIN(HnswLocalAdmissionFallsBackToRemote, ExhaustMemory) {
+    Y_UNIT_TEST_TWIN(HnswRemotePlacementUsesSnapshot, ExhaustMemory) {
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false).SetNodeCount(2);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableVectorSearchActor(true);
+        tableService.MutableResourceManager()->SetMaxNonParallelTopStageExecutionLimit(0);
         settings.FeatureFlags.SetEnableComputeSchedulerMemory(false);
         settings.FeatureFlags.SetEnableAccessToIndexImplTables(false);
         TKikimrRunner kikimr(settings);
@@ -258,6 +260,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         } else {
             UNIT_ASSERT_VALUES_EQUAL(remaining.ExecutionUnits, 0u);
         }
+
+        runtime.WaitFor("local resource exhaustion published", [&] {
+            return AnyOf(rm->GetClusterResources(), [node](const auto& entry) {
+                return entry.GetNodeId() == node && (ExhaustMemory
+                    ? entry.GetUsedMemory() == entry.GetTotalMemory()
+                    : entry.GetAvailableComputeActors() == 0);
+            });
+        }, TDuration::Seconds(30));
 
         std::optional<TRowVersion> remoteSnapshot;
         const auto tasks = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {

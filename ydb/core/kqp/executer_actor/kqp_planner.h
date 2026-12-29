@@ -90,9 +90,9 @@ public:
     TKqpPlanner(TKqpPlanner::TArgs&& args);
     std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> SendStartKqpTasksRequest(
         ui32 requestId, const TActorId& target, bool isShutdown = false);
-    bool TryReserveLocalCompute();
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
+    std::unique_ptr<IEventHandle> StartTaskExecution();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
     bool CompletedCA(ui64 taskId, TActorId computeActor);
     void TaskNotStarted(ui64 taskId);
@@ -121,10 +121,8 @@ public:
 private:
 
     const IKqpGateway::TKqpSnapshot& GetSnapshot() const;
-    void EnsureQueryQuotaManager();
     std::unique_ptr<IEventHandle> ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
         NYql::NDqProto::TDqTask* taskDesc = nullptr, NScheduler::TSchedulableMemory* initialMemory = nullptr);
-    bool TryPlaceOnRemoteNodes();
     void PrepareToProcess();
     TString GetEstimationsInfo() const;
 
@@ -173,12 +171,6 @@ private:
     std::shared_ptr<NKikimr::NKqp::NComputeActor::IKqpNodeComputeActorFactory> CaFactory_;
     std::shared_ptr<IQueryQuotaManager> QueryQuotaManager;
     NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
-    struct TLocalComputeLimits {
-        ui64 Light;
-        ui64 Heavy;
-    };
-    std::optional<TLocalComputeLimits> ReservedLocalCompute;
-    bool LocalComputeAdmissionFailed = false;
     TVector<TProgressStat> LastStats;
     const NKikimrConfig::TTableServiceConfig::EBlockTrackingMode BlockTrackingMode;
     const TMaybe<ui8> ArrayBufferMinFillPercentage;

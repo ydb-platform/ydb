@@ -1001,22 +1001,32 @@ private:
     }
 
     void OnShardsResolve() {
+        auto& meta = TasksGraph.GetMeta();
+        meta.SinglePartitionOptAllowed = !HasOlapTable && !meta.UnknownAffectedShardCount && !HasExternalSources;
+        meta.MayRunTasksLocally = CanRunTasksLocally();
+
         if (const auto* search = FindSnapshotlessHnswSearch()) {
             BuildPlanner();
+            if (auto error = Planner->AssignTasksToNodes()) {
+                TlsActivationContext->Send(error.release());
+                return;
+            }
+
             // An older remote worker may lack the shared-snapshot fallback.
-            // Only defer the snapshot after admitting the query on this node.
-            if (Planner->TryReserveLocalCompute()) {
+            const auto localNodeId = SelfId().NodeId();
+            if (AllOf(TasksGraph.GetTasks(), [localNodeId](const auto& task) { return task.Meta.ExpectedNodeId == localNodeId; })) {
                 ContinueExecute(/* snapshotDeferredForLocalHnswSearch */ true);
                 return;
             }
 
+            // Honor the planner's remote placement when starting these tasks.
+            meta.SinglePartitionOptAllowed = false;
             const auto& posting = search->GetPostingTable();
             const auto& tableId = posting.GetTableId();
             const TTableId postingTable(tableId.GetOwnerId(), tableId.GetTableId(), posting.GetSchemaVersion());
             if (!AnyOf(TableIdsForSnapshot, [&](const auto& id) { return id.HasSamePath(postingTable); })) {
                 TableIdsForSnapshot.push_back(postingTable);
             }
-            KeepAcquiredSnapshot = true;
             AcquireSnapshot(postingTable);
             return;
         }
@@ -1100,9 +1110,6 @@ private:
         ExecuterStateSpan.EndOk();
 
         SetSnapshot(msg->Snapshot.Step, msg->Snapshot.TxId);
-        if (KeepAcquiredSnapshot) {
-            AcquiredSnapshotHandle = std::move(msg->SnapshotHandle);
-        }
         ImmediateTx = true;
 
         ContinueExecute();
@@ -1280,9 +1287,6 @@ private:
         }
 
         LWTRACK(KqpDataExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, ComputeTasks.size());
-
-        TasksGraph.GetMeta().SinglePartitionOptAllowed = !HasOlapTable && !TasksGraph.GetMeta().UnknownAffectedShardCount && !HasExternalSources;
-        TasksGraph.GetMeta().MayRunTasksLocally = CanRunTasksLocally();
 
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
         if (!isSubmitSuccessful) {
@@ -1668,8 +1672,6 @@ private:
 
     TShardIdToTableInfoPtr ShardIdToTableInfo;
     TVector<NKikimr::TTableId> TableIdsForSnapshot;
-    bool KeepAcquiredSnapshot = false;
-    TSnapshotHandle AcquiredSnapshotHandle;
 
     bool HasExternalSources = false;
     bool SecretSnapshotRequired = false;

@@ -1596,11 +1596,12 @@ protected:
                 TraceStats->StartStage(tasksSpan, {id.TxId, id.StageId}, stage.Meta.GetStage(id), stage.Tasks.size());
             }
         }
-        if (!Planner) {
+        const bool tasksPlaced = bool(Planner);
+        if (!tasksPlaced) {
             BuildPlanner();
         }
 
-        auto err = Planner->PlanExecution();
+        auto err = tasksPlaced ? Planner->StartTaskExecution() : Planner->PlanExecution();
         if (err) {
             TlsActivationContext->Send(err.release());
             return false;

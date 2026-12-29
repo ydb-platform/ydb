@@ -1,5 +1,9 @@
 UNITTEST_FOR(ydb/core/tx/schemeshard)
 
+IF (SANITIZER_TYPE == "address")
+    SIZE(MEDIUM)
+ENDIF()
+
 PEERDIR(
     library/cpp/getopt
     library/cpp/regex/pcre

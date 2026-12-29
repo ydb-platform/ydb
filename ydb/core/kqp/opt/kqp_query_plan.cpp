@@ -874,6 +874,10 @@ private:
             op.Properties["ItemsLimit"] = GetExprStr(TExprBase(settings.ItemsLimit), true);
         }
 
+        if (settings.IsSorted()) {
+            op.Properties["Sorted"] = true;
+        }
+
         if (settings.SkipLimit) {
             op.Properties["SkipLimit"] = GetExprStr(TExprBase(settings.SkipLimit), true);
         }

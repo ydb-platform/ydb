@@ -30,12 +30,11 @@ public:
             }
             if (pileInfo.State != wardenPileInfo.State) {
                 if (!NBridge::PileStateTraits(wardenPileInfo.State).AllowsConnection) {
-                    for (auto nodeId : pileInfo.Nodes) {
-                        auto* nodeInfo = Self->FindNode(nodeId);
-                        if (!nodeInfo) {
+                    for (const auto& [nodeId, nodeInfo] : Self->Nodes) {
+                        if (nodeInfo.BridgePileId != pileId) {
                             continue;
                         }
-                        for (const auto& [_, tablets] : nodeInfo->Tablets) {
+                        for (const auto& [_, tablets] : nodeInfo.Tablets) {
                             TabletsToRestart.reserve(TabletsToRestart.size() + tablets.size());
                             TabletsToRestart.insert(TabletsToRestart.end(), tablets.begin(), tablets.end());
                         }
@@ -60,12 +59,10 @@ public:
                 pileInfo.Drain = true;
                 db.Table<Schema::BridgePile>().Key(pileInfo.GetId()).Update<Schema::BridgePile::Drain>(true);
             }
-            if (pileInfo.Drain) {
-                Self->StartHiveDrain(pileId, TDrainSettings{.DownPolicy = NKikimrHive::EDrainDownPolicy::DRAIN_POLICY_NO_DOWN, .Forward = false});
-            }
         }
 
         for (auto* tablet : TabletsToRestart) {
+            tablet->CancelPendingStart();
             tablet->BecomeStopped();
             if (tablet->IsReadyToBoot()) {
                 tablet->InitiateBoot();
@@ -75,6 +72,7 @@ public:
     }
 
     void Complete(const TActorContext&) override {
+        Self->ProcessPileDrains();
         YDB_LOG_DEBUG("THive::TTxUpdatePiles::Complete",
             {"logPrefix", GetLogPrefix()});
     }

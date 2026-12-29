@@ -164,6 +164,7 @@ public:
 protected:
     friend class THiveBalancer;
     friend class THiveDrain;
+    friend struct TGetNodes;
     friend class THiveFill;
     friend class TReassignTabletWaitActor;
     friend class TMoveTabletWaitActor;
@@ -260,6 +261,11 @@ protected:
     bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     void StartHiveBalancer(TBalancerSettings&& settings);
+    void ProcessPileDrains();
+    void StartPileDrain(TBridgePileInfo& pile);
+    void SchedulePileDrainRetry(TBridgePileInfo& pile);
+    void FinishPileMove(TLeaderTabletInfo& leader, NIceDb::TNiceDb& db);
+    bool HasTabletsToDrain(TBridgePileId pileId) const;
     THiveDrain* StartHiveDrain(TDrainTarget target, TDrainSettings settings);
     void StartHiveFill(TNodeId nodeId, const TActorId& initiator);
     void StartHiveStorageBalancer(TStorageBalancerSettings settings);
@@ -274,7 +280,7 @@ protected:
     ITransaction* CreateCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev);
     ITransaction* CreateBlockStorageResult(TEvTabletBase::TEvBlockBlobStorageResult::TPtr& ev);
     ITransaction* CreateRestartTablet(TFullTabletId tabletId);
-    ITransaction* CreateRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId);
+    ITransaction* CreateRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId, TBridgePileId drainSource = {});
     ITransaction* CreateForceRestartTablet(TFullTabletId tabletId);
     ITransaction* CreateInitScheme();
     ITransaction* CreateAdoptTablet(NKikimrHive::TEvAdoptTablet &rec, const TActorId &sender, const ui64 cookie);
@@ -404,6 +410,7 @@ protected:
     std::unordered_map<TTabletTypes::EType, TAggregateMetrics> TabletTypeToTabletMetrics;
 
     TBootQueue BootQueue;
+    bool ProcessPileDrainsScheduled = false;
     bool ProcessWaitQueueScheduled = false;
     bool ProcessBootQueueScheduled = false;
     bool ProcessBootQueuePostponed = false;
@@ -610,6 +617,8 @@ protected:
     void Handle(TEvPrivate::TEvKickTablet::TPtr&);
     void Handle(TEvPrivate::TEvBootTablets::TPtr&);
     void Handle(TEvPrivate::TEvCheckTabletNodeAlive::TPtr&);
+    void HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&);
+    void Handle(TEvPrivate::TEvProcessPileDrains::TPtr&);
     void HandleInit(TEvPrivate::TEvProcessBootQueue::TPtr&);
     void Handle(TEvPrivate::TEvProcessBootQueue::TPtr&);
     void Handle(TEvPrivate::TEvPostponeProcessBootQueue::TPtr&);

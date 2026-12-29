@@ -72,6 +72,7 @@ public:
 
     void Complete(const TActorContext&) override {
         TNodeId nodeId = Local.NodeId();
+        Self->ProcessPileDrains();
         YDB_LOG_DEBUG("THive::TTxStatus::Complete",
             {"logPrefix", GetLogPrefix()},
             {"nodeId", nodeId});

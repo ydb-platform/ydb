@@ -67,16 +67,14 @@ public:
             NIceDb::TNiceDb db(txc.DB);
             const TInstant now = TActivationContext::Now();
             if (Status == TEvLocal::TEvTabletStatus::StatusOk) {
-                if (tablet->BootTime != TInstant()) {
-                    TDuration startTime = now - tablet->BootTime;
-                    if (startTime > TDuration::Seconds(30)) {
-                        YDB_LOG_WARN("THive::TTxUpdateTabletStatus::Execute tablet start took too long",
-                            {"logPrefix", GetLogPrefix()},
-                            {"fullTabletId", tablet->GetFullTabletId()},
-                            {"startTimeSeconds", startTime.Seconds()});
+                // A late status from the old primary must not revive an instance rejected during resync.
+                if (Self->BridgeInfo && tablet->IsLeader() && !tablet->AsLeader().IsLockedToActor()
+                        && !tablet->IsPresentOnLocal(Local)) {
+                    const auto* source = Self->FindNode(Local.NodeId());
+                    if (source && !tablet->GetNodeFilter().IsAllowedPile(source->BridgePileId)) {
+                        SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tablet->GetFullTabletId(), Generation));
+                        return true;
                     }
-                    Self->TabletCounters->Percentile()[NHive::COUNTER_TABLETS_START_TIME].IncrementFor(startTime.MilliSeconds());
-                    Self->UpdateCounterTabletsStarting(-1);
                 }
                 TNodeInfo* node = Self->FindNode(Local.NodeId());
                 if (node == nullptr) {
@@ -89,6 +87,18 @@ public:
                         tablet->SendStopTablet(Local, SideEffects);
                     }
                     return true;
+                }
+                if (tablet->BootTime != TInstant()) {
+                    TDuration startTime = now - tablet->BootTime;
+                    if (startTime > TDuration::Seconds(30)) {
+                        YDB_LOG_WARN("THive::TTxUpdateTabletStatus::Execute tablet start took too long",
+                            {"logPrefix", GetLogPrefix()},
+                            {"fullTabletId", tablet->GetFullTabletId()},
+                            {"startTimeSeconds", startTime.Seconds()});
+                    }
+                    Self->TabletCounters->Percentile()[NHive::COUNTER_TABLETS_START_TIME].IncrementFor(startTime.MilliSeconds());
+                    Self->UpdateCounterTabletsStarting(-1);
+                    tablet->BootTime = {};
                 }
                 tablet->NotifyOnRestart("OK", SideEffects);
                 for (const TActorId& actor : Self->ActorsWaitingToMoveTablets) {
@@ -113,6 +123,7 @@ public:
                 if (tablet->IsLeader()) {
                     TLeaderTabletInfo& leader(tablet->AsLeader());
                     leader.KnownGeneration = Generation;
+                    Self->FinishPileMove(leader, db);
                     db.Table<Schema::Tablet>().Key(TabletId).Update(NIceDb::TUpdate<Schema::Tablet::LeaderNode>(tablet->NodeId),
                                                                     NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(Generation),
                                                                     NIceDb::TUpdate<Schema::Tablet::Statistics>(tablet->Statistics));

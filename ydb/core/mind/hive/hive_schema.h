@@ -100,6 +100,9 @@ struct Schema : NIceDb::Schema {
         struct StoppedByTenant : Column<124, NScheme::NTypeIds::Bool> {};
         struct NewAllowedDataCenterIds : Column<125, NScheme::NTypeIds::String> { using Type = NKikimrHive::TDataCentersGroup; };
 
+        // Nonzero while a pile drain has detached a leader but its replacement has not reported success.
+        struct DrainSourcePile : Column<126, NScheme::NTypeIds::Uint32> {};
+
         using TKey = TableKey<ID>;
         using TColumns = TableColumns<
             ID,
@@ -127,7 +130,8 @@ struct Schema : NIceDb::Schema {
             DataCentersPreference,
             NewAllowedDataCenterIds,
             BalancerPolicy,
-            StoppedByTenant
+            StoppedByTenant,
+            DrainSourcePile
         >;
     };
 

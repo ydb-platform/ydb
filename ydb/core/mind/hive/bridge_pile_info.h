@@ -8,9 +8,12 @@ struct TBridgePileInfo {
     bool IsPrimary = false;
     bool IsPromoted = false;
     bool Drain = false;
+    THiveDrain* DrainActor = nullptr;
+    bool DrainRetry = false;
+    bool DrainRetryScheduled = false;
+    // The replacement can still be starting after a drain timeout or Hive restart.
+    std::unordered_set<TTabletId> MovingLeaders;
     TVector<TActorId> DrainInitiators; // Currently always empty
-
-    std::unordered_set<TNodeId> Nodes;
 
     TBridgePileInfo(const TBridgeInfo::TPile& wardenPileInfo)
         : Id(wardenPileInfo.BridgePileId)

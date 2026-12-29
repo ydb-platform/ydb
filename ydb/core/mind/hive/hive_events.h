@@ -43,6 +43,7 @@ struct TEvPrivate {
         EvReassignInactiveGroupsComplete,
         EvMoveDataComplete,
         EvCheckNamedResourceEstimates,
+        EvProcessPileDrains,
         EvEnd
     };
 
@@ -54,6 +55,10 @@ struct TEvPrivate {
         TEvKickTablet(const TTabletInfo& tablet)
             : TabletId(tablet.GetFullTabletId())
         {}
+    };
+
+    struct TEvProcessPileDrains : TEventLocal<TEvProcessPileDrains, EvProcessPileDrains> {
+        TBridgePileId RetryPile;
     };
 
     struct TEvProcessBootQueue : TEventLocal<TEvProcessBootQueue, EvProcessBootQueue> {

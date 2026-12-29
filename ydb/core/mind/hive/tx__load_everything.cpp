@@ -370,6 +370,7 @@ public:
                 auto& pileInfo = Self->GetPile(pileId);
                 pileInfo.State = bridgePileRowset.GetValue<Schema::BridgePile::State>();
                 pileInfo.IsPrimary = bridgePileRowset.GetValue<Schema::BridgePile::IsPrimary>();
+                pileInfo.Drain = bridgePileRowset.GetValueOrDefault<Schema::BridgePile::Drain>();
                 pileInfo.IsPromoted = bridgePileRowset.GetValue<Schema::BridgePile::IsPromoted>();
                 if (!bridgePileRowset.Next()) {
                     return false;
@@ -496,6 +497,13 @@ public:
                 tablet.AssignDomains(objectDomain, allowedDomains);
                 //tablet.Weight = tabletRowset.GetValueOrDefault<Schema::Tablet::Weight>(1000);
                 tablet.NodeId = tabletRowset.GetValue<Schema::Tablet::LeaderNode>();
+                tablet.DrainSourcePile = TBridgePileId::FromLocalDb(tabletRowset.GetValueOrDefault<Schema::Tablet::DrainSourcePile>());
+                if (tablet.DrainSourcePile && !tablet.NodeId) {
+                    auto it = Self->BridgePiles.find(tablet.DrainSourcePile);
+                    if (it != Self->BridgePiles.end() && it->second.Drain) {
+                        it->second.MovingLeaders.insert(tabletId);
+                    }
+                }
                 tablet.KnownGeneration = tabletRowset.GetValue<Schema::Tablet::KnownGeneration>();
                 tablet.ActorsToNotify = tabletRowset.GetValueOrDefault<Schema::Tablet::ActorsToNotify>();
                 if (tabletRowset.HaveValue<Schema::Tablet::ActorToNotify>()) {

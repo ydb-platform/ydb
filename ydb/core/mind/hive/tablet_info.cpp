@@ -347,6 +347,13 @@ bool TTabletInfo::BecomeRunning(TNodeId nodeId) {
     return false;
 }
 
+void TTabletInfo::CancelPendingStart() {
+    if (IsStarting() && BootTime != TInstant()) {
+        Hive.UpdateCounterTabletsStarting(-1);
+        BootTime = {};
+    }
+}
+
 bool TTabletInfo::BecomeStopped() {
     if (VolatileState != EVolatileState::TABLET_VOLATILE_STATE_STOPPED) {
         if (Node == nullptr && NodeId != 0) {

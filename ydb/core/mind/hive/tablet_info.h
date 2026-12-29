@@ -222,6 +222,7 @@ public:
     bool InitiateBoot(TNodeId node = 0);
     bool BecomeStarting(TNodeId nodeId);
     bool BecomeRunning(TNodeId nodeId);
+    void CancelPendingStart();
     bool BecomeStopped();
 
     TNodeInfo* GetNode() const;

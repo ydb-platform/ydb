@@ -75,6 +75,7 @@ public:
     bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;
     ui32 KnownGeneration;
+    TBridgePileId DrainSourcePile;
     TTabletCategoryInfo* Category;
     TList<TFollowerGroup> FollowerGroups;
     TList<TFollowerTabletInfo> Followers;

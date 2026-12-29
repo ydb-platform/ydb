@@ -12,6 +12,7 @@ protected:
     TNodeId PreferredNodeId;
     TSideEffects SideEffects;
     bool ForceStop = false;
+    TBridgePileId DrainSource;
 public:
     TTxRestartTablet(TFullTabletId tabletId, THive *hive, bool forceStop = false)
         : TBase(hive)
@@ -20,10 +21,11 @@ public:
         , ForceStop(forceStop)
     {}
 
-    TTxRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId, THive *hive)
+    TTxRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId, THive *hive, TBridgePileId drainSource)
         : TBase(hive)
         , TabletId(tabletId)
         , PreferredNodeId(preferredNodeId)
+        , DrainSource(drainSource)
     {}
 
     TTxType GetTxType() const override { return NHive::TXTYPE_RESTART_TABLET; }
@@ -43,10 +45,17 @@ public:
                     {"preferredNodeId", PreferredNodeId});
             }
             if (!tablet->IsStopped()) {
+                tablet->CancelPendingStart();
                 NIceDb::TNiceDb db(txc.DB);
                 if (tablet->Node != nullptr) {
                     if (tablet->IsLeader()) {
-                        db.Table<Schema::Tablet>().Key(tablet->GetLeader().Id).Update<Schema::Tablet::LeaderNode>(0);
+                        auto& leader = tablet->AsLeader();
+                        db.Table<Schema::Tablet>().Key(leader.Id).Update<Schema::Tablet::LeaderNode>(0);
+                        if (DrainSource && tablet->Node->BridgePileId == DrainSource) {
+                            leader.DrainSourcePile = DrainSource;
+                            Self->GetPile(DrainSource).MovingLeaders.insert(leader.Id);
+                            db.Table<Schema::Tablet>().Key(leader.Id).Update<Schema::Tablet::DrainSourcePile>(DrainSource.GetLocalDb());
+                        }
                     } else {
                         db.Table<Schema::TabletFollowerTablet>().Key(tablet->GetFullTabletId()).Update<Schema::TabletFollowerTablet::FollowerNode>(0);
                     }
@@ -78,8 +87,8 @@ ITransaction* THive::CreateRestartTablet(TFullTabletId tabletId) {
     return new TTxRestartTablet(tabletId, this);
 }
 
-ITransaction* THive::CreateRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId) {
-    return new TTxRestartTablet(tabletId, preferredNodeId, this);
+ITransaction* THive::CreateRestartTablet(TFullTabletId tabletId, TNodeId preferredNodeId, TBridgePileId drainSource) {
+    return new TTxRestartTablet(tabletId, preferredNodeId, this, drainSource);
 }
 
 ITransaction* THive::CreateForceRestartTablet(TFullTabletId tabletId) {

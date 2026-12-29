@@ -30,6 +30,7 @@ protected:
             {"movements", Movements});
         Hive->RemoveSubActor(this);
         Hive->BalancerNodes.erase(NodeId);
+        Hive->ProcessPileDrains();
         return IActor::PassAway();
     }
 

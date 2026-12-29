@@ -132,7 +132,9 @@ public:
             SwitchDrainOff<Schema::Node>(db, node);
         } else if (std::holds_alternative<TBridgePileId>(Target)) {
             TBridgePileInfo& pile = Self->GetPile(std::get<TBridgePileId>(Target));
-            SwitchDrainOff<Schema::BridgePile>(db, &pile);
+            if (!Self->HasTabletsToDrain(pile.Id)) {
+                SwitchDrainOff<Schema::BridgePile>(db, &pile);
+            }
         } else {
             Y_DEBUG_ABORT("Unexpected value in TDrainTarget");
         }
@@ -145,6 +147,16 @@ public:
             {"drainTarget", Target},
             {"status", NKikimrProto::EReplyStatus_Name(Status)},
             {"movements", Movements});
+        if (const auto* pileId = std::get_if<TBridgePileId>(&Target)) {
+            auto& pile = Self->GetPile(*pileId);
+            if (Self->BridgeInfo && !pile.DrainActor && std::exchange(pile.DrainRetry, false)) {
+                Self->StartPileDrain(pile);
+            }
+            // Resource availability may change without a node status event.
+            Self->SchedulePileDrainRetry(pile);
+        } else {
+            Self->ProcessPileDrains();
+        }
         for (const TActorId& initiator : Initiators) {
             Self->Send(initiator, new TEvHive::TEvDrainNodeResult(Status, Movements));
         }

@@ -309,8 +309,37 @@ protected:
                                            TEvLocal::TEvTabletStatus::EStatus status,
                                            TEvTablet::TEvTabletDead::EReason reason);
     ITransaction* CreateBootTablet(TTabletId tabletId);
+<<<<<<< HEAD
     ITransaction* CreateKillNode(TNodeId nodeId, const TActorId& local);
     ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups = {});
+=======
+    ITransaction* CreateKillNode(TNodeId nodeId, const TActorId& local, EHiveEventReason reason, TString reasonDetails);
+    struct TForcedReassignSnapshot {
+        THashMap<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> Groups;
+        ui64 StoragePoolRefreshRevision = 0;
+        bool Cancelled = false;
+    };
+
+    struct TForcedReassign {
+        std::shared_ptr<const TForcedReassignSnapshot> Snapshot;
+        NKikimrHive::TEvReassignTablet Request;
+        TActorId Requester;
+        bool NotifyOnRestart = false;
+    };
+
+    struct TEvApplyForcedReassign : TEventLocal<TEvApplyForcedReassign, TEvPrivate::EvApplyForcedReassign> {
+        TForcedReassign Reassign;
+
+        explicit TEvApplyForcedReassign(TForcedReassign reassign)
+            : Reassign(std::move(reassign))
+        {}
+    };
+
+    void EnqueueForcedReassign(TForcedReassign reassign);
+    void Handle(TEvApplyForcedReassign::TPtr& ev);
+    ITransaction* CreateUpdateTabletGroups(TTabletId tabletId, TEvHive::TEvReassignTablet::TPtr forcedRequest = {});
+    ITransaction* CreateUpdateTabletGroups(TForcedReassign reassign);
+>>>>>>> 1654f4011ac (fix overwriting state on empty reassign (#65238))
     ITransaction* CreateCheckTablets();
     ITransaction* CreateSyncTablets(const TActorId &local, NKikimrLocal::TEvSyncTablets& rec);
     ITransaction* CreateStopTablet(TTabletId tabletId, const TActorId& actorToNotify);

@@ -166,6 +166,11 @@ Y_UNIT_TEST(PrimitivesNotEqual) {
     UNIT_ASSERT(!CompareValues(TUnboxedValuePod(double(1.0)), double(2.0)));
 }
 
+Y_UNIT_TEST(InvalidBoolByte) {
+    UNIT_ASSERT_EXCEPTION_CONTAINS(AssertUnboxedValueElementEqual(TUnboxedValuePod(ui8(2)), true), yexception, "Invalid Bool byte: 2");
+    UNIT_ASSERT_EXCEPTION_CONTAINS(AssertUnboxedValueElementEqual(TBlockItem(ui8(2)), true), yexception, "Invalid Bool byte: 2");
+}
+
 Y_UNIT_TEST(StringEqual) {
     AssertUnboxedValueElementEqual(TUnboxedValue::Embedded("hello"), TString("hello"));
     AssertUnboxedValueElementEqual(TUnboxedValue::Embedded(""), TString(""));
@@ -225,6 +230,42 @@ Y_UNIT_TEST(MaybeNestedSecondLevel) {
     AssertUnboxedValueElementEqual(value, TMaybe<TMaybe<i32>>{TMaybe<i32>{}});
     UNIT_ASSERT(!CompareValues(value, TMaybe<TMaybe<i32>>{TMaybe<i32>{7}}));
     UNIT_ASSERT(!CompareValues(value, TMaybe<TMaybe<i32>>{}));
+}
+
+Y_UNIT_TEST(OptionalNull) {
+    const TMaybe<NTest::TSingularNull> present{NTest::TSingularNull{}};
+    AssertUnboxedValueElementEqual(TUnboxedValuePod().MakeOptional(), present);
+    UNIT_ASSERT(!CompareValues(TUnboxedValuePod(), present));
+    UNIT_ASSERT_EXCEPTION_CONTAINS(AssertUnboxedValueElementEqual(TUnboxedValuePod(true), NTest::TSingularNull{}), yexception, "Expected Null");
+}
+
+Y_UNIT_TEST(OptionalPgInt) {
+    AssertUnboxedValueElementEqual(TUnboxedValuePod(i32(-1)), NTest::TPgInt(-1));
+    AssertUnboxedValueElementEqual(TUnboxedValuePod(), NTest::TPgInt{});
+    UNIT_ASSERT(!CompareValues(TUnboxedValuePod(i32(0)), NTest::TPgInt{}));
+    const TMaybe<NTest::TPgInt> present{NTest::TPgInt{}};
+    AssertUnboxedValueElementEqual(TUnboxedValuePod().MakeOptional(), present);
+    UNIT_ASSERT(!CompareValues(TUnboxedValuePod(), present));
+}
+
+Y_UNIT_TEST(TaggedOptional) {
+    using TTagged = NTest::TTagged<TMaybe<TStringBuf>, NTest::ETag::A>;
+    AssertUnboxedValueElementEqual(TUnboxedValue::Embedded("value"), TTagged{TMaybe<TStringBuf>{"value"}});
+    AssertUnboxedValueElementEqual(TUnboxedValuePod(), TTagged{});
+    UNIT_ASSERT(!CompareValues(TUnboxedValue::Embedded(""), TTagged{}));
+}
+
+Y_UNIT_TEST(StructVariantUsesSortedMemberNames) {
+    using TLast = NTest::TStructMember<"z", TStringBuf>;
+    using TFirst = NTest::TStructMember<"a", TStringBuf>;
+    using TVariant = NTest::TStructVariant<TLast, TFirst>;
+    auto first = MakeVariant(0, TUnboxedValue::Embedded("same"));
+    auto last = MakeVariant(1, TUnboxedValue::Embedded("same"));
+    AssertUnboxedValueElementEqual(first, TVariant{TFirst{"same"}});
+    AssertUnboxedValueElementEqual(last, TVariant{TLast{"same"}});
+    UNIT_ASSERT(!CompareValues(first, TVariant{TLast{"same"}}));
+    UNIT_ASSERT(!CompareValues(last, TVariant{TLast{"other"}}));
+    UNIT_ASSERT_EXCEPTION_CONTAINS(AssertUnboxedValueElementEqual(MakeVariant(2, TUnboxedValuePod()), TVariant{}), yexception, "Variant index out of range: 2");
 }
 
 Y_UNIT_TEST(TupleEqual) {
@@ -479,13 +520,19 @@ Y_UNIT_TEST(GuidNotEqual) {
     UNIT_ASSERT(!CompareValues(item, other));
 }
 
-// DyNumber has one canonical byte encoding but many textual spellings decode to it
-// (e.g. "1.5" and "1.50"), so equality must be checked on both forms.
 Y_UNIT_TEST(DyNumberEqual) {
     const auto bytes = *NKikimr::NDyNumber::ParseDyNumberString("1.5");
     TBlockItem item{TStringRef(bytes)};
     AssertUnboxedValueElementEqual(item, NTest::TTestDyNumber("1.5"));
     AssertUnboxedValueElementEqual(item, NTest::TTestDyNumber("1.50"));
+}
+
+Y_UNIT_TEST(DyNumberDifferentEncoding) {
+    const NTest::TTestDyNumber expected("150e2");
+    auto padded = expected.ToBytes();
+    padded.push_back('\0');
+    UNIT_ASSERT(NKikimr::NDyNumber::IsValidDyNumber(padded));
+    UNIT_ASSERT(!CompareValues(TBlockItem{TStringRef(padded)}, expected));
 }
 
 Y_UNIT_TEST(DyNumberNotEqual) {

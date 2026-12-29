@@ -1014,7 +1014,9 @@ def normalize_plan_ids(plan, no_detailed=False):
                 if k == "DependsOn":
                     res[k] = sorted([remapOps.get(i) for i in v])
                 elif k == "Providers":
-                    res[k] = v
+                    res[k] = [dict(p, Id=remapProviders[p["Id"]]) for p in v]
+                elif k in {"Inputs", "Outputs"}:
+                    res[k] = [[remapProviders[pin[0]]] + pin[1:] for pin in v]
                 elif k in {'OperationRoot', 'Id'}:
                     res[k] = remapOps.get(v)
                 else:
@@ -1024,6 +1026,11 @@ def normalize_plan_ids(plan, no_detailed=False):
 
     if no_detailed:
         return {"Basic": subst_basic(plan["Basic"])}
+    # Providers are ordered by (path, kind), but IDs depend on first use.
+    providers = plan["Detailed"].get("Providers", [])
+    remapProviders = {p["Id"]: str(i) for i, p in enumerate(providers, 1)}
+    if len(remapProviders) != len(providers):
+        raise ValueError("Duplicate provider ID")
     return {"Basic": subst_basic(plan["Basic"]), "Detailed": subst_detailed(plan["Detailed"])}
 
 

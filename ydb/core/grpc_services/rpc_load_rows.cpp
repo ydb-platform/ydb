@@ -635,6 +635,14 @@ private:
                     errorMessage = "Cannot deserialize arrow batch with specified schema";
                     return false;
                 }
+                if (GetTableKind() == NSchemeCache::TSchemeCacheNavigate::KindColumnTable && IsBulkUpsertValidationEnabled()) {
+                    // Validate offsets before reading variable-length values.
+                    const auto status = Batch->ValidateFull();
+                    if (!status.ok()) {
+                        errorMessage = TStringBuilder() << "Invalid Arrow batch: " << status.ToString();
+                        return false;
+                    }
+                }
 
                 break;
             }

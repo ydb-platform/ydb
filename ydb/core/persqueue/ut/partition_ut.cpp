@@ -1,4 +1,5 @@
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/counters.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/common/blob_refcounter.h>
 #include <ydb/core/persqueue/events/internal.h>
@@ -10151,6 +10152,54 @@ private:
     TActorId Edge;
     std::function<void(const TActorContext&)> Body;
 };
+
+Y_UNIT_TEST_F(InitHeadBlobReadErrorRestartsTabletWithoutException, TPartitionFixture) {
+    // YDBBUGS-1707: KV envelope is OK, the head blob read itself is ERROR.
+    // Restart the tablet without raising an unhandled exception.
+    UNIT_ASSERT(Ctx.Defined());
+
+    Ctx->Runtime->GetAppData().FeatureFlags.SetEnableTabletRestartOnUnhandledExceptions(true);
+
+    auto counters = GetServiceCounters(Ctx->Runtime->GetAppData().Counters, "tablets");
+    UNIT_ASSERT(counters);
+    const i64 exceptionsBefore = counters->GetCounter("alerts_exception", true)->Val();
+
+    const TPartitionId partitionId{1};
+    CreatePartitionActor(partitionId, {}, false);
+
+    WaitConfigRequest();
+    SendConfigResponse({});
+
+    WaitDiskStatusRequest();
+    SendDiskStatusResponse();
+
+    WaitMetaReadRequest();
+    SendMetaReadResponse(0, 10, Nothing(), Nothing(), TInstant::Seconds(1));
+
+    WaitInfoRangeRequest();
+    SendInfoRangeResponse(partitionId.InternalPartitionId, {});
+
+    WaitDataRangeRequest();
+    SendDataRangeResponse(partitionId.InternalPartitionId, 0, 10, true);
+
+    WaitBlobReadRequest();
+
+    auto event = MakeHolder<TEvKeyValue::TEvResponse>();
+    event->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+    event->Record.SetErrorReason("blobstorage read failed");
+    auto* read = event->Record.AddReadResult();
+    read->SetStatus(NKikimrProto::ERROR);
+    read->SetMessage("BS EvGet query failed");
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+
+    auto poison = Ctx->Runtime->GrabEdgeEvent<TEvents::TEvPoison>(Ctx->Edge, TDuration::Seconds(1));
+    UNIT_ASSERT(poison);
+
+    auto initialized = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvInitComplete>(Ctx->Edge, TDuration::MilliSeconds(100));
+    UNIT_ASSERT(!initialized);
+
+    UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("alerts_exception", true)->Val(), exceptionsBefore);
+}
 
 Y_UNIT_TEST_F(InitWithMetaOffsetsButNoDataKeysNormalizesEmptyPartition, TPartitionFixture) {
     // Regression for #49507: meta says [0, 3804) but data range is NODATA.

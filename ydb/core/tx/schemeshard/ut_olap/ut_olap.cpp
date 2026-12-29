@@ -5628,6 +5628,33 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         UNIT_ASSERT(!ColumnTableHasColumn(description, "value"));
     }
 
+    Y_UNIT_TEST(RejectMoveAndDropLegacyIndexDestination) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableMoveIndex(true));
+        ui64 txId = 100;
+        CreateLegacyIndexTable(runtime, env, txId);
+
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "key_idx", "key", 0.01));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto before = DescribePrivatePath(runtime, "/MyRoot/Table");
+        TestDescribeResult(before, {NLs::ChildrenCount(1), NLs::ColumnTableIndexesCount(2)});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                MoveIndex { SourceName: "key_idx" DestinationName: "value_idx" ReplaceDestination: true }
+                DropIndexes: "value_idx"
+            }
+        )", {NKikimrScheme::StatusSchemeError});
+        const auto after = DescribePrivatePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString(),
+            before.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString());
+        TestDescribeResult(after, {NLs::ChildrenCount(1), NLs::ColumnTableIndexesCount(2)});
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "key_idx", EIndexTypeLocalBloomFilter, {"key"});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_idx"), {NLs::PathNotExist});
+    }
+
     Y_UNIT_TEST(AlterOwnerAfterReadOnlyCopy) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

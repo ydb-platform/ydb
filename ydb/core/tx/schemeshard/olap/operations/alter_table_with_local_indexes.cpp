@@ -77,11 +77,16 @@ TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextI
             }
         }
 
-        // Check for conflicts: move's source appearing in DropIndexes
+        // Check for conflicts: move's source or destination appearing in DropIndexes
         for (const auto& [sourceName, destinationName] : movedIndexNames) {
             if (droppedIndexNames.contains(sourceName)) {
                 return {CreateReject(NextPartId(nextId, result), NKikimrScheme::StatusSchemeError,
                     TStringBuilder() << "Cannot drop and move index '" << sourceName << "' in the same operation")};
+            }
+            if (droppedIndexNames.contains(destinationName)) {
+                return {CreateReject(NextPartId(nextId, result), NKikimrScheme::StatusSchemeError,
+                    TStringBuilder() << "Cannot move index '" << sourceName << "' to '" << destinationName
+                    << "' and drop the destination in the same operation")};
             }
         }
 

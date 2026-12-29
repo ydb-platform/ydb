@@ -128,8 +128,8 @@ TString BuildIndexOnValueAccessor(const NOlap::ISnapshotSchema& schema, const st
 
 Y_UNIT_TEST_SUITE(TMinMaxIndexBuild) {
     Y_UNIT_TEST_DUO(FloatingSpecialValues, UseDictionary) {
-        const auto schema =
-            MakeSchemaWithIndexesOnValue(true, UseDictionary ? NDictionary::TConstructor::GetClassNameStatic() : TString(), NScheme::NTypeIds::Double);
+        const auto schema = MakeSchemaWithIndexesOnValue(
+            true, UseDictionary ? NDictionary::TConstructor::GetClassNameStatic() : TString(), NScheme::NTypeIds::Double);
         for (const bool hasComparableValues : { false, true }) {
             arrow::DoubleBuilder values;
             UNIT_ASSERT(values.AppendNull().ok());

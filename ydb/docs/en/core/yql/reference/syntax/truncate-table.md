@@ -23,7 +23,6 @@ For `<table_name>`, specify the table name or its full path, for example `/Root/
 
 ## Limitations
 
-* `TRUNCATE TABLE` is not supported for read-only copies of column-oriented tables.
 * The operation cannot be interrupted or canceled after it has started.
 * The operation cannot be performed if the table has:
     - an [asynchronous secondary index](../../../concepts/query_execution/secondary_indexes.md#async),

@@ -537,9 +537,9 @@ def wait_for_feature_flags(
                 mismatches[address] = differences
         return not mismatches
 
-    assert wait_for(flags_applied, timeout_seconds=timeout, step_seconds=0.5, multiply=1), (
-        f"Expected feature flags {expected} for {database} on all nodes. Last mismatches: {mismatches}"
-    )
+    assert wait_for(
+        flags_applied, timeout_seconds=timeout, step_seconds=0.5, multiply=1
+    ), f"Expected feature flags {expected} for {database} on all nodes. Last mismatches: {mismatches}"
 
 
 def get_streaming_query_diagnostics(context, path: str) -> str:

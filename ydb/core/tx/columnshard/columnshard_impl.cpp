@@ -735,8 +735,8 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     StartCompactionDataFetching(indexChanges, std::move(cpu));
 }
 
-void TColumnShard::StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
-    std::shared_ptr<NOlap::TCompactionCpu> cpu) {
+void TColumnShard::StartCompactionDataFetching(
+    const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges, std::shared_ptr<NOlap::TCompactionCpu> cpu) {
     const ui64 compactionStageMemoryLimit =
         HasAppData() ? AppDataVerified().ColumnShardConfig.GetCompactionStageMemoryLimit() : NOlap::TGlobalLimits::GeneralCompactionMemoryLimit;
     auto actualIndexInfo = TablesManager.GetPrimaryIndex()->GetVersionedIndexReadonlyCopy();

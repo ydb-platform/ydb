@@ -40,7 +40,7 @@ std::optional<TDuration> TCompactionCpu::TryAcquire() {
     }
 
     if (!Work) {
-        Query = Scheduler->AddOrUpdateQuery(Pool.DatabaseId, Pool.PoolId, QueryId, /*initialMemoryDemand=*/0, /*requireConfiguredPool=*/true).first;
+        Query = Scheduler->AddOrUpdateQuery(Pool.DatabaseId, Pool.PoolId, QueryId, 0, /*requireConfiguredPool=*/true).first;
         if (!Query) {
             return TDuration::Seconds(1);
         }

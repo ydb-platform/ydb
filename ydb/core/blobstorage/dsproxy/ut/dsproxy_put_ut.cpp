@@ -888,7 +888,7 @@ Y_UNIT_TEST(MultiPutTimeStatsAfterPartialReply) {
     testState.CreatePutRequests(blobs, std::back_inserter(requests),
         TEvBlobStorage::TEvPut::TacticDefault, NKikimrBlobStorage::TabletLog);
     runtime.Register(env.CreatePutRequestActor(requests, TEvBlobStorage::TEvPut::TacticDefault,
-        NKikimrBlobStorage::TabletLog).release());
+        NKikimrBlobStorage::TabletLog).release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
     runtime.Register(CreateRequestReportingThrottler(1, 60000, 1));
 
     size_t statsEvents = 0;
@@ -917,9 +917,7 @@ Y_UNIT_TEST(MultiPutTimeStatsAfterPartialReply) {
     TEvBlobStorage::TEvPutResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, blobs[1].Id);
     UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
-    TDispatchOptions options;
-    options.FinalEvents.emplace_back(TEvTimeStats::EventType);
-    runtime.DispatchEvents(options);
+    runtime.GrabEdgeEventRethrow<TEvTimeStats>(env.FakeProxyActorId);
     UNIT_ASSERT_VALUES_EQUAL(statsEvents, 1);
 }
 

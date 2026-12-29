@@ -23,6 +23,8 @@ namespace NKikimr::NArrow::NAccessor {
 
 namespace {
 
+using ESerializationHeader = TMinMax::ESerializationHeader;
+
 constexpr ui32 PkColumnId = 1;
 constexpr ui32 ValueColumnId = 2;
 constexpr ui32 MinMaxIndexId = 1001;
@@ -207,12 +209,11 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexBuild) {
 // Compaction of portions written before the indexed column was added to the table: the index is built with no data
 // of that column at all.
 Y_UNIT_TEST_SUITE(TIndexAbsentColumn) {
-    // The payload must be a null TMinMax in the min_max binary format (ASCII '0'), not the generic one-byte placeholder:
-    // TMinMax::FromBinaryString treats anything but '0' as a flag followed by lengths and values.
+    // An absent column uses the current all-NULL representation of the min/max index.
     Y_UNIT_TEST(MinMaxBuildsNull) {
         const auto schema = MakeSchemaWithIndexesOnValue();
         const TString data = BuildIndexOnAbsentColumn(*schema, MinMaxIndexId);
-        UNIT_ASSERT_VALUES_EQUAL(data, TString("0"));
+        UNIT_ASSERT_VALUES_EQUAL(data, TString(1, static_cast<char>(ESerializationHeader::AllNulls)));
         UNIT_ASSERT_VALUES_EQUAL(data, TMinMax::MakeNull(arrow::int32()).ToBinaryString());
         UNIT_ASSERT(TMinMax::FromBinaryString(data, arrow::int32()).IsNull());
 

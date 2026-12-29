@@ -22,9 +22,15 @@ namespace NKikimr::NArrow::NAccessor {
 
 namespace {
 
+using ESerializationHeader = TMinMax::ESerializationHeader;
+
+// Unsupported header values, including all low-bit combinations of a future format.
+constexpr ui8 UnknownSerializationHeaders[] = { '2', '3', 0x7f, 0x84, 0x85, 0x86, 0x87, 0xff };
+
 void CheckRoundTrip(const TMinMax& original) {
     TString serialized = original.ToBinaryString();
-    UNIT_ASSERT_VALUES_EQUAL(serialized[0], original.IsNull() ? '0' : '1');
+    const auto expectedHeader = original.IsNull() ? ESerializationHeader::AllNulls : ESerializationHeader::MinMaxWithoutFlags;
+    UNIT_ASSERT_VALUES_EQUAL(serialized[0], static_cast<char>(expectedHeader));
     TMinMax restored = TMinMax::FromBinaryString(serialized, original.Min()->type);
 
     if (original.IsNull()) {
@@ -48,7 +54,8 @@ Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
 
         for (const bool hasNulls : { false, true }) {
             const TString data = TIndexData(bounds, hasNulls, false).ToBinaryString();
-            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui8>(data[0]), hasNulls ? 0x81 : 0x80);
+            const auto expectedHeader = hasNulls ? ESerializationHeader::MinMaxWithNulls : ESerializationHeader::MinMaxWithoutNullsOrNaNs;
+            UNIT_ASSERT_VALUES_EQUAL(data[0], static_cast<char>(expectedHeader));
             const auto restored = TIndexData::FromBinaryString(data, type);
             UNIT_ASSERT(restored.HasNulls() == hasNulls);
             UNIT_ASSERT(restored.HasNaNs() == false);
@@ -67,12 +74,13 @@ Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
         UNIT_ASSERT(legacy.MaxComparableValue()->Equals(bounds.Max()));
         UNIT_ASSERT(!legacy.HasNulls().has_value());
         UNIT_ASSERT(legacy.HasNaNs() == false);
-        for (const TString& data : { TString("0"), TString(1, '\0') }) {
+        for (const auto header : { ESerializationHeader::AllNulls, ESerializationHeader::LegacyAllNulls }) {
+            const TString data(1, static_cast<char>(header));
             const auto allNull = TIndexData::FromBinaryString(data, type);
             UNIT_ASSERT(!allNull.HasComparableValues());
             UNIT_ASSERT(allNull.HasNulls() == true);
             UNIT_ASSERT(allNull.HasNaNs() == false);
-            UNIT_ASSERT_VALUES_EQUAL(allNull.ToBinaryString(), "0");
+            UNIT_ASSERT_VALUES_EQUAL(allNull.ToBinaryString(), TString(1, static_cast<char>(ESerializationHeader::AllNulls)));
         }
     }
 
@@ -82,7 +90,7 @@ Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
         const TMinMax bounds(
             *arrow::StructScalar::Make({ std::make_shared<arrow::Int32Scalar>(-10), std::make_shared<arrow::Int32Scalar>(20) }, { "min", "max" })
                  .ValueOrDie());
-        for (const ui8 header : { ui8('2'), ui8('3'), ui8(0x7f), ui8(0x84), ui8(0x85), ui8(0x86), ui8(0x87), ui8(0xff) }) {
+        for (const ui8 header : UnknownSerializationHeaders) {
             auto wire = bounds.ToBinaryString();
             wire[0] = static_cast<char>(header);
             const auto data = TIndexData::FromBinaryString(wire, type);
@@ -155,10 +163,14 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
             using TValue = typename TArrowType::c_type;
             const auto type = arrow::TypeTraits<TArrowType>::type_singleton();
             // Every nonempty combination of comparable values, NULL and NaN.
-            for (ui8 flags = 1; flags < 8; ++flags) {
-                const bool hasNulls = flags & 1;
-                const bool hasNaNs = flags & 2;
-                const bool hasComparableValues = flags & 4;
+            for (const auto& [hasNulls, hasNaNs, hasComparableValues, expectedHeader] :
+                { std::tuple{ true, false, false, ESerializationHeader::AllNulls },
+                    std::tuple{ false, true, false, ESerializationHeader::MinMaxWithNaNs },
+                    std::tuple{ true, true, false, ESerializationHeader::MinMaxWithNullsAndNaNs },
+                    std::tuple{ false, false, true, ESerializationHeader::MinMaxWithoutNullsOrNaNs },
+                    std::tuple{ true, false, true, ESerializationHeader::MinMaxWithNulls },
+                    std::tuple{ false, true, true, ESerializationHeader::MinMaxWithNaNs },
+                    std::tuple{ true, true, true, ESerializationHeader::MinMaxWithNullsAndNaNs } }) {
                 TBuilder builder;
                 if (hasNulls) {
                     UNIT_ASSERT(builder.AppendNull().ok());
@@ -172,7 +184,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
                 const auto array = builder.Finish().ValueOrDie();
                 const auto original = TIndexData::Build(std::make_shared<TTrivialArray>(array));
                 const TString wire = original.ToBinaryString();
-                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui8>(wire[0]), flags == 1 ? ui8('0') : ui8(0x80 | (flags & 3)));
+                UNIT_ASSERT_VALUES_EQUAL(wire[0], static_cast<char>(expectedHeader));
                 const auto restored = TIndexData::FromBinaryString(wire, type);
                 for (const auto* data : { &original, &restored }) {
                     UNIT_ASSERT(data->HasNulls() == hasNulls);
@@ -225,7 +237,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
         for (const auto& values :
             { array, MakeDoubleArray({ std::nullopt, 5, 10 }), MakeDoubleArray({ 5, 10, std::numeric_limits<double>::quiet_NaN() }) }) {
             const auto wire = values->GetMinMaxScalars().ToBinaryString();
-            UNIT_ASSERT_VALUES_EQUAL(wire[0], '1');
+            UNIT_ASSERT_VALUES_EQUAL(wire[0], static_cast<char>(ESerializationHeader::MinMaxWithoutFlags));
             const auto data = TIndexData::FromBinaryString(wire, arrow::float64());
             UNIT_ASSERT(!data.HasNaNs().has_value());
             UNIT_ASSERT(!data.HasNulls().has_value());
@@ -266,7 +278,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
         const auto nanBounds = MakeChunkFromScalars(nanScalar, nanScalar);
         for (const auto& bounds : { comparableBounds, noComparableBounds, nanBounds }) {
             const auto legacy = TIndexData::FromBinaryString(bounds.ToBinaryString(), arrow::float64());
-            for (const ui8 header : { ui8('2'), ui8('3'), ui8(0x7f), ui8(0x84), ui8(0x85), ui8(0x86), ui8(0x87), ui8(0xff) }) {
+            for (const ui8 header : UnknownSerializationHeaders) {
                 auto wire = bounds.ToBinaryString();
                 wire[0] = static_cast<char>(header);
                 const auto data = TIndexData::FromBinaryString(wire, arrow::float64());

@@ -1,3 +1,5 @@
+* Added `NSecret::TSecretClient::ReadSecret` to retrieve schema secret values.
+
 ## v3.32.0
 
 * Fixed a deadlock when a Topic ACK handler releases the last producer reference. Write session event handlers and `WaitEvent` subscribers can now release the session during notification.

@@ -26,6 +26,8 @@ private:
     void Handle(TEvYdbProxy::TEvCommitOffsetRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvCreateTopicReaderRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev);
+    void Handle(TEvYdbProxy::TEvDescribeSecretRequest::TPtr& ev);
+    void Handle(TEvYdbProxy::TEvReadSecretRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeConsumerRequest::TPtr& ev);
     void Handle(TEvYdbProxy::TEvDescribeTopicRequest::TPtr& ev);

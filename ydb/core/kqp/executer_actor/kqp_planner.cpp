@@ -687,12 +687,13 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
-    const ui64 initialMemoryLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
-    const ui64 heavyMemoryLimit = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
-    const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit, initialMemoryLimit, heavyMemoryLimit);
+    auto initialMemoryLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
+    const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit,
+        CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
 
     // the task starts with it and returns it when its compute actor terminates
     auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
+
     if (!rmResult) {
         return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
     }
@@ -769,10 +770,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
     if (auto err = AssignTasksToNodes()) {
         return err;
     }
-    return StartTaskExecution();
-}
 
-std::unique_ptr<IEventHandle> TKqpPlanner::StartTaskExecution() {
     const auto scanTasksCount = TasksGraph.GetTasks().size() - UnassignedTasks.size();
 
     YDB_LOG_DEBUG("Task placement snapshot after planning",
@@ -827,8 +825,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::StartTaskExecution() {
         return nullptr;
     };
 
-    if (UnassignedTasks.empty() && TasksPerNode.size() == 1
-            && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
+    if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
         // to execute this task locally so we can avoid useless overhead for remote task launching.
         for (auto& [shardId, tasks]: TasksPerNode) {

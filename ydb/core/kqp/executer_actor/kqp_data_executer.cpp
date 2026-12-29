@@ -125,40 +125,36 @@ public:
         return false;
     }
 
-    bool CanRunTasksLocally() const {
-        return !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
-    }
-
-    const NKikimrTxDataShard::TKqpVectorSearchSettings* FindSnapshotlessHnswSearch() const {
+    bool CanDeferHnswSnapshot() const {
         if (Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
                 || !AppData()->FeatureFlags.GetEnableHnswIndex()
-                || !ReadOnlyTx || GetSnapshot().IsValid() || !CanRunTasksLocally()
-                || HasPersistentChannels || GetUserRequestContext()->IsStreamingQuery) {
-            return nullptr;
+                || HasExternalSources || HasDatashardSourceScan
+                || GetUserRequestContext()->IsStreamingQuery) {
+            return false;
         }
 
         // A single covered, unprefixed search can defer the snapshot decision
         // until its read actor knows which posting shards it will read.
-        const NKikimrTxDataShard::TKqpVectorSearchSettings* search = nullptr;
+        bool hasHnswSearch = false;
         for (const auto& task : TasksGraph.GetTasks()) {
             if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {
-                return nullptr;
+                return false;
             }
             for (const auto& input : task.Inputs) {
                 if (input.Type() == TTaskInputType::Source) {
-                    return nullptr;
+                    return false;
                 }
                 if (input.Transform) {
                     const auto* settings = input.Meta.VectorSearchSettings;
-                    if (search || !settings || !settings->HasHnswEfSearch()
+                    if (hasHnswSearch || !settings || !settings->HasHnswEfSearch()
                             || settings->GetHasPrefix() || !settings->GetPostingCovers()) {
-                        return nullptr;
+                        return false;
                     }
-                    search = settings;
+                    hasHnswSearch = true;
                 }
             }
         }
-        return search;
+        return hasHnswSearch;
     }
 
     bool ForceAcquireSnapshot() const {
@@ -822,7 +818,8 @@ private:
         size_t sourceScanPartitionsCount = 0;
 
         if (!graphRestored) {
-            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get(), BuildPlacementParams(CanRunTasksLocally()));
+            const bool mayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+            sourceScanPartitionsCount = TasksGraph.BuildAllTasks({}, ResourcesSnapshot, Stats.get(), BuildPlacementParams(mayRunTasksLocally));
         }
 
         TIssue validateIssue;
@@ -1001,37 +998,7 @@ private:
     }
 
     void OnShardsResolve() {
-        auto& meta = TasksGraph.GetMeta();
-        meta.SinglePartitionOptAllowed = !HasOlapTable && !meta.UnknownAffectedShardCount && !HasExternalSources;
-        meta.MayRunTasksLocally = CanRunTasksLocally();
-
-        if (const auto* search = FindSnapshotlessHnswSearch()) {
-            BuildPlanner();
-            if (auto error = Planner->AssignTasksToNodes()) {
-                TlsActivationContext->Send(error.release());
-                return;
-            }
-
-            // An older remote worker may lack the shared-snapshot fallback.
-            const auto localNodeId = SelfId().NodeId();
-            if (AllOf(TasksGraph.GetTasks(), [localNodeId](const auto& task) { return task.Meta.ExpectedNodeId == localNodeId; })) {
-                ContinueExecute(/* snapshotDeferredForLocalHnswSearch */ true);
-                return;
-            }
-
-            // Honor the planner's remote placement when starting these tasks.
-            meta.SinglePartitionOptAllowed = false;
-            const auto& posting = search->GetPostingTable();
-            const auto& tableId = posting.GetTableId();
-            const TTableId postingTable(tableId.GetOwnerId(), tableId.GetTableId(), posting.GetSchemaVersion());
-            if (!AnyOf(TableIdsForSnapshot, [&](const auto& id) { return id.HasSamePath(postingTable); })) {
-                TableIdsForSnapshot.push_back(postingTable);
-            }
-            AcquireSnapshot();
-            return;
-        }
-
-        if (ForceAcquireSnapshot()) {
+        if (ForceAcquireSnapshot() && !CanDeferHnswSnapshot()) {
             AcquireSnapshot();
             return;
         }
@@ -1242,13 +1209,12 @@ private:
     using TEvWriteTxs = THashMap<ui64, NKikimrDataEvents::TEvWrite*>;
     using TTopicTabletTxs = NTopic::TTopicOperationTransactions;
 
-    void ContinueExecute(bool snapshotDeferredForLocalHnswSearch = false) {
+    void ContinueExecute() {
         if (VectorExecution) {
             Become(&TThis::VectorExecuteState);
             RunVectorWork(&TThis::StartVectorExecution);
             return;
         }
-        TasksGraph.GetMeta().UseFollowers = snapshotDeferredForLocalHnswSearch || GetUseFollowers();
         OnEmptyResult();
 
         StartStreamingQueryActors();
@@ -1287,6 +1253,10 @@ private:
 
         LWTRACK(KqpDataExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, ComputeTasks.size());
 
+        auto& meta = TasksGraph.GetMeta();
+        meta.SinglePartitionOptAllowed = !HasOlapTable && !meta.UnknownAffectedShardCount && !HasExternalSources;
+        meta.MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
         if (!isSubmitSuccessful) {
             return false;
@@ -1301,7 +1271,7 @@ private:
             {"readOnly", ReadOnlyTx},
             {"immediate", ImmediateTx},
             {"pendingComputeTasks", Planner ? Planner->GetPendingComputeTasks().size() : 0},
-            {"useFollowers", TasksGraph.GetMeta().UseFollowers},
+            {"useFollowers", GetUseFollowers()},
             {"traceId", TraceId()});
 
         // error
@@ -1369,7 +1339,7 @@ private:
 
         Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
-        if (TasksGraph.GetMeta().UseFollowers) {
+        if (GetUseFollowers()) {
             Send(MakePipePerNodeCacheID(true), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
 

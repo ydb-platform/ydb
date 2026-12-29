@@ -1556,8 +1556,13 @@ protected:
         };
     }
 
-    void BuildPlanner() {
+    [[nodiscard]] bool BuildPlannerAndSubmitTasks() {
         auto& tasksSpan = ExecuterStateSpan.GetTraceId() ? ExecuterStateSpan : ExecuterSpan;
+        if (TraceStats) {
+            for (const auto& [id, stage] : TasksGraph.GetStagesInfo()) {
+                TraceStats->StartStage(tasksSpan, {id.TxId, id.StageId}, stage.Meta.GetStage(id), stage.Tasks.size());
+            }
+        }
         Planner = CreateKqpPlanner({
             .TasksGraph = TasksGraph,
             .TxId = TxId,
@@ -1587,21 +1592,8 @@ protected:
             .EnableWatermarks = EnableWatermarks,
             .StreamingQuery = CheckpointCoordinatorId || StreamingQueryNodesManagerId ? StreamingQuery.get() : nullptr,
         });
-    }
 
-    [[nodiscard]] bool BuildPlannerAndSubmitTasks() {
-        if (TraceStats) {
-            auto& tasksSpan = ExecuterStateSpan.GetTraceId() ? ExecuterStateSpan : ExecuterSpan;
-            for (const auto& [id, stage] : TasksGraph.GetStagesInfo()) {
-                TraceStats->StartStage(tasksSpan, {id.TxId, id.StageId}, stage.Meta.GetStage(id), stage.Tasks.size());
-            }
-        }
-        const bool tasksPlaced = bool(Planner);
-        if (!tasksPlaced) {
-            BuildPlanner();
-        }
-
-        auto err = tasksPlaced ? Planner->StartTaskExecution() : Planner->PlanExecution();
+        auto err = Planner->PlanExecution();
         if (err) {
             TlsActivationContext->Send(err.release());
             return false;

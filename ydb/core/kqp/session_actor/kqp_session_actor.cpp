@@ -1390,19 +1390,20 @@ public:
             return false;
         }
 
-        // A snapshot selected by the vector reader is local to that physical
-        // transaction. Hold a query snapshot if another table read follows it.
-        bool hasLaterTableRead = false;
-        for (auto tx = transactions.rbegin(); tx != transactions.rend(); ++tx) {
-            if (hasLaterTableRead) {
-                if (HasHnswVectorSearch(*tx, /* allowPrefix */ false)) {
-                    return true;
-                }
-            } else {
-                hasLaterTableRead = AnyOf(tx->GetTables(), [](const auto& table) {
-                    return table.GetKind() == NKqpProto::TABLE_KIND_DS || table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
-                });
+        // A snapshot selected by a vector reader applies only to its physical
+        // transaction. Share a query snapshot with table reads in other phases.
+        bool hasHnswSearch = false;
+        bool hasTableRead = false;
+        for (const auto& tx : transactions) {
+            const bool readsHnsw = HasHnswVectorSearch(tx, /* allowPrefix */ false);
+            const bool readsTable = readsHnsw || AnyOf(tx.GetTables(), [](const auto& table) {
+                return table.GetKind() == NKqpProto::TABLE_KIND_DS || table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
+            });
+            if ((hasTableRead && readsHnsw) || (hasHnswSearch && readsTable)) {
+                return true;
             }
+            hasHnswSearch |= readsHnsw;
+            hasTableRead |= readsTable;
         }
         return false;
     }

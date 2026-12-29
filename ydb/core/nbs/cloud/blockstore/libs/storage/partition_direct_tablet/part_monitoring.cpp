@@ -48,6 +48,9 @@ std::optional<EChaosMode> ParseChaosMode(TStringBuf action)
     if (action == "enable") {
         return EChaosMode::Enabled;
     }
+    if (action == "lose_write_replies") {
+        return EChaosMode::WriteRepliesLost;
+    }
     return std::nullopt;
 }
 
@@ -494,6 +497,41 @@ bool TPartitionActor::OnRenderAppHtmlPage(
         reply << "<meta http-equiv='refresh' content='0; ?TabletID="
               << TabletID() << "&page=dbg&dbg=" << *data.SelectedDbg << "'/>";
         ctx.Send(ev->Sender, new NMon::TEvRemoteHttpInfoRes(reply));
+        return true;
+    }
+
+    // The "Remove" button of a host. POST only: link prefetching must not
+    // remove hosts. The DBG validates the removal itself.
+    if (page == EMonPage::Dbg && data.SelectedDbg &&
+        cgi.Get("action") == "removehost" &&
+        ev->Get()->GetMethod() == HTTP_METHOD_POST)
+    {
+        ui32 host = 0;
+        const bool hasValidHost = cgi.Has("host") &&
+                                  TryFromString(cgi.Get("host"), host) &&
+                                  host < MaxHostCount;
+        auto dbg = FastPathService->GetDirectBlockGroup(*data.SelectedDbg);
+        const bool requested = hasValidHost && dbg;
+        if (requested) {
+            LOG_INFO(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Mon page requested RemoveHost dbgId=%u hostIndex=%s",
+                LogTitle.GetWithTime().c_str(),
+                *data.SelectedDbg,
+                PrintHostIndex(static_cast<THostIndex>(host)).c_str());
+
+            dbg->RequestRemoveHost(static_cast<THostIndex>(host));
+        }
+
+        ctx.Send(
+            ev->Sender,
+            new NMon::TEvRemoteHttpInfoRes(MakeRedirectResponse(
+                TabletID(),
+                "dbg",
+                requested ? "Remove host requested."
+                          : "Invalid remove host request.",
+                TStringBuilder() << "&dbg=" << *data.SelectedDbg)));
         return true;
     }
 

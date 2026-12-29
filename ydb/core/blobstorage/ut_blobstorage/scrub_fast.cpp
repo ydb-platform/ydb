@@ -52,7 +52,7 @@ void Test() {
                     auto ev = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead);
                     ev->AddExtremeQuery(id, 0, 0);
-                    runtime->Send(IEventHandle::Create(queueId, sender, ev.release()), sender.NodeId());
+                    runtime->Send(IEventHandle::New(queueId, sender, ev.release()), sender.NodeId());
                     auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender);
                     auto& record = reply->Get()->Record;
                     UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
@@ -87,7 +87,7 @@ void Test() {
             Y_ABORT_UNLESS(it != env.PDiskMockStates.end());
 
             const TActorId sender = runtime->AllocateEdgeActor(vdiskActorId.NodeId());
-            env.Runtime->Send(IEventHandle::Create(vdiskActorId, sender, NActors::NewEvent<TEvBlobStorage::TEvCaptureVDiskLayout>()), sender.NodeId());
+            env.Runtime->Send(IEventHandle::New(vdiskActorId, sender, NActors::NewEvent<TEvBlobStorage::TEvCaptureVDiskLayout>()), sender.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCaptureVDiskLayoutResult>(sender);
 
             for (auto& item : res->Get()->Layout) {
@@ -118,7 +118,7 @@ void Test() {
             Y_ABORT_UNLESS(it != env.PDiskMockStates.end());
 
             const TActorId sender = runtime->AllocateEdgeActor(vdiskActorId.NodeId());
-            env.Runtime->Send(IEventHandle::Create(vdiskActorId, sender, NActors::NewEvent<TEvBlobStorage::TEvCaptureVDiskLayout>()), sender.NodeId());
+            env.Runtime->Send(IEventHandle::New(vdiskActorId, sender, NActors::NewEvent<TEvBlobStorage::TEvCaptureVDiskLayout>()), sender.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCaptureVDiskLayoutResult>(sender);
 
             bool anyPartReadable = false;
@@ -282,7 +282,7 @@ Y_UNIT_TEST_SUITE(ScrubFast) {
         auto request = NActors::MakeEventUnique<TEvRecoverBlob>();
         request->Deadline = deadline;
         request->Items.emplace_back(id, NMatrix::TVectorType::MakeOneHot(0, 3), info->Type, TDiskPart());
-        auto event = IEventHandle::CreateUnique(vdisk, edge, request.release());
+        auto event = IEventHandle::MakeUnique(vdisk, edge, request.release());
         event->Rewrite(TEvBlobStorage::EvForwardToSkeleton, vdisk);
         env.Runtime->Send(std::move(event), edge.NodeId());
         const auto result = env.WaitForEdgeActorEvent<TEvRecoverBlobResult>(edge, true, deadline + TDuration::Seconds(1));

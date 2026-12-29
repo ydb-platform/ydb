@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -70,8 +71,7 @@ using namespace NKikimr::NKqp::NYqlTests;
 void TestFilter(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -499,6 +499,7 @@ std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_
     config->SetEnableFoldUdfs(foldUdfs);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackOnMultipleStatements(false);
     config->SetDefaultCostBasedOptimizationLevel(4);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
     auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -528,8 +529,7 @@ std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_
 void TestQueryClient(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());

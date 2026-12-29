@@ -88,6 +88,8 @@ message TConnectionParams {
         TOAuthToken OAuthToken = 4;
         TIamCredentials IamCredentials = 7;
     }
+    // Identifies one resolution of the source credential, even when its value is unchanged.
+    optional string CredentialInstanceId = 8;
 }
 
 message TConsistencySettings {
@@ -213,7 +215,7 @@ message TReplicationConfig {
     // The controller records this at CREATE so target discovery can resume after a restart.
     optional bool ReplicateChangefeeds = 17 [default = false];
     // Mirror topic data and consumer offsets independently of global table commits.
-    optional bool AllowRowForTopicsInGlobal = 18 [default = false];
+    optional bool AllowRowConsistencyForTopics = 18 [default = false];
 
     reserved 6; // InitialSync
 }
@@ -372,6 +374,7 @@ message TEvDescribeReplicationResult {
     optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
     // 10 and 11 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSyncState SchemaSync = 12;
+    optional bool AllowRowConsistencyForTopics = 13;
 }
 
 message TSchemaSyncState {
@@ -400,9 +403,22 @@ message TSchemaSyncState {
     }
 
     message TNotReplicatedObject {
+        message TTopicKind {
+        }
+        message TTableKind {
+        }
+
+        reserved 3;
+        reserved "Topic";
+
         optional string SrcPath = 1;
         optional string Reason = 2;
-        optional bool Topic = 3; // the controller's local db only
+        // The controller's local db only.
+        optional string SrcIdentity = 4;
+        oneof Kind { // a skipped table or topic; neither for an index or another path type
+            TTopicKind TopicKind = 5;
+            TTableKind TableKind = 6;
+        }
     }
 
     optional bool Enabled = 1;
@@ -588,6 +604,11 @@ message TEvWorkerStatus {
         REASON_SOURCE_OFFSET_MISMATCH = 5;
     }
 
+    enum EErrorKind {
+        ERROR_KIND_UNSPECIFIED = 0;
+        ERROR_KIND_SOURCE_AUTHENTICATION = 1;
+    }
+
     optional TWorkerIdentity Worker = 1;
     optional EStatus Status = 2;
     optional EReason Reason = 3;
@@ -595,6 +616,8 @@ message TEvWorkerStatus {
     optional uint32 LagMilliSeconds = 5;
     optional TWorkerStats Stats = 6;
     optional uint64 SourceCommittedOffset = 7;
+    optional EErrorKind ErrorKind = 8;
+    optional string CredentialInstanceId = 9;
 }
 
 message TEvWorkerDataEnd {

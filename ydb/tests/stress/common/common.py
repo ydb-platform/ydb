@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 _WORKER_SHUTDOWN_TIMEOUT = 90
 
 
-def idempotent_ddl_retry_settings():
+def idempotent_retry_settings():
     # Explicit settings bypass the pool's policy selection. Start with the
     # current worker's policy so we keep its stop callback and backoff.
     settings = maybe_extended_retry_settings() or ydb.RetrySettings()
@@ -70,7 +70,7 @@ class YdbClient:
     def drop_table(self, path_to_table):
         if self.use_query_service:
             drop_table_if_exists(path_to_table, lambda sql: self.query(
-                sql, is_ddl=True, retry_settings=idempotent_ddl_retry_settings(), log_error=False
+                sql, is_ddl=True, retry_settings=idempotent_retry_settings(), log_error=False
             ))
         else:
             self.session_pool.retry_operation_sync(lambda session: session.drop_table(path_to_table))

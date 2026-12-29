@@ -6550,7 +6550,10 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
             auto lambda = node->Child(i + 1);
             switchLambdaArgs.push_back(lambda->Head().HeadPtr());
             if (&lambda->Head().Head() == &lambda->Tail()) {
-                // Trivial lambda
+                // Switch flattens variant results, but the rewrite uses one alternative per handler.
+                if (!singleHandler && GetSeqItemType(*lambda->GetTypeAnn()).GetKind() == ETypeAnnotationKind::Variant) {
+                    return node;
+                }
                 ordered = ordered || lambda->GetConstraint<TSortedConstraintNode>();
                 lambdas.emplace_back();
                 castStructs.emplace_back();

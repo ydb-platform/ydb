@@ -1,7 +1,5 @@
 #include "blob_recovery_impl.h"
 
-#include <bit>
-
 #define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_SCRUB
 
 namespace NKikimr {
@@ -181,10 +179,16 @@ namespace NKikimr {
     }
 
     NKikimrProto::EReplyStatus TBlobRecoveryActor::ProcessItemData(TEvRecoverBlobResult::TItem& item) {
-        if (item.GetAvailableParts().IsSupersetOf(item.Needed)) {
+        const auto available = item.GetAvailableParts();
+        if (available.IsSupersetOf(item.Needed)) {
             return NKikimrProto::OK;
         }
-        const ui32 numParts = std::popcount(item.PartsMask);
+        ui32 numParts = 0;
+        for (ui8 i : available) {
+            if (Info->Type.PartSize(TLogoBlobID(item.BlobId, i + 1))) {
+                ++numParts;
+            }
+        }
         if (numParts >= Info->Type.MinimalRestorablePartCount()) {
             Y_DEBUG_ABORT_UNLESS(item.Parts.size() == Info->Type.TotalPartCount());
 

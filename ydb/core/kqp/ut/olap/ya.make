@@ -49,6 +49,7 @@ END()
 
 RECURSE_FOR_TESTS(
     indexes
+    nullable_pk
     types
     operations
     statistics

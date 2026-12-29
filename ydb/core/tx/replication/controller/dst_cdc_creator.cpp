@@ -267,8 +267,9 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckTopic(record, SchemeShardId, Owner, error)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, error);
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckTopic(record, SchemeShardId, Owner, error, failure)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, error, failure);
         }
 
         if (Cdc.NeedsDisable) {
@@ -383,7 +384,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(RetryGeneration));
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -508,7 +509,8 @@ public:
             && Cdc.Settings.Consumer == Topic.GetReplicationSourceConsumer();
         const bool validDefinition = Definition.GetTopicPartitions()
             && Definition.GetStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled;
-        if (!Cdc.InitialCreateTxId || !validConsumer || !validDefinition) {
+        const bool validIntent = Cdc.AttachExisting || Cdc.InitialCreateTxId;
+        if (!validIntent || !validConsumer || !validDefinition) {
             return Error(NKikimrScheme::StatusInvalidParameter, "Incomplete saved CDC creation request");
         }
         AllocateTxId();

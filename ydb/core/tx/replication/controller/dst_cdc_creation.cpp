@@ -228,7 +228,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
 }
 
 bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error)
+        const TString& owner, TString& error, ECdcCreateFailure& failure)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -243,35 +243,45 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         return false;
     }
 
-    if (config.GetPartitionConfig().HasMirrorFrom()
-        || std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
-        || topic.GetTotalGroupCount() != Definition.GetTopicPartitions())
-    {
+    if (self.GetOwner() != owner || !self.GetACL().empty()) {
+        error = "CDC destination requires inherited owner and ACL";
+        return false;
+    }
+    if (config.GetPartitionConfig().HasMirrorFrom()) {
         error = "CDC destination topic configuration changed";
         return false;
+    }
+
+    const auto incompatible = [&](const char* reason) {
+        // An enabled feed still publishes locally. FORCE and DROP can leave it untouched.
+        if (NeedsDisable) {
+            failure = ECdcCreateFailure::IncompatibleStream;
+        }
+        error = reason;
+        return false;
+    };
+
+    if (std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
+        || topic.GetTotalGroupCount() != Definition.GetTopicPartitions())
+    {
+        return incompatible("CDC destination topic configuration changed");
     }
     THashSet<ui32> partitionIds;
     if (config.GetPartitionStrategy().GetPartitionStrategyType() != NKikimrPQ::TPQTabletConfig::DISABLED
         || topic.PartitionsSize() != topic.GetTotalGroupCount())
     {
-        error = "CDC destination partition layout changed";
-        return false;
+        return incompatible("CDC destination partition layout changed");
     }
     for (const auto& partition : topic.GetPartitions()) {
         const bool activeUnsplit = partition.GetStatus() == NKikimrPQ::Active
             && !partition.ParentPartitionIdsSize() && !partition.ChildPartitionIdsSize();
         const auto partitionId = partition.GetPartitionId();
         if (!activeUnsplit || partitionId >= topic.GetTotalGroupCount() || !partitionIds.insert(partitionId).second) {
-            error = "CDC destination partition layout changed";
-            return false;
+            return incompatible("CDC destination partition layout changed");
         }
     }
     Settings.TopicPathId = id;
 
-    if (self.GetOwner() != owner || !self.GetACL().empty()) {
-        error = "CDC destination requires inherited owner and ACL";
-        return false;
-    }
     if (!AttachExisting && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
@@ -286,8 +296,7 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
     }
 
     if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
-        error = "CDC destination topic storage limit changed";
-        return false;
+        return incompatible("CDC destination topic storage limit changed");
     }
 
     if (AttachExisting) {

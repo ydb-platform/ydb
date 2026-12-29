@@ -4123,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
             [&](const auto& ev) { return ev->GetRecipientRewrite() == provider; });
 
         auto send = [&](TActorId sender, IEventBase* event) {
-            runtime.Send(IEventHandle::Create(provider, sender, event), 0, true);
+            runtime.Send(IEventHandle::New(provider, sender, event), 0, true);
         };
         auto subscribe = [&](TActorId subscriber, ui64 generation) {
             auto request = MakeHolder<TEvConsole::TEvConfigSubscriptionRequest>();
@@ -4139,7 +4139,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         };
         auto sync = [&]() {
             send(runtime.Sender, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-                TAutoPtr<IEventHandle>(IEventHandle::Create(runtime.Sender, provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
+                TAutoPtr<IEventHandle>(IEventHandle::New(runtime.Sender, provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(runtime.Sender);
         };
         auto updateYaml = [&](ui64 version) {
@@ -4418,7 +4418,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetGeneration(), 1);
         UNIT_ASSERT_VALUES_EQUAL(notification1->Get()->Record.GetConfig().ShortDebugString(), config1.ShortDebugString());
 
-        TAutoPtr<IEventHandle> handle =  IEventHandle::Create(
+        TAutoPtr<IEventHandle> handle =  IEventHandle::New(
             runtime.GetInterconnectProxy(0, 1),
             runtime.Sender,
             NActors::NewEvent<TEvInterconnect::TEvDisconnect>());

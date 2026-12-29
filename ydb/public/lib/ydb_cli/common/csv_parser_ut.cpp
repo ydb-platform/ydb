@@ -47,16 +47,20 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         AssertValuesEqual(valueBuilder.Build(), estimatedResult);
     }
 
-    void CommonTestBuildList(TString&& header, std::vector<TString>&& data, const TValue& estimatedResult) {
+    void CommonTestBuildList(TString&& header, std::vector<TString>&& data, const TValue& estimatedResult,
+                             const std::optional<TString>& nullValue = TString()) {
         std::map<std::string, TType> columnTypes;
         for (auto member : estimatedResult.GetType().GetProto().list_type().item().struct_type().members()) {
             columnTypes.insert({member.name(), member.type()});
         }
 
-        TCsvParser parser(std::move(header), ',', "", &columnTypes, nullptr);
+        TCsvParser parser(std::move(header), ',', nullValue, &columnTypes, nullptr);
         parser.BuildLineType();
         TValue builtResult = parser.BuildList(data, "testFile.csv", 0);
         AssertValuesEqual(builtResult, estimatedResult);
+
+        google::protobuf::Arena arena;
+        AssertValuesEqual(parser.BuildListOnArena(data, "testFile.csv", &arena, 0), estimatedResult);
     }
 
     TValue MakeStruct(const TString& name, const TValue& value) {
@@ -277,6 +281,44 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
                     .AddMember("pg").Pg(TPgValue(TPgValue::VK_TEXT, "данные2", TPgType("some_type")))
                     .EndStruct()
                 .EndList().Build());
+    }
+
+    Y_UNIT_TEST(MixedNullableColumnsInBatch) {
+        // The marker is literal data in required columns. Empty strings are
+        // present values when a nonempty marker is configured.
+        CommonTestBuildList("key,unused,quantity,amount,note", {
+            "NULL,skip,NULL,12.50,",
+            ",skip,255,NULL,NULL",
+        }, TValueBuilder().BeginList()
+            .AddListItem().BeginStruct()
+                .AddMember("key").String("NULL")
+                .AddMember("quantity").OptionalUint8({})
+                .AddMember("amount").BeginOptional().Decimal(TDecimalValue("12.50", 12, 2)).EndOptional()
+                .AddMember("note").OptionalUtf8("")
+            .EndStruct()
+            .AddListItem().BeginStruct()
+                .AddMember("key").String("")
+                .AddMember("quantity").OptionalUint8(255)
+                .AddMember("amount").EmptyOptional(TTypeBuilder().Decimal(TDecimalType(12, 2)).Build())
+                .AddMember("note").OptionalUtf8({})
+            .EndStruct()
+        .EndList().Build(), "NULL");
+    }
+
+    Y_UNIT_TEST(InvalidOptionalFieldInBatch) {
+        const std::map<std::string, TType> types = {
+            {"count", TTypeBuilder().BeginOptional().Primitive(EPrimitiveType::Int16).EndOptional().Build()},
+            {"enabled", TTypeBuilder().Primitive(EPrimitiveType::Bool).Build()},
+        };
+        TCsvParser parser("count,enabled", ',', "", &types);
+        parser.BuildLineType();
+        google::protobuf::Arena arena;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildListOnArena({",true", "42x,false"}, "data.csv", &arena, 7), TCsvParseException,
+            "in line 8 in column `count` in file `data.csv`:\nExpected Int16 value, received: \"42x\".");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildListOnArena({"42,yes"}, "data.csv", &arena, 7), TCsvParseException,
+            "in line 7 in column `enabled` in file `data.csv`:\nExpected bool value");
     }
 
     Y_UNIT_TEST(EdgeValuesTestParams) {

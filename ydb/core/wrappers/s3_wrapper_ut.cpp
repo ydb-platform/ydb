@@ -13,8 +13,15 @@
 #include <library/cpp/testing/hook/hook.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <library/cpp/http/io/stream.h>
+#include <library/cpp/testing/unittest/tests_data.h>
+
 #include <util/generic/hash_set.h>
+#include <util/generic/scope.h>
+#include <util/network/socket.h>
+#include <util/stream/zlib.h>
 #include <util/string/printf.h>
+#include <util/system/env.h>
 
 using namespace NActors;
 using namespace NKikimr;
@@ -486,6 +493,133 @@ Y_UNIT_TEST_SUITE(TFakeS3BucketTests) {
         expectPage("packs/", "packs/az", 2, {"packs/b", "packs/c"}, false);
         expectPage("packs/", "packs2/d", 2, {}, false);
         expectPage("absent/", {}, 1, {}, false);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TS3StorageConfigTests) {
+    template <typename TSettings>
+    TString Region(TSettings settings) {
+        settings.set_endpoint("localhost:1");
+        settings.set_scheme(decltype(settings.scheme())(1)); // HTTP
+        const NExternalStorage::TS3ExternalStorageConfig config({}, settings, nullptr);
+        return TString(config.GetConfig().region.c_str());
+    }
+
+    Y_UNIT_TEST(RegionFromYdbSettings) {
+        Ydb::Import::ImportFromS3Settings import;
+        import.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(import), "ru-central1");
+        Ydb::Import::ListObjectsInS3ExportSettings list;
+        list.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(list), "ru-central1");
+        Ydb::Export::ExportToS3Settings exportSettings;
+        exportSettings.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(exportSettings), "ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(Ydb::Import::ImportFromS3Settings()), TString(Aws::Client::ClientConfiguration().region.c_str()));
+    }
+
+    Y_UNIT_TEST(UnsetRegionKeepsSdkDefault) {
+        const TString saved = GetEnv("AWS_DEFAULT_REGION");
+        SetEnv("AWS_DEFAULT_REGION", "env-region-1");
+        Y_DEFER { SetEnv("AWS_DEFAULT_REGION", saved); };
+        UNIT_ASSERT_VALUES_EQUAL(Region(Ydb::Import::ImportFromS3Settings()), "env-region-1");
+        Ydb::Import::ImportFromS3Settings import;
+        import.set_region("ru-central1");
+        UNIT_ASSERT_VALUES_EQUAL(Region(import), "ru-central1");
+    }
+}
+
+Y_UNIT_TEST_SUITE(TS3MockLockTests) {
+    Y_UNIT_TEST(StalledPutDoesNotBlockHead) {
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        NTestHelpers::TS3Mock::TSettings settings(port);
+        settings.WithHttpOptions(THttpServer::TOptions(port).SetThreads(2));
+        NTestHelpers::TS3Mock s3Mock({{"/bucket/ready", "data"}}, settings);
+        UNIT_ASSERT(s3Mock.Start());
+
+        TSocket putSocket(TNetworkAddress("localhost", port));
+        putSocket.SetSocketTimeout(10);
+        TSocketOutput putOutput(putSocket);
+        putOutput << "PUT /bucket/slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\nExpect: 100-continue\r\n\r\n";
+        putOutput.Flush();
+
+        // The mock sends 100 Continue only after it has started serving this PUT.
+        TSocketInput putInput(putSocket);
+        TString interim;
+        while (!interim.EndsWith("\r\n\r\n")) {
+            char c;
+            UNIT_ASSERT_VALUES_EQUAL(putInput.Read(&c, 1), 1);
+            interim.push_back(c);
+        }
+        UNIT_ASSERT_STRING_CONTAINS(interim, "100 Continue");
+        putOutput << "abcd";
+        putOutput.Flush();
+
+        TSocket headSocket(TNetworkAddress("localhost", port));
+        headSocket.SetSocketTimeout(10);
+        TSocketOutput headOutput(headSocket);
+        headOutput << "HEAD /bucket/ready HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        headOutput.Flush();
+        TSocketInput headInput(headSocket);
+        THttpInput headResponse(&headInput);
+        UNIT_ASSERT_STRING_CONTAINS(headResponse.FirstLine(), "200");
+        UNIT_ASSERT(!s3Mock.GetData().contains("/bucket/slow"));
+
+        putOutput << "efgh";
+        putOutput.Flush();
+        THttpInput putResponse(&putInput);
+        UNIT_ASSERT_STRING_CONTAINS(putResponse.FirstLine(), "200");
+        UNIT_ASSERT_VALUES_EQUAL(s3Mock.GetData().at("/bucket/slow"), "abcdefgh");
+    }
+}
+
+Y_UNIT_TEST_SUITE(TS3MockEncodedBodyTests) {
+    TString Gzip(const TString& data) {
+        TString result;
+        TStringOutput out(result);
+        TZLibCompress zlib(&out, ZLib::GZip);
+        zlib << data;
+        zlib.Finish();
+        return result;
+    }
+
+    void Send(ui16 port, const TString& requestLine, const TString& body) {
+        const TString encoded = Gzip(body);
+        UNIT_ASSERT_LT(encoded.size(), body.size());
+        TSocket socket(TNetworkAddress("localhost", port));
+        socket.SetSocketTimeout(10);
+        TSocketOutput output(socket);
+        output << requestLine << " HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\n"
+               << "Content-Length: " << encoded.size() << "\r\n\r\n" << encoded;
+        output.Flush();
+        TSocketInput input(socket);
+        THttpInput response(&input);
+        UNIT_ASSERT_STRING_CONTAINS(response.FirstLine(), "200");
+    }
+
+    Y_UNIT_TEST(GzipPostAndPut) {
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+        THashMap<TString, TString> data;
+        TStringBuilder request;
+        request << "<Delete><Quiet>true</Quiet>";
+        for (int i = 0; i < 100; ++i) {
+            data[Sprintf("/bucket/key-%03d", i)] = "x";
+            request << Sprintf("<Object><Key>key-%03d</Key></Object>", i);
+        }
+        request << "</Delete>";
+        data["/bucket/kept"] = "x";
+        NTestHelpers::TS3Mock s3Mock(std::move(data), NTestHelpers::TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        Send(port, "POST /bucket?delete", request);
+        UNIT_ASSERT_VALUES_EQUAL(s3Mock.GetData().size(), 1);
+        UNIT_ASSERT(s3Mock.GetData().contains("/bucket/kept"));
+
+        const TString content(1000, 'y');
+        Send(port, "PUT /bucket/gzipped", content);
+        UNIT_ASSERT_VALUES_EQUAL(s3Mock.GetData().at("/bucket/gzipped"), content);
     }
 }
 #endif

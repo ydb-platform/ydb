@@ -5,6 +5,7 @@
 #include <library/cpp/json/writer/json_value.h>
 #include <util/generic/strbuf.h>
 
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -78,7 +79,7 @@ inline auto MakeOptionalUintField(const TStringBuf key, std::optional<ui32>& tar
     return MakeOptionalJsonField<ui32>(
         key, target,
         [](const NJson::TJsonValue& v) {
-            return v.IsUInteger();
+            return v.IsUInteger() && v.GetUInteger() <= std::numeric_limits<ui32>::max();
         },
         [](const NJson::TJsonValue& v) {
             return v.GetUInteger();

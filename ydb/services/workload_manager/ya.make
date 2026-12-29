@@ -35,6 +35,7 @@ RECURSE(
     actors
     common
     metadata_subscription
+    registry
     service
     tables
 )

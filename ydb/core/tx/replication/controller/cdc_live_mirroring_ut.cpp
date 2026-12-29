@@ -163,7 +163,7 @@ class TLiveCdcMirror {
 
     static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
         const char* options = global
-            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_FOR_TOPICS_IN_GLOBAL = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
+            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
             : R"(CONSISTENCY_LEVEL = "ROW")";
         Scheme(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
@@ -221,6 +221,13 @@ public:
         WaitForReplication(env, [&] { return blocked; }, "first discovery before controller commit");
         observer.Remove();
         UNIT_ASSERT(DescribeReplication(env).GetManagesChangefeeds());
+        env.RunCall([&] {
+            const auto result = Session(env).ExecuteSchemeQuery(
+                "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');").GetValueSync();
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "FAILOVER_MODE");
+        });
+
         env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/source` DROP CHANGEFEED feed;"); });
         RebootController(env);
         WaitForReplication(env, [&] {
@@ -609,6 +616,19 @@ public:
             NKikimrScheme::StatusPathDoesNotExist);
     }
 
+    void ForceDoneWithDifferentStorageLimit() {
+        SeedTable(Destination, "/Root/replica");
+        NYdb::NTopic::TTopicClient client(Destination.GetDriver());
+        const auto result = client.AlterTopic(DestinationFeed,
+            NYdb::NTopic::TAlterTopicSettings().SetRetentionStorageMb(100)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        const auto sourceFeedId = Source.GetPathId(SourceFeed);
+        CreateSwitchover(Destination, Source.GetEndpoint());
+        WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination topic storage limit changed");
+        FinishFailedSwitchover(true, sourceFeedId);
+    }
+
     void DropAfterIncompatibleSwitchover(bool forceDone) {
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
@@ -867,6 +887,11 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
     Y_UNIT_TEST_TWIN(DropAfterIncompatibleSwitchover, ForceDone) {
         TLiveCdcMirror test(CdcReplicationFlags(true));
         test.DropAfterIncompatibleSwitchover(ForceDone);
+    }
+
+    Y_UNIT_TEST(ForceDoneWithDifferentStorageLimit) {
+        TLiveCdcMirror test(CdcReplicationFlags(true));
+        test.ForceDoneWithDifferentStorageLimit();
     }
 
     Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {

@@ -725,9 +725,7 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
         ctx.Send(TabletActorId, new TEvPQ::TEvMetering(EMeteringJson::UsedStorageV1, usedStorage));
     }
 
-    if (ManageWriteTimestampEstimate || !IsActive()) {
-        WriteTimestampEstimate = now;
-    }
+    WriteTimestampEstimate = now;
 
     ReportCounters(ctx);
 
@@ -1661,17 +1659,6 @@ TInstant TPartition::GetWriteTimeEstimate(ui64 offset, bool firstUnreadMessage) 
     return it->Timestamp;
 }
 
-
-void TPartition::Handle(TEvPQ::TEvUpdateWriteTimestamp::TPtr& ev, const TActorContext& ctx) {
-    TInstant timestamp = TInstant::MilliSeconds(ev->Get()->WriteTimestamp);
-    if (WriteTimestampEstimate > timestamp) {
-        ReplyError(ctx, ev->Get()->Cookie, NPersQueue::NErrorCode::BAD_REQUEST,
-            TStringBuilder() << "too big timestamp: " << timestamp << " known " << WriteTimestampEstimate);
-        return;
-    }
-    WriteTimestampEstimate = timestamp;
-    ReplyOk(ctx, ev->Get()->Cookie);
-}
 
 void TPartition::Handle(TEvPersQueue::TEvProposeTransaction::TPtr& ev, const TActorContext& ctx)
 {
@@ -3306,9 +3293,7 @@ void TPartition::RunPersist() {
 
     TryAppendStaleTxMetaWrites();
 
-    if (ManageWriteTimestampEstimate) {
-        WriteTimestampEstimate = now;
-    }
+    WriteTimestampEstimate = now;
 
     HaveDrop = CleanUp(PersistRequest.Get(), ctx);
     bool haveChanges = HaveDrop;

@@ -384,48 +384,6 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         }
     }
 
-    Y_UNIT_TEST(SkipMessageGroups) {
-        auto setup = CreateSetup();
-        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 1, true);
-
-        auto& runtime = setup->GetRuntime();
-        CreateWriterActor(runtime, {
-            .DatabasePath = "/Root",
-            .TopicName = "/Root/topic1",
-            .Messages = {
-                {
-                    .Index = 0,
-                    .MessageBody = "message_a",
-                    .MessageGroupId = "group_a",
-                },
-                {
-                    .Index = 1,
-                    .MessageBody = "message_b",
-                    .MessageGroupId = "group_b",
-                },
-            }
-        });
-        {
-            auto response = GetWriteResponse(runtime);
-            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 2);
-        }
-
-        CreateReaderActor(runtime, {
-            .DatabasePath = "/Root",
-            .TopicName = "/Root/topic1",
-            .Consumer = "mlp-consumer",
-            .WaitTime = TDuration::Seconds(1),
-            .ProcessingTimeout = TDuration::Seconds(30),
-            .MaxNumberOfMessage = 10,
-            .SkipMessageGroups = { "group_a" },
-        });
-
-        auto response = GetReadResponse(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "message_b");
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageGroupId, "group_b");
-    }
-
     Y_UNIT_TEST(ReceiveAttemptIdReplay) {
         auto setup = CreateSetup();
         CreateTopic(setup, "/Root/topic1", "mlp-consumer", 1);

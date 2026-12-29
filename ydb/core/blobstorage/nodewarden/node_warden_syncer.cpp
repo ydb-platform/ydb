@@ -146,7 +146,7 @@ namespace NKikimr::NStorage {
                     {"reconcile", syncer.Reconcile},
                     {"pendingBridgeProxyGroupGeneration", syncer.PendingBridgeProxyGroupGeneration},
                     {"actorId", syncer.ActorId});
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
             }
             WorkingSyncers.erase(syncer);
         }
@@ -176,7 +176,7 @@ namespace NKikimr::NStorage {
 
         if (stopCurrent) {
             // we've got already running syncer, but group generation gets changed, we need to restart it
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, syncer.ActorId, {}, nullptr, 0));
             syncer.ActorId = {};
             ++syncer.NumStop;
         }

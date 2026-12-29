@@ -25,7 +25,8 @@ struct TJoinColumn {
     TString AttributeName{};
     TString AttributeNameWithAliases{};
     std::optional<TString> OriginalRelName{};
-    std::optional<ui32> EquivalenceClass{};
+    // Dense column ID for checking transitive equalities within a join graph.
+    std::optional<ui32> EqualityId{};
     bool IsConstant = false;
     bool EqualNulls = false;
 

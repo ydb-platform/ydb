@@ -42,7 +42,7 @@ namespace NKikimr::NStorage {
                     {"newPrimary", Options.NewPrimary},
                     {"expectedGeneration", Options.ExpectedGeneration});
                 TActivationContext::Schedule(TDuration::Minutes(2),
-                    IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
+                    IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
             }
 
         private:

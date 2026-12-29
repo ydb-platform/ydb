@@ -17,7 +17,7 @@ namespace NDSProxyDiscoverTest {
 Y_UNIT_TEST_SUITE(TDSProxyDiscover) {
 
 void SendDiscover(TTestBasicRuntime& runtime, const TDSProxyEnv& env, const TTestState& state, ui64 tabletId) {
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(
             tabletId, 1, true, false, TInstant::Max(), 0, true)), 0, true);
 }
@@ -31,7 +31,7 @@ Y_UNIT_TEST(MalformedDiscoverGetBlock) {
             env.Configure(runtime, TBlobStorageGroupType(erasure), 0, 0, TBlobStorageGroupInfo::EEM_NONE);
             TTestState state(runtime, env.Info);
             const ui64 tabletId = 123456;
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
                 NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, false, true, TInstant::Max(), 0, true)), 0, true);
             auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGetBlock>();
             auto reply = state.CreateEventResultPtr(request, status, tabletId);
@@ -348,7 +348,7 @@ void CheckBlock42LateGetBlock(bool readBody, bool hasBlob) {
     if (hasBlob) {
         testState.GetGroupMock().Put(id, testState.BlobData);
     }
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(tabletId, 1, readBody, true, TInstant::Max(), 0, true)), 0, true);
 
     testState.HandleVGetsWithMock(8);
@@ -526,7 +526,7 @@ void CheckMirror3dcSurvivingDiscovery(const TMirror3dcGroupState& states,
     });
     std::unique_ptr<TEvBlobStorage::TEvDiscover> discover = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(
         tabletId, 1, readBody, true, TInstant::Max(), 0, true);
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor, discover.release()), 0, true);
     const TEvBlobStorage::TEvDiscoverResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
     const bool allFailed = std::all_of(states.FailRealmStates.begin(), states.FailRealmStates.end(), [](EMirror3dcFailRealmState state) { return state == TDataCenterState::EXCLUDED; });
     const NKikimrProto::EReplyStatus expected = allFailed ? NKikimrProto::ERROR
@@ -624,7 +624,7 @@ Y_UNIT_TEST(Mirror3dcLeavingRealmCompletesEnsuredCandidate) {
     const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
     auto& group = state.GetGroupMock();
     group.Put(id, state.BlobData); // 1+1+1 satisfies E for a blob written before the exclusion.
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvDiscover>(id.TabletID(), 1, true, false, TInstant::Max(), 0, true)), 0);
     state.HandleVGetsWithMock(9);
     group.Wipe();
@@ -641,6 +641,118 @@ Y_UNIT_TEST(Mirror3dcLeavingRealmCompletesEnsuredCandidate) {
         group.OnVGet(*vget->Get(), *reply->Get());
         runtime.Send(reply.Release());
     }
+}
+
+// The first disk of the subgroup is the only one that knows about the newest blob, but it doesn't have the data.
+struct TMirror3dcLostCopy {
+    EMirror3dcGroupState State = NKikimrBlobStorage::TGroupState::NORMAL;
+    std::vector<ui32> FailedIdxs;
+    std::vector<ui32> OtherCopies = {}; // other copies known to the first disk
+    std::vector<ui32> DeletedCopies = {}; // deleted handoff copies known to the first disk
+    bool Unreadable = false; // the first disk has the data, but fails to read it
+    bool Skipped = false; // the blob wasn't confirmed for sure
+};
+
+void CheckMirror3dcLostCopy(const TMirror3dcLostCopy& params) {
+    const TBlobStorageGroupType type(TErasureType::ErasureMirror3dc);
+    const auto roles = GetMirror3dcRealmStates(params.State);
+    UNIT_ASSERT(roles);
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, type, 0, 0, TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
+        TVector<EMirror3dcFailRealmState>(roles->begin(), roles->end()), params.State);
+    TTestState testState(runtime, env.Info);
+    TGroupMock& group = testState.GetGroupMock();
+    const auto& topology = env.Info->GetTopology();
+
+    const ui64 tabletId = 72075186224047637;
+    const TLogoBlobID older(tabletId, 1, 1, 0, testState.BlobSize, 0);
+    for (ui32 idx = 0; idx < type.BlobSubgroupSize(); ++idx) {
+        group.GetVDiskInSubgroup(older, idx).Put(TLogoBlobID(older, idx % 3 + 1), testState.BlobData);
+    }
+
+    // parts of the newest blob are in the order of the data centers
+    TLogoBlobID newest(tabletId, 1, 2, 0, testState.BlobSize, 0);
+    while (group.GetVDiskInSubgroup(newest, 0).GetVDiskId().FailRealm != 0) {
+        newest = TLogoBlobID(tabletId, 1, newest.Step() + 1, 0, testState.BlobSize, 0);
+    }
+    const auto disk = [&](ui32 idx) { return group.GetVDiskInSubgroup(newest, idx).GetVDiskId(); };
+    const auto part = [&](ui32 idx) { return TLogoBlobID(newest, idx % 3 + 1); };
+    group.GetVDiskInSubgroup(newest, 0).Put(part(0), testState.BlobData);
+    TIngress ingress = params.Unreadable
+        ? *TIngress::CreateIngressWithLocal(&topology, disk(0), part(0))
+        : *TIngress::CreateIngressWOLocal(&topology, disk(0), part(0));
+    for (const ui32 idx : params.OtherCopies) {
+        ingress.Merge(*TIngress::CreateIngressWOLocal(&topology, disk(idx), part(idx)));
+    }
+    for (const ui32 idx : params.DeletedCopies) {
+        ingress.Merge(*TIngress::CreateIngressWOLocal(&topology, disk(idx), part(idx)));
+        ingress.DeleteHandoff(&topology, disk(idx), part(idx));
+    }
+    for (const ui32 idx : params.FailedIdxs) {
+        group.SetError(disk(idx), NKikimrProto::ERROR);
+    }
+
+    runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
+        if (std::find(env.VDisks.begin(), env.VDisks.end(), event->Recipient) == env.VDisks.end()) {
+            return TTestActorRuntime::EEventAction::PROCESS;
+        }
+        if (event->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
+            TEvBlobStorage::TEvVGet::TPtr request(static_cast<TEventHandle<TEvBlobStorage::TEvVGet>*>(event.Release()));
+            auto reply = testState.CreateEventResultPtr(request, NKikimrProto::UNKNOWN);
+            group.OnVGet(*request->Get(), *reply->Get());
+            for (auto& item : *reply->Get()->Record.MutableResult()) {
+                if (LogoBlobIDFromLogoBlobID(item.GetBlobID()).FullID() == newest && item.GetStatus() == NKikimrProto::OK) {
+                    if (request->Get()->Record.HasRangeQuery()) {
+                        item.SetIngress(ingress.Raw());
+                    } else {
+                        item.SetStatus(params.Unreadable ? NKikimrProto::ERROR : NKikimrProto::NOT_YET);
+                    }
+                }
+            }
+            runtime.Send(reply.Release());
+            return TTestActorRuntime::EEventAction::DROP;
+        } else if (event->GetTypeRewrite() == TEvBlobStorage::EvVPut) {
+            TEvBlobStorage::TEvVPut::TPtr request(static_cast<TEventHandle<TEvBlobStorage::TEvVPut>*>(event.Release()));
+            const TVDiskID vdiskId = group.GetVDiskID(*request->Get());
+            const NKikimrProto::EReplyStatus status = group.OnVPut(*request->Get());
+            auto reply = testState.CreateEventResultPtr(request, status, vdiskId);
+            runtime.Send(reply.Release());
+            return TTestActorRuntime::EEventAction::DROP;
+        }
+        return TTestActorRuntime::EEventAction::PROCESS;
+    });
+
+    SendDiscover(runtime, env, testState, tabletId);
+    const auto result = testState.GrabEventPtr<TEvBlobStorage::TEvDiscoverResult>();
+    const TString context = TStringBuilder() << "State# " << NKikimrBlobStorage::TGroupState::EState_Name(params.State)
+        << " Ingress# " << ingress.ToString(&topology, disk(0), newest);
+    UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, params.Skipped ? NKikimrProto::OK : NKikimrProto::ERROR, context);
+    if (params.Skipped) {
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Id, older, context);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Buffer, testState.BlobData, context);
+    }
+    runtime.SetObserverFunc(TTestActorRuntime::DefaultObserverFunc);
+}
+
+Y_UNIT_TEST(Mirror3dcSkipsBlobWithTheOnlyCopyLost) {
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .Skipped = true});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 3}, .Skipped = true});
+    using TState = NKikimrBlobStorage::TGroupState;
+    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE, .FailedIdxs = {1, 2}, .Skipped = true});
+    CheckMirror3dcLostCopy({.State = TState::DC_FAILURE_INV1, .FailedIdxs = {1}, .Skipped = true});
+    CheckMirror3dcLostCopy({.State = TState::DC_RECOVERY_INV1, .FailedIdxs = {1}, .Skipped = true});
+    CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}, .Skipped = true});
+}
+
+Y_UNIT_TEST(Mirror3dcErrorWhenOtherCopyWasKnown) {
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .OtherCopies = {2}});
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .DeletedCopies = {3}});
+}
+
+Y_UNIT_TEST(Mirror3dcErrorWhenTheOnlyCopyIsUnreadable) {
+    CheckMirror3dcLostCopy({.FailedIdxs = {1, 4, 7, 2}, .Unreadable = true});
 }
 
 Y_UNIT_TEST(Mirror3dcErrorWhenBlobIsLostAfterDiscover) {

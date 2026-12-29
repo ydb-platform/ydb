@@ -385,7 +385,10 @@ public:
             return result;
         }
 
-        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(newStreamOp, AppData()->FeatureFlags);
+        Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(newStreamOp,
+            context.SS->Tables.at(tablePath.Base()->PathId)->GetPartitions().size(),
+            tablePath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
         if (!partitioningMode) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;

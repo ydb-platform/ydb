@@ -872,6 +872,7 @@ public:
     // ZSTD uses level 3 when level is not specified.
     //! Selects compression for change records. Resolved timestamp messages remain uncompressed.
     TChangefeedDescription& WithCompression(TChangefeedCompression compression);
+    //! Selects how change records are distributed among topic partitions. The server chooses the mode if it is not set.
     TChangefeedDescription& WithPartitioningMode(EChangefeedPartitioningMode mode);
 
     const std::string& GetName() const;

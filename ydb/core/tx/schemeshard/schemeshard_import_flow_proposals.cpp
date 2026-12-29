@@ -728,7 +728,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    const bool keyRangeTopic = IsKeyRangeTopic(changefeed) && !ShouldRestoreKeyRangeTopicAsHash(changefeed);
+    const bool keyRangeTopic = IsKeyRangeTopic(changefeed) && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
     cdcStream.SetRequestedPartitioningMode(keyRangeTopic
         ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
         : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);

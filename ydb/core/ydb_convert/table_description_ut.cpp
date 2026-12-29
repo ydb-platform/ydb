@@ -342,19 +342,15 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
 
     Y_UNIT_TEST_TWIN(ShouldRequestHashPartitioningOnlyWhenChangefeedSetsIt, KeyHash) {
         // given
-        TActorSystemStub actorSystem;
-        const auto request = AddChangefeedRequest(KeyHash
-            ? Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_HASH
-            : Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED);
+        Ydb::Table::Changefeed changefeed;
+        if (KeyHash) {
+            changefeed.set_partitioning_mode(Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_HASH);
+        }
 
         // when
-        NKikimrSchemeOp::TModifyScheme result;
-        auto status = Ydb::StatusIds::SUCCESS;
-        TString error;
-        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+        const auto result = BuildPublicAlterWithChangefeed(std::move(changefeed));
 
         // then
-        UNIT_ASSERT_C(accepted, error);
         UNIT_ASSERT_VALUES_EQUAL(result.GetCreateCdcStream().HasRequestedPartitioningMode(), KeyHash);
         UNIT_ASSERT(result.GetCreateCdcStream().GetRequestedPartitioningMode()
             == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);

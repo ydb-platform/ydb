@@ -8659,9 +8659,13 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
     void TestImportChangefeeds(const TVector<TTableWithChangefeeds>& tables, bool enableDataShardDirectPartImport,
             const TString& extraTopicFields = "", Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS,
-            bool replica = false) {
+            bool replica = false, bool keyRangeByDefault = false) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        if (keyRangeByDefault) {
+            runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+            runtime.GetAppData().FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        }
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
@@ -8737,6 +8741,22 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             };
         };
         TestImportChangefeeds(false, 0, addLegacyArchive, "UINT32");
+    }
+
+    Y_UNIT_TEST(ShouldRestoreHashChangefeedWithoutTopicSettingsWhenKeyRangeIsDefault) {
+        const auto addArchive = [](auto& bucket, const TString& pkType, const TString& table) {
+            AddedScheme(bucket, pkType, table);
+            NAttr::TAttributes attrs;
+            attrs.emplace(NAttr::EKeys::TOPIC_DESCRIPTION, "retention_period { seconds: 86400 }");
+            const TString description = R"(name: "feed" mode: MODE_UPDATES state: STATE_ENABLED format: FORMAT_JSON)";
+            bucket.emplace("/" + table + "/feed", GenerateTestData({EPathTypeCdcStream, description, std::move(attrs)}));
+            return [table](TTestBasicRuntime& runtime) {
+                TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/" + table + "/feed"), {
+                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+                });
+            };
+        };
+        TestImportChangefeeds({{"Table", "UTF8", 0, addArchive, 3}}, false, "", Ydb::StatusIds::SUCCESS, false, true);
     }
 
     Y_UNIT_TEST_FLAG(ReplicaImportChangefeeds, EnableDataShardDirectPartImport) {

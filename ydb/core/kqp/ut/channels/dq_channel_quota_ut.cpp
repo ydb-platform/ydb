@@ -550,15 +550,24 @@ Y_UNIT_TEST_SUITE(Channels20Quota) {
         auto quota = std::make_shared<TCheckingQuotaManager>(registry->Mutex);
         const TChannelFullInfo info(1, {}, {}, 0, 1, TCollectStatsLevel::None);
         auto producer = registry->GetOrCreateLocalBuffer(registry, info, nullptr);
+        std::future<std::shared_ptr<TLocalBuffer>> binding;
         {
             std::lock_guard lock(producer->Mutex);
             UNIT_ASSERT(producer->ReserveInflight(100));
+            binding = std::async(std::launch::async, [&] {
+                return registry->GetOrCreateLocalBuffer(registry, info, quota);
+            });
+            // The registry holds only a weak reference. A second owner means the binder
+            // found the buffer, but it still needs the mutex held here to assign quota.
+            UNIT_ASSERT_C(TLoadTest::WaitFor([&] { return producer.use_count() > 1; }, TDuration::Seconds(5)),
+                "the binder did not acquire the buffer reference");
+            quota->RegistryCheck.Check();
         }
-        auto consumer = registry->GetOrCreateLocalBuffer(registry, info, quota);
+        auto consumer = binding.get();
         quota->RegistryCheck.Wait();
         UNIT_ASSERT(consumer == producer);
-        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Checks.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Violations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Checks.load(), 2);
         UNIT_ASSERT_VALUES_EQUAL(quota->Allocated.load(), 100);
         consumer.reset();
         producer.reset();

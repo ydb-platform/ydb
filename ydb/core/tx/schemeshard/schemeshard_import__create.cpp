@@ -117,14 +117,15 @@ bool IsColumnTable(const TItem& item) {
     return item.Table && item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
 }
 
-bool RewriteCreateQuery(
-    TString& query,
-    const TString& dbRestoreRoot,
-    const TString& dbPath,
-    NYql::TIssues& issues)
-{
+bool RewriteCreateQuery(TItem& item, const TString& database, NYql::TIssues& issues) {
     if (const auto* provider = AppData()->SqlBackupProvider) {
-        return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, issues);
+        TString sourcePath;
+        if (!provider->RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, sourcePath, issues)) {
+            return false;
+        }
+        // Persist the original reference together with the rewritten SQL for retries after restart.
+        item.Metadata.SetExternalDataSourcePath(sourcePath);
+        return true;
     }
     issues.AddIssue("SQL object import/export is not supported by this SchemeShard build");
     return false;
@@ -1196,7 +1197,7 @@ private:
         return true;
     }
 
-    void ExecutePreparedQuery(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, TTxId txId) {
+    bool ExecutePreparedQuery(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, TTxId txId) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items[itemIdx];
 
@@ -1214,8 +1215,18 @@ private:
         auto& record = propose->Record;
 
         auto& modifyScheme = *record.AddTransaction();
+        // Keep the persisted query unchanged so retries always start from the original references.
         modifyScheme = *item.PreparedCreationQuery;
         modifyScheme.SetInternal(true);
+
+        if (modifyScheme.HasCreateExternalTable()) {
+            TString error;
+            if (!importInfo->RewriteExternalTableSource(item.Metadata.GetExternalDataSourcePath(), *modifyScheme.MutableCreateExternalTable(), error)) {
+                NIceDb::TNiceDb db(txc.DB);
+                CancelAndPersist(db, importInfo, itemIdx, error, "cannot resolve external object paths");
+                return false;
+            }
+        }
 
         if (importInfo->UserSID) {
             record.SetOwner(*importInfo->UserSID);
@@ -1226,10 +1237,12 @@ private:
 
         if (TString error; !FillACL(modifyScheme, item.Permissions, error)) {
             NIceDb::TNiceDb db(txc.DB);
-            return CancelAndPersist(db, importInfo, itemIdx, error, "cannot parse permissions");
+            CancelAndPersist(db, importInfo, itemIdx, error, "cannot parse permissions");
+            return false;
         }
 
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     void DelayObjectCreation(
@@ -2023,7 +2036,7 @@ private:
             const TString source = TStringBuilder() << item.SrcPath;
 
             NYql::TIssues issues;
-            if (!RewriteCreateQuery(item.CreationQuery, database, item.DstPathName, issues)) {
+            if (!RewriteCreateQuery(item, database, issues)) {
                 issues.AddIssue(TStringBuilder() << "path: " << source);
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, issues.ToString(), "invalid creation query");
             }
@@ -2194,6 +2207,9 @@ private:
         if (AllDone(stateCounts)) {
             importInfo->State = EState::Done;
             importInfo->EndTime = TAppData::TimeProvider->Now();
+        } else if (AllDoneOrWaiting(stateCounts)) {
+            // A skipped system view can be the last item to finish without a modify result.
+            RetrySchemeObjectsCreation(*importInfo, db, ctx);
         }
 
         Self->PersistImportState(db, *importInfo);
@@ -2331,9 +2347,9 @@ private:
         if (item.State == EState::CreateSchemeObject) {
             item.PreparedCreationQuery = std::get<NKikimrSchemeOp::TModifyScheme>(message.Result);
             PersistImportItemPreparedCreationQuery(db, *importInfo, message.ItemIdx);
-            if (item.PreparedCreationQuery->HasReplication()) {
-                // In case async replication or transfer is created, it is essential to execute modify scheme
-                // After all other objects, as they do not fail in case their dependencies are not imported yet
+            if (item.PreparedCreationQuery->HasReplication() || item.PreparedCreationQuery->HasCreateExternalTable()) {
+                // Replications and transfers can succeed before their dependencies exist. External tables
+                // can also succeed against an old source, so wait for all source destinations to be known.
                 return DelayObjectCreation(importInfo, message.ItemIdx, db, error, ctx);
             }
             AllocateTxId(*importInfo, message.ItemIdx);
@@ -2391,7 +2407,9 @@ private:
                     break;
                 }
                 if (item.PreparedCreationQuery) {
-                    ExecutePreparedQuery(txc, importInfo, i, txId);
+                    if (!ExecutePreparedQuery(txc, importInfo, i, txId)) {
+                        return;
+                    }
                     itemIdx = i;
                     break;
                 }

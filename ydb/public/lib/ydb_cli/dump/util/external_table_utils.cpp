@@ -89,29 +89,24 @@ TString GetDataSourcePath(TStringInput query) {
     return "";
 }
 
-bool RewriteDataSourcePath(
-    TString& query,
-    const TString& dbRestoreRoot,
-    NYql::TIssues& issues)
-{
-    TString dataSourcePath = GetDataSourcePath(query);
-    if (dataSourcePath.empty()) {
-        return false;
-    }
-
-    dataSourcePath = RewriteAbsolutePath(dataSourcePath, GetDatabase(query), dbRestoreRoot);
-    return RewriteCreateQuery(query, "DATA_SOURCE = '{}'", dataSourcePath, issues);
-}
-
 }
 
 bool RewriteCreateExternalTableQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
-    NYql::TIssues& issues)
+    NYql::TIssues& issues,
+    TString* originalSourcePath)
 {
-    if (!RewriteDataSourcePath(query, dbRestoreRoot, issues)) {
+    const auto sourcePath = GetDataSourcePath(query);
+    if (!sourcePath) {
+        return false;
+    }
+    if (originalSourcePath) {
+        *originalSourcePath = sourcePath;
+    }
+    const auto path = RewriteAbsolutePath(sourcePath, GetDatabase(query), dbRestoreRoot);
+    if (!RewriteCreateQuery(query, "DATA_SOURCE = '{}'", path, issues)) {
         return false;
     }
     return RewriteCreateQuery(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues);

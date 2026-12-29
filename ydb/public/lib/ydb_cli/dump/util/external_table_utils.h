@@ -21,6 +21,7 @@ bool RewriteCreateExternalTableQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
-    NYql::TIssues& issues);
+    NYql::TIssues& issues,
+    TString* originalSourcePath = nullptr);
 
 }

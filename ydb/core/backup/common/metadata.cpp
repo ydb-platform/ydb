@@ -191,6 +191,14 @@ const TString& TMetadata::GetSourceDatabase() const {
     return SourceDatabase;
 }
 
+void TMetadata::SetExternalDataSourcePath(const TString& path) {
+    ExternalDataSourcePath = path;
+}
+
+const TString& TMetadata::GetExternalDataSourcePath() const {
+    return ExternalDataSourcePath;
+}
+
 void TMetadata::AddChangefeed(const TChangefeedMetadata& changefeed) {
     if (!Changefeeds) {
         Changefeeds.emplace();
@@ -263,6 +271,9 @@ TString TMetadata::Serialize() const {
     }
     if (SourceDatabase) {
         m["source_database"] = SourceDatabase;
+    }
+    if (ExternalDataSourcePath) {
+        m["external_data_source_path"] = ExternalDataSourcePath;
     }
     if (EnablePermissions) {
         m["permissions"] = static_cast<int>(*EnablePermissions);
@@ -348,6 +359,9 @@ TMetadata TMetadata::Deserialize(const TString& metadata) {
     TMetadata result;
     if (json.Has("source_database")) {
         result.SourceDatabase = json["source_database"].GetStringSafe();
+    }
+    if (json.Has("external_data_source_path")) {
+        result.ExternalDataSourcePath = json["external_data_source_path"].GetStringSafe();
     }
     if (json.Has("table_checksum")) {
         try {

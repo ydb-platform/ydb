@@ -49,6 +49,9 @@ struct TDDiskConnection
     // an earlier attempt must not trigger another reconnect.
     ui64 ConnectAttempt = 0;
 
+    // Assigned when the peer credentials are installed, not at connect start.
+    ui64 ConfirmedConnectionId = 0;
+
     void ResetSession();
 
     // Releases the waiters of a pending connect with the error and makes its

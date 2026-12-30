@@ -25,10 +25,13 @@ using namespace NThreading;
 
 namespace {
 
-bool IsCurrentAttempt(const TDDiskConnection& connection, ui64 lastAttempt)
+// A relayed reply can outlive a reconnect that was pending at dispatch.
+bool IsCurrentConnection(
+    const TDDiskConnection& connection,
+    ui64 lastConfirmedId)
 {
-    return connection.ConnectAttempt != 0 &&
-           connection.ConnectAttempt <= lastAttempt;
+    return connection.IsConnected() &&
+           connection.ConfirmedConnectionId <= lastConfirmedId;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -876,11 +879,10 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
 
     OnRequest(coordinatorHostIndex, EOperation::WriteToManyPBuffers);
 
-    // A coordinator can reply after a forwarded target reconnects. Attempts
-    // are unique across the group, so one upper bound covers every target.
+    // A coordinator can reply after a forwarded target reconnects.
     auto writeToManyPBuffersCB =
         [startAt,
-         lastAttempt = LastConnectAttempt,
+         lastConfirmedId = LastConfirmedId,
          coordinatorHostIndex,
          hostIndexes,
          executor = Executor,
@@ -900,7 +902,7 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
         executor->ExecuteSimple(
             [responseSpan = std::move(responseSpan),
              startAt,
-             lastAttempt,
+             lastConfirmedId,
              coordinatorHostIndex,
              hostIndexes,
              threadChecker,
@@ -917,7 +919,7 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
                     self->OnWriteBlocksToManyPBuffersResponse(
                         result,
                         coordinatorHostIndex,
-                        lastAttempt,
+                        lastConfirmedId,
                         std::move(callback),
                         TMonotonic::Now() - startAt);
                 } else {
@@ -947,14 +949,15 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
 void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
     THostIndex hostIndex,
     bool isCoordinator,
-    ui64 lastAttempt,
+    ui64 lastConfirmedId,
     TDuration executionTime,
     const NProto::TError& error)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    if (IsDeviceBrokenError(error) &&
-        !IsCurrentAttempt(Connections.GetPBuffer(hostIndex), lastAttempt))
+    if (IsDeviceBrokenError(error) && !IsCurrentConnection(
+                                          Connections.GetPBuffer(hostIndex),
+                                          lastConfirmedId))
     {
         // Only the coordinator has an outstanding request to retire.
         if (isCoordinator) {
@@ -994,7 +997,7 @@ void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
 void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
     const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult& response,
     THostIndex coordinatorHostIndex,
-    ui64 lastAttempt,
+    ui64 lastConfirmedId,
     TWriteBlocksToManyPBuffersCallback callback,
     TDuration executionTime)
 {
@@ -1029,7 +1032,7 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         UpdateIndirectWriteHostHealth(
             *hostIndex,
             isCoordinator,
-            lastAttempt,
+            lastConfirmedId,
             executionTime,
             error);
 
@@ -1110,7 +1113,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
         OnRequest(ddiskHostIndex, EOperation::FlushCrossNode);
     }
 
-    const ui64 lastAttempt = LastConnectAttempt;
+    const ui64 lastConfirmedId = LastConfirmedId;
     auto future = StorageTransport->SyncWithPBuffer(
         Connections.GetPBuffer(pbufferHostIndex).HostConnection,
         Connections.GetDDisk(ddiskHostIndex).HostConnection,
@@ -1124,7 +1127,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
          childSpan = std::move(childSpan),
          pbufferHostIndex,
          ddiskHostIndex,
-         lastAttempt,
+         lastConfirmedId,
          startAt,
          executor = Executor,
          threadChecker = ExecutorThreadChecker.CreateDelegate(),
@@ -1140,7 +1143,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
                  childSpan = std::move(childSpan),
                  pbufferHostIndex,
                  ddiskHostIndex,
-                 lastAttempt,
+                 lastConfirmedId,
                  startAt,
                  segmentCount,
                  threadChecker]   //
@@ -1154,7 +1157,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
                         flushResponse = self->HandleSyncWithPBufferResponse(
                             pbufferHostIndex,
                             ddiskHostIndex,
-                            lastAttempt,
+                            lastConfirmedId,
                             TMonotonic::Now() - startAt,
                             f.GetValue(),
                             segmentCount);
@@ -1175,7 +1178,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
 TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
     THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
-    ui64 lastAttempt,
+    ui64 lastConfirmedId,
     TDuration executionTime,
     const TEvSyncResult& response,
     size_t segmentCount)
@@ -1234,10 +1237,10 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
     // without charging either current connection.
     const bool staleFailure =
         brokenHostIndex &&
-        !IsCurrentAttempt(
+        !IsCurrentConnection(
             sourceBroken ? Connections.GetPBuffer(pbufferHostIndex)
                          : Connections.GetDDisk(ddiskHostIndex),
-            lastAttempt);
+            lastConfirmedId);
     OnMultiFlushResponse(
         pbufferHostIndex,
         ddiskHostIndex,
@@ -2013,6 +2016,7 @@ void TDirectBlockGroup::OnConnectResponse(
             }
         }
 
+        connection.ConfirmedConnectionId = ++LastConfirmedId;
         connection.HostConnection.Credentials.DDiskInstanceGuid =
             result.GetDDiskInstanceGuid();
         if (result.HasConnectionToken()) {

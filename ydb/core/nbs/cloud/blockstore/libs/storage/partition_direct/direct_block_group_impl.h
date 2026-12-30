@@ -241,21 +241,21 @@ private:
     void UpdateIndirectWriteHostHealth(
         THostIndex hostIndex,
         bool isCoordinator,
-        ui64 lastAttempt,
+        ui64 lastConfirmedId,
         TDuration executionTime,
         const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,
         THostIndex coordinatorHostIndex,
-        ui64 lastAttempt,
+        ui64 lastConfirmedId,
         TWriteBlocksToManyPBuffersCallback callback,
         TDuration executionTime);
 
     TDBGFlushResponse HandleSyncWithPBufferResponse(
         THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
-        ui64 lastAttempt,
+        ui64 lastConfirmedId,
         TDuration executionTime,
         const TEvSyncResult& response,
         size_t segmentCount);
@@ -336,6 +336,8 @@ private:
     TDBGConnections Connections;
     // Source of TDDiskConnection::ConnectAttempt, unique within the group.
     ui64 LastConnectAttempt = 0;
+    // One sequence across all hosts lets a fan-out capture a single bound.
+    ui64 LastConfirmedId = 0;
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
 

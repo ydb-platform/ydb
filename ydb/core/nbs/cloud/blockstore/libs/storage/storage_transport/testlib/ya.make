@@ -4,6 +4,7 @@ SRCS(
     ddisk_stub_actor.cpp
     fake_direct_session.cpp
     ic_storage_transport_test_adapter.cpp
+    storage_transport_mock.cpp
     storage_transport_test_fixture.cpp
 )
 

@@ -1,6 +1,6 @@
 #include "transport_chaos_injector.h"
 
-#include "storage_transport_mock.h"
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/storage_transport_mock.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 

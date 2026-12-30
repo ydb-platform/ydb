@@ -8,8 +8,8 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/service/trace_service_mock.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/volume_config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/disk_description.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport_mock.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/ic_storage_transport_test_adapter.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/storage_transport_mock.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/storage_transport_test_fixture.h>
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {

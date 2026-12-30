@@ -1615,7 +1615,7 @@ message TBuildIndexOutcome {
     }
 
     message TApply {
-        // Set for an index apply. For a generated-column apply, TApply is present and empty.
+        // Path id of the index whose creation was done
         optional NKikimrProto.TPathID IndexPathId = 1;
     }
 

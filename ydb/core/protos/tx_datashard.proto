@@ -594,7 +594,6 @@ message TInitiateBuildIndex {
     optional NKikimrSchemeOp.TIndexDescription IndexDescription = 4;
     optional uint64 BuildIndexId = 5;
     repeated uint32 BuildColumnIds = 6;
-    // Older senders omit this flag and supply BuildColumnIds only for STORED builds.
     optional bool IsStoredColumnBuild = 7;
 }
 
@@ -620,7 +619,6 @@ message TFinalizeBuildIndex {
     optional uint64 ExtraSnapshotStep = 7;
     optional uint64 ExtraSnapshotTxId = 8;
     repeated uint32 BuildColumnIds = 9;
-    // Older senders omit this flag and supply BuildColumnIds only for STORED builds.
     optional bool IsStoredColumnBuild = 10;
 }
 

@@ -18,9 +18,6 @@
 #include <optional>
 #include <iostream>
 
-// Forward-declare TExprNode used by TKqpStatsStore.
-namespace NYql { class TExprNode; }
-
 namespace NKikimr::NKqp {
 
 enum EStatisticsType : ui32 {
@@ -75,31 +72,6 @@ struct TMultiColumnStatistics {
 };
 
 using NYql::MakeMultiColumnKey;
-
-class TShufflingOrderingsByJoinLabels {
-public:
-    void Add(TVector<TString> joinLabels, TOrderingsStateMachine::TLogicalOrderings shufflings) {
-        std::sort(joinLabels.begin(), joinLabels.end());
-        Entries_.emplace_back(std::move(joinLabels), std::move(shufflings));
-    }
-
-    TMaybe<TOrderingsStateMachine::TLogicalOrderings> GetShufflingOrderigsByJoinLabels(
-        TVector<TString> searchingLabels
-    ) {
-        std::sort(searchingLabels.begin(), searchingLabels.end());
-        for (const auto& [joinLabels, shufflings] : Entries_) {
-            if (searchingLabels == joinLabels) {
-                return shufflings;
-            }
-        }
-        return Nothing();
-    }
-
-    TString ToString() const;
-
-private:
-    TVector<std::pair<TVector<TString>, TOrderingsStateMachine::TLogicalOrderings>> Entries_;
-};
 
 struct TOptimizerStatistics {
     struct TKeyColumns : public TSimpleRefCount<TKeyColumns> {
@@ -247,17 +219,5 @@ std::shared_ptr<TOptimizerStatistics> OverrideStatistics(
     const TOptimizerStatistics& s,
     const TStringBuf& tablePath,
     const std::shared_ptr<NJson::TJsonValue>& stats);
-
-class TKqpStatsStore {
-    THashMap<ui64, std::shared_ptr<TOptimizerStatistics>> Map_;
-public:
-    bool ContainsStats(const NYql::TExprNode* input) const;
-    std::shared_ptr<TOptimizerStatistics> GetStats(const NYql::TExprNode* input) const;
-    void SetStats(const NYql::TExprNode* input, std::shared_ptr<TOptimizerStatistics> stats);
-
-    // Parallel to TypeCtx FSMs; NKqp types avoid conversion at the KQP/YQL stats boundary.
-    TSimpleSharedPtr<TOrderingsStateMachine> ShufflingsFSM;
-    TSimpleSharedPtr<TOrderingsStateMachine> SortingsFSM;
-};
 
 } // namespace NKikimr::NKqp

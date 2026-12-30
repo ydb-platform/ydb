@@ -11,8 +11,7 @@ PEERDIR(
     ydb/core/kqp/opt/cbo/bench
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/opt/cbo
-    yql/essentials/providers/common/provider
-    yql/essentials/sql/pg
+    yql/essentials/ast
     yql/essentials/parser/pg_wrapper
     yql/essentials/public/udf/service/stub
 )

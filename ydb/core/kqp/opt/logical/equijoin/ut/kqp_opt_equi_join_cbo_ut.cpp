@@ -32,6 +32,50 @@ NYql::TExprNode::TPtr MakeLabel(NYql::TExprContext& ctx, const std::vector<TStri
 
 Y_UNIT_TEST_SUITE(KqpCBO) {
 
+Y_UNIT_TEST(EquiJoinPropagatesAliasesWithoutReplacingEstimates) {
+    NYql::TExprContext ctx;
+    const auto pos = ctx.AppendPosition({});
+    TKqpStatsStore stats;
+    auto orders = Build<TCoEquiJoinInput>(ctx, pos)
+        .List(Build<TCoAtomList>(ctx, pos).Done().Ptr()).Scope(ctx.NewAtom(pos, "o")).Done();
+    auto customers = Build<TCoEquiJoinInput>(ctx, pos)
+        .List(Build<TCoAtomList>(ctx, pos).Done().Ptr()).Scope(ctx.NewAtom(pos, "c")).Done();
+    auto tree = Build<TCoEquiJoinTuple>(ctx, pos)
+        .Type(ctx.NewAtom(pos, "Inner"))
+        .LeftScope(ctx.NewAtom(pos, "o"))
+        .RightScope(ctx.NewAtom(pos, "c"))
+        .LeftKeys(MakeLabel(ctx, {"o", "customer_id"}))
+        .RightKeys(MakeLabel(ctx, {"c", "id"}))
+        .Options(MakeLabel(ctx, {}))
+        .Done();
+    auto settings = ctx.NewList(pos, {MakeLabel(ctx, {"rename", "o.customer_id", "customer"})});
+    auto join = Build<TCoEquiJoin>(ctx, pos)
+        .Add(orders).Add(customers).Add(tree).Add(settings).Done();
+
+    auto left = std::make_shared<TOptimizerStatistics>();
+    left->TableAliases = MakeIntrusive<TTableAliasMap>();
+    left->TableAliases->AddMapping("orders", "o");
+    stats.SetStats(orders.List().Raw(), left);
+
+    auto right = std::make_shared<TOptimizerStatistics>();
+    right->Aliases = MakeSimpleShared<THashSet<TString>>();
+    stats.SetStats(customers.List().Raw(), right);
+
+    PropagateEquiJoinAliases(join, stats);
+    UNIT_ASSERT(right->Aliases->contains("c"));
+    const auto output = stats.GetStats(join.Raw());
+    UNIT_ASSERT(output && output->TableAliases);
+    const auto key = output->TableAliases->GetBaseColumnByRename(TString("customer"));
+    UNIT_ASSERT_STRINGS_EQUAL(key.Relation, "orders");
+    UNIT_ASSERT_STRINGS_EQUAL(key.Column, "customer_id");
+
+    // A later statistics pass must keep the estimate already supplied by CBO.
+    output->Nrows = 42;
+    PropagateEquiJoinAliases(join, stats);
+    UNIT_ASSERT(stats.GetStats(join.Raw()) == output);
+    UNIT_ASSERT_VALUES_EQUAL(output->Nrows, 42);
+}
+
 Y_UNIT_TEST(RelCollector) {
     NYql::TExprContext ctx;
     auto pos = ctx.AppendPosition({});
@@ -130,6 +174,7 @@ Y_UNIT_TEST(KqpOptimizeEquiJoinWithCostsNative) {
     auto res = KqpOptimizeEquiJoinWithCosts(equiJoin, ctx, typeCtx, kqpStats, pctx, MakeTestRelation,
         {.OptLevel = 2, .EquiJoinCounter = &count});
     UNIT_ASSERT_VALUES_EQUAL(count, 1);
+    UNIT_ASSERT(kqpStats.JoinShufflings.Find({"customer", "orders"}));
     UNIT_ASSERT(equiJoin.Ptr() != res.Ptr());
     UNIT_ASSERT(equiJoin.Ptr()->ChildrenSize() == res.Ptr()->ChildrenSize());
     UNIT_ASSERT(equiJoin.Maybe<TCoEquiJoin>());

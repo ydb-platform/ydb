@@ -4,8 +4,9 @@
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/opt/cbo/cbo_interesting_orderings.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_hints.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_predicate_selectivity.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/kqp/opt/legacy_stats/kqp_stats_inference.h>
 #include <ydb/core/kqp/opt/logical/equijoin/kqp_opt_equi_join_cbo.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
@@ -1620,7 +1621,7 @@ bool TKqpStatisticsTransformer::BeforeLambdas(const TExprNode::TPtr& input, TExp
         InferStatisticsForMapJoin(input, KqpStats, KqpPctx, hints);
     }
     else if (TCoGraceJoinCore::Match(input.Get())) {
-        InferStatisticsForGraceJoin(input, KqpStats, KqpPctx, hints, &KqpCtx.ShufflingOrderingsByJoinLabels);
+        InferStatisticsForGraceJoin(input, KqpStats, KqpPctx, hints);
     }
     else if (TDqBlockHashJoinCore::Match(input.Get())) {
         InferStatisticsForBlockHashJoin(input, KqpStats, KqpPctx, hints);
@@ -1628,9 +1629,9 @@ bool TKqpStatisticsTransformer::BeforeLambdas(const TExprNode::TPtr& input, TExp
     else if (auto dqJoinBase = TMaybeNode<TDqJoinBase>(input.Get())) {
         InferStatisticsForDqJoinBase(input, KqpStats, KqpPctx, hints);
     }
-    // Do nothing in case of EquiJoin, otherwise the EquiJoin rule won't fire
-    else if (TCoEquiJoin::Match(input.Get())) {
-        InferStatisticsForEquiJoin(input, KqpStats);
+    else if (auto equiJoin = TMaybeNode<TCoEquiJoin>(input)) {
+        // Only propagate aliases here. CBO estimates the join during search.
+        PropagateEquiJoinAliases(equiJoin.Cast(), *KqpStats);
     }
     // In case of DqSource, propagate the statistics from the correct argument
     else if (TDqSource::Match(input.Get())) {

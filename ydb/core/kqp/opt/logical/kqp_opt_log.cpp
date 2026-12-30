@@ -385,7 +385,6 @@ protected:
                 .EnableShuffleElimination = enableShuffleElimination,
                 .Hints = KqpCtx.GetOptimizerHints(),
                 .EquiJoinCounter = &KqpCtx.EquiJoinsCount,
-                .ShufflingOrderingsByJoinLabels = &KqpCtx.ShufflingOrderingsByJoinLabels,
                 .CBOStats = &KqpCtx.CBOStats,
                 .RunSearch = [trace = KqpCtx.GetCompileTrace()](const std::function<void()>& search) {
                     // Exponential in the number of joins at worst, so it is a phase.

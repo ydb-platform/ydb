@@ -19,6 +19,52 @@ using NYql::TNodeFlags;
 using NYql::TIssuesIds;
 using NYql::NDq::BuildAtom;
 
+void PropagateEquiJoinAliases(const TCoEquiJoin& equiJoin, TKqpStatsStore& kqpStats) {
+    TTableAliasMap tableAliases;
+    for (size_t i = 0; i + 2 < equiJoin.ArgCount(); ++i) {
+        const auto input = equiJoin.Arg(i).Cast<TCoEquiJoinInput>();
+        const auto scope = input.Scope().Maybe<TCoAtom>();
+        if (!scope) {
+            continue;
+        }
+
+        const auto stats = kqpStats.GetStats(input.List().Raw());
+        if (!stats) {
+            continue;
+        }
+        if (stats->Aliases) {
+            stats->Aliases->insert(scope.Cast().StringValue());
+        } else if (stats->TableAliases) {
+            tableAliases.Merge(*stats->TableAliases);
+        }
+    }
+
+    // Resolve names such as orders.id before applying the output renames.
+    const auto settings = equiJoin.Arg(equiJoin.ArgCount() - 1);
+    for (const auto& option : settings.Ref().Children()) {
+        if (option->Head().IsAtom("rename")) {
+            const TCoAtom from{option->Child(1)};
+            const TCoAtom to{option->Child(2)};
+            YQL_ENSURE(!from.Value().empty());
+            if (!to.Value().empty()) {
+                tableAliases.AddRename(from.StringValue(), to.StringValue());
+            }
+        }
+    }
+
+    if (tableAliases.Empty()) {
+        return;
+    }
+
+    YQL_CLOG(TRACE, CoreDq) << "Propagate TableAliases for EquiJoin: " << tableAliases.ToString();
+    auto stats = kqpStats.GetStats(equiJoin.Raw());
+    if (!stats) {
+        stats = std::make_shared<TOptimizerStatistics>();
+        kqpStats.SetStats(equiJoin.Raw(), stats);
+    }
+    stats->TableAliases = MakeIntrusive<TTableAliasMap>(std::move(tableAliases));
+}
+
 bool KqpCollectJoinRelationsWithStats(
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     TKqpStatsStore& kqpStats,
@@ -140,7 +186,6 @@ TExprBase BuildTree(
     TExprContext& ctx,
     const TCoEquiJoin& equiJoin,
     std::shared_ptr<TJoinOptimizerNode>& reorderResult,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
     TVector<TExprBase>& inputs,
     TKqpStatsStore& kqpStats
 ) {
@@ -149,7 +194,7 @@ TExprBase BuildTree(
             return BuildAtom(std::static_pointer_cast<TRelOptimizerNode>(node)->Label, equiJoin.Pos(), ctx);
         }
         auto join = std::static_pointer_cast<TJoinOptimizerNode>(node);
-        auto tree = BuildTree(typeCtx, ctx, equiJoin, join, shufflingOrderingsByJoinLabels, inputs, kqpStats);
+        auto tree = BuildTree(typeCtx, ctx, equiJoin, join, inputs, kqpStats);
         if (join->PostJoinConditions.empty()) {
             return tree;
         }
@@ -251,12 +296,7 @@ TExprBase BuildTree(
     addShuffle(reorderResult->ShuffleLeftSideBy, "shuffle_lhs_by");
     addShuffle(reorderResult->ShuffleRightSideBy, "shuffle_rhs_by");
 
-    if (shufflingOrderingsByJoinLabels) {
-        shufflingOrderingsByJoinLabels->Add(
-            reorderResult->Labels(),
-            reorderResult->Stats.LogicalOrderings
-        );
-    }
+    kqpStats.JoinShufflings.Add(reorderResult->Labels(), reorderResult->Stats.LogicalOrderings);
 
     // Build the final output
     return Build<TCoEquiJoinTuple>(ctx,equiJoin.Pos())
@@ -282,14 +322,13 @@ TExprBase RearrangeEquiJoinTree(
     TTypeAnnotationContext& typeCtx,
     TExprContext& ctx, const TCoEquiJoin& equiJoin,
     std::shared_ptr<TJoinOptimizerNode> reorderResult,
-    TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
     TKqpStatsStore& kqpStats
 ) {
     TVector<TExprBase> joinArgs;
     for (size_t i = 0; i < equiJoin.ArgCount() - 2; i++){
         joinArgs.push_back(equiJoin.Arg(i));
     }
-    auto tree = BuildTree(typeCtx, ctx, equiJoin, reorderResult, shufflingOrderingsByJoinLabels, joinArgs, kqpStats);
+    auto tree = BuildTree(typeCtx, ctx, equiJoin, reorderResult, joinArgs, kqpStats);
     joinArgs.push_back(tree);
     const bool filter = !reorderResult->PostJoinConditions.empty();
     const auto settings = equiJoin.Arg(equiJoin.ArgCount() - 1);
@@ -461,12 +500,10 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
         YQL_CLOG(TRACE, CoreDq) << str.str();
     }
 
-    TExprBase res = RearrangeEquiJoinTree(typesCtx, ctx, equiJoin, joinTree, options.ShufflingOrderingsByJoinLabels, kqpStats);
+    TExprBase res = RearrangeEquiJoinTree(typesCtx, ctx, equiJoin, joinTree, kqpStats);
     joinTree->Stats.CBOFired = true;
     kqpStats.SetStats(res.Raw(), std::make_shared<TOptimizerStatistics>(joinTree->Stats));
-    if (options.ShufflingOrderingsByJoinLabels) {
-        YQL_CLOG(TRACE, CoreDq) << options.ShufflingOrderingsByJoinLabels->ToString();
-    }
+    YQL_CLOG(TRACE, CoreDq) << kqpStats.JoinShufflings.ToString();
     return res;
 }
 

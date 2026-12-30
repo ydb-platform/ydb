@@ -8,6 +8,7 @@ SRCS(
 PEERDIR(
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
+    ydb/core/kqp/opt/legacy_stats
     ydb/library/yql/dq/common
     ydb/library/yql/dq/expr_nodes
     ydb/library/yql/dq/opt/core

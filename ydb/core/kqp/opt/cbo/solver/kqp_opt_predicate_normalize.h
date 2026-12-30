@@ -2,8 +2,8 @@
 
 #include "kqp_opt_constant_expr.h"
 
-#include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
+#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 
 #include <optional>
 

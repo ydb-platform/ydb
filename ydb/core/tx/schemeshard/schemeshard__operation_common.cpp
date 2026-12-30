@@ -104,6 +104,57 @@ THolder<TEvHive::TEvCreateTablet> CreateEvCreateTablet(TPathElement::TPtr target
     return ev;
 }
 
+// Shared CreateParts -> ConfigureParts transition gate for TCreateParts.
+// With EnableMergedCreatePartsStep a part parks in CreateParts until
+// every part of the operation has its tablets created. When the last create
+// reply is processed and the wait ends, sibling parts parked in CreateParts
+// or held by the ConfigureParts dispatch guard are activated.
+static bool FinishCreatePartsState(const TOperationId& operationId, TOperationContext& context) {
+    const auto operation = context.SS->Operations.FindPtr(operationId.GetTxId());
+    if (!operation) {
+        return true;
+    }
+
+    if (!(*operation)->MergedCreatePartsStep) {
+        return true;
+    }
+
+    if ((*operation)->HasPendingShardCreation(context.SS)) {
+        YDB_LOG_DEBUG_CTX(context.Ctx, "CreateParts gate: park part, shard creation is pending in the operation");
+        return false;
+    }
+
+    if ((*operation)->CreatePartsGateOpened) {
+        // The gate already opened and the parked siblings were activated
+        // once. Nobody parks behind an open gate, and re-activating a
+        // sibling already in ConfigureParts would restart its datashard
+        // proposals with a new seqNo round.
+        return true;
+    }
+    (*operation)->CreatePartsGateOpened = true;
+
+    if ((*operation)->Parts.size() > 1) {
+        for (ui32 partIdx = 0; partIdx < (*operation)->Parts.size(); ++partIdx) {
+            if (partIdx == operationId.GetSubTxId() || (*operation)->DoneParts.contains(TSubTxId(partIdx))) {
+                continue;
+            }
+
+            // Wake siblings still in the create phase (IsInCreatePhase) and
+            // dispatch-guarded siblings sitting in ConfigureParts. Parts in
+            // later states progress by their own machinery or events.
+            const TTxState* siblingTxState = context.SS->FindTx(TOperationId(operationId.GetTxId(), TSubTxId(partIdx)));
+            if (!siblingTxState
+                    || (!IsInCreatePhase(siblingTxState->State) && siblingTxState->State != TTxState::ConfigureParts)) {
+                continue;
+            }
+
+            context.OnComplete.ActivateTx(TOperationId(operationId.GetTxId(), TSubTxId(partIdx)));
+        }
+    }
+
+    return true;
+}
+
 // TCreateParts
 //
 TCreateParts::TCreateParts(const TOperationId& id)
@@ -169,6 +220,10 @@ bool TCreateParts::HandleReply(TEvHive::TEvAdoptTabletReply::TPtr& ev, TOperatio
 
     // If all datashards have been created
     if (txState->ShardsInProgress.empty()) {
+        if (!FinishCreatePartsState(OperationId, context)) {
+            return false;
+        }
+
         context.SS->ChangeTxState(db, OperationId, TTxState::ConfigureParts);
         return true;
     }
@@ -287,6 +342,10 @@ bool TCreateParts::HandleReply(TEvHive::TEvCreateTabletReply::TPtr& ev, TOperati
 
     // If all datashards have been created
     if (txState.ShardsInProgress.empty()) {
+        if (!FinishCreatePartsState(OperationId, context)) {
+            return false;
+        }
+
         context.SS->ChangeTxState(db, OperationId, TTxState::ConfigureParts);
         return true;
     }
@@ -320,22 +379,31 @@ bool TCreateParts::ProgressState(TOperationContext& context) {
         {"txType", TTxState::TypeName(txState->TxType)},
     );
 
-    if (txState->TxType == TTxState::TxDropTable
-        || txState->TxType == TTxState::TxAlterTable
-        || txState->TxType == TTxState::TxBackup
-        || txState->TxType == TTxState::TxRestore) {
-        if (NTableState::CheckPartitioningChangedForTableModification(*txState, context)) {
-            YDB_LOG_INFO_CTX(context.Ctx, "SourceTablePartitioningChangedForModification",
-                {"txType", TTxState::TypeName(txState->TxType)},
-            );
-            NTableState::UpdatePartitioningForTableModification(OperationId, *txState, context);
-        }
-    } else if (txState->TxType == TTxState::TxCopyTable) {
-        if (NTableState::SourceTablePartitioningChangedForCopyTable(*txState, context)) {
-            YDB_LOG_INFO_CTX(context.Ctx, "SourceTablePartitioningChangedForCopyTable",
-                {"txType", TTxState::TypeName(txState->TxType)},
-            );
-            NTableState::UpdatePartitioningForCopyTable(OperationId, *txState, context);
+    const auto operation = context.SS->Operations.FindPtr(OperationId.GetTxId());
+    const bool mergedCreatePartsStep = operation && (*operation)->MergedCreatePartsStep;
+
+    // With the merged create-parts step the shard list may be rebuilt on a
+    // wake-up re-run of a parked part; a second rebuild is fatal, so skip the
+    // resync once the list is finalized.
+    const bool skipPartitioningResync = mergedCreatePartsStep && txState->TxShardsListFinalized;
+    if (!skipPartitioningResync) {
+        if (txState->TxType == TTxState::TxDropTable
+                || txState->TxType == TTxState::TxAlterTable
+                || txState->TxType == TTxState::TxBackup
+                || txState->TxType == TTxState::TxRestore) {
+            if (NTableState::CheckPartitioningChangedForTableModification(*txState, context)) {
+                YDB_LOG_INFO_CTX(context.Ctx, "SourceTablePartitioningChangedForModification",
+                    {"txType", TTxState::TypeName(txState->TxType)},
+                );
+                NTableState::UpdatePartitioningForTableModification(OperationId, *txState, context);
+            }
+        } else if (txState->TxType == TTxState::TxCopyTable) {
+            if (NTableState::SourceTablePartitioningChangedForCopyTable(*txState, context)) {
+                YDB_LOG_INFO_CTX(context.Ctx, "SourceTablePartitioningChangedForCopyTable",
+                    {"txType", TTxState::TypeName(txState->TxType)},
+                );
+                NTableState::UpdatePartitioningForCopyTable(OperationId, *txState, context);
+            }
         }
     }
 
@@ -346,6 +414,18 @@ bool TCreateParts::ProgressState(TOperationContext& context) {
         if (shard.Operation != TTxState::CreateParts) {
             continue;
         }
+
+        // With the merged create-parts step a parked part is resumed here
+        // once the gate opens: its shards are created (mapped in
+        // ShardInfos) and must not be requested from Hive again, and
+        // must not be awaited again.
+        if (mergedCreatePartsStep && !context.SS->AdoptedShards.contains(shard.Idx)) {
+            const TShardInfo* shardInfo = context.SS->ShardInfos.FindPtr(shard.Idx);
+            if (shardInfo && shardInfo->TabletID != InvalidTabletId) {
+                continue;
+            }
+        }
+
         nothingToDo = false;
 
         if (context.SS->AdoptedShards.contains(shard.Idx)) {
@@ -364,18 +444,22 @@ bool TCreateParts::ProgressState(TOperationContext& context) {
 
             context.OnComplete.BindMsgToPipe(OperationId, hiveToRequest, shard.Idx, ev.Release());
         }
+        txState->ShardsInProgress.insert(shard.Idx);
         context.OnComplete.RouteByShardIdx(OperationId, shard.Idx);
     }
 
     if (nothingToDo) {
         YDB_LOG_DEBUG_CTX(context.Ctx, "no shards to create, do next state");
 
+        if (!FinishCreatePartsState(OperationId, context)) {
+            return false;
+        }
+
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->ChangeTxState(db, OperationId, TTxState::ConfigureParts);
         return true;
     }
 
-    txState->UpdateShardsInProgress(TTxState::CreateParts);
     return false;
 }
 

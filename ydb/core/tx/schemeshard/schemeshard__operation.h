@@ -16,6 +16,21 @@ struct TOperation: TSimpleRefCount<TOperation> {
     ui32 PreparedParts = 0;
     TVector<ISubOperation::TPtr> Parts;
 
+    // EnableMergedCreatePartsStep captured at the propose commit: the
+    // operation keeps the policy it was proposed under for its whole lifetime,
+    // so a live feature-flag flip cannot change the behavior of an in-flight
+    // operation. Re-captured from the live flag on schemeshard restart.
+    bool MergedCreatePartsStep = false;
+
+    // Set when the merged CreateParts gate opens: the last Hive create
+    // reply in the operation is processed and the parked siblings are
+    // activated just once. After the gate opens no part can park again,
+    // and siblings that reached ConfigureParts must not be re-run by a
+    // later part's transition (fresh proposals, new seqNo round).
+    // In-memory like DoneParts: a restart re-derives the gate from the
+    // persisted shards, and the re-driven first opener wakes again.
+    bool CreatePartsGateOpened = false;
+
     THashSet<TActorId> Subscribers;
     THashSet<TTxId> DependentOperations;
     THashSet<TTxId> WaitOperations;
@@ -115,6 +130,20 @@ struct TOperation: TSimpleRefCount<TOperation> {
     void DoNotify(TSchemeShard* ss, TSideEffects& sideEffects, const TActorContext& ctx);
 
     bool IsReadyToDone(const TActorContext& ctx) const;
+
+    // True while some non-done part of the operation is in TTxState::CreateParts
+    // or TTxState::Waiting (the pre-CreateParts park some create ops start in,
+    // e.g. TCreatePQ) and still has a tablet not yet mapped by Hive (create or
+    // adopt reply pending). Computed from persisted state only, so it survives
+    // restarts.
+    // Used by the EnableMergedCreatePartsStep gate.
+    //
+    // Limitation: shards marked CreateParts while already mapped (tablet
+    // re-creation flows: ALTER TABLE follower/binding changes, ALTER PQ GROUP,
+    // ALTER SOLOMON VOLUME) are treated as processed by this predicate. Such
+    // parts are still drained by their own ShardsInProgress before they may
+    // leave CreateParts, so this is never worse than the legacy behavior.
+    bool HasPendingShardCreation(TSchemeShard* ss) const;
 
     // propose operation to coordinator
     bool IsReadyToPropose(const TActorContext& ctx) const;

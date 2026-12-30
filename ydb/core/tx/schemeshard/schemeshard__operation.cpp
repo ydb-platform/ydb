@@ -360,6 +360,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     }
 
     TOperation::TPtr operation = new TOperation(txId);
+    operation->MergedCreatePartsStep = AppData(context.Ctx)->FeatureFlags.GetEnableMergedCreatePartsStep();
 
     for (const auto& transaction : record.GetTransaction()) {
         auto quotaResult = operation->ConsumeQuota(transaction, context);
@@ -1551,6 +1552,36 @@ TVector<ISubOperation::TPtr> TOperation::ConstructParts(const TTxTransaction& tx
 
 void TOperation::AddPart(ISubOperation::TPtr part) {
     Parts.push_back(part);
+}
+
+bool TOperation::HasPendingShardCreation(TSchemeShard* ss) const {
+    for (ui32 partIdx = 0; partIdx < Parts.size(); ++partIdx) {
+        if (DoneParts.contains(TSubTxId(partIdx))) {
+            continue;
+        }
+
+        const TTxState* txState = ss->FindTx(TOperationId(TxId, TSubTxId(partIdx)));
+        if (!txState || !IsInCreatePhase(txState->State)) {
+            continue;
+        }
+
+        for (const auto& shard : txState->Shards) {
+            if (shard.Operation != TTxState::CreateParts) {
+                continue;
+            }
+
+            if (ss->AdoptedShards.contains(shard.Idx)) {
+                return true; // adopt reply is pending
+            }
+
+            const TShardInfo* shardInfo = ss->ShardInfos.FindPtr(shard.Idx);
+            if (!shardInfo || shardInfo->TabletID == InvalidTabletId) {
+                return true; // create reply is pending
+            }
+        }
+    }
+
+    return false;
 }
 
 bool TOperation::AddPublishingPath(TSchemeShard* ss, TPathId pathId, ui64 version) {

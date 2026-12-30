@@ -55,6 +55,7 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, EnableBackgroundCompaction, std::nullopt);
         OPTION(std::optional<bool>, EnableBorrowedSplitCompaction, std::nullopt);
         OPTION(std::optional<bool>, EnableSplitMergeDemandTracking, std::nullopt);
+        OPTION(std::optional<bool>, EnableMergedCreatePartsStep, std::nullopt);
         OPTION(std::optional<bool>, DisableStatsBatching, std::nullopt);
         OPTION(THashSet<TString>, SystemBackupSIDs, {});
         OPTION(std::optional<bool>, EnableMoveIndex, std::nullopt);

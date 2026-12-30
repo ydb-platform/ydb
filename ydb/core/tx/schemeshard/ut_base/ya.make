@@ -22,6 +22,7 @@ SRCS(
     ut_base.cpp
     ut_operation_registry.cpp
     ut_counters.cpp
+    ut_merged_createparts_step.cpp
     ut_info_types.cpp
     ut_move_tablet_to_storage_pool.cpp
     ut_table_decimal_types.cpp

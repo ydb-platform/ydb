@@ -22,6 +22,24 @@
 
 namespace NKikimr::NSchemeShard {
 
+bool DeferConfigurePartsProgress(const TOperationId& operationId, TOperationContext& context) {
+    const auto operation = context.SS->Operations.FindPtr(operationId.GetTxId());
+    if (!operation) {
+        return false;
+    }
+
+    if (!(*operation)->MergedCreatePartsStep) {
+        return false;
+    }
+
+    if ((*operation)->HasPendingShardCreation(context.SS)) {
+        YDB_LOG_DEBUG_CTX(context.Ctx, "ConfigureParts dispatch guard: hold part, shard creation is pending in the operation");
+        return true;
+    }
+
+    return false;
+}
+
 template <typename T>
 struct TDebugEvent {
     static TString ToString(const typename T::TPtr& ev) {

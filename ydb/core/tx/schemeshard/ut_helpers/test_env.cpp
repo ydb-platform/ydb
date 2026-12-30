@@ -658,6 +658,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     if (opts.EnableSplitMergeDemandTracking_) {
         app.FeatureFlags.SetEnableSplitMergeDemandTracking(*opts.EnableSplitMergeDemandTracking_);
     }
+    if (opts.EnableMergedCreatePartsStep_) {
+        app.FeatureFlags.SetEnableMergedCreatePartsStep(*opts.EnableMergedCreatePartsStep_);
+    }
     app.FeatureFlags.SetEnablePublicApiExternalBlobs(true);
     app.FeatureFlags.SetEnableTableDatetime64(true);
     app.FeatureFlags.SetEnableAddUniqueIndex(true);

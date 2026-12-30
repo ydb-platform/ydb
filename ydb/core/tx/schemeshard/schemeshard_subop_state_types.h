@@ -39,4 +39,14 @@ enum ETxState {
 
 TString TxStateName(ETxState s);
 
+// Parts of a multi-part operation parked by the merged-create-parts step
+// (EnableMergedCreatePartsStep) keep the persisted state they entered
+// TCreateParts with: CreateParts, or Waiting for ops that start there
+// (e.g. TCreatePQ). Such a part is in its create phase until it reaches
+// ConfigureParts. Used by both the pending-creation predicate and the
+// sibling wake filter, which must not drift apart.
+constexpr bool IsInCreatePhase(ETxState state) {
+    return state == Waiting || state == CreateParts;
+}
+
 }  // namespace NKikimr::NSchemeShard

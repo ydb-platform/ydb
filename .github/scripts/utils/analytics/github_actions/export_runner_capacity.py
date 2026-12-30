@@ -48,10 +48,6 @@ QUOTA_FIELDS = (
     ("compute.instances.count", "instances", False),
     ("compute.ssdNonReplicatedDisks.size", "nrd_gib", True),
 )
-FIT_PRESETS = {
-    "relwithdebinfo": "build-preset-relwithdebinfo",
-    "release-asan": "build-preset-release-asan",
-}
 JOB_RANK = {"in_progress": 2, "queued": 1}
 GITHUB_HOSTED_PREFIXES = ("ubuntu-", "windows-", "macos-")
 GHRUN_NAME_PREFIXES = ("ghrun-", "static-", "tiny-worker-", "analytic-node-")
@@ -63,16 +59,6 @@ QUOTA_URL = "https://quota-manager.api.cloud.yandex.net/quota-manager/v1/quotaLi
 FOLDERS_URL = "https://resource-manager.api.cloud.yandex.net/resource-manager/v1/folders"
 INSTANCES_URL = "https://compute.api.cloud.yandex.net/compute/v1/instances"
 DISKS_URL = "https://compute.api.cloud.yandex.net/compute/v1/disks"
-LARGE_LABELS = (
-    "build-preset-relwithdebinfo",
-    "build-preset-release",
-    "build-preset-release-asan",
-    "build-preset-release-msan",
-    "build-preset-release-tsan",
-    "relwithdebinfo",
-    "release",
-    "release-asan",
-)
 OPTIONAL = (
     "workflow", "job_name", "branch", "run_url", "pr_number", "pr_title",
     "state", "zone", "cores", "ram_gib", "nrd_gib",
@@ -196,15 +182,12 @@ def specs_from_live_shapes(shapes: Dict[str, Dict[str, float]]):
         specs["tiny-worker"] = dict(shapes["tiny"])
     if shapes.get("analytic"):
         specs["build-preset-analytic-node"] = dict(shapes["analytic"])
-    if large:
-        for label in LARGE_LABELS:
-            specs[label] = dict(large)
     return specs, large
 
 
 def fit_from_live_shapes(shapes: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, float]]:
     large = dict(shapes.get("large") or {})
-    return {short: dict(large) for short in FIT_PRESETS if large}
+    return {"large": large} if large else {}
 
 
 def _quota_az(quota_id: str, field: str) -> Optional[str]:
@@ -253,12 +236,15 @@ def quota_headroom_by_zone(limits: List[Dict[str, Any]]) -> Dict[str, Dict[str, 
     return _quotas(limits)[1]
 
 
-def hosts_that_fit(headroom: Dict[str, Dict[str, float]], footprint: Dict[str, float]) -> int:
+def hosts_that_fit(headroom: Dict[str, Dict[str, float]], footprint: Dict[str, float]) -> Optional[int]:
     bounds = []
     for key, size_key in (("cores", "vcpu"), ("ram_gib", "ram_gb"), ("nrd_gib", "nrd_ssd_gb")):
         slot, size = headroom.get(key), footprint.get(size_key)
-        if slot is not None and size:
-            bounds.append(int(slot["free"] // size))
+        if slot is None:
+            continue
+        if not size:
+            return None
+        bounds.append(int(slot["free"] // size))
     if "instances" in headroom:
         bounds.append(int(headroom["instances"]["free"]))
     return max(min(bounds), 0) if bounds else 0
@@ -438,11 +424,6 @@ def job_footprint(job: Dict[str, Any], specs: Dict[str, Dict[str, float]], defau
             return specs[label]
         if "build-preset-" + label in specs:
             return specs["build-preset-" + label]
-    blob = ((job.get("name") or "") + " " + " ".join(labels)).lower()
-    if any(token in blob for token in ("asan", "msan", "tsan")):
-        return specs.get("build-preset-release-asan", default)
-    if "relwithdebinfo" in blob or "release" in blob:
-        return specs.get("build-preset-relwithdebinfo", default)
     return default
 
 
@@ -529,9 +510,10 @@ def quota_and_fit_rows(sampled_at, headroom, footprints, zone: str) -> List[Dict
             nrd_gib=spec["free"] if name == "nrd_gib" else None,
         ))
     for label, footprint in footprints.items():
+        fit_n = hosts_that_fit(headroom, footprint)
         rows.append(_row(
             sampled_at, "fit", "fit.%s%s" % (label, suffix), zone=zone or None,
-            free_value=float(hosts_that_fit(headroom, footprint)),
+            free_value=None if fit_n is None else float(fit_n),
             cores=footprint.get("vcpu"), ram_gib=footprint.get("ram_gb"), nrd_gib=footprint.get("nrd_ssd_gb"),
         ))
     return rows
@@ -653,17 +635,16 @@ def snapshot_summary(rows: List[Dict[str, Any]]) -> str:
         row = by_key.get(("quota", name))
         return "?" if not row else "%.0f" % row["free_value"]
 
-    fit_rel, fit_asan = by_key.get(("fit", "fit.relwithdebinfo")), by_key.get(("fit", "fit.release-asan"))
+    fit = by_key.get(("fit", "fit.large"))
     ghrun, newest = by_key.get(("summary", "runners.ghrun")), by_key.get(("summary", "runners.newest"))
     queued_n = sum(row["usage_value"] or 0 for row in rows if row["kind"] == "queue")
     newest_at = newest["created_at"].isoformat() if newest and newest["created_at"] else "?"
     return (
         "ram_free=%sGiB cores_free=%s instances_free=%s nrd_free=%sGiB "
-        "fit_relwithdebinfo=%s fit_asan=%s ghrun=%s idle=%s queued_jobs=%.0f newest=%s"
+        "fit=%s ghrun=%s idle=%s queued_jobs=%.0f newest=%s"
         % (
             free("ram_gib"), free("cores"), free("instances"), free("nrd_gib"),
-            "%.0f" % fit_rel["free_value"] if fit_rel else "?",
-            "%.0f" % fit_asan["free_value"] if fit_asan else "?",
+            "?" if not fit or fit["free_value"] is None else "%.0f" % fit["free_value"],
             "%.0f" % ghrun["usage_value"] if ghrun else "?",
             "%.0f" % ghrun["free_value"] if ghrun else "?",
             queued_n, newest_at,

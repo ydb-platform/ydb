@@ -97,7 +97,10 @@ class LivePoolShapesTest(unittest.TestCase):
             specs["tiny-worker"],
             {"vcpu": 4.0, "ram_gb": 8.0, "nrd_ssd_gb": 186.0},
         )
-        self.assertEqual(specs["build-preset-relwithdebinfo"], default)
+        self.assertEqual(
+            job_footprint({"labels": ["build-preset-relwithdebinfo"]}, specs, default),
+            default,
+        )
 
 
 class DiskSizeTest(unittest.TestCase):
@@ -146,8 +149,9 @@ class DiskSizeTest(unittest.TestCase):
             True,
         )
         by_key = {(row["kind"], row["name"]): row for row in rows}
-        self.assertEqual(by_key[("fit", "fit.relwithdebinfo")]["nrd_gib"], 2790.0)
-        self.assertEqual(by_key[("fit", "fit.relwithdebinfo")]["ram_gib"], 256.0)
+        self.assertEqual(by_key[("fit", "fit.large")]["nrd_gib"], 2790.0)
+        self.assertEqual(by_key[("fit", "fit.large")]["ram_gib"], 256.0)
+        self.assertNotIn(("fit", "fit.release-asan"), by_key)
         queued = [row for row in rows if row["kind"] == "queue"]
         self.assertEqual(queued[0]["nrd_gib"], 2790.0)
         self.assertEqual(queued[0]["cores"], 64.0)
@@ -203,6 +207,21 @@ class QuotaMathTest(unittest.TestCase):
         head["ram_gib"]["free"] = 256 * 3 + 10
         head["nrd_gib"]["free"] = 2417 * 10
         self.assertEqual(hosts_that_fit(head, footprint), 3)
+
+    def test_fit_is_unavailable_without_disk_size(self):
+        head = quota_headroom(limits())
+        self.assertIsNone(hosts_that_fit(head, {"vcpu": 64, "ram_gb": 256}))
+        rows = build_snapshot_rows(
+            NOW, limits(),
+            [vm("ghrun-a", 64, 256, "2026-10-02T14:23:23Z", {"ghrun": "a"})],
+            [],
+            {},
+            True,
+        )
+        fit = next(row for row in rows if row["kind"] == "fit" and row["name"] == "fit.large")
+        self.assertIsNone(fit["free_value"])
+        self.assertIsNone(fit["nrd_gib"])
+        self.assertEqual(fit["ram_gib"], 256.0)
 
     def test_ttl_is_one_year_on_sampled_at(self):
         self.assertEqual(TTL_MINUTES, 365 * 24 * 60)

@@ -140,13 +140,19 @@ namespace NKikimr::NConveyorComposite {
         Control->SetStatus(cell, ESchedulableWorkStatus::IDLE);
     }
 
-    TTryStartResult TSchedulableWorkState::TryStart(const TMonotonic now) {
+    TTryStartResult TSchedulableWorkState::TryStart(const TMonotonic now, const ui64 cpuCount) {
         Y_ENSURE(Control, "schedulable work state was moved");
         std::lock_guard guard(Control->Mutex);
         Y_ENSURE(!Control->Closed, "schedulable work state is closed");
+        if (Control->StatusCounts[static_cast<size_t>(ESchedulableWorkStatus::STARTED)] >= cpuCount) {
+            return std::monostate{};
+        }
         Y_ENSURE(!Cells.empty(), "query has no schedulable works");
 
         for (const auto status : {ESchedulableWorkStatus::THROTTLED, ESchedulableWorkStatus::IDLE}) {
+            if (!Control->StatusCounts[static_cast<size_t>(status)]) {
+                continue;
+            }
             for (auto& cell : Cells) {
                 if (cell->Status != status) {
                     continue;
@@ -198,12 +204,12 @@ namespace NKikimr::NConveyorComposite {
         Y_ENSURE(toRemove == 0, "not enough non-started schedulable works to shrink capacity");
     }
 
-    void TSchedulableWorkState::ForcedUpdateWorkCapacity(
+    void TSchedulableWorkState::UpdateWorkCapacity(
         const ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory) {
         Y_ENSURE(Control, "schedulable work state was moved");
         std::lock_guard guard(Control->Mutex);
         Y_ENSURE(!Control->Closed, "schedulable work state is closed");
-        if (Cells.size() > workersCount) {
+        if (Cells.size() > workersCount && Control->StatusCounts[static_cast<size_t>(ESchedulableWorkStatus::STARTED)] <= workersCount) {
             DecreaseCapacity(workersCount);
             return;
         }
@@ -262,10 +268,6 @@ namespace NKikimr::NConveyorComposite {
         return true;
     }
 
-    bool TSchedulerQueryState::IsReady() const {
-        return WorkFactory != nullptr;
-    }
-
     bool TSchedulerQueryState::HasWorksCapacity() const {
         return Works.GetCount(ESchedulableWorkStatus::STARTED) < CpuCount;
     }
@@ -278,27 +280,53 @@ namespace NKikimr::NConveyorComposite {
         return IsReady() && Works.GetCount(ESchedulableWorkStatus::STARTED) == 0;
     }
 
-    const std::optional<TMonotonic>& TSchedulerQueryState::GetWakeUpDeadline() const {
-        return WakeUpDeadline;
-    }
-
     void TSchedulerQueryState::PrepareWorkCapacity(const ui64 cpuCount) {
         CpuCount = cpuCount;
     }
 
-    void TSchedulerQueryState::ApplyWorkCapacity() {
-        if (WorkFactory && Works.GetCount(ESchedulableWorkStatus::STARTED) <= CpuCount) {
-            Works.ForcedUpdateWorkCapacity(CpuCount, *WorkFactory);
+    bool TSchedulerQueryState::ApplyWorkCapacity() {
+        if (WorkFactory && Works.Cells.size() != CpuCount) {
+            Works.UpdateWorkCapacity(CpuCount, *WorkFactory);
+        }
+        return Works.Cells.size() <= CpuCount;
+    }
+
+    TSchedulerQueryState::TQueryDeadline::TQueryDeadline(TQueryDeadline&& other) noexcept
+        : Value(other.Value)
+    {
+        other.Set(std::nullopt);
+    }
+
+    TSchedulerQueryState::TQueryDeadline& TSchedulerQueryState::TQueryDeadline::operator=(TQueryDeadline&& other) noexcept {
+        if (this != &other) {
+            Set(other.Value);
+            other.Set(std::nullopt);
+        }
+        return *this;
+    }
+
+    void TSchedulerQueryState::TQueryDeadline::Set(std::optional<TMonotonic> deadline) {
+        const auto previous = std::exchange(Value, deadline);
+        if (!Summary) {
+            return;
+        }
+        if (previous) {
+            Summary->Sum -= previous->GetValue();
+            --Summary->Count;
+        }
+        if (deadline) {
+            Summary->Sum += deadline->GetValue();
+            ++Summary->Count;
         }
     }
 
     TTryStartResult TSchedulerQueryState::TryStart(const TMonotonic now) {
         Y_ENSURE(IsReady(), "query is not ready for scheduling");
-        auto result = Works.TryStart(now);
-        if (std::holds_alternative<TSchedulerLease>(result)) {
-            WakeUpDeadline.reset();
-        } else {
-            WakeUpDeadline = std::get<TMonotonic>(result);
+        auto result = Works.TryStart(now, CpuCount);
+        if (std::holds_alternative<TSchedulerLease>(result) && Deadline.Value) {
+            Deadline.Set(std::nullopt);
+        } else if (const auto* deadline = std::get_if<TMonotonic>(&result)) {
+            Deadline.Set(*deadline);
         }
         return result;
     }
@@ -306,7 +334,7 @@ namespace NKikimr::NConveyorComposite {
     void TSchedulerQueryState::PrepareForRemoval() {
         Works.PrepareForRemoval();
         WorkFactory.reset();
-        WakeUpDeadline.reset();
+        Deadline.Set(std::nullopt);
     }
 
     TQueryRegistry::TQueryRegistry() {
@@ -317,6 +345,9 @@ namespace NKikimr::NConveyorComposite {
 
     bool TQueryRegistry::RegisterProcess(const TSchedulerQueryIdentity& identity) {
         auto [it, inserted] = Queries.try_emplace(identity);
+        if (inserted) {
+            it->second.Deadline.Summary = &Deadlines;
+        }
         it->second.RegisterProcess();
         return inserted;
     }
@@ -335,6 +366,7 @@ namespace NKikimr::NConveyorComposite {
             return false;
         }
         state.PrepareForRemoval();
+        PendingShrink.erase(identity);
         Y_ENSURE(Queries.erase(identity) == 1, "cannot erase an unregistered query");
         return true;
     }
@@ -367,40 +399,34 @@ namespace NKikimr::NConveyorComposite {
     }
 
     void TQueryRegistry::ApplyWorkCapacity(const TSchedulerQueryIdentity& identity) {
-        GetStateVerified(identity).ApplyWorkCapacity();
+        if (GetStateVerified(identity).ApplyWorkCapacity()) {
+            PendingShrink.erase(identity);
+        } else {
+            PendingShrink.insert(identity);
+        }
     }
 
-    // Average algorithm without ui64 overflow
-    TMonotonic TQueryRegistry::GetAverageWakeUpDeadline(const TMonotonic now) const {
-        auto states = Queries | std::views::values;
-        const ui64 count = std::ranges::count_if(states, [](const auto& state) { return state.GetWakeUpDeadline().has_value(); });
-        if (!count) {
-            return now;
+    void TQueryRegistry::ApplyPendingCapacity() {
+        for (auto it = PendingShrink.begin(); it != PendingShrink.end();) {
+            auto current = it++;
+            if (GetStateVerified(*current).ApplyWorkCapacity()) {
+                PendingShrink.erase(current);
+            }
         }
+    }
 
-        ui64 average = 0;
-        ui64 remainder = 0;
-        for (const auto& state : states) {
-            if (!state.GetWakeUpDeadline()) {
-                continue;
-            }
-            const ui64 value = state.GetWakeUpDeadline()->GetValue();
-            average += value / count;
-            const ui64 valueRemainder = value % count;
-            if (remainder >= count - valueRemainder) {
-                ++average;
-                remainder -= count - valueRemainder;
-            } else {
-                remainder += valueRemainder;
-            }
-        }
-        return TMonotonic::FromValue(average);
+    TMonotonic TQueryRegistry::GetAverageWakeUpDeadline(const TMonotonic now) const {
+        return Deadlines.Count ? TMonotonic::FromValue(static_cast<ui64>(Deadlines.Sum / Deadlines.Count)) : now;
+    }
+
+    TQueryRegistry::TEntry& TQueryRegistry::GetEntryVerified(const TSchedulerQueryIdentity& identity) {
+        auto it = Queries.find(identity);
+        Y_ENSURE(it != Queries.end(), "scheduler query is not registered");
+        return *it;
     }
 
     TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) {
-        auto it = Queries.find(identity);
-        Y_ENSURE(it != Queries.end(), "scheduler query is not registered");
-        return it->second;
+        return GetEntryVerified(identity).second;
     }
 
     const TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) const {

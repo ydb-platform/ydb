@@ -15,6 +15,7 @@ private:
     THashMap<TString, ui64> WorkerPoolNameToIndex;
     std::vector<std::shared_ptr<TProcessCategory>> Categories;
     const NActors::TActorId DistributorId;
+    std::optional<TMonotonic> ScheduledRetry;
 
     auto BuildWorkerPools() const {
         return WorkerPools | std::views::filter([](const auto& pool) { return pool != nullptr; });
@@ -46,6 +47,11 @@ public:
     }
 
     [[nodiscard]] bool DrainTasks();
+    void OnWakeup(ui64 tag) {
+        if (ScheduledRetry && ScheduledRetry->GetValue() == tag) {
+            ScheduledRetry.reset();
+        }
+    }
 
     TProcessCategory& MutableCategoryVerified(const ESpecialTaskCategory category) {
         YDB_LOG_VERIFY((ui64)category < Categories.size());

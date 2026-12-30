@@ -23,15 +23,9 @@ TTasksManager::TTasksManager(
 }
 
 bool TTasksManager::DrainTasks() {
-    for (const auto& identity : QueryRegistry.GetIdentitiesView()) {
-        // Lease release can make a previously prepared shrink possible.
-        ApplyPreparedQueryCapacity(identity);
-    }
+    QueryRegistry.ApplyPendingCapacity();
     const TMonotonic now = TMonotonic::Now();
-    TDrainContext context{
-        .Now = now,
-        .AverageWakeUpDeadline = QueryRegistry.GetAverageWakeUpDeadline(now),
-    };
+    TDrainContext context{.Now = now};
     bool result = false;
     for (const auto& pool : BuildWorkerPools()) {
         if (pool->DrainTasks(context)) {
@@ -39,15 +33,16 @@ bool TTasksManager::DrainTasks() {
         }
     }
     std::optional<TMonotonic> retryAt;
-    for (const auto& identity : context.RetryQueries) {
-        const auto& deadline = QueryRegistry.GetStateVerified(identity).GetWakeUpDeadline();
+    for (const auto* query : context.RetryQueries) {
+        const auto& deadline = query->GetWakeUpDeadline();
         if (deadline && (!retryAt || *deadline < *retryAt)) {
             retryAt = deadline;
         }
     }
-    if (retryAt) {
+    if (retryAt && (!ScheduledRetry || *retryAt < *ScheduledRetry || *ScheduledRetry <= now)) {
+        ScheduledRetry = retryAt;
         TActivationContext::Schedule(
-            *retryAt, NActors::IEventHandle::Create(DistributorId, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
+            *retryAt, NActors::IEventHandle::Create(DistributorId, {}, NActors::NewEvent<NActors::TEvents::TEvWakeup>(retryAt->GetValue())));
     }
     return result;
 }
@@ -83,7 +78,7 @@ bool TTasksManager::RegisterProcess(const ESpecialTaskCategory category, const T
     const bool isNewIdentity = QueryRegistry.RegisterProcess(identity);
     auto& processCategory = MutableCategoryVerified(category);
     auto scope = processCategory.UpsertScope(scopeId, cpuLimits);
-    processCategory.RegisterProcess(internalProcessId, std::move(scope), identity);
+    processCategory.RegisterProcess(internalProcessId, std::move(scope), identity, &QueryRegistry.GetEntryVerified(identity));
     QueryRegistry.PrepareWorkCapacity(identity, CalculateParallelUpperBound(identity));
     ApplyPreparedQueryCapacity(identity);
     return isNewIdentity;

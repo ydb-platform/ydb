@@ -7,6 +7,7 @@
 #include <iterator>
 #include <numeric>
 #include <tuple>
+#include <util/generic/hash.h>
 #include <util/generic/scope.h>
 #include <util/generic/ylimits.h>
 
@@ -204,48 +205,68 @@ void TWorkersPool::ReleaseWorker(const ui64 workerIdx) {
     Counters->AvailableWorkersCount->Set(ActiveWorkersIdx.size());
 }
 
-std::optional<TDuration> TWorkersPool::GetMinProcessUsage(const TSchedulerQueryIdentity& identity, const ui64 workerIdx) const {
-    std::optional<TDuration> result;
-    auto activeLinks = CategoryLinks | std::views::filter([](const auto& link) { return !link.GetStopPrepare(); });
-    for (const auto& link : activeLinks) {
-        const auto usage = link.GetCategory()->GetMinProcessUsage(identity, workerIdx, HeavyLimits);
-        if (usage && (!result || *usage < *result)) {
-            result = usage;
+std::vector<TWorkersPool::TQueryCandidate> TWorkersPool::BuildQueryCandidates(TDrainContext& context) const {
+    std::vector<TQueryCandidate> candidates;
+    std::optional<TDuration> serviceUsage;
+    std::vector<const TProcessCategory*> managedCategories;
+    for (const auto& link : CategoryLinks) {
+        const auto& category = *link.GetCategory();
+        if (link.GetStopPrepare() || !category.HasTasks()) {
+            continue;
+        }
+        if (AcceptsIdentity(kServiceQueryIdentity)) {
+            const auto usage = category.GetMinProcessUsage(kServiceQueryIdentity, 0, HeavyLimits);
+            if (usage && (!serviceUsage || *usage < *serviceUsage)) {
+                serviceUsage = usage;
+            }
+        }
+        if (SchedulingMode != NConfig::TProtoWorkerPool::NonSchedulable && category.HasManagedTasks()) {
+            managedCategories.push_back(&category);
         }
     }
-    return result;
-}
+    if (managedCategories.empty()) {
+        if (serviceUsage) {
+            candidates.push_back({&QueryRegistry->GetEntryVerified(kServiceQueryIdentity), context.Now, *serviceUsage});
+        }
+        return candidates;
+    }
 
-std::vector<TWorkersPool::TQueryCandidate> TWorkersPool::BuildQueryCandidates(const TDrainContext& context) const {
-    const auto& queries = *QueryRegistry;
-    std::vector<TQueryCandidate> result;
-    for (const auto& identity : queries.GetIdentitiesView()) {
-        if (!AcceptsIdentity(identity)) {
-            continue;
-        }
-        const auto& state = queries.GetStateVerified(identity);
-        if (!state.IsReady()) {
-            continue;
-        }
-        if (const auto usage = GetMinProcessUsage(identity)) {
-            result.push_back(TQueryCandidate{
-                .Identity = identity,
-                .EffectiveDeadline = state.GetWakeUpDeadline().value_or(context.AverageWakeUpDeadline),
-                .MinProcessUsage = *usage,
-            });
-        }
+    // All pools in this drain use the same deadline snapshot, taken before the first managed attempt.
+    if (!context.AverageWakeUpDeadline) {
+        context.AverageWakeUpDeadline = QueryRegistry->GetAverageWakeUpDeadline(context.Now);
     }
-    std::ranges::sort(result, [](const auto& lhs, const auto& rhs) {
-        return std::tie(lhs.EffectiveDeadline, lhs.MinProcessUsage, lhs.Identity.QueryId, lhs.Identity.IsServiceQuery)
-            < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Identity.QueryId, rhs.Identity.IsServiceQuery);
-    });
-    return result;
+    if (managedCategories.size() == 1) {
+        candidates.reserve(managedCategories.front()->GetActiveQueries().size() + serviceUsage.has_value());
+    }
+    if (serviceUsage) {
+        candidates.push_back({&QueryRegistry->GetEntryVerified(kServiceQueryIdentity), *context.AverageWakeUpDeadline, *serviceUsage});
+    }
+    THashMap<TSchedulerQueryIdentity, size_t> candidateIndexes;
+    for (const auto* category : managedCategories) {
+        category->ForEachManagedQuery(HeavyLimits, [&](TQueryRegistry::TEntry& entry, TDuration usage) {
+            if (managedCategories.size() > 1) {
+                auto [it, inserted] = candidateIndexes.try_emplace(entry.first, candidates.size());
+                if (!inserted) {
+                    auto& minimum = candidates[it->second].MinProcessUsage;
+                    minimum = std::min(minimum, usage);
+                    return;
+                }
+            }
+            candidates.push_back({&entry, entry.second.GetWakeUpDeadline().value_or(*context.AverageWakeUpDeadline), usage});
+        });
+    }
+    if (HeavyLimits.empty() && ActiveWorkersIdx.size() == 1 && !candidates.empty()) {
+        std::iter_swap(candidates.begin(), std::min_element(candidates.begin(), candidates.end()));
+    } else {
+        std::sort(candidates.begin(), candidates.end());
+    }
+    return candidates;
 }
 
 std::vector<TWorkerTask> TWorkersPool::BuildTasksBatch(const TSchedulerQueryIdentity& identity, const ui64 workerIdx) {
-    const auto predHeap = [&](const TWeightedCategory& l, const TWeightedCategory& r) {
-        const bool hasL = l.GetCategory()->HasTasks(identity);
-        const bool hasR = r.GetCategory()->HasTasks(identity);
+    const auto predHeap = [&](const TWeightedCategory* l, const TWeightedCategory* r) {
+        const bool hasL = l->GetCategory()->HasTasks(identity);
+        const bool hasR = r->GetCategory()->HasTasks(identity);
         if (!hasL && !hasR) {
             return false;
         } else if (!hasL && hasR) {
@@ -253,13 +274,13 @@ std::vector<TWorkerTask> TWorkersPool::BuildTasksBatch(const TSchedulerQueryIden
         } else if (hasL && !hasR) {
             return false;
         }
-        return r.GetCPUUsage()->CalcWeight(r.GetWeight()) < l.GetCPUUsage()->CalcWeight(l.GetWeight());
+        return r->GetCPUUsage()->CalcWeight(r->GetWeight()) < l->GetCPUUsage()->CalcWeight(l->GetWeight());
     };
-    std::vector<TWeightedCategory> procLocal;
+    std::vector<const TWeightedCategory*> procLocal;
     procLocal.reserve(CategoryLinks.size());
     for (const auto& link : CategoryLinks) {
         if (!link.GetStopPrepare() && link.GetCategory()->HasTasks(identity)) {
-            procLocal.emplace_back(link);
+            procLocal.push_back(&link);
         }
     }
     std::make_heap(procLocal.begin(), procLocal.end(), predHeap);
@@ -268,46 +289,51 @@ std::vector<TWorkerTask> TWorkersPool::BuildTasksBatch(const TSchedulerQueryIden
     std::vector<TWorkerTask> tasks;
     THashSet<TString> scopes;
     while (procLocal.size() && (tasks.empty() || (predicted < DeliveringDuration.GetValue() * 10 && tasks.size() < MaxBatchSize)) &&
-           procLocal.front().GetCategory()->HasTasks(identity)) {
+           (procLocal.size() == 1 || procLocal.front()->GetCategory()->HasTasks(identity))) {
         std::pop_heap(procLocal.begin(), procLocal.end(), predHeap);
-        auto task = procLocal.back().GetCategory()->ExtractTaskWithPrediction(
-            procLocal.back().GetCounters(), scopes, identity, workerIdx, HeavyLimits);
+        auto task = procLocal.back()->GetCategory()->ExtractTaskWithPrediction(
+            procLocal.back()->GetCounters(), scopes, identity, workerIdx, HeavyLimits);
         if (!task) {
             procLocal.pop_back();
             continue;
         }
         tasks.emplace_back(std::move(*task));
-        procLocal.back().GetCPUUsage()->AddPredicted(tasks.back().GetPredictedDuration());
+        procLocal.back()->GetCPUUsage()->AddPredicted(tasks.back().GetPredictedDuration());
         predicted += tasks.back().GetPredictedDuration();
         std::push_heap(procLocal.begin(), procLocal.end(), predHeap);
     }
     return tasks;
 }
 
-bool TWorkersPool::DrainOnWorkers(const std::vector<ui64>& workerIdxs, const std::vector<TQueryCandidate>& candidates,
-    TDrainContext& context, THashSet<TSchedulerQueryIdentity>& throttledQueries) {
+bool TWorkersPool::DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vector<TQueryCandidate>& candidates, TDrainContext& context) {
     bool newTask = false;
     size_t nextWorker = 0;
-    for (const auto& identity : candidates | std::views::transform(&TQueryCandidate::Identity)) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
         if (nextWorker == workerIdxs.size()) {
             break;
         }
-        if (throttledQueries.contains(identity)) {
+        if (i == 1 && HeavyLimits.empty() && workerIdxs.size() == 1) {
+            std::sort(candidates.begin() + 1, candidates.end());
+        }
+        if (candidates[i].Throttled) {
             continue;
         }
+        auto& [identity, query] = *candidates[i].Query;
         while (nextWorker < workerIdxs.size()) {
             const ui64 workerIdx = workerIdxs[nextWorker];
-            if (!GetMinProcessUsage(identity, workerIdx)) {
-                break;
-            }
-            auto& query = QueryRegistry->GetStateVerified(identity);
-            if (!query.HasWorksCapacity()) [[unlikely]] {
+            // Until the first dispatch, the candidate snapshot is valid for unrestricted workers.
+            if ((newTask || !HeavyLimits.empty()) && !std::ranges::any_of(CategoryLinks, [&](const auto& link) {
+                return !link.GetStopPrepare() && link.GetCategory()->HasTasks(identity, workerIdx, HeavyLimits);
+            })) {
                 break;
             }
             auto startResult = query.TryStart(context.Now);
+            if (std::holds_alternative<std::monostate>(startResult)) {
+                break;
+            }
             if (std::holds_alternative<TMonotonic>(startResult)) {
-                throttledQueries.insert(identity);
-                context.RetryQueries.insert(identity);
+                candidates[i].Throttled = true;
+                context.RetryQueries.push_back(&query);
                 break;
             }
             auto schedulerLease = std::get<TSchedulerLease>(std::move(startResult));
@@ -336,15 +362,14 @@ bool TWorkersPool::DrainTasks(TDrainContext& context) {
         }
     };
 
-    const auto candidates = BuildQueryCandidates(context);
+    auto candidates = BuildQueryCandidates(context);
     if (candidates.empty()) {
         return false;
     }
-    THashSet<TSchedulerQueryIdentity> throttledQueries;
     bool newTask = false;
     if (HeavyLimits.empty()) {
         const std::vector<ui64> workers(ActiveWorkersIdx.rbegin(), ActiveWorkersIdx.rend());
-        newTask = DrainOnWorkers(workers, candidates, context, throttledQueries);
+        newTask = DrainOnWorkers(workers, candidates, context);
     } else {
         // Use higher worker bands first, leaving lower indices available to heavy processes.
         ui64 prevLower = Max<ui64>();
@@ -355,7 +380,7 @@ bool TWorkersPool::DrainTasks(TDrainContext& context) {
                     band.emplace_back(idx);
                 }
             }
-            newTask = DrainOnWorkers(band, candidates, context, throttledQueries) || newTask;
+            newTask = DrainOnWorkers(band, candidates, context) || newTask;
             prevLower = limit.GetThreadLimit();
         }
         std::vector<ui64> band;
@@ -364,7 +389,7 @@ bool TWorkersPool::DrainTasks(TDrainContext& context) {
                 band.emplace_back(idx);
             }
         }
-        newTask = DrainOnWorkers(band, candidates, context, throttledQueries) || newTask;
+        newTask = DrainOnWorkers(band, candidates, context) || newTask;
     }
     return newTask;
 }

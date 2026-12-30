@@ -10,6 +10,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/noncopyable.h>
 
 #include <memory>
 #include <optional>
@@ -19,10 +20,12 @@
 
 namespace NKikimr::NConveyorComposite {
 
+    class TSchedulerQueryState;
+
     struct TDrainContext {
         TMonotonic Now;
-        TMonotonic AverageWakeUpDeadline;
-        THashSet<TSchedulerQueryIdentity> RetryQueries;
+        std::optional<TMonotonic> AverageWakeUpDeadline;
+        std::vector<const TSchedulerQueryState*> RetryQueries;
     };
 
     struct TSchedulableWorkControl;
@@ -55,7 +58,10 @@ namespace NKikimr::NConveyorComposite {
         explicit operator bool() const;
     };
 
-    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic>;
+    // TSchedulerLease — execution started.
+    // TMonotonic — HDRF throttled the query. Retry at this time.
+    // std::monostate — no free local slot. No new retry timer.
+    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic, std::monostate>;
 
     class TSchedulableWorkState {
     private:
@@ -68,7 +74,7 @@ namespace NKikimr::NConveyorComposite {
         ui64 GetCount(ESchedulableWorkStatus status) const;
         void IncreaseCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
         void DecreaseCapacity(ui64 workersCount);
-        void ForcedUpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
+        void UpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
 
     public:
         TSchedulableWorkState();
@@ -78,17 +84,32 @@ namespace NKikimr::NConveyorComposite {
         TSchedulableWorkState& operator=(TSchedulableWorkState&&) noexcept;
         ~TSchedulableWorkState();
 
-        TTryStartResult TryStart(TMonotonic now);
+        TTryStartResult TryStart(TMonotonic now, ui64 cpuCount);
         void PrepareForRemoval();
+    };
+
+    struct TDeadlineSummary {
+        unsigned __int128 Sum = 0;
+        ui64 Count = 0;
     };
 
     class TSchedulerQueryState {
     private:
         friend class TQueryRegistry;
 
+        struct TQueryDeadline {
+            TDeadlineSummary* Summary = nullptr;
+            std::optional<TMonotonic> Value;
+
+            TQueryDeadline() = default;
+            TQueryDeadline(TQueryDeadline&& other) noexcept;
+            TQueryDeadline& operator=(TQueryDeadline&& other) noexcept;
+            void Set(std::optional<TMonotonic> deadline);
+        };
+
         ui64 ProcessesCount = 0;
         ui64 CpuCount = 0;
-        std::optional<TMonotonic> WakeUpDeadline;
+        TQueryDeadline Deadline;
         std::unique_ptr<NYql::NDq::IDqSchedulableWorkFactory> WorkFactory;
         TSchedulableWorkState Works;
 
@@ -98,22 +119,31 @@ namespace NKikimr::NConveyorComposite {
         void RegisterProcess();
         void UnregisterProcess();
         void PrepareWorkCapacity(ui64 cpuCount);
-        void ApplyWorkCapacity();
+        // False while live leases prevent shrinking to CpuCount.
+        bool ApplyWorkCapacity();
         TTryStartResult TryStart(TMonotonic now);
         void PrepareForRemoval();
 
-        bool IsReady() const;
+        bool IsReady() const {
+            return WorkFactory != nullptr;
+        }
         bool HasWorksCapacity() const;
         bool IsWaitRelease() const;
         bool IsReadyToRelease() const;
-        const std::optional<TMonotonic>& GetWakeUpDeadline() const;
+        const std::optional<TMonotonic>& GetWakeUpDeadline() const {
+            return Deadline.Value;
+        }
     };
 
-    class TQueryRegistry {
+    class TQueryRegistry: private TNonCopyable {
     private:
+        TDeadlineSummary Deadlines;
         THashMap<TSchedulerQueryIdentity, TSchedulerQueryState> Queries;
+        THashSet<TSchedulerQueryIdentity> PendingShrink;
 
     public:
+        using TEntry = decltype(Queries)::value_type;
+
         TQueryRegistry();
 
         bool RegisterProcess(const TSchedulerQueryIdentity& identity);
@@ -128,7 +158,9 @@ namespace NKikimr::NConveyorComposite {
             return Queries | std::views::keys;
         }
 
+        void ApplyPendingCapacity();
         TMonotonic GetAverageWakeUpDeadline(TMonotonic now) const;
+        TEntry& GetEntryVerified(const TSchedulerQueryIdentity& identity);
         TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity);
         const TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity) const;
     };

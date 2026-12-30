@@ -1,7 +1,7 @@
 #include "service_table.h"
 #include <ydb/core/grpc_services/base/base.h>
 
-#include "rpc_table_expression_preparation.h"
+#include "rpc_scheme_base.h"
 #include "rpc_common/rpc_common.h"
 #include "operation_helpers.h"
 #include "table_settings.h"
@@ -29,23 +29,9 @@ using namespace Ydb;
 using TEvAlterTableRequest = TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest,
     Ydb::Table::AlterTableResponse>;
 
-template <bool WithExpressions>
-class TAlterTableRPC : public TTableRpcBase<WithExpressions, TAlterTableRPC<WithExpressions>, TEvAlterTableRequest> {
-    using TBase = TTableRpcBase<WithExpressions, TAlterTableRPC, TEvAlterTableRequest>;
+class TAlterTableRPC : public TRpcSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest> {
+    using TBase = TRpcSchemeRequestActor<TAlterTableRPC, TEvAlterTableRequest>;
     using EOp = NKikimr::EAlterOperationKind;
-    using TBase::Become;
-    using TBase::CreateProposeTransaction;
-    using TBase::Die;
-    using TBase::ForwardToSchemeShard;
-    using TBase::GetOperationMode;
-    using TBase::GetProtoRequest;
-    using TBase::Reply;
-    using TBase::ReplyOperation;
-    using TBase::Request_;
-    using TBase::SelfId;
-    using TBase::Send;
-    using TBase::SetSchemeShardId;
-    using TBase::WakeupTagGetConfig;
 
 public:
     TAlterTableRPC(IRequestOpCtx* msg)
@@ -529,21 +515,13 @@ private:
         modifyScheme->SetAllowAccessToPrivatePaths(overridePath.Defined());
         Ydb::StatusIds::StatusCode code;
         TString error;
-        const auto& path = overridePath.GetOrElse(TablePath);
-        const bool built = WithExpressions
-            ? BuildAlterTableForExpressionValidation(path, req, modifyScheme, Profiles, ResolvedPathId, code, error)
-            : BuildAlterTableModifyScheme(path, req, modifyScheme, Profiles, ResolvedPathId, code, error);
-        if (!built) {
+        if (!BuildAlterTableForExpressionValidation(overridePath.GetOrElse(TablePath), req, modifyScheme, Profiles, ResolvedPathId, code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
         }
 
-        if constexpr (WithExpressions) {
-            this->PrepareTableExpressions(std::move(proposeRequest), ctx, path);
-        } else {
-            ctx.Send(MakeTxProxyID(), proposeRequest.release());
-        }
+        ProposeTransaction(std::move(proposeRequest), ctx);
     }
 
     ui64 TxId = 0;
@@ -559,17 +537,13 @@ private:
     NKikimrSetColumnConstraint::TSetColumnConstraintSettings SetColumnConstraintSettings;
 };
 
-template<>
-IActor* TEvAlterTableRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {
-    const auto* req = GetProtoRequest(msg);
-    if (HasColumnExpressions(req->add_columns()) || HasColumnExpressions(req->alter_columns())) {
-        return new TAlterTableRPC<true>(msg);
-    }
-    return new TAlterTableRPC<false>(msg);
+void DoAlterTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
+    f.RegisterActor(new TAlterTableRPC(p.release()));
 }
 
-void DoAlterTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
-    f.RegisterActor(TEvAlterTableRequest::CreateRpcActor(p.release()));
+template<>
+IActor* TEvAlterTableRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {
+    return new TAlterTableRPC(msg);
 }
 
 

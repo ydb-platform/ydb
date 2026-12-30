@@ -67,10 +67,9 @@ TString FindSequenceDependencyError(const TTableDescription& table) {
 class TTableExpressionPreparation : public TActorBootstrapped<TTableExpressionPreparation> {
 public:
     TTableExpressionPreparation(const TActorId& replyTo, std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
-        TString tablePath, TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)
         : ReplyTo(replyTo)
         , Proposal(std::move(proposal))
-        , TablePath(std::move(tablePath))
         , UserToken(std::move(userToken))
         , Deadline(deadline)
     {}
@@ -163,6 +162,11 @@ private:
         return ModifyScheme().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
     }
 
+    TVector<TString> GetTablePath() const {
+        const auto& scheme = ModifyScheme();
+        return NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+    }
+
     void SendSchemaLookup(THolder<TNavigate> navigate, ESchemaLookup purpose) {
         navigate->DatabaseName = Proposal->Record.GetDatabaseName();
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()),
@@ -174,7 +178,7 @@ private:
         navigate->UserToken = UserToken;
 
         auto& entry = navigate->ResultSet.emplace_back();
-        entry.Path = NKikimr::SplitPath(TablePath);
+        entry.Path = GetTablePath();
         entry.Operation = TNavigate::OpTable;
         entry.SyncVersion = true;
         entry.Access = NACLib::AlterSchema;
@@ -182,9 +186,7 @@ private:
     }
 
     void StartCreateDirectoryLookup() {
-        const auto& scheme = ModifyScheme();
-        // The proposal stores the table name relative to the working directory.
-        CreateTablePath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+        CreateTablePath = GetTablePath();
         if (CreateTablePath.size() < 2) {
             return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
         }
@@ -441,13 +443,12 @@ private:
     }
 
     void Finish(StatusIds::StatusCode status, NYql::TIssues issues = {}) {
-        Send(ReplyTo, new TEvTableExpressionsPrepared(std::move(Proposal), status, std::move(issues)));
+        Send(ReplyTo, new TEvTableExpressionsPrepared(std::move(Proposal), status, std::move(issues), Deadline));
         PassAway();
     }
 
     const TActorId ReplyTo;
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> Proposal;
-    const TString TablePath;
     const TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
     const TInstant Deadline;
     TString Database;
@@ -462,11 +463,18 @@ private:
 
 } // namespace
 
+bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal) {
+    const auto* table = FindRowTable(proposal.Record.GetTransaction().GetModifyScheme());
+    return table && AnyOf(table->GetColumns(), [](const auto& column) {
+        return column.HasDefaultFromExpression();
+    });
+}
+
 IActor* CreateTableExpressionPreparation(const TActorId& replyTo,
-    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, TString tablePath,
+    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)
 {
-    return new TTableExpressionPreparation(replyTo, std::move(proposal), std::move(tablePath), std::move(userToken), deadline);
+    return new TTableExpressionPreparation(replyTo, std::move(proposal), std::move(userToken), deadline);
 }
 
 } // namespace NKikimr::NGRpcService

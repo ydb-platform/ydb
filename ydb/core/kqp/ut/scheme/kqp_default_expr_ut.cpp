@@ -6495,7 +6495,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 foreignReplySeen = true;
             }
         });
-        runtime.SendAsync(new IEventHandle(rpc, foreignSender, new TPrepared(nullptr, StatusIds::BAD_REQUEST, {})));
+        runtime.SendAsync(new IEventHandle(rpc, foreignSender, new TPrepared(nullptr, StatusIds::BAD_REQUEST, {}, TInstant::Max())));
         runtime.WaitFor("foreign expression preparation reply", [&] { return foreignReplySeen; }, TableRpcWait);
         UNIT_ASSERT(!future.HasValue());
         UNIT_ASSERT(proposals.empty());

@@ -1,8 +1,7 @@
 #pragma once
 
-#include "rpc_scheme_base.h"
-
-#include <type_traits>
+#include "defs.h"
+#include "rpc_deferrable.h"
 
 namespace NKikimr::NGRpcService {
 
@@ -10,60 +9,70 @@ struct TEvTableExpressionsPrepared : TEventLocal<TEvTableExpressionsPrepared, Ev
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> Proposal;
     Ydb::StatusIds::StatusCode Status;
     NYql::TIssues Issues;
+    const TInstant Deadline;
 
     TEvTableExpressionsPrepared(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
-        Ydb::StatusIds::StatusCode status, NYql::TIssues issues)
+        Ydb::StatusIds::StatusCode status, NYql::TIssues issues, TInstant deadline)
         : Proposal(std::move(proposal))
         , Status(status)
         , Issues(std::move(issues))
+        , Deadline(deadline)
     {}
 };
 
+bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal);
+
 IActor* CreateTableExpressionPreparation(const TActorId& replyTo,
-    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, TString tablePath,
+    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline);
 
 template <typename TDerived, typename TRequest>
-class TRpcTableWithExpressionsActor : public TRpcSchemeRequestActor<TDerived, TRequest> {
-    using TBase = TRpcSchemeRequestActor<TDerived, TRequest>;
+class TRpcTableOperationRequestActor : public TRpcOperationRequestActor<TDerived, TRequest> {
+    using TBase = TRpcOperationRequestActor<TDerived, TRequest>;
 
 protected:
     using TBase::TBase;
 
     void Bootstrap(const TActorContext& ctx) {
+        // The operation timer also covers the wait for table profiles.
+        if (this->GetOperationTimeout()) {
+            OperationStart = ctx.Now();
+        }
         TBase::Bootstrap(ctx);
-        if (const auto deadline = this->Request_->GetDeadline()) {
-            ValidationDeadline = deadline;
+    }
+
+    void ProposeTransaction(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, const TActorContext& ctx) {
+        if (!TableProposalHasExpressions(*proposal)) {
+            ctx.Send(MakeTxProxyID(), proposal.release());
+            return;
+        }
+
+        auto deadline = ctx.Now() + MaxValidationDuration;
+        if (const auto clientDeadline = this->Request_->GetDeadline()) {
+            deadline = Min(deadline, clientDeadline);
         }
         if (const auto timeout = this->GetOperationTimeout()) {
-            ValidationDeadline = Min(ValidationDeadline, ctx.Now() + timeout);
+            deadline = Min(deadline, OperationStart + timeout);
         }
+        Preparation = ctx.Register(CreateTableExpressionPreparation(this->SelfId(),
+            std::move(proposal), this->Request_->GetInternalToken(), deadline));
     }
 
-    void PrepareTableExpressions(std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
-        const TActorContext& ctx, TString tablePath = {})
-    {
-        // Expression validation has its own server cap. Earlier client deadlines still apply.
-        ValidationDeadline = Min(ValidationDeadline, ctx.Now() + MaxValidationDuration);
-        Preparation = ctx.Register(CreateTableExpressionPreparation(this->SelfId(), std::move(proposal),
-            std::move(tablePath), this->Request_->GetInternalToken(), ValidationDeadline));
-    }
-
-    void StateWork(TAutoPtr<IEventHandle>& ev) {
+    void StateFuncBase(TAutoPtr<IEventHandle>& ev) {
         if (ev->GetTypeRewrite() != TEvTableExpressionsPrepared::EventType) {
-            return TBase::StateWork(ev);
+            return TBase::StateFuncBase(ev);
         }
-        if (ev->Sender != Preparation) {
+        if (!Preparation || ev->Sender != Preparation) {
             return;
         }
 
         Preparation = {};
-        auto& ctx = TActivationContext::AsActorContext();
+        const auto& ctx = TActivationContext::AsActorContext();
         auto& result = *ev->Get<TEvTableExpressionsPrepared>();
         if (result.Status != Ydb::StatusIds::SUCCESS) {
             return this->Reply(result.Status, result.Issues, ctx);
         }
-        if (ctx.Now() >= ValidationDeadline) {
+        if (ctx.Now() >= result.Deadline) {
             return this->Reply(Ydb::StatusIds::TIMEOUT, "Column expression validation timed out",
                 NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
         }
@@ -81,13 +90,7 @@ private:
     static constexpr auto MaxValidationDuration = TDuration::Minutes(1);
 
     TActorId Preparation;
-    TInstant ValidationDeadline = TInstant::Max();
+    TInstant OperationStart;
 };
-
-// The operation timeout starts before table profiles arrive. Select the base
-// before Bootstrap so only RPCs with expressions track a validation deadline.
-template <bool WithExpressions, typename TDerived, typename TRequest>
-using TTableRpcBase = std::conditional_t<WithExpressions,
-    TRpcTableWithExpressionsActor<TDerived, TRequest>, TRpcSchemeRequestActor<TDerived, TRequest>>;
 
 } // namespace NKikimr::NGRpcService

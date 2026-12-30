@@ -603,7 +603,11 @@ private:
         {
             NOlap::TConstructionContext context(*VersionedIndex, Counters);
             if (NeedBlobs) {
-                Changes->ConstructBlobs(context).Validate();
+                const auto status = Changes->ConstructBlobs(context);
+                if (status.IsFail()) {
+                    DoOnError(status.GetErrorMessage());
+                    return;
+                }
             }
             if (!Changes->GetWritePortionsCount()) {
                 ev->SetPutStatus(NKikimrProto::OK);

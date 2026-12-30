@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/serializer/native.h>
 
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -45,9 +46,15 @@ TConclusion<std::shared_ptr<IFetchLogic>> IDataSource::StartFetchData(const TPro
 TConclusionStatus TSimpleDataSource::DoAssembleAccessor(
     const TProcessorContext& context, const ui32 columnId, const TString& subColumnName) {
     auto itBlob = Blobs.find(TBlobAddress(columnId, subColumnName));
+<<<<<<< HEAD
     AFL_VERIFY(itBlob != Blobs.end());
     auto it = Info.find(columnId);
     AFL_VERIFY(it != Info.end());
+=======
+    YDB_LOG_VERIFY_OR_THROW(itBlob != Blobs.end());
+    auto it = Info.find(columnId);
+    YDB_LOG_VERIFY_OR_THROW(it != Info.end());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     const auto cData = it->second;
     Info.erase(it);
     if (itBlob->second.empty()) {
@@ -64,11 +71,19 @@ void TSimpleDataSource::AddBlob(const ui32 columnId, const TString& subColumnNam
     if (!data->length()) {
         Blobs.emplace(TBlobAddress(columnId, subColumnName), "");
         NAccessor::TChunkConstructionData cData(1, nullptr, data->type(), std::make_shared<NSerialization::TNativeSerializer>());
+<<<<<<< HEAD
         AFL_VERIFY(Info.emplace(columnId, cData).second);
         return;
     }
     NAccessor::TChunkConstructionData cData(data->length(), nullptr, data->type(), std::make_shared<NSerialization::TNativeSerializer>());
     AFL_VERIFY(Info.emplace(columnId, cData).second);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Info.emplace(columnId, cData).second);
+        return;
+    }
+    NAccessor::TChunkConstructionData cData(data->length(), nullptr, data->type(), std::make_shared<NSerialization::TNativeSerializer>());
+    YDB_LOG_VERIFY_OR_THROW(Info.emplace(columnId, cData).second);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     Blobs.emplace(TBlobAddress(columnId, subColumnName),
         NAccessor::NPlain::TConstructor().SerializeToBlobAndMeta(std::make_shared<NAccessor::TTrivialArray>(data), cData).Blob);
 }

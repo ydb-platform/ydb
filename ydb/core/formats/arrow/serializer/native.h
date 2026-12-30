@@ -8,6 +8,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/ipc/options.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSerialization {
 
@@ -89,7 +90,11 @@ public:
     TNativeSerializer(const arrow::Compression::type compressionType) {
         Options.use_threads = false;
         auto r = arrow::util::Codec::Create(compressionType);
+<<<<<<< HEAD
         AFL_VERIFY(r.ok());
+=======
+        YDB_LOG_VERIFY_OR_THROW(r.ok());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Options.codec = std::move(*r);
     }
 

@@ -4,8 +4,10 @@
 
 #include <ydb/core/formats/arrow/filter/filter.h>
 
+#include <ydb/library/conclusion/verify/verify.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
-#include <ydb/library/formats/arrow/validation/validation.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -41,7 +43,11 @@ public:
     public:
         TModificationGuard(TFilterVisitor& owner)
             : Owner(owner) {
+<<<<<<< HEAD
             AFL_VERIFY(!Owner.Started);
+=======
+            YDB_LOG_VERIFY_OR_THROW(!Owner.Started);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             Owner.Started = true;
         }
 
@@ -57,7 +63,11 @@ public:
 private:
     template <class TArray>
     arrow::Status VisitImpl(const TArray& array) {
+<<<<<<< HEAD
         AFL_VERIFY(Started);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Started);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         for (ui32 i = 0; i < array.length(); ++i) {
             FiltersMerged.Add(!array.IsNull(i) && (bool)array.Value(i));
         }
@@ -67,12 +77,14 @@ private:
 
 TConclusion<TExecutionResult> TFilterProcessor::DoExecute(
     const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const {
-    std::vector<std::shared_ptr<IChunkedArray>> inputColumns;
-    if (nodeContext.GetRemoveResourceIds().contains(GetInputColumnIdOnce())) {
-        inputColumns = context.MutableResources().ExtractAccessors(TColumnChainInfo::ExtractColumnIds(GetInput()));
+    const ui32 inputId = GetInputColumnIdOnce();
+    std::shared_ptr<IChunkedArray> inputColumn;
+    if (nodeContext.GetRemoveResourceIds().contains(inputId)) {
+        inputColumn = context.MutableResources().ExtractAccessorOptional(inputId);
     } else {
-        inputColumns = context.MutableResources().GetAccessors(TColumnChainInfo::ExtractColumnIds(GetInput()));
+        inputColumn = context.GetResources().GetAccessorOptional(inputId);
     }
+<<<<<<< HEAD
     AFL_VERIFY(inputColumns.size() == 1);
     TFilterVisitor filterVisitor;
     for (auto& arr : inputColumns) {
@@ -103,11 +115,56 @@ TConclusion<TExecutionResult> TFilterProcessor::DoExecute(
     NArrow::TColumnFilter filter = filterVisitor.ExtractColumnFilter();
     AFL_VERIFY(filter.GetRecordsCountVerified() == inputColumns.front()->GetRecordsCount())("filter", filter.GetRecordsCountVerified())(
                                                      "input", inputColumns.front()->GetRecordsCount());
-    if (context.GetLimit()) {
-        context.MutableResources().AddFilter(filter);
-        context.MutableResources().CutFilter(context.GetResources().GetRecordsCountRobustVerified(), *context.GetLimit(), context.GetReverse());
+=======
+    YDB_LOG_VERIFY_OR_FAIL(!!inputColumn,
+        {"event", "filter_input_not_found"},
+        {"column_id", inputId});
+    const ui32 recordsCount = inputColumn->GetRecordsCount();
+    TFilterVisitor filterVisitor;
+    std::shared_ptr<arrow::Scalar> monoValue;
+    const auto isMonoValue = inputColumn->CheckOneValueAccessor(monoValue);
+    if (isMonoValue && *isMonoValue) {
+        const auto isTrueConclusion = ScalarIsTrue(monoValue);
+        const auto isFalseConclusion = ScalarIsFalse(monoValue);
+        if (isTrueConclusion.IsFail()) {
+            return isTrueConclusion;
+        } else if (*isTrueConclusion) {
+            filterVisitor.Add(true, recordsCount);
+        } else if (isFalseConclusion.IsFail()) {
+            return isFalseConclusion;
+        } else if (*isFalseConclusion) {
+            filterVisitor.Add(false, recordsCount);
+        }
     } else {
-        context.MutableResources().AddFilter(filter);
+        auto cArr = inputColumn->GetChunkedArray();
+        auto g = filterVisitor.StartVisit();
+        for (auto&& i : cArr->chunks()) {
+            const auto status = i->Accept(&filterVisitor);
+            YDB_LOG_VERIFY_OR_FAIL(status.ok(),
+                {"event", "filter_input_type_not_supported"},
+                {"column_id", inputId},
+                {"type", i->type()->ToString()},
+                {"status", status.ToString()});
+        }
+    }
+    NArrow::TColumnFilter filter = filterVisitor.ExtractColumnFilter();
+    YDB_LOG_VERIFY_OR_FAIL(filter.GetRecordsCountVerified() == recordsCount,
+        {"event", "filter_records_mismatch"},
+        {"filter", filter.GetRecordsCountVerified()},
+        {"input", recordsCount});
+    {
+        const auto status = context.MutableResources().AddFilter(filter);
+        if (status.IsFail()) {
+            return status;
+        }
+    }
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
+    if (context.GetLimit()) {
+        const auto status =
+            context.MutableResources().CutFilter(context.GetResources().GetRecordsCountRobustVerified(), *context.GetLimit(), context.GetReverse());
+        if (status.IsFail()) {
+            return status;
+        }
     }
     return TExecutionResult::Done();
 }

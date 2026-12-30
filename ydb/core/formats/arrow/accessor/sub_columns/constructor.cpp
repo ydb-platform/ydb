@@ -5,6 +5,7 @@
 #include <ydb/core/formats/arrow/accessor/composite_serial/accessor.h>
 #include <ydb/core/formats/arrow/accessor/plain/constructor.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -22,7 +23,11 @@ TConclusionStatus ValidateSettings(const TSettings& settings) {
 }   // namespace
 
 TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstructDefault(const TChunkConstructionData& externalInfo) const {
+<<<<<<< HEAD
     AFL_VERIFY(externalInfo.GetDefaultValue() == nullptr);
+=======
+    YDB_LOG_VERIFY_OR_THROW(externalInfo.GetDefaultValue() == nullptr);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return std::make_shared<TSubColumnsArray>(externalInfo.GetColumnType(), externalInfo.GetRecordsCount(), Settings);
 }
 
@@ -42,9 +47,15 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
     {
         std::vector<std::shared_ptr<IChunkedArray>> columns;
         auto schema = headerConclusion->GetColumnStats().BuildColumnsSchema();
+<<<<<<< HEAD
         AFL_VERIFY(headerConclusion->GetColumnStats().GetColumnsCount() == (ui32)proto.GetKeyColumns().size())(
                                                                              "schema", headerConclusion->GetColumnStats().GetColumnsCount())(
                                                                              "proto", proto.GetKeyColumns().size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(headerConclusion->GetColumnStats().GetColumnsCount() == (ui32)proto.GetKeyColumns().size(),
+            {"schema", headerConclusion->GetColumnStats().GetColumnsCount()},
+            {"proto", proto.GetKeyColumns().size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         for (ui32 i = 0; i < (ui32)proto.GetKeyColumns().size(); ++i) {
             std::shared_ptr<TColumnLoader> columnLoader =
                 std::make_shared<TColumnLoader>(externalInfo.GetDefaultSerializer(),
@@ -59,7 +70,11 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
     }
     TOthersData otherData = TOthersData::BuildEmpty();
     if (proto.GetOtherColumns().size() && proto.GetOtherRecordsCount()) {
+<<<<<<< HEAD
         AFL_VERIFY(currentIndex < originalData.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(currentIndex < originalData.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         std::shared_ptr<TGeneralContainer> otherKeysContainer =
             BuildOthersContainer(TStringBuf(originalData.data() + currentIndex, headerConclusion->GetOthersSize()), proto, externalInfo, false)
                 .DetachResult();
@@ -70,7 +85,13 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
     auto result = std::make_shared<TSubColumnsArray>(
         std::move(columnData), std::move(otherData), externalInfo.GetColumnType(), externalInfo.GetRecordsCount(), Settings);
     result->StoreSourceString(originalData);
+<<<<<<< HEAD
     AFL_VERIFY(currentIndex == originalData.size())("index", currentIndex)("size", originalData.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(currentIndex == originalData.size(),
+        {"index", currentIndex},
+        {"size", originalData.size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return result;
 }
 
@@ -102,8 +123,14 @@ TBlobWithAdditionalAccessorData TConstructor::DoSerializeToBlobAndMeta(
 TConclusion<std::shared_ptr<TGeneralContainer>> TConstructor::BuildOthersContainer(const TStringBuf data,
     const NKikimrArrowAccessorProto::TSubColumnsAccessor& proto, const TChunkConstructionData& externalInfo, const bool deserialize) {
     std::vector<std::shared_ptr<IChunkedArray>> columns;
+<<<<<<< HEAD
     AFL_VERIFY(TOthersData::GetSchema()->num_fields() == proto.GetOtherColumns().size())("proto", proto.GetOtherColumns().size())(
                                                            "schema", TOthersData::GetSchema()->num_fields());
+=======
+    YDB_LOG_VERIFY_OR_THROW(TOthersData::GetSchema()->num_fields() == proto.GetOtherColumns().size(),
+        {"proto", proto.GetOtherColumns().size()},
+        {"schema", TOthersData::GetSchema()->num_fields()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto schema = TOthersData::GetSchema();
     ui32 currentIndex = 0;
     for (ui32 i = 0; i < (ui32)proto.GetOtherColumns().size(); ++i) {

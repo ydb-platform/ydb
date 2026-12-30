@@ -10,6 +10,7 @@
 #include <yql/essentials/types/binary_json/read.h>
 
 #include <util/generic/overloaded.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -72,11 +73,17 @@ bool CanBeDictionaryEncoded(EValueType valueType) {
 TJsonValueView ArrayElementToJsonValueView(const arrow::Array& array, const i64 index, const EValueType valueType) {
     switch (valueType) {
         case EValueType::String: {
+<<<<<<< HEAD
             AFL_VERIFY(array.type_id() == arrow::Type::STRING)("actual", (ui32)array.type_id());
+=======
+            YDB_LOG_VERIFY_OR_THROW(array.type_id() == arrow::Type::STRING,
+                {"actual", (ui32)array.type_id()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             const auto view = static_cast<const arrow::StringArray&>(array).GetView(index);
             return TJsonValueView::OfString(TStringBuf(view.data(), view.size()));
         }
         case EValueType::Double:
+<<<<<<< HEAD
             AFL_VERIFY(array.type_id() == arrow::Type::DOUBLE)("actual", (ui32)array.type_id());
             return TJsonValueView::OfNumber(static_cast<const arrow::DoubleArray&>(array).Value(index));
         case EValueType::Bool:
@@ -84,6 +91,18 @@ TJsonValueView ArrayElementToJsonValueView(const arrow::Array& array, const i64 
             return TJsonValueView::OfBool(static_cast<const arrow::BooleanArray&>(array).Value(index));
         case EValueType::BinaryJson: {
             AFL_VERIFY(array.type_id() == arrow::Type::BINARY)("actual", (ui32)array.type_id());
+=======
+            YDB_LOG_VERIFY_OR_THROW(array.type_id() == arrow::Type::DOUBLE,
+                {"actual", (ui32)array.type_id()});
+            return TJsonValueView::OfNumber(static_cast<const arrow::DoubleArray&>(array).Value(index));
+        case EValueType::Bool:
+            YDB_LOG_VERIFY_OR_THROW(array.type_id() == arrow::Type::BOOL,
+                {"actual", (ui32)array.type_id()});
+            return TJsonValueView::OfBool(static_cast<const arrow::BooleanArray&>(array).Value(index));
+        case EValueType::BinaryJson: {
+            YDB_LOG_VERIFY_OR_THROW(array.type_id() == arrow::Type::BINARY,
+                {"actual", (ui32)array.type_id()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             const auto view = static_cast<const arrow::BinaryArray&>(array).GetView(index);
             return TJsonValueView::OfBinaryJson(TStringBuf(view.data(), view.size()));
         }
@@ -117,6 +136,7 @@ std::unique_ptr<arrow::ArrayBuilder> MakeBuilderForValueType(const EValueType va
 void AppendValueFromBinaryJson(arrow::ArrayBuilder& builder, const NBinaryJson::TBinaryJson& blob, const EValueType valueType) {
     switch (valueType) {
         case EValueType::BinaryJson:
+<<<<<<< HEAD
             AFL_VERIFY(NArrow::Append<arrow::BinaryType>(builder, arrow::util::string_view(blob.data(), blob.size())));
             return;
         case EValueType::String: {
@@ -129,6 +149,20 @@ void AppendValueFromBinaryJson(arrow::ArrayBuilder& builder, const NBinaryJson::
             return;
         case EValueType::Bool:
             AFL_VERIFY(NArrow::Append<arrow::BooleanType>(builder, ExtractBoolScalar(blob)));
+=======
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::BinaryType>(builder, arrow::util::string_view(blob.data(), blob.size())));
+            return;
+        case EValueType::String: {
+            const auto scalar = ExtractStringScalar(blob);
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::StringType>(builder, arrow::util::string_view(scalar.data(), scalar.size())));
+            return;
+        }
+        case EValueType::Double:
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::DoubleType>(builder, ExtractDoubleScalar(blob)));
+            return;
+        case EValueType::Bool:
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::BooleanType>(builder, ExtractBoolScalar(blob)));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return;
     }
 }
@@ -138,6 +172,7 @@ void AppendValueFromView(arrow::ArrayBuilder& builder, const TJsonValueView& val
         [&builder, valueType](const TStringBuf& value) {
             switch (valueType) {
                 case EValueType::BinaryJson:
+<<<<<<< HEAD
                     AFL_VERIFY(NArrow::Append<arrow::BinaryType>(builder, arrow::util::string_view(value.data(), value.size())));
                     return;
                 case EValueType::String:
@@ -155,6 +190,25 @@ void AppendValueFromView(arrow::ArrayBuilder& builder, const TJsonValueView& val
         [&builder, valueType](const bool value) {
             AFL_VERIFY(valueType == EValueType::Bool);
             AFL_VERIFY(NArrow::Append<arrow::BooleanType>(builder, value));
+=======
+                    YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::BinaryType>(builder, arrow::util::string_view(value.data(), value.size())));
+                    return;
+                case EValueType::String:
+                    YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::StringType>(builder, arrow::util::string_view(value.data(), value.size())));
+                    return;
+                case EValueType::Double:
+                case EValueType::Bool:
+                    YDB_LOG_VERIFY_OR_THROW(false);
+            }
+        },
+        [&builder, valueType](const double value) {
+            YDB_LOG_VERIFY_OR_THROW(valueType == EValueType::Double);
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::DoubleType>(builder, value));
+        },
+        [&builder, valueType](const bool value) {
+            YDB_LOG_VERIFY_OR_THROW(valueType == EValueType::Bool);
+            YDB_LOG_VERIFY_OR_THROW(NArrow::Append<arrow::BooleanType>(builder, value));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }});
 }
 

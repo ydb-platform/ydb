@@ -6,13 +6,19 @@
 #include <ydb/library/formats/arrow/validation/validation.h>
 
 #include <util/string/join.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSplitter {
 
 std::vector<TSaverSplittedChunk> TSimpleSplitter::Split(
     const std::shared_ptr<arrow::Array>& data, const std::shared_ptr<arrow::Field>& field, const ui32 maxBlobSize) const {
+<<<<<<< HEAD
     AFL_VERIFY(data);
     AFL_VERIFY(field);
+=======
+    YDB_LOG_VERIFY_OR_THROW(data);
+    YDB_LOG_VERIFY_OR_THROW(field);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto schema = std::make_shared<arrow::Schema>(arrow::FieldVector{ field });
     auto batch = arrow::RecordBatch::Make(schema, data->length(), { data });
     return Split(batch, maxBlobSize);
@@ -34,8 +40,13 @@ public:
         , SplitFactor(baseSplitFactor)
         , MaxBlobSize(maxBlobSize)
         , ColumnSaver(columnSaver) {
+<<<<<<< HEAD
         AFL_VERIFY(Data && Data->num_rows());
         AFL_VERIFY(SplitFactor);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Data && Data->num_rows());
+        YDB_LOG_VERIFY_OR_THROW(SplitFactor);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TSplitChunk(const ui32 baseSplitFactor, const ui32 maxBlobSize, const std::shared_ptr<arrow::RecordBatch>& data, TString&& serializedData,
@@ -45,16 +56,31 @@ public:
         , SplitFactor(baseSplitFactor)
         , MaxBlobSize(maxBlobSize)
         , ColumnSaver(columnSaver) {
+<<<<<<< HEAD
         AFL_VERIFY(Data && Data->num_rows());
         AFL_VERIFY(SplitFactor);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Data && Data->num_rows());
+        YDB_LOG_VERIFY_OR_THROW(SplitFactor);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     std::vector<TSplitChunk> Split() {
         while (true) {
+<<<<<<< HEAD
             AFL_VERIFY(!Result);
             AFL_VERIFY(++Iterations < 100);
             AFL_VERIFY(SplitFactor <= Data->num_rows())("factor", SplitFactor)("records", Data->num_rows())("iteration", Iterations)(
                                         "size", NArrow::GetBatchDataSize(Data));
+=======
+            YDB_LOG_VERIFY_OR_THROW(!Result);
+            YDB_LOG_VERIFY_OR_THROW(++Iterations < 100);
+            YDB_LOG_VERIFY_OR_THROW(SplitFactor <= Data->num_rows(),
+                {"factor", SplitFactor},
+                {"records", Data->num_rows()},
+                {"iteration", Iterations},
+                {"size", NArrow::GetBatchDataSize(Data)});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             bool found = false;
             std::vector<TSplitChunk> result;
             if (SplitFactor == 1) {
@@ -69,7 +95,11 @@ public:
                     if (SplitFactor == 1) {
                         SplitFactor = 2;
                     }
+<<<<<<< HEAD
                     AFL_VERIFY(Data->num_rows() > 1);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(Data->num_rows() > 1);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 }
             } else {
                 TLinearSplitInfo linearSplitting = TSimpleSplitter::GetLinearSplittingByMax(Data->num_rows(), Data->num_rows() / SplitFactor);
@@ -88,10 +118,16 @@ public:
                         badBatchSerializedSize += blob.size();
                         badBatchRecordsCount += it.GetCurrentPackSize();
                         ++badBatchCount;
-                        Y_ABORT_UNLESS(!linearSplitting.IsMinimalGranularity());
+                        YDB_ABORT_UNLESS_OR_THROW(!linearSplitting.IsMinimalGranularity());
                     } else {
                         if (badStartPosition) {
+<<<<<<< HEAD
                             AFL_VERIFY(badBatchRecordsCount && badBatchCount)("count", badBatchCount)("records", badBatchRecordsCount);
+=======
+                            YDB_LOG_VERIFY_OR_THROW(badBatchRecordsCount && badBatchCount,
+                                {"count", badBatchCount},
+                                {"records", badBatchRecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                             auto badSlice = Data->Slice(*badStartPosition, badBatchRecordsCount);
                             TBatchSerializationStat stats(badBatchSerializedSize, badBatchRecordsCount, Max<ui32>());
                             result.emplace_back(
@@ -120,18 +156,30 @@ public:
                 return result;
             }
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return {};
     }
 };
 
 std::vector<TSaverSplittedChunk> TSimpleSplitter::Split(const std::shared_ptr<arrow::RecordBatch>& data, const ui32 maxBlobSize) const {
+<<<<<<< HEAD
     AFL_VERIFY(data->num_rows());
+=======
+    YDB_LOG_VERIFY_OR_THROW(data->num_rows());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     TSplitChunk baseChunk(
         Stats ? Stats->PredictOptimalSplitFactor(data->num_rows(), maxBlobSize).value_or(1) : 1, maxBlobSize, data, ColumnSaver);
     std::vector<TSplitChunk> chunks = { baseChunk };
     for (auto it = chunks.begin(); it != chunks.end();) {
+<<<<<<< HEAD
         AFL_VERIFY(chunks.size() < 100);
+=======
+        YDB_LOG_VERIFY_OR_THROW(chunks.size() < 100);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (!!it->GetResult()) {
             ++it;
             continue;
@@ -146,7 +194,11 @@ std::vector<TSaverSplittedChunk> TSimpleSplitter::Split(const std::shared_ptr<ar
     }
     std::vector<TSaverSplittedChunk> result;
     for (auto&& i : chunks) {
+<<<<<<< HEAD
         AFL_VERIFY(i.GetResult());
+=======
+        YDB_LOG_VERIFY_OR_THROW(i.GetResult());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         result.emplace_back(*i.GetResult());
     }
     return result;
@@ -161,7 +213,7 @@ std::vector<TSaverSplittedChunk> TSimpleSplitter::SplitByRecordsCount(
         result.emplace_back(subData, ColumnSaver.Apply(subData));
         position += i;
     }
-    Y_ABORT_UNLESS(position == (ui64)data->num_rows());
+    YDB_ABORT_UNLESS_OR_THROW(position == (ui64)data->num_rows());
     return result;
 }
 

@@ -9,6 +9,7 @@
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
+#include <yql/essentials/utils/parse_double.h>
 
 #include <memory>
 
@@ -328,9 +329,9 @@ ui64 ConvertValueToColumn(const TCoDataCtor& value, TKqpOlapCompileContext& ctx)
     } else if (value.Maybe<TCoBool>()) {
         ssaValue->MutableConstant()->SetUint8(FromString<bool>(nodeValue) ? 1U : 0U);
     } else if (value.Maybe<TCoFloat>()) {
-        ssaValue->MutableConstant()->SetFloat(FromString<float>(nodeValue));
+        ssaValue->MutableConstant()->SetFloat(FloatFromString(nodeValue));
     } else if (value.Maybe<TCoDouble>()) {
-        ssaValue->MutableConstant()->SetDouble(FromString<double>(nodeValue));
+        ssaValue->MutableConstant()->SetDouble(DoubleFromString(nodeValue));
     } else if (value.Maybe<TCoInt8>()) {
         ssaValue->MutableConstant()->SetInt8(FromString<i8>(nodeValue));
     } else if (value.Maybe<TCoInt16>()) {

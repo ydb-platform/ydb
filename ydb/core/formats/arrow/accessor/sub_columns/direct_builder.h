@@ -15,6 +15,7 @@
 #include <optional>
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 
 namespace NKikimr::NArrow::NAccessor {
@@ -33,7 +34,11 @@ private:
 
 public:
     const std::shared_ptr<IChunkedArray>& GetAccessorVerified() const {
+<<<<<<< HEAD
         AFL_VERIFY(!!Accessor);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Accessor);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Accessor;
     }
 
@@ -47,7 +52,11 @@ public:
 
     void AddData(const NBinaryJson::TBinaryJson& sb, const ui32 index) {
         Values.emplace_back(sb);
+<<<<<<< HEAD
         AFL_VERIFY(RecordIndexes.empty() || RecordIndexes.back() < index);
+=======
+        YDB_LOG_VERIFY_OR_THROW(RecordIndexes.empty() || RecordIndexes.back() < index);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         RecordIndexes.emplace_back(index);
         DataSize += sb.size();
     }
@@ -106,7 +115,11 @@ public:
     static const NBinaryJson::TBinaryJson& GetNullBinaryJson() {
         const static auto res = NBinaryJson::SerializeToBinaryJson("null", false);
         const static auto nullBinaryJson = std::get_if<NBinaryJson::TBinaryJson>(&res);
+<<<<<<< HEAD
         AFL_VERIFY(nullBinaryJson);
+=======
+        YDB_LOG_VERIFY_OR_THROW(nullBinaryJson);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
         return *nullBinaryJson;
     }
@@ -138,7 +151,11 @@ public:
         THeapElements(const TColumnElements* elements, const ui32 keyIndex)
             : Elements(elements)
             , KeyIndex(keyIndex) {
+<<<<<<< HEAD
             AFL_VERIFY(Elements);
+=======
+            YDB_LOG_VERIFY_OR_THROW(Elements);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
 
         ui32 GetRecordIndex() const {

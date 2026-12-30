@@ -8,6 +8,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type_traits.h>
 #include <util/string/join.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::ARROW_HELPER
 
@@ -16,7 +17,11 @@ namespace NKikimr::NArrow::NHash {
 namespace {
 template <class TStreamCalcer>
 void AppendFieldImpl(const std::shared_ptr<arrow::Scalar>& scalar, TStreamCalcer& hashCalcer) {
+<<<<<<< HEAD
     AFL_VERIFY(scalar);
+=======
+    YDB_LOG_VERIFY_OR_THROW(scalar);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
         using TWrap = std::decay_t<decltype(type)>;
         using T = typename TWrap::T;
@@ -67,7 +72,11 @@ ui64 TXX64::CalcSimple(const std::string_view data, const ui64 seed) {
 }
 
 ui64 TXX64::CalcForScalar(const std::shared_ptr<arrow::Scalar>& scalar, const ui64 seed) {
+<<<<<<< HEAD
     AFL_VERIFY(scalar);
+=======
+    YDB_LOG_VERIFY_OR_THROW(scalar);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     ui64 result = 0;
     NArrow::SwitchType(scalar->type->id(), [&](const auto& type) {
         using TWrap = std::decay_t<decltype(type)>;
@@ -81,7 +90,11 @@ ui64 TXX64::CalcForScalar(const std::shared_ptr<arrow::Scalar>& scalar, const ui
             result = CalcSimple(typedScalar.data(), sizeof(typedScalar.value), seed);
         } else {
             static_assert(arrow::is_decimal_type<T>());
+<<<<<<< HEAD
             AFL_VERIFY(false);
+=======
+            YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
         return true;
     });
@@ -129,14 +142,14 @@ TXX64::TXX64(const std::vector<TString>& columnNames, const ENoColumnPolicy noCo
     : Seed(seed)
     , ColumnNames(columnNames)
     , NoColumnPolicy(noColumnPolicy) {
-    Y_ABORT_UNLESS(ColumnNames.size() >= 1);
+    YDB_ABORT_UNLESS_OR_THROW(ColumnNames.size() >= 1);
 }
 
 TXX64::TXX64(const std::vector<std::string>& columnNames, const ENoColumnPolicy noColumnPolicy, const ui64 seed)
     : Seed(seed)
     , ColumnNames(columnNames.begin(), columnNames.end())
     , NoColumnPolicy(noColumnPolicy) {
-    Y_ABORT_UNLESS(ColumnNames.size() >= 1);
+    YDB_ABORT_UNLESS_OR_THROW(ColumnNames.size() >= 1);
 }
 
 ui64 TXX64::CalcHash(const std::shared_ptr<arrow::Scalar>& scalar) {
@@ -153,7 +166,7 @@ bool BuildHashUI64Impl(std::shared_ptr<TDataContainer>& batch, const std::vector
     if (fieldNames.size() == 0) {
         return false;
     }
-    Y_ABORT_UNLESS(!batch->GetColumnByName(hashFieldName));
+    YDB_ABORT_UNLESS_OR_THROW(!batch->GetColumnByName(hashFieldName));
     if (fieldNames.size() == 1) {
         auto column = batch->GetColumnByName(fieldNames.front());
         if (!column) {
@@ -163,10 +176,10 @@ bool BuildHashUI64Impl(std::shared_ptr<TDataContainer>& batch, const std::vector
                 {"fieldName", fieldNames.front()});
             return false;
         }
-        Y_ABORT_UNLESS(column);
+        YDB_ABORT_UNLESS_OR_THROW(column);
         if (column->type()->id() == arrow::Type::UINT64 || column->type()->id() == arrow::Type::UINT32 ||
             column->type()->id() == arrow::Type::INT64 || column->type()->id() == arrow::Type::INT32) {
-            batch = TStatusValidator::GetValid(
+            batch = TStatusValidator::GetValidOrThrow(
                 batch->AddColumn(batch->num_columns(), std::make_shared<arrow::Field>(hashFieldName, column->type()), column));
             return true;
         }

@@ -1,6 +1,7 @@
 #pragma once
 #include "position.h"
 #include <ydb/core/formats/arrow/filter/filter.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -37,7 +38,11 @@ private:
     std::shared_ptr<NArrow::TColumnFilter::TIterator> FilterIterator;
 
     i32 GetPosition(const ui64 position) const {
+<<<<<<< HEAD
         AFL_VERIFY((i64)position < RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW((i64)position < RecordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (ReverseSortKff > 0) {
             return position;
         } else {
@@ -86,11 +91,23 @@ public:
         , ReverseSortKff(order.GetIsReversed() ? -1 : 1)
         , SourceId(sourceId)
         , Filter(filter) {
+<<<<<<< HEAD
         AFL_VERIFY(batch);
         AFL_VERIFY(KeyColumns.IsSameSortingSchema(keySchema))("batch", KeyColumns.DebugJson())("schema", keySchema.ToString());
         AFL_VERIFY(KeyColumns.IsSameDataSchema(dataSchema))("batch", KeyColumns.DebugJson())("schema", dataSchema.ToString());
         Y_ABORT_UNLESS(KeyColumns.InitPosition(GetPosition(order.GetStart())));
         Y_ABORT_UNLESS(VersionColumns.InitPosition(GetPosition(order.GetStart())));
+=======
+        YDB_LOG_VERIFY_OR_THROW(batch);
+        YDB_LOG_VERIFY_OR_THROW(KeyColumns.IsSameSortingSchema(keySchema),
+            {"batch", KeyColumns.DebugJson()},
+            {"schema", keySchema.ToString()});
+        YDB_LOG_VERIFY_OR_THROW(KeyColumns.IsSameDataSchema(dataSchema),
+            {"batch", KeyColumns.DebugJson()},
+            {"schema", dataSchema.ToString()});
+        YDB_ABORT_UNLESS_OR_THROW(KeyColumns.InitPosition(GetPosition(order.GetStart())));
+        YDB_ABORT_UNLESS_OR_THROW(VersionColumns.InitPosition(GetPosition(order.GetStart())));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (Filter) {
             FilterIterator =
                 std::make_shared<NArrow::TColumnFilter::TIterator>(Filter->GetIterator(order.GetIsReversed(), RecordsCount, order.GetStart()));
@@ -112,7 +129,7 @@ public:
         return !FilterIterator->GetCurrentAcceptance();
     }
 
-    TSortableBatchPosition::TFoundPosition SkipToLower(const TSortableBatchPosition& pos);
+    [[nodiscard]] TConclusion<TSortableBatchPosition::TFoundPosition> SkipToLower(const TSortableBatchPosition& pos);
 
     bool Next();
 

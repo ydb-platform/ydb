@@ -12,10 +12,11 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
-#define Y_VERIFY_OK(status) Y_ABORT_UNLESS(status.ok(), "%s", status.ToString().c_str())
+#define Y_VERIFY_OK(status) YDB_ABORT_UNLESS_OR_THROW(status.ok(), "%s", status.ToString().c_str())
 
 TColumnFilter::TSlicesIterator::TSlicesIterator(const TColumnFilter& owner, const std::optional<ui32> start, const std::optional<ui32> count)
     : Owner(owner)
@@ -29,7 +30,11 @@ TColumnFilter::TSlicesIterator::TSlicesIterator(const TColumnFilter& owner, cons
 }
 
 TColumnFilter::TApplyContext& TColumnFilter::TApplyContext::Slice(const ui32 start, const ui32 count) {
+<<<<<<< HEAD
     AFL_VERIFY(!StartPos && !Count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(!StartPos && !Count);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     StartPos = start;
     Count = count;
     return *this;
@@ -68,7 +73,7 @@ bool TColumnFilter::TSlicesIterator::Next() {
 }
 
 bool TColumnFilter::TIterator::Next(const ui32 size) {
-    Y_ABORT_UNLESS(size);
+    YDB_ABORT_UNLESS_OR_THROW(size);
     if (CurrentRemainVolume > size) {
         InternalPosition += size;
         CurrentRemainVolume -= size;
@@ -79,7 +84,7 @@ bool TColumnFilter::TIterator::Next(const ui32 size) {
         CurrentRemainVolume -= size;
         return false;
     }
-    Y_ABORT_UNLESS(FilterPointer);
+    YDB_ABORT_UNLESS_OR_THROW(FilterPointer);
     ui32 sizeRemain = size;
     while (Position != FinishPosition) {
         const ui32 currentVolume = (*FilterPointer)[Position];
@@ -94,7 +99,7 @@ bool TColumnFilter::TIterator::Next(const ui32 size) {
             Position += DeltaPosition;
         }
     }
-    Y_ABORT_UNLESS(Position == FinishPosition);
+    YDB_ABORT_UNLESS_OR_THROW(Position == FinishPosition);
     CurrentRemainVolume = 0;
     return false;
 }
@@ -125,18 +130,26 @@ TString TColumnFilter::TIterator::DebugString() const {
 
 std::shared_ptr<arrow::BooleanArray> TColumnFilter::BuildArrowFilter(
     const ui32 expectedSize, const std::optional<ui32> startPos, const std::optional<ui32> count) const {
+<<<<<<< HEAD
     AFL_VERIFY(!!startPos == !!count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(!!startPos == !!count);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     auto& simpleFilter = BuildSimpleFilter();
     arrow::BooleanBuilder builder;
     auto res = builder.Reserve(count.value_or(expectedSize));
     if (startPos) {
+<<<<<<< HEAD
         AFL_VERIFY(*startPos + *count <= simpleFilter.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(*startPos + *count <= simpleFilter.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Y_VERIFY_OK(builder.AppendValues(simpleFilter.begin() + *startPos, simpleFilter.begin() + *startPos + *count));
     } else {
         Y_VERIFY_OK(builder.AppendValues(simpleFilter));
     }
     std::shared_ptr<arrow::BooleanArray> out;
-    TStatusValidator::Validate(builder.Finish(&out));
+    TStatusValidator::ValidateOrThrow(builder.Finish(&out));
     return out;
 }
 
@@ -183,14 +196,14 @@ void TColumnFilter::Add(const bool value, const ui32 count) {
 ui32 TColumnFilter::CrossSize(const ui32 s1, const ui32 f1, const ui32 s2, const ui32 f2) {
     const ui32 f = std::min(f1, f2);
     const ui32 s = std::max(s1, s2);
-    Y_ABORT_UNLESS(f >= s);
+    YDB_ABORT_UNLESS_OR_THROW(f >= s);
     return f - s;
 }
 
 std::shared_ptr<arrow::Table> ApplyArrowFilterToTable(const std::shared_ptr<arrow::Table>& table, const TColumnFilter& filter) {
     auto res = arrow::compute::Filter(table, filter.BuildArrowFilter(table->num_rows()));
-    Y_VERIFY_S(res.ok(), res.status().message());
-    Y_ABORT_UNLESS(res->kind() == arrow::Datum::TABLE);
+    YDB_LOG_VERIFY_OR_THROW(res.ok(), {"status", res.status().ToString()});
+    YDB_ABORT_UNLESS_OR_THROW(res->kind() == arrow::Datum::TABLE);
     return res->table();
 }
 
@@ -210,6 +223,7 @@ namespace {
 void VerifyFilterSize(const TColumnFilter& filter, const ui32 recordsCount, const TColumnFilter::TApplyContext& context) {
     if (!filter.IsEmpty()) {
         if (context.HasSlice()) {
+<<<<<<< HEAD
             AFL_VERIFY(filter.GetRecordsCountVerified() >= *context.GetStartPos() + *context.GetCount())(
                                                                                     "filter_size", filter.GetRecordsCountVerified())(
                                                                                     "start", context.GetStartPos())("count", context.GetCount());
@@ -217,6 +231,19 @@ void VerifyFilterSize(const TColumnFilter& filter, const ui32 recordsCount, cons
         } else {
             AFL_VERIFY(filter.GetRecordsCountVerified() == (size_t)recordsCount)("filter_size", filter.GetRecordsCountVerified())(
                                                              "batch_size", recordsCount);
+=======
+            YDB_LOG_VERIFY_OR_THROW(filter.GetRecordsCountVerified() >= *context.GetStartPos() + *context.GetCount(),
+                {"filterSize", filter.GetRecordsCountVerified()},
+                {"start", context.GetStartPos()},
+                {"count", context.GetCount()});
+            YDB_LOG_VERIFY_OR_THROW(*context.GetCount() == (size_t)recordsCount,
+                {"count", context.GetCount()},
+                {"batchSize", recordsCount});
+        } else {
+            YDB_LOG_VERIFY_OR_THROW(filter.GetRecordsCountVerified() == (size_t)recordsCount,
+                {"filterSize", filter.GetRecordsCountVerified()},
+                {"batchSize", recordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     }
 }
@@ -279,8 +306,8 @@ public:
 
     void ApplyArrowFilter(const TColumnFilter& filter) override {
         auto res = arrow::compute::Filter(Batch, filter.BuildArrowFilter(Batch->num_rows()));
-        Y_VERIFY_S(res.ok(), res.status().message());
-        Y_ABORT_UNLESS(res->kind() == arrow::Datum::RECORD_BATCH);
+        YDB_LOG_VERIFY_OR_THROW(res.ok(), {"status", res.status().ToString()});
+        YDB_ABORT_UNLESS_OR_THROW(res->kind() == arrow::Datum::RECORD_BATCH);
         Batch = res->record_batch();
     }
 
@@ -346,7 +373,11 @@ void TColumnFilter::Apply(const ui32 expectedRecordsCount, std::vector<arrow::Da
     }
     if (IsTotalDenyFilter()) {
         for (auto&& d : datums) {
+<<<<<<< HEAD
             AFL_VERIFY(d);
+=======
+            YDB_LOG_VERIFY_OR_THROW(d);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             switch (d->kind()) {
                 case arrow::Datum::ARRAY:
                     *d = d->array()->Slice(0, 0);
@@ -361,14 +392,23 @@ void TColumnFilter::Apply(const ui32 expectedRecordsCount, std::vector<arrow::Da
                     *d = d->table()->Slice(0, 0);
                     break;
                 default:
+<<<<<<< HEAD
                     AFL_VERIFY(false);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
         }
     } else {
         auto filter = BuildArrowFilter(expectedRecordsCount);
         for (auto&& d : datums) {
+<<<<<<< HEAD
             AFL_VERIFY(d);
             *d = TStatusValidator::GetValid(arrow::compute::Filter(*d, filter));
+=======
+            YDB_LOG_VERIFY_OR_THROW(d);
+            *d = TStatusValidator::GetValidOrThrow(arrow::compute::Filter(*d, filter));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     }
 }
@@ -385,7 +425,7 @@ std::shared_ptr<NAccessor::IChunkedArray> TColumnFilter::Apply(
 
 const std::vector<bool>& TColumnFilter::BuildSimpleFilter() const {
     if (!FilterPlain) {
-        Y_ABORT_UNLESS(RecordsCount);
+        YDB_ABORT_UNLESS_OR_THROW(RecordsCount);
         std::vector<bool> result;
         result.resize(RecordsCount, true);
         bool currentValue = GetStartValue();
@@ -498,7 +538,7 @@ public:
         } else if (Filter2.empty()) {
             return TMergePolicy::MergeWithSimple(Filter1, Filter2.DefaultFilterValue);
         } else {
-            Y_ABORT_UNLESS(Filter1.RecordsCount == Filter2.RecordsCount);
+            YDB_ABORT_UNLESS_OR_THROW(Filter1.RecordsCount == Filter2.RecordsCount);
             auto it1 = Filter1.Filter.cbegin();
             auto it2 = Filter2.Filter.cbegin();
 
@@ -539,7 +579,7 @@ public:
                     ++it2;
                 }
             }
-            Y_ABORT_UNLESS(it1 == Filter1.Filter.end() && it2 == Filter2.Filter.cend());
+            YDB_ABORT_UNLESS_OR_THROW(it1 == Filter1.Filter.end() && it2 == Filter2.Filter.cend());
             TColumnFilter result = TColumnFilter::BuildAllowFilter();
             std::swap(resultFilter, result.Filter);
             std::swap(curCurrent, result.LastValue);
@@ -584,7 +624,7 @@ TColumnFilter TColumnFilter::CombineSequentialAnd(const TColumnFilter& extFilter
         ui32 count = 0;
 
         while (itSelf != Filter.end()) {
-            Y_ABORT_UNLESS(!curSelf || itExt != extFilter.Filter.cend());
+            YDB_ABORT_UNLESS_OR_THROW(!curSelf || itExt != extFilter.Filter.cend());
             const ui32 delta = curSelf ? CrossSize(extPos, extPos + *itExt, selfPos, selfPos + *itSelf) : *itSelf;
             if (delta) {
                 if (!count || curCurrent != (curSelf && curExt)) {
@@ -617,7 +657,11 @@ TColumnFilter TColumnFilter::CombineSequentialAnd(const TColumnFilter& extFilter
                 ++itExt;
             }
         }
+<<<<<<< HEAD
         AFL_VERIFY(itSelf == Filter.end() && itExt == extFilter.Filter.cend());
+=======
+        YDB_LOG_VERIFY_OR_THROW(itSelf == Filter.end() && itExt == extFilter.Filter.cend());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         TColumnFilter result = TColumnFilter::BuildAllowFilter();
         std::swap(resultFilter, result.Filter);
         std::swap(curCurrent, result.LastValue);
@@ -631,13 +675,24 @@ TColumnFilter::TIterator TColumnFilter::GetBegin(const bool reverse, const ui32 
 }
 
 TColumnFilter::TIterator TColumnFilter::GetIterator(const bool reverse, const ui32 expectedSize, const ui64 startOffset) const {
+<<<<<<< HEAD
     AFL_VERIFY(expectedSize >= startOffset);
+=======
+    YDB_LOG_VERIFY_OR_THROW(expectedSize >= startOffset);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (IsTotalAllowFilter()) {
         return TIterator(reverse, expectedSize, true, startOffset);
     } else if (IsTotalDenyFilter()) {
         return TIterator(reverse, expectedSize, false, startOffset);
     } else {
+<<<<<<< HEAD
         AFL_VERIFY(expectedSize == GetRecordsCountVerified())("expected", expectedSize)("count", GetRecordsCountVerified())("reverse", reverse);
+=======
+        YDB_LOG_VERIFY_OR_THROW(expectedSize == GetRecordsCountVerified(),
+            {"expected", expectedSize},
+            {"count", GetRecordsCountVerified()},
+            {"reverse", reverse});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return TIterator(reverse, Filter, GetStartValue(reverse), startOffset);
     }
 }
@@ -676,7 +731,11 @@ void TColumnFilter::Append(const TColumnFilter& filter) {
 
 std::optional<ui32> TColumnFilter::GetRecordsCount() const {
     if (Filter.size()) {
+<<<<<<< HEAD
         AFL_VERIFY(RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(RecordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return RecordsCount;
     } else {
         return std::nullopt;
@@ -684,26 +743,46 @@ std::optional<ui32> TColumnFilter::GetRecordsCount() const {
 }
 
 ui32 TColumnFilter::GetRecordsCountVerified() const {
+<<<<<<< HEAD
     AFL_VERIFY(Filter.size());
     AFL_VERIFY(RecordsCount);
+=======
+    YDB_LOG_VERIFY_OR_THROW(Filter.size());
+    YDB_LOG_VERIFY_OR_THROW(RecordsCount);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return RecordsCount;
 }
 
 ui32 TColumnFilter::GetFilteredCountVerified() const {
     const std::optional<ui32> result = GetFilteredCount();
+<<<<<<< HEAD
     AFL_VERIFY(!!result);
+=======
+    YDB_LOG_VERIFY_OR_THROW(!!result);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return *result;
 }
 
 TColumnFilter TColumnFilter::Slice(const ui32 offset, const ui32 count) const {
+<<<<<<< HEAD
     AFL_VERIFY(count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(count);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (IsTotalAllowFilter()) {
         return TColumnFilter::BuildAllowFilter();
     }
     if (IsTotalDenyFilter()) {
         return TColumnFilter::BuildDenyFilter();
     }
+<<<<<<< HEAD
     AFL_VERIFY(offset + count <= GetRecordsCountVerified())("offset", offset)("count", count)("records_count", GetRecordsCountVerified());
+=======
+    YDB_LOG_VERIFY_OR_THROW(offset + count <= GetRecordsCountVerified(),
+        {"offset", offset},
+        {"count", count},
+        {"recordsCount", GetRecordsCountVerified()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     std::vector<ui32> chunks;
     ui32 index = 0;
     bool currentValue = GetStartValue();
@@ -719,7 +798,11 @@ TColumnFilter TColumnFilter::Slice(const ui32 offset, const ui32 count) const {
     for (auto&& i : Filter) {
         const ui32 nextIndex = index + i;
         if (index >= offset + count) {
+<<<<<<< HEAD
             AFL_VERIFY(countFilter == count);
+=======
+            YDB_LOG_VERIFY_OR_THROW(countFilter == count);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             return buildResult(std::move(chunks), currentValue, count);
         } else if (nextIndex > offset) {
             chunks.emplace_back(std::min(nextIndex, offset + count) - std::max(index, offset));
@@ -728,8 +811,16 @@ TColumnFilter TColumnFilter::Slice(const ui32 offset, const ui32 count) const {
         currentValue = !currentValue;
         index = nextIndex;
     }
+<<<<<<< HEAD
     AFL_VERIFY(countFilter == count);
     AFL_VERIFY(offset + count <= index)("index", index)("offset", offset)("count", count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(countFilter == count);
+    YDB_LOG_VERIFY_OR_THROW(offset + count <= index,
+        {"index", index},
+        {"offset", offset},
+        {"count", count});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return buildResult(std::move(chunks), currentValue, count);
 }
 
@@ -754,7 +845,14 @@ bool TColumnFilter::CheckSlice(const ui32 offset, const ui32 count) const {
         currentValue = !currentValue;
         index = nextIndex;
     }
+<<<<<<< HEAD
     AFL_VERIFY(offset + count <= index)("index", index)("offset", offset)("count", count);
+=======
+    YDB_LOG_VERIFY_OR_THROW(offset + count <= index,
+        {"index", index},
+        {"offset", offset},
+        {"count", count});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return false;
 }
 
@@ -789,12 +887,22 @@ TColumnFilter TColumnFilter::Cut(const ui32 totalRecordsCount, const ui32 limit,
             result.Add(false, totalRecordsCount - limit);
         }
     } else {
+<<<<<<< HEAD
         AFL_VERIFY(GetRecordsCountVerified() == totalRecordsCount)("total", GetRecordsCountVerified())("ext", totalRecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(GetRecordsCountVerified() == totalRecordsCount,
+            {"total", GetRecordsCountVerified()},
+            {"ext", totalRecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         ui32 cutCount = 0;
         bool currentValue = reverse ? LastValue : GetStartValue();
         const auto scan = [&](auto begin, auto end) {
             for (auto it = begin; it != end; ++it) {
+<<<<<<< HEAD
                 AFL_VERIFY(cutCount <= limit);
+=======
+                YDB_LOG_VERIFY_OR_THROW(cutCount <= limit);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 if (currentValue) {
                     if (cutCount < limit) {
                         if (limit <= cutCount + *it) {

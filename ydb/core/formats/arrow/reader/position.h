@@ -7,6 +7,7 @@
 
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/conclusion/result.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/array_base.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
@@ -14,6 +15,7 @@
 #include <library/cpp/json/writer/json_value.h>
 #include <util/system/types.h>
 #include <util/datetime/base.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NMerger {
 
@@ -44,7 +46,11 @@ public:
     }
 
     std::shared_ptr<arrow::RecordBatch> ExtractSortingPosition(const std::vector<std::shared_ptr<arrow::Field>>& fields) const {
+<<<<<<< HEAD
         AFL_VERIFY(fields.size() == PositionAddress.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(fields.size() == PositionAddress.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         std::vector<std::shared_ptr<arrow::Array>> columns;
         std::shared_ptr<arrow::Schema> schema = std::make_shared<arrow::Schema>(fields);
         for (ui32 i = 0; i < PositionAddress.size(); ++i) {
@@ -78,8 +84,13 @@ private:
     }
 
     std::partial_ordering CompareImpl(const ui64 position, const TSortableScanData& item, const ui64 itemPosition, const ui32 size) const {
+<<<<<<< HEAD
         AFL_VERIFY(size <= PositionAddress.size() && size <= item.PositionAddress.size());
         AFL_VERIFY(size);
+=======
+        YDB_LOG_VERIFY_OR_THROW(size <= PositionAddress.size() && size <= item.PositionAddress.size());
+        YDB_LOG_VERIFY_OR_THROW(size);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (Contains(position) && item.Contains(itemPosition)) {
             for (ui32 idx = 0; idx < size; ++idx) {
                 std::partial_ordering cmp = PositionAddress[idx].Compare(position, item.PositionAddress[idx], itemPosition);
@@ -101,7 +112,11 @@ private:
                     auto temporaryAddress = Columns[idx]->GetChunk(PositionAddress[idx].GetAddress(), position);
                     cmp = temporaryAddress.Compare(position, item.PositionAddress[idx], itemPosition);
                 } else {
+<<<<<<< HEAD
                     AFL_VERIFY(false);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 }
                 if (cmp != std::partial_ordering::equivalent) {
                     return cmp;
@@ -141,12 +156,20 @@ public:
         const std::vector<std::shared_ptr<arrow::Field>>& fields);
 
     const NAccessor::IChunkedArray::TFullDataAddress& GetPositionAddress(const ui32 colIdx) const {
+<<<<<<< HEAD
         AFL_VERIFY(colIdx < PositionAddress.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(colIdx < PositionAddress.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return PositionAddress[colIdx];
     }
 
     ui32 GetPositionInChunk(const ui32 colIdx, const ui32 pos) const {
+<<<<<<< HEAD
         AFL_VERIFY(colIdx < PositionAddress.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(colIdx < PositionAddress.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return PositionAddress[colIdx].GetAddress().GetLocalIndex(pos);
     }
 
@@ -155,7 +178,13 @@ public:
     }
 
     std::shared_ptr<TSortableScanData> Trim(const ui64 numFields) const {
+<<<<<<< HEAD
         AFL_VERIFY(numFields < Fields.size())("req", numFields)("self", Fields.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(numFields < Fields.size(),
+            {"req", numFields},
+            {"self", Fields.size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return std::make_shared<TSortableScanData>(TSortableScanData(StartPosition, FinishPosition, LastInit, RecordsCount,
             std::vector<std::shared_ptr<NAccessor::IChunkedArray>>(Columns.begin(), Columns.begin() + numFields),
             std::vector<std::shared_ptr<arrow::Field>>(Fields.begin(), Fields.begin() + numFields)));
@@ -177,7 +206,11 @@ public:
     }
 
     std::partial_ordering Compare(const ui64 position, const TSortableScanData& item, const ui64 itemPosition) const {
+<<<<<<< HEAD
         AFL_VERIFY(PositionAddress.size() == item.PositionAddress.size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(PositionAddress.size() == item.PositionAddress.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return CompareImpl(position, item, itemPosition, item.PositionAddress.size());
     }
 
@@ -267,8 +300,13 @@ protected:
         , ReverseSort(reverseSort)
         , Sorting(sorting)
         , Data(data) {
+<<<<<<< HEAD
         AFL_VERIFY(!!Sorting);
         AFL_VERIFY(IsAvailablePosition(Position));
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Sorting);
+        YDB_LOG_VERIFY_OR_THROW(IsAvailablePosition(Position));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
 public:
@@ -312,12 +350,20 @@ public:
     TRWSortableBatchPosition BuildRWPosition(const bool needData, const bool deepCopy) const;
 
     std::shared_ptr<arrow::Table> SliceData(const ui64 offset, const ui64 count) const {
+<<<<<<< HEAD
         AFL_VERIFY(Data);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Data);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Data->Slice(offset, count);
     }
 
     std::shared_ptr<arrow::Table> SliceKeys(const ui64 offset, const ui64 count) const {
+<<<<<<< HEAD
         AFL_VERIFY(Sorting);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Sorting);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Sorting->Slice(offset, count);
     }
 
@@ -381,13 +427,17 @@ public:
         return 0 <= position && position < RecordsCount;
     }
 
-    static std::optional<TFoundPosition> FindBound(const std::shared_ptr<arrow::RecordBatch>& batch, const TSortableBatchPosition& forFound,
+    [[nodiscard]] static TConclusion<std::optional<TFoundPosition>> FindBound(const std::shared_ptr<arrow::RecordBatch>& batch, const TSortableBatchPosition& forFound,
         const bool needGreater, const std::optional<ui32> includedStartPosition);
-    static std::optional<TSortableBatchPosition::TFoundPosition> FindBound(TRWSortableBatchPosition& position, const ui64 posStart,
+    [[nodiscard]] static TConclusion<std::optional<TFoundPosition>> FindBound(TRWSortableBatchPosition& position, const ui64 posStart,
         const ui64 posFinish, const TSortableBatchPosition& forFound, const bool greater);
 
     const TSortableScanData& GetData() const {
+<<<<<<< HEAD
         AFL_VERIFY(!!Data);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Data);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *Data;
     }
 
@@ -416,45 +466,66 @@ public:
         const std::vector<std::string>& dataColumns, const bool reverseSort)
         : Position(position)
         , ReverseSort(reverseSort) {
-        Y_ABORT_UNLESS(batch);
-        Y_ABORT_UNLESS(batch->num_rows());
+        YDB_ABORT_UNLESS_OR_THROW(batch);
+        YDB_ABORT_UNLESS_OR_THROW(batch->num_rows());
         RecordsCount = batch->num_rows();
+<<<<<<< HEAD
         AFL_VERIFY(Position < RecordsCount)("position", Position)("count", RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Position < RecordsCount,
+            {"position", Position},
+            {"count", RecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
         if (dataColumns.size()) {
             Data = std::make_shared<TSortableScanData>(Position, batch, dataColumns);
         }
         Sorting = std::make_shared<TSortableScanData>(Position, batch, sortingColumns);
         Y_DEBUG_ABORT_UNLESS(batch->ValidateFull().ok());
-        Y_ABORT_UNLESS(Sorting->GetColumns().size());
+        YDB_ABORT_UNLESS_OR_THROW(Sorting->GetColumns().size());
     }
 
     template <class TRecords>
     TSortableBatchPosition(const std::shared_ptr<TRecords>& batch, const ui32 position, const bool reverseSort)
         : Position(position)
         , ReverseSort(reverseSort) {
-        Y_ABORT_UNLESS(batch);
-        Y_ABORT_UNLESS(batch->num_rows());
+        YDB_ABORT_UNLESS_OR_THROW(batch);
+        YDB_ABORT_UNLESS_OR_THROW(batch->num_rows());
         RecordsCount = batch->num_rows();
+<<<<<<< HEAD
         AFL_VERIFY(Position < RecordsCount)("position", Position)("count", RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Position < RecordsCount,
+            {"position", Position},
+            {"count", RecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Sorting = std::make_shared<TSortableScanData>(Position, batch);
         Y_DEBUG_ABORT_UNLESS(batch->ValidateFull().ok());
-        Y_ABORT_UNLESS(Sorting->GetColumns().size());
+        YDB_ABORT_UNLESS_OR_THROW(Sorting->GetColumns().size());
     }
 
     TSortableBatchPosition(const std::vector<std::shared_ptr<arrow::Field>>& fields, const std::vector<std::shared_ptr<arrow::Array>>& columns,
         const ui32 position, const bool reverseSort)
         : Position(position)
         , ReverseSort(reverseSort) {
-        Y_ABORT_UNLESS(columns.size());
-        Y_ABORT_UNLESS(columns.front()->length());
+        YDB_ABORT_UNLESS_OR_THROW(columns.size());
+        YDB_ABORT_UNLESS_OR_THROW(columns.front()->length());
         for (ui32 i = 1; i < columns.size(); ++i) {
+<<<<<<< HEAD
             AFL_VERIFY(columns.front()->length() == columns[i]->length());
         }
         RecordsCount = columns.front()->length();
         AFL_VERIFY(Position < RecordsCount)("position", Position)("count", RecordsCount);
+=======
+            YDB_LOG_VERIFY_OR_THROW(columns.front()->length() == columns[i]->length());
+        }
+        RecordsCount = columns.front()->length();
+        YDB_LOG_VERIFY_OR_THROW(Position < RecordsCount,
+            {"position", Position},
+            {"count", RecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Sorting = std::make_shared<TSortableScanData>(Position, RecordsCount, columns, fields);
-        Y_ABORT_UNLESS(Sorting->GetColumns().size());
+        YDB_ABORT_UNLESS_OR_THROW(Sorting->GetColumns().size());
     }
 
     std::partial_ordering GetReverseForCompareResult(const std::partial_ordering directResult) const {
@@ -476,7 +547,11 @@ public:
     }
 
     std::partial_ordering Compare(const TCursor& cursor) const {
+<<<<<<< HEAD
         AFL_VERIFY(!!Sorting);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Sorting);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         if (ReverseSort) {
             return cursor.Compare(*Sorting, Position);
         } else {
@@ -485,20 +560,20 @@ public:
     }
 
     std::partial_ordering Compare(const TSortableBatchPosition& item) const {
-        Y_ABORT_UNLESS(item.ReverseSort == ReverseSort);
-        Y_ABORT_UNLESS(item.Sorting->GetColumns().size() == Sorting->GetColumns().size());
+        YDB_ABORT_UNLESS_OR_THROW(item.ReverseSort == ReverseSort);
+        YDB_ABORT_UNLESS_OR_THROW(item.Sorting->GetColumns().size() == Sorting->GetColumns().size());
         const auto directResult = Sorting->Compare(Position, *item.Sorting, item.GetPosition());
         return ApplyOptionalReverseForCompareResult(directResult);
     }
 
     std::partial_ordering ComparePrefix(const TSortableBatchPosition& item, const ui32 prefixSize)  const {
-        Y_ABORT_UNLESS(item.ReverseSort == ReverseSort);
+        YDB_ABORT_UNLESS_OR_THROW(item.ReverseSort == ReverseSort);
         const auto directResult = Sorting->ComparePrefix(Position, *item.Sorting, item.GetPosition(), prefixSize);
         return ApplyOptionalReverseForCompareResult(directResult);
     }
 
     std::partial_ordering ComparePartial(const TSortableBatchPosition& item) const {
-        Y_ABORT_UNLESS(item.ReverseSort == ReverseSort);
+        YDB_ABORT_UNLESS_OR_THROW(item.ReverseSort == ReverseSort);
         const auto directResult = Sorting->ComparePartial(Position, *item.Sorting, item.GetPosition());
         return ApplyOptionalReverseForCompareResult(directResult);
     }
@@ -531,7 +606,13 @@ public:
     }
 
     std::shared_ptr<arrow::Scalar> GetScalar(const ui32 colIdx) const {
+<<<<<<< HEAD
         AFL_VERIFY(colIdx < Sorting->GetColumns().size())("req", colIdx)("size", Sorting->GetColumns().size());
+=======
+        YDB_LOG_VERIFY_OR_THROW(colIdx < Sorting->GetColumns().size(),
+            {"req", colIdx},
+            {"size", Sorting->GetColumns().size()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Sorting->GetColumns()[colIdx]->GetScalar(Sorting->GetPositionInChunk(colIdx, Position));
     }
 
@@ -684,22 +765,30 @@ public:
         if (!IsAvailablePosition(position)) {
             return false;
         }
+<<<<<<< HEAD
         AFL_VERIFY(Sorting->InitPosition(position))("pos", position)("count", RecordsCount);
         if (Data) {
             AFL_VERIFY(Data->InitPosition(position))("pos", position)("count", RecordsCount);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Sorting->InitPosition(position),
+            {"pos", position},
+            {"count", RecordsCount});
+        if (Data) {
+            YDB_LOG_VERIFY_OR_THROW(Data->InitPosition(position),
+                {"pos", position},
+                {"count", RecordsCount});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
         Position = position;
         return true;
     }
 
-    class TAsymmetricPositionGuard: TNonCopyable {
-    private:
-        TRWSortableBatchPosition& Owner;
-
-    public:
-        TAsymmetricPositionGuard(TRWSortableBatchPosition& owner)
-            : Owner(owner) {
+    // FindBound updates only sorting columns while searching, then synchronizes data with InitPosition.
+    [[nodiscard]] bool InitSortingPosition(const i64 position) {
+        if (!IsAvailablePosition(position)) {
+            return false;
         }
+<<<<<<< HEAD
 
         [[nodiscard]] bool InitSortingPosition(const i64 position) {
             if (!Owner.IsAvailablePosition(position)) {
@@ -721,14 +810,19 @@ public:
 
     TAsymmetricPositionGuard CreateAsymmetricAccessGuard() {
         return TAsymmetricPositionGuard(*this);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Sorting->InitPosition(position));
+        Position = position;
+        return true;
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
-    TSortableBatchPosition::TFoundPosition SkipToLower(const TSortableBatchPosition& forFound);
+    [[nodiscard]] TConclusion<TSortableBatchPosition::TFoundPosition> SkipToLower(const TSortableBatchPosition& forFound);
 
     //  (-inf, it1), [it1, it2), [it2, it3), ..., [itLast, +inf)
     template <class TBordersIterator>
-    static std::vector<std::shared_ptr<arrow::RecordBatch>> SplitByBorders(
-        const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, TBordersIterator& it) {
+    [[nodiscard]] static TConclusion<std::vector<std::shared_ptr<arrow::RecordBatch>>> SplitByBorders(
+        const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, TBordersIterator& it) try {
         std::vector<std::shared_ptr<arrow::RecordBatch>> result;
         if (!batch || batch->num_rows() == 0) {
             while (it.IsValid()) {
@@ -739,7 +833,7 @@ public:
             return result;
         }
         if (!it.IsValid()) {
-            return { batch };
+            return std::vector<std::shared_ptr<arrow::RecordBatch>>{ batch };
         }
         TRWSortableBatchPosition pos(batch, 0, columnNames, {}, false);
         it.SkipToUpper(pos);
@@ -747,7 +841,11 @@ public:
         i64 recordsCountSplitted = 0;
         for (; it.IsValid() && !batchFinished; it.Next()) {
             const ui32 startPos = pos.GetPosition();
-            auto posFound = pos.SkipToLower(it.CurrentPosition());
+            auto posConclusion = pos.SkipToLower(it.CurrentPosition());
+            if (posConclusion.IsFail()) {
+                return posConclusion.GetError();
+            }
+            const auto& posFound = *posConclusion;
             if (posFound.IsGreater() || posFound.IsEqual()) {
                 if (posFound.GetPosition() == startPos) {
                     result.emplace_back(nullptr);
@@ -767,13 +865,24 @@ public:
             }
             result.emplace_back(nullptr);
         } else {
+<<<<<<< HEAD
             AFL_VERIFY(!it.IsValid());
             result.emplace_back(batch->Slice(pos.GetPosition()));
             AFL_VERIFY(result.back()->num_rows());
             recordsCountSplitted += result.back()->num_rows();
         }
         AFL_VERIFY(batch->num_rows() == recordsCountSplitted);
+=======
+            YDB_LOG_VERIFY_OR_THROW(!it.IsValid());
+            result.emplace_back(batch->Slice(pos.GetPosition()));
+            YDB_LOG_VERIFY_OR_THROW(result.back()->num_rows());
+            recordsCountSplitted += result.back()->num_rows();
+        }
+        YDB_LOG_VERIFY_OR_THROW(batch->num_rows() == recordsCountSplitted);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return result;
+    } catch (const NConclusion::TVerifyFailedException& e) {
+        return TConclusionStatus::Fail(e.what());
     }
 
     template <class TContainer>
@@ -806,7 +915,7 @@ public:
     };
 
     template <class TContainer>
-    static std::vector<std::shared_ptr<arrow::RecordBatch>> SplitByBordersInAssociativeContainer(
+    [[nodiscard]] static TConclusion<std::vector<std::shared_ptr<arrow::RecordBatch>>> SplitByBordersInAssociativeContainer(
         const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, const TContainer& container) {
         TAssociatedContainerIterator<TContainer> it(container);
         return SplitByBorders(batch, columnNames, it);
@@ -842,7 +951,7 @@ public:
     };
 
     template <class TContainer>
-    static std::vector<std::shared_ptr<arrow::RecordBatch>> SplitByBordersInSequentialContainer(
+    [[nodiscard]] static TConclusion<std::vector<std::shared_ptr<arrow::RecordBatch>>> SplitByBordersInSequentialContainer(
         const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, const TContainer& container) {
         TSequentialContainerIterator<TContainer> it(container);
         return SplitByBorders(batch, columnNames, it);
@@ -885,7 +994,7 @@ public:
         }
     };
 
-    static std::vector<std::shared_ptr<arrow::RecordBatch>> SplitByBordersInIntervalPositions(
+    [[nodiscard]] static TConclusion<std::vector<std::shared_ptr<arrow::RecordBatch>>> SplitByBordersInIntervalPositions(
         const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<std::string>& columnNames, const TIntervalPositions& container) {
         TIntervalPointsIterator it(container);
         return SplitByBorders(batch, columnNames, it);

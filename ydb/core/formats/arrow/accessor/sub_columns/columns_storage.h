@@ -16,6 +16,7 @@
 #include <util/generic/overloaded.h>
 
 #include <variant>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -126,7 +127,11 @@ public:
             if (recordIndex <= CurrentIndex) {
                 return true;
             }
+<<<<<<< HEAD
             AFL_VERIFY(IsValid());
+=======
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             CurrentIndex = recordIndex;
             for (; CurrentIndex < GetCurrentFinishPosition(); ++CurrentIndex) {
                 if (IsCurrentNull()) {
@@ -139,7 +144,11 @@ public:
         }
 
         bool Next() {
+<<<<<<< HEAD
             AFL_VERIFY(IsValid());
+=======
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             ++CurrentIndex;
             for (; CurrentIndex < GetCurrentFinishPosition(); ++CurrentIndex) {
                 if (IsCurrentNull()) {
@@ -163,10 +172,20 @@ public:
     TColumnsData(const TDictStats& dict, const std::shared_ptr<TGeneralContainer>& data)
         : Stats(dict)
         , Records(data) {
+<<<<<<< HEAD
         AFL_VERIFY(Records->num_columns() == Stats.GetColumnsCount())("records", Records->num_columns())("stats", Stats.GetColumnsCount());
         for (ui32 i = 0; i < (ui32)Records->num_columns(); ++i) {
             AFL_VERIFY(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id())(
                 "column", Records->GetColumnVerified(i)->GetDataType()->ToString())("stats", Stats.GetField(i)->type()->ToString());
+=======
+        YDB_LOG_VERIFY_OR_THROW(Records->num_columns() == Stats.GetColumnsCount(),
+            {"records", Records->num_columns()},
+            {"stats", Stats.GetColumnsCount()});
+        for (ui32 i = 0; i < (ui32)Records->num_columns(); ++i) {
+            YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id(),
+                {"column", Records->GetColumnVerified(i)->GetDataType()->ToString()},
+                {"stats", Stats.GetField(i)->type()->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     }
 };

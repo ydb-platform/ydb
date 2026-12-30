@@ -9,6 +9,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/record_batch.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/table.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NPlain {
 
@@ -24,8 +25,15 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromStrin
             << " reason: " << result.status().ToString()
             << " original data: " << Base64Encode(originalData));
     }
+<<<<<<< HEAD
     auto rb = TStatusValidator::GetValid(result);
     AFL_VERIFY(rb->num_columns() == 1)("count", rb->num_columns())("schema", schema->ToString());
+=======
+    auto rb = TStatusValidator::GetValidOrThrow(result);
+    YDB_LOG_VERIFY_OR_THROW(rb->num_columns() == 1,
+        {"count", rb->num_columns()},
+        {"schema", schema->ToString()});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     if (externalInfo.HasNullRecordsCount()) {
         rb->column(0)->data()->SetNullCount(externalInfo.GetNullRecordsCountVerified());
     }

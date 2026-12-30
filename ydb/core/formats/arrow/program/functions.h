@@ -11,6 +11,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -39,7 +40,11 @@ public:
         if (const auto* accessor = std::get_if<std::shared_ptr<NAccessor::IChunkedArray>>(&Data)) {
             return *accessor;
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Default<std::shared_ptr<NAccessor::IChunkedArray>>();
     }
 
@@ -47,7 +52,11 @@ public:
         if (const auto* scalar = std::get_if<std::shared_ptr<arrow::Scalar>>(&Data)) {
             return *scalar;
         }
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return Default<std::shared_ptr<arrow::Scalar>>();
     }
 
@@ -432,7 +441,11 @@ private:
 
     TConclusion<std::shared_ptr<arrow::Scalar>> GetKernelOutputForNullInput(
         const TAccessorsCollection::TChunkedArguments::TBatch& batch) const {
+<<<<<<< HEAD
         AFL_VERIFY(batch.Dictionary);
+=======
+        YDB_LOG_VERIFY_OR_THROW(batch.Dictionary);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         std::vector<arrow::Datum> nullArguments = batch.Arguments;
         const auto nullInputType = GetKernelType(batch.Dictionary->GetDictionary()->type());
         auto nullArgument = arrow::MakeArrayFromScalar(*arrow::MakeNullScalar(nullInputType), 1);
@@ -451,7 +464,7 @@ private:
         if (nullValue->length() != 1) {
             return TConclusionStatus::Fail("dictionary null kernel result has incorrect length");
         }
-        return TStatusValidator::GetValid(nullValue->GetScalar(0));
+        return TStatusValidator::GetValidOrThrow(nullValue->GetScalar(0));
     }
 
 public:
@@ -460,7 +473,11 @@ public:
         : TBase(needConcatenation)
         , Function(kernelsFunction)
         , FunctionOptions(functionOptions) {
+<<<<<<< HEAD
         AFL_VERIFY(Function);
+=======
+        YDB_LOG_VERIFY_OR_THROW(Function);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TConclusion<TFunctionResult> Call(const TExecFunctionContext& context, const TAccessorsCollection& resources) const override {

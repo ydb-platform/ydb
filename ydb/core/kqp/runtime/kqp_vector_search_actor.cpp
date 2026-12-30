@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
@@ -695,9 +696,8 @@ namespace NKikimr {
                 // normal lock-based read of the index tables instead of going to followers.
                 const bool followerRead = immutableFollowerRead && !Settings.HasLockTxId();
                 if (followerRead) {
-                    // No snapshot: the read actor only routes to followers when no snapshot
-                    // is set. Inconsistent reads are acceptable here because this path is only
-                    // taken under stale-RO (see the caller's immutableFollowerRead argument).
+                    // This is the default for immutable level reads. HNSW posting
+                    // reads set their own snapshot policy in StartPostingRead.
                     src->SetUseFollowers(true);
                     src->SetAllowInconsistentReads(true);
                 } else if (Snapshot.IsValid()) {
@@ -833,13 +833,18 @@ namespace NKikimr {
 
             void StartPostingRead(TVector<TClusterId>& parents) {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
-                const bool useFollowers = Settings.GetUseFollowers() && !(IsHnsw() && Snapshot.IsValid());
-                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
                 const bool hnswShardRouting = UsesHnswShardRouting();
+                const bool useFollowerSnapshot = Settings.GetUseFollowers() && hnswShardRouting && PostingCovers
+                    && Snapshot.IsValid()
+                    && Snapshot.Step <= (AppData()->TimeProvider->Now() - HnswFollowerReadEdgeInterval).MilliSeconds();
+                const bool useFollowers = Settings.GetUseFollowers() && (!IsHnsw() || !Snapshot.IsValid() || useFollowerSnapshot);
+                auto* src = MakeSourceSettings(arena, Settings.GetPostingTable(), useFollowers);
                 if (src->GetUseFollowers() && IsHnsw()) {
-                    // Resolve the posting shards before choosing between a single follower
-                    // and a shared snapshot for fan-out. Postings can move between shards.
                     src->SetAllowInconsistentReads(false);
+                    if (useFollowerSnapshot) {
+                        src->MutableSnapshot()->SetStep(Snapshot.Step);
+                        src->MutableSnapshot()->SetTxId(Snapshot.TxId);
+                    }
                 }
                 const bool routeShards = hnswShardRouting && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.

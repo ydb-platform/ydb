@@ -342,7 +342,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         }
     }
 
-    void CheckHnswSpecializedMultiShardSharesSnapshot(bool lagFollower) {
+    void CheckHnswSpecializedMultiShardSharesSnapshot(bool lagFollower, bool lookupTarget = false) {
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetUseRealThreads(false);
         NKikimrKqp::TKqpSetting scoreTransport;
@@ -369,6 +369,21 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         });
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        if (lookupTarget) {
+            const auto createQueries = kikimr.RunCall([&] {
+                return client.ExecuteQuery(
+                    "CREATE TABLE QueryVectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id));",
+                    NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(createQueries.IsSuccess(), createQueries.GetIssues().ToString());
+            const auto writeTarget = kikimr.RunCall([&] {
+                return client.ExecuteQuery(R"(
+                    UPSERT INTO QueryVectors (id, emb) VALUES
+                        (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+                )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(writeTarget.IsSuccess(), writeTarget.GetIssues().ToString());
+        }
 
         SetSplitMergePartCountLimit(&runtime, -1);
         const TString posting = "/Root/Vectors/idx/indexImplPostingTable";
@@ -385,6 +400,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         THashSet<ui64> readShards;
         THashSet<ui64> followerShards;
         std::optional<TRowVersion> postingSnapshot;
+        std::optional<TRowVersion> lookupSnapshot;
+        bool observeLookup = false;
         std::optional<ui64> laggingShard;
         TActorId laggingFollower;
         std::optional<ui64> laggingReadId;
@@ -400,6 +417,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 registeredStaleSnapshot = true;
             }
         });
+        const auto observeLookupResult = runtime.AddObserver<TEvKqpExecuter::TEvTxResponse>([&](auto& ev) {
+            if (observeLookup && ev->Get()->ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                const auto& snapshot = ev->Get()->Snapshot;
+                UNIT_ASSERT(snapshot.IsValid());
+                lookupSnapshot = TRowVersion(snapshot.Step, snapshot.TxId);
+                observeLookup = false;
+            }
+        });
         const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
             const auto& read = ev->Get()->Record;
             if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
@@ -411,6 +436,10 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     postingSnapshot = version;
                 }
                 UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
+                if (lookupTarget) {
+                    UNIT_ASSERT(lookupSnapshot);
+                    UNIT_ASSERT_VALUES_EQUAL(version, *lookupSnapshot);
+                }
                 observedScoreRead |= read.GetVectorTopK().GetReturnScores();
                 readShards.insert(shard->TabletID());
                 if (shard->IsFollower()) {
@@ -437,19 +466,31 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         });
         const auto params = NYdb::TParamsBuilder()
             .AddParam("$target").String(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)).Build().Build();
+        const TString sql = lookupTarget ? R"(
+            PRAGMA ydb.HNSWFuseTopSort="true";
+            $target = (SELECT emb FROM QueryVectors WHERE id = 1u);
+            SELECT id FROM Vectors VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, $target) LIMIT 1;
+        )" : R"(
+            PRAGMA ydb.HNSWFuseTopSort="true";
+            DECLARE $target AS String;
+            SELECT id FROM Vectors VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, $target) LIMIT 1;
+        )";
         const auto search = [&](const NYdb::NQuery::TTxSettings& tx, TStringBuf expected = "[[1u]]") {
             readShards.clear();
             followerShards.clear();
             postingSnapshot.reset();
+            lookupSnapshot.reset();
+            observeLookup = lookupTarget;
             observedScoreRead = false;
             registeredStaleSnapshot = false;
             const auto result = kikimr.RunCall([&] {
-                return client.ExecuteQuery(R"(
-                    PRAGMA ydb.HNSWFuseTopSort="true";
-                    DECLARE $target AS String;
-                    SELECT id FROM Vectors VIEW idx
-                    ORDER BY Knn::EuclideanDistance(emb, $target) LIMIT 1;
-                )", NYdb::NQuery::TTxControl::BeginTx(tx).CommitTx(), params).ExtractValueSync();
+                auto control = NYdb::NQuery::TTxControl::BeginTx(tx).CommitTx();
+                if (lookupTarget) {
+                    return client.ExecuteQuery(sql, control).ExtractValueSync();
+                }
+                return client.ExecuteQuery(sql, control, params).ExtractValueSync();
             });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), expected);
@@ -501,8 +542,10 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT(observedLeaderRetry);
             updates.Stop().Unblock();
         }
-        expectFollower = false;
-        search(NYdb::NQuery::TTxSettings::SnapshotRO(), lagFollower ? "[[2u]]" : "[[1u]]");
+        if (!lookupTarget) {
+            expectFollower = false;
+            search(NYdb::NQuery::TTxSettings::SnapshotRO(), lagFollower ? "[[2u]]" : "[[1u]]");
+        }
     }
 
     Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshot) {
@@ -511,6 +554,10 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
 
     Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshotWithLaggingFollower) {
         CheckHnswSpecializedMultiShardSharesSnapshot(true);
+    }
+
+    Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshotWithTargetLookup) {
+        CheckHnswSpecializedMultiShardSharesSnapshot(true, /* lookupTarget */ true);
     }
 
     const TString HnswDependentSearchQuery = R"(

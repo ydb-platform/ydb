@@ -410,9 +410,12 @@ public:
 
         Snapshot = IKqpGateway::TKqpSnapshot(Settings->GetSnapshot().GetStep(), Settings->GetSnapshot().GetTxId());
 
-        if (Settings->GetUseFollowers() && !Snapshot.IsValid()) {
-            // reading from followers is allowed only of snapshot is not specified and
-            // specific flag is set. otherwise we always read from main replicas.
+        if (Settings->GetUseFollowers() && Snapshot.IsValid() && Settings->HasVectorTopK()
+                && Settings->GetVectorTopK().HasHnswIndexId() && Settings->GetVectorTopK().HasHnswEfSearch()
+                && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
+            UseSharedHnswFollowerSnapshot = true;
+        }
+        if (Settings->GetUseFollowers() && (!Snapshot.IsValid() || UseSharedHnswFollowerSnapshot)) {
             PipeCacheId = FollowersPipeCacheId;
             UseFollowers = true;
         }
@@ -489,7 +492,7 @@ public:
 
     void StartTableScan() {
         ScanStarted = true;
-        if (UseFollowers && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
+        if (UseFollowers && !Snapshot.IsValid() && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
                 && Settings->GetVectorTopK().HasHnswEfSearch()
                 && AppData()->FeatureFlags.GetEnableHnswIndex()) {
             // Only these HNSW reads keep a separate follower snapshot per shard.
@@ -879,7 +882,9 @@ public:
             return;
         }
 
-        if (useSnapshotForHnswFanout && newShards.size() > 1 && !UseSharedHnswFollowerSnapshot) {
+        if (state->IsFake && UseSharedHnswFollowerSnapshot && !request->ResultSet.front().HasReadReplicas) {
+            UseLeaderSnapshot();
+        } else if (useSnapshotForHnswFanout && newShards.size() > 1 && !UseSharedHnswFollowerSnapshot) {
             // Posting rows can move between shards. Even when using replicas,
             // all shards must read the same version.
             Snapshot = GetReadSnapshot(*state);

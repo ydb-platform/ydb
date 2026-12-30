@@ -374,6 +374,7 @@ struct TSchemeCacheNavigate {
         EStatus Status = EStatus::Unknown;
         EKind Kind = KindUnknown;
         ui64 CreateStep = 0;
+        bool HasReadReplicas = false;
 
         // common
         TIntrusivePtr<TDomainInfo> DomainInfo;

@@ -34,6 +34,7 @@ struct TEvKqpSnapshot {
         const bool MvccSnapshot;
         const TVector<NKikimr::TTableId> TableIds;
         TString SessionId;
+        TMaybe<TRowVersion> RequestedSnapshot;
         NLWTrace::TOrbit Orbit;
         ui64 Cookie;
     };

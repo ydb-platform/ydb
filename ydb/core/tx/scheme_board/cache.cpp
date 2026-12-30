@@ -2037,6 +2037,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
             entry.Kind = Kind;
             entry.CreateStep = CreateStep;
+            entry.HasReadReplicas = HasReadReplicas;
 
             if (entry.RequestType == TNavigate::TEntry::ERequestType::ByPath) {
                 if (Kind == TNavigate::KindTable || Kind == TNavigate::KindColumnTable) {

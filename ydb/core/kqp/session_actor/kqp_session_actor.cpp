@@ -5,6 +5,7 @@
 #include "kqp_query_stats.h"
 
 #include <ydb/core/base/request_types.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/kqp/common/buffer/buffer.h>
 #include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/kqp_data_integrity_trails.h>
@@ -109,6 +110,36 @@ bool HasHnswVectorSearch(const NKqpProto::TKqpPhyTx& tx, bool allowPrefix = true
                 && (allowPrefix || !input.GetVectorSearch().GetHasPrefix());
         });
     });
+}
+
+const NKqpProto::TKqpPhyCnVectorSearch* FindHnswSearchWithPrecomputedTarget(const NKqpProto::TKqpPhyQuery& query) {
+    if (query.TransactionsSize() != 2) {
+        return nullptr;
+    }
+
+    const auto& lookup = query.GetTransactions(0);
+    const auto& search = query.GetTransactions(1);
+    if (lookup.GetHasEffects() || lookup.GetHasPqSources() || lookup.TablesSize() != 1
+            || lookup.GetTables(0).GetKind() != NKqpProto::TABLE_KIND_DS || HasHnswVectorSearch(lookup)
+            || !search.HasVectorExecution()) {
+        return nullptr;
+    }
+
+    const auto& execution = search.GetVectorExecution();
+    if (!execution.GetTarget().HasParamValue()) {
+        return nullptr;
+    }
+    const auto& targetParam = execution.GetTarget().GetParamValue().GetParamName();
+    if (!AnyOf(search.GetParamBindings(), [&](const auto& binding) {
+            return binding.GetName() == targetParam && binding.HasTxResultBinding()
+                && binding.GetTxResultBinding().GetTxIndex() == 0;
+        })) {
+        return nullptr;
+    }
+
+    const auto& stage = search.GetStages(execution.GetSearchStageIndex());
+    const auto& vector = stage.GetInputs(0).GetVectorSearch();
+    return vector.HasHnswEfSearch() && !vector.GetHasPrefix() ? &vector : nullptr;
 }
 
 class TRequestFail : public yexception {
@@ -1038,6 +1069,7 @@ public:
             return;
         }
 
+        SetMinHnswFollowerSnapshotStep(*response->Request);
         OnSuccessCompileRequest();
     }
 
@@ -1079,7 +1111,8 @@ public:
             QueryState->CompileResult->IncUsage();
         }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
+        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()
+                || GetHnswFollowerSnapshotSearch()) {
             auto ev = QueryState->BuildNavigateKeySet();
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
@@ -1330,7 +1363,7 @@ public:
         }
         if (NeedsHnswQuerySnapshot()) {
             QueryState->ResetSnapshotOnCleanup = true;
-            AcquireMvccSnapshot();
+            AcquireMvccSnapshot(SelectHnswFollowerSnapshot());
             co_return;
         }
         if (QueryState->NeedSnapshot(*Config)) {
@@ -1408,7 +1441,57 @@ public:
         return false;
     }
 
-    void AcquireMvccSnapshot() {
+    const NKqpProto::TKqpPhyCnVectorSearch* GetHnswFollowerSnapshotSearch() const {
+        const auto& flags = AppData()->FeatureFlags;
+        if (!flags.GetEnableHnswIndex() || !flags.GetEnableSnapshotsLocking()
+                || !QueryState->HasTxControl() || QueryState->UserRequestContext->IsStreamingQuery
+                || QueryState->GetDatabase().empty()) {
+            return nullptr;
+        }
+        const auto& control = QueryState->GetTxControl();
+        if (!control.begin_tx().has_stale_read_only() && !control.has_tx_id()) {
+            return nullptr;
+        }
+        return FindHnswSearchWithPrecomputedTarget(QueryState->PreparedQuery->GetPhysicalQuery());
+    }
+
+    void SetMinHnswFollowerSnapshotStep(const TSchemeCacheNavigate& navigate) {
+        QueryState->MinHnswFollowerSnapshotStep.reset();
+        const auto* search = GetHnswFollowerSnapshotSearch();
+        if (!search) {
+            return;
+        }
+
+        const auto& posting = search->GetPostingTable();
+        const TPathId postingId(posting.GetOwnerId(), posting.GetTableId());
+        bool hasPostingReplicas = false;
+        ui64 minStep = 0;
+        for (const auto& entry : navigate.ResultSet) {
+            if (entry.Status != TSchemeCacheNavigate::EStatus::Ok || entry.Kind != TSchemeCacheNavigate::KindTable) {
+                return;
+            }
+            if (entry.TableId.PathId == postingId) {
+                hasPostingReplicas = entry.HasReadReplicas;
+            }
+            minStep = Max(minStep, entry.CreateStep);
+        }
+        if (hasPostingReplicas) {
+            QueryState->MinHnswFollowerSnapshotStep = minStep;
+        }
+    }
+
+    TMaybe<TRowVersion> SelectHnswFollowerSnapshot() const {
+        if (const auto minStep = QueryState->MinHnswFollowerSnapshotStep) {
+            // Choose one repeatable version for both the target lookup and the search.
+            const ui64 step = (AppData()->TimeProvider->Now() - HnswFollowerSnapshotLag).MilliSeconds();
+            if (step && step >= *minStep) {
+                return TRowVersion(step, Max<ui64>());
+            }
+        }
+        return {};
+    }
+
+    void AcquireMvccSnapshot(TMaybe<TRowVersion> requestedSnapshot = {}) {
         QueryState->AcquireSnapshotSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::SessionAcquireSnapshot,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Acquire snapshot",
@@ -1427,6 +1510,7 @@ public:
 
         auto ev = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
         ev->SessionId = SessionId;
+        ev->RequestedSnapshot = requestedSnapshot;
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
     }
 

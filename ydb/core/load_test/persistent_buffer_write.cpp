@@ -61,7 +61,8 @@ class TPersistentBufferWriterLoadTestActor : public TActorBootstrapped<TPersiste
     TDuration DelayBeforeMeasurements;
     TControlWrapper MaxInFlight;
     ui32 InFlight = 0;
-    TInstant LastRequest;
+    TInstant NextErrorLog = TInstant::Zero();
+    std::optional<ui64> BytesThisInterval;
     ui32 FillRatio = 0;
     double ReadRatio = 0;
     double EraseRatio = 0;
@@ -365,19 +366,11 @@ public:
         ctx.Schedule(TDuration::MilliSeconds(MonitoringUpdateCycleMs), new TEvUpdateMonitoring);
         ResponseTimes.Update();
 
-        const TInstant now = TAppData::TimeProvider->Now();
-        if (now > MeasurementStartTime) {
-            auto begin = TimeSeries.lower_bound(now - TDuration::MilliSeconds(MonitoringUpdateCycleMs));
-            if (begin != TimeSeries.end()) {
-                auto end = std::prev(TimeSeries.lower_bound(now));
-                if (end != begin) {
-                    ui64 speedBps = (end->second.BytesWrittenTotal - begin->second.BytesWrittenTotal) /
-                        TDuration::MilliSeconds(MonitoringUpdateCycleMs).SecondsFloat();
-                    Report->RwSpeedBps.push_back(speedBps);
-                } else {
-                    Report->RwSpeedBps.push_back(0);
-                }
-            }
+        if (BytesThisInterval) {
+            // Include intervals with only refusals as zero throughput.
+            Report->RwSpeedBps.push_back(*BytesThisInterval /
+                TDuration::MilliSeconds(MonitoringUpdateCycleMs).SecondsFloat());
+            BytesThisInterval.reset();
         }
     }
 
@@ -483,11 +476,23 @@ public:
         CheckDie(ctx);
     }
 
+    template<typename TRecord>
+    void LogFailure(const TActorContext& ctx, const char* operation, const TRecord& msg) {
+        const auto now = TAppData::TimeProvider->Now();
+        if (now >= NextErrorLog) {
+            NextErrorLog = now + TDuration::Seconds(1);
+            YDB_LOG_WARN_CTX(ctx, "Persistent buffer load request failed",
+                {"operation", operation},
+                {"status", NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())},
+                {"errorReason", msg.GetErrorReason()});
+        }
+    }
+
     void Handle(NDDisk::TEvWritePersistentBufferResult::TPtr& ev, const TActorContext& ctx) {
         const auto& msg = ev->Get()->Record;
         const bool ok = msg.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
         if (!ok) {
-            Cerr << "WriteError: " << (ui32)msg.GetStatus() << " "<< msg.GetErrorReason() << Endl;
+            LogFailure(ctx, "Write", msg);
         }
         const ui64 requestIdx = ev->Cookie;
         FreeSpace = msg.GetFreeSpace();
@@ -500,7 +505,7 @@ public:
         const auto& msg = ev->Get()->Record;
         const bool ok = msg.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
         if (!ok) {
-            Cerr << "EraseError: " << (ui32)msg.GetStatus() << " "<< msg.GetErrorReason() << Endl;
+            LogFailure(ctx, "Erase", msg);
         }
         if (Finished) {
             return;
@@ -519,7 +524,7 @@ public:
         const auto& msg = ev->Get()->Record;
         const bool ok = msg.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK;
         if (!ok) {
-            Cerr << "ReadError: " << (ui32)msg.GetStatus() << " "<< msg.GetErrorReason() << Endl;
+            LogFailure(ctx, "Read", msg);
         }
         const ui64 requestIdx = ev->Cookie;
         FinishRequest(ctx, requestIdx, ok);
@@ -540,6 +545,8 @@ public:
         }
         const TRequestInfo& request = it->second;
 
+        using TLoad = TEvLoadTestRequest::TPersistentBufferWriteLoad;
+        bool measured = false;
         switch (request.Type) {
         case TRequestInfo::ERASE:
             if (ok) {
@@ -547,20 +554,7 @@ public:
             } else {
                 ++Erase_Error;
             }
-            if (MeasureType == NKikimr::TEvLoadTestRequest::TPersistentBufferWriteLoad::ERASE) {
-                *BytesWritten += request.Size;
-
-                if (now > MeasurementStartTime) {
-                    Report->LatencyUs.Increment((now - request.StartTime).MicroSeconds());
-                }
-
-                TimeSeries.emplace(now, TRequestStat{
-                        static_cast<ui64>(*BytesWritten),
-                        request.Size,
-                        now - request.StartTime
-                    });
-                ResponseTimes.Increment((now - request.StartTime).MicroSeconds());
-            }
+            measured = MeasureType == TLoad::ERASE;
             break;
         case TRequestInfo::WRITE: {
             if (ok) {
@@ -576,20 +570,7 @@ public:
                 }
                 PendingWrites.erase(PendingWrites.begin());
             }
-            if (MeasureType == NKikimr::TEvLoadTestRequest::TPersistentBufferWriteLoad::WRITE) {
-                *BytesWritten += request.Size;
-
-                if (now > MeasurementStartTime) {
-                    Report->LatencyUs.Increment((now - request.StartTime).MicroSeconds());
-                }
-
-                TimeSeries.emplace(now, TRequestStat{
-                        static_cast<ui64>(*BytesWritten),
-                        request.Size,
-                        now - request.StartTime
-                    });
-                ResponseTimes.Increment((now - request.StartTime).MicroSeconds());
-            }
+            measured = MeasureType == TLoad::WRITE;
             break;
         }
         case TRequestInfo::READ:
@@ -598,22 +579,22 @@ public:
             } else {
                 ++Read_Error;
             }
-            if (MeasureType == NKikimr::TEvLoadTestRequest::TPersistentBufferWriteLoad::READ) {
-                *BytesWritten += request.Size;
-
-                if (now > MeasurementStartTime) {
-                    Report->LatencyUs.Increment((now - request.StartTime).MicroSeconds());
-                }
-
-                TimeSeries.emplace(now, TRequestStat{
-                        static_cast<ui64>(*BytesWritten),
-                        request.Size,
-                        now - request.StartTime
-                    });
-                ResponseTimes.Increment((now - request.StartTime).MicroSeconds());
-            }
+            measured = MeasureType == TLoad::READ;
             break;
         }
+        if (measured && now > MeasurementStartTime) {
+            BytesThisInterval = BytesThisInterval.value_or(0) + (ok ? request.Size : 0);
+        }
+        if (ok && measured) {
+            const auto latency = now - request.StartTime;
+            *BytesWritten += request.Size;
+            if (now > MeasurementStartTime) {
+                Report->LatencyUs.Increment(latency.MicroSeconds());
+            }
+            TimeSeries.emplace(now, TRequestStat{static_cast<ui64>(*BytesWritten), request.Size, latency});
+            ResponseTimes.Increment(latency.MicroSeconds());
+        }
+
         // cut time series to 60 seconds
         auto pos = TimeSeries.upper_bound(now - TDuration::Seconds(60));
         TimeSeries.erase(TimeSeries.begin(), pos);

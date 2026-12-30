@@ -5,6 +5,7 @@
 #include <ydb/core/tablet/resource_broker_impl.h>
 
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/statestorage.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tenant_runtime.h>
@@ -493,6 +494,7 @@ public:
         UNIT_TEST(ConcurrentServiceMemoryQuota);
         UNIT_TEST(SnapshotSharingByExchanger);
         UNIT_TEST(NodesMembershipByExchanger);
+        UNIT_TEST(BoardResubscriptionByExchanger);
         UNIT_TEST(DisonnectNodes);
         UNIT_TEST(PoolLimitNotReleasedByUnchargedQuery);
         UNIT_TEST(PoolLimitNotReleasedByUnchargedQueryOnRollback);
@@ -578,6 +580,7 @@ public:
     void SnapshotSharingByExchanger();
     void NodesMembership();
     void NodesMembershipByExchanger();
+    void BoardResubscriptionByExchanger();
     void DisonnectNodes();
     void PoolLimitNotReleasedByUnchargedQuery();
     void PoolLimitNotReleasedByUnchargedQueryOnRollback();
@@ -1926,6 +1929,52 @@ void KqpRm::NodesMembership() {
 
 void KqpRm::NodesMembershipByExchanger() {
     NodesMembership();
+}
+
+void KqpRm::BoardResubscriptionByExchanger() {
+    using TInfo = TEvStateStorage::TEvBoardInfo;
+    using TUpdate = TEvStateStorage::TEvBoardInfoUpdate;
+    TActorId exchanger;
+    TActorId subscriber;
+    TString path;
+    bool recovering = false;
+    bool replaced = false;
+    auto observer = Runtime->AddObserver<TInfo>([&](TInfo::TPtr& ev) {
+        if (ev->Recipient.NodeId() != Runtime->GetNodeId() ||
+            ev->Get()->Status != TInfo::EStatus::Ok ||
+            !ev->Get()->Path.StartsWith(MakeKqpResourceExchangeBoardPath(""))) {
+            return;
+        }
+        if (!recovering) {
+            exchanger = ev->Recipient;
+            subscriber = ev->Sender;
+            path = ev->Get()->Path;
+        } else if (ev->Recipient == exchanger && ev->Sender != subscriber) {
+            // The peer left during the gap and our own publication is not visible yet.
+            ev->Get()->InfoEntries.clear();
+            replaced = true;
+        }
+    });
+
+    StartRms();
+    NKikimr::TActorSystemStub stub;
+    auto rm = GetKqpResourceManager(Runtime->GetNodeId());
+    Runtime->DispatchEvents(TDispatchOptions(), TDuration::Seconds(1));
+    UNIT_ASSERT(exchanger);
+    UNIT_ASSERT_VALUES_EQUAL(rm->GetClusterResources().size(), 2);
+
+    // An empty delta does not replace the membership.
+    Runtime->Send(new IEventHandle(exchanger, subscriber, new TUpdate(TInfo::EStatus::Ok, path)), 0, true);
+    Runtime->DispatchEvents(TDispatchOptions(), TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(rm->GetClusterResources().size(), 2);
+
+    recovering = true;
+    Runtime->Send(new IEventHandle(exchanger, subscriber, new TUpdate(TInfo::EStatus::NotAvailable, path)), 0, true);
+    Runtime->DispatchEvents(TDispatchOptions(), TDuration::Seconds(2));
+    UNIT_ASSERT(replaced);
+    const auto resources = rm->GetClusterResources();
+    UNIT_ASSERT_VALUES_EQUAL(resources.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(resources.front().GetNodeId(), Runtime->GetNodeId());
 }
 
 void KqpRm::DisonnectNodes() {

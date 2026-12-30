@@ -808,9 +808,11 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckBuildProposal(
     TActiveTransaction* activeTx, TTransactionContext& txc, const TSchemaOperation* schemaOp)
 {
     const auto& tx = activeTx->GetSchemeTx();
-    if (tx.HasFinalizeBuildIndex()) {
+    // DEFAULT column builds omit the outcome.
+    if (tx.HasFinalizeBuildIndex() && tx.GetFinalizeBuildIndex().HasOutcome()) {
         const auto& outcome = tx.GetFinalizeBuildIndex().GetOutcome();
-        if (outcome.HasApplyStoredColumn() || (outcome.HasApply() && !outcome.GetApply().HasIndexPathId())) {
+        const bool applyIndex = outcome.HasApply() && outcome.GetApply().HasIndexPathId();
+        if (!applyIndex && !outcome.HasCancel()) {
             return RejectSchemeTx(activeTx, "Invalid index build outcome");
         }
     }

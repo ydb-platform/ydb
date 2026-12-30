@@ -1092,10 +1092,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT(snapshot);
         UNIT_ASSERT_VALUES_EQUAL(snapshot->Name, NamedSnapshot ? "Snapshot0" : "");
 
-        auto finalize = test.MakeSnapshotFinalizeTx(TRowVersion(step, txId), test.BuildId);
-        finalize.MutableFinalizeBuildIndex()->MutableOutcome()->MutableApplyStoredColumn();
-        test.ExpectSchemeChanged(txId + 1, finalize);
-        finalize.MutableFinalizeBuildIndex()->ClearOutcome();
+        const auto finalize = test.MakeSnapshotFinalizeTx(TRowVersion(step, txId), test.BuildId);
         test.ExecuteSchemeTx(txId + 1, finalize);
         UNIT_ASSERT(!test.FirstShard().GetSnapshotManager().FindAvailable(key));
         const auto table = test.Table();
@@ -1272,9 +1269,9 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         const auto snapshotBuildId = test.BuildId + 2;
         auto tx = test.MakeSnapshotFinalizeTx(snapshot, snapshotBuildId);
         auto& finalize = *tx.MutableFinalizeBuildIndex();
-        finalize.MutableOutcome()->MutableApplyStoredColumn();
+        auto& outcome = *finalize.MutableOutcome();
         test.ExpectSchemeChanged(txId, tx);
-        finalize.MutableOutcome()->MutableApply();
+        outcome.MutableApply();
         test.ExpectSchemeChanged(txId, tx);
         finalize.ClearOutcome();
         test.PrepareSchemeTx(txId, tx);

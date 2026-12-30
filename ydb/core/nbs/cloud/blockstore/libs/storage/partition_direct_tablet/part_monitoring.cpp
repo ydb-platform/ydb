@@ -5,6 +5,9 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/fast_path_service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_render.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_util.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/session/partition_session.h>
+
+#include <ydb/core/nbs/cloud/storage/core/protos/media.pb.h>
 
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/core/mon.h>
@@ -39,6 +42,17 @@ struct TChaosAction
     std::optional<ui32> DbgIndex;
     EChaosMode Mode = EChaosMode::Enabled;
 };
+
+// Enum name of a stored media kind. Unknown values print as the number.
+TString StorageMediaKindName(ui32 kind)
+{
+    TString name = NProto::EStorageMediaKind_Name(
+        static_cast<NProto::EStorageMediaKind>(kind));
+    if (name.empty()) {
+        return ToString(kind);
+    }
+    return name;
+}
 
 std::optional<EChaosMode> ParseChaosMode(TStringBuf action)
 {
@@ -252,11 +266,11 @@ TTabletInfo TPartitionActor::MakeMonTabletInfo() const
     const ui32 blockSize = VolumeConfig.GetBlockSize();
     const auto touchedDDiskCounts =
         GetTouchedDDiskCounts(TouchedVChunks, VChunkConfigs);
-    return {
+    TTabletInfo info{
         .TabletId = TabletID(),
         .Generation = Executor()->Generation(),
         .BlockSize = blockSize,
-        .BlockCount = VolumeConfig.GetPartitions(0).GetBlockCount(),
+        .BlockCount = 0,
         .VChunkSize = StorageConfig->GetVChunkSize(),
         .VolumeDirectBlockGroupCount = DefaultVolumeDirectBlockGroupCount,
         .TouchedVChunkCount = TouchedVChunks.GetCount(),
@@ -264,7 +278,26 @@ TTabletInfo TPartitionActor::MakeMonTabletInfo() const
         .TouchedDisabledDDiskCount = touchedDDiskCounts.Disabled,
         .DiskId = VolumeConfig.GetDiskId(),
         .State = FastPathService ? "WORK" : "INIT",
+        .MountedClientId = Session ? Session->GetClientId() : TString(),
+        .StartTime = StartTime(),
     };
+    if (VolumeConfig.PartitionsSize() == 0) {
+        return info;
+    }
+
+    info.BlockCount = VolumeConfig.GetPartitions(0).GetBlockCount();
+    info.FolderId = VolumeConfig.GetFolderId();
+    info.CloudId = VolumeConfig.GetCloudId();
+    info.ProjectId = VolumeConfig.GetProjectId();
+    info.StorageMediaKind =
+        StorageMediaKindName(VolumeConfig.GetStorageMediaKind());
+    info.TabletVersion = VolumeConfig.GetTabletVersion();
+    info.StoragePoolName = VolumeConfig.GetStoragePoolName();
+    if (VolumeConfig.GetCreationTs() != 0) {
+        info.CreationTime =
+            TInstant::MicroSeconds(VolumeConfig.GetCreationTs());
+    }
+    return info;
 }
 
 void TPartitionActor::HandleRenderMonPage(

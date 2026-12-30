@@ -420,6 +420,13 @@ private:
         const TString& message);
 
     // Mon-page related methods.
+
+    // Snapshot of tablet identity for the App page.
+    // Threads: tablet actor.
+    // If VolumeConfig.PartitionsSize() == 0, BlockCount is 0 and owner
+    // fields stay empty. Does not call GetPartitions(0) in that case.
+    // MountedClientId is Session->GetClientId() when Session is set,
+    // otherwise empty. Restarts on the page equal Generation.
     [[nodiscard]] TTabletInfo MakeMonTabletInfo() const;
 
     [[nodiscard]] TString GetSocketPath() const;

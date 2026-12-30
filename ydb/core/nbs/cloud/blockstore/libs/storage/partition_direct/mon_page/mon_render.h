@@ -8,6 +8,8 @@
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
+// Renders one App page. When RuntimeError is set, writes the banner and, on
+// the Overview page only, still renders Overview after it.
 TString RenderMonPage(
     const TMonPageData& data,
     const TVChunkConfigs& vChunkConfigs,

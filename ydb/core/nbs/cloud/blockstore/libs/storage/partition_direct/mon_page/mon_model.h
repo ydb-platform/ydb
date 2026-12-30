@@ -13,6 +13,7 @@
 
 #include <ydb/core/mind/bscontroller/types.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -79,6 +80,19 @@ struct TTabletInfo
     size_t TouchedDisabledDDiskCount = 0;
     TString DiskId;
     TString State;   // "INIT" / "WORK"
+    TString FolderId;
+    TString CloudId;
+    TString ProjectId;
+    // Enum name of VolumeConfig.StorageMediaKind. Empty before load.
+    TString StorageMediaKind;
+    ui32 TabletVersion = 0;
+    TString StoragePoolName;
+    // VolumeConfig.CreationTs as microseconds. Zero: unknown.
+    TInstant CreationTime;
+    // Frontend MountVolume ClientId. Empty: none.
+    TString MountedClientId;
+    // Tablet StartTime(). Zero: unknown.
+    TInstant StartTime;
 };
 
 struct TArenaMemoryUsage

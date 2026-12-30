@@ -1,5 +1,9 @@
 UNITTEST()
 
+IF (SANITIZER_TYPE == "address")
+    SIZE(MEDIUM)
+ENDIF()
+
 SRCS(
     diagnostics_ut.cpp
     state_file_ut.cpp

@@ -9,7 +9,14 @@ ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
+
 FORK_SUBTESTS()
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(16)
+ENDIF()
 
 PEERDIR(
     contrib/libs/opentelemetry-cpp

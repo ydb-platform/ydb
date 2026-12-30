@@ -2,8 +2,15 @@ UNITTEST_FOR(ydb/core/kqp/executer_actor)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:4)
+ENDIF()
 FORK_SUBTESTS()
-SPLIT_FACTOR(8)
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(26)
+ELSE()
+    SPLIT_FACTOR(8)
+ENDIF()
 
 SRCS(
     kqp_compute_actor_creation_ut.cpp

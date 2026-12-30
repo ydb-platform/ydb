@@ -6,6 +6,9 @@ SPLIT_FACTOR(20)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 SRCS(
     defaults.h

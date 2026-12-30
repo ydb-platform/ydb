@@ -282,11 +282,8 @@ jobs:
         id: set-vars
         run: |
           TEST_THREADS="${{ inputs.test_threads }}"
-          if [[ "${{ inputs.build_preset }}" == "relwithdebinfo" ]]; then
+          if [[ "${{ inputs.build_preset }}" == "relwithdebinfo" || "${{ inputs.build_preset }}" == "release-asan" ]]; then
             echo "threads_count=$TEST_THREADS" >> $GITHUB_ENV
-            echo "timeout=1200" >> $GITHUB_ENV
-          elif [[ "${{ inputs.build_preset }}" == "release-asan" ]]; then
-            echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.38; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           elif [[ "${{ inputs.build_preset }}" == "release-msan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV

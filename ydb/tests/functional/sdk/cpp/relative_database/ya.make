@@ -13,6 +13,9 @@ USE_RECIPE(
 )
 
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 IF (SANITIZER_TYPE == "thread")
     TIMEOUT(1200)

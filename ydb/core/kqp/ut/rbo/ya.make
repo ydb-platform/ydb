@@ -5,6 +5,9 @@ SPLIT_FACTOR(16)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 SRCS(
     kqp_rbo_cbo_filters_ut.cpp

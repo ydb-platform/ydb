@@ -1,6 +1,9 @@
 UNITTEST_FOR(ydb/core/health_check)
 
 FORK_SUBTESTS()
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(28)
+ENDIF()
 
 SIZE(MEDIUM)
 

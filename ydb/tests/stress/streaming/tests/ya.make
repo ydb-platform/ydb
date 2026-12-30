@@ -31,6 +31,11 @@ REQUIREMENTS(
 
 SIZE(MEDIUM)
 
+IF (SANITIZER_TYPE)
+    FORK_SUBTESTS()
+    SPLIT_FACTOR(12)
+ENDIF()
+
 DEPENDS(
     ydb/apps/ydb
     ydb/tests/stress/streaming

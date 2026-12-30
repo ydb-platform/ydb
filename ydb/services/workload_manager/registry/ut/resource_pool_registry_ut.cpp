@@ -77,6 +77,85 @@ private:
     Tests::TServer::TPtr Server;
 };
 
+class TTenantRegistry {
+public:
+    explicit TTenantRegistry(bool serverless)
+        : Ydb(TYdbSetupSettings().CreateSampleTenants(true).CreateSamplePool(false).EnableResourcePoolsOnServerless(true).Create())
+        , Runtime(*Ydb->GetRuntime())
+        , Database(serverless ? Ydb->GetSettings().GetServerlessTenantName() : Ydb->GetSettings().GetDedicatedTenantName())
+        , DatabaseId(Ydb->FetchDatabase(Database)->Get()->DatabaseId)
+        , NodeIndex(serverless ? Ydb->GetServerlessTenantInfo().NodeIdx : Ydb->GetDedicatedTenantInfo().NodeIdx)
+        , Registry(Runtime.Register(CreateResourcePoolRegistryActor()))
+        , Edge(Runtime.AllocateEdgeActor())
+        , Scheduler(NKqp::MakeKqpSchedulerServiceId(Runtime.GetNodeId(0)))
+        , Original(Runtime.GetLocalServiceId(Scheduler))
+    {
+        UNIT_ASSERT(Original);
+        Runtime.RegisterService(Scheduler, Runtime.Register(new TSchedulerProbe(Original, Edge, Registry)));
+    }
+
+    ~TTenantRegistry() {
+        Runtime.RegisterService(Scheduler, Original);
+        Runtime.Send(Registry, Edge, new TEvents::TEvPoison);
+    }
+
+    void Track() {
+        Runtime.Send(Registry, Edge, new TEvTrackDatabase(DatabaseId));
+    }
+
+    void CreatePool(const TString& name, int limit) {
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = limit;
+        Ydb->CreateResourcePool(DatabaseId, name, settings);
+    }
+
+    void Ddl(const TString& sql) {
+        const auto result = Ydb->ExecuteQuery(sql, TQueryRunnerSettings().PoolId("").Database(Database).NodeIndex(NodeIndex));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
+    }
+
+    void ExpectStatus(const TString& name, EPoolStatus expected) {
+        IYdbSetup::WaitFor(FUTURE_WAIT_TIMEOUT, "pool existence", [&](TString& error) {
+            Runtime.Send(Registry, Edge, new TEvCheckPoolExists(DatabaseId, name, TMonotonic::Now() + FUTURE_WAIT_TIMEOUT));
+            auto reply = Runtime.GrabEdgeEvent<TEvCheckPoolExistsResponse>(Edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT(reply->Get()->Status != EPoolStatus::Unavailable);
+            error = TStringBuilder() << "Unexpected status for " << name << ": " << static_cast<int>(reply->Get()->Status);
+            return reply->Get()->Status == expected;
+        });
+    }
+
+    void ExpectMissingDirectory() {
+        auto result = NKqp::Navigate(Runtime, Edge, Database + "/.metadata/workload_manager/pools", NSchemeCache::TSchemeCacheNavigate::OpPath);
+        UNIT_ASSERT(result && result->ResultSet.size() == 1);
+        UNIT_ASSERT(result->ResultSet.front().Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown);
+    }
+
+    void ExpectRegistrations(THashMap<TString, double> expected) {
+        while (!expected.empty()) {
+            auto added = Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(Edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(added);
+            const auto& msg = *added->Get();
+            UNIT_ASSERT_VALUES_EQUAL(msg.DatabaseId, DatabaseId);
+            const auto* limit = expected.FindPtr(msg.PoolId);
+            UNIT_ASSERT_C(limit, "Unexpected registration for " << msg.PoolId);
+            UNIT_ASSERT_VALUES_EQUAL(msg.Params.TotalCpuLimitPercentPerNode, *limit);
+            expected.erase(msg.PoolId);
+        }
+    }
+
+private:
+    TIntrusivePtr<IYdbSetup> Ydb;
+    TTestActorRuntime& Runtime;
+    const TString Database;
+    const TString DatabaseId;
+    const ui32 NodeIndex;
+    const TActorId Registry;
+    const TActorId Edge;
+    const TActorId Scheduler;
+    const TActorId Original;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
@@ -171,6 +250,43 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
             expectReadLimit(std::nullopt);
         }
         runtime.RegisterService(scheduler, original);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldReportPoolExistence, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.ExpectStatus("test_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("test_pool", 20);
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+        tenant.Ddl("ALTER RESOURCE POOL test_pool SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=25);");
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+        tenant.Ddl("DROP RESOURCE POOL test_pool;");
+        tenant.ExpectStatus("test_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("test_pool", 30);
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRegisterPoolWhenDirectoryAppears, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.ExpectMissingDirectory();
+        tenant.Track();
+        tenant.ExpectStatus("first_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("first_pool", 20);
+        tenant.ExpectRegistrations({ { "first_pool", 20 } });
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRegisterPoolsOnceOnRepeatedRequests, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.CreatePool("first_pool", 20);
+        tenant.CreatePool("second_pool", 30);
+        tenant.Track();
+        tenant.Track();
+
+        tenant.ExpectRegistrations({ { "first_pool", 20 }, { "second_pool", 30 } });
+
+        // A later CREATE marks the end of the initial registrations without a timed sleep.
+        tenant.Track();
+        tenant.CreatePool("last_pool", 40);
+        tenant.ExpectRegistrations({ { "last_pool", 40 } });
     }
 
     Y_UNIT_TEST(ShouldObserveFirstCreateAfterMissingDirectory) {

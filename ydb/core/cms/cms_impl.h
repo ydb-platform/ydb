@@ -385,6 +385,16 @@ private:
         const TActionOptions &options,
         const TSet<TVDiskID> &vdisks,
         TErrorInfo &error) const;
+    // Check that this VDisk, its node, and its PDisk are unlocked, then
+    // check every ordinary BlobStorage group of the VDisk. A DDisk group
+    // is skipped: no parity DISALLOW, no erasure counter, no availability
+    // check. The VDisk is still locked by the caller after this returns
+    // true.
+    // Threads: CMS tablet.
+    // Errors: DISALLOW "no parity parts" for ordinary erasure=none,
+    // unless MODE_FORCE_RESTART; DISALLOW_TEMP "too many unavailable
+    // vdisks" for ordinary groups; ERROR unknown erasure;
+    // WRONG_REQUEST unknown availability mode.
     bool TryToLockVDisk(const TActionOptions &options,
         const TVDiskInfo &vdisk,
         TDuration duration,

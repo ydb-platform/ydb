@@ -1204,6 +1204,11 @@ bool TCms::TryToLockVDisk(const TActionOptions& opts,
 
     for (auto groupId : vdisk.BSGroups) {
         const auto &group = ClusterInfo->BSGroup(groupId);
+        // Temporary until NBS-7363. DDisk VDisks stay DOWN in CMS, so the
+        // whole group check must be skipped, not only the parity line.
+        if (group.DDisk) {
+            continue;
+        }
         TInstant defaultDeadline = TActivationContext::Now() + State->Config.DefaultRetryTime;
 
         if (!TBlobStorageGroupType::ErasureNames.contains(group.Erasure.GetErasure())) {

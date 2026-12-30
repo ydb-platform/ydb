@@ -370,11 +370,11 @@ function escapeHtml(text) {
 }
 
 function shell(title, header = '<!doctype html>\n<!-- optimizer-trace-report -->\n') {
-    const { decoder, wasm, css, license, viewer } = require('./viewer-assets');
+    const { decoder, wasm, css, license, viewer, favicon } = require('./viewer-assets');
     const escaped = escapeHtml(string(title, 'report title'));
     return `${header}<html lang="en"><head>
 <meta charset="utf-8">
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,${favicon}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escaped}</title>
 <style>${css}</style>

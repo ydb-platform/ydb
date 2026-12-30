@@ -604,14 +604,17 @@ std::uint64_t nextWriterOwner() {
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-std::string base64UrlEncode(std::string_view data) {
-    static constexpr char alphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    if (data.size() > (std::numeric_limits<std::size_t>::max() - 2) / 4 * 3) {
+enum class Base64Format { Standard, UrlUnpadded };
+
+std::string base64Encode(std::string_view data, Base64Format format) {
+    const char* alphabet = format == Base64Format::Standard
+        ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if (data.size() > std::numeric_limits<std::size_t>::max() / 4 * 3) {
         return {};
     }
     std::string output;
-    output.reserve((data.size() * 4 + 2) / 3);
+    output.reserve((data.size() + 2) / 3 * 4);
     std::size_t i = 0;
     while (i + 3 <= data.size()) {
         const std::uint32_t value =
@@ -636,6 +639,9 @@ std::string base64UrlEncode(std::string_view data) {
         output.push_back(alphabet[(value >> 18) & 0x3f]);
         output.push_back(alphabet[(value >> 12) & 0x3f]);
         output.push_back(alphabet[(value >> 6) & 0x3f]);
+    }
+    if (format == Base64Format::Standard && i < data.size()) {
+        output.append(3 - (data.size() - i), '=');
     }
     return output;
 }
@@ -717,14 +723,16 @@ Result emitShell(const Output& file, const Limits& limits) {
     if (!decoderSource.string(optimizer_trace_assets::brotliDecoderJs(), "Brotli decoder source")) {
         return sinkResult(decoderSource);
     }
-    const std::string wasm = base64UrlEncode(optimizer_trace_assets::brotliDecoderWasm());
+    const std::string wasm = base64Encode(optimizer_trace_assets::brotliDecoderWasm(), Base64Format::UrlUnpadded);
     JsonSink wasmLiteral(assetLimits, std::numeric_limits<std::size_t>::max());
     if (!wasmLiteral.string(wasm, "Brotli decoder Wasm")) return sinkResult(wasmLiteral);
 
     const std::string_view prefix =
         "<html lang=\"en\"><head>\n"
         "<meta charset=\"utf-8\">\n"
-        "<link rel=\"icon\" href=\"data:,\">\n"
+        "<link rel=\"icon\" type=\"image/svg+xml\" sizes=\"any\" href=\"data:image/svg+xml;base64,";
+    const std::string_view afterIcon =
+        "\">\n"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
         "<title>RBO Trace</title>\n<style>\n";
     const std::string_view decoderPrefix =
@@ -747,6 +755,8 @@ Result emitShell(const Output& file, const Limits& limits) {
 
     if (!writeAll(file, "<!doctype html>\n") ||
         !writeAll(file, prefix) ||
+        !writeAll(file, base64Encode(optimizer_trace_assets::faviconSvg(), Base64Format::Standard)) ||
+        !writeAll(file, afterIcon) ||
         !writeAll(file, optimizer_trace_assets::css()) ||
         !writeAll(file, decoderPrefix) ||
         !writeAll(file, optimizer_trace_assets::brotliDecoderJs()) ||
@@ -1817,7 +1827,7 @@ Result emitEnvelope(JsonSink& block, const std::string& payload, unsigned qualit
     std::string compressed;
     Result result = brotliCompress(payload, compressed, quality);
     if (!result) return result;
-    const auto encoded = base64UrlEncode(compressed);
+    const auto encoded = base64Encode(compressed, Base64Format::UrlUnpadded);
     if (!compressed.empty() && encoded.empty()) return Result::failure("Compressed payload is too large to encode");
     if (!block.raw("{\"compression\":\"brotli\",\"encoding\":\"base64url\",\"rawBytes\":") ||
         !block.integer(payload.size()) || !block.raw(",\"body\":\"") ||

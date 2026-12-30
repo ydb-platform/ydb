@@ -76,7 +76,8 @@ function viewerAssets() {
         throw Error('Unsafe markup in embedded viewer');
     }
     const start = viewer.indexOf(fonts[0][1]);
-    return { viewer, css, decoder, license, wasm: read(brotli + 'brotli_dec_wasm_bg.wasm', 'base64url'),
+    return { viewer, css, decoder, license, favicon: read('favicon.svg', 'base64'),
+        wasm: read(brotli + 'brotli_dec_wasm_bg.wasm', 'base64url'),
         sansRange: [start, start + fonts[0][1].length] };
 }
 

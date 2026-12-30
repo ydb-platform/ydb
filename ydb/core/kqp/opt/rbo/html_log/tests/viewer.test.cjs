@@ -82,6 +82,8 @@ test('the CLI writes the local viewer and reads the comparison back offline', t 
     cli('emit', spec, '-o', report);
     const html = fs.readFileSync(report, 'utf8');
     const assets = viewerAssets();
+    const icon = fs.readFileSync(path.join(root, 'js/favicon.svg'), 'base64');
+    assert.ok(html.includes('href="data:image/svg+xml;base64,' + icon + '"'), 'missing embedded favicon');
     for (const asset of ['viewer', 'css', 'decoder', 'wasm']) {
         assert.ok(html.includes(assets[asset]), 'missing ' + asset);
     }

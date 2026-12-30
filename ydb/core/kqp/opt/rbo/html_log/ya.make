@@ -137,6 +137,7 @@ RUN_PYTHON3(
 
 RESOURCE(
     ${BINDIR}/optimizer_trace.js /ydb/core/kqp/opt/rbo/optimizer_trace.js
+    js/favicon.svg /ydb/core/kqp/opt/rbo/favicon.svg
     js/trace_view.css /ydb/core/kqp/opt/rbo/optimizer_trace.css
     js/vendor/brotli_dec_wasm/brotli_decoder.js /ydb/core/kqp/opt/rbo/brotli_decoder.js
     js/vendor/brotli_dec_wasm/brotli_dec_wasm_bg.wasm /ydb/core/kqp/opt/rbo/brotli_dec_wasm_bg.wasm

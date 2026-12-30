@@ -39,6 +39,7 @@ Y_UNIT_TEST_SUITE(RboTraceOutput) {
             UNIT_ASSERT_UNEQUAL(previous, output.output());
             previous = output.output();
             const auto html = TFileInput(TString(previous)).ReadAll();
+            UNIT_ASSERT(html.Contains("href=\"data:image/svg+xml;base64,"));
             UNIT_ASSERT(html.Contains("<template class=\"rbo-query\">"));
             UNIT_ASSERT(html.Contains(title));
             UNIT_ASSERT(html.Contains("\"type\":\"complete\""));

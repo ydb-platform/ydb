@@ -9,6 +9,7 @@
 // prevents every includer from parsing a multi-megabyte asset definition.
 namespace optimizer_trace_assets {
 
+std::string_view faviconSvg() noexcept;
 std::span<const std::string_view> css() noexcept;
 std::span<const std::string_view> runtimeJs() noexcept;
 std::string_view brotliDecoderJs() noexcept;

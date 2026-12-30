@@ -48,6 +48,47 @@ namespace NMonitoring {
         }
 
     protected:
+        class TRateStartTime {
+        public:
+            bool IsLazy() const noexcept {
+                return State_.load(std::memory_order_relaxed) != Inherit;
+            }
+
+            bool IsIdle() const noexcept {
+                return State_.load(std::memory_order_acquire) == Idle;
+            }
+
+            TMaybe<ui32> Get() const noexcept {
+                const i64 state = State_.load(std::memory_order_acquire);
+                if (state < 0) {
+                    return Nothing();
+                }
+                return static_cast<ui32>(state);
+            }
+
+            void Start(TMaybe<ui32> start) {
+                if (State_.load(std::memory_order_relaxed) == Idle) {
+                    i64 expected = Idle;
+                    const ui32 seconds = start ? *start : static_cast<ui32>(TInstant::Now().Seconds());
+                    State_.compare_exchange_strong(expected, seconds, std::memory_order_acq_rel, std::memory_order_relaxed);
+                }
+            }
+
+            void SetIdle() {
+                State_.store(Idle, std::memory_order_release);
+            }
+
+            void SetUnknown() {
+                State_.store(0, std::memory_order_release);
+            }
+
+        private:
+            static constexpr i64 Inherit = -2; // Eager rates use the stream's start.
+            static constexpr i64 Idle = -1;
+            // Nonnegative values are per-rate starts in seconds. Zero means unknown.
+            std::atomic<i64> State_{Inherit};
+        };
+
         EVisibility Visibility_{EVisibility::Unspecified};
         bool MemOnly_ = false;
     };
@@ -91,6 +132,12 @@ namespace NMonitoring {
             IHistogramSnapshotPtr snapshot, bool derivative, bool /* memOnly */) {
             OnHistogram(name, value, std::move(snapshot), derivative);
         }
+
+        // OnHistogramSnapshot retains memOnly. OnHistogram alone receives only the buckets and derivative flag.
+        virtual void OnHistogramRate(const TString& name, const TString& value,
+            IHistogramSnapshotPtr snapshot, bool memOnly, ui32 /* startTimeSeconds */) {
+            OnHistogramSnapshot(name, value, std::move(snapshot), true, memOnly);
+        }
     };
 
 #ifdef _MSC_VER
@@ -110,7 +157,7 @@ namespace NMonitoring {
         TCounterForPtr(TLazyRateTag, EVisibility vis, bool memOnly)
             : TCounterForPtr(true, vis, memOnly)
         {
-            StartTimeState_.store(Idle, std::memory_order_relaxed);
+            StartTime_.SetIdle();
         }
 
         TCounterForPtr(const TCounterForPtr&) = delete;
@@ -128,24 +175,13 @@ namespace NMonitoring {
             return Visibility_;
         }
 
-        bool IsLazy() const noexcept {
-            return StartTimeState_.load(std::memory_order_relaxed) != Inherit;
-        }
-
-        bool IsIdleLazy() const noexcept {
-            return StartTimeState_.load(std::memory_order_acquire) == Idle;
-        }
-
-        TMaybe<ui32> StartTimeSeconds() const noexcept {
-            const i64 state = StartTimeState_.load(std::memory_order_acquire);
-            if (state < 0) {
-                return Nothing();
-            }
-            return static_cast<ui32>(state);
-        }
+        bool IsLazy() const noexcept { return StartTime_.IsLazy(); }
+        bool IsIdleLazy() const noexcept { return StartTime_.IsIdle(); }
+        TMaybe<ui32> StartTimeSeconds() const noexcept { return StartTime_.Get(); }
 
         TValueBase Add(TValueBase delta) { return AddWithStart(delta, Nothing()); }
         TValueBase Add(TValueBase delta, ui32 start) { return AddWithStart(delta, start); }
+        TValueBase AddRate(ui64 delta, ui32 start) { return AddWithStart(delta, start); }
         TValueBase Inc() { return Add(1); }
         void operator++() { Inc(); }
         void operator++(int) { Inc(); }
@@ -154,7 +190,7 @@ namespace NMonitoring {
         void Set(TValueBase total) {
             TDeprecatedCounter::Set(total);
             if (IsLazy()) {
-                StartTimeState_.store(0, std::memory_order_release);
+                StartTime_.SetUnknown();
             }
         }
         TValueBase operator=(TValueBase total) {
@@ -166,7 +202,7 @@ namespace NMonitoring {
         void Reset() {
             TDeprecatedCounter::Set(0);
             if (IsLazy()) {
-                StartTimeState_.store(Idle, std::memory_order_release);
+                StartTime_.SetIdle();
             }
         }
 
@@ -176,19 +212,15 @@ namespace NMonitoring {
         using TDeprecatedCounter::operator!;
 
     private:
-        TValueBase AddWithStart(TValueBase delta, TMaybe<ui32> start) {
-            if (delta > 0 && StartTimeState_.load(std::memory_order_relaxed) == Idle) {
-                i64 expected = Idle;
-                const ui32 seconds = start ? *start : static_cast<ui32>(TInstant::Now().Seconds());
-                StartTimeState_.compare_exchange_strong(expected, seconds, std::memory_order_acq_rel, std::memory_order_relaxed);
+        template <typename T>
+        TValueBase AddWithStart(T delta, TMaybe<ui32> start) {
+            if (delta > 0) {
+                StartTime_.Start(start);
             }
-            return TDeprecatedCounter::Add(delta);
+            return TDeprecatedCounter::Add(static_cast<TValueBase>(delta));
         }
 
-        static constexpr i64 Inherit = -2; // Eager counter uses the stream's start.
-        static constexpr i64 Idle = -1;
-        // Nonnegative values are per-counter starts in seconds. Zero means unknown.
-        std::atomic<i64> StartTimeState_{Inherit};
+        TRateStartTime StartTime_;
     };
 
     struct TExpiringCounter: public TCounterForPtr {
@@ -209,33 +241,60 @@ namespace NMonitoring {
             MemOnly_ = memOnly;
         }
 
+        struct TLazyRateTag {};
+        THistogramCounter(TLazyRateTag, IHistogramCollectorPtr collector, EVisibility vis, bool memOnly)
+            : THistogramCounter(std::move(collector), true, vis, memOnly)
+        {
+            StartTime_.SetIdle();
+        }
+
+        bool IsLazy() const noexcept { return StartTime_.IsLazy(); }
+        bool IsIdleLazy() const noexcept { return StartTime_.IsIdle(); }
+        TMaybe<ui32> StartTimeSeconds() const noexcept { return StartTime_.Get(); }
+
         void Collect(double value) {
-            Collector_->Collect(value);
+            Collect(value, 1);
         }
 
         void Collect(i64 value, ui64 count) {
-            Collector_->Collect(value, count);
+            Collect(static_cast<double>(value), count);
         }
 
         void Collect(double value, ui64 count) {
+            Collect(value, count, Nothing());
+        }
+
+        void Collect(double value, ui64 count, TMaybe<ui32> start) {
             Collector_->Collect(value, count);
+            if (count) {
+                StartTime_.Start(start);
+            }
         }
 
         void Collect(const IHistogramSnapshot& snapshot) {
-            Collector_->Collect(snapshot);
+            for (ui32 i = 0; i < snapshot.Count(); ++i) {
+                Collect(snapshot.UpperBound(i), snapshot.Value(i));
+            }
         }
 
         void Accept(
             const TString& labelName, const TString& labelValue,
             ICountableConsumer& consumer) const override
         {
-            if (IsVisible(Visibility(), consumer.Visibility())) {
-                consumer.OnHistogramSnapshot(labelName, labelValue, Snapshot(), ForDerivative(), IsMemOnly());
+            if (!IsIdleLazy() && IsVisible(Visibility(), consumer.Visibility())) {
+                if (const auto start = StartTimeSeconds()) {
+                    consumer.OnHistogramRate(labelName, labelValue, Snapshot(), IsMemOnly(), *start);
+                } else {
+                    consumer.OnHistogramSnapshot(labelName, labelValue, Snapshot(), ForDerivative(), IsMemOnly());
+                }
             }
         }
 
         void Reset() {
             Collector_->Reset();
+            if (IsLazy()) {
+                StartTime_.SetIdle();
+            }
         }
 
         IHistogramSnapshotPtr Snapshot() const {
@@ -248,6 +307,7 @@ namespace NMonitoring {
 
     private:
         IHistogramCollectorPtr Collector_;
+        TRateStartTime StartTime_;
         bool Derivative_;
     };
 
@@ -370,10 +430,21 @@ namespace NMonitoring {
             bool memOnly = false);
 
         // Lookup returns the registered handle even while scrapes omit it. Use positive increments for events
-        // and Set/Restore for absolute totals. Raw/base writes bypass start tracking. Serialize Reset or
-        // Restore with writers when a lifetime boundary matters; a scrape reads start and total separately.
+        // or AddRate for unsigned deltas, and Set/Restore for absolute totals. Raw/base writes bypass
+        // start tracking. Serialize Reset or Restore with writers when a lifetime boundary matters.
+        // A scrape reads start and total separately.
         TCounterPtr GetLazyRate(const TString& sensor, EVisibility visibility = EVisibility::Public, bool memOnly = false);
         TCounterPtr GetNamedLazyRate(const TString& name, const TString& value, EVisibility visibility = EVisibility::Public, bool memOnly = false);
+
+        // Supply an empty collector. A lazy rate stays registered but hidden until the first
+        // positive bucket count collected through the handle.
+        // Collect(value, count, start) supplies the start in seconds (0 for unknown). Reset hides it again.
+        // Serialize Reset and group ResetCounters with Collect when the lifetime boundary matters.
+        // An overlapping reset can hide a collected count until the next positive write.
+        THistogramPtr GetLazyHistogramRate(const TString& sensor, IHistogramCollectorPtr collector,
+            EVisibility visibility = EVisibility::Public, bool memOnly = false);
+        THistogramPtr GetNamedLazyHistogramRate(const TString& name, const TString& value, IHistogramCollectorPtr collector,
+            EVisibility visibility = EVisibility::Public, bool memOnly = false);
 
         THistogramPtr GetHistogram(
             const TString& value,

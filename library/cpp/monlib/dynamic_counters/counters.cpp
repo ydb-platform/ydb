@@ -45,6 +45,12 @@ namespace {
         return VerifyDynamicCast<THistogramCounter*>(ptr.Get());
     }
 
+    THistogramPtr AsRegisteredHistogram(const TIntrusivePtr<TCountableBase>& ptr, const TString& label, bool lazy = false) {
+        auto histogram = AsHistogramRef(ptr);
+        Y_ENSURE(histogram->IsLazy() == lazy, "label '" << label << "' has incompatible lazy histogram rate registration");
+        return histogram;
+    }
+
     bool IsExpiringCounter(const TIntrusivePtr<TCountableBase>& ptr) {
         return AsExpiringCounter(ptr) != nullptr || AsExpiringHistogramCounter(ptr) != nullptr;
     }
@@ -88,12 +94,21 @@ TDynamicCounters::TCounterPtr TDynamicCounters::GetNamedLazyRate(const TString& 
     return AsRegisteredCounter(GetNamedCounterImpl<false, TCounterForPtr>(name, value, TCounterForPtr::TLazyRateTag{}, vis, memOnly), value, true);
 }
 
+THistogramPtr TDynamicCounters::GetLazyHistogramRate(const TString& sensor, IHistogramCollectorPtr collector, EVisibility vis, bool memOnly) {
+    return GetNamedLazyHistogramRate("sensor", sensor, std::move(collector), vis, memOnly);
+}
+
+THistogramPtr TDynamicCounters::GetNamedLazyHistogramRate(const TString& name, const TString& value, IHistogramCollectorPtr collector, EVisibility vis, bool memOnly) {
+    return AsRegisteredHistogram(GetNamedCounterImpl<false, THistogramCounter>(
+        name, value, THistogramCounter::TLazyRateTag{}, std::move(collector), vis, memOnly), value, true);
+}
+
 THistogramPtr TDynamicCounters::GetHistogram(const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
     return GetNamedHistogram("sensor", value, std::move(collector), derivative, vis, memOnly);
 }
 
 THistogramPtr TDynamicCounters::GetNamedHistogram(const TString& name, const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
-    return AsHistogramRef(GetNamedCounterImpl<false, THistogramCounter>(name, value, std::move(collector), derivative, vis, memOnly));
+    return AsRegisteredHistogram(GetNamedCounterImpl<false, THistogramCounter>(name, value, std::move(collector), derivative, vis, memOnly), value);
 }
 
 THistogramPtr TDynamicCounters::GetExpiringHistogram(const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
@@ -101,7 +116,7 @@ THistogramPtr TDynamicCounters::GetExpiringHistogram(const TString& value, IHist
 }
 
 THistogramPtr TDynamicCounters::GetExpiringNamedHistogram(const TString& name, const TString& value, IHistogramCollectorPtr collector, bool derivative, EVisibility vis, bool memOnly) {
-    return AsHistogramRef(GetNamedCounterImpl<true, TExpiringHistogramCounter>(name, value, std::move(collector), derivative, vis, memOnly));
+    return AsRegisteredHistogram(GetNamedCounterImpl<true, TExpiringHistogramCounter>(name, value, std::move(collector), derivative, vis, memOnly), value);
 }
 
 TDynamicCounters::TCounterPtr TDynamicCounters::FindCounter(const TString& value) const {
@@ -228,6 +243,9 @@ void TDynamicCounters::ResetCounters(bool derivOnly) {
             if (!derivOnly || counter->ForDerivative()) {
                 counter->Reset();
             }
+        } else if (auto histogram = AsHistogram(value); histogram && histogram->IsLazy()) {
+            // Group resets historically leave eager histograms untouched.
+            histogram->Reset();
         } else if (auto subgroup = AsDynamicCounters(value)) {
             subgroup->ResetCounters(derivOnly);
         }
@@ -280,6 +298,9 @@ void TDynamicCounters::OutputPlainText(IOutputStream& os, const TString& indent)
                << outputVisibilityMarker(counter->Visibility())
                << '\n';
         } else if (const auto histogram = AsHistogram(value)) {
+            if (histogram->IsIdleLazy()) {
+                continue;
+            }
             os << indent
                << key.LabelName << '=' << key.LabelValue
                << ":"

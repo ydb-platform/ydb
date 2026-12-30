@@ -94,15 +94,16 @@ public:
     [[nodiscard]] IDirectBlockGroupPtr GetDirectBlockGroup(ui32 dbgIndex) const;
 
     // IStorage implementation
-    NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TReadBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TWriteBlocksLocalResponse>
+    WriteBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TWriteBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TZeroBlocksLocalRequest> request) override;
 

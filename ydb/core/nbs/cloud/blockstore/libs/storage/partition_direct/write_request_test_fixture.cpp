@@ -10,7 +10,9 @@ void TWriteClientMock::OnWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
     const TWriteRequestResponse& response)
 {
-    Y_UNUSED(bundle);
+    // Reply() closes the executor depender before this callback. The
+    // caller's original Sglist is a different object and must stay open.
+    UNIT_ASSERT(!bundle->GetSgList().Acquire());
     AllCompletedWrites = AllCompletedWrites.Union(response.Hosts.WithCopy);
     Response = response;
 }

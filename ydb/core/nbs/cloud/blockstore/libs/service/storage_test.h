@@ -37,7 +37,7 @@ struct TTestStorage: public IStorage
     TWriteBlocksLocalHandler WriteBlocksLocalHandler;
     TZeroBlocksLocalHandler ZeroBlocksLocalHandler;
 
-    NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TReadBlocksLocalRequest> request) override
     {
@@ -46,7 +46,8 @@ struct TTestStorage: public IStorage
             std::move(request));
     }
 
-    NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TWriteBlocksLocalResponse>
+    WriteBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TWriteBlocksLocalRequest> request) override
     {
@@ -55,7 +56,7 @@ struct TTestStorage: public IStorage
             std::move(request));
     }
 
-    NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
         std::shared_ptr<const TZeroBlocksLocalRequest> request) override
     {

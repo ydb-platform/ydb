@@ -163,6 +163,11 @@ Y_UNIT_TEST_SUITE(TWriteRequestTest)
         UNIT_ASSERT_VALUES_EQUAL(
             TStringBuf("Write request timeout"),
             response.Error.GetMessage());
+
+        // An error reply must leave the caller's Sglist open: a durable
+        // retry reuses this same request object.
+        UNIT_ASSERT(LastRequest);
+        UNIT_ASSERT(LastRequest->Sglist.Acquire());
     }
 
     Y_UNIT_TEST_F(

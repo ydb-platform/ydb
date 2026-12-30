@@ -384,10 +384,27 @@ struct TErasureSplitContext {
     static TErasureSplitContext Init(ui32 maxSizeAtOnce) { return {maxSizeAtOnce, 0}; }
 };
 
+// Selects the implementation of erasure split/restore. Anything other than
+// CrcModeNone and a block code is always served by Fallback.
+enum class EErasureBackend {
+    // Picks per erasure type: block-4-2 -> Block42Optimized, block-8-2 -> Scalar,
+    // everything else -> Fallback.
+    Default,
+    // The generic implementation over TDataPartSet, for any erasure type.
+    Fallback,
+    // The hand-unrolled scalar block-4-2 code; other erasure types use Fallback.
+    Block42Optimized,
+    // Templated EVENODD kernels (block-4-2 and block-8-2); other types use Fallback.
+    Scalar,
+    // SIMD kernels for the same types. An unsupported CPU or operation uses Scalar.
+    Avx2,
+};
+
 bool ErasureSplit(TErasureType::ECrcMode crcMode, TErasureType erasure, const TRope& whole, std::span<TRope> parts,
-    TErasureSplitContext *context, IRcBufAllocator* allocator);
+    TErasureSplitContext *context, IRcBufAllocator* allocator, EErasureBackend backend = EErasureBackend::Default);
 
 void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope *whole,
-    std::span<TRope> parts, ui32 restoreMask, ui32 offset = 0, bool isFragment = false);
+    std::span<TRope> parts, ui32 restoreMask, ui32 offset = 0, bool isFragment = false,
+    EErasureBackend backend = EErasureBackend::Default);
 
 }

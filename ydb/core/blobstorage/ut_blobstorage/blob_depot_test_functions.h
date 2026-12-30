@@ -48,8 +48,9 @@ struct TRecommissionFixture {
         return flags;
     }
 
-    explicit TRecommissionFixture(bool encryption = false, ui32 nodes = 8)
-        : Test(0, 1, nodes, TBlobStorageGroupType::ErasureMirror3of4, Features(), encryption)
+    explicit TRecommissionFixture(bool encryption = false, ui32 nodes = 8,
+            TBlobStorageGroupType erasure = TBlobStorageGroupType::ErasureMirror3of4)
+        : Test(0, 1, nodes, erasure, Features(), encryption)
     {}
 
     TBlobDepotTestEnvironment Test;

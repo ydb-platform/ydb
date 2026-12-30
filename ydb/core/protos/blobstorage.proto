@@ -2017,6 +2017,41 @@ message TEvInterpilePutResult {
     repeated TItem Items = 1;
 }
 
+// Asks NodeWarden of a node in the pile of the group to scan the group and to return its records with the copies from
+// different VDisks merged. The keys to skip and the order of records are the same as in TEvVAssimilate.
+message TEvInterpileAssimilate {
+    optional uint32 GroupId = 1;
+    optional uint32 GroupGeneration = 2;
+    optional fixed64 SkipBlocksUpTo = 3;
+    optional TEvVAssimilate.TBarrierKey SkipBarriersUpTo = 4;
+    optional NKikimrProto.TLogoBlobID SkipBlobsUpTo = 5;
+    optional bool IgnoreDecommitState = 6;
+    optional bool Reverse = 7;
+}
+
+message TEvInterpileAssimilateResult {
+    message TBlob {
+        // incremental blob encoding, as in TEvVAssimilateResult
+        optional fixed64 RawX1 = 1;
+        optional fixed64 RawX2 = 2;
+        optional fixed64 RawX3 = 3;
+        optional uint64 DiffX1 = 4;
+        optional uint64 DiffX2 = 5;
+        optional uint64 DiffX3 = 6;
+
+        optional bool Keep = 7;
+        optional bool DoNotKeep = 8;
+        optional bool NoData = 9; // no VDisk has a part of the blob, there are only its flags
+    }
+
+    optional NKikimrProto.EReplyStatus Status = 1;
+    optional string ErrorReason = 2;
+
+    repeated TEvVAssimilateResult.TBlock Blocks = 10;
+    repeated TEvVAssimilateResult.TBarrier Barriers = 11;
+    repeated TBlob Blobs = 12;
+}
+
 message TEvRunMirror3dcRepair {
     optional uint32 GroupId = 1;
     optional uint32 Generation = 2;

@@ -926,6 +926,9 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         check("Double", "1.2345678901234567", "1.2345678901234567");
         check("Double", "1e-20", "1e-20");
         check("Float", "-0", "-0.0f");
+        check("Float", "inf", R"sql(Float("inf"))sql");
+        check("Double", "-inf", R"sql(Double("-inf"))sql");
+        check("Double", "nan", R"sql(Double("nan"))sql");
     }
 
     Y_UNIT_TEST(FormatUint32OverflowInIndex) {

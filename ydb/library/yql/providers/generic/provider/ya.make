@@ -37,6 +37,7 @@ PEERDIR(
     ydb/core/fq/libs/result_formatter
     yql/essentials/ast
     yql/essentials/types/uuid
+    yql/essentials/utils
     yql/essentials/core
     yql/essentials/core/type_ann
     ydb/library/sql_identifier

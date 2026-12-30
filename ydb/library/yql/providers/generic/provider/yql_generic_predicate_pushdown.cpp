@@ -14,6 +14,7 @@
 #include <util/system/unaligned_mem.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/types/uuid/uuid.h>
+#include <yql/essentials/utils/parse_double.h>
 
 namespace NYql {
 
@@ -101,6 +102,17 @@ bool SerializeLambdaArgument(const TExprBase& node, TExpression* proto, TSeriali
 template <class T>
 T Cast(const TStringBuf& from) {
     return FromString<T>(from);
+}
+
+// YQL also accepts signed infinities and NaNs.
+template <>
+float Cast<float>(const TStringBuf& from) {
+    return FloatFromString(from);
+}
+
+template <>
+double Cast<double>(const TStringBuf& from) {
+    return DoubleFromString(from);
 }
 
 // Special conversion from TStringBuf to TString

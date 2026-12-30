@@ -391,7 +391,11 @@ protected:
         }
 
         UploadStatus.StatusCode = ev->Get()->Status;
-        UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        if (ColumnBuild) {
+            UploadStatus.Issues = ev->Get()->Issues;
+        } else {
+            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        }
 
         if (UploadStatus.IsSuccess()) {
             HandleSuccessfulUpload();

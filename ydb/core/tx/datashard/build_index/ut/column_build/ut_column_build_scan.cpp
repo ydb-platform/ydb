@@ -772,6 +772,29 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         test.ExpectRows({{100, 93}});
     }
 
+    Y_UNIT_TEST(GeneratedUploadRetryClearsTransientIssues) {
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        TBlockEvents<TUpload> uploads(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        TBlockEvents<TScanProgress> progress(runtime, IsColumnBuildProgress);
+        test.SendScan(test.MakeScan(), client);
+        runtime.WaitFor("first upload", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        const auto uploader = uploads.front()->Sender;
+        uploads.Stop().clear();
+        runtime.Send(new IEventHandle(uploader, client, new TEvPipeCache::TEvDeliveryProblem(test.GetShardId(), false)));
+
+        runtime.WaitFor("successful retry", [&] { return !progress.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(progress.front()->Get()->Record.IssuesSize(), 0);
+        progress.Stop().Unblock();
+        const auto terminal = test.WaitTerminalResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(terminal.GetStatus(), NKikimrIndexBuilder::DONE, terminal.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(terminal.IssuesSize(), 0);
+        test.ExpectRows({{100, 93}});
+    }
+
     Y_UNIT_TEST(GeneratedStorageAbortPersistsAcknowledgedProgress) {
         TGeneratedColumnScanTest test;
         test.InsertKeys({101, 102, 103});

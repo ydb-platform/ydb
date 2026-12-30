@@ -2696,6 +2696,19 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
         UNIT_ASSERT_VALUES_EQUAL(items[0].Dst, "Prefix/Selected");
     }
 
+    Y_UNIT_TEST(ExportRegionIsReturnedInMetadata) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
+        auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");
+        settings.Region("ru-central1").AppendItem({.Src = "Table0", .Dst = "Selected"});
+
+        const auto result = YdbExportClient().ExportToS3(settings).GetValueSync();
+        WaitOpSuccess(result);
+
+        const auto operation = YdbOperationClient().Get<NExport::TExportToS3Response>(result.Id()).GetValueSync();
+        UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(operation.Metadata().Settings.Region_.value_or(""), "ru-central1");
+    }
+
     Y_UNIT_TEST(EquivalentSourcePathsWithDifferentDestinationsAreRejected) {
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableRelativePaths(true);
         auto settings = MakeExportSettings("RecursiveFolderProcessing", "Prefix");

@@ -727,11 +727,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void RetryDescribe() {
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
+        Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void RetryAllocate() {
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
+        Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Success() {

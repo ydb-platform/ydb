@@ -85,6 +85,59 @@ struct TCoverageFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
+    Y_UNIT_TEST_TWIN(MinMaxBy, ColumnStore) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE t (id Int64 NOT NULL, g Int64 NOT NULL, score Int64, v String, PRIMARY KEY(id))")
+            + (ColumnStore ? " WITH (STORE = COLUMN);" : ";"));
+        f.Check("SELECT MIN_BY(id, g), MAX_BY(v, score), COUNT(*) FROM t;", "[[#;#;0u]]");
+        f.Check("SELECT g, MIN_BY(id, score) FROM t GROUP BY g;", "[]");
+        // Column-table writes use the legacy frontend. Every SELECT below must run natively.
+        f.Run("UPSERT INTO t (id, g, score, v) VALUES "
+            "(1, 1, NULL, 'ignored'), (2, 1, 30, NULL), (3, 1, 10, 'low'), "
+            "(4, 2, NULL, 'four'), (5, 2, NULL, 'five'), (6, 3, 20, 'six');");
+
+        // A missing payload can win. Rows without a score still contribute to COUNT.
+        f.Check("SELECT MinBy(v, score), MAX_BY(v, score), MIN_BY(id, score), MaxBy(id, score), COUNT(*) FROM t;",
+            R"([[["low"];#;[3];[2];6u]])");
+        f.Check("SELECT MAX_BY(id, NULL), MIN_BY(NULL, id) FROM t;", "[[#;#]]");
+        // A list nested in the candidate requires the row combiner even with block aggregation enabled.
+        f.Check("SELECT MIN_BY(AsList(id), id) FROM t;", "[[[[1]]]]");
+        f.Check("SELECT g, MAX_BY(AsList(id), score) FROM t GROUP BY g ORDER BY g;",
+            "[[1;[[2]]];[2;#];[3;[[6]]]]");
+        f.Check("SELECT g, MIN_BY(id, score), MAX_BY(v, score), MIN_BY(id, id), MAX_BY(id, id) "
+            "FROM t GROUP BY g ORDER BY g;", R"([[1;[3];#;1;3];[2;#;#;4;5];[3;[6];["six"];6;6]])");
+        f.Check("SELECT g, MIN_BY(id, id), MAX_BY(id, score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;[1];[2]];[[1];[1];[2]];[[2];[4];#];[[3];[6];[6]]]");
+        f.Check("SELECT g, MAX_BY(id + 10, -score) AS winner FROM t GROUP BY g "
+            "HAVING MAX_BY(id + 10, -score) > 0 ORDER BY winner;", "[[1;[13]];[3;[16]]]");
+        // Which of the two tied rows wins is unspecified.
+        f.Check("SELECT MIN_BY(id, g) IN (4, 5), MAX_BY(id, g) IN (4, 5) FROM t WHERE g = 2;", "[[[%true];[%true]]]");
+        for (const TString peephole : {"true", "false"}) {
+            const auto pragma = "PRAGMA ydb.EnableNewRBOPhysicalStagePeephole = '" + peephole + "'; ";
+            f.Check(pragma + "SELECT g, COUNT(DISTINCT score), MIN_BY(id, id), MAX_BY(id, score), MAX_BY(v, id) "
+                "FROM t GROUP BY g ORDER BY g;",
+                R"([[1;2u;1;[2];["low"]];[2;0u;4;#;["five"]];[3;1u;6;[6];["six"]]])");
+            f.Check(pragma + "SELECT MIN_BY(id, id), MIN_BY(id, -id), MIN_BY(v, score), AVG(score) FROM t;",
+                R"([[[1];[6];["low"];[20.0]]])");
+            f.Check(pragma + "SELECT MIN_BY(id, AsTuple(g, -id)), MAX_BY(id, AsTuple(g, -id)), "
+                "MIN_BY(id, AsTuple(g, score)) FROM t;", "[[[3];[6];[1]]]");
+        }
+        f.Check("PRAGMA ydb.DqHashOperatorsUseBlocks = 'false'; "
+            "SELECT MIN_BY(id, score), MAX_BY(v, id), COUNT(DISTINCT g) FROM t;", R"([[[3];["six"];3u]])");
+    }
+
+    Y_UNIT_TEST_TWIN(RollupDistinctPerGroupingSet, ColumnStore) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE t (id Int64 NOT NULL, g Int64 NOT NULL, score Int64, PRIMARY KEY(id))")
+            + (ColumnStore ? " WITH (STORE = COLUMN);" : ";"));
+        f.Run("UPSERT INTO t (id, g, score) VALUES (1, 1, 10), (2, 2, 10);");
+        // Both groups contribute 10, but the grand total must count it only once.
+        f.Check("SELECT g, MIN_BY(id, id), SUM(DISTINCT score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;[1];[10]];[[1];[1];[10]];[[2];[2];[10]]]");
+        f.Check("SELECT g, COUNT(DISTINCT score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;1u];[[1];1u];[[2];1u]]");
+    }
+
     Y_UNIT_TEST_TWIN(BigSerialValuesAndReturning, Indexed) {
         TCoverageFixture f(true);
         f.Schema(TString("CREATE TABLE `/Root/t` (id BigSerial NOT NULL, value String, ")
@@ -190,6 +243,33 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         f.Check("$keys = SELECT Key FROM `/Root/KeyValue` WHERE Key > 3u; "
             "SELECT Key FROM `/Root/KeyValue` WHERE Key IN $keys ORDER BY Key;", "[[4u];[9u]]");
         f.Check("$q = (SELECT RandomUuid(1) AS value); SELECT COALESCE($q == $q, false);", "[[%true]]");
+    }
+
+    Y_UNIT_TEST(CorrelatedAggregatesWithMixedDomainKeyTypes) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE t (id Int32 NOT NULL, x Int32, y Int64, u Uint32, z Uint64, PRIMARY KEY(id));");
+        f.Run("UPSERT INTO t (id, x, y, u, z) VALUES "
+            "(1, NULL, 4294967297l, 1u, 4294967297ul), (2, 2, 2l, 2u, 2ul), (3, 3, 4294967298l, 3u, 3ul);");
+
+        for (const TString& pragma : {TString(), TString("PRAGMA ydb.EnableBlockHashJoinEqualNulls = 'false'; "),
+                                      TString("PRAGMA ydb.UseBlockHashJoin = 'false'; ")}) {
+            // Neither out-of-range Int64 can match the NULL binding or duplicate its row.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.y = o.x) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;#]]");
+            // Signed and unsigned keys need the same representation before serialization.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.x = o.u) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;[3]]]");
+            // An out-of-range Uint64 cannot match the NULL Int32 capture.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.z = o.x) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;[3]]]");
+            // Both levels must keep the original Uint32 key when binding it to Int64 and Uint64.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX((SELECT MAX(j.id) FROM t AS j WHERE j.z = o.u)) "
+                "FROM t AS i WHERE i.y = o.u) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;#]]");
+            // A failed cast must be discarded before restoring a required capture and counting its rows.
+            f.Check(pragma + "SELECT o.id, (SELECT COUNT(*) FROM t AS i WHERE i.z = o.id) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;[0u]];[2;[1u]];[3;[1u]]]");
+        }
     }
 
     Y_UNIT_TEST(TemporaryTablesUseSessionMetadata) {

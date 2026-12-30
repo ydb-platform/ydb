@@ -454,6 +454,7 @@ public:
             REGISTER_ALL(TRemoveChaosCellMailbox,           "remove_chaos_cell_mailbox",              Null,       Null,       true,  true );
             REGISTER_ALL(TGetOrderedTabletSafeTrimRowCount, "get_ordered_tablet_safe_trim_row_count", Null,       Structured, false, false);
             REGISTER_ALL(TGetConnectionOrchidValue,         "get_connection_orchid_value",            Null,       Structured, false, false);
+            REGISTER_ALL(TExecutePluginCommand,             "execute_plugin",                         Binary,     Binary,     true,  false);
         }
 
 #undef REGISTER

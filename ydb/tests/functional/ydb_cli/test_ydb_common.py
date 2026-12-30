@@ -28,9 +28,51 @@ def test_database_config_dry_run_requires_confirmation(tmp_path):
     assert child.exitstatus == 1
 
 
+def test_version_checks_can_be_suspended_and_forced(tmp_path):
+    # Simulate the release channel locally and count lookups across CLI invocations.
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\necho check >> "$HOME/lookups"\necho "$STABLE_VERSION"\n')
+    curl.chmod(0o700)
+    env = dict(os.environ, HOME=str(tmp_path), PATH=str(tmp_path), STABLE_VERSION="99.99.99")
+    lookups = tmp_path / "lookups"
+    config = tmp_path / "ydb/bin/config.json"
+
+    def version(*args):
+        return yatest.common.execute([ydb_bin(), "version", *args], env=env)
+
+    version("--disable-checks")
+    installed = version("--semantic").std_out.strip()
+    assert installed and not lookups.exists()
+
+    manual = version("--check")
+    assert b"Latest recommended version available: \"99.99.99\"" in manual.std_err
+    assert manual.std_out.strip() == b"YDB CLI " + installed
+    assert json.loads(config.read_text())["check_version"] is False
+
+    # Re-enabling automatic checks must respect the cached time of the manual check.
+    version("--enable-checks")
+    assert json.loads(config.read_text())["check_version"] is True
+    assert version("--semantic").std_out.strip() == installed
+    assert lookups.read_text().splitlines() == ["check"]
+
+    env["STABLE_VERSION"] = installed.decode()
+    assert b"Current version is up to date" in version("--check").std_err
+    assert lookups.read_text().splitlines() == ["check", "check"]
+
+    # Once the cached check expires, an ordinary invocation must refresh it.
+    settings = json.loads(config.read_text())
+    settings["last_check"] = 0
+    config.write_text(json.dumps(settings))
+    assert version("--semantic").std_out.strip() == installed
+    assert lookups.read_text().splitlines() == ["check", "check", "check"]
+    assert json.loads(config.read_text())["last_check"] > 0
+
+
 def test_shell_completion_for_cli_commands(tmp_path):
+    command = [ydb_bin(), "config", "completion"]
+    env = dict(os.environ, SHELL="/usr/local/bin/bash")
     bash_completion = tmp_path / "ydb.bash"
-    bash = yatest.common.execute([ydb_bin(), "config", "completion", "bash"])
+    bash = yatest.common.execute(command, env=env)
     bash_completion.write_bytes(bash.std_out)
 
     # Supply the bash-completion helpers' inputs for simple, unquoted words.
@@ -52,6 +94,7 @@ def test_shell_completion_for_cli_commands(tmp_path):
         printf '%s\n' "${COMPREPLY[@]}"
     """
     for words, expected in [
+        (["config", "completion", ""], {"bash", "zsh"}),
         (["topic", "co"], {"consumer"}),
         (["topic", "read", "--format", "json-"], {"json-array", "json-stream-concat"}),
         (["topic", "create", "--retention-period", "24h", "--retention-"], {"--retention-storage-mb"}),
@@ -71,11 +114,12 @@ def test_shell_completion_for_cli_commands(tmp_path):
         candidates = shlex.split(result.std_out.decode("utf-8"))
         assert set(candidates) == expected, words
 
-    graph = json.loads(yatest.common.execute([ydb_bin(), "config", "completion", "json"]).std_out)
+    graph = json.loads(yatest.common.execute([*command, "json"]).std_out)
     tablet = graph["handlers"]["admin"]["handlers"]["tablet"]
     assert tablet["handlers"]["execute"]["options"]["--file"] == "file"
 
-    zsh = yatest.common.execute([ydb_bin(), "config", "completion", "zsh"])
+    # An explicit target overrides the login shell.
+    zsh = yatest.common.execute([*command, "zsh"], env=env)
     script = zsh.std_out.decode("utf-8")
     assert script.startswith("#compdef ydb\n")
     assert "'consumer':" in script
@@ -85,6 +129,22 @@ def test_shell_completion_for_cli_commands(tmp_path):
         zsh_completion = tmp_path / "_ydb"
         zsh_completion.write_bytes(zsh.std_out)
         yatest.common.execute([zsh_binary, "-f", "-n", str(zsh_completion)])
+
+
+def test_shell_completion_errors():
+    command = [ydb_bin(), "config", "completion"]
+    env = os.environ.copy()
+    env.pop("SHELL", None)
+    # Keep redirected script files empty when auto-detection fails.
+    for shell_env in (env, dict(env, SHELL="/bin/sh")):
+        result = yatest.common.execute(command, env=shell_env, check_exit_code=False)
+        assert result.exit_code != 0 and not result.std_out
+        assert b"ydb config completion bash >" in result.std_err
+        assert b"ydb config completion zsh >" in result.std_err
+
+    result = yatest.common.execute([*command, "sh"], env=dict(env, SHELL="/bin/bash"), check_exit_code=False)
+    assert result.exit_code != 0 and not result.std_out
+    assert b"Unknown shell name" in result.std_err and b'"sh"' in result.std_err
 
 
 def test_s3_item_mapping_and_encryption_errors():

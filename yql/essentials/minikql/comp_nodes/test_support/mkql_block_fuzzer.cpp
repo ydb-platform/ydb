@@ -470,10 +470,6 @@ void TFuzzerHolder::CreateFuzzers(ui64 fuzzerIndex, const TType* type, const TTy
     NodeToFuzzers_[fuzzerIndex] = std::move(fuzzers);
 }
 
-void TFuzzerHolder::ClearFuzzers() {
-    NodeToFuzzers_.clear();
-}
-
 NYql::NUdf::TUnboxedValue TFuzzerHolder::ApplyFuzzers(NYql::NUdf::TUnboxedValue input,
                                                       ui64 fuzzIdx,
                                                       const THolderFactory& holderFactory,

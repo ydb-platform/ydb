@@ -48,6 +48,8 @@ void DoCreateStream(
 
 std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
+    ui64 tablePartitionCount,
+    ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags);
 
 struct TCdcPqPartParams {

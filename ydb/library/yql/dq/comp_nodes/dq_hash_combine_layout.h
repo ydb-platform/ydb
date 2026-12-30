@@ -91,7 +91,7 @@ public:
 
     std::optional<size_t> GetStaticExternalMemorySize() const;
     std::optional<size_t> EstimateExternalMemorySize(const void* storage) const;
-    static std::optional<size_t> EstimateValueMemorySize(const NUdf::TUnboxedValuePod& value, TType* type);
+    static std::optional<size_t> EstimateValueMemorySize(const NUdf::TUnboxedValuePod& value, TType* type, bool estimateLists = false);
 
 private:
     void AcquireReferences(void* storage) const;

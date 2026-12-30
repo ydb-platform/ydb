@@ -43,6 +43,14 @@ bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) cons
     return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
+void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, const TString& poolId) {
+    if (databaseId && poolId) {
+        const auto sender = NActors::TActivationContext::AsActorContext().SelfID;
+        NActors::TActivationContext::Send(
+            new NActors::IEventHandle(MakeResourcePoolRegistryId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
+    }
+}
+
 NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
     TSnapshotPtr snapshot = Snapshot_;
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {

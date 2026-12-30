@@ -73,7 +73,6 @@ namespace NActors {
         ui64 DecreasingThreadsByStarvedState = 0;
         ui64 DecreasingThreadsByHoggishState = 0;
         ui64 DecreasingThreadsByExchange = 0;
-        double SpinningTimeUs = 0;
         double SpinThresholdUs = 0;
         i16 WrongWakenedThreadCount = 0;
         double CurrentThreadCount = 0;
@@ -134,6 +133,9 @@ namespace NActors {
         void Aggregate(const TExecutorThreadStats& other);
 
         size_t MaxActivityType() const;
+
+        // The part of ElapsedTicks spent in active wait for activations (see SpinThreshold)
+        NHPTimer::STime SpinningTicks() const;
     };
 
 }

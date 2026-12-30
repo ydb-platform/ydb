@@ -404,8 +404,9 @@ void RunComparisonCasesBlocks(
         expected.emplace_back(description, result);
     }
 
-    TBlockHelper().TestKernelFuzzied(
-        left, right, expected,
+    TBlockHelper().TestBlockOperation(
+        {.Iterations = 1},
+        expected,
         [callable](TSetup<false>& setup, TRuntimeNode describedLeft, TRuntimeNode right) {
             auto& builder = *setup.PgmBuilder;
             const auto left = builder.BlockNth(describedLeft, 1U);
@@ -417,7 +418,7 @@ void RunComparisonCasesBlocks(
                 builder.BlockFunc(callable, resultType, {left, right}),
             });
         },
-        /*iterations=*/1);
+        left, right);
 }
 
 } // namespace
@@ -2003,9 +2004,9 @@ Y_UNIT_TEST(TestDecimalComparisonNullableOffsets) {
         return builder.BlockFunc("Equals", resultType, {leftNode, rightNode});
     };
 
-    TBlockHelper().TestKernelFuzzied(leftArray, rightScalar, expected, run);
-    TBlockHelper().TestKernelFuzzied(leftScalar, rightArray, expected, run);
-    TBlockHelper().TestKernelFuzzied(leftArray, rightArray, expected, run);
+    TBlockHelper().TestBlockOperation(expected, run, leftArray, rightScalar);
+    TBlockHelper().TestBlockOperation(expected, run, leftScalar, rightArray);
+    TBlockHelper().TestBlockOperation(expected, run, leftArray, rightArray);
 }
 
 Y_UNIT_TEST_LLVM(TestComparesWithIntegral) {

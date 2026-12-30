@@ -62,7 +62,7 @@ TIntrusivePtr<TOpJoin> BuildMarkJoin(TIntrusivePtr<IOperator> outer, TIntrusiveP
     TJoinIUs groupKeys = domain.Keys;
     subplan = std::move(domain).Bind(std::move(subplan), pos);
     // A row with a null correlation value reads the rows the subplan gave for that null.
-    groupKeys = MakeNullSafeJoinKeys(outer, subplan, groupKeys, pos, ctx, props);
+    groupKeys = MakeNullSafeJoinKeys(outer, subplan, groupKeys, ctx.ExprCtx);
 
     TJoinIUs markKeys;
     if (entry.Type == ESubplanType::IN_SUBPLAN) {
@@ -269,7 +269,7 @@ TIntrusivePtr<IOperator> TInlineGenericInExistsSubplanRule::SimpleMatchAndApply(
         markElements.Add(markIU, MakeConstant("Bool", "true", consumer->Pos, &ctx.ExprCtx));
         auto markMap = MakeIntrusive<TOpMap>(matchedDomain, consumer->Pos, markElements);
         TIntrusivePtr<IOperator> markRight = markMap;
-        auto markJoinKeys = useDependentJoin ? MakeNullSafeJoinKeys(leftInput, markRight, domainJoinKeys, consumer->Pos, ctx, props) : domainJoinKeys;
+        auto markJoinKeys = useDependentJoin ? MakeNullSafeJoinKeys(leftInput, markRight, domainJoinKeys, ctx.ExprCtx) : domainJoinKeys;
         for (const auto& key : tupleJoinKeys.Items()) {
             markJoinKeys.Add(key);
         }
@@ -319,7 +319,7 @@ TIntrusivePtr<IOperator> TInlineGenericInExistsSubplanRule::SimpleMatchAndApply(
 
             TIntrusivePtr<IOperator> statsLeft = markJoin;
             TIntrusivePtr<IOperator> statsRight = statsMap;
-            statsJoinKeys = MakeNullSafeJoinKeys(statsLeft, statsRight, statsJoinKeys, consumer->Pos, ctx, props);
+            statsJoinKeys = MakeNullSafeJoinKeys(statsLeft, statsRight, statsJoinKeys, ctx.ExprCtx);
 
             resultInput = MakeIntrusive<TOpJoin>(statsLeft, statsRight, consumer->Pos, statsKeys.Empty() ? "Cross" : "Left", statsJoinKeys);
 

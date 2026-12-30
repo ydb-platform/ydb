@@ -591,7 +591,7 @@ private:
         if (NeedBlobs) {
             YDB_LOG_VERIFY(context.GetResourceGuards().size() == 3);
         } else {
-            YDB_LOG_VERIFY(context.GetResourceGuards().size() == 2);
+            YDB_LOG_ENSURE(context.GetResourceGuards().size() == 1);
         }
         if (NeedBlobs) {
             Changes->Blobs = context.ExtractBlobs();
@@ -620,6 +620,9 @@ private:
     virtual ui64 GetNecessaryDataMemory(const std::shared_ptr<NOlap::NReader::NCommon::TColumnsSetIds>& columnIds,
         const std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>& acc) const override {
         YDB_LOG_VERIFY(!columnIds);
+        if (!NeedBlobs) {
+            return 0;
+        }
         THashMap<ui32, ui64> memoryByColumns;
         for (auto&& a : acc) {
             THashMap<ui32, ui64> memoryByPortionColumns;

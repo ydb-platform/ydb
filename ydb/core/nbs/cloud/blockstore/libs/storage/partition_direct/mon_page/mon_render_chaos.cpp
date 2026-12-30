@@ -18,14 +18,14 @@ namespace {
 
 using EChaosMode = TChaosConfig::TChaosNodeConfig::EChaosMode;
 
-bool IsNodeDisabled(const TChaosConfig& config, ui32 nodeId, ui32 dbgIndex)
+EChaosMode NodeMode(const TChaosConfig& config, ui32 nodeId, ui32 dbgIndex)
 {
     const auto* nodeConfig =
         config.NodeConfigs.FindPtr(TChaosConfig::TDbgAndNodeId{
             .NodeId = nodeId,
             .DbgIndex = dbgIndex,
         });
-    return nodeConfig && nodeConfig->Mode == EChaosMode::Disabled;
+    return nodeConfig ? nodeConfig->Mode : EChaosMode::Enabled;
 }
 
 void RenderToggle(
@@ -35,17 +35,18 @@ void RenderToggle(
     EChaosMode currentMode,
     IOutputStream& str)
 {
-    const EChaosMode newMode = currentMode == EChaosMode::Disabled
-                                   ? EChaosMode::Enabled
-                                   : EChaosMode::Disabled;
+    // A click disables an enabled node and clears any other mode.
     const TStringBuf action =
-        newMode == EChaosMode::Disabled ? "disable" : "enable";
-    const TStringBuf stateClass = currentMode == EChaosMode::Disabled
-                                      ? "chaos-toggle-off"
-                                      : "chaos-toggle-on";
+        currentMode == EChaosMode::Enabled ? "disable" : "enable";
+    TStringBuf stateClass = "chaos-toggle-on";
+    if (currentMode == EChaosMode::Disabled) {
+        stateClass = "chaos-toggle-off";
+    } else if (currentMode == EChaosMode::WriteRepliesLost) {
+        stateClass = "chaos-toggle-lost";
+    }
 
     TStringBuilder label;
-    label << (newMode == EChaosMode::Disabled ? "Disable" : "Enable")
+    label << (currentMode == EChaosMode::Disabled ? "Enable" : "Disable")
           << " node " << nodeId;
     if (dbg == "all") {
         label << " in all DBGs";
@@ -69,22 +70,84 @@ void RenderToggle(
         << "'></button></form>";
 }
 
-void RenderNodeToggle(const TMonPageData& data, ui32 nodeId, IOutputStream& str)
+// A labeled button in the node column that acts on all the node's DBGs. The
+// text is the action a click performs; an abnormal state is shown by colour.
+void RenderLabeledButton(
+    const TTabletInfo& tabletInfo,
+    ui32 nodeId,
+    TStringBuf action,
+    TStringBuf text,
+    TStringBuf modifierClass,
+    IOutputStream& str)
+{
+    str << "<form method='post' action='?TabletID=" << tabletInfo.TabletId
+        << "&page=chaos&action=" << action << "&node=" << nodeId
+        << "&dbg=all' class='chaos-toggle-form'>"
+        << "<input type='hidden' name='TabletID' value='" << tabletInfo.TabletId
+        << "'/>"
+        << "<input type='hidden' name='page' value='chaos'/>"
+        << "<input type='hidden' name='action' value='" << action << "'/>"
+        << "<input type='hidden' name='node' value='" << nodeId << "'/>"
+        << "<input type='hidden' name='dbg' value='all'/>"
+        << "<button type='submit' class='chaos-btn " << modifierClass << "'>"
+        << text << "</button></form>";
+}
+
+void RenderNodeControls(
+    const TMonPageData& data,
+    ui32 nodeId,
+    IOutputStream& str)
 {
     const bool allDisabled = AllOf(
         data.Dbgs,
-        [&](const TDbgSnapshot& dbg) {
-            return IsNodeDisabled(
-                data.Chaos,
-                nodeId,
-                static_cast<ui32>(dbg.Index));
+        [&](const TDbgSnapshot& dbg)
+        {
+            return NodeMode(data.Chaos, nodeId, static_cast<ui32>(dbg.Index)) ==
+                   EChaosMode::Disabled;
         });
-    RenderToggle(
-        data.TabletInfo,
-        nodeId,
-        "all",
-        allDisabled ? EChaosMode::Disabled : EChaosMode::Enabled,
-        str);
+    const bool allRepliesLost = AllOf(
+        data.Dbgs,
+        [&](const TDbgSnapshot& dbg)
+        {
+            return NodeMode(data.Chaos, nodeId, static_cast<ui32>(dbg.Index)) ==
+                   EChaosMode::WriteRepliesLost;
+        });
+
+    if (allDisabled) {
+        RenderLabeledButton(
+            data.TabletInfo,
+            nodeId,
+            "enable",
+            "enable",
+            "chaos-btn-off",
+            str);
+    } else {
+        RenderLabeledButton(
+            data.TabletInfo,
+            nodeId,
+            "disable",
+            "disable",
+            "",
+            str);
+    }
+
+    if (allRepliesLost) {
+        RenderLabeledButton(
+            data.TabletInfo,
+            nodeId,
+            "enable",
+            "deliver",
+            "chaos-btn-lost",
+            str);
+    } else {
+        RenderLabeledButton(
+            data.TabletInfo,
+            nodeId,
+            "lose_write_replies",
+            "lose replies",
+            "",
+            str);
+    }
 }
 
 }   // namespace
@@ -111,6 +174,11 @@ void RenderChaos(IOutputStream& str, const TMonPageData& data)
                 if (connection.DDiskId.NodeId != 0) {
                     nodeIds.insert(connection.DDiskId.NodeId);
                 }
+                // The lose-replies mode keys off the PBuffer node, which can
+                // differ from the DDisk node of the same host.
+                if (connection.PBufferId.NodeId != 0) {
+                    nodeIds.insert(connection.PBufferId.NodeId);
+                }
             }
         }
         for (const auto& [id, config]: data.Chaos.NodeConfigs) {
@@ -136,20 +204,18 @@ void RenderChaos(IOutputStream& str, const TMonPageData& data)
                     TABLER () {
                         TABLED () {
                             str << "Node " << nodeId << " ";
-                            RenderNodeToggle(data, nodeId, str);
+                            RenderNodeControls(data, nodeId, str);
                         }
                         for (const auto& dbg: data.Dbgs) {
                             TABLED_CLASS ("chaos-cell") {
-                                const bool disabled = IsNodeDisabled(
-                                    data.Chaos,
-                                    nodeId,
-                                    static_cast<ui32>(dbg.Index));
                                 RenderToggle(
                                     data.TabletInfo,
                                     nodeId,
                                     ToString(dbg.Index),
-                                    disabled ? EChaosMode::Disabled
-                                             : EChaosMode::Enabled,
+                                    NodeMode(
+                                        data.Chaos,
+                                        nodeId,
+                                        static_cast<ui32>(dbg.Index)),
                                     str);
                             }
                         }

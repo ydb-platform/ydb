@@ -29,7 +29,7 @@ Y_UNIT_TEST(RegistersCasesWithoutCompilingSql) {
     const auto directory = MakeSuiteDirectory();
     const auto benchmarks = NYql::NGBenchmark::RegisterSuite("window", directory.Name());
     UNIT_ASSERT_VALUES_EQUAL(benchmarks.size(), 2);
-    UNIT_ASSERT_VALUES_EQUAL(benchmarks[0]->GetName(), "window/selected/engine:disable");
-    UNIT_ASSERT_VALUES_EQUAL(benchmarks[1]->GetName(), "window/unselected/engine:disable");
+    UNIT_ASSERT_VALUES_EQUAL(benchmarks[0]->GetName(), "sql_window__selected/engine:disable");
+    UNIT_ASSERT_VALUES_EQUAL(benchmarks[1]->GetName(), "sql_window__unselected/engine:disable");
 }
 } // Y_UNIT_TEST_SUITE(TPureBenchGBenchmark)

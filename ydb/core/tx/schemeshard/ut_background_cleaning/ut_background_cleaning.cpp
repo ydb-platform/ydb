@@ -194,7 +194,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardBackgroundCleaningTest) {
         CheckPath(runtime, "/MyRoot/tmp", TTestTxConfig::SchemeShard, true);
 
         const TActorId proxy = runtime.GetInterconnectProxy(1, 0);
-        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
+        runtime.Send(IEventHandle::New(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
         runtime.DispatchEvents(options);
@@ -240,7 +240,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardBackgroundCleaningTest) {
 
         const TActorId proxy = runtime.GetInterconnectProxy(1, 0);
 
-        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
+        runtime.Send(IEventHandle::New(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
 
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardBackgroundCleaningTest) {
         CheckPath(runtime, "/MyRoot/tmp", TTestTxConfig::SchemeShard, true);
 
         const TActorId proxy = runtime.GetInterconnectProxy(1, 0);
-        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
+        runtime.Send(IEventHandle::New(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
         runtime.DispatchEvents(options);
@@ -367,7 +367,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardBackgroundCleaningTest) {
         env.SimulateSleep(runtime, TDuration::Seconds(30));
 
         const TActorId proxy = runtime.GetInterconnectProxy(1, 0);
-        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
+        runtime.Send(IEventHandle::New(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
         runtime.DispatchEvents(options);
@@ -506,7 +506,7 @@ Y_UNIT_TEST_SUITE(TSchemeshardBackgroundCleaningTest) {
         TestLs(runtime, "/MyRoot/tmp/TempTable/ValueIndex", TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);
 
         const TActorId proxy = runtime.GetInterconnectProxy(1, 0);
-        runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
+        runtime.Send(IEventHandle::New(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0), 1, true);
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeDisconnected);
         runtime.DispatchEvents(options);

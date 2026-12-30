@@ -623,7 +623,7 @@ namespace NKikimr {
                 std::unique_ptr<TEvPhantomFlagStorageGetSnapshot> request) const {
             Y_ABORT_UNLESS(PhantomFlagStorageState.IsPersistent());
             request->SyncLogSnapshot = SyncLogPtr->GetSnapshot();
-            TActivationContext::Send(IEventHandle::Create(
+            TActivationContext::Send(IEventHandle::New(
                     PhantomFlagStorageState.GetProcessorId(), SelfId, request.release()));
         }
 

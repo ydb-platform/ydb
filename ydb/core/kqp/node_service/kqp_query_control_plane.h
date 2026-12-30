@@ -5,6 +5,7 @@
 #include "kqp_node_state.h"
 
 #include <ydb/library/actors/core/actor.h>
+#include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor_factory.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -57,6 +58,8 @@ public:
     // Independent atomic counters. Concurrent reads can observe values from different updates.
     TQueryMemoryTotals GetMemoryTotals() const;
     TQueryMemoryDetails GetMemoryDetails() const;
+    // Report disjoint parts of the reservation without walking the task list.
+    void FillMemoryStats(NYql::NDqProto::TDqQueryMemory& stats) const;
     const std::shared_ptr<TQueryMemoryAccounting> MemoryAccounting;
 
     // The execution units and the external memory (M) of the tasks of a start request. The task and channel quota

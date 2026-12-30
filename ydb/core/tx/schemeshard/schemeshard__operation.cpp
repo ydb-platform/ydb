@@ -908,7 +908,7 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                 }
 
                 TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
-                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvOperationPlan>(IEventHandle::Create(
+                auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvOperationPlan>(IEventHandle::New(
                     context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId))));
 
                 operation->Parts.at(partIdx)->HandleReply(personalEv, context);

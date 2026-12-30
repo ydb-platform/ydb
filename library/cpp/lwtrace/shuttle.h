@@ -163,6 +163,12 @@ namespace NLWTrace {
         }
 
     protected:
+        void ResetSpan(ui64 spanId)
+        {
+            SpanId = spanId;
+            ParentSpanId = 0;
+        }
+
         virtual bool DoAddProbe(TProbe* probe, const TParams& params, ui64 timestamp) = 0;
         virtual void DoEndOfTrack() = 0;
         virtual void DoDrop() = 0;

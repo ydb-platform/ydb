@@ -492,6 +492,65 @@ void TPlan::PrintSpillingBadge(TStringBuilder& builder, ui32 top, const TString&
     << "</g>" << Endl;
 }
 
+ui32 TPlan::QueryMemoryHeight() const {
+    return QueryMemory.PeakMB ? 2 * TIME_HEIGHT + INTERNAL_GAP_Y : 0;
+}
+
+void TPlan::PrintQueryMemory(ui64 maxTime, ui32 timelineDelta, ui32 y) {
+    const auto& memory = QueryMemory;
+    const auto& palette = Config.Palette;
+    const std::array colors = {palette.Mem.Medium, palette.Mem.Light, palette.Input.Medium, palette.BlockMedium};
+    constexpr std::array labels = {"Task", "Extra", "Channel", "Arrow"};
+    const ui32 height = QueryMemoryHeight() - INTERNAL_GAP_Y;
+    const ui32 textY = y + (height + INTERNAL_TEXT_HEIGHT) / 2;
+    const auto peak = TString("Sampled peak query memory ") + FormatBytes(memory.PeakMB * 1_MB);
+    SummaryBuilder << "<g><title>" << peak;
+    for (size_t i = 0; i < labels.size(); ++i) {
+        SummaryBuilder << ", " << labels[i] << " peak " << FormatBytes(memory.PeaksMB[i] * 1_MB);
+    }
+    SummaryBuilder << "</title>" << Endl
+        << SvgTextS(Config.HeaderLeft + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2, textY, peak);
+    for (size_t i = 0; i < labels.size(); ++i) {
+        const ui32 x = Config.SummaryLeft + i * Config.SummaryWidth / labels.size();
+        SummaryBuilder
+            << "<rect x='" << x << "' y='" << textY - INTERNAL_TEXT_HEIGHT << "' width='" << INTERNAL_TEXT_HEIGHT
+            << "' height='" << INTERNAL_TEXT_HEIGHT << "' fill='" << colors[i] << "'/>" << Endl
+            << SvgTextS(x + INTERNAL_TEXT_HEIGHT + INTERNAL_GAP_X, textY, labels[i]);
+    }
+
+    const auto xAt = [&](ui64 timeMs) {
+        return Config.TimelineLeft + (TimeOffset + timeMs) * (Config.TimelineWidth - timelineDelta) / maxTime;
+    };
+    const auto& samples = memory.Samples;
+    // Short phases may only have startup reports from the participating nodes.
+    // Hold the last reservation until the phase ends, with at least one pixel.
+    const auto right = xAt(MaxTime);
+    const auto left = std::min(xAt(samples.front().TimeMs), right - 1);
+    const ui32 bottom = y + height;
+    // Keep fractional coordinates so a small reservation cannot round down
+    // to the same boundary as the layer beneath it.
+    const auto yAt = [&](ui64 cumulativeMB) {
+        return bottom - static_cast<double>(height) * cumulativeMB / memory.PeakMB;
+    };
+    // Paint the cumulative areas from the top of the stack down, all on the
+    // same scale. The lower areas cover the base of each higher one.
+    for (size_t i = colors.size(); i-- > 0;) {
+        if (!memory.PeaksMB[i]) {
+            continue;
+        }
+        SummaryBuilder << "<polygon points='" << left << ',' << bottom;
+        for (size_t j = 0; j < samples.size(); ++j) {
+            const auto x = j ? xAt(samples[j].TimeMs) : left;
+            SummaryBuilder << ' ' << x << ',' << yAt(samples[j].CumulativeMB[i]);
+        }
+        if (samples.size() == 1 || samples.back().TimeMs < MaxTime) {
+            SummaryBuilder << ' ' << right << ',' << yAt(samples.back().CumulativeMB[i]);
+        }
+        SummaryBuilder << ' ' << right << ',' << bottom << "' stroke='none' fill='" << colors[i] << "'/>" << Endl;
+    }
+    SummaryBuilder << "</g>" << Endl;
+}
+
 // The plan-wide row above its stages: totals for every metric the stages break
 // down, and the two critical paths the totals link to.
 void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
@@ -507,10 +566,11 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
 
     ui32 summary3 = (Config.SummaryWidth - INTERNAL_GAP_X * 2) / 3;
     auto titleHeight = INTERNAL_GAP_Y + (INTERNAL_HEIGHT + INTERNAL_TEXT_HEIGHT) / 2;
+    const auto cpuY = titleHeight + INTERNAL_GAP_Y + QueryMemoryHeight();
 
     SummaryBuilder
         << "<g data-group='g" << GroupId << "' class='selectable'><title> " << SvgEscape(planName) << "</title>" << Endl
-        << SvgRect(Config.HeaderLeft, 0, Config.HeaderWidth, TIME_HEIGHT + INTERNAL_HEIGHT, "background")
+        << SvgRect(Config.HeaderLeft, 0, Config.HeaderWidth, TIME_HEIGHT + INTERNAL_HEIGHT + QueryMemoryHeight(), "background")
         << SvgTextS(Config.HeaderLeft + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2, titleHeight, "Query - " + planName)
         << "</g>" << Endl;
 
@@ -522,10 +582,14 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
         << SvgRect(INTERNAL_GAP_X, CONN_SIZE, CONN_SIZE, CONN_SIZE, "transparent")
         << "<use href='#icon_arrowup' transform='translate(" << INTERNAL_GAP_X << ' ' << CONN_SIZE << ") scale(0.014, 0.014)' fill='" << Config.Palette.ConnectionText << "'/></g>" << Endl;
 
+    if (QueryMemory.PeakMB) {
+        PrintQueryMemory(maxTime, timelineDelta, titleHeight + INTERNAL_GAP_Y);
+    }
+
     // The columns are named once by the document header strip, so only the value
     // belongs here.
     SummaryBuilder
-        << SvgTextE(Config.TaskLeft + Config.TaskWidth - 2, titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT, ToString(p->Tasks));
+        << SvgTextE(Config.TaskLeft + Config.TaskWidth - 2, cpuY + INTERNAL_TEXT_HEIGHT, ToString(p->Tasks));
 
     SummaryBuilder
         << "<g><title>Ingress "
@@ -540,12 +604,12 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
     }
     SummaryBuilder
         << "</title>" << Endl
-        << "  <rect x='" << Config.SummaryLeft << "' y='" << titleHeight + INTERNAL_GAP_Y
+        << "  <rect x='" << Config.SummaryLeft << "' y='" << cpuY
         << "' width='" << summary3 << "' height='" << TIME_HEIGHT
         << "' stroke-width='0' fill='" << Config.Palette.Ingress.Medium << "'/>" << Endl
         << "  <text font-family='Verdana' font-size='" << INTERNAL_TEXT_HEIGHT << "px' fill='" << Config.Palette.TextLight
         << "' x='" << Config.SummaryLeft + 2
-        << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << FormatBytes(p->IngressBytes.Value) << "</text>" << Endl
+        << "' y='" << cpuY + INTERNAL_TEXT_HEIGHT << "'>" << FormatBytes(p->IngressBytes.Value) << "</text>" << Endl
         << "</g>" << Endl;
 
     SummaryBuilder
@@ -559,22 +623,22 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
     auto cpuGroups = GetCriticalCpuGroups();
     SummaryBuilder
         << "</title>" << Endl
-        << "  <rect class='cpupath' data-groups='" << cpuGroups << "' x='" << Config.SummaryLeft + INTERNAL_GAP_X + summary3 << "' y='" << titleHeight + INTERNAL_GAP_Y
+        << "  <rect class='cpupath' data-groups='" << cpuGroups << "' x='" << Config.SummaryLeft + INTERNAL_GAP_X + summary3 << "' y='" << cpuY
         << "' width='" << Config.SummaryWidth - (summary3 + INTERNAL_GAP_X) * 2 << "' height='" << TIME_HEIGHT
         << "' stroke-width='0' fill='" << Config.Palette.Cpu.Medium << "'/>" << Endl
         << "  <text class='cpupath' data-groups='" << cpuGroups << "' font-family='Verdana' font-size='" << INTERNAL_TEXT_HEIGHT << "px' fill='" << Config.Palette.TextLight
         << "' x='" << Config.SummaryLeft + INTERNAL_GAP_X + summary3 + 2
-        << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << FormatUsage(p->CpuTime.Value) << "</text>" << Endl
+        << "' y='" << cpuY + INTERNAL_TEXT_HEIGHT << "'>" << FormatUsage(p->CpuTime.Value) << "</text>" << Endl
         << "</g>" << Endl;
 
     SummaryBuilder
         << "<g><title>Memory " << FormatBytes(p->MaxMemoryUsage.Value) << "</title>" << Endl
-        << "  <rect x='" << Config.SummaryLeft + Config.SummaryWidth - summary3 << "' y='" << titleHeight + INTERNAL_GAP_Y
+        << "  <rect x='" << Config.SummaryLeft + Config.SummaryWidth - summary3 << "' y='" << cpuY
         << "' width='" << summary3 << "' height='" << TIME_HEIGHT
         << "' stroke-width='0' fill='" << Config.Palette.Mem.Medium << "'/>" << Endl
         << "  <text font-family='Verdana' font-size='" << INTERNAL_TEXT_HEIGHT << "px' fill='" << Config.Palette.TextLight
         << "' x='" << Config.SummaryLeft + Config.SummaryWidth - summary3 + 2
-        << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << FormatBytes(p->MaxMemoryUsage.Value) << "</text>" << Endl
+        << "' y='" << cpuY + INTERNAL_TEXT_HEIGHT << "'>" << FormatBytes(p->MaxMemoryUsage.Value) << "</text>" << Endl
         << "</g>" << Endl;
 
     auto timeGroups = GetCriticalTimeGroups();
@@ -588,7 +652,7 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
         << "' y='" << titleHeight << "'>" << FormatTimeMs(p->MaxTime + p->TimeOffset) << "</text>" << Endl
         << "</g>" << Endl;
 
-    offsetY += titleHeight + INTERNAL_GAP_Y;
+    offsetY += cpuY;
     if (!p->TotalCpuTime.Deriv.empty() && p->TotalCpuTime.MaxTime > p->TotalCpuTime.MinTime) {
 
         // auto tx0 = Config.TimelineLeft;
@@ -598,7 +662,7 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
         auto xmax = Config.TimelineLeft + (Config.TimelineWidth - timelineDelta) * (p->TotalCpuTime.MaxTime + p->TimeOffset) / maxTime;
 
         auto maxCpu = p->TotalCpuTime.MaxDeriv * TIME_SERIES_RANGES / (p->TotalCpuTime.MaxTime - p->TotalCpuTime.MinTime);
-        p->PrintDeriv(SummaryBuilder, p->TotalCpuTime, xmin, titleHeight + INTERNAL_GAP_Y, xmax - xmin, TIME_HEIGHT, "Max CPU " + FormatMCpu(maxCpu), Config.Palette.Cpu.Medium, Config.Palette.Cpu.Light);
+        p->PrintDeriv(SummaryBuilder, p->TotalCpuTime, xmin, cpuY, xmax - xmin, TIME_HEIGHT, "Max CPU " + FormatMCpu(maxCpu), Config.Palette.Cpu.Medium, Config.Palette.Cpu.Light);
     }
     offsetY += TIME_HEIGHT;
 }
@@ -621,8 +685,14 @@ void TPlan::PrintStageOperators(const std::shared_ptr<TStage>& s) {
             << SvgRect(Config.HeaderLeft + s->IndentX, yt, INTERNAL_WIDTH * 2, h, "blocks");
         }
 
-        s->Svg
-            << SvgText(Config.HeaderLeft + s->IndentX + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2, yt + INTERNAL_TEXT_HEIGHT, "texts clipped", op.Name + ": " + op.Info);
+        auto textX = Config.HeaderLeft + s->IndentX + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2;
+        if (index == 0 && s->CsScanStats.IsDefined()) {
+            s->Svg << "<g class='cs-toggle' role='button' tabindex='0' aria-expanded='false' aria-label='ColumnShard statistics' transform='translate("
+                   << textX << " " << INTERNAL_GAP_Y << ")'><title>ColumnShard statistics</title>"
+                   << "<rect width='14' height='14' fill='transparent'/><path d='M4 2L11 7L4 12Z'/></g>" << Endl;
+            textX += INTERNAL_WIDTH;
+        }
+        s->Svg << SvgText(textX, yt + INTERNAL_TEXT_HEIGHT, "texts clipped", op.Name + ": " + op.Info);
         if (op.OutputRows) {
             TStringBuilder tooltip;
             auto textSum = FormatTooltip(tooltip, "Output Rows", op.OutputRows.get(), FormatInteger);
@@ -1225,6 +1295,9 @@ void TPlan::PrintStage(TStringBuilder& builder, const std::shared_ptr<TStage>& s
     builder << "</svg>" << Endl;
 
     auto y = stage->Height + GAP_Y;
+    if (stage->CsScanStats.IsDefined()) {
+        PrintCsScanPanel(builder, *stage, y);
+    }
     for (const auto& c : stage->Connections) {
         if (c->CteConnection) {
             builder << "<svg data-stage='outer cte' data-height='" << GAP_Y + INTERNAL_HEIGHT + INTERNAL_GAP_Y * 2 << "' width='" << Config.Width << "' height='" << GAP_Y + INTERNAL_HEIGHT + INTERNAL_GAP_Y * 2 << "' x='0' y='" << y << "'>" << Endl;
@@ -1393,7 +1466,7 @@ void TPlan::PrintNodes(TStringBuilder& builder, ui64 maxTime, ui32 timelineDelta
 }
 
 void TPlan::PrintSvg(TStringBuilder& builder, ui64 maxTime, ui32 timelineDelta) {
-    auto headerHeight = GAP_Y + TIME_HEIGHT + INTERNAL_HEIGHT;
+    auto headerHeight = GAP_Y + TIME_HEIGHT + INTERNAL_HEIGHT + QueryMemoryHeight();
     auto clusterHeight = Nodes.empty() ? 0 : GAP_Y + INTERNAL_HEIGHT + INTERNAL_GAP_Y * 2;
     builder << "<svg data-height='" << Height + clusterHeight + headerHeight << "' width='" << Config.Width << "' height='" << Height + clusterHeight + headerHeight << "' x='0' y='" << OffsetY << "'>" << Endl;
     if (!Nodes.empty()) {
@@ -1566,6 +1639,11 @@ TString TVisualizer::PrintSvg() {
         << "  svg.folded > g > g.button .icon_minus { opacity:0; }" << Endl
         << "</style>" << Endl;
     svg << Endl << NResource::Find(TStringBuf("plan2svg/plan2svg.js"));
+    if (std::ranges::any_of(Plans, [](const auto& plan) {
+            return std::ranges::any_of(plan->Stages, [](const auto& stage) { return stage->CsScanStats.IsDefined(); });
+        })) {
+        svg << NResource::Find(TStringBuf("plan2svg/cs_scan.svg"));
+    }
     if (timelineDelta) {
         ui32 summary3 = (Config.SummaryWidth - INTERNAL_GAP_X * 2) / 3;
         svg

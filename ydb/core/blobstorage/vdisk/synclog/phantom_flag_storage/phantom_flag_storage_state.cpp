@@ -32,7 +32,7 @@ void TPhantomFlagStorageState::InitializePersistent(TPhantomFlagStorageData&& da
     if (!data.Chunks.empty()) {
         Active = true;
         Building = true;
-        TActivationContext::Send(IEventHandle::Create(ProcessorId, syncLogKeeperId, NActors::NewEvent<TEvPhantomFlagStorageGetSnapshot>()));
+        TActivationContext::Send(IEventHandle::New(ProcessorId, syncLogKeeperId, NActors::NewEvent<TEvPhantomFlagStorageGetSnapshot>()));
     }
 }
 
@@ -104,7 +104,7 @@ void TPhantomFlagStorageState::FinishInitialBuilding(TPhantomFlags&& flags, TPha
                     tabletId, channel, generation, step));
         }
         if (!items.empty()) {
-            TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{},
+            TActivationContext::Send(IEventHandle::New(ProcessorId, TActorId{},
                     NActors::NewEvent<TEvPhantomFlagStorageWriteItems>(std::move(items))));
         }
         Thresholds.Merge(std::move(thresholds));
@@ -146,7 +146,7 @@ void TPhantomFlagStorageState::Deactivate() {
     Active = false;
     Building = false;
     if (Persistent) {
-        TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{}, NActors::NewEvent<TEvPhantomFlagStorageDrop>()));
+        TActivationContext::Send(IEventHandle::New(ProcessorId, TActorId{}, NActors::NewEvent<TEvPhantomFlagStorageDrop>()));
     } else {
         StoredFlags.clear();
     }
@@ -164,7 +164,7 @@ void TPhantomFlagStorageState::RequestSnapshot(TEvPhantomFlagStorageGetSnapshot:
                 TPhantomFlagThresholds(Thresholds),
                 std::unordered_set<ui32>{},
                 /*eof=*/true);
-        TActivationContext::Send(IEventHandle::Create(ev->Sender, ev->Recipient, res.release()));
+        TActivationContext::Send(IEventHandle::New(ev->Sender, ev->Recipient, res.release()));
     }
 }
 
@@ -283,7 +283,7 @@ void TPhantomFlagStorageState::UpdatePersistentData(std::optional<TPhantomFlagSt
 
 void TPhantomFlagStorageState::Terminate() {
     if (ProcessorId != TActorId{}) {
-        TActivationContext::Send(IEventHandle::Create(ProcessorId, TActorId{}, new TEvents::TEvPoisonPill));
+        TActivationContext::Send(IEventHandle::New(ProcessorId, TActorId{}, new TEvents::TEvPoisonPill));
     }
 }
 

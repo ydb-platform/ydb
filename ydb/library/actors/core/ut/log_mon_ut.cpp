@@ -60,7 +60,7 @@ namespace {
         TString Request(const TString& query = {}) {
             // TEvHttpInfo borrows the request; keep it alive until the reply.
             TMonitorRequest request(query);
-            Runtime.Send(IEventHandle::Create(Logger, Edge, NActors::NewEvent<NMon::TEvHttpInfo>(request)));
+            Runtime.Send(IEventHandle::New(Logger, Edge, NActors::NewEvent<NMon::TEvHttpInfo>(request)));
             auto response = Runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(Edge, TDuration::Seconds(5));
             UNIT_ASSERT(response);
             UNIT_ASSERT(response->Get()->GetContentType() == NMon::IEvHttpInfoRes::Html);
@@ -219,7 +219,7 @@ Y_UNIT_TEST_SUITE(TLoggerMonitoringTest) {
         env.CheckSettings(1, PRI_DEBUG, PRI_DEBUG, 0);
         UNIT_ASSERT_STRING_CONTAINS(env.Request(), "Counters");
         env.Backend->Fail = false;
-        env.Runtime.Send(IEventHandle::Create(env.Logger, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
+        env.Runtime.Send(IEventHandle::New(env.Logger, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         env.CheckLog(PRI_DEBUG, 1, true);
     }
 }

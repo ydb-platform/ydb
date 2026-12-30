@@ -1719,6 +1719,20 @@
             "uri": "https://{canondata_backend}/1871002/ca56f1bd9a2cc1daa18e63133158c480accb5db7/resource.tar.gz#test.test_seq_mode-subquery_shared_subquery-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[spark_catalog-aggregates--Debug]": [
+        {
+            "checksum": "8c52e4801528a525f3d98ecf5edcd5c5",
+            "size": 8158,
+            "uri": "https://{canondata_backend}/1600758/034797eb47eea26cdb4efc2103dc82de266a2ae5/resource.tar.gz#test.test_spark_catalog-aggregates--Debug_/opt.yql"
+        }
+    ],
+    "test.test[spark_catalog-aggregates--Results]": [
+        {
+            "checksum": "c096ab8a89bc451b9267f6dd62504acf",
+            "size": 1829,
+            "uri": "https://{canondata_backend}/1600758/034797eb47eea26cdb4efc2103dc82de266a2ae5/resource.tar.gz#test.test_spark_catalog-aggregates--Results_/results.txt"
+        }
+    ],
     "test.test[window-null_type-default.txt-Debug]": [
         {
             "checksum": "711f814b64cb677d6bc90ee51174ae41",

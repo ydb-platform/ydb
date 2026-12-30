@@ -15,6 +15,7 @@ namespace NKikimrBlobStorage {
 
 namespace NKikimr {
 
+    class TBlobStorageGroupInfo;
     class TVDiskContext;
     struct TSyncerData;
     class THullDbRecovery;
@@ -81,6 +82,7 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     IActor* CreateDatabaseLocalRecoveryActor(
                 const TIntrusivePtr<TVDiskContext> &vctx,
+                const TIntrusivePtr<TBlobStorageGroupInfo>& groupInfo,
                 const TIntrusivePtr<TVDiskConfig> &config,
                 const TVDiskID &selfVDiskId,
                 const TActorId &skeletonId,

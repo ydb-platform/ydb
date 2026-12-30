@@ -18,7 +18,7 @@ public:
 
     static bool ReadCredentialsUnchanged(TDDiskActor& actor, TQueryCredentials credentials) {
         TEvRead::TPtr request = reinterpret_cast<TEventHandle<TEvRead>*>(
-            IEventHandle::Create(actor.SelfId(), actor.SelfId(),
+            IEventHandle::New(actor.SelfId(), actor.SelfId(),
                 new TEvRead(credentials, {0, 0, IntegrityUnitSize}, {true})));
         const auto original = request->Get()->Record.SerializeAsString();
         TQueryCredentials resolved;

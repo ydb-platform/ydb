@@ -1,3 +1,5 @@
+#include "kqp_frontend_observer.h"
+
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -8,6 +10,7 @@
 namespace NKikimr::NKqp {
 namespace {
 
+using namespace NFrontendTests;
 using namespace NYdb;
 using namespace NYqlTests;
 
@@ -43,9 +46,9 @@ struct TCoverageFixture {
         return settings;
     }
 
-    explicit TCoverageFixture(bool native, bool optimizerFallback = false)
-        : Kikimr(Settings(native, optimizerFallback))
-        , Session(Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
+    explicit TCoverageFixture(bool native, bool optimizerFallback = false, bool observeFrontend = false)
+        : Kikimr(Settings(native, optimizerFallback).SetUseRealThreads(!observeFrontend))
+        , Session(observeFrontend ? CreateQuerySession(Kikimr) : Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
         , Native(native)
     {}
 
@@ -190,16 +193,15 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
                 UNIT_ASSERT_C(!TIFStream(SRC_("../corpus/data/" + query["query"].GetStringSafe())).ReadAll().empty(), name);
             }
             for (const bool native : {false, true}) {
-                TCoverageFixture f(native, true);
-                const auto start = f.Logs.Snapshot().size();
-                const auto result = f.Session.ExecuteQuery(schema, NQuery::TTxControl::NoTx()).GetValueSync();
+                TCoverageFixture f(native, true, true);
+                const auto [result, frontend] = ExecuteObserved(f.Kikimr, f.Session, schema, NQuery::TTxControl::NoTx());
                 UNIT_ASSERT_C(!result.IsSuccess(), name);
                 UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), fixture["expected_schema_error"].GetStringSafe());
                 UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "RandomNumber");
-                const auto evidence = f.Logs.Snapshot().substr(start);
-                UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
-                UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
-                if (native) { UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL parser fallback:"); }
+                frontend.AssertLegacy();
+                if (native) {
+                    UNIT_ASSERT(!frontend.FallbackReason.empty());
+                }
             }
         }
     }
@@ -372,14 +374,17 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
     }
 
     Y_UNIT_TEST(ViewMetadataRetainsExplicitExpansionFallback) {
-        TCoverageFixture f(true, true);
-        f.Schema("CREATE VIEW `/Root/v` WITH (security_invoker = true) AS SELECT 42 AS answer;");
-        const auto start = f.Logs.Snapshot().size();
-        const auto result = f.Run("SELECT answer FROM `/Root/v`;");
+        TCoverageFixture f(true, true, true);
+        f.Kikimr.RunCall([&] {
+            f.Schema("CREATE VIEW `/Root/v` WITH (security_invoker = true) AS SELECT 42 AS answer;");
+            return true;
+        });
+        const auto [result, frontend] = ExecuteObserved(f.Kikimr, f.Session, "SELECT answer FROM `/Root/v`;",
+            NQuery::TTxControl::BeginTx().CommitTx());
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[42]]");
-        const auto evidence = f.Logs.Snapshot().substr(start);
-        UNIT_ASSERT_STRING_CONTAINS(evidence, "SQL view expansion");
-        UNIT_ASSERT_C(!evidence.Contains("Unsupported catalog schema"), evidence);
+        frontend.AssertFallback("SQL view expansion");
+        UNIT_ASSERT(!frontend.FallbackReason.Contains("Unsupported catalog schema"));
     }
 
     Y_UNIT_TEST(VirtualGeneratedColumnsStayNative) {

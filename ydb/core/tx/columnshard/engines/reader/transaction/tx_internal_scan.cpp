@@ -54,9 +54,13 @@ std::unique_ptr<TTxInternalScan::TDiagnosticsEvent> TTxInternalScan::MakeDiagnos
     TString dotGraph = graphOptional ? graphOptional->DebugDOT() : "";
     TString ssaProgram = read.GetProgram().ProtoDebugString();
     auto requestMessage = InternalScanEvent->Get()->ToString();
-    auto pkRangesFilter = read.PKRangesFilter->DebugString();
-    if (pkRangesFilter.size() > 1024) {
-        pkRangesFilter = pkRangesFilter.substr(0, 1024) + "...";
+    TString pkRangesFilter;
+    if (!read.PKRangesFilter || read.PKRangesFilter->IsEmpty()) {
+        // Do nothing
+    } else if (read.PKRangesFilter->Size() <= 3) {
+        pkRangesFilter = read.PKRangesFilter->DebugString();
+    } else {
+        pkRangesFilter = TStringBuilder() << "<" << read.PKRangesFilter->Size() << " ranges>";
     }
     return std::make_unique<TDiagnosticsEvent>(
         std::move(requestMessage), std::move(dotGraph), std::move(ssaProgram), std::move(pkRangesFilter), false);

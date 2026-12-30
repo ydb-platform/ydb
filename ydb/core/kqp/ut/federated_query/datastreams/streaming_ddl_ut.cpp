@@ -3092,9 +3092,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` AS
             DO BEGIN
-                PRAGMA pq.Consumer = "{consumer_name}";
                 INSERT INTO `{pq_source}`.`{output_topic}`
-                SELECT * FROM `{pq_source}`.`{input_topic}`
+                SELECT * FROM `{pq_source}`.`{input_topic}` WITH (CONSUMER = "{consumer_name}")
             END DO;)", "query_name"_a = queryName, "pq_source"_a = pqSourceName, "input_topic"_a = inputTopicName,
             "output_topic"_a = outputTopicName, "consumer_name"_a = consumerName));
 
@@ -3987,7 +3986,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             DropTopic(OutputTopic);
         }
 
-        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true, bool enableConsumerHint = false) {
+        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true, bool enableConsumerHint = true) {
             UsesSharedReading = sharedReading;
             auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
             featureFlags->SetEnableStreamingQueryDisposition(true);
@@ -4071,8 +4070,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         void CreateConsumerQueryWithSettings(const std::string& settings) {
             ExecQuery(fmt::format(R"(
                 CREATE STREAMING QUERY rewindQuery WITH ({settings}) AS DO BEGIN
-                    PRAGMA pq.Consumer = "test_consumer";
-                    INSERT INTO rewindSource.`{output_topic}` SELECT Data FROM rewindSource.`{input_topic}`;
+                    INSERT INTO rewindSource.`{output_topic}`
+                    SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
                 END DO;)", "settings"_a = settings, "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
         }
 
@@ -4116,14 +4115,13 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     };
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHint, SharedReading, TConsumerRewindFixture) {
-        InitConsumerRewind(SharedReading, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        InitConsumerRewind(SharedReading);
         Y_DEFER {
             DropTopics();
         };
 
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY rewindQuery AS DO BEGIN
-                PRAGMA pq.Consumer = "missing_default";
                 INSERT INTO rewindSource.`{output_topic}`
                 SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
             END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
@@ -4133,8 +4131,29 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         StopConsumerQuery();
     }
 
+    Y_UNIT_TEST_F(StreamingQueryConsumerPragmaCompatibility, TConsumerRewindFixture) {
+        InitConsumerRewind(true);
+        Y_DEFER {
+            DropTopics();
+        };
+        ExecExternalQuery(fmt::format("ALTER TOPIC `{}` ADD CONSUMER second_consumer;", InputTopic));
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                PRAGMA pq.Consumer = "test_consumer";
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data || "_default" AS Data FROM rewindSource.`{input_topic}`
+                UNION ALL
+                SELECT Data || "_override" AS Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "second_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        WaitForBothConsumerSessions();
+        WriteTopicMessage(InputTopic, "live");
+        ReadTopicMessages(OutputTopic, { "live_default", "live_override" }, TInstant::Zero(), /* sort */ true);
+        StopConsumerQuery();
+    }
+
     Y_UNIT_TEST_F(StreamingQueryConsumerHintSeparateSessions, TConsumerRewindFixture) {
-        InitConsumerRewind(true, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        InitConsumerRewind(true);
         Y_DEFER {
             DropTopics();
         };
@@ -4155,7 +4174,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHintUnionAll, SecondConsumerExists, TConsumerRewindFixture) {
-        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        InitConsumerRewind(false);
         Y_DEFER {
             DropTopics();
         };
@@ -4184,7 +4203,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {
-        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
+        InitConsumerRewind(false);
         Y_DEFER {
             DropTopics();
         };
@@ -4192,7 +4211,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         const auto checkError = [&](const std::string& consumer, const std::string& issue) {
             ExecQuery(fmt::format(R"(
                 CREATE STREAMING QUERY rewindQuery AS DO BEGIN
-                    PRAGMA pq.Consumer = "test_consumer";
                     INSERT INTO rewindSource.`{output_topic}`
                     SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "{consumer}");
                 END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer), EStatus::GENERIC_ERROR,
@@ -4203,7 +4221,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(TopicSelectConsumerHint, TConsumerRewindFixture) {
-        InitConsumerRewind(false, /* enableReadFrom */ false, /* enableConsumerHint */ true);
+        InitConsumerRewind(false, /* enableReadFrom */ false);
         Y_DEFER {
             DropTopics();
         };
@@ -4220,7 +4238,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
-        InitConsumerRewind(false);
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ false);
         Y_DEFER {
             DropTopics();
         };
@@ -4683,9 +4701,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY my_query WITH (READ_FROM = EARLIEST) AS DO BEGIN
-                {consumer}
-                INSERT INTO {source}`{output_topic}` SELECT * FROM {source}`{input_topic}`
-            END DO;)", "consumer"_a = WithConsumer ? "PRAGMA pq.Consumer = 'test_consumer';" : "", "source"_a = LocalTopics ? "" : "sourceName.",
+                INSERT INTO {source}`{output_topic}` SELECT * FROM {source}`{input_topic}`{consumer}
+            END DO;)", "consumer"_a = WithConsumer ? " WITH (CONSUMER = 'test_consumer')" : "", "source"_a = LocalTopics ? "" : "sourceName.",
             "input_topic"_a = inputTopic, "output_topic"_a = outputTopic));
         CheckScriptExecutionsCount(1, 1);
         ReadTopicMessages(outputTopic, { "data1", "data2" }, TInstant::Zero(), false, LocalTopics);

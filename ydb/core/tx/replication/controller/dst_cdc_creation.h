@@ -47,6 +47,7 @@ struct TCdcCreation {
     ui64 TablePartitionCount = 0;
     bool ActivateOnDetach = false;
     bool AttachExisting = false;
+    bool Switchover = false;
     bool NeedsDisable = false;
     bool NeedsTopicSetup = false;
     NKikimrSchemeOp::TCreateCdcStream& Definition;

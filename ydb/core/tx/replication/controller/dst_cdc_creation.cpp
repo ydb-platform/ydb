@@ -205,13 +205,13 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
     Ydb::Table::ChangefeedDescription expected, actual;
     FillChangefeedDescription(expected, Definition.GetStreamDescription());
     FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
-    NeedsDisable = AttachExisting && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    NeedsDisable = Switchover && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
     if (NeedsDisable) {
         expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
     }
     if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
         error = "CDC destination stream configuration changed";
-        if (AttachExisting && !Settings.StreamPathId && !Settings.TopicPathId) {
+        if (Switchover && !Settings.StreamPathId && !Settings.TopicPathId) {
             failure = ECdcCreateFailure::IncompatibleStream;
         }
         return false;

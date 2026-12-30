@@ -399,11 +399,21 @@ public:
             return result;
         }
 
+        auto parentDir = path.Parent();
+
+        auto guard = context.DbGuard();
+        context.MemChanges.GrabNewTxState(context.SS, OperationId);
+        context.MemChanges.GrabPath(context.SS, path.Base()->PathId);
+        context.MemChanges.GrabPath(context.SS, parentDir.Base()->PathId);
+
+        context.DbChanges.PersistTxState(OperationId);
+        context.DbChanges.PersistPath(path.Base()->PathId);
+        context.DbChanges.PersistPath(parentDir.Base()->PathId);
+
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxDropPQGroup, path.Base()->PathId);
         // Dirty hack: drop step must not be zero because 0 is treated as "hasn't been dropped"
         txState.MinStep = TStepId(1);
 
-        NIceDb::TNiceDb db(context.GetDB());
         SetPQShards(pqGroup, txState, context);
         SetPQBalancer(pqGroup, txState, context);
 
@@ -414,13 +424,9 @@ public:
         path.Base()->DropTxId = OperationId.GetTxId();
         path.Base()->LastTxId = OperationId.GetTxId();
 
-        context.SS->PersistTxState(db, OperationId);
-
         context.SS->TabletCounters->Simple()[COUNTER_PQ_GROUP_COUNT].Sub(1);
 
-        auto parentDir = path.Parent();
         ++parentDir.Base()->DirAlterVersion;
-        context.SS->PersistPathDirAlterVersion(db, parentDir.Base());
         context.SS->ClearDescribePathCaches(parentDir.Base());
         context.SS->ClearDescribePathCaches(path.Base());
 
@@ -436,8 +442,9 @@ public:
         return result;
     }
 
-    void AbortPropose(TProposeContext&) override {
-        Y_ABORT("no AbortPropose for TDropPQ");
+    void AbortPropose(TProposeContext& context) override {
+        YDB_LOG_NOTICE_CTX(context.Ctx, "");
+        context.SS->TabletCounters->Simple()[COUNTER_PQ_GROUP_COUNT].Add(1);
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {

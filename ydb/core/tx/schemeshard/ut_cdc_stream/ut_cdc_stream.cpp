@@ -182,6 +182,58 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream2"), {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST(DropTableWithStreamsOverInFlightLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (const auto& name : {"Stream1", "Stream2"}) {
+            TestCreateCdcStream(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                TableName: "Table"
+                StreamDescription {
+                  Name: "%s"
+                  Mode: ECdcStreamModeKeysOnly
+                  Format: ECdcStreamFormatProto
+                }
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        auto* inFlightCounter = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        inFlightCounter->SetType(COUNTER_IN_FLIGHT_OPS_TxDropPQGroup);
+        inFlightCounter->SetInFlightLimit(1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table", {NKikimrScheme::StatusResourceExhausted});
+        env.TestWaitNotification(runtime, txId);
+
+        auto check = [&]() {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
+            for (const auto& name : {"Stream1", "Stream2"}) {
+                const TString streamPath = TStringBuilder() << "/MyRoot/Table/" << name;
+                TestDescribeResult(DescribePrivatePath(runtime, streamPath), {
+                    NLs::PathExist,
+                    NLs::CheckPathState(),
+                });
+                TestDescribeResult(DescribePrivatePath(runtime, streamPath + "/streamImpl"), {
+                    NLs::PathExist,
+                    NLs::CheckPathState(),
+                });
+            }
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+    }
+
     Y_UNIT_TEST(VirtualTimestamps) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()

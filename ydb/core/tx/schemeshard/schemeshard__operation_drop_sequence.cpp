@@ -312,12 +312,19 @@ public:
             return result;
         }
 
+        auto guard = context.DbGuard();
+        context.MemChanges.GrabNewTxState(context.SS, OperationId);
+        context.MemChanges.GrabPath(context.SS, path->PathId);
+        context.MemChanges.GrabPath(context.SS, parent->PathId);
+
+        context.DbChanges.PersistTxState(OperationId);
+        context.DbChanges.PersistPath(path->PathId);
+        context.DbChanges.PersistPath(parent->PathId);
+
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxDropSequence, path->PathId);
         txState.State = TTxState::DropParts;
         // Dirty hack: drop step must not be zero because 0 is treated as "hasn't been dropped"
         txState.MinStep = TStepId(1);
-
-        NIceDb::TNiceDb db(context.GetDB());
 
         for (const auto& shardIdxProto : sequenceInfo->Sharding.GetSequenceShards()) {
             TShardIdx shardIdx = FromProto(shardIdxProto);
@@ -332,14 +339,10 @@ public:
         path->PathState = TPathElement::EPathState::EPathStateDrop;
         path->DropTxId = OperationId.GetTxId();
         path->LastTxId = OperationId.GetTxId();
-        context.SS->PersistLastTxId(db, path.Base());
-
-        context.SS->PersistTxState(db, OperationId);
 
         context.SS->TabletCounters->Simple()[COUNTER_SEQUENCE_COUNT].Add(-1);
 
         ++parent->DirAlterVersion;
-        context.SS->PersistPathDirAlterVersion(db, parent.Base());
         context.SS->ClearDescribePathCaches(parent.Base());
         context.SS->ClearDescribePathCaches(path.Base());
 
@@ -352,8 +355,9 @@ public:
         return result;
     }
 
-    void AbortPropose(TProposeContext&) override {
-        Y_ABORT("no AbortPropose for TDropSequence");
+    void AbortPropose(TProposeContext& context) override {
+        YDB_LOG_NOTICE_CTX(context.Ctx, "");
+        context.SS->TabletCounters->Simple()[COUNTER_SEQUENCE_COUNT].Add(1);
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {

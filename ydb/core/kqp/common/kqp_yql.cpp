@@ -273,6 +273,10 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         } else if (name == TKqpReadTableFullTextIndexSettings::TokensSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.Tokens = tuple.Value().Cast().Ptr();
+        } else if (name == TKqpReadTableFullTextIndexSettings::AllowProbeSettingName) {
+            // Internal valueless marker from the optimizer, not a user option.
+            YQL_ENSURE(tuple.Ref().ChildrenSize() == 1, "AllowProbe setting must not have a value");
+            settings.AllowProbe = true;
         } else if (name == TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName) {
             // Value is a 2-element list: [Atom(columnName), valueExpr].
             YQL_ENSURE(tuple.Value().IsValid());
@@ -349,6 +353,10 @@ NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExp
             .Name().Build(TokensSettingName)
             .Value(Tokens)
             .Done());
+    }
+
+    if (AllowProbe) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(AllowProbeSettingName).Done());
     }
 
     for (const auto& [name, value] : PrefixColumns) {

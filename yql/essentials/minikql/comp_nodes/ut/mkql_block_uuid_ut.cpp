@@ -26,9 +26,8 @@ const TGUID Uuid2 = ParseUuid("bbbbbbbb-bbbbbbbb-bbbbbbbb-bbbbbbbb");
 const TGUID Uuid3 = ParseUuid("cccccccc-cccccccc-cccccccc-cccccccc");
 
 template <typename T>
-void TestIdentityKernel(T input, T expected) {
-    TBlockHelper().TestKernelFuzzied(input, expected,
-                                     [](TSetup<false>&, TRuntimeNode node) { return node; });
+void TestIdentityKernel(const T& input, const T& expected) {
+    TBlockHelper().TestBlockOperation(expected, [](TSetup<false>&, TRuntimeNode node) { return node; }, input);
 }
 
 } // namespace

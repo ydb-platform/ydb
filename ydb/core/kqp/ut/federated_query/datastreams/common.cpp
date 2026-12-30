@@ -203,6 +203,9 @@ std::shared_ptr<TKikimrRunner> TStreamingTestFixture::GetKikimrRunner() {
         featureFlags.SetDisableOldSecretCreation(false);
         featureFlags.SetDisableOldSecrets(false);
         featureFlags.SetEnableStreamingQueries(true);
+        if (!featureFlags.HasEnableStreamingQueryConsumerHint()) {
+            featureFlags.SetEnableStreamingQueryConsumerHint(true);
+        }
         featureFlags.SetEnableSchemaSecrets(true);
 
         auto& queryServiceConfig = *AppConfig->MutableQueryServiceConfig();

@@ -94,7 +94,8 @@ void TQueryReplayApp::Start() {
     FunctionRegistry.Reset(NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry())->Clone());
     NKikimr::NMiniKQL::FillStaticModules(*FunctionRegistry);
     AppData.Reset(new NKikimr::TAppData(0, 0, 0, 0, {}, TypeRegistry.Get(), FunctionRegistry.Get(), nullptr, nullptr));
-    AppData->Counters = MakeIntrusive<NMonitoring::TDynamicCounters>(new NMonitoring::TDynamicCounters());
+    AppData->Counters = MakeIntrusive<NMonitoring::TDynamicCounters>(
+        NMonitoring::TCountableBase::EVisibility::Unspecified);
     ActorSystem.Reset(new TActorSystem(setup, AppData.Get(), LogSettings));
     ActorSystem->Start();
     ActorSystem->Register(NKikimr::NKqp::CreateKqpResourceManagerActor({}, nullptr));

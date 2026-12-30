@@ -5,6 +5,7 @@ ENV(YDB_WORKLOAD_PATH="ydb/tests/stress/olap_workload/olap_workload")
 
 TEST_SRCS(
     test_workload.py
+    test_move_data.py
 )
 
 REQUIREMENTS(ram:32 cpu:2)
@@ -17,7 +18,9 @@ DEPENDS(
 
 PEERDIR(
     ydb/tests/library
+    ydb/tests/library/fixtures
     ydb/tests/library/stress
+    ydb/tests/olap/common
     ydb/tests/stress/common
 )
 

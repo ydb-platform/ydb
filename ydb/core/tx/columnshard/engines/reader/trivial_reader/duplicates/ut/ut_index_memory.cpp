@@ -40,7 +40,7 @@ using namespace NKikimr::NOlap::NReader;
 
 namespace {
 
-constexpr ui32 PkColumnId = 0;
+constexpr ui32 PkColumnId = 1;
 constexpr ui32 BloomIndexId = 1002;
 constexpr ui32 UnrelatedIndexId = 1003;
 constexpr ui64 BloomPayloadBytes = 4096;

@@ -98,6 +98,14 @@ message TEvComputeActorState {
 message TEvComputeStateRequest {
 }
 
+// Disjoint reservations on one node. Keep bytes until the executer sums all nodes.
+message TDqQueryMemory {
+    optional uint64 TaskMemoryBytes = 1; // excludes extra memory
+    optional uint64 ExtraMemoryBytes = 2;
+    optional uint64 ChannelMemoryBytes = 3;
+    optional uint64 ArrowMemoryBytes = 4;
+}
+
 message TEvNodeState {
     optional uint32 NodeId = 1; // by default == Sender.NodeId()
 
@@ -115,6 +123,7 @@ message TEvNodeState {
     optional uint64 LocalInflightBytes  = 10;
 
     optional uint64 MemQueryAllocated   = 11; // the query (executer) on this node: memory held via the resource manager
+    optional TDqQueryMemory QueryMemory = 12;
 }
 
 message TEvComputeChannelData {

@@ -3809,22 +3809,11 @@ bool TTableInfo::CheckSplitByLoad(
     const ui64 MIN_ROWS_FOR_SPLIT_BY_LOAD = 0;
     const ui64 MIN_SIZE_FOR_SPLIT_BY_LOAD = 0;
 
-    const auto& policy = PartitionConfig().GetPartitioningPolicy();
-
     const auto settings = GetEffectiveSplitByLoadSettings(mainTableForIndex);
     const i64 cpuPercentage = settings.GetCpuPercentageThreshold();
     const float cpuUsageThreshold = 0.01 * (cpuPercentage ? cpuPercentage : (i64)splitSettings.FastSplitCpuPercentageThreshold);
 
-    ui64 maxShards = policy.GetMaxPartitionsCount();
-    if (maxShards == 0) {
-        if (mainTableForIndex) {
-            // For index table maxShards defaults to a number of partitions of its main table
-            maxShards = mainTableForIndex->GetPartitions().size();
-        } else {
-            // Don't want to trigger "too many shards" or "too many readsets" errors
-            maxShards = splitSettings.SplitByLoadMaxShardsDefault;
-        }
-    }
+    const ui64 maxShards = GetMaxPartitionsCount(splitSettings.MaxPartitionsCountDefault);
 
     // NOTE: Do not suggest splitting-by-load, if the expected number of partitions
     //       (taking into account all in-flight split operations) already exceeds

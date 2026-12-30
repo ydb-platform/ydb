@@ -130,10 +130,8 @@ inline TRuntimeNode ConvertValueToLiteralNode(TProgramBuilder& pb, const TGUID& 
         NUdf::TStringRef(reinterpret_cast<const char*>(&uuid), sizeof(uuid)));
 }
 
-inline TRuntimeNode ConvertValueToLiteralNode(TProgramBuilder& pb, TTestDyNumber value) {
-    const auto parsed = NDyNumber::ParseDyNumberString(value.Value);
-    MKQL_ENSURE(parsed, "Invalid DyNumber literal: " << value.Value);
-    return pb.NewDataLiteral<NUdf::EDataSlot::DyNumber>(*parsed);
+inline TRuntimeNode ConvertValueToLiteralNode(TProgramBuilder& pb, const TTestDyNumber& value) {
+    return pb.NewDataLiteral<NUdf::EDataSlot::DyNumber>(value.ToBytes());
 }
 
 inline TRuntimeNode ConvertValueToLiteralNode(TProgramBuilder& pb, const TUtf8& utf8Node) {

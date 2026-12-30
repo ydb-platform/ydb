@@ -161,6 +161,19 @@ std::string RemoveSpaces(const std::string& str)
     return res;
 }
 
+TEST(TYTreeSerializationTest, ConvertToBinaryYsonString)
+{
+    const std::array inputs = {
+        TYsonStringBuf("{key=[1;2]}"),
+        TYsonStringBuf("key=1;other=2;", EYsonType::MapFragment),
+        TYsonStringBuf("1;2;", EYsonType::ListFragment),
+    };
+    for (auto yson : inputs) {
+        EXPECT_EQ(ConvertToYsonString(yson), ConvertToYsonString(yson, EYsonFormat::Binary));
+    }
+    EXPECT_THROW(ConvertToYsonString(TYsonStringBuf("{key=}")), std::exception);
+}
+
 TEST(TYTreeSerializationTest, All)
 {
     TYsonString canonicalYson(TStringBuf(

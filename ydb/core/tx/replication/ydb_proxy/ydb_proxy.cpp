@@ -28,6 +28,13 @@ using namespace NYdb::NTopic;
 using namespace NYdb::NExport;
 using namespace NYdb::NOperation;
 
+EAuthFailurePolicy GetAuthFailurePolicy(const NKikimrReplication::TConnectionParams& params) {
+    if (!params.GetEndpoint().empty() && params.HasStaticCredentials()) {
+        return EAuthFailurePolicy::StaticLoginInitialization;
+    }
+    return EAuthFailurePolicy::SourceRejectionOnly;
+}
+
 void TEvYdbProxy::TReadTopicResult::Out(IOutputStream& out) const {
     out << "{"
         << " PartitionId: " << PartitionId

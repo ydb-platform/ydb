@@ -15,6 +15,11 @@ test_default_startup() {
         --publish 127.0.0.1::8765 \
         --volume "${BACKUP_VOLUME}:/backup"
     wait_for_healthy "$container"
+    if [[ -n "${EXPECTED_YDBD_VERSION:-}" ]]; then
+        run_sql "$container" 'SELECT version() AS server_version;' --format json-unicode |
+            jq -se --arg expected "$EXPECTED_YDBD_VERSION" \
+                '. == [{"server_version": $expected}] or error("Expected YDB version \($expected), got \(.)")' >/dev/null
+    fi
     grpc_port=$(published_port "$container" 2136)
     mon_port=$(published_port "$container" 8765)
     docker run --rm --pull never --network host --entrypoint /ydb "$IMAGE" \

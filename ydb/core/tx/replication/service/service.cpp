@@ -43,12 +43,14 @@ class TSessionInfo {
 
     public:
         const TActorId ActorId;
+        const TString CredentialInstanceId;
         const TMetricsConfig::EMetricsLevel MetricsLevel;
         TRowVersion Heartbeat = TRowVersion::Min();
 
         explicit TWorkerInfo(const TActorId& actorId, const NKikimrReplication::TReplicationLocationConfig& location, TMetricsConfig::EMetricsLevel metricsLevel,
-            ui64 workerId, NMonitoring::TDynamicCounterPtr& countersRoot)
+            ui64 workerId, NMonitoring::TDynamicCounterPtr& countersRoot, const TString& credentialInstanceId)
             : ActorId(actorId)
+            , CredentialInstanceId(credentialInstanceId)
             , MetricsLevel(metricsLevel)
             , Location(location)
             , WorkerId(workerId)
@@ -262,11 +264,11 @@ public:
     }
 
     TActorId RegisterWorker(IActorOps* ops, const TWorkerId& id, IActor* actor, ui32 poolId,
-        const NKikimrReplication::TReplicationLocationConfig& replicationLocation, TMetricsConfig::EMetricsLevel metricsLevel)
+        const NKikimrReplication::TReplicationLocationConfig& replicationLocation, TMetricsConfig::EMetricsLevel metricsLevel, const TString& credentialInstanceId)
     {
         auto res = Workers.emplace(id, TWorkerInfo{
             ops->Register(actor, TMailboxType::HTSwap, poolId),
-            replicationLocation, metricsLevel, id.WorkerId(), AppData()->Counters
+            replicationLocation, metricsLevel, id.WorkerId(), AppData()->Counters, credentialInstanceId
         });
 
         const auto& worker = res.first->second;
@@ -307,13 +309,18 @@ public:
         Workers.erase(it);
     }
 
-    template <typename... Args>
-    void StopWorker(IActorOps* ops, const TActorId& id, Args&&... args) {
+    void StopWorker(IActorOps* ops, const TActorId& id, NKikimrReplication::TEvWorkerStatus::EReason reason,
+            const TEvWorker::TEvGone& gone) {
         auto it = ActorIdToWorkerId.find(id);
         Y_ABORT_UNLESS(it != ActorIdToWorkerId.end());
 
-        // actor already stopped
-        SendWorkerStatus(ops, it->second, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED, std::forward<Args>(args)...);
+        auto status = MakeHolder<TEvService::TEvWorkerStatus>(it->second, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            reason, gone.ErrorDescription);
+        if (gone.Status == TEvWorker::TEvGone::AUTH_ERROR) {
+            status->Record.SetErrorKind(NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION);
+            status->Record.SetCredentialInstanceId(Workers.at(it->second).CredentialInstanceId);
+        }
+        ops->Send(ActorId, status.Release());
 
         IndexBuildWorkers.erase(it->second);
         PendingIndexTxIds.erase(it->second);
@@ -599,11 +606,12 @@ private:
 struct TStaticCredentialsKey {
     TString User;
     TString PasswordFingerprint;
+    TString CredentialInstanceId;
 
     bool operator==(const TStaticCredentialsKey&) const = default;
 
     size_t Hash() const {
-        return MultiHash(User, PasswordFingerprint);
+        return MultiHash(User, PasswordFingerprint, CredentialInstanceId);
     }
 };
 
@@ -678,7 +686,8 @@ struct TConnectionParams: std::tuple<TString, TString, bool, TString, TCredentia
         switch (params.GetCredentialsCase()) {
         case NKikimrReplication::TConnectionParams::kStaticCredentials:
             return TConnectionParams(endpoint, database, ssl, caCert, TStaticCredentialsKey{
-                params.GetStaticCredentials().GetUser(), FingerprintCredential(params.GetStaticCredentials().GetPassword())});
+                params.GetStaticCredentials().GetUser(), FingerprintCredential(params.GetStaticCredentials().GetPassword()),
+                params.GetCredentialInstanceId()});
         case NKikimrReplication::TConnectionParams::kOAuthToken:
             return TConnectionParams(endpoint, database, ssl, caCert, TOAuthCredentialsKey{
                 FingerprintCredential(params.GetOAuthToken().GetToken())});
@@ -814,6 +823,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             .MaxMemoryUsageBytes(1_MB)
             .ConsumerName(settings.GetConsumerName())
             .RetryOnSchemeError(settings.GetRetryOnSchemeError())
+            .AuthFailurePolicy(GetAuthFailurePolicy(params))
             .AutoCommit(autoCommit)
             .ReportStats(reportStats)
             .FailOnDataLoss(failOnDataLoss)
@@ -940,7 +950,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
                 cmd.HasProcessedSourceOffset() ? TMaybe<ui64>(cmd.GetProcessedSourceOffset()) : Nothing()),
             poolId,
             cmd.GetReplicationLocation(),
-            cmd.GetMetricsLevel()
+            cmd.GetMetricsLevel(),
+            readerSettings.GetConnectionParams().GetCredentialInstanceId()
         );
         WorkerActorIdToSession[actorId] = controller.GetTabletId();
     }
@@ -1173,7 +1184,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         YDB_LOG_INFO("Worker has gone",
             {"worker", ev->Sender});
         WorkerActorIdToSession.erase(ev->Sender);
-        session->StopWorker(this, ev->Sender, ToReason(ev->Get()->Status), ev->Get()->ErrorDescription);
+        session->StopWorker(this, ev->Sender, ToReason(ev->Get()->Status), *ev->Get());
     }
 
     void Handle(TEvWorker::TEvStatus::TPtr& ev) {
@@ -1220,6 +1231,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         case TEvWorker::TEvGone::SCHEME_ERROR:
         case TEvWorker::TEvGone::DATA_ERROR:
         case TEvWorker::TEvGone::DATA_LOSS:
+        case TEvWorker::TEvGone::AUTH_ERROR:
             return NKikimrReplication::TEvWorkerStatus::REASON_ERROR;
         default:
             return NKikimrReplication::TEvWorkerStatus::REASON_UNSPECIFIED;

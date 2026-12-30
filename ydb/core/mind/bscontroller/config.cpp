@@ -1020,6 +1020,7 @@ namespace NKikimr::NBsController {
             // apply created/deleted groups and the ones moved to another storage pool: their status and the space
             // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
+                UpdateGroupAvailableSize(base ? base->second.Get() : nullptr, overlay->second.Get());
                 if (overlay->second && (!base || base->second->FailRealmStates != overlay->second->FailRealmStates)) {
                     // Role changes can invalidate a cached RED without another metrics report.
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
@@ -2225,6 +2226,7 @@ namespace NKikimr::NBsController {
             settings->AddPDiskSpaceColorBorder(PDiskSpaceColorBorder);
             settings->AddDatabaseSpaceBlockColor(DatabaseSpace.GetBlockColor());
             settings->AddDatabaseSpaceUnblockColor(DatabaseSpace.GetUnblockColor());
+            settings->AddEnableSeparateDatabaseSpaceErrors(DatabaseSpace.GetSeparateErrors());
             settings->AddEnableGroupLayoutSanitizer(GroupLayoutSanitizerEnabled);
             // TODO: settings->AddSerialManagementStage(SerialManagementStage);
             settings->AddAllowMultipleRealmsOccupation(AllowMultipleRealmsOccupation);

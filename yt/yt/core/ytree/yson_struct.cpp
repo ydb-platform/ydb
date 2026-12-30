@@ -1,11 +1,15 @@
 #include "yson_struct.h"
 
 #include <yt/yt/core/yson/consumer.h>
+#include <yt/yt/core/yson/pull_parser.h>
+#include <yt/yt/core/yson/pull_parser_deserialize.h>
 
 #include <yt/yt/core/ytree/node.h>
 #include <yt/yt/core/ytree/ypath_detail.h>
 
 #include <util/generic/algorithm.h>
+
+#include <util/stream/mem.h>
 
 #include <util/system/platform.h>
 
@@ -93,6 +97,25 @@ void TYsonStructBase::Load(
 }
 
 void TYsonStructBase::Load(
+    TYsonStringBuf yson,
+    const TYsonStructLoadOptions& options)
+{
+    if (!yson || yson.GetType() != EYsonType::Node) {
+        THROW_ERROR_EXCEPTION("Expected a YSON node when loading a YSON struct");
+    }
+
+    TMemoryInput input(yson.AsStringBuf());
+    TYsonPullParser parser(&input, EYsonType::Node);
+    TYsonPullParserCursor cursor(&parser);
+    MaybeSkipAttributes(&cursor);
+    Load(&cursor, options);
+    if (!cursor->IsEndOfStream()) {
+        THROW_ERROR_EXCEPTION("Expected end of stream after parsing YSON, found %Qlv",
+            cursor->GetType());
+    }
+}
+
+void TYsonStructBase::Load(
     INodePtr node,
     bool postprocess,
     bool setDefaults,
@@ -123,6 +146,21 @@ void TYsonStructBase::Load(
 }
 
 void TYsonStructBase::Load(
+    TYsonStringBuf yson,
+    bool postprocess,
+    bool setDefaults,
+    const std::function<NYPath::TYPath()>& pathGetter)
+{
+    Load(
+        yson,
+        TYsonStructLoadOptions{
+            .Postprocess = postprocess,
+            .SetDefaults = setDefaults,
+            .PathGetter = pathGetter,
+        });
+}
+
+void TYsonStructBase::Load(
     INodePtr node,
     bool postprocess,
     bool setDefaults,
@@ -140,6 +178,17 @@ void TYsonStructBase::Load(
     const NYPath::TYPath& path)
 {
     Load(cursor, postprocess, setDefaults, [&] {
+        return path;
+    });
+}
+
+void TYsonStructBase::Load(
+    TYsonStringBuf yson,
+    bool postprocess,
+    bool setDefaults,
+    const NYPath::TYPath& path)
+{
+    Load(yson, postprocess, setDefaults, [&] {
         return path;
     });
 }

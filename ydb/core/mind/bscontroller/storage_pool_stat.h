@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "types.h"
 
 namespace NKikimr::NBsController {
 
@@ -21,6 +22,7 @@ namespace NKikimr::NBsController {
             ::NMonitoring::TDynamicCounters::TCounterPtr NumRed;
             ::NMonitoring::TDynamicCounters::TCounterPtr NumBlack;
             ::NMonitoring::TDynamicCounters::TCounterPtr AllocatedSize;
+            ::NMonitoring::TDynamicCounters::TCounterPtr AvailableSize;
 
             TStoragePoolCounters(::NMonitoring::TDynamicCounterPtr counters, TString id, TString name, ui64 allocatedSize)
                 : Id(std::move(id))
@@ -38,8 +40,10 @@ namespace NKikimr::NBsController {
                 , NumRed(FlagsSubgroup->GetCounter("red"))
                 , NumBlack(FlagsSubgroup->GetCounter("black"))
                 , AllocatedSize(Subgroup->GetCounter("allocatedSize"))
+                , AvailableSize(Subgroup->GetCounter("availableSize"))
             {
                 *AllocatedSize = allocatedSize;
+                *AvailableSize = 0;
             }
 
             void Rename(const TString& name) {
@@ -128,6 +132,8 @@ namespace NKikimr::NBsController {
             Y_ABORT_UNLESS(it != Map.end());
             it->second.UpdateAllocatedSize(allocatedSizeIncrement);
         }
+
+        void UpdateAvailableSize(const TBoxStoragePoolId& id, i64 increment);
 
         static TString ConvertId(const std::tuple<ui64, ui64>& id) {
             return TStringBuilder() << std::get<0>(id) << ":" << std::get<1>(id);

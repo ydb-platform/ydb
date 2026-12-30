@@ -1851,7 +1851,8 @@ private:
     }
 
 private:
-    void AuditLogClearCachedError(const TTokenRecordBase& record, const TString& subject,
+    template <typename TTokenRecord>
+    void AuditLogClearCachedError(const TTokenRecord& record, const TString& subject,
             const TString& remoteAddress, const TString& clearId) const {
         AUDIT_LOG(
             const auto ticket = record.GetMaskedTicket();

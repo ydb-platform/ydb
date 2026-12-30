@@ -736,12 +736,12 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
             }
             return true;
         }
-    } else if (table->GetPartitions().size() >= table->GetMaxPartitionsCount()) {
+    } else if (table->GetPartitions().size() >= table->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault)) {
         // We cannot split as there are max partitions already
         YDB_LOG_DEBUG_CTX(ctx, "Do not want to split tablet by load: table already has max partitions",
             {"datashard", datashardId},
             {"currentPartitions", table->GetPartitions().size()},
-            {"maxPartitions", table->GetMaxPartitionsCount()},
+            {"maxPartitions", table->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault)},
         );
         return true;
     } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {

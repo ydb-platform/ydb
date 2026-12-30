@@ -15,8 +15,10 @@
 
 #include <yql/essentials/sql/settings/partitioning.h>
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/core/spark_meta/functions.h>
 #include <yql/essentials/utils/yql_paths.h>
 
+#include <util/generic/map.h>
 #include <util/generic/scope.h>
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
@@ -1689,6 +1691,39 @@ bool TSqlTranslation::TableRefImpl(const TRule_table_ref& node, TTableRef& resul
     return true;
 }
 
+namespace {
+
+TNodePtr BuildSparkFunctions(TPosition pos) {
+    TMap<TString, const NYql::NSpark::TFunction*> functions;
+    NYql::NSpark::EnumerateFunctions([&](const TString& name, const NYql::NSpark::TFunction&) {
+        functions.emplace(name, NYql::NSpark::FindYqlFunction(name));
+    });
+    const auto number = [pos](ui32 value) -> TNodePtr {
+        return new TCallNodeImpl(pos, "Uint32", {BuildQuotedAtom(pos, ToString(value))});
+    };
+    TVector<TNodePtr> rows;
+    for (const auto& [name, info] : functions) {
+        TVector<TNodePtr> args;
+        for (const auto& arg : info->ArgNames) {
+            args.push_back(BuildLiteralRawString(pos, arg));
+        }
+        TVector<TNodePtr> fields;
+        auto add = [&](const TString& label, TNodePtr value) {
+            value->SetLabel(label);
+            fields.push_back(std::move(value));
+        };
+        add("name", BuildLiteralRawString(pos, name));
+        add("is_aggregate", BuildLiteralBool(pos, info->IsAggregate));
+        add("min_args", number(info->MinArgs));
+        add("max_args", info->MaxArgs == Max<ui32>() ? BuildLiteralNull(pos) : number(info->MaxArgs));
+        add("arg_names", new TCallNodeImpl(pos, args.empty() ? "EmptyList" : "AsList", args));
+        rows.push_back(BuildStructure(pos, fields));
+    }
+    return new TCallNodeImpl(pos, "AsList", rows);
+}
+
+} // namespace
+
 TMaybe<TSourcePtr> TSqlTranslation::AsTableImpl(const TRule_table_ref& node) {
     const auto& block = node.GetBlock3();
 
@@ -1701,6 +1736,17 @@ TMaybe<TSourcePtr> TSqlTranslation::AsTableImpl(const TRule_table_ref& node) {
             Ctx_.Error(pos) << issue->GetMessage();
             Ctx_.IncrementMonCounter("sql_errors", "NormalizeTableFunctionError");
             return nullptr;
+        }
+
+        if (func == "sparkfunctions") {
+            if (!Ctx_.EnsureAvailable(pos, NYql::NFeature::SparkTranslator)) {
+                return TMaybe<TSourcePtr>(nullptr);
+            }
+            if (node.HasBlock1() || alt.HasBlock3()) {
+                Ctx_.Error(pos) << "SparkFunctions() accepts no cluster or arguments";
+                return TMaybe<TSourcePtr>(nullptr);
+            }
+            return BuildNodeSource(pos, BuildSparkFunctions(pos), /*wrapToList=*/false, Ctx_.EmitTableSource);
         }
 
         if (func == "astable") {

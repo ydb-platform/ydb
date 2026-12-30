@@ -1041,12 +1041,8 @@ static TTableInfo::TPtr MakeEmptyMergeTable(ui32 numPartitions) {
 
 Y_UNIT_TEST(MergeWalkStopsAtWidthCap) {
     auto table = MakeEmptyMergeTable(100);
-    const TForceShardSplitSettings forceSettings{
-        .ForceShardSplitDataSize = 4 * ui64(1000 * 1000 * 1000),
-        .DisableForceShardSplit = false,
-        .MergeBySizeEnabled = true,
-    };
     const TSplitSettings splitSettings;
+    const TForceShardSplitSettings forceSettings = splitSettings.GetForceShardSplitSettings();
 
     const TTabletId middleTabletId(10000 + 50);
     const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;
@@ -1074,13 +1070,9 @@ Y_UNIT_TEST(MergeWalkStopsAtWidthCap) {
 
 Y_UNIT_TEST(MergeWalkWidthCapConfigurable) {
     auto table = MakeEmptyMergeTable(100);
-    const TForceShardSplitSettings forceSettings{
-        .ForceShardSplitDataSize = 4 * ui64(1000 * 1000 * 1000),
-        .DisableForceShardSplit = false,
-        .MergeBySizeEnabled = true,
-    };
     TSplitSettings splitSettings;
     splitSettings.MaxShardsToMerge = 8;
+    const TForceShardSplitSettings forceSettings = splitSettings.GetForceShardSplitSettings();
 
     const TTabletId middleTabletId(10000 + 50);
     const TShardIdx middleShard = table->GetPartitions()[50]->ShardIdx;

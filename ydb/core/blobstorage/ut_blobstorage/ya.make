@@ -19,6 +19,7 @@ SRCS(
     block_race.cpp
     blob_checker.cpp
     bsc_cache.cpp
+    bsc_system_views.cpp
     cancellation.cpp
     counting_events.cpp
     corrupted_reads.cpp

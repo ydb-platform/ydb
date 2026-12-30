@@ -8,6 +8,8 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
@@ -368,6 +370,23 @@ ISubOperation::TPtr CreateDropTableIndexAtMainTable(TOperationId id, const TTxTr
     return MakeSubOperation<TDropIndexAtMainTable>(id, tx);
 }
 
+static TVector<ui32> UnclaimedPrefixLengths(const TPath& table, TOperationContext& context) {
+    TVector<ui32> result;
+    const auto& tableInfo = context.SS->Tables.at(table.Base()->PathId);
+    for (const auto& prefix : tableInfo->PartitionConfig().GetByKeyFilterPrefixes()) {
+        const ui32 len = prefix.GetPrefixLength();
+        const bool claimed = AnyOf(table.Base()->GetChildren(), [&](const auto& child) {
+            const auto* index = context.SS->Indexes.FindPtr(child.second);
+            return index && !context.SS->PathsById.at(child.second)->Dropped()
+                && (*index)->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter && (*index)->IndexKeys.size() == len;
+        });
+        if (!claimed) {
+            result.push_back(len);
+        }
+    }
+    return result;
+}
+
 TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpDropIndex);
 
@@ -496,8 +515,17 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
     bool isPrefixBloomIndex = false;
     ui32 droppedPrefixLen = 0;
     if (auto it = context.SS->Indexes.find(indexPath.Base()->PathId); it != context.SS->Indexes.end()) {
-        isPrefixBloomIndex = it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
-        droppedPrefixLen = it->second->IndexKeys.size();
+        if (it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+            isPrefixBloomIndex = true;
+            droppedPrefixLen = it->second->IndexKeys.size();
+        } else if (context.SS->IsUnresolvedLocalIndex(indexPath.Base()->PathId)
+            && !UnclaimedPrefixLengths(mainTablePath, context).empty())
+        {
+            // A generic drop could leave its filter behind
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Index " << indexPath.LeafName() << " lost its metadata; its Bloom filter cannot be identified,"
+                << " the index cannot be dropped yet")};
+        }
     }
 
     TVector<ISubOperation::TPtr> result;

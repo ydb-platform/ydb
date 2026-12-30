@@ -303,7 +303,12 @@ public:
             TUpdateInitializationContext uContext(&*originalEntity, &context, &Transaction, (ui64)OperationId.GetTxId());
             TConclusion<std::shared_ptr<ISSEntityUpdate>> conclusion = originalEntity->CreateUpdate(uContext);
             if (conclusion.IsFail()) {
-                errors.AddError(conclusion.GetErrorMessage());
+                // Explicit invalid parameters from columns, indexes and options are reported as BAD_REQUEST.
+                // Other failures (including duplicate objects) remain scheme errors.
+                const auto status = uContext.GetErrorStatus() == NKikimrScheme::StatusInvalidParameter
+                    ? NKikimrScheme::StatusInvalidParameter
+                    : NKikimrScheme::StatusSchemeError;
+                errors.AddError(status, conclusion.GetErrorMessage());
                 return result;
             }
             update = conclusion.DetachResult();

@@ -1,3 +1,5 @@
+#include "kqp_frontend_observer.h"
+
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
 #include <library/cpp/json/json_reader.h>
@@ -7,6 +9,7 @@
 namespace NKikimr::NKqp {
 namespace {
 
+using namespace NFrontendTests;
 using namespace NYdb;
 using namespace NYqlTests;
 
@@ -173,19 +176,14 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
 
     Y_UNIT_TEST_TWIN(ForcedOptimizerFallbackPragma, Native) {
         TCapturedLog logs(true);
-        TKikimrRunner kikimr(Settings(Native, 4, logs, true));
-        CreateTables(kikimr);
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto start = logs.Snapshot().size();
-        const auto result = session.ExecuteQuery("PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; " + Join,
-            NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        TKikimrRunner kikimr(Settings(Native, 4, logs, true).SetUseRealThreads(false));
+        kikimr.RunCall([&] { CreateTables(kikimr); return true; });
+        auto session = CreateQuerySession(kikimr);
+        const auto [result, frontend] = ExecuteObserved(kikimr, session, "PRAGMA ydb.OptFallbackToLegacyOptimizer = 'true'; " + Join,
+            NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         if (Native) {
-            const auto evidence = logs.Snapshot().substr(start);
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL frontend fallback:");
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "Forced fallback to legacy optimizer");
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
-            UNIT_ASSERT_C(!evidence.Contains("New YQL RBO lowering succeeded"), evidence);
+            frontend.AssertFallback("Forced fallback to legacy optimizer");
         }
     }
 
@@ -216,13 +214,12 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         TCapturedLog logs(true);
         auto settings = Settings(Native, 4, logs);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
-        TKikimrRunner kikimr(settings);
-        CreateTables(kikimr);
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto start = logs.Snapshot().size();
-        const auto result = session.ExecuteQuery(BindTables({"/Root/a"}) +
+        TKikimrRunner kikimr(settings.SetUseRealThreads(false));
+        kikimr.RunCall([&] { CreateTables(kikimr); return true; });
+        auto session = CreateQuerySession(kikimr);
+        const auto [result, frontend] = ExecuteObserved(kikimr, session, BindTables({"/Root/a"}) +
             "$x = RandomNumber(1); SELECT id FROM " + BoundTable(0), NQuery::TTxControl::NoTx(),
-            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(result.GetStats() && result.GetStats()->GetPlan());
         NJson::TJsonValue plan;
@@ -231,30 +228,25 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         UNIT_ASSERT_VALUES_EQUAL_C(tables.size(), 1, plan);
         UNIT_ASSERT_VALUES_EQUAL_C(tables.front()["name"].GetStringSafe(), "/Root/a", plan);
         if (Native) {
-            const auto evidence = logs.Snapshot().substr(start);
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL pragma configuration started");
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
+            frontend.AssertFallback("shared scalar value bindings");
         }
     }
 
     Y_UNIT_TEST_TWIN(ProviderPragmasSurviveLateFallback, Native) {
         TCapturedLog logs(true);
-        TKikimrRunner kikimr(Settings(Native, 4, logs));
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto start = logs.Snapshot().size();
+        TKikimrRunner kikimr(Settings(Native, 4, logs).SetUseRealThreads(false));
+        auto session = CreateQuerySession(kikimr);
         // Shared volatile calls request fallback during annotation, after the
         // native configuration pass has already applied all provider pragmas.
-        const auto result = session.ExecuteQuery(
+        const auto [result, frontend] = ExecuteObserved(kikimr, session,
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'without_common_type_fixup'); "
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'with_common_type_fixup'); "
             "PRAGMA ydb.OptDisableTopSort = 'true'; "
-            "$x = RandomNumber(1); SELECT 1;", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            "$x = RandomNumber(1); SELECT 1;", NQuery::TTxControl::BeginTx().CommitTx());
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1]]");
         if (Native) {
-            const auto evidence = logs.Snapshot().substr(start);
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL pragma configuration started");
-            UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
+            frontend.AssertFallback("shared scalar value bindings");
         }
     }
 

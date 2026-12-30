@@ -691,5 +691,12 @@ message TTableServiceConfig {
     optional TColumnExpressionValidationConfig ColumnExpressionValidationConfig = 164;
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
+<<<<<<< HEAD
     optional bool EnableHashJoinAny = 165 [default = false, (InvalidateCompileCache) = true];
+=======
+    optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
+
+    // Faster re-implementation of block slicing on the send side of the block hash shuffle connection
+    optional bool BlockHashShuffleConsumerFastPath = 166 [default = true, (InvalidateCompileCache) = false];
+>>>>>>> main
 };

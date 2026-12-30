@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -379,7 +380,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2;
-            )", "b == 2", "", R"([[[2];3u;[1800];[2000]]])"},
+            )", "b = 2", "", R"([[[2];3u;[1800];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, s.total, t2.c
@@ -390,7 +391,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2 AND s.total > 500;
-            )", "b == 2", "> 500", R"([[[2];[1800];[2000]]])"},
+            )", "b = 2", "> 500", R"([[[2];[1800];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, t2.c
@@ -400,7 +401,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.b = 2;
-            )", "b == 2", "", R"([[[2];[2000]]])"},
+            )", "b = 2", "", R"([[[2];[2000]]])"},
             {R"(
                 PRAGMA YqlSelect = 'force';
                 SELECT s.b, s.total, t2.c
@@ -411,7 +412,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 ) AS s
                 LEFT JOIN `/Root/t2` AS t2 ON s.b = t2.a
                 WHERE s.total = 1800;
-            )", "", "== 1800", R"([[[2];[1800];[2000]]])"},
+            )", "", "= 1800", R"([[[2];[1800];[2000]]])"},
         };
 
         for (const auto& testCase : testCases) {
@@ -1313,8 +1314,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(LeftJoinInequalityOnClause) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetEnableInlineJoinFiltersAfterCBO(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
         appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);

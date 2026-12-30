@@ -165,8 +165,7 @@ class SingleValueHolder(ValueHolder):
 
     def apply_value(self, value):
         if self._has_value:
-            print_error_with_usage(self, 'Value {0} already assigned by {1}, unexpected new value {2}'.format(
-                self.metainfo.name, self._value, value))
+            print_error_with_usage(self, f'Value {self.metainfo.name} already assigned')
         self._value = self.metainfo.apply_value(value)
         self._has_value = True
 
@@ -280,7 +279,9 @@ class ArgumentActions:
         return set_const
 
     @staticmethod
-    def default_action(arg, value):
+    def default_action(arg, value=None):
+        if value is None:
+            print_error_with_usage(arg, f'Missing value for {arg.metainfo.aliases[-1]}')
         arg._value.apply_value(value)
 
 
@@ -544,7 +545,7 @@ class ArgumentParser:
                     print_with_word_wrapping(line)
                 else:
                     opt, empty, help = line
-                    optional_empty_line = '' if len(opt) < max_length else '\n'
+                    optional_empty_line = '' if len(opt) < max_length - 2 else '\n'
                     print_with_word_wrapping(
                         f'{optional_empty_line}{help}',
                         initial_indent=f'  {opt:<{max_length-2}}',

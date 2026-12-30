@@ -4,7 +4,6 @@
 #include "blobstorage_synclog_private_events.h"
 #include "blobstorage_synclog_public_events.h"
 
-#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/vdisk/common/sublog.h>
 #include <ydb/core/blobstorage/vdisk/common/circlebufstream.h>
@@ -74,9 +73,7 @@ namespace NKikimr {
                     ctx.SelfID);
                 // The group checkpoint refers to the incarnation stored in the SyncLog
                 // entry point. A quiet disk may never trigger a trim or a log cut.
-                const bool persistIncarnation = !SlCtx->IsReadOnlyVDisk
-                    && AppData(ctx)->FeatureFlags.GetEnableVDiskGroupConfigPersistence();
-                PerformActions(ctx, persistIncarnation);
+                PerformActions(ctx, SlCtx->PersistGroupConfig);
                 UpdateCounters();
                 Become(&TThis::StateFunc);
             }

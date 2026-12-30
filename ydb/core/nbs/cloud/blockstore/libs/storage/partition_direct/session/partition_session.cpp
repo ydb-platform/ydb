@@ -34,10 +34,12 @@ TString TPartitionSession::GetRegistrationId() const
     return State.AtomicLoad()->GetRegistrationId();
 }
 
-TResultOrError<TString> TPartitionSession::Mount(const TString& clientId)
+TResultOrError<TString> TPartitionSession::Mount(
+    const TString& clientId,
+    ui64 mountSeqNumber)
 {
     auto next = MakeIntrusive<TPartitionSessionState>(*State.AtomicLoad());
-    auto result = next->Mount(clientId);
+    auto result = next->Mount(clientId, mountSeqNumber);
     if (!HasError(result)) {
         State.AtomicStore(next);
     }

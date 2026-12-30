@@ -213,7 +213,7 @@ void TMVP::TryGetOidcOptionsFromConfig(const NMvp::NOidcProxy::TOidcProxyConfig&
     OpenIdConnectSettings.AllowedProxyHosts.clear();
     for (const auto& host : config.GetAllowedProxyHosts()) {
         Cout << host << " added to allowed_proxy_hosts" << Endl;
-        OpenIdConnectSettings.AllowedProxyHosts.push_back(host);
+        OpenIdConnectSettings.AllowedProxyHosts.emplace_back(host);
     }
     Cout << "Finished processing allowed_proxy_hosts." << Endl;
 }

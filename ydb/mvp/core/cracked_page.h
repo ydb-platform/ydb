@@ -8,6 +8,15 @@
 
 namespace NMVP {
 
+struct TAllowedProxyHost {
+    TString Pattern;
+    TString Hostname;
+    bool HasPort;
+
+    TAllowedProxyHost(TString pattern);
+    TAllowedProxyHost(const char* pattern);
+};
+
 struct TCrackedPage {
     const TString Url;
     const TString Scheme;
@@ -21,7 +30,7 @@ struct TCrackedPage {
     bool IsSecureScheme() const;
     bool IsGrpcSchemeAllowed() const;
     bool IsHttpSchemeAllowed() const;
-    bool IsRequestedHostAllowed(const std::vector<TString>& allowedProxyHosts) const;
+    bool IsRequestedHostAllowed(const std::vector<TAllowedProxyHost>& allowedProxyHosts) const;
     bool TryGetHostAndPort(TStringBuf& scheme, TStringBuf& host, ui16& port) const;
 
 private:

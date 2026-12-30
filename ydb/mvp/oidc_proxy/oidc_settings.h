@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/mvp/core/cracked_page.h>
 #include <ydb/mvp/core/protos/mvp.pb.h>
 #include <util/datetime/base.h>
 #include <util/generic/hash.h>
@@ -35,7 +36,7 @@ struct TOpenIdConnectSettings {
     TString AuthorizationServerAddress;
     TString SecretName;
     TString ClientSecret;
-    std::vector<TString> AllowedProxyHosts;
+    std::vector<TAllowedProxyHost> AllowedProxyHosts;
     TString WhoamiExtendedInfoEndpoint;
     TDuration DefaultRequestTimeout = DEFAULT_REQUEST_TIMEOUT;
     THashMap<TStringBuf, TDuration> RequestTimeoutsByPath;

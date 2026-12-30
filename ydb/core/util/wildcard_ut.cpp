@@ -4,19 +4,43 @@
 namespace NKikimr {
 Y_UNIT_TEST_SUITE(TWildcardTest) {
     Y_UNIT_TEST(TestWildcard) {
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*/*"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some/test/string"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*string"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*str?ng"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*string"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*/test/*"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("", "*"));
-        UNIT_ASSERT(NKikimr::IsMatchesWildcard("", ""));
-        UNIT_ASSERT(!NKikimr::IsMatchesWildcard("some/test/string", "ssome*"));
-        UNIT_ASSERT(!NKikimr::IsMatchesWildcard("some/test/string", "*strring"));
-        UNIT_ASSERT(!NKikimr::IsMatchesWildcard("", "*/test/*"));
+        for (bool fullMatch : {false, true}) {
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*/*", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some/test/string", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*string", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*str?ng", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some*", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*string", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "*/test/*", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("", "*", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("", "", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("some/test/string", "ssome*", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("some/test/string", "*strring", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("", "*/test/*", fullMatch));
+
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net", "*.host.net", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net", "service.host.net", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("one.host.net.two.host.net", "*.host.net", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net", "**.host.net", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net", "*?.host.net", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("some/test/string", "some/*/str?ng", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("foo12bar34baz", "foo*bar*baz", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("foo12bar34baz", "foo*b?r*b?z", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("foobarbaz", "foo*bar*arbaz", fullMatch));
+            UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net", "service.*", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("service.host.net", "*.other.net", fullMatch));
+            UNIT_ASSERT(!NKikimr::IsMatchesWildcard("", "?", fullMatch));
+
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("service.host.net.other.net", "*.host.net", fullMatch), !fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("service.host.net.other.net", "service.host.net", fullMatch), !fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("service.host.net", "**.other.net", fullMatch), !fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("service.host.net", "*?.other.net", fullMatch), !fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("service.host.net", "", fullMatch), !fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("abxabyz", "*b?z", fullMatch), fullMatch);
+            UNIT_ASSERT_VALUES_EQUAL(NKikimr::IsMatchesWildcard("abxabyz/end", "*b?z*/end", fullMatch), fullMatch);
+        }
+        UNIT_ASSERT(NKikimr::IsMatchesWildcard("service.host.net.other.net", "*.host.net"));
     }
 
     Y_UNIT_TEST(TestWildcards) {
@@ -25,6 +49,7 @@ Y_UNIT_TEST_SUITE(TWildcardTest) {
         UNIT_ASSERT(NKikimr::IsMatchesWildcards("some/test/string", "*,ssome*,*strring"));
         UNIT_ASSERT(NKikimr::IsMatchesWildcards("some/test/string", "ssome*,*/*,*strring"));
         UNIT_ASSERT(NKikimr::IsMatchesWildcards("some/test/string", "ssome*,*/test/*,*strring"));
+        UNIT_ASSERT(NKikimr::IsMatchesWildcards("service.host.net.other.net", "*.other.org,*.host.net"));
     }
 }
 

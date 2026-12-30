@@ -13,6 +13,7 @@ SRCS(
 PEERDIR(
     library/cpp/cgiparam
     library/cpp/json
+    library/cpp/monlib/service
     library/cpp/protobuf/json
     ydb/library/actors/http
     ydb/core/audit

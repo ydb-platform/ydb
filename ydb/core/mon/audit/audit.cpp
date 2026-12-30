@@ -15,6 +15,7 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/stream/str.h>
+#include <util/string/strip.h>
 
 namespace NMonitoring::NAudit {
 
@@ -110,6 +111,14 @@ TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request) {
     TString remoteAddress = ToString(headers.Get(X_FORWARDED_FOR_HEADER).Before(',')); // Get the first address in the list
     if (remoteAddress.empty()) {
         remoteAddress = NKikimr::NAddressClassifier::ExtractAddress(request->Address->ToString());
+    }
+    return remoteAddress;
+}
+
+TString ExtractRemoteAddress(const IMonHttpRequest& request) {
+    TString remoteAddress(StripString(request.GetHeader(X_FORWARDED_FOR_HEADER).Before(',')));
+    if (remoteAddress.empty()) {
+        remoteAddress = NKikimr::NAddressClassifier::ExtractAddress(request.GetRemoteAddr());
     }
     return remoteAddress;
 }

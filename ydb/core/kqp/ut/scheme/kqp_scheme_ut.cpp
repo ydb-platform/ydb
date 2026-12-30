@@ -17984,7 +17984,6 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
     Y_UNIT_TEST(NullKeySchema) {
         TKikimrSettings runnerSettings;
         runnerSettings.WithSampleTables = false;
-        runnerSettings.AppConfig.MutableColumnShardConfig()->SetAllowNullableColumnsInPK(false);
         TTestHelper testHelper(runnerSettings);
 
         TVector<TTestHelper::TColumnSchema> schema = {
@@ -17994,11 +17993,11 @@ Y_UNIT_TEST_SUITE(KqpOlapScheme) {
         };
         TTestHelper::TColumnTableStore testTableStore;
         testTableStore.SetName("/Root/TableStoreTest").SetPrimaryKey({"id"}).SetSchema(schema);
-        testHelper.CreateTable(testTableStore, EStatus::SCHEME_ERROR);
+        testHelper.CreateTable(testTableStore);
 
         TTestHelper::TColumnTable testTable;
         testTable.SetName("/Root/ColumnTableTest").SetPrimaryKey({"id"}).SetSchema(schema);
-        testHelper.CreateTable(testTable, EStatus::SCHEME_ERROR);
+        testHelper.CreateTable(testTable);
     }
 
     Y_UNIT_TEST(DropColumnAfterInsert) {

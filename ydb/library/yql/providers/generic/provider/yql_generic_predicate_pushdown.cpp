@@ -751,7 +751,8 @@ TString FormatValue(const Ydb::Value& value) {
         case Ydb::Value::kUint64Value:
             return TStringBuilder() << value.uint64_value() << "ul";
         case Ydb::Value::kFloatValue: {
-            const auto literal = FloatToString(value.float_value(), PREC_AUTO_KEEP_FLOAT);
+            // YQL parses via double before narrowing to float. Round-trip the exact promotion to avoid double rounding.
+            const auto literal = FloatToString(static_cast<double>(value.float_value()), PREC_AUTO_KEEP_FLOAT);
             return std::isfinite(value.float_value()) ? literal + "f" : "Float(\"" + literal + "\")";
         }
         case Ydb::Value::kDoubleValue: {

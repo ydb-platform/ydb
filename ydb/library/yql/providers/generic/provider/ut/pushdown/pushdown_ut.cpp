@@ -906,6 +906,10 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
             TStringBuilder error;
             UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, compare, row, &proto, error), error);
             const auto sql = FormatExpression(proto.comparison().right_value());
+            if (type == "Float") {
+                const TString predicate = TStringBuilder() << "CAST(`n` AS Float) = " << sql;
+                UNIT_ASSERT_C(EvaluatePredicate(predicate, "n", TString(value)), value << " did not round-trip as " << sql);
+            }
             UNIT_ASSERT_STRINGS_EQUAL(sql, expected);
             const TString checkType = TStringBuilder() << "FormatType(TypeOf(" << sql << ")) = '" << type << "'";
             UNIT_ASSERT_C(EvaluatePredicate(checkType, "n", "0"), checkType);
@@ -921,7 +925,9 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         check("Int16", "-32768", "-32768s");
         check("Uint16", "65535", "65535us");
         check("Float", "1", "1.0f");
-        check("Float", "0.12345678", "0.12345678f");
+        // The shortest single-precision decimal 7.038531e-26 rounds to the next float via double.
+        check("Float", "7.038530691851209e-26", "7.038530691851209e-26f");
+        check("Float", "0.12345678", "0.12345678359270096f");
         check("Double", "1", "1.0");
         check("Double", "1.2345678901234567", "1.2345678901234567");
         check("Double", "1e-20", "1e-20");

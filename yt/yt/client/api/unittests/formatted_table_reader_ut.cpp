@@ -83,7 +83,11 @@ TEST_F(TFormattedTableReaderTest, OpeningAndReadyBlock)
     auto read = reader->Read();
     ASSERT_TRUE(write.IsSet());
     ASSERT_TRUE(read.IsSet());
-    EXPECT_EQ(read.GetOrCrash().ValueOrThrow().ToStringBuf(), "a");
+    EXPECT_EQ(
+        read.GetOrCrash()
+            .ValueOrThrow()
+            .ToStringBuf(),
+        "a");
     auto ready = reader->GetTimingStatistics();
     ASSERT_TRUE(ready.DataReadTiming);
     EXPECT_EQ(ready.DataReadTiming->WaitTime, opened.DataReadTiming->WaitTime);
@@ -104,10 +108,15 @@ TEST_F(TFormattedTableReaderTest, PendingBlock)
     EXPECT_EQ(pending.DataReadTiming->ReadTime, before.DataReadTiming->ReadTime);
     EXPECT_EQ(pending.DataReadTiming->IdleTime, before.DataReadTiming->IdleTime);
 
-    Pipe_->Write(MakeBlock('b')).GetOrCrash().ThrowOnError();
+    Pipe_->Write(MakeBlock('b')).GetOrCrash()
+        .ThrowOnError();
     ASSERT_TRUE(read.IsSet());
     ExpectIdle();
-    EXPECT_EQ(read.GetOrCrash().ValueOrThrow().ToStringBuf(), "b");
+    EXPECT_EQ(
+        read.GetOrCrash()
+            .ValueOrThrow()
+            .ToStringBuf(),
+        "b");
 }
 
 TEST_F(TFormattedTableReaderTest, RemoteSnapshot)
@@ -116,14 +125,20 @@ TEST_F(TFormattedTableReaderTest, RemoteSnapshot)
     auto nextRead = Reader_->Read().Apply(BIND([reader = Reader_] (const TSharedRef& /*block*/) {
         return reader->Read();
     }));
-    Pipe_->Write(MakeBlock('a', remoteTime)).GetOrCrash().ThrowOnError();
+    Pipe_->Write(MakeBlock('a', remoteTime)).GetOrCrash()
+        .ThrowOnError();
     auto first = Reader_->GetTimingStatistics();
     ASSERT_TRUE(first.Remote);
     EXPECT_EQ(first.Remote->TotalTime, remoteTime);
 
     ASSERT_FALSE(nextRead.IsSet());
-    Pipe_->Write(MakeBlock('b')).GetOrCrash().ThrowOnError();
-    EXPECT_EQ(nextRead.GetOrCrash().ValueOrThrow().ToStringBuf(), "b");
+    Pipe_->Write(MakeBlock('b')).GetOrCrash()
+        .ThrowOnError();
+    EXPECT_EQ(
+        nextRead.GetOrCrash()
+            .ValueOrThrow()
+            .ToStringBuf(),
+        "b");
     auto second = Reader_->GetTimingStatistics();
     ASSERT_TRUE(second.Remote);
     EXPECT_EQ(second.Remote->TotalTime, remoteTime);
@@ -133,8 +148,11 @@ TEST_F(TFormattedTableReaderTest, EndOfStream)
 {
     auto read = Reader_->Read();
     ASSERT_FALSE(read.IsSet());
-    Pipe_->Close().GetOrCrash().ThrowOnError();
-    EXPECT_FALSE(read.GetOrCrash().ValueOrThrow());
+    Pipe_->Close().GetOrCrash()
+        .ThrowOnError();
+    EXPECT_FALSE(
+        read.GetOrCrash()
+            .ValueOrThrow());
     ExpectIdle();
 }
 
@@ -142,7 +160,8 @@ TEST_F(TFormattedTableReaderTest, StreamError)
 {
     auto read = Reader_->Read();
     ASSERT_FALSE(read.IsSet());
-    Pipe_->Abort(TError("Input failed")).GetOrCrash().ThrowOnError();
+    Pipe_->Abort(TError("Input failed")).GetOrCrash()
+        .ThrowOnError();
     EXPECT_EQ(read.GetOrCrash().GetMessage(), "Input failed");
     ExpectIdle();
 }
@@ -151,7 +170,8 @@ TEST_F(TFormattedTableReaderTest, InvalidEnvelope)
 {
     auto read = Reader_->Read();
     ASSERT_FALSE(read.IsSet());
-    Pipe_->Write(PackRefs(std::vector<TSharedRef>{})).GetOrCrash().ThrowOnError();
+    Pipe_->Write(PackRefs(std::vector<TSharedRef>{})).GetOrCrash()
+        .ThrowOnError();
     EXPECT_FALSE(read.GetOrCrash().IsOK());
     ExpectIdle();
 }

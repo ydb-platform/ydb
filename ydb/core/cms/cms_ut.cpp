@@ -3209,6 +3209,28 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                    MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(1), 60000000));
     }
 
+    Y_UNIT_TEST(StateStorageMultiNodeHost)
+    {
+        TTestEnvOpts opts(5, 0);
+        opts.NRings = 3;
+        opts.RingSize = 1;
+        opts.NToSelect = 3;
+        TCmsTestEnv env(opts);
+
+        // The three replicas have different node IDs but share the same host.
+        for (const auto& action : {MakeAction(TAction::SHUTDOWN_HOST, "::1", 60000000),
+                                   MakeAction(TAction::REBOOT_HOST, "::1", 60000000),
+                                   MakeAction(TAction::RESTART_SERVICES, "::1", 60000000, "storage")}) {
+            const auto denied = env.CheckPermissionRequest("user", false, true, false, true,
+                MODE_KEEP_AVAILABLE, TStatus::DISALLOW_TEMP, action);
+            UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), "Too many unavailable state storage rings");
+        }
+
+        // The rejected host action must not affect a subsequent single-node request.
+        env.CheckPermissionRequest("user", false, true, false, true, MODE_KEEP_AVAILABLE, TStatus::ALLOW,
+            MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000));
+    }
+
     Y_UNIT_TEST(StateStorageTwoRings)
     {
         TTestEnvOpts options(5);

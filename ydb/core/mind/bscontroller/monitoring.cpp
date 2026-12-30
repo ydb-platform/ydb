@@ -1120,6 +1120,10 @@ void TBlobStorageController::RenderMonPage(IOutputStream& out) {
                             TABLED() { out << "Database space unblock color"; }
                             TABLED() { out << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(DatabaseSpace.GetUnblockColor()); }
                         }
+                        TABLER() {
+                            TABLED() { out << "Separate database space errors"; }
+                            TABLED() { out << (DatabaseSpace.GetSeparateErrors() ? "enabled" : "disabled"); }
+                        }
                     }
                 }
 
@@ -1453,6 +1457,10 @@ void TBlobStorageController::RenderDatabaseSpace(IOutputStream& out) {
                     TABLED() {
                         RenderSpaceColor(out, DatabaseSpace.GetEffectiveUnblockColor());
                     }
+                }
+                TABLER() {
+                    TABLED() { out << "Separate database space errors"; }
+                    TABLED() { out << (DatabaseSpace.GetSeparateErrors() ? "enabled" : "disabled"); }
                 }
             }
         }

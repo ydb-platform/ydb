@@ -779,9 +779,10 @@ class TDataShard
             struct To :             Column<6, NScheme::NTypeIds::Uint64> {};
             struct Body :           Column<7, NScheme::NTypeIds::String> { using Type = TString; };
             struct SplitTraj :      Column<8, NScheme::NTypeIds::String> { using Type = TString; };
+            struct Flags :          Column<9, NScheme::NTypeIds::Uint32> {};
 
             using TKey = TableKey<Seqno>;
-            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj>;
+            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj, Flags>;
         };
 
         struct PlanQueue : Table<7> {
@@ -1328,6 +1329,32 @@ class TDataShard
             using TColumns = TableColumns<LockId, Owner, CreatedOn, WriterIndex, ShardsPath, WriteSeqNum, WriteResult>;
         };
 
+        // KQP assigns one CommitId to all attempts to commit the same transaction.
+        // During ExecuteWrite each shard stores its TEvWriteResult under (CommitId, OriginalShardId)
+        // for replay on retry. It records an IMMEDIATE decision, a local commit vote or a permanent error.
+        // A non-fatal abort removes the vote so another attempt can proceed.
+        struct CommitResults : Table<48> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct OriginalShardId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct Result : Column<4, NScheme::NTypeIds::String> { using Type = NKikimrDataEvents::TEvWriteResult; };
+
+            using TKey = TableKey<CommitId, OriginalShardId>;
+            using TColumns = TableColumns<CommitId, OriginalShardId, OwnerNodeId, Result>;
+        };
+
+        // Link a retryable KQP commit to its locks for recovery and cleanup.
+        // A non-fatal abort can leave these links without a CommitResults entry.
+        struct CommitIdToLockIds : Table<47> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct LockId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct CleanupRequested : Column<4, NScheme::NTypeIds::Bool> {};
+
+            using TKey = TableKey<CommitId, LockId>;
+            using TColumns = TableColumns<CommitId, LockId, OwnerNodeId, CleanupRequested>;
+        };
+
         using TTables = SchemaTables<Sys, UserTables, TxMain, TxDetails, InReadSets, OutReadSets, PlanQueue,
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
@@ -1337,7 +1364,8 @@ class TDataShard
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
             LockVolatileDependencies, CdcStreamHeartbeats, MultiTxIds, MultiTxIdGraph, IndexBuildScans,
-            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches>;
+            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches,
+            CommitResults, CommitIdToLockIds>;
 
         // These settings are persisted on each Init. So we use empty settings in order not to overwrite what
         // was changed by the user
@@ -1412,6 +1440,8 @@ class TDataShard
             Sys_SubDomainTablesMetricsLevel = 48,
             Sys_LocksFormatVersion = 50,
             Sys_IndexBuildUploadGeneration = 51,
+            Sys_SubDomainSpaceReasons = 52,
+            Sys_SubDomainSpaceReasonsGeneration = 53,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -1810,12 +1840,13 @@ public:
                                    const TMap<std::pair<ui64, ui64>, TString>& outReadSets,
                                    TVector<THolder<TEvTxProcessing::TEvReadSet>> &preparedRS,
                                    TTransactionContext& txc,
-                                   const TActorContext& ctx);
+                                   const TActorContext& ctx,
+                                   ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSet(ui64 step, ui64 txId, ui64 source, ui64 target,
-                                                        const TString& body, ui64 seqno);
+                                                        const TString& body, ui64 seqno, ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSetExpectation(ui64 step, ui64 txId, ui64 source, ui64 target);
     void SendReadSet(const TActorContext& ctx, THolder<TEvTxProcessing::TEvReadSet>&& rs);
-    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags = 0);
     bool AddExpectation(ui64 target, ui64 step, ui64 txId);
     bool RemoveExpectation(ui64 target, ui64 txId);
     void SendReadSetExpectation(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target);
@@ -1824,7 +1855,7 @@ public:
     bool ProcessReadSetExpectation(TEvTxProcessing::TEvReadSet::TPtr& ev);
     void SendReadSets(const TActorContext& ctx,
                       TVector<THolder<TEvTxProcessing::TEvReadSet>> &&readsets);
-    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags);
     void SendDelayedAcks(const TActorContext& ctx, TVector<THolder<IEventHandle>>& delayedAcks) const;
     void GetCleanupReplies(TOperation* op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);
     void GetCleanupReplies(const TOperation::TPtr& op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);
@@ -2431,6 +2462,10 @@ public:
         return SubDomainOutOfSpace;
     }
 
+    bool IsSubDomainDiskQuotaExceeded() const { return SubDomainSpaceReasons & DiskQuotaExceeded; }
+    bool IsSubDomainStorageSpaceExhausted() const { return SubDomainSpaceReasons & StorageSpaceExhausted; }
+    TString RecordSubDomainSpaceRejection(bool dataEvent = false) const;
+
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetSubDomainTablesMetricsLevel() const
     {
         return SubDomainTablesMetricsLevel;
@@ -2569,6 +2604,25 @@ public:
 
     TVolatileTxManager& GetVolatileTxManager() { return VolatileTxManager; }
     const TVolatileTxManager& GetVolatileTxManager() const { return VolatileTxManager; }
+
+    // KQP reuses one CommitId across attempts of a logical commit. Each original shard
+    // stores its TEvWriteResult for replay on retry, even after a split or merge.
+    bool LoadCommitResults(NIceDb::TNiceDb& db, ui64 commitId, TWriteOperation::TCommitHistory& results);
+    void PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
+        const NKikimrDataEvents::TEvWriteResult& result);
+    // Record the physical LockId so cleanup can find its deltas by CommitId
+    // even if the lock itself is already gone.
+    void PersistCommitLockLink(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
+    // KQP holds a dedicated LongTxService lock across all attempts to commit the same
+    // transaction. Its id is the CommitId, distinct from the locks protecting the data.
+    // Subscribe once per CommitId so the shard can clean up saved results and linked
+    // locks if the KQP owner disappears without sending a rollback.
+    // Call after the last possible LocalDB restart because the subscription cannot be rolled back.
+    void TrackCommitOwner(ui64 commitId, ui32 ownerNodeId);
+    bool HasCommitState(ui64 commitId) const { return CommitOwners.contains(commitId); }
+    // On rollback or loss of the KQP owner, remove the retryable commit's saved results,
+    // lock links, remaining locks and uncommitted deltas.
+    bool CleanupCommit(ui64 commitId, TTransactionContext& txc);
 
     TConflictsCache& GetConflictsCache() { return ConflictsCache; }
 
@@ -3281,7 +3335,11 @@ private:
 
     std::optional<TPathId> SubDomainPathId;
     std::optional<TPathId> WatchingSubDomainPathId;
+    // Older readers require a boolean. A block without known reasons stays generic.
     bool SubDomainOutOfSpace = false;
+    static constexpr ui64 DiskQuotaExceeded = 1;
+    static constexpr ui64 StorageSpaceExhausted = 2;
+    ui64 SubDomainSpaceReasons = 0;
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel SubDomainTablesMetricsLevel =
         NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
 
@@ -3300,6 +3358,8 @@ private:
     // Persistent write-only locks collected during split to transfer to dst shards.
     // Populated in TTxStartSplit when all remaining locks are qualifying (persistent, no reads).
     TVector<NKikimrTxDataShard::TSplitSrcLockInfo> SrcLocksToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitResult> SrcCommitResultsToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitLockLink> SrcCommitLockLinksToTransfer;
     // TODO: make this persitent
     THashSet<ui64> ReceiveSnapshotsFrom;
     ui64 DstSplitOpId;
@@ -3467,6 +3527,15 @@ private:
     TSnapshotManager SnapshotManager;
     TSchemaSnapshotManager SchemaSnapshotManager;
     TVolatileTxManager VolatileTxManager;
+    struct TCommitOwner {
+        ui32 NodeId;
+        bool CleanupRequested = false;
+    };
+    THashMap<ui64, TCommitOwner> CommitOwners;
+    void RestoreCommitOwner(ui64 commitId, ui32 ownerNodeId, bool cleanupRequested = false);
+    bool LoadCommitOwners(NIceDb::TNiceDb& db);
+    void StartCommitSubscriptions();
+    void ResumeCommitCleanup(ui64 commitId);
     TConflictsCache ConflictsCache;
     TCdcStreamScanManager CdcStreamScanManager;
     TCdcStreamHeartbeatManager CdcStreamHeartbeatManager;
@@ -4309,9 +4378,8 @@ protected:
             ev->Record.MutableTableStats()->SetTxRejectedByOverload(TabletCounters->Cumulative()[COUNTER_PREPARE_OVERLOADED].Get() + TabletCounters->Cumulative()[COUNTER_WRITE_OVERLOADED].Get());
             ev->Record.MutableTableStats()->SetTxRejectedBySpace(
                 TabletCounters->Cumulative()[COUNTER_PREPARE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
               + TabletCounters->Cumulative()[COUNTER_WRITE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
+              + TabletCounters->Cumulative()[COUNTER_DATABASE_SPACE_REJECTED].Get()
             );
 
             ev->Record.MutableTableStats()->SetTxCompleteLagMsec(TabletCounters->Simple()[COUNTER_TX_COMPLETE_LAG].Get());

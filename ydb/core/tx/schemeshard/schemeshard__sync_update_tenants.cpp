@@ -100,8 +100,15 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
 
         TSubDomainInfo::TPtr subdomain = Self->SubDomains.at(Self->RootPathId());
         if (record.GetSubdomainVersion() > subdomain->GetVersion()) {
-            TStoragePools storagePools(record.GetStoragePools().begin(), record.GetStoragePools().end());
-            subdomain->SetStoragePools(storagePools, record.GetSubdomainVersion());
+            if (record.StoragePoolsSize()) {
+                TStoragePools storagePools(record.GetStoragePools().begin(), record.GetStoragePools().end());
+                subdomain->SetStoragePools(storagePools, record.GetSubdomainVersion());
+            } else {
+                // The update carries the parent's version without the subdomain
+                // payload (e.g. a private-shard announce), so only the version
+                // moves forward.
+                subdomain->SetVersion(record.GetSubdomainVersion());
+            }
 
             if (record.HasDeclaredSchemeQuotas()) {
                 subdomain->ApplyDeclaredSchemeQuotas(record.GetDeclaredSchemeQuotas(), ctx.Now());
@@ -164,7 +171,18 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
 
             Self->PersistShardMapping(db, shardIdx, tabletId, Self->RootPathId(), InvalidTxId, tabletType);
 
-            Y_ABORT_UNLESS(record.GetSubdomainVersion() >= subdomain->GetVersion());
+            // The announce may arrive with the tenant already at (or past) the
+            // parent's version. Registering the shard does not depend on the
+            // version, so only move the version forward.
+            if (record.GetSubdomainVersion() < subdomain->GetVersion()) {
+                YDB_LOG_WARN_CTX(ctx, "Private-shard announce behind the tenant subdomain version",
+                    {"recordVersion", record.GetSubdomainVersion()},
+                    {"subdomainVersion", subdomain->GetVersion()},
+                    {"tabletId", tabletId},
+                    {"tabletType", TTabletTypes::TypeToStr(tabletType)},
+                    {"schemeshard", Self->TabletID()},
+                );
+            }
             if (record.GetSubdomainVersion() > subdomain->GetVersion()) {
                 subdomain->SetVersion(record.GetSubdomainVersion());
             }

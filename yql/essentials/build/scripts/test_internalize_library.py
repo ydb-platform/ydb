@@ -214,11 +214,13 @@ class InternalizeLibraryTest(unittest.TestCase):
         self.assertIn('.eh_frame ', sections)
         self.assertIn('.rela.eh_frame ', sections)
 
-    def test_debug_sections_are_discarded_before_common_allocation(self):
+    def test_sections_before_common_allocation(self):
         def check_intermediate(tools, source, temporary):
             sections = self.run_tool('llvm-readelf', '--sections', '--wide', source)
             self.assertNotIn('.debug', sections)
             self.assertNotIn('.zdebug', sections)
+            self.assertEqual(sections.count(' .comment '), 1)
+            self.assertGreater(sections.count(' .eh_frame '), 1)
             return allocate_common_symbols(tools, source, temporary)
 
         for split_globals, direct in ((False, False), (True, False), (True, True)):

@@ -337,14 +337,7 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
     for (ui64 taskId : requestData.TaskIds) {
         const auto& task = TasksGraph.GetTask(taskId);
         auto it = programs.find(task.StageId.StageId);
-        auto* serializedTask = SerializeTaskForExecution(task, it == programs.end() ? nullptr : &it->second);
-        if (ArrayBufferMinFillPercentage) {
-            serializedTask->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
-        }
-        if (BufferPageAllocSize) {
-            serializedTask->SetBufferPageAllocSize(*BufferPageAllocSize);
-        }
-        serializedTask->SetDqChannelVersion(TasksGraph.GetMeta().DqChannelVersion);
+        auto* serializedTask = PrepareTaskForExecution(task, it == programs.end() ? nullptr : &it->second);
         request.AddTasks()->Swap(serializedTask);
     }
 
@@ -637,8 +630,25 @@ const IKqpGateway::TKqpSnapshot& TKqpPlanner::GetSnapshot() const {
     return TasksGraph.GetMeta().Snapshot;
 }
 
-NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram) {
+void TKqpPlanner::ConfigureTaskChannels(NYql::NDqProto::TDqTask& task) const {
+    if (ArrayBufferMinFillPercentage) {
+        task.SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
+    }
+    if (BufferPageAllocSize) {
+        task.SetBufferPageAllocSize(*BufferPageAllocSize);
+    }
+
+    const auto channelVersion = TasksGraph.GetMeta().DqChannelVersion;
+    task.SetDqChannelVersion(channelVersion);
+    // V1 result channels don't forward the packer version properly, so V1 packer in a V1 channel can break query result deserialization
+    if (channelVersion >= 2u) {
+        task.SetValuePackerVersion(NDqProto::VALUE_PACKER_VERSION_V1);
+    }
+}
+
+NYql::NDqProto::TDqTask* TKqpPlanner::PrepareTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram) {
     auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true, sharedProgram);
+    ConfigureTaskChannels(*result);
     if (Trace) {
         Trace->AnnotateTask({task.StageId.TxId, task.StageId.StageId}, *result);
     }
@@ -652,7 +662,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 {
     auto& task = TasksGraph.GetTask(taskId);
     if (!taskDesc) {
-        taskDesc = SerializeTaskForExecution(task);
+        taskDesc = PrepareTaskForExecution(task);
     }
 
     if (!QueryQuotaManager && NScheduler::IsMemoryScheduled()) {
@@ -676,16 +686,6 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
             CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
-
-    if (ArrayBufferMinFillPercentage) {
-        taskDesc->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
-    }
-
-    if (BufferPageAllocSize) {
-        taskDesc->SetBufferPageAllocSize(*BufferPageAllocSize);
-    }
-
-    taskDesc->SetDqChannelVersion(TasksGraph.GetMeta().DqChannelVersion);
 
     auto initialMemoryLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
     const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit,
@@ -807,7 +807,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
         prepared.reserve(tasks.size());
         ui64 totalInitialDemand = 0;
         for (ui64 taskId : tasks) {
-            auto* desc = SerializeTaskForExecution(TasksGraph.GetTask(taskId));
+            auto* desc = PrepareTaskForExecution(TasksGraph.GetTask(taskId));
             totalInitialDemand += lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
             prepared.emplace_back(taskId, desc);
         }

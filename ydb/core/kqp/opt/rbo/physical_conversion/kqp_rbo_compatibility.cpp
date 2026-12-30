@@ -29,7 +29,7 @@ TExprNode::TPtr ExpandExtractMembers(const TExprNode::TPtr& node, TExprContext& 
 }
 
 TExprNode::TPtr ExpandOptionalIf(const TExprNode::TPtr& node, TExprContext& ctx) {
-    auto item = ctx.NewCallable(node->Pos(), "Just", {node->TailPtr()});
+    auto item = node->IsCallable("FlatOptionalIf") ? node->TailPtr() : ctx.NewCallable(node->Pos(), "Just", {node->TailPtr()});
     auto empty = ctx.NewCallable(node->Pos(), "EmptyFrom", {item});
     return ctx.NewCallable(node->Pos(), "If", {node->HeadPtr(), std::move(item), std::move(empty)});
 }
@@ -347,7 +347,7 @@ TExprNode::TPtr ExpandScalarHasNull(
 
 TExprNode::TPtr FindCompatibilityNode(const TExprNode::TPtr& root) {
     return FindNode(root, [](const TExprNode::TPtr& node) {
-        return node->IsCallable({"ExtractMembers", "OptionalIf", "StrictCast", "HasNull", "SqlIn", "RangeEmpty", "AsRange", "RangeFor"}) ||
+        return node->IsCallable({"ExtractMembers", "OptionalIf", "FlatOptionalIf", "StrictCast", "HasNull", "SqlIn", "RangeEmpty", "AsRange", "RangeFor"}) ||
             CanLiftSafeCastOptional(node) || IsComplexComparison(node);
     });
 }
@@ -365,7 +365,7 @@ NYql::TExprNode::TPtr RewriteRboCompatibilityNode(
     if (node->IsCallable("ExtractMembers")) {
         return ExpandExtractMembers(node, ctx);
     }
-    if (node->IsCallable("OptionalIf")) {
+    if (node->IsCallable({"OptionalIf", "FlatOptionalIf"})) {
         return ExpandOptionalIf(node, ctx);
     }
     if (node->IsCallable("StrictCast")) {

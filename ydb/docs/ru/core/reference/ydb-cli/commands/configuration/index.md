@@ -9,7 +9,7 @@
 ```
 
 * `global options` — [глобальные параметры](../global-options.md).
-* `scope` — область применения конфигурации (cluster, node).
+* `scope` обозначает область применения конфигурации (`cluster`, `database`, `node`).
 * `subcommands` — подкоманды для управления конфигурацией.
 
 Посмотрите описание команды:
@@ -31,9 +31,14 @@
 Доступные подкоманды:
 
 * [fetch](cluster/fetch.md) - получение текущей конфигурации кластера.
-* [generate](cluster/generate.md) - генерация [конфигурации V2](../../../../devops/configuration-management/configuration-v2/index.md) из [V1](../../../../devops/configuration-management/configuration-v1/index.md) для [миграции между ними](../../../../devops/configuration-management/migration/migration-to-v2.md).
+* [generate](cluster/generate.md) **[Экспериментально]** - генерация [конфигурации V2](../../../../devops/configuration-management/configuration-v2/index.md) из [V1](../../../../devops/configuration-management/configuration-v1/index.md) для [миграции между ними](../../../../devops/configuration-management/migration/migration-to-v2.md).
 * [replace](cluster/replace.md) - замена текущей конфигурации кластера.
-* version - отображение версии конфигурации на узлах (V1/V2).
+* [resolve](../../configs.md) - вычисление конфигурации по меткам.
+* [version](cluster/version.md) **[Экспериментально]** - отображение версии конфигурации на узлах (V1/V2).
+
+### Конфигурация базы данных {#database}
+
+Команды [admin database config](database.md) позволяют получить и заменить YAML-конфигурацию базы данных.
 
 ### Конфигурация узла {#node}
 

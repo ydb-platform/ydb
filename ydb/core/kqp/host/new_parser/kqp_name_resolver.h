@@ -120,6 +120,9 @@ struct TResolvedNames {
     THashMap<const TSource*, TVector<TResolvedUsingColumn>> JoinUsing;
     THashMap<const TExpression*, TColumnId> ColumnReferences;
     THashMap<const TExpression*, TVector<TColumnId>> Stars;
+    // TableRow uses the same visible columns as an unqualified star, but
+    // produces a single struct instead of expanding the projection.
+    THashMap<const TExpression*, TVector<TColumnId>> TableRowColumns;
     // SimpleColumns merges same-named equijoin keys in an unqualified star.
     // The representative is a layout key; its alternatives remain distinct
     // source bindings and are coalesced when the projection is evaluated.

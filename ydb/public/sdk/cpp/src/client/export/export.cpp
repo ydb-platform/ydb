@@ -105,6 +105,10 @@ TExportToS3Response::TExportToS3Response(TStatus&& status, Ydb::Operations::Oper
         Metadata_.Settings.Compression(metadata.settings().compression());
     }
 
+    if (!metadata.settings().region().empty()) {
+        Metadata_.Settings.Region(metadata.settings().region());
+    }
+
     switch (metadata.settings().format_case()) {
     case Ydb::Export::ExportToS3Settings::FORMAT_NOT_SET:
     case Ydb::Export::ExportToS3Settings::kYdbDump:
@@ -275,6 +279,10 @@ TFuture<TExportToS3Response> TExportClient::ExportToS3(const TExportToS3Settings
 
     if (settings.DestinationPrefix_) {
         request.mutable_settings()->set_destination_prefix(settings.DestinationPrefix_.value());
+    }
+
+    if (settings.Region_) {
+        request.mutable_settings()->set_region(TStringType{settings.Region_.value()});
     }
 
     request.mutable_settings()->set_disable_virtual_addressing(!settings.UseVirtualAddressing_);

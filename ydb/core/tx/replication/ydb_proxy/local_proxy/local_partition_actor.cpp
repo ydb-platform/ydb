@@ -103,7 +103,7 @@ TSchemeCacheHelpers::TCheckFailFunc TBaseLocalTopicPartitionActor::DoRetryDescri
         if (Attempt == MaxAttempts) {
             OnError(error);
         } else {
-            Schedule(TDuration::Seconds(1 << Attempt++), new TEvents::TEvWakeup(static_cast<ui64>(EWakeupType::Describe)));
+            Schedule(TDuration::Seconds(1 << Attempt++), NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeupType::Describe)));
         }
     };
 }

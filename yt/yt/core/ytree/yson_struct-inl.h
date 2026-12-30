@@ -12,6 +12,7 @@
 #include <yt/yt/core/concurrency/scheduler_api.h>
 
 #include <yt/yt/core/yson/consumer.h>
+#include <yt/yt/core/yson/pull_parser.h>
 
 #include <yt/yt/core/misc/guid.h>
 #include <yt/yt/core/misc/serialize.h>
@@ -386,13 +387,14 @@ TIntrusivePtr<T> CloneYsonStruct(const TIntrusivePtr<const T>& obj, bool postpro
     if (!obj) {
         return nullptr;
     }
-    if constexpr(std::derived_from<T, TYsonStructBase>) {
-        auto node = ConvertToNode(NYson::ConvertToYsonString(*obj));
+
+    auto ysonString = NYson::ConvertToYsonString(*obj);
+    if constexpr (std::derived_from<T, TYsonStructBase>) {
         auto cloneObj = New<T>();
-        cloneObj->Load(node, postprocess, setDefaults);
+        cloneObj->Load(ysonString, postprocess, setDefaults);
         return cloneObj;
     } else {
-        return ConvertTo<TIntrusivePtr<T>>(NYson::ConvertToYsonString(*obj));
+        return ConvertTo<TIntrusivePtr<T>>(ysonString);
     }
 }
 

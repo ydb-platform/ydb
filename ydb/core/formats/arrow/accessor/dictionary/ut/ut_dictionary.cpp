@@ -445,17 +445,16 @@ Y_UNIT_TEST_SUITE(DictionaryArrayAccessor) {
         UNIT_ASSERT(std::make_shared<TDictionaryArray>(dictionary, positions)->HasNulls() == true);
     }
 
-    Y_UNIT_TEST(NullDictionaryEntryWithoutNullPositionsIsUnknown) {
+    Y_UNIT_TEST(UnusedNullDictionaryEntryDoesNotAddNulls) {
         TTrivialArray::TPlainBuilder<arrow::UInt8Type> dictionaryBuilder;
         dictionaryBuilder.AddValue(0, 1);
         dictionaryBuilder.AddNull(1);
         auto dictionary = dictionaryBuilder.Finish(2)->GetChunkedArray()->chunk(0);
         auto positions = TThreadSimpleArraysCache::GetConst(arrow::uint8(), std::make_shared<arrow::UInt8Scalar>(0), 2);
-        UNIT_ASSERT(!std::make_shared<TDictionaryArray>(dictionary, positions)->HasNulls());
+        UNIT_ASSERT(std::make_shared<TDictionaryArray>(dictionary, positions)->HasNulls() == false);
     }
 
-    // We cannot guarantee that null entry is referenced by any position without scanning the positions, so default to unknown.
-    Y_UNIT_TEST(ReferencedNullDictionaryEntryIsUnknown) {
+    Y_UNIT_TEST(ReferencedNullDictionaryEntryHasNulls) {
         TTrivialArray::TPlainBuilder<arrow::UInt8Type> dictionaryBuilder;
         dictionaryBuilder.AddValue(0, 1);
         dictionaryBuilder.AddNull(1);
@@ -464,7 +463,30 @@ Y_UNIT_TEST_SUITE(DictionaryArrayAccessor) {
         positionsBuilder.AddValue(0, 0);
         positionsBuilder.AddValue(1, 1);
         auto positions = positionsBuilder.Finish(2)->GetChunkedArray()->chunk(0);
-        UNIT_ASSERT(!std::make_shared<TDictionaryArray>(dictionary, positions)->HasNulls());
+        UNIT_ASSERT(std::make_shared<TDictionaryArray>(dictionary, positions)->HasNulls() == true);
+    }
+
+    Y_UNIT_TEST(HasNullsWithWideAndSlicedPositions) {
+        const auto check = []<class TPositionType>(const ui32 nullIndex) {
+            arrow::UInt8Builder dictionaryBuilder;
+            UNIT_ASSERT(dictionaryBuilder.AppendValues(std::vector<ui8>(nullIndex, 1)).ok());
+            UNIT_ASSERT(dictionaryBuilder.AppendNull().ok());
+            const auto dictionary = dictionaryBuilder.Finish().ValueOrDie();
+
+            typename arrow::TypeTraits<TPositionType>::BuilderType positionsBuilder;
+            UNIT_ASSERT(positionsBuilder.Append(0).ok());
+            UNIT_ASSERT(positionsBuilder.Append(static_cast<typename TPositionType::c_type>(nullIndex)).ok());
+            UNIT_ASSERT(positionsBuilder.Append(0).ok());
+            const auto positions = positionsBuilder.Finish().ValueOrDie();
+
+            UNIT_ASSERT(TDictionaryArray(dictionary, positions).HasNulls() == true);
+            UNIT_ASSERT(TDictionaryArray(dictionary, positions->Slice(1, 1)).HasNulls() == true);
+            UNIT_ASSERT(TDictionaryArray(dictionary, positions->Slice(2, 1)).HasNulls() == false);
+            UNIT_ASSERT(TDictionaryArray(dictionary, positions->Slice(1, 0)).HasNulls() == false);
+        };
+        check.operator()<arrow::UInt8Type>(1);
+        check.operator()<arrow::UInt16Type>(256);
+        check.operator()<arrow::UInt32Type>(65536);
     }
 
     Y_UNIT_TEST(DistinctValuesChecksNullPositions) {

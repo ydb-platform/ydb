@@ -588,6 +588,10 @@ void TFastPathService::SetNodeChaosMode(
             case TChaosConfig::TChaosNodeConfig::EChaosMode::Partial: {
                 break;
             }
+            case TChaosConfig::TChaosNodeConfig::EChaosMode::WriteRepliesLost: {
+                controller->LoseWriteRepliesFromNode(nodeId);
+                break;
+            }
         }
     };
 
@@ -612,7 +616,7 @@ NThreading::TFuture<TVector<TDbgSnapshot>> TFastPathService::GatherMonSnapshots(
     if (dbgIndex) {
         if (*dbgIndex < DirectBlockGroups.size()) {
             futures.push_back(DirectBlockGroups[*dbgIndex]->BuildMonSnapshot(
-                EDbgMonSnapshotDetail::PerVChunk));
+                EDbgMonSnapshotDetail::Full));
         }
     } else {
         for (const auto& dbg: DirectBlockGroups) {

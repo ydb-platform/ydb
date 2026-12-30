@@ -9,7 +9,7 @@ namespace NYql {
 
 namespace {
 
-constexpr TLangVersion MaxReleasedLangVersion = MakeLangVersion(2026, 2);
+constexpr TLangVersion MaxReleasedLangVersion = MakeLangVersion(2026, 3);
 
 } // namespace
 

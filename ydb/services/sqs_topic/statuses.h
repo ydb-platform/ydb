@@ -25,6 +25,10 @@ namespace NKikimr::NSqsTopic::V1 {
     // A prohibited write is a sender fault the client must not retry; an unavailable one is a retryable 503.
     NSQS::TError MapWriteModeError(Ydb::StatusIds::StatusCode status, const TString& message);
 
+    // A transient read failure (e.g. a routine tablet move / consumer-actor restart replying
+    // UNAVAILABLE) is a retryable 503, not a server fault; a missing queue is NonExistentQueue.
+    NSQS::TError MapReadResponseError(Ydb::StatusIds::StatusCode status, const TString& message);
+
     struct TTopicDescribePolicy {
         TMaybe<TString> CdcUnsupportedMessage;
         const NSQS::TErrorClass* NotTopicError = &NSQS::NErrors::NON_EXISTENT_QUEUE;

@@ -3,6 +3,7 @@
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/columnshard/bg_tasks/events/local.h>
+#include <ydb/core/tx/columnshard/blob_cache.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
@@ -623,6 +624,24 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         for (const auto id : outputs) {
             UNIT_ASSERT_VALUES_EQUAL(granule.GetPortionVerified(id).GetRemoveSnapshotVerified(), truncate);
         }
+    }
+
+    Y_UNIT_TEST(TruncateWhileCompactionReadsInputs) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.WriteAndCommit(TableId, { 0, 100 });
+        TBlockEvents<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult> reads(shard.Runtime);
+        shard.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        shard.SendPeriodicWakeup();
+        shard.Runtime.WaitFor("compaction reading input blobs", [&] {
+            return !reads.empty();
+        }, TDuration::Seconds(10));
+
+        shard.Truncate();
+        reads.Stop().Unblock();
+        shard.Runtime.WaitFor("compaction finished", [&] {
+            return shard.Controller->GetCompactionFinishedCounter().Val() > 0;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT(shard.Engine().GetTables().begin()->second->GetActivePortions().empty());
     }
 
     Y_UNIT_TEST(TruncateCancelsCompactionAfterSuccessfulPut) {

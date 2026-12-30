@@ -10,7 +10,51 @@
 #include <util/stream/output.h>
 #include <util/string/cast.h>
 
+#include <limits>
+
 namespace NPlan2Svg {
+
+static TQueryMemoryHistory LoadQueryMemory(const NJson::TJsonValue& node, ui64 start = 0, ui64 end = 0) {
+    const auto& times = node["TimeMs"].GetArray();
+    const std::array columns = {
+        &node["TaskMemoryMB"].GetArray(),
+        &node["ExtraMemoryMB"].GetArray(),
+        &node["ChannelMemoryMB"].GetArray(),
+        &node["ArrowMemoryMB"].GetArray(),
+    };
+    for (const auto* column : columns) {
+        if (column->size() != times.size()) {
+            return {};
+        }
+    }
+
+    TQueryMemoryHistory history;
+    for (size_t i = 0; i < times.size(); ++i) {
+        if (!times[i].IsUInteger() || (i && times[i].GetUInteger() < times[i - 1].GetUInteger())) {
+            return {};
+        }
+        const auto time = times[i].GetUInteger();
+        if (time < start || (end && time >= end)) {
+            continue;
+        }
+        auto& sample = history.Samples.emplace_back();
+        sample.TimeMs = time - start;
+        ui64 total = 0;
+        for (size_t j = 0; j < columns.size(); ++j) {
+            const auto& value = (*columns[j])[i];
+            if (!value.IsUInteger() || value.GetUInteger() > std::numeric_limits<ui64>::max() / 1_MB - total) {
+                return {};
+            }
+            const ui64 mb = value.GetUInteger();
+            history.PeaksMB[j] = std::max(history.PeaksMB[j], mb);
+            total += mb;
+            sample.CumulativeMB[j] = total;
+        }
+        // The individual peaks may be sampled at different times.
+        history.PeakMB = std::max(history.PeakMB, total);
+    }
+    return history;
+}
 
 void TPlan::Load(const NJson::TJsonValue& node) {
     if (auto* subplanNameNode = node.GetValueByPath("Subplan Name")) {
@@ -40,16 +84,32 @@ void TPlan::Load(const NJson::TJsonValue& node) {
         TotalCpuTime.Load(TotalCpuTimes, TotalCpuValues, TotalCpuTimes.front(), TotalCpuTimes.back());
     }
 
-    if (auto* subNode = node.GetValueByPath("Nodes")) {
-        for (auto& node : subNode->GetArray()) {
-            LoadNode(node);
-        }
-        std::sort(Nodes.begin(), Nodes.end(),
-            [](const std::shared_ptr<TClusterNode>& a, const std::shared_ptr<TClusterNode>& b) {
-                return a->NodeId < b->NodeId;
-            }
-        );
+    if (auto* memory = node.GetValueByPath("QueryMemoryUsageMB")) {
+        SetQueryMemory(LoadQueryMemory(*memory));
     }
+
+    if (auto* nodes = node.GetValueByPath("Nodes")) {
+        LoadNodes(*nodes);
+    }
+}
+
+void TPlan::SetQueryMemory(TQueryMemoryHistory history) {
+    QueryMemory = std::move(history);
+    if (QueryMemory.PeakMB) {
+        UpdateMax(MaxTime, QueryMemory.Samples.back().TimeMs);
+        UpdateMax(MaxTime, TotalCpuTime.MaxTime);
+    }
+}
+
+void TPlan::LoadNodes(const NJson::TJsonValue& nodes) {
+    for (const auto& node : nodes.GetArray()) {
+        LoadNode(node);
+    }
+    std::sort(Nodes.begin(), Nodes.end(),
+        [](const std::shared_ptr<TClusterNode>& a, const std::shared_ptr<TClusterNode>& b) {
+            return a->NodeId < b->NodeId;
+        }
+    );
 }
 
 void TPlan::LoadNode(const NJson::TJsonValue& node) {
@@ -391,6 +451,7 @@ static TOperatorDescription DescribeOperator(const NJson::TJsonValue& subNode, c
 
         if (name == "TablePointLookup" || name == "TableRangeScan") {
             builder << ": ";
+            description.ReadRangesOffset = builder.size();
             auto* readRangesNode = subNode.GetValueByPath("ReadRanges");
             if (!readRangesNode) {
                 readRangesNode = subNode.GetValueByPath("ReadRange");
@@ -576,6 +637,9 @@ void TPlan::LoadOperators(const std::shared_ptr<TStage>& stage, const NJson::TJs
             prevFilter = "";
 
             auto description = DescribeOperator(subNode, name, prevFilter);
+            if (stage->CsScanStats.IsDefined() && description.ReadRangesOffset) {
+                stage->ReadRanges = description.Info.substr(description.ReadRangesOffset);
+            }
 
             auto inputs = LoadOperatorInputs(subNode, operatorsArray);
 
@@ -1018,6 +1082,9 @@ void TPlan::LoadStage(std::shared_ptr<TStage> stage, const NJson::TJsonValue& no
 
     if (!stage->StatsNode) {
         stage->StatsNode = node.GetValueByPath("Stats");
+        if (const auto* stats = node.GetValueByPath("Stats.CsScanStats"); stats && !(*stats)["Metasteps"].GetArray().empty()) {
+            stage->CsScanStats = *stats;
+        }
     }
 
     std::vector<TOperatorInfo> externalOperators;
@@ -1132,8 +1199,8 @@ void TVisualizer::LoadPlans(const TString& plans, bool simplified) {
 }
 
 void TVisualizer::LoadPlans(const NJson::TJsonValue& root) {
-    // New RBO simplified plans start at ResultSet, without a Query wrapper.
-    if (root["PlanNodeType"] == "ResultSet") {
+    // RBO simplified plans start at ResultSet or ResultSets, without a Query wrapper.
+    if (root["PlanNodeType"] == "ResultSet" || root["PlanNodeType"] == "ResultSets") {
         LoadPlan(root["Node Type"].GetStringSafe(), root);
     } else if (auto* subNode = root.GetValueByPath("Plans")) {
         for (auto& plan : subNode->GetArray()) {
@@ -1183,8 +1250,52 @@ void TVisualizer::LoadSafe(const std::function<void()>& load) {
 }
 
 void TVisualizer::LoadPlan(const TString& nodeType, const NJson::TJsonValue& node) {
-    Plans.emplace_back(std::make_shared<TPlan>(NextGroupId(), nodeType, Config, *this));
-    Plans.back()->Load(node);
+    auto addPlan = [&](const TString& type, const NJson::TJsonValue& plan) -> TPlan& {
+        auto& result = Plans.emplace_back(std::make_shared<TPlan>(NextGroupId(), type, Config, *this));
+        result->Load(plan);
+        return *result;
+    };
+    if (node["PlanNodeType"] != "ResultSets") {
+        addPlan(nodeType, node);
+        return;
+    }
+
+    std::map<ui64, std::vector<TPlan*>> byBase;
+    for (const auto& result : node["Plans"].GetArray()) {
+        auto& plan = addPlan(result["Node Type"].GetStringSafe(), result);
+        byBase[plan.BaseTime].push_back(&plan);
+    }
+    if (byBase.empty()) {
+        return;
+    }
+    if (byBase.size() > 1) {
+        byBase.erase(0); // Results that have not started yet have no clock.
+    }
+
+    // Older plans combine all executions relative to the earliest stage.
+    // Rebase each window once. Results from one execution share its samples.
+    if (const auto* memory = node.GetValueByPath("QueryMemoryUsageMB")) {
+        const auto first = byBase.begin()->first;
+        for (auto it = byBase.begin(); it != byBase.end(); ++it) {
+            const auto next = std::next(it);
+            const auto end = next == byBase.end() ? 0 : next->first - first;
+            const auto history = LoadQueryMemory(*memory, it->first - first, end);
+            for (auto* plan : it->second) {
+                if (plan->QueryMemory.Samples.empty()) {
+                    plan->SetQueryMemory(history);
+                }
+            }
+        }
+    }
+
+    if (const auto* nodes = node.GetValueByPath("Nodes")) {
+        const auto base = (*nodes)[0]["BaseTimeMs"].GetUInteger();
+        const auto it = byBase.find(base);
+        auto* plan = (it == byBase.end() ? byBase.begin() : it)->second.front();
+        if (plan->Nodes.empty()) {
+            plan->LoadNodes(*nodes);
+        }
+    }
 }
 
 void TVisualizer::PostProcessPlans() {

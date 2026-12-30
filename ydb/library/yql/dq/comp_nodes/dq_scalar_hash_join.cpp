@@ -419,10 +419,14 @@ private:
                 Meta_->UserTypes);
         }
 
+        const TSides<const NPackedTuple::TTupleLayout*> tupleLayouts{
+            .Build = converters.Build->GetTupleLayout(),
+            .Probe = converters.Probe->GetTupleLayout(),
+        };
         state = ctx.HolderFactory.Create<TStreamState>(
             ctx, Flows_, std::move(converters), std::move(markConverter), std::move(markKeys), Meta_.get(),
             TPackedTuplePairFilter::TryCreate(ctx, Filters_, Meta_->UserTypes, Meta_->KeyColumns,
-                                              Meta_->ColumnPermutation));
+                                              Meta_->ColumnPermutation, tupleLayouts));
     }
 
     void RegisterDependencies() const final {

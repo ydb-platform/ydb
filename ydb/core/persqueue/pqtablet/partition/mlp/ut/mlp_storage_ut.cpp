@@ -213,12 +213,10 @@ struct TUtils {
         TDuration visibilityTimeout = TDuration::Seconds(8)
     ) {
         TStorage::TPosition position;
-        absl::flat_hash_set<ui32> skipMessageGroups;
         return Storage.Read(
             TimeProvider->Now(),
             TimeProvider->Now() + visibilityTimeout,
             position,
-            skipMessageGroups,
             maxCount,
             receiveAttemptId
         ).Messages;
@@ -3917,12 +3915,12 @@ Y_UNIT_TEST(FairnessGrouplessAlwaysAvailable) {
 
 // Collects the set of offsets that Next may return in the current storage state by repeatedly locking them and
 // then unlocking them, so the returned messages can be treated as an unordered candidate set.
-static TSet<ui64> ProbeCandidates(TStorage& storage, const absl::flat_hash_set<ui32>& skip = {}) {
+static TSet<ui64> ProbeCandidates(TStorage& storage) {
     TSet<ui64> res;
     std::vector<ui64> locked;
     while (true) {
         TStorage::TPosition position;
-        auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position, skip);
+        auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position);
         if (!result.has_value()) {
             break;
         }
@@ -4076,26 +4074,6 @@ Y_UNIT_TEST(StdFairnessRetentionSkipsExpiredAndDoesNotHideOtherGroups) {
     UNIT_ASSERT_C(!candidates.contains(2) && !candidates.contains(3), "a fully expired group is not returned");
     UNIT_ASSERT(candidates.contains(4));
     UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 2);
-}
-
-Y_UNIT_TEST(StdFairnessSkipMessageGroups) {
-    TStorage storage(CreateDefaultTimeProvider(), TStorage::TStorageSettings{.KeepMessageOrder = false});
-    storage.AddMessage(0, true, 1, TInstant::Now());
-    storage.AddMessage(1, true, 1, TInstant::Now());
-    storage.AddMessage(2, true, 2, TInstant::Now());
-    storage.AddMessage(3, true, 3, TInstant::Now());
-
-    {
-        TStorage::TPosition position;
-        auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position, {1, 2, 3});
-        UNIT_ASSERT(!result.has_value());
-    }
-
-    auto skipped = ProbeCandidates(storage, {1});
-    UNIT_ASSERT_VALUES_EQUAL(skipped, (TSet<ui64>{2, 3}));
-
-    auto all = ProbeCandidates(storage);
-    UNIT_ASSERT_VALUES_EQUAL(all, (TSet<ui64>{0, 1, 2, 3}));
 }
 
 Y_UNIT_TEST(StdDelayedMessageBecomesReadableAfterUndelay) {
@@ -4422,89 +4400,6 @@ Y_UNIT_TEST(FairnessWithDlq) {
     }
 }
 
-Y_UNIT_TEST(FairnessWithSkipMessageGroups) {
-    // Groups listed in skipMessageGroups must never be returned by that Next call, while other groups are still
-    // served respecting FIFO. When all eligible groups are skipped, Next returns nothing.
-    TStorage storage(CreateDefaultTimeProvider(), TStorage::TStorageSettings{.KeepMessageOrder = true});
-
-    storage.AddMessage(0, true, 1, TInstant::Now());
-    storage.AddMessage(1, true, 1, TInstant::Now());
-    storage.AddMessage(2, true, 2, TInstant::Now());
-    storage.AddMessage(3, true, 3, TInstant::Now());
-
-    {
-        auto candidates = ProbeCandidates(storage, {1, 2});
-        UNIT_ASSERT_VALUES_EQUAL(candidates.size(), 1);
-        UNIT_ASSERT(candidates.contains(3));
-    }
-
-    // Skipping every group yields nothing.
-    {
-        TStorage::TPosition position;
-        auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position, {1, 2, 3});
-        UNIT_ASSERT_C(!result.has_value(), "all eligible groups skipped");
-    }
-
-    // Skipping only A leaves heads of B and C eligible; the skipped-group offsets 0/1 must not appear.
-    {
-        auto candidates = ProbeCandidates(storage, {1});
-        UNIT_ASSERT_C(!candidates.contains(0) && !candidates.contains(1), "skipped group A must not be returned");
-        UNIT_ASSERT(candidates.contains(2));
-        UNIT_ASSERT(candidates.contains(3));
-    }
-}
-
-Y_UNIT_TEST(FairnessSkipThenNoSkip) {
-    // Groups skipped in earlier Next calls must eventually be returnable once Next is called with an empty skip
-    // set (not necessarily on the first such call), preserving FIFO within each group and losing no message.
-    TStorage storage(CreateDefaultTimeProvider(), TStorage::TStorageSettings{.KeepMessageOrder = true});
-
-    // Groups: A=1 {0,1}, B=2 {2,3}, C=3 {4}.
-    storage.AddMessage(0, true, 1, TInstant::Now());
-    storage.AddMessage(1, true, 1, TInstant::Now());
-    storage.AddMessage(2, true, 2, TInstant::Now());
-    storage.AddMessage(3, true, 2, TInstant::Now());
-    storage.AddMessage(4, true, 3, TInstant::Now());
-
-    TMap<ui64, ui32> group = {{0, 1}, {1, 1}, {2, 2}, {3, 2}, {4, 3}};
-    TMap<ui32, ui64> nextExpectedInGroup = {{1, 0}, {2, 2}, {3, 4}};
-
-    auto consume = [&](ui64 offset) {
-        ui32 g = group.at(offset);
-        UNIT_ASSERT_VALUES_EQUAL_C(offset, nextExpectedInGroup.at(g), "FIFO within group violated");
-        ++nextExpectedInGroup[g];
-        UNIT_ASSERT(storage.Commit(offset) == EOperationResult::Success);
-    };
-
-    // Phase 1: skip groups A and B, so only group C is served.
-    {
-        const absl::flat_hash_set<ui32> skip = {1, 2};
-        while (true) {
-            TStorage::TPosition position;
-            auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position, skip);
-            if (!result.has_value()) {
-                break;
-            }
-            ui32 g = group.at(result->Offset);
-            UNIT_ASSERT_C(g != 1 && g != 2, "skipped group must not be returned");
-            consume(result->Offset);
-        }
-    }
-    UNIT_ASSERT_VALUES_EQUAL_C(nextExpectedInGroup.at(3), 5, "group C fully drained in phase 1");
-
-    // Phase 2: no skip. The previously-skipped groups A and B must all be returned eventually, FIFO preserved.
-    TSet<ui64> remaining = {0, 1, 2, 3};
-    for (int guard = 0; guard < 100 && !remaining.empty(); ++guard) {
-        TStorage::TPosition position;
-        auto result = storage.Next(TInstant::Now() + TDuration::Seconds(1), position);
-        UNIT_ASSERT_C(result.has_value(), "remaining messages must eventually be returned with empty skip");
-        UNIT_ASSERT_C(remaining.contains(result->Offset), LabeledOutput(result->Offset));
-        remaining.erase(result->Offset);
-        consume(result->Offset);
-    }
-    UNIT_ASSERT_C(remaining.empty(), "all previously-skipped messages must be returned");
-}
-
 static void DrainWithCommit(TFairnessModel& model, size_t readSize = 3) {
     for (int guard = 0; guard < 200; ++guard) {
         auto batch = model.Next(readSize);
@@ -4649,12 +4544,10 @@ Y_UNIT_TEST(ReadAttemptReplayOfOrderedTailIsRejected) {
     loaded.Storage.FinishInitialization();
 
     TStorage::TPosition position;
-    absl::flat_hash_set<ui32> skipMessageGroups;
     const auto replay = loaded.Storage.Read(
         loaded.TimeProvider->Now(),
         loaded.TimeProvider->Now() + TDuration::Seconds(8),
         position,
-        skipMessageGroups,
         10,
         "tail"
     );

@@ -30,7 +30,7 @@ Y_UNIT_TEST_SUITE(LocalYdbProxy) {
         });
         auto settings = NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)
             .Deadline(NYdb::TDeadline::AfterDuration(TDuration::Seconds(5)));
-        runtime.Send(IEventHandle::Create(proxy, env.GetSender(),
+        runtime.Send(IEventHandle::New(proxy, env.GetSender(),
             NActors::NewEvent<TEvYdbProxy::TEvDescribeConsumerRequest>("/Root/topic", "consumer", settings)), 0, /* viaActorSystem */ true);
 
         const auto response = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeConsumerResponse>(

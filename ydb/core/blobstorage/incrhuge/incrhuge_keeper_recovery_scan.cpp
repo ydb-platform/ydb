@@ -29,7 +29,7 @@ namespace NKikimr {
 
         private:
             TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-                return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>());
+                return IEventHandle::New(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>());
             }
 
             void Handle(TEvents::TEvBootstrap::TPtr& ev, const TActorContext& ctx) {

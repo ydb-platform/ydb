@@ -52,31 +52,37 @@ using TNestedStructVariant = TStructVariant<TInnerStructMember, TOtherStructMemb
 
 template <typename TVariant, typename T, typename U, typename V>
 void TestDynamicVariant(const T& payload, const U& index, const V& expected) {
-    TBlockHelper().TestKernelFuzzied(payload, index, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
-                                         auto& pb = *setup.PgmBuilder;
-                                         return pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
-                                     });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
+            auto& pb = *setup.PgmBuilder;
+            return pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
+        },
+        payload, index);
 }
 
 template <typename TVariant, typename T, typename U, typename V>
 void TestDynamicVariantItemRoundtrip(const T& payload, const U& index, const V& expected) {
-    TBlockHelper().TestKernelFuzzied(payload, index, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
-                                         auto& pb = *setup.PgmBuilder;
-                                         auto variant = pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
-                                         return pb.BlockVariantItem(variant);
-                                     });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
+            auto& pb = *setup.PgmBuilder;
+            auto variant = pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
+            return pb.BlockVariantItem(variant);
+        },
+        payload, index);
 }
 
 template <typename TVariant, typename T, typename U, typename V>
 void TestDynamicVariantWayRoundtrip(const T& payload, const U& index, const V& expected) {
-    TBlockHelper().TestKernelFuzzied(payload, index, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
-                                         auto& pb = *setup.PgmBuilder;
-                                         auto variant = pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
-                                         return pb.BlockWay(variant);
-                                     });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode payloadValue, TRuntimeNode indexValue) {
+            auto& pb = *setup.PgmBuilder;
+            auto variant = pb.BlockDynamicVariant(payloadValue, indexValue, ConvertToMinikqlType<TVariant>(pb));
+            return pb.BlockWay(variant);
+        },
+        payload, index);
 }
 
 } // namespace
@@ -590,13 +596,11 @@ Y_UNIT_TEST(NestedStructVariant_VectorPayload_VectorIndex_WithUnknownMember) {
 Y_UNIT_TEST(TupleVariant_LargeStringPayload_WideStream) {
     using TVariant = std::variant<TString, TString>;
     auto rng = CreateDeterministicRandomProvider(202);
-    TBlockHelper helper;
-
-    helper.WithScopedFuzzers([&]() {
+    auto generate = [&] {
         constexpr size_t count = 50;
-        const TVector<TString> payload = NYql::GenerateRandomData<TString>(
+        TVector<TString> payload = NYql::GenerateRandomData<TString>(
             rng, NYql::TGeneratorSettings<TString>{.MinSize = 0, .MaxSize = LargeStringLength}, count);
-        const TVector<ui32> index = NYql::GenerateRandomData<ui32>(
+        TVector<ui32> index = NYql::GenerateRandomData<ui32>(
             rng, NYql::TGeneratorSettings<ui32>{.Min = 0U, .Max = 2U}, count); // both codes are valid alternatives.
 
         TVector<TMaybe<TString>> expected;
@@ -604,16 +608,17 @@ Y_UNIT_TEST(TupleVariant_LargeStringPayload_WideStream) {
         for (const auto& value : payload) {
             expected.push_back(TMaybe<TString>{value});
         }
+        return std::make_tuple(std::move(expected), std::move(payload), std::move(index));
+    };
 
-        helper.RunNodeOverWideStream(
-            expected,
-            [](TSetup<false>& setup, TRuntimeNode payloadBlock, TRuntimeNode indexBlock) {
-                auto& pb = *setup.PgmBuilder;
-                auto variant = pb.BlockDynamicVariant(payloadBlock, indexBlock, ConvertToMinikqlType<TVariant>(pb));
-                return pb.BlockVariantItem(variant);
-            },
-            payload, index);
-    });
+    TBlockHelper().TestBlockOperation(
+        {.CheckWholeBlocksAndScalars = false},
+        generate,
+        [](TSetup<false>& setup, TRuntimeNode payloadBlock, TRuntimeNode indexBlock) {
+            auto& pb = *setup.PgmBuilder;
+            auto variant = pb.BlockDynamicVariant(payloadBlock, indexBlock, ConvertToMinikqlType<TVariant>(pb));
+            return pb.BlockVariantItem(variant);
+        });
 }
 
 } // Y_UNIT_TEST_SUITE(TMiniKQLBlockDynamicVariantTest)

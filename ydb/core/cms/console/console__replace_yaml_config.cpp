@@ -6,6 +6,7 @@
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/yaml_config/yaml_config.h>
+#include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <yql/essentials/public/issue/protos/issue_severity.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/core/base/appdata.h>
@@ -119,14 +120,20 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override
     {
+        const TDistconfProposal* proposal = nullptr;
         if (ConsoleCommitContext) {
             const auto& commit = *ConsoleCommitContext;
             if (!Self->IsCurrentConfigSession(commit.Sender, commit.PipeServer)) {
                 HandleError("Console commit session is obsolete", ctx, Ydb::StatusIds::ABORTED);
                 return true;
             }
-            if (Self->YamlVersion != commit.YamlVersion) {
+            proposal = Self->GetDistconfProposal(commit.Sender, commit.PipeServer);
+            if (Self->YamlVersion != commit.YamlVersion || (proposal && proposal->ConsoleVersion != Self->YamlVersion)) {
                 HandleError("Console config changed while the commit was pending", ctx, Ydb::StatusIds::ABORTED);
+                return true;
+            }
+            if (proposal && proposal->Version < Self->YamlVersion) {
+                HandleError("Stale Distconf proposal", ctx);
                 return true;
             }
         }
@@ -134,7 +141,9 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         TUpdateConfigOpContext opCtx;
-        Self->ReplaceMainConfigMetadata(Config, Force, opCtx);
+        const bool catchUp = proposal && proposal->Version > Self->YamlVersion
+            && proposal->Hash != NYaml::GetConfigHash(TString{});
+        Self->ReplaceMainConfigMetadata(Config, Force && !catchUp, opCtx);
         if (!Force) {
             Self->ValidateMainConfig(opCtx);
         }
@@ -142,6 +151,11 @@ public:
         bool hasForbiddenUnknown = !opCtx.UnknownFields.empty() && !AllowUnknownFields;
         if (opCtx.Error) {
             HandleError(opCtx.Error.value(), ctx);
+            return true;
+        }
+        if (catchUp && (proposal->Version != opCtx.Version || opCtx.Cluster != Self->ClusterName
+                || NYaml::GetConfigHash(opCtx.UpdatedConfig) != proposal->Hash)) {
+            HandleError("Committed YAML does not match the Distconf proposal", ctx);
             return true;
         }
 
@@ -171,7 +185,7 @@ public:
                     .Update<Schema::YamlConfig::UnknownFields>(UpdatedUnknownFields.SerializeAsString());
 
                 /* Later we shift this boundary to support rollback and history */
-                db.Table<Schema::YamlConfig>().Key(Version)
+                db.Table<Schema::YamlConfig>().Key(catchUp ? Self->YamlVersion : Version)
                     .Delete();
             }
 

@@ -23,6 +23,7 @@
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_iter.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/vdisk/localrecovery/localrecovery_public.h>
 #include <ydb/core/blobstorage/vdisk/leader/vdisk_leader_participant.h>
@@ -2226,7 +2227,7 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         // ANUBIS/OSIRIS SECTOR
         ////////////////////////////////////////////////////////////////////////
-        TActorId StartOsiris(const TActorId& notifyId, const TActorContext& ctx) {
+        TActorId StartOsiris(const TActorId& notifyId, bool lostData, const TActorContext& ctx) {
             // NOTE:
             // We take ordinary snapshot. Their can be a race, that LocalSyncData
             // may be in-flight at this moment, so we can't take lsn exclusively.
@@ -2236,41 +2237,101 @@ namespace NKikimr {
             const auto& hullDs = Hull->GetHullDs();
             IActor *actor = CreateHullOsiris(notifyId, ctx.SelfID, ctx.SelfID, GInfo, hullDs->HullCtx,
                 hullDs->LogoBlobs->GetIndexSnapshot(), hullDs->Barriers->GetMemViewSnapshot(),
-                confirmedLsn, Config->AnubisOsirisMaxInFly);
+                confirmedLsn, Config->AnubisOsirisMaxInFly, lostData);
             const TActorId aid = ctx.Register(actor);
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             return aid;
         }
 
         void Handle(TEvCallOsiris::TPtr& ev, const TActorContext& ctx) {
-            StartOsiris(ev->Sender, ctx);
+            StartOsiris(ev->Sender, true /*lostData*/, ctx);
         }
 
         void Handle(TEvPeerSyncedForGeneration::TPtr& ev, const TActorContext& ctx) {
-            TVDiskID peer = ev->Get()->Peer;
-            if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)) {
-                GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
+            const auto& peer = ev->Get()->Peer;
+            if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)
+                    && (!GenerationSync->RequireMetadataSnapshot || ev->Get()->HasSnapshot)) {
+                const TBlobStorageGroupInfo::TGroupVDisks disk(&GInfo->GetTopology(), peer);
+                GenerationSync->Peers |= disk;
+                // Legacy replies retain their original quorum path. They do
+                // not establish the tail boundary for an Included-only read.
+                if (ev->Get()->HasSnapshot && ev->Get()->HasGenerationStartLsn) {
+                    GenerationSync->Snapshots |= disk;
+                }
                 TryFinishGenerationSync(ctx);
             }
         }
 
+        void MarkMetadataReady() {
+            GenerationSync->MetadataReady = true;
+            GenerationSync->CommitPending = false;
+            // Recheck old ingress and replay deferred updates under the same confirmed configuration.
+            Hull->UpdateBarrierGroupInfo(GInfo);
+            Hull->ResumeSoftBarriers();
+        }
+
+        bool RequestMetadataSnapshots() const {
+            if (!PersistGroupConfig || !GenerationSync) {
+                return false;
+            }
+            // After a rejoin the old sources can disappear before the first
+            // sync. Start FullSync even with an adjacent checkpoint. Keep the
+            // incremental quorum restricted until snapshots actually arrive.
+            const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
+            return GroupConfig.HasPendingMetadataSourceRealms() && GroupConfig.GetPendingMetadataSourceRealms() != included;
+        }
+
         void TryFinishGenerationSync(const TActorContext& ctx) {
-            if (CurrentStateFunc() != &TThis::StateNormal
-                    || !GenerationSync || RepeatOsirisId || !Config->RunRepl || !DbBirthLsn
-                    || (Db->ReplID && !DurabilityReplDone)
-                    || Config->BaseInfo.ReadOnly || GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
+            if (CurrentStateFunc() != &TThis::StateNormal || !GenerationSync || !DbBirthLsn
+                    || PendingGenerationChange || GenerationSync->CommitPending || GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm)) {
                 return;
             }
-            if (Db->LsnMngr->GetConfirmedLsnForSyncLog() < GenerationStartLsn) {
-                return;
+            if (!GenerationSync->MetadataReady) {
+                if (Db->LsnMngr->GetConfirmedLsnForSyncLog() < GenerationStartLsn) {
+                    return;
+                }
+                const TBlobStorageGroupInfo::TGroupVDisks self(&GInfo->GetTopology(), SelfVDiskId);
+                GenerationSync->Peers |= self;
+                const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
+                // Only an intact Hull and full snapshots with applied tails
+                // can use the current Included realms without source history.
+                const bool full = GroupConfig.GetIncarnationGuid()
+                    && GInfo->CheckMetadataQuorumForGroup(GenerationSync->Snapshots | self, included);
+                if (!full) {
+                    const ui32 sources = GroupConfig.HasPendingMetadataSourceRealms()
+                        ? GroupConfig.GetPendingMetadataSourceRealms() : included;
+                    if (GenerationSync->RequireMetadataSnapshot) {
+                        // After a wipe the new incarnation cannot contribute the former Hull.
+                        const auto lostHull = *DbBirthLsn && !GroupConfig.GetIncarnationGuid()
+                            ? self : TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology());
+                        if (!NQuorum::CheckMirror3dcSnapshotQuorum(*GInfo, GenerationSync->Peers, lostHull)) {
+                            return;
+                        }
+                    } else if (PersistGroupConfig && sources
+                            ? !GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers, sources)
+                            : !GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers)) {
+                        return;
+                    }
+                }
+                if (PersistGroupConfig) {
+                    // MetadataActor writes snapshots in FIFO order. Later writes must
+                    // include this progress even if its acknowledgement is still queued.
+                    // A disk with a changed identity has now passed ordinary
+                    // GUID recovery and synchronized the new placement.
+                    GroupConfig.SetIncarnationGuid(Db->GetVDiskIncarnationGuid().Guid);
+                    MarkMetadataSynced(GroupConfig);
+                    GenerationSync->CommitPending = true;
+                    CommitGroupConfig(MetadataReadyCookie | SelfVDiskId.GroupGeneration, ctx);
+                    return;
+                }
+                MarkMetadataReady();
             }
-            GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
-            if (!GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers)) {
+            if (RepeatOsirisId || (Db->ReplID && !DurabilityReplDone)) {
                 return;
             }
             if (GenerationSync->RepeatOsiris) {
                 ReplOnlyPhantomsRemain = false;
-                RepeatOsirisId = StartOsiris(SelfId(), ctx);
+                RepeatOsirisId = StartOsiris(SelfId(), false /*lostData*/, ctx);
             }
             GenerationSync.reset();
             UpdateReplState();
@@ -2670,8 +2731,60 @@ namespace NKikimr {
                     {"marker", "BSVS38"});
             }
 
-            const bool writeMetadata = !Config->BaseInfo.ReadOnly
-                && (ev->Get()->HasMetadata || AppData(ctx)->FeatureFlags.GetEnableTinyDisks() || LeaderElectionEnabled);
+            LocalRecoveryDoneEvent = std::move(ev);
+            ContinueLocalRecovery(ctx);
+        }
+
+        void ContinueLocalRecovery(const TActorContext& ctx) {
+            auto& ev = LocalRecoveryDoneEvent;
+            auto& entry = ev->Get()->MetadataEntryPoint;
+            const auto& info = PendingGenerationChange ? *PendingGenerationChange->Get()->NewInfo : *GInfo;
+            const auto& flags = AppData(ctx)->FeatureFlags;
+            if (Config->ShouldCheckGroupConfig(info, flags)) {
+                const ui64 guid = Db->GetVDiskIncarnationGuid().Guid;
+                auto current = MakeVDiskGroupConfig(info, guid);
+                if (entry.HasGroupConfig()) {
+                    const auto& stored = entry.GetGroupConfig();
+                    const auto& before = stored.GetCurrentGroup();
+                    if (stored.HasCurrentGroup() && before.GetGroupID() == current.GetCurrentGroup().GetGroupID()
+                            && before.GetGroupGeneration() > info.GroupGeneration) {
+                        // NodeWarden's cache can lag the disk. Keep the recovered data
+                        // until a fresh configuration arrives, without starting I/O.
+                        YDB_LOG_INFO_CTX_COMP(ctx, BS_SKELETON, "Waiting for current group configuration",
+                            {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
+                            {"storedGeneration", before.GetGroupGeneration()},
+                            {"currentGeneration", info.GroupGeneration});
+                        return;
+                    }
+                    if (!CanStartWithGroupConfig(stored, current)) {
+                        YDB_LOG_ERROR_CTX_COMP(ctx, BS_SKELETON, "Inconsistent VDisk group configuration, "
+                            "increment group_generation when changing placement",
+                            {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
+                            {"storedGroup", stored.GetCurrentGroup().GetGroupID()},
+                            {"storedGeneration", stored.GetCurrentGroup().GetGroupGeneration()},
+                            {"currentGeneration", info.GroupGeneration});
+                        return SkeletonErrorState(ctx, TEvFrontRecoveryStatus::LocalRecoveryDone,
+                            NKikimrWhiteboard::EVDiskState::LocalRecoveryError);
+                    }
+                }
+                PersistGroupConfig = Config->ShouldPersistGroupConfig(info, flags);
+                if (PersistGroupConfig) {
+                    // On a fresh disk this binding is committed before the first
+                    // GUID publication. An existing LocalFinal needs a matching
+                    // binding on disk, even if it predates the first metadata sync.
+                    const auto& data = ev->Get()->SyncerData;
+                    if (entry.HasGroupConfig() || info.GroupGeneration != 1 || !data
+                            || data->LocalSyncerState.State != NKikimrBlobStorage::TLocalGuidInfo::Empty) {
+                        PrepareMetadataSync(entry.GetGroupConfig(), current);
+                    }
+                    HasUnreadableBlobs = ev->Get()->ScrubEntrypoint.UnreadableBlobsSize() != 0;
+                    GroupConfig = std::move(current);
+                    *entry.MutableGroupConfig() = GroupConfig;
+                }
+            }
+
+            const bool writeMetadata = !Config->BaseInfo.ReadOnly && (PersistGroupConfig || ev->Get()->HasMetadata
+                || AppData(ctx)->FeatureFlags.GetEnableTinyDisks() || LeaderElectionEnabled);
             if (LeaderElectionEnabled && ev->Get()->MetadataEntryPoint.HasElection()) {
                 RecoveredElection = ev->Get()->MetadataEntryPoint.GetElection();
             }
@@ -2712,12 +2825,43 @@ namespace NKikimr {
             Db->ChunkKeeperActorID.Set(ctx.Register(chunkKeeperActor));
             ActiveActors.Insert(Db->ChunkKeeperActorID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
-            LocalRecoveryDoneEvent = std::move(ev);
-
-            ctx.Send(MetadataActorId, NActors::NewEvent<TEvCommitVDiskMetadata>());
+            // A generation received while waiting is applied only after this commit.
+            ctx.Send(MetadataActorId, NActors::NewEvent<TEvCommitVDiskMetadata>(), 0,
+                PendingGenerationChange ? info.GroupGeneration : 0);
         }
 
-        void HandleMetadata(TEvCommitVDiskMetadataDone::TPtr& /*ev*/, const TActorContext& ctx) {
+        // Cookie 0 is the startup commit without a pending generation. A group generation is a ui32.
+        static constexpr ui64 MetadataReadyCookie = ui64{1} << 32;
+
+        void CommitGroupConfig(ui64 cookie, const TActorContext& ctx) {
+            auto msg = NActors::MakeEventUnique<TEvCommitVDiskMetadata>();
+            msg->GroupConfig = GroupConfig;
+            ctx.Send(MetadataActorId, msg.release(), 0, cookie);
+        }
+
+        void HandleMetadata(TEvCommitVDiskMetadataDone::TPtr& done, const TActorContext& ctx) {
+            Y_VERIFY_S(done->Sender == MetadataActorId && done->Get()->Status == NKikimrProto::OK,
+                VCtx->VDiskLogPrefix);
+            if (done->Cookie & MetadataReadyCookie) {
+                // MetadataActor commits in FIFO order. A newer configuration may
+                // already be queued, in which case leave soft barriers suspended.
+                if (ui32(done->Cookie) == SelfVDiskId.GroupGeneration && !PendingGenerationChange
+                        && GenerationSync && GenerationSync->CommitPending) {
+                    MarkMetadataReady();
+                    TryFinishGenerationSync(ctx);
+                }
+                return;
+            }
+            if (PendingGenerationChange) {
+                if (done->Cookie != PendingGenerationChange->Get()->NewInfo->GroupGeneration) {
+                    return;
+                }
+                auto change = std::move(PendingGenerationChange);
+                ApplyGenerationChange(change, ctx);
+            }
+            if (CurrentStateFunc() != &TThis::StateLocalRecovery) {
+                return;
+            }
             auto& ev = LocalRecoveryDoneEvent;
             ApplyHugeBlobSize(ctx);
             Y_VERIFY_S(MinHugeBlobInBytes, VCtx->VDiskLogPrefix);
@@ -2772,7 +2916,8 @@ namespace NKikimr {
                     Config->EnablePhantomFlagStorage,
                     Config->EnablePersistentPhantomFlagStorage,
                     Config->PhantomFlagStorageLimit,
-                    Config->VolatilePhantomFlagStorageBlobSizeLimit);
+                    Config->VolatilePhantomFlagStorageBlobSizeLimit,
+                    PersistGroupConfig);
             GenerationStartLsn = Db->LsnMngr->GetLastAllocatedLsnForSyncLog();
             Db->SyncLogID.Set(ctx.Register(CreateSyncLogActor(slCtx, GInfo, SelfVDiskId, GenerationStartLsn,
                 std::move(repairedSyncLog))));
@@ -2786,6 +2931,10 @@ namespace NKikimr {
             Hull = std::make_shared<THull>(Db->LsnMngr, PDiskCtx, HugeBlobCtx, MinHugeBlobInBytes,
                 Db->SkeletonID, Config->BalancingEnableDelete, std::move(*ev->Get()->Uncond),
                 TActivationContext::ActorSystem(), Config->BarrierValidation, Db->HugeKeeperID);
+            // Managed disks install the new barrier quorum when metadata is ready.
+            if (!HullCtx->WaitForMetadataOnStartup) {
+                Hull->UpdateBarrierGroupInfo(GInfo);
+            }
             ActiveActors.Insert(Hull->RunHullServices(Config, HullLogCtx, Db->SyncLogFirstLsnToKeep,
                 Db->LoggerID, Db->LogCutterID, ctx), ctx, NKikimrServices::BLOBSTORAGE);
 
@@ -2871,7 +3020,19 @@ namespace NKikimr {
                     Hull->GetHullDs()->Barriers,
                     Config,
                     StartupDataSyncBlockedUntilCutLsn);
-                // syncer performes sync recovery
+                if (HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly) {
+                    auto& data = *ev->Get()->SyncerData;
+                    if (PersistGroupConfig && CanConfirmLocalFinal(GroupConfig, SelfVDiskId.FailRealm)) {
+                        data.ConfirmLocalFinalGeneration = SelfVDiskId.GroupGeneration;
+                    }
+                    GenerationSync = TGenerationSync{
+                        .Peers = &GInfo->GetTopology(),
+                        .Snapshots = &GInfo->GetTopology(),
+                        .RequireMetadataSnapshot = PersistGroupConfig && NeedsMetadataSnapshot(GroupConfig),
+                    };
+                    data.StartFullSync = RequestMetadataSnapshots();
+                }
+                // syncer performs sync recovery
                 Db->SyncerID.Set(ctx.Register(CreateSyncerActor(sc, GInfo, ev->Get()->SyncerData)));
                 ActiveActors.Insert(Db->SyncerID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
             } else {
@@ -2889,7 +3050,7 @@ namespace NKikimr {
             Db->ReplID.Set(ctx.Register(CreateReplActor(replCtx)));
             ActiveActors.Insert(Db->ReplID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
             if (CommenceRepl) {
-                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, Db->ReplID, SelfId(),
+                TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvCommenceRepl, 0, Db->ReplID, SelfId(),
                     nullptr, 0));
             }
         }
@@ -2902,21 +3063,16 @@ namespace NKikimr {
                 DbBirthLsn = ev->Get()->DbBirthLsn;
                 Db->LsnMngr->AdvanceSyncLogRecoveryBase(*DbBirthLsn);
                 // An intact disk may have restarted before the previous Skeleton completed its Osiris pass.
-                bool waitForSync = ev->Get()->IntactRestart && Config->RunRepl && !Config->BaseInfo.ReadOnly
-                    && GInfo->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                    && GInfo->GetTopology().GetTotalFailRealmsNum() == 3 && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
+                const bool waitForSync = ev->Get()->IntactRestart && GenerationSync
+                    && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
                 if (waitForSync) {
-                    if (!GenerationSync) {
-                        GenerationSync = TGenerationSync{.Peers = &GInfo->GetTopology()};
-                    }
                     GenerationSync->RepeatOsiris = true;
                 }
                 SkeletonIsUpAndRunning(ctx, Config->RunRepl);
-                if (waitForSync) {
-                    TryFinishGenerationSync(ctx);
-                } else if (Config->RunRepl) {
+                if (!waitForSync && Config->RunRepl) {
                     StartReplActor(ctx);
                 }
+                TryFinishGenerationSync(ctx);
             } else {
                 YDB_LOG_INFO_CTX_COMP(ctx, BS_SKELETON, "SKELETON SYNC GUID RECOVERY FAILED",
                     {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
@@ -3283,6 +3439,37 @@ namespace NKikimr {
         }
 
         void Handle(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
+            if (LocalRecoveryDoneEvent && !MetadataActorId && CurrentStateFunc() == &TThis::StateLocalRecovery) {
+                const auto& stored = LocalRecoveryDoneEvent->Get()->MetadataEntryPoint.GetGroupConfig();
+                if (ev->Get()->NewInfo->GroupGeneration < stored.GetCurrentGroup().GetGroupGeneration()) {
+                    return;
+                }
+                if (Config->BaseInfo.ReadOnly) {
+                    ApplyGenerationChange(ev, ctx);
+                } else {
+                    PendingGenerationChange = std::move(ev);
+                }
+                return ContinueLocalRecovery(ctx);
+            }
+            if (PersistGroupConfig) {
+                const auto& next = *ev->Get()->NewInfo;
+                const ui32 latest = PendingGenerationChange
+                    ? PendingGenerationChange->Get()->NewInfo->GroupGeneration : GInfo->GroupGeneration;
+                if (next.GroupGeneration <= latest) {
+                    return;
+                }
+                // Do not serve the new generation until its configuration has landed.
+                auto config = MakeVDiskGroupConfig(next, Db->GetVDiskIncarnationGuid().Guid);
+                PrepareMetadataSync(GroupConfig, config);
+                GroupConfig = std::move(config);
+                CommitGroupConfig(next.GroupGeneration, ctx);
+                PendingGenerationChange = std::move(ev);
+                return;
+            }
+            ApplyGenerationChange(ev, ctx);
+        }
+
+        void ApplyGenerationChange(TEvVGenerationChange::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
 
             if (Config->BaseInfo.DonorMode && msg->NewVDiskId == SelfVDiskId &&
@@ -3295,14 +3482,14 @@ namespace NKikimr {
             if (msg->NewInfo->GroupGeneration > GInfo->GroupGeneration) {
                 const std::optional<EMirror3dcLayout> previousDurability = GetDurabilityLayout(*GInfo);
                 const std::optional<EMirror3dcLayout> nextDurability = GetDurabilityLayout(*msg->NewInfo);
-                // Realm roles can change the metadata quorum even when the replication target stays the same.
-                bool stateChanged = previousDurability && nextDurability
-                    && GInfo->GetMirror3dcState() != msg->NewInfo->GetMirror3dcState();
-                if (GenerationSync || (stateChanged && Config->RunRepl && Config->RunSyncer && !Config->BaseInfo.DonorMode)) {
+                if (Hull && HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly && !Config->BaseInfo.DonorMode) {
+                    Hull->GetHullDs()->Barriers->SuspendSoftBarriers();
                     GenerationSync = TGenerationSync{
                         .Peers = &msg->NewInfo->GetTopology(),
+                        .Snapshots = &msg->NewInfo->GetTopology(),
                         .RepeatOsiris = previousDurability != nextDurability || RepeatOsirisId
                             || (GenerationSync && GenerationSync->RepeatOsiris),
+                        .RequireMetadataSnapshot = PersistGroupConfig && NeedsMetadataSnapshot(GroupConfig),
                     };
                 }
                 GenerationStartLsn = Db->LsnMngr ? Db->LsnMngr->GetLastAllocatedLsnForSyncLog() : 0;
@@ -3312,6 +3499,9 @@ namespace NKikimr {
             GInfo = msg->NewInfo;
             VCtx->GetOutOfSpaceState().UpdateGroup(*GInfo);
             if (Hull) {
+                if (!HullCtx->WaitForMetadataOnStartup) {
+                    Hull->UpdateBarrierGroupInfo(GInfo);
+                }
                 ApplyHugeBlobSize(ctx);
             }
             LeaderState.AdvanceGeneration(msg->NewVDiskId);
@@ -3331,7 +3521,13 @@ namespace NKikimr {
                 ctx.Send(Db->SyncLogID, new TEvVGenerationChange(SelfVDiskId, GInfo, GenerationStartLsn));
             }
             // send command to Syncer
-            ctx.Send(Db->SyncerID, ev->Get()->Clone());
+            auto* syncerUpdate = msg->Clone();
+            syncerUpdate->StartFullSync = RequestMetadataSnapshots();
+            syncerUpdate->ConfirmLocalFinalGeneration.reset();
+            if (PersistGroupConfig && CanConfirmLocalFinal(GroupConfig, SelfVDiskId.FailRealm)) {
+                syncerUpdate->ConfirmLocalFinalGeneration = SelfVDiskId.GroupGeneration;
+            }
+            ctx.Send(Db->SyncerID, syncerUpdate);
             // send command to Repl
             if (Db->ReplID) {
                 ctx.Send(Db->ReplID, ev->Get()->Clone());
@@ -3355,6 +3551,9 @@ namespace NKikimr {
                 UpdateReplState();
             }
             TryFinishGenerationSync(ctx);
+            if (ev->Cookie && ev->Sender == *SkeletonFrontIDPtr) {
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvVGenerationChangeResult>(), 0, ev->Cookie);
+            }
 
             // FIXME: reconfigure handoff
         }
@@ -3439,7 +3638,7 @@ namespace NKikimr {
             // generation independent self VDisk Id
             auto genIndSelfVDiskId = SelfVDiskId;
             genIndSelfVDiskId.GroupGeneration = -1;
-            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, Config, genIndSelfVDiskId, SelfId(),
+            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, GInfo, Config, genIndSelfVDiskId, SelfId(),
                 *SkeletonFrontIDPtr, Arena));
             ActiveActors.Insert(LocalDbRecoveryID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             UpdateWhiteboard(ctx);
@@ -3473,7 +3672,7 @@ namespace NKikimr {
         void HandleCommenceRepl(const TActorContext& /*ctx*/) {
             CommenceRepl = true;
             if (Db->ReplID) {
-                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, Db->ReplID, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvCommenceRepl, 0, Db->ReplID, SelfId(), nullptr, 0));
             }
         }
 
@@ -3502,11 +3701,13 @@ namespace NKikimr {
         }
 
         bool IsDurabilityReplicated() const {
-            return DurabilityReplDone && !GenerationSync && !RepeatOsirisId && !HasUnreadableBlobs;
+            return DurabilityReplDone && !PendingGenerationChange && !GenerationSync && !RepeatOsirisId && !HasUnreadableBlobs;
         }
 
         void UpdateReplState() {
-            UpdateVDiskStatus(IsDurabilityReplicated() ? NKikimrBlobStorage::READY : NKikimrBlobStorage::REPLICATING);
+            // Generation sync and repeated Osiris gate DC transitions, not ordinary I/O.
+            const bool ready = ReplDone && !HasUnreadableBlobs;
+            UpdateVDiskStatus(ready ? NKikimrBlobStorage::READY : NKikimrBlobStorage::REPLICATING);
         }
 
         void Handle(TEvRestoreCorruptedBlob::TPtr ev, const TActorContext& ctx) {
@@ -3576,7 +3777,7 @@ namespace NKikimr {
             if (!SnapshotExpirationMap.empty()) {
                 const TMonotonic when = SnapshotExpirationMap.begin()->first;
                 if (SnapshotExpirationCheckSchedule.empty() || when < SnapshotExpirationCheckSchedule.front()) {
-                    TActivationContext::Schedule(when, IEventHandle::Create(TEvPrivate::EvCheckSnapshotExpiration, 0,
+                    TActivationContext::Schedule(when, IEventHandle::New(TEvPrivate::EvCheckSnapshotExpiration, 0,
                         SelfId(), {}, nullptr, when.GetValue()));
                     SnapshotExpirationCheckSchedule.push_front(when);
                 }
@@ -3729,7 +3930,7 @@ namespace NKikimr {
             const TActorId actorId = RunInBatchPool(ctx, CreateSkeletonShredActor(ev, std::move(shredCtx)));
             ActiveActors.Insert(actorId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             if (const TActorId prev = std::exchange(ShredActorId, actorId)) {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, prev, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, prev, SelfId(), nullptr, 0));
             }
         }
 
@@ -3862,6 +4063,7 @@ namespace NKikimr {
             IgnoreFunc(TEvRecoveryLogCutDone)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvPeerSyncedForGeneration, Handle)
+            HFunc(TEvCommitVDiskMetadataDone, HandleMetadata)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -3888,7 +4090,6 @@ namespace NKikimr {
             hFunc(NPDisk::TEvPreShredCompactVDisk, HandleShredEnqueue)
             hFunc(NPDisk::TEvShredVDisk, HandleShredEnqueue)
             hFunc(TEvNotifyChunksDeleted, Handle)
-            HFunc(TEvCommitVDiskMetadataDone, HandleMetadata)
             hFunc(TEvGetSkeletonState, Handle)
         )
 
@@ -3931,6 +4132,7 @@ namespace NKikimr {
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvPeerSyncedForGeneration, Handle)
+            HFunc(TEvCommitVDiskMetadataDone, HandleMetadata)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -4023,6 +4225,7 @@ namespace NKikimr {
             HFunc(NPDisk::TEvConfigureSchedulerResult, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvPeerSyncedForGeneration, Handle)
+            HFunc(TEvCommitVDiskMetadataDone, HandleMetadata)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -4072,6 +4275,7 @@ namespace NKikimr {
             HFunc(TEvents::TEvGone, Handle)
             HFunc(TEvVGenerationChange, Handle)
             HFunc(TEvPeerSyncedForGeneration, Handle)
+            HFunc(TEvCommitVDiskMetadataDone, HandleMetadata)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHello, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionRequestVote, HandleVDiskLeaderElection)
             HFunc(TEvBlobStorage::TEvVDiskLeaderElectionHeartbeat, HandleVDiskLeaderElection)
@@ -4211,9 +4415,14 @@ namespace NKikimr {
         std::shared_ptr<NMonGroup::TFullSyncGroup> FullSyncGroup;
         struct TGenerationSync {
             TBlobStorageGroupInfo::TGroupVDisks Peers;
+            TBlobStorageGroupInfo::TGroupVDisks Snapshots;
             bool RepeatOsiris = false;
+            bool RequireMetadataSnapshot = false;
+            bool CommitPending = false;
+            bool MetadataReady = false;
         };
         std::optional<TGenerationSync> GenerationSync;
+        TVDiskGroupConfig GroupConfig;
         ui64 GenerationStartLsn = 0;
         TActorId RepeatOsirisId;
         bool ReplDone = false;
@@ -4228,6 +4437,8 @@ namespace NKikimr {
         TActorId DefragId;
         TActorId BalancingId;
         TActorId MetadataActorId;
+        bool PersistGroupConfig = false;
+        TEvVGenerationChange::TPtr PendingGenerationChange;
         TActorId VDiskSpaceReportManagerId;
         // A LogoBlob index statistics scan may retain a response-sized batch
         // while it waits for an acknowledgement. Keep at most one such scan

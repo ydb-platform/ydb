@@ -18,6 +18,8 @@
 #include <yt/yt/client/table_client/unversioned_reader.h>
 #include <yt/yt/client/table_client/unversioned_writer.h>
 
+#include <yt/yt/core/concurrency/scheduler.h>
+
 #include <library/cpp/yt/misc/range_formatters.h>
 
 #include <library/cpp/cache/cache.h>
@@ -26,6 +28,7 @@
 
 namespace NYT::NQueryClient {
 
+using namespace NConcurrency;
 using namespace NLogging;
 using namespace NTableClient;
 
@@ -88,24 +91,29 @@ private:
 
 DEFINE_REFCOUNTED_TYPE(TBatchReader)
 
-ISchemafulUnversionedReaderPtr ExecutePlanAndGetReader(
+struct TSubqueryExecutionResult
+{
+    ISchemafulUnversionedReaderPtr Reader;
+    TFuture<TQueryStatistics> Statistics;
+};
+
+TSubqueryExecutionResult ExecutePlanAndGetReader(
     const TExecutePlan& executePlan,
-    const TConsumeSubqueryStatistics& consumeSubqueryStatistics,
     const IMemoryChunkProviderPtr& memoryChunkProvider,
     TPlanFragment fragment)
 {
     auto pipe = NTableClient::CreateSchemafulPipe(memoryChunkProvider);
 
-    executePlan(std::move(fragment), pipe->GetWriter())
-        .AsUnique().Subscribe(BIND([consumeSubqueryStatistics, pipe] (TErrorOr<TQueryStatistics>&& error) {
+    auto statistics = executePlan(std::move(fragment), pipe->GetWriter())
+        .AsUnique()
+        .Apply(BIND([pipe] (TErrorOr<TQueryStatistics>&& error) {
             if (!error.IsOK()) {
                 pipe->Fail(error);
-            } else {
-                consumeSubqueryStatistics(std::move(error.Value()));
             }
+            return error;
         }));
 
-    return pipe->GetReader();
+    return {pipe->GetReader(), std::move(statistics)};
 }
 
 TConstOrderClausePtr MakeOrderByPrefixClause(const TJoinClause& joinClause)
@@ -176,6 +184,11 @@ public:
         }
     }
 
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return {};
+    }
+
 private:
     const TFuture<TSharedRange<TRow>> AsyncRows_;
     const size_t ForeignKeyPrefix_;
@@ -195,7 +208,6 @@ public:
     TJoinSubqueryProfiler(
         TConstJoinClausePtr joinClause,
         TExecutePlan executeForeign,
-        TConsumeSubqueryStatistics consumeSubqueryStatistics,
         TGetPrefetchJoinDataSource getPrefetchJoinDataSource,
         IMemoryChunkProviderPtr memoryChunkProvider,
         bool useOrderByInJoinSubqueries,
@@ -204,7 +216,6 @@ public:
         TLogger logger)
         : JoinClause_(std::move(joinClause))
         , ExecutePlan_(std::move(executeForeign))
-        , ConsumeSubqueryStatistics_(std::move(consumeSubqueryStatistics))
         , GetPrefetchJoinDataSource_(std::move(getPrefetchJoinDataSource))
         , MemoryChunkProvider_(std::move(memoryChunkProvider))
         , UseOrderByInJoinSubqueries_(useOrderByInJoinSubqueries)
@@ -234,19 +245,21 @@ public:
 
             auto writer = New<TSimpleRowsetWriter>(MemoryChunkProvider_);
 
-            ExecutePlan_(
+            auto statistics = ExecutePlan_(
                 TPlanFragment{
                     .Query = std::move(joinSubquery),
                     .DataSource = std::move(*dataSource),
                 },
                 writer)
-                .AsUnique().Subscribe(BIND([this, this_ = MakeStrong(this), writer] (TErrorOr<TQueryStatistics>&& error) {
+                .AsUnique()
+                .Apply(BIND([writer] (TErrorOr<TQueryStatistics>&& error) {
                     if (!error.IsOK()) {
                         writer->Fail(error);
-                    } else {
-                        ConsumeSubqueryStatistics_(std::move(error.Value()));
                     }
+                    return error;
                 }));
+
+            StatisticFutures_.push_back(std::move(statistics));
 
             return New<TForeignJoinRowsPrefetcher>(writer->GetResult(), JoinClause_->ForeignKeyPrefix);
         } else {
@@ -271,13 +284,19 @@ public:
         YT_TLOG_DEBUG("Evaluating remote subquery")
             .With("SubqueryId", joinFragment.Query->Id);
 
-        return ExecutePlanAndGetReader(ExecutePlan_, ConsumeSubqueryStatistics_, MemoryChunkProvider_, std::move(joinFragment));
+        auto execution = ExecutePlanAndGetReader(ExecutePlan_, MemoryChunkProvider_, std::move(joinFragment));
+        StatisticFutures_.push_back(std::move(execution.Statistics));
+        return std::move(execution.Reader);
+    }
+
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return StatisticFutures_;
     }
 
 private:
     const TConstJoinClausePtr JoinClause_;
     const TExecutePlan ExecutePlan_;
-    const TConsumeSubqueryStatistics ConsumeSubqueryStatistics_;
     const TGetPrefetchJoinDataSource GetPrefetchJoinDataSource_;
     const IMemoryChunkProviderPtr MemoryChunkProvider_;
     const bool UseOrderByInJoinSubqueries_;
@@ -286,6 +305,8 @@ private:
     const std::unique_ptr<TJoinRowsCache> Cache_;
 
     const TLogger Logger;
+
+    std::vector<TFuture<TQueryStatistics>> StatisticFutures_;
 
     ISchemafulUnversionedReaderPtr FetchJoinedRowsUsingCache(
         std::vector<TRow> keys,
@@ -334,14 +355,16 @@ private:
 
         auto writer = New<TSimpleRowsetWriter>(MemoryChunkProvider_);
 
-        ExecutePlan_(joinFragment, writer)
-            .AsUnique().Subscribe(BIND([this, this_ = MakeStrong(this), writer] (TErrorOr<TQueryStatistics>&& error) {
+        auto statistics = ExecutePlan_(joinFragment, writer)
+            .AsUnique()
+            .Apply(BIND([writer] (TErrorOr<TQueryStatistics>&& error) {
                 if (!error.IsOK()) {
                     writer->Fail(error);
-                } else {
-                    ConsumeSubqueryStatistics_(std::move(error.Value()));
                 }
+                return error;
             }));
+
+        StatisticFutures_.push_back(std::move(statistics));
 
         auto asyncMerged = writer->GetResult().Apply(
             BIND([this, this_ = MakeStrong(this),
@@ -572,7 +595,6 @@ EJoinSubqueryMode GetJoinSubqueryMode(const TJoinClause& joinClause, const NLogg
 IJoinProfilerPtr CreateJoinSubqueryProfiler(
     TConstJoinClausePtr joinClause,
     TExecutePlan executeForeign,
-    TConsumeSubqueryStatistics consumeSubqueryStatistics,
     TGetPrefetchJoinDataSource getPrefetchJoinDataSource,
     IMemoryChunkProviderPtr memoryChunkProvider,
     bool useOrderByInJoinSubqueries,
@@ -583,7 +605,6 @@ IJoinProfilerPtr CreateJoinSubqueryProfiler(
     return New<TJoinSubqueryProfiler>(
         std::move(joinClause),
         std::move(executeForeign),
-        std::move(consumeSubqueryStatistics),
         std::move(getPrefetchJoinDataSource),
         std::move(memoryChunkProvider),
         useOrderByInJoinSubqueries,
@@ -652,6 +673,11 @@ public:
         return New<TBatchReader>(std::move(batch));
     }
 
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return {};
+    }
+
 private:
     const TSharedRange<TRow> ForeignRowset_;
     const int JoinKeySize_;
@@ -703,6 +729,11 @@ public:
 
         auto batch = CreateBatchFromRows(MakeSharedRange(std::move(matchedRows), ForeignRowset_.GetHolder()));
         return New<TBatchReader>(std::move(batch));
+    }
+
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return {};
     }
 
 private:
@@ -791,6 +822,11 @@ public:
         return New<TBatchReader>(std::move(batch));
     }
 
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return {};
+    }
+
 private:
     struct TPrefixGroup
     {
@@ -871,7 +907,6 @@ public:
     THierarchicalJoinRowsProducer(
         TConstHierarchicalJoinClausePtr hierarchicalJoinClause,
         TExecutePlan executePlan,
-        TConsumeSubqueryStatistics consumeSubqueryStatistics,
         IMemoryChunkProviderPtr memoryChunkProvider,
         TLogger logger)
         : ForeignEquations_(hierarchicalJoinClause->ForeignEquations)
@@ -881,7 +916,6 @@ public:
             .CellId = hierarchicalJoinClause->ForeignCellId,
           })
         , ExecutePlan_(std::move(executePlan))
-        , ConsumeSubqueryStatistics_(std::move(consumeSubqueryStatistics))
         , MemoryChunkProvider_(std::move(memoryChunkProvider))
         , Logger(std::move(logger))
     { }
@@ -911,14 +945,20 @@ public:
         YT_TLOG_DEBUG("Evaluating hierarchical join subquery")
             .With("SubqueryId", joinSubquery->Id);
 
-        return ExecutePlanAndGetReader(
+        auto execution = ExecutePlanAndGetReader(
             ExecutePlan_,
-            ConsumeSubqueryStatistics_,
             MemoryChunkProvider_,
             TPlanFragment{
                 .Query = std::move(joinSubquery),
                 .DataSource = std::move(dataSource),
             });
+        StatisticFutures_.push_back(std::move(execution.Statistics));
+        return std::move(execution.Reader);
+    }
+
+    std::vector<TFuture<TQueryStatistics>> GetStatisticsFutures() const override
+    {
+        return StatisticFutures_;
     }
 
 private:
@@ -926,9 +966,10 @@ private:
     const TQueryPtr JoinSubqueryTemplate_;
     const TDataSource DataSource_;
     const TExecutePlan ExecutePlan_;
-    const TConsumeSubqueryStatistics ConsumeSubqueryStatistics_;
     const IMemoryChunkProviderPtr MemoryChunkProvider_;
     const TLogger Logger;
+
+    std::vector<TFuture<TQueryStatistics>> StatisticFutures_;
 };
 
 DEFINE_REFCOUNTED_TYPE(THierarchicalJoinRowsProducer)
@@ -950,24 +991,65 @@ void TJoinProfilerRegistry::InsertJoinProfilerOrThrow(size_t index, IJoinProfile
 
 TJoinProfilerRegistry::TJoinProfilerRegistry(
     TExecutePlan executePlan,
-    TConsumeSubqueryStatistics consumeSubqueryStatistics,
     IMemoryChunkProviderPtr memoryChunkProvider,
     NLogging::TLogger logger)
     : ExecutePlan_(std::move(executePlan))
-    , ConsumeSubqueryStatistics_(std::move(consumeSubqueryStatistics))
     , MemoryChunkProvider_(std::move(memoryChunkProvider))
     , Logger_(std::move(logger))
 { }
 
 IJoinRowsProducerPtr TJoinProfilerRegistry::CreateHierarchicalJoinRowsProducer(
-    TConstHierarchicalJoinClausePtr hierarchicalJoinClause) const
+    TConstHierarchicalJoinClausePtr hierarchicalJoinClause)
 {
-    return New<THierarchicalJoinRowsProducer>(
+    auto producer = New<THierarchicalJoinRowsProducer>(
         std::move(hierarchicalJoinClause),
         ExecutePlan_,
-        ConsumeSubqueryStatistics_,
         MemoryChunkProvider_,
         Logger_);
+    CreatedProducers_.push_back(producer);
+    return producer;
+}
+
+TFuture<std::vector<TErrorOr<TQueryStatistics>>> TJoinProfilerRegistry::GetStatistics() const
+{
+    std::vector<TFuture<TQueryStatistics>> futures;
+    for (const auto& [index, profiler] : Profilers_) {
+        auto profilerFutures = profiler->GetStatisticsFutures();
+        futures.insert(
+            futures.end(),
+            std::make_move_iterator(profilerFutures.begin()),
+            std::make_move_iterator(profilerFutures.end()));
+    }
+    for (const auto& producer : CreatedProducers_) {
+        auto producerFutures = producer->GetStatisticsFutures();
+        futures.insert(
+            futures.end(),
+            std::make_move_iterator(producerFutures.begin()),
+            std::make_move_iterator(producerFutures.end()));
+    }
+    return AllSet(std::move(futures));
+}
+
+std::vector<TQueryStatistics> WaitForStatistics(
+    TFuture<std::vector<TErrorOr<TQueryStatistics>>> statisticsFuture)
+{
+    auto statisticsList = WaitForFast(std::move(statisticsFuture).AsUnique())
+        .ValueOrThrow();
+    std::vector<TQueryStatistics> result;
+    result.reserve(statisticsList.size());
+    for (auto& errorOrStatistics : statisticsList) {
+        if (errorOrStatistics.IsOK()) {
+            result.push_back(std::move(errorOrStatistics.Value()));
+        }
+    }
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TJoinProfilerRegistryPtr CreateNullJoinProfilerRegistry()
+{
+    return New<TJoinProfilerRegistry>(TExecutePlan(), IMemoryChunkProviderPtr(), NLogging::TLogger());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

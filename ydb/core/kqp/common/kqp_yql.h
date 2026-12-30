@@ -150,6 +150,7 @@ public:
     static constexpr TStringBuf ModeSettingName = "Mode";
     static constexpr TStringBuf TokensSettingName = "Tokens";
     static constexpr TStringBuf PrefixColumnSettingName = "PrefixColumn";
+    static constexpr TStringBuf AllowProbeSettingName = "AllowProbe";
 
     TExprNode::TPtr ItemsLimit;
     TExprNode::TPtr SkipLimit;
@@ -159,6 +160,8 @@ public:
     TExprNode::TPtr MinimumShouldMatch;
     TExprNode::TPtr Mode;
     TExprNode::TPtr Tokens;
+    // All skipped posting terms are guaranteed to be checked by residual filters.
+    bool AllowProbe = false;
     // Equality bindings for the index prefix columns: (column name, value expr).
     // Value is a parameter or literal resolved at execution; ordered as the index prefix columns.
     TVector<std::pair<TString, TExprNode::TPtr>> PrefixColumns;

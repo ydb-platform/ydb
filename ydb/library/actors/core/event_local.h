@@ -35,6 +35,14 @@ namespace NActors {
     public:
         using TLocalEventBase = TEventLocal;
 
+        bool HasBundledStorage() const noexcept {
+            return PayloadStorage != nullptr;
+        }
+
+#ifdef ACTORSLIB_STRICT_LOCAL_EVENTS
+        static void* operator new(size_t) = delete;
+#endif
+
         static void operator delete(TEventLocal* event, std::destroying_delete_t, size_t size) noexcept {
             Destroy(event, size, __STDCPP_DEFAULT_NEW_ALIGNMENT__);
         }

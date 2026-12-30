@@ -154,6 +154,11 @@ bool TDataShard::TTxInitRestored::Execute(TTransactionContext& txc, const TActor
         }
     }
 
+    if (Self->SubDomainSpaceReasons) {
+        NIceDb::TNiceDb db(txc.DB);
+        Self->PersistSys(db, Schema::Sys_SubDomainSpaceReasonsGeneration, Self->Generation());
+    }
+
     InMemoryStateActorStarted = Self->StartInMemoryStateActor();
 
     // We persist the state actor id when either we started it, or decided
@@ -351,6 +356,8 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ChangeRecordCommits);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileDetails);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileParticipants);
+        PRECHARGE_SYS_TABLE(Schema::CommitResults);
+        PRECHARGE_SYS_TABLE(Schema::CommitIdToLockIds);
         PRECHARGE_SYS_TABLE(Schema::CdcStreamScans);
         PRECHARGE_SYS_TABLE(Schema::CdcStreamHeartbeats);
         PRECHARGE_SYS_TABLE(Schema::MultiTxIds);
@@ -390,6 +397,14 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         Self->SubDomainPathId.emplace(subDomainOwnerId, subDomainLocalPathId);
     }
     LOAD_SYS_BOOL(db, Schema::Sys_SubDomainOutOfSpace, Self->SubDomainOutOfSpace);
+    if (Self->SubDomainOutOfSpace) {
+        // An intervening generation running older code can change just the boolean.
+        ui32 generation = 0;
+        LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasonsGeneration, generation);
+        if (generation == Self->Generation() - 1) {
+            LOAD_SYS_UI64(db, Schema::Sys_SubDomainSpaceReasons, Self->SubDomainSpaceReasons);
+        }
+    }
 
     {
         ui64 subDomainTablesMetricsLevel = NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
@@ -714,6 +729,9 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     if (Self->State != TShardState::Offline) {
+        if (!Self->LoadCommitOwners(db)) {
+            return false;
+        }
         if (!Self->VolatileTxManager.Load(db)) {
             return false;
         }

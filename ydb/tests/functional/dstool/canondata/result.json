@@ -123,6 +123,12 @@
         },
         {
             "uri": "file://test_canonical_requests.Test.test_cluster_get_set/results.txt.18"
+        },
+        {
+            "uri": "file://test_canonical_requests.Test.test_cluster_get_set/results.txt.19"
+        },
+        {
+            "uri": "file://test_canonical_requests.Test.test_cluster_get_set/results.txt.20"
         }
     ],
     "test_canonical_requests.Test.test_essential": [

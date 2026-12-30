@@ -54,6 +54,10 @@ IDs do not count as plan changes. Stage settings that affect the program
 remain in the AST. Switch to **Text** on an AST tile to read, copy or search
 its source. The CLI exposes the same source with `plan --mode text`.
 
+Press **/** to search plans. **Enter** and **Shift+Enter** move between
+occurrences. **Escape** in the search bar clears the highlights and keeps
+your place. The **×** button clears the search and keeps the input focused.
+
 Click an input column in a label or field to visit its producer. **Columns**
 lists IDs, generated names and the types available at their definitions.
 The CLI accepts the same ID in `plan`, `info`, `show` or `image` with `--node %58`.

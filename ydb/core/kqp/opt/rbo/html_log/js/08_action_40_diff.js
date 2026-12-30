@@ -15,7 +15,9 @@ import {
     captureRuleViewportAnchor,
     revealDiffPairInTrace,
     restoreDiffActivationViewport,
-    restoreRuleViewport
+    restoreRuleViewport,
+    restoreTraceViewport,
+    saveTraceViewport
 } from './15_trace_viewport_anchor.js';
 import { renderPendingDiffPlainTrees } from './18_rule_payload_render.js';
 import { rerenderActiveFullscreenDiff, syncFullscreenOverlay } from './19_fullscreen_overlay.js';
@@ -23,7 +25,7 @@ import { saveLayoutState } from './20_display_navigation_controls.js';
 import { currentSearchQuery } from './21_runtime_search.js';
 import { planViewMode, setPlanViewMode } from './17_plan_view_state.js';
 import { invalidatePlanSearch, thawSearchMatches, updateSearchLabelHighlights } from './21_search_results.js';
-import { rerenderAllTrees, restoreSearchViewportState, saveSearchViewportState } from './21_search_ui.js';
+import { rerenderAllTrees } from './21_search_ui.js';
 import {
     activeDeltaPair,
     activeDiffPairKey,
@@ -86,7 +88,7 @@ function createTraceDiffActions(context, fullscreenNavigation) {
         const restored = restoreRuleViewport(releasedAnchor);
         if (restored) return;
 
-        if (restoreViewport !== null) restoreSearchViewportState(restoreViewport);
+        if (restoreViewport !== null) restoreTraceViewport(restoreViewport);
     }
 
     function onDiffButtonClickAction() {
@@ -217,7 +219,7 @@ function createTraceDiffActions(context, fullscreenNavigation) {
         syncFullscreenModeWithDiff();
         refreshDiffLayout(keepFullscreenRulePathOpen(layoutChange));
         if (outcome.restoreViewport !== null) {
-            restoreSearchViewportState(outcome.restoreViewport);
+            restoreTraceViewport(outcome.restoreViewport);
         }
         rerenderAllTrees(currentSearchQuery());
         updateSearchLabelHighlights(currentSearchQuery());
@@ -230,7 +232,7 @@ function createTraceDiffActions(context, fullscreenNavigation) {
     /** @returns {true} */
     function closeDiffFullAction() {
         thawSearchMatches();
-        return closeDiffSession({ restoreViewport: restoreSearchViewportState, rerenderTrees: rerenderAllTrees });
+        return closeDiffSession({ restoreViewport: restoreTraceViewport, rerenderTrees: rerenderAllTrees });
     }
 
     /**
@@ -362,7 +364,7 @@ function createTraceDiffActions(context, fullscreenNavigation) {
         const startDiff = TraceDiffState.beginInline(
             currentDiffSession(),
             diffState().savedDiffState ? null : saveLayoutState(),
-            diffState().savedDiffState ? null : saveSearchViewportState()
+            diffState().savedDiffState ? null : saveTraceViewport()
         );
         applyDiffSessionFromAction(startDiff.session);
         const fullscreen = isFullscreenOpen();

@@ -8,7 +8,7 @@ import {
     refreshLayoutTransitionDisplays,
     updateAllDisplays
 } from './20_display_navigation_controls.js';
-import { currentSearchQuery, restoreSearchAfterDiff } from './21_runtime_search.js';
+import { currentSearchQuery } from './21_runtime_search.js';
 import { updateSearchLabelHighlights } from './21_search_results.js';
 import {
     applyDiffSession,
@@ -44,10 +44,8 @@ function refreshDiffLayout(layoutChange) {
  * @param {TraceDiffCloseOutcome} options
  * @returns {TraceTransitionSummary | null}
  */
-function restoreDiffLayout({ restoreState, restoreViewport }) {
-    if (!restoreState) return null;
-    if (restoreViewport) restoreSearchAfterDiff(restoreState, restoreViewport);
-    return applyLayoutState(restoreState);
+function restoreDiffLayout({ restoreState }) {
+    return restoreState ? applyLayoutState(restoreState) : null;
 }
 
 // Input actions and search navigation share the same close transaction. The

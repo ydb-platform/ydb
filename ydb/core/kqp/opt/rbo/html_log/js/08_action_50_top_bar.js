@@ -71,7 +71,10 @@ function createTraceTopBarActionOwner(context) {
 
         const popover = /** @type {HTMLElement} */ (requiredShellElement('settings-popover'));
         const btn = /** @type {HTMLButtonElement} */ (requiredShellElement('settings-button'));
-        if (!popover.hidden) return closeSettingsPopover();
+        if (!popover.hidden) {
+            closeSettingsPopover();
+            return;
+        }
         closeSettingsFieldMenu();
         closeTracePickerMenu();
         popover.hidden = false;
@@ -84,7 +87,7 @@ function createTraceTopBarActionOwner(context) {
     /** @param {Event} [ev] */
     function closeTopBarPopoversAction(ev) {
         const target = eventTargetElement(ev);
-        if (!target?.closest('.settings-wrap, .trace-picker-wrap')) closeSettingsPopover();
+        return !target?.closest('.settings-wrap, .trace-picker-wrap') && closeSettingsPopover();
     }
 
     /** @param {Event | undefined} ev */

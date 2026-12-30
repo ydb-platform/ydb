@@ -1,34 +1,28 @@
 import { TracePayloads } from './01_trace_decode_repository.js';
 import { TraceStore } from './02_trace_store.js';
-import { TraceState } from './03_trace_state.js';
 import { revealInlineRange } from './04_core_services.js';
 import { TraceSearchMatches } from './04_search_matches.js';
 import { stageVisible } from './12_trace_field_preferences.js';
 import {
     currentTraceStore,
-    effectiveRuleOpen,
-    effectiveStageOpen,
     fullscreenCurrentRule,
     isFullscreenOpen,
     ruleKey
 } from './12_trace_access.js';
-import { getTraceLayoutModel, rebuildTraceLayoutModel } from './13_layout_model.js';
-import { invalidateTraceLayout, openRulePath, openRulePathForSearchMatch } from './13_layout_updates.js';
+import { getTraceLayoutModel } from './13_layout_model.js';
+import { invalidateTraceLayout, openRulePathForSearchMatch } from './13_layout_updates.js';
 import { ownedRuleRef, virtualRuntime } from './14_projection_state.js';
 import { traceRestorableMaxScrollLeft } from './14_virtual_scroll_projection.js';
 import { refreshVirtualRowsNow, renderTraceShell, setTraceScrollLeft } from './14_virtual_update.js';
+import { withLayoutViewportStability } from './15_trace_viewport_anchor.js';
 import { requiredShellElement } from './16_html_shell.js';
 import { planGraphViewForContainer, planTargetView, revealGraphNode } from './17_plan_runtime.js';
 import { revealTextSearchOccurrence } from './17_text_view.js';
 import { requestAsyncRulePayloadForRender } from './18_rule_payloads.js';
-import { renderRuleTreeImmediatelyIfMounted, scheduleVisibleRuleRenderScan } from './18_rule_render_scheduler.js';
+import { renderRuleTreeImmediatelyIfMounted } from './18_rule_render_scheduler.js';
 import { closeFullscreen } from './18_rule_ui_fullscreen.js';
 import { syncFullscreenOverlay } from './19_fullscreen_overlay.js';
-import {
-    applyLayoutState,
-    refreshLayoutTransitionDisplays,
-    saveLayoutState
-} from './20_display_navigation_controls.js';
+import { refreshLayoutTransitionDisplays } from './20_display_navigation_controls.js';
 import {
     activeSearchMatch,
     clearSearchStageVisibility,
@@ -52,20 +46,14 @@ import {
     updateSearchLabelHighlights,
     updateSearchStatus
 } from './21_search_results.js';
-import {
-    applyDiffSession,
-    currentDiffSession,
-    isActiveDiffRule,
-    isDiffActive,
-    isFullscreenDiff
-} from './22_diff_state.js';
+import { isActiveDiffRule, isFullscreenDiff } from './22_diff_state.js';
 
 /** @import { TraceRuleLayoutInterval, TraceStageLayout } from './types/layout' */
 /** @import { TraceTransitionSummary } from './types/runtime' */
 /** @import { TraceGlobalSearchCursor, TracePendingSearchActivation, TraceRuleSearchMatch } from './types/search' */
-/** @import { TraceSearchIntent, TraceSearchMatch, TraceSearchRestoreOptions } from './types/search' */
+/** @import { TraceSearchIntent, TraceSearchMatch } from './types/search' */
 /** @import { TraceSessionSearchIntent } from './types/search' */
-/** @import { TraceGlobalSearchRuleTarget, TraceGlobalSearchSummary, TraceViewportState } from './types/services' */
+/** @import { TraceGlobalSearchRuleTarget, TraceGlobalSearchSummary } from './types/services' */
 
 /* Search activation, async jobs, layout navigation, and session restoration. */
 
@@ -83,7 +71,12 @@ function clearGlobalSearchSummary() {
     search.suspendedSummary = null;
     search.globalCursor = null;
     search.globalError = '';
-    if (clearSearchStageVisibility()) refreshSearchStageShells();
+    if (search.revealedEmptyStages.size) {
+        withLayoutViewportStability(() => {
+            clearSearchStageVisibility();
+            refreshSearchStageShells();
+        });
+    }
 }
 
 function refreshSearchStageShells() {
@@ -381,45 +374,6 @@ function navigateGlobalSearchSummaryMatch(direction, summary) {
 }
 
 /**
- * @param {HTMLElement} traceEl
- * @returns {number}
- */
-function maxTraceScrollLeft(traceEl) {
-    return traceRestorableMaxScrollLeft(rebuildTraceLayoutModel(), traceEl);
-}
-
-/** @returns {TraceViewportState} */
-function saveSearchViewportState() {
-    const traceEl = traceElement();
-    return {
-        traceLeft: traceEl.scrollLeft,
-        traceTop: traceEl.scrollTop,
-        windowX: window.pageXOffset,
-        windowY: window.pageYOffset
-    };
-}
-
-/**
- * @param {TraceViewportState} state
- * @param {TraceSearchRestoreOptions} [options]
- */
-function restoreSearchViewportState(
-    state,
-    options = {}
-) {
-    const traceEl = traceElement();
-    traceEl.scrollTop = state.traceTop;
-    setTraceScrollLeft(
-        traceEl,
-        state.traceLeft,
-        maxTraceScrollLeft(traceEl),
-        'refresh'
-    );
-    if (!options.deferVisibleRuleScan) scheduleVisibleRuleRenderScan();
-    window.scrollTo(state.windowX, state.windowY);
-}
-
-/**
  * @param {string} query
  * @param {'search'} [refresh]
  */
@@ -437,55 +391,24 @@ function rerenderAllTrees(query, refresh) {
     if (isFullscreenOpen()) syncFullscreenOverlay(query, refresh);
 }
 
-function saveSearchRestorePoint() {
-    return { layout: saveLayoutState(), viewport: saveSearchViewportState(), insideDiff: isDiffActive() };
-}
-
 /** @returns {boolean} */
 function exitSearch() {
     const search = searchRuntime();
     cancelScheduledSearch();
     cancelGlobalSearchSummaryJob();
-    clearGlobalSearchSummary();
     clearActiveSearchMatch();
-
-    // If the user opened a comparison during this search, it is still in
-    // charge of the layout. Give it the original view to restore on close.
-    const diff = currentDiffSession();
-    if (search.restorePoint && !search.restorePoint.insideDiff && diff.kind === 'active') {
-        applyDiffSession({ ...diff, savedState: search.restorePoint.layout, savedViewport: search.restorePoint.viewport });
-        search.restorePoint = null;
-    }
-    const restoreState = search.restorePoint?.layout;
-    const restoreViewport = search.restorePoint?.viewport;
-    search.restorePoint = null;
     search.query = '';
     search.searchDirty = false;
     search.searchMatches = new TraceSearchMatches();
-    search.currentSearchMatchIndex = -1;
-    search.pendingSearchActivation = null;
     search.pendingRestoredMatch = null;
     search.listFrozen = false;
+    search.visibleContentMatches.clear();
+    clearGlobalSearchSummary();
 
-    search.active = false;
-    // A comparison can move to other stages while searching. Keep the
-    // visible sides open without expanding a deliberately folded stage.
-    const pair = restoreState && isDiffActive() ? currentDiffSession() : null;
-    const keepOpen = pair ? [pair.a, pair.b].filter(ref => ref &&
-        effectiveStageOpen(ref.si) &&
-        effectiveRuleOpen(ref.si, ref.gi, ref.ri)) : [];
-    invalidateTraceLayout();
-    let change = restoreState ? applyLayoutState(restoreState) : null;
-    for (const ref of [fullscreenCurrentRule(), ...keepOpen]) {
-        if (ref) change = TraceState.mergeTransitionSummary(change, openRulePath(ref.si, ref.gi, ref.ri));
-    }
-    if (change && change.changed) refreshLayoutTransitionDisplays(change);
-    else refreshVirtualRowsNow();
-    if (restoreViewport) restoreSearchViewportState(restoreViewport);
-
+    // Following a match is navigation. Clear only the search decorations,
+    // leaving the current viewport, expanded paths and comparison intact.
     updateSearchLabelHighlights('');
-    // Restoring a saved layout can also change the detail panels.
-    rerenderAllTrees('', change?.changed ? undefined : 'search');
+    rerenderAllTrees('', 'search');
     updateSearchStatus(0);
     return true;
 }
@@ -500,7 +423,6 @@ function captureTraceSessionSearchIntent() {
         query,
         revealedEmptyStages: committed ? Array.from(search.revealedEmptyStages) : [],
         activeMatch: committed ? activeSearchMatch() ?? search.pendingRestoredMatch : null,
-        restorePoint: search.restorePoint,
         globalSummary: committed ? search.globalSummary?.summary ?? null : null,
         globalCursor: committed ? search.globalCursor : null
     };
@@ -518,10 +440,8 @@ function restoreTraceSessionSearch(intent) {
 
     box.value = intent.query;
     const search = searchRuntime();
-    search.active = true;
     search.query = intent.query;
     search.searchDirty = false;
-    search.restorePoint = intent.restorePoint ?? saveSearchRestorePoint();
     search.globalSummary = intent.globalSummary === null ? null : {
         query: intent.query, summary: intent.globalSummary
     };
@@ -554,10 +474,7 @@ export {
     exitSearch,
     navigateGlobalSearchSummaryMatch,
     rerenderAllTrees,
-    restoreSearchViewportState,
     restoreTraceSessionSearch,
-    saveSearchRestorePoint,
-    saveSearchViewportState,
     setActiveSearchMatch,
     setGlobalSearchError
 };

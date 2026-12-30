@@ -86,7 +86,6 @@ function updateSearchLabelHighlights(query) {
 }
 
 function refreshSearchStateForCurrentLayout() {
-    if (!searchRuntime().active) return;
     const query = currentSearchQuery();
     if (!query) return;
 
@@ -108,7 +107,7 @@ const searchRefreshFrame = createFrameSlot('search-refresh');
 const searchActivationFrame = createFrameSlot('search-match-activation');
 
 function scheduleSearchRefresh() {
-    if (searchRuntime().active) searchRefreshFrame.schedule(refreshSearchStateForCurrentLayout);
+    if (currentSearchQuery()) searchRefreshFrame.schedule(refreshSearchStateForCurrentLayout);
 }
 
 function cancelSearchRefresh() {

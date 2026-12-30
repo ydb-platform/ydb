@@ -38,9 +38,7 @@ import { cancelGlobalSearchSummaryJob, clearPendingSearchActivation } from './21
 import {
     cancelScheduledSearch,
     captureTraceSessionSearchIntent,
-    restoreSearchViewportState,
-    restoreTraceSessionSearch,
-    saveSearchViewportState
+    restoreTraceSessionSearch
 } from './21_search_ui.js';
 import { DiffUiRuntime } from './22_diff_runtime.js';
 import {
@@ -56,7 +54,12 @@ import { beginPendingDiffJob, cancelPendingDiffJob } from './22_diff_worker.js';
 import { applyPreferredRuleWidth, RuleResizeRuntime, takeRuleResizeDrag } from './25_rule_resize_drag.js';
 import { TraceScrollingRuntime, resetWheelScrollRuntime } from './26_scroll_state.js';
 import { teardownTraceScrollbar } from './26_trace_scrollbar.js';
-import { centerDiffPairInTraceIfFullyVisible, scrollRuleIntoView } from './15_trace_viewport_anchor.js';
+import {
+    centerDiffPairInTraceIfFullyVisible,
+    restoreTraceViewport,
+    saveTraceViewport,
+    scrollRuleIntoView
+} from './15_trace_viewport_anchor.js';
 import { initialArchiveSession } from './27_initial_views.js';
 
 /** @import { RuleRef } from './types/model' */
@@ -108,11 +111,6 @@ function cloneTraceSearchIntent(intent) {
         query: intent.query,
         revealedEmptyStages: intent.revealedEmptyStages.slice(),
         activeMatch: intent.activeMatch === null ? null : { ...intent.activeMatch },
-        restorePoint: intent.restorePoint === null ? null : {
-            insideDiff: intent.restorePoint.insideDiff,
-            layout: cloneTraceLayoutSnapshot(intent.restorePoint.layout),
-            viewport: cloneTraceViewportState(intent.restorePoint.viewport)
-        },
         globalSummary: intent.globalSummary === null ? null : {
             ...intent.globalSummary,
             targets: intent.globalSummary.targets.map(target => ({ ...target }))
@@ -161,7 +159,6 @@ function reconcileTraceSession(session, columnsOnly) {
             query: session.search.query,
             revealedEmptyStages: columnsOnly ? session.search.revealedEmptyStages : [],
             activeMatch: null,
-            restorePoint: columnsOnly ? session.search.restorePoint : null,
             globalSummary: null,
             globalCursor: null
         },
@@ -229,7 +226,7 @@ function captureTraceSessionDiffIntent() {
 function captureTraceSession() {
     return {
         layout: saveLayoutState(),
-        viewport: saveSearchViewportState(),
+        viewport: saveTraceViewport(),
         search: captureTraceSessionSearchIntent(),
         diff: captureTraceSessionDiffIntent()
     };
@@ -274,10 +271,10 @@ function restoreTraceSessionViewport(session) {
         const { si, gi, ri } = session.initialFocus;
         // A review can open several other examples before its comparison.
         if (!isActiveDiffRule(si, gi, ri) || !centerDiffPairInTraceIfFullyVisible()) scrollRuleIntoView(session.initialFocus);
-        if (diff?.kind === 'active') applyDiffSession({ ...diff, savedViewport: saveSearchViewportState() });
+        if (diff?.kind === 'active') applyDiffSession({ ...diff, savedViewport: saveTraceViewport() });
         return;
     }
-    restoreSearchViewportState(session.viewport);
+    restoreTraceViewport(session.viewport);
 }
 
 /** @param {TraceSession | null} session */

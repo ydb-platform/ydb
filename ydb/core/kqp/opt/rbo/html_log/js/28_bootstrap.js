@@ -71,11 +71,11 @@ function handleOptimizerTraceKey(ev) {
         }
         return;
     }
-    if (closeSettingsFieldMenu()) {
+    if (closeSettingsFieldMenu() || TraceActions.topBar.closeTopBarPopovers()) {
         ev.preventDefault();
         return;
     }
-    TraceActions.topBar.closeTopBarPopovers();
+    if (TraceActions.search.dismissSearch(ev)) return;
     if (isFullscreenOpen()) TraceActions.fullscreen.closeRuleFullscreen(ev);
 }
 

@@ -29,7 +29,7 @@ function closeSettingsPopover() {
     const popover = /** @type {HTMLElement} */ (requiredShellElement('settings-popover'));
     const btn = /** @type {HTMLButtonElement} */ (requiredShellElement('settings-button'));
     closeSettingsFieldMenu();
-    closeTracePickerMenu();
+    const closed = closeTracePickerMenu() || !popover.hidden;
     if (!popover.hidden) {
         const focusInPopover = popover.contains(document.activeElement);
         popover.hidden = true;
@@ -37,6 +37,7 @@ function closeSettingsPopover() {
     }
     btn.classList.remove('active');
     btn.setAttribute('aria-expanded', 'false');
+    return closed;
 }
 
 /** @returns {boolean} */
@@ -153,14 +154,14 @@ function showTracePickerOrder(index) {
 function closeTracePickerMenu() {
     const menu = /** @type {HTMLElement} */ (requiredShellElement('trace-picker-menu'));
     const btn = /** @type {HTMLButtonElement} */ (requiredShellElement('trace-picker-button'));
+    if (menu.hidden) return false;
     if (menu.contains(document.activeElement)) btn.focus();
-    if (!menu.hidden) {
-        const filter = /** @type {HTMLInputElement | null} */ (menu.querySelector('.archive-query-filter'));
-        if (filter) filter.value = '';
-    }
+    const filter = /** @type {HTMLInputElement | null} */ (menu.querySelector('.archive-query-filter'));
+    if (filter) filter.value = '';
     menu.hidden = true;
     btn.classList.remove('active');
     btn.setAttribute('aria-expanded', 'false');
+    return true;
 }
 
 export {

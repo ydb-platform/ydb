@@ -5,6 +5,7 @@ import { captureMountedRulePanes } from './14_rule_session_panes.js';
 import { traceRestorableMaxScrollLeft } from './14_virtual_scroll_projection.js';
 import { refreshVirtualRowsNow, setTraceScrollLeft } from './14_virtual_update.js';
 import { requiredShellElement } from './16_html_shell.js';
+import { scheduleVisibleRuleRenderScan } from './18_rule_render_scheduler.js';
 import { diffRuntime } from './22_diff_runtime.js';
 import { resetWheelScrollRuntime } from './26_scroll_state.js';
 import { updateTraceScrollbar } from './26_trace_scrollbar.js';
@@ -14,12 +15,33 @@ import { updateTraceScrollbar } from './26_trace_scrollbar.js';
 /** @import { TraceLayoutRange, TraceLayoutRow, TraceRuleAnchorInterval } from './types/layout' */
 /** @import { TraceStageAnchorInterval, TraceViewportAnchor, TraceViewportPoint } from './types/layout' */
 /** @import { RuleRef } from './types/model' */
+/** @import { TraceViewportState } from './types/services' */
 
 /* Horizontal viewport positioning across layout transitions. */
 
 /** @returns {HTMLElement} */
 function traceViewportElement() {
     return /** @type {HTMLElement} */ (requiredShellElement('trace-root'));
+}
+
+/** @returns {TraceViewportState} */
+function saveTraceViewport() {
+    const trace = traceViewportElement();
+    return {
+        traceLeft: trace.scrollLeft,
+        traceTop: trace.scrollTop,
+        windowX: window.pageXOffset,
+        windowY: window.pageYOffset
+    };
+}
+
+/** @param {TraceViewportState} state */
+function restoreTraceViewport(state) {
+    const trace = traceViewportElement();
+    trace.scrollTop = state.traceTop;
+    setTraceScrollLeft(trace, state.traceLeft, traceRestorableMaxScrollLeft(rebuildTraceLayoutModel(), trace), 'refresh');
+    scheduleVisibleRuleRenderScan();
+    window.scrollTo(state.windowX, state.windowY);
 }
 
 /**
@@ -151,7 +173,7 @@ function captureViewportPoint(interval, scrollLeft) {
 
 /**
  * @param {TraceViewportPoint} anchor
- * @param {TraceAnchorGeometry} interval
+ * @param {Pick<TraceAnchorGeometry, 'left' | 'width'>} interval
  * @returns {number}
  */
 function viewportPointScrollLeft(anchor, interval) {
@@ -539,17 +561,13 @@ function viewportAnchorForRange(model, left, right) {
     return anchor === null ? null : viewportAnchorFromCandidate(anchor, left);
 }
 
-/**
- * @param {TraceViewportAnchor} anchor
- * @returns {boolean}
- */
+/** @param {TraceViewportAnchor} anchor */
 function restoreTraceViewportAnchor(anchor) {
     const model = rebuildTraceLayoutModel();
-    const interval = anchorIntervalForRef(model, anchor);
-    if (interval === null) return false;
-
+    // A temporary empty stage may disappear when clearing a search. Its
+    // zero-width interval still locates the gap between its neighbors.
+    const interval = anchorIntervalForRef(model, anchor) ?? model.stages[anchor.si];
     commitAnchorScrollLeft(viewportPointScrollLeft(anchor, interval));
-    return true;
 }
 
 /** @param {number} scrollLeft */
@@ -644,7 +662,9 @@ export {
     revealDiffPairInTrace,
     restoreDiffActivationViewport,
     restoreRuleViewport,
+    restoreTraceViewport,
     ruleVisibleEnoughForNavigation,
+    saveTraceViewport,
     scrollRuleIntoView,
     viewportPointFromScreenInterval,
     viewportPointScrollLeft,

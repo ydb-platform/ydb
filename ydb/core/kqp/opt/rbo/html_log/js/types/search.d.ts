@@ -1,11 +1,9 @@
 import type { TraceSearchMatches } from '../04_search_matches.js';
 import type { PlanNodeId, RuleRef } from './model';
-import type { TraceLayoutSnapshot } from './runtime';
 import type {
     TraceGlobalSearchRuleTarget,
     TraceGlobalSearchSummary,
     TraceGlobalSearchTarget,
-    TraceViewportState,
     TraceWorkerOneShotJob
 } from './services';
 
@@ -66,12 +64,6 @@ export interface TraceGlobalSearchCursor {
 }
 
 export interface TraceSearchRuntimeState {
-    active: boolean;
-    restorePoint: {
-        readonly layout: TraceLayoutSnapshot;
-        readonly viewport: TraceViewportState;
-        readonly insideDiff: boolean;
-    } | null;
     query: string;
     searchFrame: ReturnType<typeof setTimeout> | null;
     searchDirty: boolean;
@@ -133,15 +125,10 @@ export type StructuralSearchKind = 'stage' | 'rule';
 export type StructuralSearchField = 'stage' | 'name';
 
 // 21_search_ui
-export interface TraceSearchRestoreOptions {
-    readonly deferVisibleRuleScan?: boolean;
-}
-
 export interface TraceSessionSearchIntent {
     readonly query: string;
     readonly revealedEmptyStages: readonly number[];
     readonly activeMatch: TraceSearchMatch | null;
-    readonly restorePoint: ReturnType<typeof import('../21_runtime_search.js').searchRuntime>['restorePoint'];
     readonly globalSummary: TraceGlobalSearchSummary | null;
     readonly globalCursor: TraceGlobalSearchCursor | null;
 }

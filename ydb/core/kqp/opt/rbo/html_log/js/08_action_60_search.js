@@ -20,7 +20,6 @@ import {
     exitSearch,
     navigateGlobalSearchSummaryMatch,
     rerenderAllTrees,
-    saveSearchRestorePoint,
     setActiveSearchMatch
 } from './21_search_ui.js';
 
@@ -41,8 +40,6 @@ function createTraceSearchActions(context, topBarOwner) {
     /** @param {InputEvent | CompositionEvent} ev */
     function scheduleSearchAction(ev) {
         const composing = 'isComposing' in ev && ev.isComposing;
-        // Deleting the last character restores the saved layout, just like
-        // Clear. Finish that before a press can start on a different control.
         if (!composing && !currentSearchInputQuery()) {
             exitSearch();
             return;
@@ -130,28 +127,40 @@ function createTraceSearchActions(context, topBarOwner) {
     /** @param {Event} [ev] */
     function clearSearchInputAction(ev) {
         consumeEvent(ev);
-
         closeSettingsPopoverAction();
-
         const box = /** @type {HTMLInputElement} */ (requiredShellElement('search-box'));
         box.value = '';
-        box.focus();
-
-        cancelGlobalSearchSummaryJob();
+        box.focus({ preventScroll: true });
         exitSearch();
     }
 
     /** @param {KeyboardEvent} ev */
+    function dismissSearchAction(ev) {
+        const box = /** @type {HTMLInputElement} */ (requiredShellElement('search-box'));
+        const dialog = /** @type {HTMLElement | null} */ (box.closest('[role="dialog"]'));
+        const target = context.eventTargetElement(ev);
+        const fromSearch = target?.closest('.search-wrap');
+        // Fullscreen inherits the timeline query. Outside the search controls
+        // Escape closes the dialog and leaves that query intact.
+        if (dialog && (!fromSearch || !box.value)) return false;
+        if (!fromSearch && target?.closest('input, textarea, select, [contenteditable], [role="textbox"]')) return false;
+        const mobile = !dialog && controlsElement().classList.contains('search-expanded');
+        if (!box.value && !mobile && !fromSearch) return false;
+
+        consumeEvent(ev);
+        if (box.value) {
+            box.value = '';
+            exitSearch();
+        }
+        if (mobile) closeMobileSearchAction(null);
+        else if (dialog) dialog.focus({ preventScroll: true });
+        else if (fromSearch) box.blur();
+        return true;
+    }
+
+    /** @param {KeyboardEvent} ev */
     function handleSearchBoxKeydownAction(ev) {
-        if (ev.isComposing) return;
-        if (ev.key === 'Escape') {
-            const box = /** @type {HTMLInputElement} */ (requiredShellElement('search-box'));
-            // Clearing a query is local; a second Escape uses the dialog's
-            // ordinary close handler instead of trapping focus in search.
-            if (!box.value && box.closest('[role="dialog"]')) return;
-            clearSearchInputAction(ev);
-            if (!box.closest('[role="dialog"]')) closeMobileSearchAction(null);
-        } else if (ev.key === 'Enter') {
+        if (!ev.isComposing && ev.key === 'Enter') {
             navigateSearchMatchAction(ev.shiftKey ? -1 : 1, ev, !ev.repeat);
         }
     }
@@ -177,7 +186,7 @@ function createTraceSearchActions(context, topBarOwner) {
         const controls = controlsElement();
         if (!controls.classList.contains('search-expanded')) return;
         controls.classList.remove('search-expanded');
-        /** @type {HTMLButtonElement} */ (requiredShellElement('search-icon-button')).focus();
+        /** @type {HTMLButtonElement} */ (requiredShellElement('search-icon-button')).focus({ preventScroll: true });
     }
 
     /** @returns {boolean | void} */
@@ -194,11 +203,6 @@ function createTraceSearchActions(context, topBarOwner) {
             clearGlobalSearchSummary();
             replaceSearchMatches([], false, { deferStatus: true });
             search.listFrozen = false;
-        }
-
-        if (!search.active) {
-            search.restorePoint = saveSearchRestorePoint();
-            search.active = true;
         }
 
         search.query = query;
@@ -219,6 +223,7 @@ function createTraceSearchActions(context, topBarOwner) {
     const searchActions = {
         clearSearchInput: clearSearchInputAction,
         closeMobileSearch: closeMobileSearchAction,
+        dismissSearch: dismissSearchAction,
         doSearch: doSearchAction,
         handleSearchBoxKeydown: handleSearchBoxKeydownAction,
         handleSearchComposition: handleSearchCompositionAction,

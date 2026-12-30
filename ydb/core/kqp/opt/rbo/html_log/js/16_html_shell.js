@@ -191,7 +191,7 @@ function optimizerTraceAppShellHtml() {
            'title="Next match (Enter)" aria-label="Next match" disabled>' +
            traceIconSvg('arrow-down') + '</button>' +
            '<button class="search-clear-btn" id="search-clear-button" ' +
-           'data-trace-action="clear-search-input" title="Clear search" ' +
+           'data-trace-action="clear-search-input" title="Clear search (Esc)" aria-keyshortcuts="Escape" ' +
            'aria-label="Clear search" disabled>' +
            traceIconSvg('cross') + '</button>' +
            '</span>' +

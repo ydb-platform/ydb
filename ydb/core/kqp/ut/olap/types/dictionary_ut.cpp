@@ -146,14 +146,14 @@ Y_UNIT_TEST_SUITE(KqpOlapJsonDictionary) {
     }
 
     // A single first-level key ("a") holds every JSON value type across records (string, int, float,
-    // bool, null, array, nested object). With SCAN_FIRST_LEVEL_ONLY the key stays one sub-column whose
+    // bool, null, array, nested object). With SCAN_DEPTH=1 the key stays one sub-column whose
     // leaf values are the raw serialized sub-values. The $$...$$ variation runs the same round-trip
     // both with dictionary encoding (KFF=1) and without it, so heterogeneous values must reconstruct
     // losslessly under either encoding. (That KFF=1 actually engages the dictionary is covered by the
     // SubColumnsDictionary::KffGate unit test.)
     TString scriptAllValueTypes = TStringBuilder() << DictionaryTableSetup() << R"(
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`1`,
                     `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0`$$, `DICTIONARY_UNIQUE_FRACTION`=`1`|$$)
         ------
         DATA:

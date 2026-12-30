@@ -20,6 +20,7 @@
 #include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/binary_json/write.h>
 
+#include <map>
 #include <regex>
 #include <utility>
 
@@ -925,7 +926,59 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         }
     }
 
-    // YDBBUGS-787: compaction of portions written with different SCAN_FIRST_LEVEL_ONLY leaves one path at several depths.
+    std::map<TString, TString> ExtractStoredValues(const TStringBuf json, const TString& scanDepth) {
+        NYql::TFeaturesExtractor features(THashMap<TString, TString>{ { "SCAN_DEPTH", scanDepth } }, std::unordered_set<TString>());
+        auto extractor = std::make_shared<NSubColumns::TJsonScanExtractor>();
+        const auto status = extractor->DeserializeFromRequest(features);
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
+        UNIT_ASSERT(features.IsFinished());
+
+        NKikimrArrowAccessorProto::TDataExtractor proto;
+        NSubColumns::TDataAdapterContainer(extractor).SerializeToProto(proto);
+        NSubColumns::TDataAdapterContainer restored;
+        UNIT_ASSERT(restored.DeserializeFromProto(proto));
+
+        const NSubColumns::TSettings settings(0, 1024, 0, 0, restored);
+        const auto array = TSubColumnsArray::Make(BuildBinaryJsonColumn({ json }), settings, arrow::binary()).DetachResult();
+        UNIT_ASSERT_VALUES_EQUAL(array->GetOthersData().GetStats().GetColumnsCount(), 0);
+
+        std::map<TString, TString> result;
+        const auto& stats = array->GetColumnsData().GetStats();
+        for (ui32 i = 0; i < stats.GetColumnsCount(); ++i) {
+            const auto value = array->GetColumnsData().BuildIterator(i).GetValue().ToBinaryJson();
+            result.emplace(TString(stats.GetColumnName(i)), NBinaryJson::SerializeToJson(TStringBuf(value.Data(), value.Size())));
+        }
+        return result;
+    }
+
+    Y_UNIT_TEST(ScanDepthLimitsStoredKeys) {
+        const TStringBuf json = R"({"a":{"b":{"c":{"d":1}},"e":[{"x":1}],"f":{}},"g":null,"h":2})";
+        const auto check = [&](const TString& scanDepth, std::map<TString, TString> expected) {
+            expected.emplace(R"("g")", "null");
+            expected.emplace(R"("h")", "2");
+            const auto actual = ExtractStoredValues(json, scanDepth);
+            UNIT_ASSERT_VALUES_EQUAL_C(actual.size(), expected.size(), scanDepth);
+            for (const auto& [key, value] : expected) {
+                const auto it = actual.find(key);
+                UNIT_ASSERT_C(it != actual.end(), key << " at depth " << scanDepth);
+                UNIT_ASSERT_VALUES_EQUAL_C(it->second, value, key << " at depth " << scanDepth);
+            }
+        };
+        const std::map<TString, TString> secondLevel = { { R"("a"."e")", R"([{"x":1}])" }, { R"("a"."f")", "{}" } };
+        const auto withSecondLevel = [&](const TString& key, const TString& value) {
+            auto result = secondLevel;
+            result.emplace(key, value);
+            return result;
+        };
+
+        check("0", withSecondLevel(R"("a"."b"."c"."d")", "1"));
+        check("1", { { R"("a")", R"({"b":{"c":{"d":1}},"e":[{"x":1}],"f":{}})" } });
+        check("2", withSecondLevel(R"("a"."b")", R"({"c":{"d":1}})"));
+        check("3", withSecondLevel(R"("a"."b"."c")", R"({"d":1})"));
+        check("4", withSecondLevel(R"("a"."b"."c"."d")", "1"));
+    }
+
+    // YDBBUGS-787: compaction of portions written with different SCAN_DEPTH leaves one path at several depths.
     Y_UNIT_TEST(JsonPathAccessorMergesStoredPrefixes) {
         auto columnsStats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson }, { R"("a"."b"."c")", NSubColumns::EValueType::BinaryJson } });
         auto records = std::make_shared<TGeneralContainer>(5);

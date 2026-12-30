@@ -43,7 +43,7 @@ TConclusionStatus TRequestedConstuctor::DoDeserializeFromRequest(NYql::TFeatures
             return TConclusionStatus::Fail("incorrect data extractor class name");
         }
     } else {
-        extractor = MakeHolder<TJsonScanExtractor>(false);
+        extractor = MakeHolder<TJsonScanExtractor>();
     }
     auto parseConclusion = extractor->DeserializeFromRequest(features);
     if (parseConclusion.IsFail()) {

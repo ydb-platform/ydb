@@ -305,7 +305,7 @@ struct TResolvedPathMatch {
 
 // Returns all stored paths that can hold values for the requested path, the most specific one first.
 // One chunk may keep the same document path at different depths: compaction merges portions written with
-// SCAN_FIRST_LEVEL_ONLY=true ("a" holding {"b": 1}) and SCAN_FIRST_LEVEL_ONLY=false ("a"."b" holding 1).
+// different SCAN_DEPTH, e.g. 1 ("a" holding {"b": 1}) and 0 ("a"."b" holding 1).
 inline std::vector<TResolvedPathMatch> ResolvePathMatches(
     const TDictStats& columnsStats, const TDictStats& othersStats, const TParsedJsonPath& path) {
     std::vector<TResolvedPathMatch> result;

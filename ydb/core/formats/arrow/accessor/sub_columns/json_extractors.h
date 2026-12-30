@@ -13,7 +13,7 @@ private:
     virtual TConclusionStatus DoFill(TDataBuilder& dataBuilder, std::deque<std::unique_ptr<IJsonObjectExtractor>>& iterators) = 0;
 
 protected:
-    const bool FirstLevelOnly = false;
+    const ui32 ScanDepth = 0;
     TStringBuf GetPrefix() const {
         return Prefix;
     }
@@ -24,9 +24,9 @@ protected:
 public:
     virtual ~IJsonObjectExtractor() = default;
 
-    IJsonObjectExtractor(const TStringBuf prefix, const bool firstLevelOnly)
+    IJsonObjectExtractor(const TStringBuf prefix, const ui32 scanDepth)
         : Prefix(prefix)
-        , FirstLevelOnly(firstLevelOnly) {
+        , ScanDepth(scanDepth) {
     }
 
     [[nodiscard]] TConclusionStatus Fill(TDataBuilder& dataBuilder, std::deque<std::unique_ptr<IJsonObjectExtractor>>& iterators) {
@@ -41,8 +41,8 @@ private:
     virtual TConclusionStatus DoFill(TDataBuilder& dataBuilder, std::deque<std::unique_ptr<IJsonObjectExtractor>>& iterators) override;
 
 public:
-    TKVExtractor(const NBinaryJson::TObjectIterator& iterator, const TStringBuf prefix, const bool firstLevelOnly = false)
-        : TBase(prefix, firstLevelOnly)
+    TKVExtractor(const NBinaryJson::TObjectIterator& iterator, const TStringBuf prefix, const ui32 scanDepth = 0)
+        : TBase(prefix, scanDepth)
         , Iterator(iterator) {
     }
 };
@@ -54,8 +54,8 @@ private:
     virtual TConclusionStatus DoFill(TDataBuilder& dataBuilder, std::deque<std::unique_ptr<IJsonObjectExtractor>>& iterators) override;
 
 public:
-    TArrayExtractor(const NBinaryJson::TArrayIterator& iterator, const TStringBuf prefix, const bool firstLevelOnly = false)
-        : TBase(prefix, firstLevelOnly)
+    TArrayExtractor(const NBinaryJson::TArrayIterator& iterator, const TStringBuf prefix, const ui32 scanDepth = 0)
+        : TBase(prefix, scanDepth)
         , Iterator(iterator) {
     }
 };

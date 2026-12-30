@@ -67,11 +67,11 @@ private:
         return false;
     }
 
-    bool FirstLevelOnly = false;
+    ui32 ScanDepth = 0;
     bool ForceSIMDJsonParsing = false;
     virtual TConclusionStatus DoDeserializeFromRequest(NYql::TFeaturesExtractor& features) override {
-        if (auto scanFlag = features.Extract<bool>("SCAN_FIRST_LEVEL_ONLY")) {
-            FirstLevelOnly = *scanFlag;
+        if (auto scanDepth = features.Extract<ui32>("SCAN_DEPTH")) {
+            ScanDepth = *scanDepth;
         }
         if (auto scanFlag = features.Extract<bool>("FORCE_SIMD_PARSING")) {
             ForceSIMDJsonParsing = *scanFlag;
@@ -82,15 +82,15 @@ private:
     virtual TConclusionStatus DoAddDataToBuilders(
         const std::shared_ptr<arrow::Array>& sourceArray, TDataBuilder& dataBuilder) const override;
     virtual bool DoDeserializeFromProto(const TProto& proto) override {
-        if (!proto.HasJsonScanner() && !proto.HasSIMDJsonScanner()) {
+        if (!proto.HasJsonScanner()) {
             return true;
         }
-        FirstLevelOnly = proto.GetJsonScanner().GetFirstLevelOnly() || proto.GetSIMDJsonScanner().GetFirstLevelOnly();
+        ScanDepth = proto.GetJsonScanner().GetScanDepth();
         ForceSIMDJsonParsing = proto.GetJsonScanner().GetForceSIMDJsonParsing();
         return true;
     }
     virtual void DoSerializeToProto(TProto& proto) const override {
-        proto.MutableJsonScanner()->SetFirstLevelOnly(FirstLevelOnly);
+        proto.MutableJsonScanner()->SetScanDepth(ScanDepth);
         proto.MutableJsonScanner()->SetForceSIMDJsonParsing(ForceSIMDJsonParsing);
     }
     virtual TString GetClassName() const override {
@@ -100,12 +100,6 @@ private:
     static const inline auto Registrator = TFactory::TRegistrator<TJsonScanExtractor>(GetClassNameStatic());
     static const inline auto Registrator1 = TFactory::TRegistrator<TJsonScanExtractor>("BINARY_JSON_SCANNER");
     static const inline auto Registrator2 = TFactory::TRegistrator<TJsonScanExtractor>("SIMD_JSON_SCANNER");
-
-public:
-    TJsonScanExtractor() = default;
-    TJsonScanExtractor(const bool firstLevelOnly)
-        : FirstLevelOnly(firstLevelOnly) {
-    }
 };
 
 class TDataAdapterContainer: public NBackgroundTasks::TInterfaceProtoContainer<IDataAdapter> {

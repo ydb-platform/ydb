@@ -83,7 +83,7 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
 
     Y_UNIT_TEST_TWIN(WindowFunctionsV2Override, NewRbo) {
         for (const bool serviceDefault : {false, true}) {
-            auto appConfig = RowTablePlanConfig(NewRbo);
+            auto appConfig = RowTableJoinPlanConfig(NewRbo);
             appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(serviceDefault);
 
             TKikimrRunner kikimr(appConfig);

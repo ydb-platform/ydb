@@ -26,4 +26,11 @@ inline NKikimrConfig::TAppConfig RowTablePlanConfig(bool newRbo, NKikimrConfig::
     return appConfig;
 }
 
+// These tests assert a BlockHash operator on the new optimizer path.
+inline NKikimrConfig::TAppConfig RowTableJoinPlanConfig(bool newRbo) {
+    auto appConfig = RowTablePlanConfig(newRbo);
+    appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(newRbo);
+    return appConfig;
+}
+
 } // namespace NKikimr::NKqp

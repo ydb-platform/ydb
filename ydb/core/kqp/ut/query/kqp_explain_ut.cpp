@@ -72,7 +72,7 @@ void CreateSampleTables(TKikimrRunner& kikimr) {
 
 void CheckCountJoinPlan(const NJson::TJsonValue& plan, bool newRbo) {
     auto join = FindPlanNodeByKv(plan, "Node Type",
-        newRbo ? "Aggregate-Map-Join" : "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter");
+        newRbo ? "Aggregate-Map-Join" : "Aggregate-InnerJoin (Map)-Filter-TableFullScan");
     UNIT_ASSERT_C(join.IsDefined(), plan);
     if (newRbo) {
         UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(join, "Name", "InnerJoin (BlockHash)"), 1);
@@ -99,7 +99,7 @@ void CheckSharedKeyValueScan(const NJson::TJsonValue& plan, ui32 references) {
 Y_UNIT_TEST_SUITE(KqpExplain) {
 
     Y_UNIT_TEST_TWIN(Explain, NewRbo) {
-        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
+        auto kikimr = DefaultKikimrRunner({}, RowTableJoinPlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -122,7 +122,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
     }
 
     Y_UNIT_TEST_TWIN(ExplainStream, NewRbo) {
-        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
+        auto kikimr = DefaultKikimrRunner({}, RowTableJoinPlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         TStreamExecScanQuerySettings settings;
         settings.Explain(true);
@@ -328,7 +328,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
         auto join = FindPlanNodeByKv(
             plan,
             "Node Type",
-            "Aggregate-InnerJoin (ScalarHash)-Filter-TableFullScan-Filter"
+            "Aggregate-InnerJoin (Map)-Filter-TableFullScan"
         );
 
         UNIT_ASSERT(join.IsDefined());
@@ -466,7 +466,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
     }
 
     Y_UNIT_TEST_TWIN(SelfJoin3xSameLabels, NewRbo) {
-        auto app = RowTablePlanConfig(NewRbo);
+        auto app = RowTableJoinPlanConfig(NewRbo);
         app.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
 
         TKikimrRunner kikimr(app);
@@ -506,9 +506,9 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
             return;
         }
 
-        auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (ScalarHash)-Filter-Filter");
+        auto join1 = FindPlanNodeByKv(plan, "Node Type", "Sort-InnerJoin (Map)-Filter");
         UNIT_ASSERT(join1.IsDefined());
-        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (ScalarHash)-Filter-Filter");
+        auto join2 = FindPlanNodeByKv(plan, "Node Type", "Aggregate-InnerJoin (Map)-Filter");
         UNIT_ASSERT(join2.IsDefined());
     }
 
@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
     }
 
     Y_UNIT_TEST_TWIN(MultiUsedStage, NewRbo) {
-        auto appCfg = RowTablePlanConfig(NewRbo);
+        auto appCfg = RowTableJoinPlanConfig(NewRbo);
         auto* spilling = appCfg.MutableTableServiceConfig()->MutableSpillingServiceConfig()->MutableLocalFileConfig();
         spilling->SetEnable(true);
         spilling->SetRoot("./spilling/");
@@ -715,7 +715,7 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
     }
 
     Y_UNIT_TEST_TWIN(FullOuterJoin, NewRbo) {
-        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
+        auto kikimr = DefaultKikimrRunner({}, RowTableJoinPlanConfig(NewRbo));
         CreateSampleTables(kikimr);
 
         TStreamExecScanQuerySettings settings;

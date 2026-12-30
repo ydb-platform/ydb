@@ -373,7 +373,7 @@ public:
 
     // todo: gvit
     // fill this hash set only once on query compilation.
-    void FillTables(const NKqpProto::TKqpPhyTx& phyTx) {
+    void FillTables(const NKqpProto::TKqpPhyTx& phyTx, THashSet<NKikimr::TTableId>& serviceConnections) {
         auto addTable = [&](const NKqpProto::TKqpPhyTableId& table) {
             NKikimr::TTableId tableId(table.GetOwnerId(), table.GetTableId());
             auto it = TableVersions.find(tableId);
@@ -456,6 +456,10 @@ public:
             for (const auto& transform : stage.GetOutputTransforms()) {
                 if (transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink) {
                     fillFromSink(transform.GetInternalSink());
+                } else if (transform.HasExternalTransform()) {
+                    const auto& connection = transform.GetExternalTransform().GetConnection();
+                    addTable(connection);
+                    serviceConnections.emplace(connection.GetOwnerId(), connection.GetTableId());
                 }
             }
         }

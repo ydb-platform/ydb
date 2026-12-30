@@ -15,6 +15,7 @@
 #include "new_parser/kqp_type_annotation.h"
 #include "new_parser/rbo/kqp_rbo_lowering.h"
 #include <ydb/core/kqp/tracing/kqp_compile_trace_transformer.h>
+#include <ydb/core/kqp/wasm_services/integration.h>
 #include "kqp_statement_rewrite.h"
 
 #include <ydb/core/base/appdata.h>
@@ -2499,6 +2500,12 @@ private:
                 return ExternalSourceFactory->IsAvailableProvider(TString(name));
             };
             if (AppData()->FeatureFlags.GetEnableExternalDataSources()) {
+                if (FederatedQuerySetup->WasmModules && available(FunctionProviderName)) {
+                    RegisterExternalProvider(FunctionProviderName, "SqlExternal", [this, gatewayProxy] {
+                        return CreateKqpWasmServiceProvider(*TypesCtx, *FederatedQuerySetup->WasmModules,
+                            FederatedQuerySetup->WasmServices, gatewayProxy, Cluster, ExternalSourceFactory);
+                    });
+                }
                 if (available(S3ProviderName)) {
                     RegisterExternalProvider(S3ProviderName, "S3", [this, queryType] { return CreateS3Provider(queryType); });
                 }

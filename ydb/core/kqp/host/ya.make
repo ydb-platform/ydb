@@ -14,6 +14,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/wasm_services
     ydb/core/base
     ydb/core/kqp/common
     ydb/core/kqp/common/compile_cache

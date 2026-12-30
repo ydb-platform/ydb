@@ -92,7 +92,7 @@ IActor* CreateKqpScanFetcher(const TActorId& executerId, ui32 stageId,
 
 NYql::NDq::IDqAsyncIoFactory::TPtr CreateKqpAsyncIoFactory(
     TIntrusivePtr<TKqpCounters> counters,
-    std::optional<TKqpFederatedQuerySetup> federatedQuerySetup,
+    std::optional<TKqpFederatedQuerySetup>& federatedQuerySetup,
     std::shared_ptr<NYql::NDq::IS3ActorsFactory> s3ActorsFactory,
     TIntrusivePtr<TVectorIndexLevelsCache> vectorIndexLevelsCache);
 

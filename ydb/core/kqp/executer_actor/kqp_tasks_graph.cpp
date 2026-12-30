@@ -2857,6 +2857,10 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
     if (fullTextSource.HasMainTableCovered()) {
         settings->SetMainTableCovered(fullTextSource.GetMainTableCovered());
     }
+    settings->SetSorted(fullTextSource.GetSorted());
+    if (fullTextSource.GetAllowProbe()) {
+        settings->SetAllowProbe(true);
+    }
     settings->SetDatabase(GetMeta().Database);
 
     const auto& poolId = GetMeta().UserRequestContext->PoolId;

@@ -5,7 +5,6 @@
 
 #include <util/folder/path.h>
 #include <util/folder/tempdir.h>
-#include <util/generic/hash_set.h>
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
 #include <util/system/fs.h>
@@ -40,19 +39,19 @@ void CheckOptions(const NPureBench::TBenchmarkProgramOptions& actual, const NPur
 TVector<NPureBench::TBenchmarkCase> ExpectedCases() {
     TVector<NPureBench::TBenchmarkCase> cases{
         {.Name = "empty/engine:disable", .Options = {}},
-        {.Name = "group/deep/max/engine:auto", .Options = {.GeneratorInputRows = std::numeric_limits<ui64>::max(), .BlockEngineMode = EBlockEngineMode::Auto}},
-        {.Name = "group/deep/max/engine:force", .Options = {.GeneratorInputRows = std::numeric_limits<ui64>::max(), .BlockEngineMode = EBlockEngineMode::Force}},
-        {.Name = "group/first/engine:force", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n", .BlockEngineMode = EBlockEngineMode::Force}},
-        {.Name = "group/first/engine:disable", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n"}},
-        {.Name = "group/first/engine:auto", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n", .BlockEngineMode = EBlockEngineMode::Auto}},
-        {.Name = "group/second/engine:disable", .Options = {.GeneratorInputRows = 1, .GenerationQuery = "SELECT index + 1 AS index FROM Input;\n"}},
+        {.Name = "group__deep__max/engine:auto", .Options = {.GeneratorInputRows = std::numeric_limits<ui64>::max(), .BlockEngineMode = EBlockEngineMode::Auto}},
+        {.Name = "group__deep__max/engine:force", .Options = {.GeneratorInputRows = std::numeric_limits<ui64>::max(), .BlockEngineMode = EBlockEngineMode::Force}},
+        {.Name = "group__first/engine:force", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n", .BlockEngineMode = EBlockEngineMode::Force}},
+        {.Name = "group__first/engine:disable", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n"}},
+        {.Name = "group__first/engine:auto", .Options = {.GeneratorInputRows = 0, .GenerationQuery = "SELECT index * 2 AS index FROM Input;\n", .BlockEngineMode = EBlockEngineMode::Auto}},
+        {.Name = "group__second/engine:disable", .Options = {.GeneratorInputRows = 1, .GenerationQuery = "SELECT index + 1 AS index FROM Input;\n"}},
         {.Name = "plain/engine:disable", .Options = {}},
         {.Name = "sparse/engine:disable", .Options = {.GenerationSyntax = NPureBench::ESyntax::PG, .MeasuredQuerySyntax = NPureBench::ESyntax::PG,
                                                       .LLVMSettings = "OFF",
                                                       .LanguageVersion = NYql::MakeLangVersion(2026, 2)}},
     };
     for (auto& benchmarkCase : cases) {
-        benchmarkCase.Name.prepend("window/");
+        benchmarkCase.Name.prepend("sql_window__");
         benchmarkCase.Options.MeasuredQuery = MeasuredQuery;
         benchmarkCase.Options.EnableCalibration = false;
     }
@@ -81,7 +80,7 @@ Y_UNIT_TEST(UsesPortableQueryNames) {
     WriteFile(directory.Path() / "nested" / "query.yql", MeasuredQuery);
     const auto cases = NYql::NPureBench::LoadBenchmarkSuite("window", directory.Name());
     UNIT_ASSERT_VALUES_EQUAL(cases.size(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(cases.front().Name, "window/nested/query/engine:disable");
+    UNIT_ASSERT_VALUES_EQUAL(cases.front().Name, "sql_window__nested__query/engine:disable");
 }
 
 Y_UNIT_TEST(RejectsInvalidConfiguration) {
@@ -179,28 +178,16 @@ Y_UNIT_TEST(RejectsInvalidSuiteFiles) {
     UNIT_ASSERT_EXCEPTION_CONTAINS(NYql::NPureBench::LoadBenchmarkSuite("window", ""), yexception, "data directory");
 }
 
-Y_UNIT_TEST(EncodesNamesUnambiguously) {
-    TTempDir directory;
-    const TVector<std::pair<TStringBuf, TStringBuf>> queries{
-        {"a b.yql", "a+b"},
-        {"a+b.yql", "a%2Bb"},
-        {"a%2Bb.yql", "a%252Bb"},
-        {"group/query[x].yql", "group/query%5Bx%5D"},
-#if !defined(_win_)
-        // These filename characters are forbidden by Windows.
-        {"group/query::[x]\"|\n.yql", "group/query%3A%3A%5Bx%5D%22%7C%0A"},
-#endif
-    };
-    THashSet<TString> expectedNames;
-    for (const auto& [path, encodedName] : queries) {
+Y_UNIT_TEST(RejectsInvalidOrDuplicateTestNames) {
+    for (const TStringBuf path : {"a b.yql", "a+b.yql", "a%2Bb.yql", "group/query[x].yql"}) {
+        TTempDir directory;
         WriteFile(directory.Path() / path, MeasuredQuery);
-        expectedNames.insert("s%3A%3A%0A%25%22/" + TString(encodedName) + "/engine:disable");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(NYql::NPureBench::LoadBenchmarkSuite("window", directory.Name()), yexception, "Invalid SQL benchmark name");
     }
-    const auto cases = NYql::NPureBench::LoadBenchmarkSuite("s::\n%\"", directory.Name());
-    UNIT_ASSERT_VALUES_EQUAL(cases.size(), expectedNames.size());
-    for (const auto& benchmarkCase : cases) {
-        UNIT_ASSERT_VALUES_EQUAL(expectedNames.erase(benchmarkCase.Name), 1);
-    }
-    UNIT_ASSERT(expectedNames.empty());
+
+    TTempDir directory;
+    WriteFile(directory.Path() / "group/query.yql", MeasuredQuery);
+    WriteFile(directory.Path() / "group__query.yql", MeasuredQuery);
+    UNIT_ASSERT_EXCEPTION_CONTAINS(NYql::NPureBench::LoadBenchmarkSuite("window", directory.Name()), yexception, "Duplicate SQL benchmark name");
 }
 } // Y_UNIT_TEST_SUITE(TPureBenchSuites)

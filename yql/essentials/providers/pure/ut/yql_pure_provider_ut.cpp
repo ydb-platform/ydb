@@ -157,6 +157,84 @@ TString Run(const TString& query, TSettings settings = {}, TString* statistics =
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPureProviderTests) {
+Y_UNIT_TEST(SuppressLangVersionWarnings) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0ULL, {}, "ut");
+    TString attrs;
+
+    const auto check = [&](TLangVersion version, TLangVersion maxVersion, bool valid, TStringBuf diagnostic) {
+        factory.SetLanguageVersion(version);
+        factory.SetMaxLanguageVersion(maxVersion);
+        auto program = factory.Create("-stdin-", "(return world)", {}, EHiddenMode::Disable);
+        program->SetOperationAttrsYson(attrs);
+        UNIT_ASSERT_VALUES_EQUAL(program->ParseYql(), valid);
+        const auto issues = program->Issues();
+        if (diagnostic.empty()) {
+            UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), diagnostic);
+        }
+    };
+
+    const auto version = MakeLangVersion(2025, 1);
+    check(version, MakeLangVersion(2027, 1), true, "is deprecated");
+    check(version, MakeLangVersion(2028, 1), true, "is unsupported");
+    attrs = "{suppress_langver_warnings=%false;}";
+    check(version, MakeLangVersion(2027, 1), true, "is deprecated");
+    attrs = "{suppress_langver_warnings=\"false\";}";
+    check(version, MakeLangVersion(2027, 1), true, "is deprecated");
+    attrs = "{suppress_langver_warnings=\"0\";}";
+    check(version, MakeLangVersion(2027, 1), true, "is deprecated");
+    attrs = "{suppress_langver_warnings=\"unknown\";}";
+    check(version, MakeLangVersion(2027, 1), true, "is deprecated");
+    attrs = "{suppress_langver_warnings=\"true\";}";
+    check(version, MakeLangVersion(2027, 1), true, {});
+    attrs = "{suppress_langver_warnings=\"1\";}";
+    check(version, MakeLangVersion(2027, 1), true, {});
+    attrs = "{";
+    check(version, MakeLangVersion(2027, 1), false, "Invalid operation attributes");
+    attrs = "{suppress_langver_warnings=<source=test>%true;}";
+    check(version, MakeLangVersion(2027, 1), true, {});
+    attrs = "{suppress_langver_warnings=%true;}";
+    check(version, MakeLangVersion(2027, 1), true, {});
+    check(version, MakeLangVersion(2028, 1), true, {});
+    check(MakeLangVersion(2025, 99), GetMaxLangVersion(), false, "Invalid YQL language version");
+    check(MakeLangVersion(2026, 1), version, false, "is not available");
+}
+
+Y_UNIT_TEST(MergedLangVersionWarningAttributes) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0ULL, {}, "ut");
+    factory.SetLanguageVersion(MakeLangVersion(2025, 1));
+    factory.SetMaxLanguageVersion(MakeLangVersion(2027, 1));
+
+    TProjectSettings project;
+    project.Attributes["suppress_langver_warnings"] = true;
+    factory.SetProjectSettings(project);
+    auto program = factory.Create("-stdin-", "(return world)", {}, EHiddenMode::Disable);
+    UNIT_ASSERT(program->ParseYql());
+    UNIT_ASSERT(program->Issues().Empty());
+
+    program = factory.Create("-stdin-", "(return world)", {}, EHiddenMode::Disable);
+    program->SetOperationAttrsYson("{suppress_langver_warnings=%false;}");
+    UNIT_ASSERT(program->ParseYql());
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "is deprecated");
+
+    project.Attributes["suppress_langver_warnings"] = false;
+    factory.SetProjectSettings(project);
+    program = factory.Create("-stdin-", "(return world)", {}, EHiddenMode::Disable);
+    program->SetOperationAttrsYson("{");
+    program->SetOperationAttrsYson("{suppress_langver_warnings=\"1\";}");
+    UNIT_ASSERT(program->ParseYql());
+    UNIT_ASSERT(program->Issues().Empty());
+
+    program = factory.Create("-stdin-", "(return world)", {}, EHiddenMode::Disable);
+    program->SetOperationAttrsYson("{suppress_langver_warnings=%true;}");
+    program->SetOperationAttrsYson("{unrelated=1;}");
+    UNIT_ASSERT(program->ParseYql());
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "is deprecated");
+}
+
 Y_UNIT_TEST(SwitchEmptyInputWithConstantHandler) {
     const TString query = R"((
         (let type (ListType (DataType 'String)))

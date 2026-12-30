@@ -189,6 +189,21 @@ TEST_F(TYPathTokenizerTest, EscapedAsInRealWorld)
     EXPECT_EQ(std::vector<std::string>(1, "Madness? This is Sparta!"), GetLiterals());
 }
 
+TEST_F(TYPathTokenizerTest, PreviousType)
+{
+    auto check = [] (auto tokenizer) {
+        while (tokenizer.GetType() != ETokenType::EndOfStream) {
+            auto previousType = tokenizer.GetType();
+            tokenizer.Advance();
+            EXPECT_EQ(previousType, tokenizer.GetPreviousType());
+        }
+    };
+
+    TYPathBuf path = "//foo/@bar/&/*/{column}";
+    check(TTokenizer(path));
+    check(TTokenizerWithoutDecoding(path));
+}
+
 TEST_F(TYPathTokenizerTest, InvalidEscapeSequences)
 {
     auto inputs = std::to_array<TYPathBuf>({

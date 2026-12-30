@@ -1,4 +1,6 @@
 #include <ydb/core/blob_depot/mon_main.h>
+#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/protos/alloc.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 
 #include <ydb/apps/ydbd/export/export.h>
@@ -18,6 +20,7 @@
 #include <util/stream/file.h>
 #include <util/system/env.h>
 #include <yql/essentials/core/file_storage/impl/file_storage.h>
+#include <yql/essentials/minikql/mkql_alloc.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file.h>
 #include <yt/yql/providers/yt/gateway/file/yql_yt_file_comp_nodes.h>
 #include <yt/yql/providers/yt/lib/yt_download/yt_download.h>
@@ -1150,10 +1153,14 @@ protected:
             ReplaceTemplates(query.Text);
         }
 
+        auto& appConfig = RunnerOptions.YdbSettings.AppConfig;
+        // The embedded test server skips the server's allocator initialization.
+        if (appConfig.GetAllocatorConfig().GetEnableArrowQuotedAllocator()) {
+            NKikimr::SetArrowAllocator(NKikimr::NMiniKQL::GetQuotedArrowMemoryPool());
+        }
         RunnerOptions.YdbSettings.YqlToken = YqlToken;
         RunnerOptions.YdbSettings.FunctionRegistry = CreateFunctionRegistry().Get();
 
-        auto& appConfig = RunnerOptions.YdbSettings.AppConfig;
         auto& queryService = *appConfig.MutableQueryServiceConfig();
         if (ExecutionOptions.ResultsRowsLimit) {
             queryService.SetScriptResultRowsLimit(ExecutionOptions.ResultsRowsLimit);

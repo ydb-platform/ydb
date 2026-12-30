@@ -13,7 +13,6 @@
 
 #include <yt/yt/core/yson/consumer.h>
 #include <yt/yt/core/yson/pull_parser.h>
-#include <yt/yt/core/yson/writer.h>
 
 #include <yt/yt/core/misc/guid.h>
 #include <yt/yt/core/misc/serialize.h>
@@ -29,8 +28,6 @@
 #include <library/cpp/yt/misc/source_location.h>
 
 #include <util/datetime/base.h>
-
-#include <util/stream/str.h>
 
 #include <util/system/sanitizers.h>
 
@@ -391,22 +388,13 @@ TIntrusivePtr<T> CloneYsonStruct(const TIntrusivePtr<const T>& obj, bool postpro
         return nullptr;
     }
 
-    auto type = GetYsonType(*obj);
-    TStringStream stream;
-    {
-        NYson::TBufferedBinaryYsonWriter writer(&stream, type, /*enableRaw*/ false);
-        Serialize(*obj, &writer);
-        writer.Flush();
-    }
-
+    auto ysonString = NYson::ConvertToYsonString(*obj);
     if constexpr (std::derived_from<T, TYsonStructBase>) {
-        NYson::TYsonPullParser parser(&stream, type);
-        NYson::TYsonPullParserCursor cursor(&parser);
         auto cloneObj = New<T>();
-        cloneObj->Load(&cursor, postprocess, setDefaults);
+        cloneObj->Load(ysonString, postprocess, setDefaults);
         return cloneObj;
     } else {
-        return ConvertTo<TIntrusivePtr<T>>(NYson::TYsonStringBuf(stream.Str(), type));
+        return ConvertTo<TIntrusivePtr<T>>(ysonString);
     }
 }
 

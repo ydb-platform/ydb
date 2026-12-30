@@ -3489,7 +3489,8 @@ Y_UNIT_TEST_SUITE(KqpRboOlap) {
         }
 
         const TString schema = BuildSchema(3500);
-        const auto& queries = GetQueries();
+        auto queries = GetQueries();
+        queries.emplace_back(24, R"(SELECT * FROM `/Root/t1` WHERE af = "value01" LIMIT 10;)");
         std::map<TString, ui64> appliedRuleCounts;
 
         const auto measureCompilationTime = [&](bool enableNewRbo) {

@@ -293,6 +293,18 @@ void AssertQueriesRoundTrip(bool spilling) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
+    Y_UNIT_TEST(MinMaxBy) {
+        auto config = MakeAppConfig();
+        config.MutableTableServiceConfig()->SetEnableNewYqlParser(true);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto created = session.ExecuteSchemeQuery(
+            "CREATE TABLE t (id Int64 NOT NULL, g Int64 NOT NULL, v String, PRIMARY KEY (id));").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        UNIT_ASSERT(AssertRoundTrips(kikimr, "MIN_BY and MAX_BY",
+            "SELECT g, MIN_BY(v, id), MAX_BY(id, v), COUNT(DISTINCT v) FROM t GROUP BY g;"));
+    }
+
     Y_UNIT_TEST(CaptureVisitsSharedSubplanInputOnce) {
         struct TCountingSource : TOpEmptySource {
             using TOpEmptySource::TOpEmptySource;

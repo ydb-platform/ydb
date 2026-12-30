@@ -230,19 +230,27 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT(target.CdcStreams.empty());
     }
 
-    Y_UNIT_TEST_TWIN(GlobalCdcMirroringRequiresRowOptIn, AllowRow) {
+    Y_UNIT_TEST_TWIN(GlobalReplicationChecksUserChangefeeds, Internal) {
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableConsistencySettings()->MutableGlobal();
-        if (AllowRow) {
-            config.SetAllowRowConsistencyForTopics(true);
+
+        auto table = TableWithChangefeed();
+        if (Internal) {
+            (*table.mutable_changefeeds(0)->mutable_attributes())["__async_replication"] = "";
         }
 
-        const auto result = DiscoverTable(TableWithChangefeed(), config, AllowRow);
-        UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
-        const auto& target = result->Get()->ToAdd.front();
-        UNIT_ASSERT_VALUES_EQUAL(target.Kind, TReplication::ETargetKind::Table);
-        UNIT_ASSERT_VALUES_EQUAL(target.CdcStreams.size(), AllowRow ? 1u : 0u);
+        const auto result = DiscoverTable(std::move(table), config, /* expectRegistration */ false);
+        if (Internal) {
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
+            UNIT_ASSERT(result->Get()->ToAdd.front().CdcStreams.empty());
+        } else {
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT(result->Get()->ToAdd.empty());
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
+                "CDC replication supports row consistency only");
+        }
     }
 
     Y_UNIT_TEST(IndexedTable) {

@@ -88,6 +88,13 @@ void TCompleteWriteUnit::CompleteWrite(TOperation::TPtr op, const TActorContext&
         DataShard.FillExecutionStats(op->GetExecutionProfile(), *result->Record.MutableTxStats());
 
         if (!gSkipRepliesFailPoint.Check(DataShard.TabletID(), op->GetTxId())) {
+            // Earlier LocalDB writes are durable now, including validation errors
+            // without a volatile owner. The current reply ends the stream.
+            for (const auto& saved : writeOp->GetHistory()) {
+                auto reply = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
+                reply->Record = std::move(*saved);
+                ctx.Send(op->GetTarget(), reply.release(), 0, op->GetCookie(), op->GetTraceId());
+            }
             result->SetOrbit(std::move(op->Orbit));
             DataShard.SendWriteResult(ctx, result, op->GetTarget(), op->GetStep(), op->GetTxId(), op->GetTraceId(), op->GetCookie());
         }

@@ -22,7 +22,7 @@ struct TSpillTest : public TSessionTest {
         ProducerSettings.PushOnSoftLimit = true;
     }
 
-    // the output buffer of the single channel, remote or local
+    // the output descriptor of the single remote channel
     std::shared_ptr<TOutputDescriptor> OutputDescriptor() {
         auto session = FindNodeState(Service0, Runtime->GetNodeId(1));
         if (!session) {
@@ -30,17 +30,6 @@ struct TSpillTest : public TSessionTest {
         }
         auto descriptors = GetOutputDescriptors(session);
         return descriptors.empty() ? nullptr : descriptors.front();
-    }
-
-    std::shared_ptr<TLocalBuffer> LocalBuffer() {
-        auto& registry = Service0->LocalBufferRegistry;
-        std::lock_guard lock(registry->Mutex);
-        for (auto& [info, weak] : registry->LocalBuffers) {
-            if (auto buffer = weak.lock()) {
-                return buffer;
-            }
-        }
-        return nullptr;
     }
 
     // the buffer is looked up once it exists and kept: a finished channel takes it off the registry

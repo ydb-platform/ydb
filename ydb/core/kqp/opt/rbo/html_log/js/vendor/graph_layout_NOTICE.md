@@ -1,17 +1,13 @@
-# Graph Layout Vendor Files
+# Graph layout dependencies
 
-The trace viewer vendors Dagre 0.8.5 for plan and info-panel graph layout.
+Plan and info-panel diagrams use the Dagre 0.8.5 browser bundle.
+It already contains Graphlib 2.1.8, available as `dagre.graphlib`.
+See [Dagre's license](dagre/LICENSE) and [Graphlib's license](graphlib/LICENSE).
 
-- `dagre` 0.8.5: `runtime/js/vendor/dagre/dagre.js`
-- Graphlib 2.1.8 is already embedded and exported as `dagre.graphlib` by that
-  browser bundle; it is not bundled a second time.
-
-The source retains the upstream license comment, and the release includes both
-Dagre and Graphlib license files. The build checks SHA-256 hashes in
-`tools/build_trace_view.js` to catch accidental drift.
-
-The upstream bundle SHA-256 is
+The upstream `dist/dagre.js` SHA-256 is
 `4ba4ce2b70f129af8afb5937db5766f62247c74d7e958dad4e075520cfe3d06d`.
+After applying the local patch it is
+`a473733674accc49dd5361a9a7abf9f0f49ce8acb9c9c7d36a9d1ce73c10ff7c`.
 Comments marked "Local performance patch" identify the local changes. Dagre
 indexes layer membership in node order, skips border conflict scans on
 borderless layers and reuses the unchanged adjacency lists during ranking.

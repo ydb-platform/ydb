@@ -1,0 +1,556 @@
+--- a/dagre.js
++++ b/dagre.js
+@@ -67,24 +67,29 @@
+   var fas = [];
+   var stack = {};
+   var visited = {};
+-
+-  function dfs(v) {
+-    if (_.has(visited, v)) {
+-      return;
+-    }
++  // Local performance patch: keep depth-first edge order even when shared
++  // inputs are defined in reverse order and the worker stack is small.
++  var pending = [];
++  function enter(v) {
+     visited[v] = true;
+     stack[v] = true;
+-    _.forEach(g.outEdges(v), function(e) {
+-      if (_.has(stack, e.w)) {
+-        fas.push(e);
+-      } else {
+-        dfs(e.w);
+-      }
+-    });
+-    delete stack[v];
++    pending.push({ v: v, edges: g.outEdges(v), next: 0 });
+   }
+-
+-  _.forEach(g.nodes(), dfs);
++  _.forEach(g.nodes(), function(v) {
++    if (_.has(visited, v)) return;
++    enter(v);
++    while (pending.length) {
++      var frame = pending[pending.length - 1];
++      if (frame.next === frame.edges.length) {
++        delete stack[frame.v];
++        pending.pop();
++        continue;
++      }
++      var e = frame.edges[frame.next++];
++      if (_.has(stack, e.w)) fas.push(e);
++      else if (!_.has(visited, e.w)) enter(e.w);
++    }
++  });
+   return fas;
+ }
+
+@@ -472,2 +477,11 @@
+ function layout(g, opts) {
++  // Local performance patch: an embedded preview without workers can
++  // yield between the very same phases that the normal timing hook runs.
++  if (opts && opts.pause) {
++    var pending = Promise.resolve(), work = buildLayoutGraph(g);
++    runLayout(work, function(name, step) {
++      pending = pending.then(opts.pause).then(step);
++    }, opts.pause, opts.maxExpanded);
++    return pending.then(function() { updateInputGraph(g, work); });
++  }
+   var time = opts && opts.debugTiming ? util.time : util.notime;
+@@ -476,3 +490,3 @@
+       time("  buildLayoutGraph", function() { return buildLayoutGraph(g); });
+-    time("  runLayout",        function() { runLayout(layoutGraph, time); });
++    time("  runLayout",        function() { runLayout(layoutGraph, time, undefined, opts && opts.maxExpanded); });
+     time("  updateInputGraph", function() { updateInputGraph(g, layoutGraph); });
+@@ -481,3 +495,3 @@
+
+-function runLayout(g, time) {
++function runLayout(g, time, pause, maxExpanded) {
+   time("    makeSpaceForEdgeLabels", function() { makeSpaceForEdgeLabels(g); });
+@@ -491,10 +505,19 @@
+   time("    normalizeRanks",         function() { normalizeRanks(g); });
+   time("    assignRankMinMax",       function() { assignRankMinMax(g); });
+   time("    removeEdgeLabelProxies", function() { removeEdgeLabelProxies(g); });
++  // Local performance patch: check actual rank expansion before allocating
++  // dummy nodes. Large plan graphs do not use separate edge-label ranks.
++  if (maxExpanded) time("    checkRanks", function() {
++    var count = g.nodeCount() + g.edgeCount();
++    g.edges().forEach(function(e) {
++      count += 2 * (g.node(e.w).rank - g.node(e.v).rank - 1);
++    });
++    if (count > maxExpanded) throw new Error("Dagre rank expansion limit exceeded");
++  });
+   time("    normalize.run",          function() { normalize.run(g); });
+   time("    parentDummyChains",      function() { parentDummyChains(g); });
+   time("    addBorderSegments",      function() { addBorderSegments(g); });
+-  time("    order",                  function() { order(g); });
++  time("    order",                  function() { return order(g, pause); });
+   time("    insertSelfEdges",        function() { insertSelfEdges(g); });
+   time("    adjustCoordinateSystem", function() { coordinateSystem.adjust(g); });
+   time("    position",               function() { position(g); });
+@@ -548,7 +571,7 @@
+
+ var graphNumAttrs = ["nodesep", "edgesep", "ranksep", "marginx", "marginy"];
+ var graphDefaults = { ranksep: 50, edgesep: 20, nodesep: 50, rankdir: "tb" };
+-var graphAttrs = ["acyclicer", "ranker", "rankdir", "align"];
++var graphAttrs = ["acyclicer", "ranker", "rankdir", "align", "alignroot"];
+ var nodeNumAttrs = ["width", "height"];
+ var nodeDefaults = { width: 0, height: 0 };
+ var edgeNumAttrs = ["minlen", "weight", "width", "height", "labeloffset"];
+@@ -1180,6 +1203,9 @@
+     var inV = g.inEdges(v);
+     if (!inV.length) {
+       return { v: v };
++    } else if (inV.length === 1 && g.edge(inV[0]).weight === 1) {
++      // Local performance patch: a unit-weight chain needs no reduction.
++      return { v: v, barycenter: g.node(inV[0].v).order, weight: 1 };
+     } else {
+       var result = _.reduce(inV, function(acc, e) {
+         var edge = g.edge(e),
+@@ -1236,12 +1262,34 @@
+  *    5. The weights for copied edges are aggregated as need, since the output
+  *       graph is not a multi-graph.
+  */
+-function buildLayerGraph(g, rank, relationship) {
+-  var root = createRootNode(g),
+-    result = new Graph({ compound: true }).setGraph({ root: root })
++function buildLayerGraph(g, rank, relationship, members, flat) {
++  var root = createRootNode(g);
++  // Local performance patch: flat layers have no subgraph constraints.
++  // Cache their weighted neighbors in place of two complete graph copies.
++  if (flat) {
++    var inputs = Object.create(null);
++    members.forEach(function(v) {
++      var edges = g[relationship](v);
++      if (edges.length === 1) {
++        var e = edges[0];
++        inputs[v] = [{ v: e.v === v ? e.w : e.v, weight: g.edge(e).weight }];
++        return;
++      }
++      var merged = new Map();
++      edges.forEach(function(e) {
++        var u = e.v === v ? e.w : e.v;
++        merged.set(u, (merged.get(u) || 0) + g.edge(e).weight);
++      });
++      inputs[v] = Array.from(merged, function(pair) { return { v: pair[0], weight: pair[1] }; });
++    });
++    return { flat: true, graph: function() { return { root: root }; },
++      node: g.node.bind(g), children: function() { return members; },
++      inEdges: function(v) { return inputs[v]; }, edge: function(e) { return e; } };
++  }
++  var result = new Graph({ compound: true }).setGraph({ root: root })
+       .setDefaultNodeLabel(function(v) { return g.node(v); });
+
+-  _.forEach(g.nodes(), function(v) {
++  _.forEach(members || g.nodes(), function(v) {
+     var node = g.node(v),
+       parent = g.parent(v);
+
+@@ -1313,9 +1361,11 @@
+   var southPos = _.zipObject(southLayer,
+     _.map(southLayer, function (v, i) { return i; }));
+   var southEntries = _.flatten(_.map(northLayer, function(v) {
+-    return _.sortBy(_.map(g.outEdges(v), function(e) {
++    // Local performance patch: dummy nodes have just one outgoing edge.
++    var entries = g.outEdges(v).map(function(e) {
+       return { pos: southPos[e.w], weight: g.edge(e).weight };
+-    }), "pos");
++    });
++    return entries.length > 1 ? _.sortBy(entries, "pos") : entries;
+   }), true);
+
+   // Build the accumulator tree
+@@ -1373,10 +1423,23 @@
+  *    1. Graph nodes will have an "order" attribute based on the results of the
+  *       algorithm.
+  */
+-function order(g) {
+-  var maxRank = util.maxRank(g),
+-    downLayerGraphs = buildLayerGraphs(g, _.range(1, maxRank + 1), "inEdges"),
+-    upLayerGraphs = buildLayerGraphs(g, _.range(maxRank - 1, -1, -1), "outEdges");
++function order(g, pause) {
++  // Local performance patch: preserve Graph.nodes() order, visiting only
++  // members of the requested layer for each sweep. Include compound spans.
++  var maxRank = util.maxRank(g), members = [], flat = true;
++  _.forEach(g.nodes(), function(v) {
++    var node = g.node(v);
++    function add(rank) {
++      (members[rank] || (members[rank] = [])).push(v);
++    }
++    if (node.minRank !== undefined || g.parent(v) !== undefined) flat = false;
++    if (node.rank !== undefined) add(node.rank);
++    for (var r = node.minRank; r <= node.maxRank; r++) {
++      if (r !== node.rank) add(r);
++    }
++  });
++  var downLayerGraphs = buildLayerGraphs(g, _.range(1, maxRank + 1), "inEdges", members, flat),
++    upLayerGraphs = buildLayerGraphs(g, _.range(maxRank - 1, -1, -1), "outEdges", members, flat);
+
+   var layering = initOrder(g);
+   assignOrder(g, layering);
+@@ -1384,7 +1447,8 @@
+   var bestCC = Number.POSITIVE_INFINITY,
+     best;
+
+-  for (var i = 0, lastBest = 0; lastBest < 4; ++i, ++lastBest) {
++  var i = 0, lastBest = 0;
++  function sweep() {
+     sweepLayerGraphs(i % 2 ? downLayerGraphs : upLayerGraphs, i % 4 >= 2);
+
+     layering = util.buildLayerMatrix(g);
+@@ -1394,14 +1458,25 @@
+       best = _.cloneDeep(layering);
+       bestCC = cc;
+     }
++    ++i;
++    ++lastBest;
+   }
+
+-  assignOrder(g, best);
++  // Local performance patch: keep sweep order and termination identical
++  // while allowing a pending preview to be canceled between sweeps.
++  function finish() {
++    while (lastBest < 4) {
++      sweep();
++      if (pause) return pause().then(finish);
++    }
++    assignOrder(g, best);
++  }
++  return finish();
+ }
+
+-function buildLayerGraphs(g, ranks, relationship) {
++function buildLayerGraphs(g, ranks, relationship, members, flat) {
+   return _.map(ranks, function(rank) {
+-    return buildLayerGraph(g, rank, relationship);
++    return buildLayerGraph(g, rank, relationship, members[rank] || [], flat);
+   });
+ }
+
+@@ -1413,7 +1488,7 @@
+     _.forEach(sorted.vs, function(v, i) {
+       lg.node(v).order = i;
+     });
+-    addSubgraphConstraints(lg, cg, sorted.vs);
++    if (!lg.flat) addSubgraphConstraints(lg, cg, sorted.vs);
+   });
+ }
+
+@@ -1451,17 +1526,18 @@
+   var maxRank = _.max(_.map(simpleNodes, function(v) { return g.node(v).rank; }));
+   var layers = _.map(_.range(maxRank + 1), function() { return []; });
+
+-  function dfs(v) {
+-    if (_.has(visited, v)) return;
++  // Local performance patch: dummy nodes can make a legal plan deeper
++  // than the worker call stack. Reverse pushes preserve DFS visit order.
++  var pending = _.sortBy(simpleNodes, function(v) { return g.node(v).rank; }).reverse();
++  while (pending.length) {
++    var v = pending.pop();
++    if (_.has(visited, v)) continue;
+     visited[v] = true;
+-    var node = g.node(v);
+-    layers[node.rank].push(v);
+-    _.forEach(g.successors(v), dfs);
++    layers[g.node(v).rank].push(v);
++    var successors = g.successors(v);
++    for (var i = successors.length - 1; i >= 0; --i) pending.push(successors[i]);
+   }
+
+-  var orderedVs = _.sortBy(simpleNodes, function(v) { return g.node(v).rank; });
+-  _.forEach(orderedVs, dfs);
+-
+   return layers;
+ }
+
+@@ -1611,6 +1687,10 @@
+   }
+
+   var barycenters = barycenter(g, movable);
++  if (g.flat) {
++    barycenters.forEach(function(entry, i) { entry.i = i; entry.vs = [entry.v]; });
++    return sort(barycenters, biasRight);
++  }
+   _.forEach(barycenters, function(entry) {
+     if (g.children(entry.v).length) {
+       var subgraphResult = sortSubgraph(g, entry.v, cg, biasRight);
+@@ -1922,6 +2002,9 @@
+       nextNorthPos,
+       southPos = 0;
+
++    // Local performance patch: without borders, all passes would scan
++    // the same range with no possible conflict.
++    if (!south.some(function(v) { return g.node(v).dummy === "border"; })) return south;
+     _.forEach(south, function(v, southLookahead) {
+       if (g.node(v).dummy === "border") {
+         var predecessors = g.predecessors(v);
+@@ -2166,6 +2249,46 @@
+     findType1Conflicts(g, layering),
+     findType2Conflicts(g, layering));
+
++  // Local patch: a shared input spanning many ranks can align the root
++  // with a dummy chain, far from every real node in the next rank. When
++  // requested, prefer a Dagre alignment with a visible first branch.
++  var chosen = g.graph().align;
++  var root = g.graph().alignroot;
++  var adjacent = [];
++  if (root && g.hasNode(root)) {
++    // Skip empty edge-label ranks and the unbranched prefix. A lone
++    // wrapper immediately under the root cannot reveal a distant fork.
++    var step = g.predecessors(root).length ? -1 : 1;
++    for (var rank = g.node(root).rank + step; layering[rank]; rank += step) {
++      adjacent = layering[rank].filter(function(v) { return !g.node(v).dummy; });
++      if (adjacent.length && layering[rank].length > 1) break;
++    }
++  }
++  function rootGap(xs) {
++    var gap = Infinity;
++    for (var i = 0; i < adjacent.length; i++) {
++      gap = Math.min(gap, Math.abs(xs[root] - xs[adjacent[i]]));
++    }
++    // A single real branch beside dummy lanes should be visible under
++    // the wrapper even on a narrow pane.
++    var limit = adjacent.length === 1 ? 1 : 3;
++    return adjacent.length && gap > limit * g.node(root).width ? gap : 0;
++  }
++  // Large graphs usually need only one alignment. Try the mirrored
++  // horizontal sweep only if the chosen alignment isolated the root.
++  if ((chosen === "UL" || chosen === "DL") && g.nodeCount() > 3000) {
++    var layers = chosen === "UL" ? layering : _.values(layering).reverse();
++    var neighbor = chosen === "UL" ? g.predecessors : g.successors;
++    var selected = verticalAlignment(g, layers, conflicts, neighbor.bind(g));
++    var primary = horizontalCompaction(g, layers, selected.root, selected.align, false);
++    var distance = rootGap(primary);
++    if (!distance) return primary;
++    layers = layers.map(function(row) { return row.slice().reverse(); });
++    selected = verticalAlignment(g, layers, conflicts, neighbor.bind(g));
++    var mirror = horizontalCompaction(g, layers, selected.root, selected.align, true);
++    if (rootGap(mirror) >= distance) return primary;
++    return _.mapValues(mirror, function(x) { return -x; });
++  }
+   var xss = {};
+   var adjustedLayering;
+   _.forEach(["u", "d"], function(vert) {
+@@ -2190,7 +2313,52 @@
+
+   var smallestWidth = findSmallestWidthAlignment(g, xss);
+   alignCoordinates(xss, smallestWidth);
+-  return balance(xss, g.graph().align);
++  if (adjacent.length && chosen) {
++    var best = rootGap(xss[chosen.toLowerCase()]);
++    if (best) Object.keys(xss).forEach(function(key) {
++      var gap = rootGap(xss[key]);
++      if (gap < best) { chosen = key; best = gap; }
++    });
++  }
++  var balanced = balance(xss, chosen);
++  // Local performance patch: for DAGs whose balanced placement has
++  // long, nearly horizontal branches, reuse the four Dagre candidates
++  // above. Penalize the outliers and reject solutions that spread the
++  // whole graph out or isolate its root. No extra layout pass.
++  if (!chosen && root && g.hasNode(root) && g.nodeCount() < 3000) {
++    var links = g.edges();
++    var vertices = g.nodes();
++    function measure(xs) {
++      var minimum = Infinity, maximum = -Infinity, penalty = 0;
++      for (var i = 0; i < vertices.length; i++) {
++        var v = vertices[i];
++        var half = g.node(v).width / 2;
++        minimum = Math.min(minimum, xs[v] - half);
++        maximum = Math.max(maximum, xs[v] + half);
++      }
++      for (var j = 0; j < links.length; j++) {
++        var edge = links[j];
++        var excess = Math.max(0, Math.abs(xs[edge.v] - xs[edge.w]) - 380);
++        penalty += excess * excess;
++      }
++      return { width: maximum - minimum, penalty: penalty, gap: rootGap(xs) };
++    }
++    var normal = measure(balanced);
++    if (normal.penalty > 0 || normal.gap) {
++      var bestPenalty = normal.penalty * 0.85, bestGap = normal.gap;
++      Object.keys(xss).forEach(function(key) {
++        var candidate = measure(xss[key]);
++        if (candidate.width <= normal.width * 1.08 &&
++            (candidate.gap < bestGap ||
++             (candidate.gap === bestGap && candidate.penalty < bestPenalty))) {
++          bestGap = candidate.gap;
++          bestPenalty = candidate.penalty;
++          balanced = xss[key];
++        }
++      });
++    }
++  }
++  return balanced;
+ }
+
+ function sep(nodeSep, edgeSep, reverseSep) {
+@@ -2245,7 +2413,9 @@
+ module.exports = position;
+
+ function position(g) {
+-  g = util.asNonCompoundGraph(g);
++  // Local performance patch: a flat layout already contains exactly the
++  // nodes and edges of its noncompound projection, including long routes.
++  if (g.children().length !== g.nodeCount()) g = util.asNonCompoundGraph(g);
+
+   positionY(g);
+   _.forEach(positionX(g), function(x, v) {
+@@ -2309,9 +2479,11 @@
+   var size = g.nodeCount();
+   t.setNode(start, {});
+
+-  var edge, delta;
+-  while (tightTree(t, g) < size) {
+-    edge = findMinSlackEdge(t, g);
++  // Local performance patch: the graph topology stays fixed during
++  // ranking. Avoid rebuilding each adjacency list on every rank shift.
++  var edge, delta, edges = g.edges(), adjacent = Object.create(null);
++  while (tightTree(t, g, adjacent) < size) {
++    edge = findMinSlackEdge(t, g, edges);
+     delta = t.hasNode(edge.v) ? slack(g, edge) : -slack(g, edge);
+     shiftRanks(t, g, delta);
+   }
+@@ -2323,9 +2495,9 @@
+  * Finds a maximal tree of tight edges and returns the number of nodes in the
+  * tree.
+  */
+-function tightTree(t, g) {
++function tightTree(t, g, adjacent) {
+   function dfs(v) {
+-    _.forEach(g.nodeEdges(v), function(e) {
++    _.forEach(adjacent[v] || (adjacent[v] = g.nodeEdges(v)), function(e) {
+       var edgeV = e.v,
+         w = (v === edgeV) ? e.w : edgeV;
+       if (!t.hasNode(w) && !slack(g, e)) {
+@@ -2344,8 +2516,8 @@
+  * Finds the edge with the smallest slack that is incident on tree and returns
+  * it.
+  */
+-function findMinSlackEdge(t, g) {
+-  return _.minBy(g.edges(), function(e) {
++function findMinSlackEdge(t, g, edges) {
++  return _.minBy(edges, function(e) {
+     if (t.hasNode(e.v) !== t.hasNode(e.w)) {
+       return slack(g, e);
+     }
+@@ -2401,7 +2573,40 @@
+
+ function tightTreeRanker(g) {
+   longestPath(g);
+-  feasibleTree(g);
++  // Keep the recursive spanning-tree walk below worker stack limits.
++  if (g.nodeCount() <= 512) return feasibleTree(g);
++  // Local performance patch: tight-tree discards the spanning tree. Keep
++  // its membership on a dense array and cache endpoint labels. The same
++  // maximal tight component grows from node zero, with the same minimum
++  // slack and edge-order tiebreak as feasibleTree, without repeated graph
++  // lookups. Network simplex still needs the actual spanning tree.
++  var nodes = g.nodes(), labels = nodes.map(function(v) { return g.node(v); });
++  var ids = Object.create(null);
++  nodes.forEach(function(v, i) { ids[v] = i; });
++  var edges = g.edges().map(function(e) {
++    return { v: ids[e.v], w: ids[e.w], len: g.edge(e).minlen };
++  });
++  var joined = new Uint8Array(nodes.length), count = 1;
++  joined[0] = 1;
++  while (count < nodes.length) {
++    var before = count, min = Infinity, delta = 0;
++    for (var i = 0; i < edges.length; i++) {
++      var e = edges[i];
++      if (joined[e.v] === joined[e.w]) continue;
++      var gap = labels[e.w].rank - labels[e.v].rank - e.len;
++      if (!gap) {
++        joined[e.v] = joined[e.w] = 1;
++        count++;
++      } else if (gap < min) {
++        min = gap;
++        delta = joined[e.v] ? gap : -gap;
++      }
++    }
++    // Finish growing across tight edges before the next rank shift.
++    if (count !== before) continue;
++    if (min === Infinity) throw new Error("Disconnected rank graph");
++    for (var j = 0; j < nodes.length; j++) if (joined[j]) labels[j].rank += delta;
++  }
+ }
+
+ function networkSimplexRanker(g) {
+@@ -2677,28 +2882,33 @@
+  */
+ function longestPath(g) {
+   var visited = {};
+-
+-  function dfs(v) {
+-    var label = g.node(v);
+-    if (_.has(visited, v)) {
+-      return label.rank;
+-    }
++  // Local performance patch: evaluate the same minimum in postorder
++  // without recursing through each edge in a long path.
++  var pending = [];
++  function enter(v) {
+     visited[v] = true;
+-
+-    var rank = _.min(_.map(g.outEdges(v), function(e) {
+-      return dfs(e.w) - g.edge(e).minlen;
+-    }));
+-
+-    if (rank === Number.POSITIVE_INFINITY || // return value of _.map([]) for Lodash 3
+-        rank === undefined || // return value of _.map([]) for Lodash 4
+-        rank === null) { // return value of _.map([null])
+-      rank = 0;
+-    }
+-
+-    return (label.rank = rank);
++    pending.push({ v: v, edges: g.outEdges(v), next: 0, rank: Infinity });
+   }
+-
+-  _.forEach(g.sources(), dfs);
++  _.forEach(g.sources(), function(v) {
++    if (_.has(visited, v)) return;
++    enter(v);
++    while (pending.length) {
++      var frame = pending[pending.length - 1];
++      if (frame.next === frame.edges.length) {
++        g.node(frame.v).rank = frame.rank === Infinity ? 0 : frame.rank;
++        pending.pop();
++        continue;
++      }
++      var e = frame.edges[frame.next];
++      if (!_.has(visited, e.w)) {
++        enter(e.w);
++        continue;
++      }
++      var rank = g.node(e.w).rank - g.edge(e).minlen;
++      if (rank < frame.rank) frame.rank = rank;
++      ++frame.next;
++    }
++  });
+ }
+
+ /*
+@@ -4161,18 +4371,20 @@
+       constant: require("lodash/constant"),
+       each: require("lodash/each"),
+       filter: require("lodash/filter"),
+-      has:  require("lodash/has"),
++      // Local performance patch: Graphlib's maps use string keys, not
++      // property paths. Avoid lodash path parsing and repeated key arrays.
++      has: function(obj, key) { return obj != null && Object.prototype.hasOwnProperty.call(obj, key); },
+       isArray: require("lodash/isArray"),
+       isEmpty: require("lodash/isEmpty"),
+       isFunction: require("lodash/isFunction"),
+       isUndefined: require("lodash/isUndefined"),
+-      keys: require("lodash/keys"),
++      keys: function(obj) { return obj ? Object.keys(obj) : []; },
+       map: require("lodash/map"),
+       reduce: require("lodash/reduce"),
+       size: require("lodash/size"),
+       transform: require("lodash/transform"),
+       union: require("lodash/union"),
+-      values: require("lodash/values")
++      values: function(obj) { return obj ? Object.values(obj) : []; }
+     };
+   } catch (e) {
+     // continue regardless of error

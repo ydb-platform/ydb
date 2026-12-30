@@ -1,0 +1,12 @@
+{
+  "vendor/brotli_dec_wasm/LICENSE-MIT": "cedae18dc6e1cc4147d927a03a750a4924b7319932ed826e5dacf24f99b06a4c",
+  "vendor/brotli_dec_wasm/brotli_dec_wasm_bg.wasm": "7cb4663fd0b11185b88177d0b3b3048136572faf49e81c4c78dccafe37bb68d7",
+  "vendor/brotli_dec_wasm/brotli_decoder.js": "d8f4bdb3ea90a186c53ede2f1cffab51e50a3e0f46e45c1a69981ad65cc196da",
+  "vendor/brotli_dec_wasm/portable.min.js": "a8c0f00a5ec5eb8e58773a9542bd828b7e9f57dc84eb40c33f19fd85c69d4008",
+  "vendor/dagre/LICENSE": "6a349742a6cb219d5a2fc8d0844f6d89a6efc62e20c664450d884fc7ff2d6015",
+  "vendor/dagre/dagre.min.js": "79c6922a47ae6b4ca5e4cf2dfbce06de851d2437b8d53dfe7c677be66be59064",
+  "vendor/geist/geist-mono.woff2": "afaacc4c5fbba89d2ebf7a02dc4070208540874592a5504d57175782fe893101",
+  "vendor/geist/geist-sans.woff2": "2ffebe993e969069a9789d15164b7715d42491b5835516c5e3b935d5f81b05f1",
+  "vendor/graphlib/LICENSE": "6a349742a6cb219d5a2fc8d0844f6d89a6efc62e20c664450d884fc7ff2d6015",
+  "vendor/tombolo/index.mjs": "9f1a5071a56fab86301aa5fc79d8ea51dfc88b2b0addd968c2f45ff1e8f459a3"
+}

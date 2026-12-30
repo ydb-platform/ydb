@@ -92,9 +92,9 @@ with monitoring access can read these explicit captures.
 ## Find and share a change
 
 Use Node.js 20+ from the YDB root. Set `report` to the log path. The included
-CLI reads the records without executing the HTML. Inspection needs only
-the CLI. For HTML and image exports keep the matching `js/` directory next
-to `tools/`. The [agent guide](../.agents/skills/ydb-rbo-trace/SKILL.md)
+CLI reads the records without executing the HTML. It uses shared code in `js/` for both
+inspection and exports. Keep `js/` and `tools/` together.
+The [agent guide](../.agents/skills/ydb-rbo-trace/SKILL.md)
 has the short workflow.
 
 ```bash
@@ -268,27 +268,49 @@ Keep operator and rule code independent of HTML and the wire format.
   the most recent checkpoint as incomplete. A failed join graph capture
   leaves the search running and reports the missing graph in **Joins**.
 
-## Refresh the viewer
+## Edit the viewer
 
-In `new-rbo-log`, run `npm ci`, `npm run build` and `npm run check`.
-From the YDB root, set `build` to that checkout's `build` directory.
-The default check lists differences without changing the tree (exit 1).
-Use `--write` to refresh the listed files, then check again.
+The browser starts in [28_bootstrap.js](js/28_bootstrap.js). Both the
+browser and the [CLI reader](js/reader.js) use the same schema validators,
+payload decoder, comparison code and hypergraph layout. Edit the JavaScript
+or [CSS](js/trace_view.css) here. Use a fresh archive to see changes to the
+viewer embedded by the binary. CLI exports use the current files directly.
+
+- Start with [payload decoding](js/01_trace_decode.js) and
+  [trace state](js/03_trace_state.js) for data and state changes.
+- [Plan comparison](js/04_plan_diff.js), [tree rendering](js/17_tree_view.js)
+  and [the graph layout](js/17_plan_dagre_layout.js) handle plans.
+- [Viewer commands](js/27_viewer_commands.js) and
+  [initial views](js/27_initial_views.js) connect the UI and CLI exports.
+- Keep optimizer decisions, labels and bindings in [traces](../traces) and
+  [CBO traces](../rules/traces). Shared display code consumes the resulting
+  records.
+
+### Building and testing
+
+The normal build runs [a Python script](tools/assemble_viewer.py) using
+the standard library. It checks vendored inputs, orders modules by their
+imports, wraps each in a private scope and embeds the fonts. No JavaScript
+runs during the build. Node.js and the TypeScript compiler are optional
+development tools. The binary contains the script and resources. Each HTML
+file is self-contained.
+
+Use named imports at the top and a final export list, as in the other
+modules. Imports use relative paths, single quotes and the file extension.
+Keep the dependency graph acyclic. Export functions and constants, since
+the assembler binds each name once. Add a new browser module to the
+`IN` list in [ya.make](ya.make). Keep type-only imports in JSDoc and
+shared definitions in [js/types](js/types). See [vendor notes](js/vendor/README.md)
+before updating a dependency.
+
+Run these from the YDB root for a quick check without rebuilding KQP.
+The first command needs Node.js 20+ and Python 3. It checks the browser
+script produced by both build paths and exercises the CLI on a small
+comparison. The second runs the optional strict type check if a recent
+TypeScript compiler is installed. It emits no files.
 
 ```bash
-sync_viewer=ydb/core/kqp/opt/rbo/html_log/tools/sync_viewer.py
-python3 "$sync_viewer" "$build"
-python3 "$sync_viewer" "$build" --write
-python3 "$sync_viewer" "$build"
+viewer=ydb/core/kqp/opt/rbo/html_log
+node --test "$viewer/tests/viewer.test.cjs"
+tsc -p "$viewer/jsconfig.json"
 ```
-
-[The sync tool](tools/sync_viewer.py) checks sizes and SHA-256 digests
-against `embedded/manifest.json` before updating the writer, viewer, CLI
-and source digest in `ya.make`. A changed file set requires review of the
-resource paths. YDB owns `cpp/optimizer_trace_assets.cpp` and
-`cpp/optimizer_trace_output.cpp`. The CLI stays outside the binary.
-
-YDB supplies the plan labels, column bindings, pinned fields and linked
-panels in [traces](../traces) and [CBO traces](../rules/traces).
-The generic viewer supplies the diagram layouts, metadata display, diff
-matcher and offline query CLI. Keep optimizer-specific logic here.

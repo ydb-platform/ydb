@@ -7,7 +7,6 @@
 #include <util/string/split.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>
-#include <yql/essentials/sql/settings/translation_settings.h>
 #include <yql/essentials/sql/v1/translation/sql_query.h>
 
 namespace NYdb::NDump {
@@ -803,15 +802,15 @@ SELECT * FROM plain_name;)", issues);
         UNIT_ASSERT_VALUES_EQUAL(query, original);
     }
 
-    Y_UNIT_TEST(ReturnParsedTranslationSettings) {
+    Y_UNIT_TEST(ParseResetsAnsiLexer) {
         const TString sql = "CREATE STREAMING QUERY q AS DO BEGIN SELECT 1; END DO;";
         NSQLv1Generated::TRule_sql_query ast;
         NYql::TIssues issues;
-        NSQLTranslation::TTranslationSettings settings;
-        UNIT_ASSERT_C(SqlToProtoAst("--!ansi_lexer\n" + sql, ast, issues, &settings), issues.ToString());
-        UNIT_ASSERT(settings.AnsiLexer);
-        UNIT_ASSERT_C(SqlToProtoAst(sql, ast, issues, &settings), issues.ToString());
-        UNIT_ASSERT(!settings.AnsiLexer);
+        TQueryTokens parsed;
+        UNIT_ASSERT_C(parsed.Parse("--!ansi_lexer\n" + sql, ast, issues), issues.ToString());
+        UNIT_ASSERT(parsed.AnsiLexer);
+        UNIT_ASSERT_C(parsed.Parse(sql, ast, issues), issues.ToString());
+        UNIT_ASSERT(!parsed.AnsiLexer);
     }
 }
 

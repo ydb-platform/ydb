@@ -17,14 +17,8 @@ namespace NYql {
 class TIssues;
 }
 
-namespace NSQLTranslation {
-struct TTranslationSettings;
-}
-
 namespace NSQLv1Generated {
-class TRule_object_ref;
 class TRule_sql_query;
-class TRule_sql_stmt_core;
 }
 
 namespace NYdb::NDump {
@@ -34,7 +28,6 @@ struct TSecretSetting {
     TString Value;
 };
 
-bool SqlToProtoAst(const TString& queryStr, NSQLv1Generated::TRule_sql_query& queryProto, NYql::TIssues& issues, NSQLTranslation::TTranslationSettings* parsedSettings = nullptr);
 bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues);
 
 struct TQueryTokens {
@@ -55,12 +48,11 @@ std::optional<TReferenceRewriteResult> RewriteQueryReferences(TQueryTokens& quer
     const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf objectDescription,
     NYql::TIssues& issues);
 
-TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot);
-using TCreateTargetSelector = const NSQLv1Generated::TRule_object_ref* (*)(const NSQLv1Generated::TRule_sql_stmt_core&);
-bool RewriteObjectRefs(TString& query, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf dbPath,
-    TCreateTargetSelector selectTarget, NYql::TIssues& issues);
+TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase = {},
+    const TString& restoreDatabase = {}, NYql::TIssues* issues = nullptr);
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues);
 
+TString StripBackupHeaders(TStringBuf query);
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
 TVector<TSecretSetting> GetSecretSettings(const TString& query);

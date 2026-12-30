@@ -184,22 +184,6 @@ TString GetToken(TStringInput query, TStringBuf pattern) {
     return "";
 }
 
-void VisitQueryFields(const NProtoBuf::Message& msg, const std::function<bool(const NProtoBuf::Message&)>& callback) {
-    const auto* md = msg.GetDescriptor();
-    for (int i = 0; i < md->field_count(); ++i) {
-        const auto* fd = md->field(i);
-        NProtoBuf::TConstField field(msg, fd);
-        if (field.IsMessage()) {
-            for (size_t j = 0; j < field.Size(); ++j) {
-                const auto& message = *field.Get<NProtoBuf::Message>(j);
-                if (callback(message)) {
-                    VisitQueryFields(message, callback);
-                }
-            }
-        }
-    }
-}
-
 class TReferenceRewriter {
 public:
     TReferenceRewriter(TQueryTokens& query, const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase,
@@ -337,6 +321,22 @@ private:
         TString BackupPathPrefix;
         TString RestorePathPrefix;
     };
+
+    static void VisitQueryFields(const NProtoBuf::Message& msg, const std::function<bool(const NProtoBuf::Message&)>& callback) {
+        const auto* md = msg.GetDescriptor();
+        for (int i = 0; i < md->field_count(); ++i) {
+            const auto* fd = md->field(i);
+            NProtoBuf::TConstField field(msg, fd);
+            if (field.IsMessage()) {
+                for (size_t j = 0; j < field.Size(); ++j) {
+                    const auto& message = *field.Get<NProtoBuf::Message>(j);
+                    if (callback(message)) {
+                        VisitQueryFields(message, callback);
+                    }
+                }
+            }
+        }
+    }
 
     static TString AbsolutePath(TStringBuf path, TStringBuf prefix) {
         if (path.StartsWith('/')) {
@@ -860,9 +860,28 @@ std::optional<TReferenceRewriteResult> RewriteQueryReferences(TQueryTokens& quer
     return TReferenceRewriter(query, backupDatabase, backupRoot, restoreDatabase, restoreRoot, objectDescription, issues).Rewrite(root);
 }
 
-TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    NYql::TIssues issues;
-    return TAbsolutePathRewriter("", "", backupRoot, restoreRoot, issues).RelocateAbsolute(path);
+TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase,
+    const TString& restoreDatabase, NYql::TIssues* issues) {
+    NYql::TIssues ignored;
+    return TAbsolutePathRewriter(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues ? *issues : ignored).RelocateAbsolute(path);
+}
+
+TString StripBackupHeaders(TStringBuf query) {
+    TStringBuf body = query;
+    for (const auto header : { DatabaseHeader, BackupRootHeader }) {
+        if (body.StartsWith(header)) {
+            body.NextTok('\n');
+        }
+    }
+
+    // Removing the headers must not turn a comment into a translation directive.
+    TString sql(body);
+    const auto first = StripStringLeft(body);
+    if (body.size() != query.size() && first.StartsWith("--!")) {
+        sql.insert(body.size() - first.size() + 2, " ");
+    }
+
+    return sql;
 }
 
 TString GetBackupRoot(const TString& query) {
@@ -915,41 +934,29 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     return result;
 }
 
-bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::TIssues& issues, NSQLTranslation::TTranslationSettings* parsedSettings) {
+bool TQueryTokens::Parse(const TString& sql, TRule_sql_query& ast, NYql::TIssues& issues) {
     NSQLTranslation::TTranslationSettings settings;
-    if (!NSQLTranslation::ParseTranslationSettings(queryStr, settings, issues)) {
+    if (!NSQLTranslation::ParseTranslationSettings(sql, settings, issues)) {
         return false;
     }
+
     if (settings.SyntaxVersion == 0) {
         issues.AddIssue("cannot handle YQL syntax version 0");
         return false;
     }
 
-    NSQLTranslationV1::TParsers parsers;
-    parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory();
-    parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
+    {
+        TParsers parsers;
+        parsers.Antlr4 = MakeAntlr4ParserFactory();
+        parsers.Antlr4Ansi = MakeAntlr4AnsiParserFactory();
 
-    google::protobuf::Arena arena;
-    const auto* parserProto = NSQLTranslationV1::SqlAST(
-        parsers, queryStr, "query", issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS, settings.AnsiLexer, &arena
-    );
-    if (!parserProto) {
-        return false;
-    }
+        google::protobuf::Arena arena;
+        const auto* parserProto = SqlAST(parsers, sql, "query", issues, NSQLTranslation::SQL_MAX_PARSER_ERRORS, settings.AnsiLexer, &arena);
+        if (!parserProto) {
+            return false;
+        }
 
-    queryProto = static_cast<const TSQLv1ParserAST&>(*parserProto).GetRule_sql_query();
-
-    if (parsedSettings) {
-        *parsedSettings = std::move(settings);
-    }
-
-    return true;
-}
-
-bool TQueryTokens::Parse(const TString& sql, TRule_sql_query& ast, NYql::TIssues& issues) {
-    NSQLTranslation::TTranslationSettings settings;
-    if (!SqlToProtoAst(sql, ast, issues, &settings)) {
-        return false;
+        ast = static_cast<const TSQLv1ParserAST&>(*parserProto).GetRule_sql_query();
     }
 
     TLexers lexers;
@@ -979,84 +986,6 @@ bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues
 
     auto formatter = NSQLFormat::MakeSqlFormatter(lexers, parsers, settings);
     return formatter->Format(query, formattedQuery, issues);
-}
-
-bool RewriteObjectRefs(TString& query, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf dbPath,
-    TCreateTargetSelector selectTarget, NYql::TIssues& issues) {
-    // Archive metadata preceding a transfer lambda would otherwise become part of its stored SQL.
-    TStringBuf body(query);
-    for (const auto header : { DatabaseHeader, BackupRootHeader }) {
-        if (body.StartsWith(header)) {
-            body.NextTok('\n');
-        }
-    }
-
-    // Removing the headers must not turn a comment into a translation directive.
-    TString sql(body);
-    const auto first = StripStringLeft(body);
-    if (body.size() != query.size() && first.StartsWith("--!")) {
-        sql.insert(body.size() - first.size() + 2, 1, ' ');
-    }
-
-    TRule_sql_query ast;
-    TQueryTokens parsed;
-    if (!parsed.Parse(sql, ast, issues)) {
-        return false;
-    }
-
-    const auto targetOf = [&](const TRule_sql_stmt& stmt) {
-        return stmt.HasBlock1() ? nullptr : selectTarget(stmt.GetRule_sql_stmt_core2());
-    };
-    const auto& list = ast.GetAlt_sql_query1().GetRule_sql_stmt_list1().GetBlock2();
-    const auto* target = targetOf(list.GetRule_sql_stmt1());
-    for (const auto& next : list.GetBlock2()) {
-        if (target) {
-            break;
-        }
-
-        target = targetOf(next.GetRule_sql_stmt2());
-    }
-
-    if (!target) {
-        issues.AddIssue("Expected a CREATE statement for the object being restored");
-        return false;
-    }
-
-    TAbsolutePathRewriter paths(GetDatabase(query), restoreDatabase, GetBackupRoot(query), restoreRoot, issues);
-    bool valid = true;
-    VisitQueryFields(ast, [&](const NProtoBuf::Message& message) {
-        const auto* ref = dynamic_cast<const TRule_object_ref*>(&message);
-        if (!ref) {
-            return true;
-        }
-
-        const auto& name = ref->GetRule_id_or_at2().GetRule_an_id_or_type2();
-        auto& token = parsed.Tokens.at(name.GetStartTokenIndex()).Content;
-        if (ref == target) {
-            token = NKikimr::QuoteYqlIdentifier(dbPath);
-            return false;
-        }
-
-        const auto path = NKikimr::DecodeYqlIdentifier(token);
-        if (!path) {
-            issues.AddIssue(TStringBuilder() << "Invalid quoted identifier: " << token);
-            valid = false;
-        } else if (path->StartsWith('/')) {
-            const auto relocated = paths.RelocateAbsolute(*path);
-            if (relocated != *path) {
-                token = NKikimr::QuoteYqlIdentifier(relocated);
-            }
-        }
-
-        return false;
-    });
-
-    if (!valid) {
-        return false;
-    }
-
-    query = QueryText(parsed.Tokens, GetTokenIndexRange(ast), { .IsSurroundingTriviaIncluded = true });
-    return true;
 }
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {

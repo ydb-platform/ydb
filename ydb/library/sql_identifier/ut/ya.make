@@ -2,6 +2,7 @@ UNITTEST_FOR(ydb/library/sql_identifier)
 
 SRCS(
     sql_identifier_ut.cpp
+    yql_string_literal_ut.cpp
 )
 
 PEERDIR(

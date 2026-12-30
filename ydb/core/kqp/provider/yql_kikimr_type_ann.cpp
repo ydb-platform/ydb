@@ -509,6 +509,12 @@ private:
 
                 const auto& view = key.GetView();
                 if (view && view->Name) {
+                    const auto& invalid = tableDesc->Metadata->InvalidIndexes;
+                    if (std::find(invalid.begin(), invalid.end(), view->Name) != invalid.end()) {
+                        ctx.AddError(YqlIssue(ctx.GetPosition(node.Pos()), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
+                            << "Index is invalid and can only be dropped, index name: " << view->Name));
+                        return TStatus::Error;
+                    }
                     if (!ValidateTableHasIndex(tableDesc->Metadata, ctx, node.Pos())) {
                         return TStatus::Error;
                     }
@@ -2999,7 +3005,10 @@ private:
                         return name == desc.Name;
                     };
 
-                    if (std::find_if(indexes.begin(), indexes.end(), cmp) == indexes.end()) {
+                    const auto& invalid = table->Metadata->InvalidIndexes;
+                    if (std::find_if(indexes.begin(), indexes.end(), cmp) == indexes.end()
+                        && std::find(invalid.begin(), invalid.end(), name) == invalid.end())
+                    {
                         ctx.AddError(TIssue(ctx.GetPosition(nameNode.Pos()), TStringBuilder()
                             << "AlterTable : " << NCommon::FullTableName(table->Metadata->Cluster, table->Metadata->Name)
                             << " Index: \"" << name << "\" does not exist"));

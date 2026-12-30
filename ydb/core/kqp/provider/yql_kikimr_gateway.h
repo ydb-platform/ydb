@@ -1107,6 +1107,8 @@ struct TKikimrTableMetadata : public TThrRefBase {
     // Indexes and ImplTables must be in same order
     TVector<TIndexDescription> Indexes;
     TVector<TIntrusivePtr<TKikimrTableMetadata>> ImplTables;
+    // Names of Invalid indexes, not listed in Indexes
+    TVector<TString> InvalidIndexes;
 
     TVector<TMultiColumnStatisticsDescription> MultiColumnStatistics;
 

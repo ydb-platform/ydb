@@ -142,8 +142,11 @@ void IndexProtoToMetadata(const TIndexProto& indexes, NYql::TKikimrTableMetadata
     for (const NKikimrSchemeOp::TIndexDescription& index : indexes) {
         const auto indexState = index.GetState();
 
-        YQL_ENSURE(indexState != NKikimrSchemeOp::EIndexState::EIndexStateInvalid,
-            "Unexpected index state, probably SchemeShard/SchemeCache bug!");
+        // Recovered without metadata: unusable, can only be dropped
+        if (indexState == NKikimrSchemeOp::EIndexState::EIndexStateInvalid) {
+            tableMeta->InvalidIndexes.push_back(index.GetName());
+            continue;
+        }
 
         // Skip index if the state is NotReady - index just has been created but mark as not
         // ready to use.
@@ -261,6 +264,9 @@ void CheckWritesAreDisabled(const TIndexProto& indexes, NYql::TKikimrTableMetada
     }
 
     if (disableReason) {
+        if (tableMeta->WritesToTableAreDisabled) {
+            disableReason << ", " << tableMeta->DisableWritesReason;
+        }
         tableMeta->WritesToTableAreDisabled = true;
         tableMeta->DisableWritesReason = disableReason;
     }
@@ -405,6 +411,13 @@ TTableMetadataResult GetTableMetadataResult(const NSchemeCache::TSchemeCacheNavi
 
     IndexProtoToMetadata(entry.Indexes, tableMeta);
     MultiColumnStatisticsProtoToMetadata(entry.MultiColumnStatistics, tableMeta);
+
+    // The lost index may have been unique
+    if (!tableMeta->InvalidIndexes.empty()) {
+        tableMeta->WritesToTableAreDisabled = true;
+        tableMeta->DisableWritesReason = TStringBuilder() << "Index " << JoinSeq(", ", tableMeta->InvalidIndexes)
+            << " is invalid, drop it to enable writes";
+    }
 
     // Check if we have unique indexes that are not built
     if (!enableOnlineAddUniqueIndex) {

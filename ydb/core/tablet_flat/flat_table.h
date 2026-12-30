@@ -150,6 +150,8 @@ public:
             TRowVersion snapshot,
             const ITransactionMapPtr& visible = nullptr,
             const ITransactionObserverPtr& observer = nullptr) const;
+    EReady PrechargeRow(TRawVals key, const TRemap& remap, IPages* env, TRowVersion snapshot,
+                        TDeque<TPartIter>& tempIterators, TSelectStats& stats, const ITransactionMapPtr& visible) const;
     EReady Select(TRawVals key, TTagsRef tags, IPages* env, TRowState& row,
                   ui64 flg, TRowVersion snapshot, TDeque<TPartIter>& tempIterators,
                   TSelectStats& stats,
@@ -351,6 +353,11 @@ public:
     void SetTableObserver(TIntrusivePtr<ITableObserver> ptr);
 
 private:
+    template<bool Precharge>
+    EReady SelectImpl(TRawVals key, const TRemap& remap, IPages* env, TRowState& row,
+                      ui64 flg, TRowVersion snapshot, TDeque<TPartIter>& tempIterators, TSelectStats& stats,
+                      const ITransactionMapPtr& visible, const ITransactionObserverPtr& observer) const;
+
     TMemTable& MemTable();
     void AddSafe(TPartView partView);
 

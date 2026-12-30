@@ -372,29 +372,31 @@ void TDataShardUserDb::PrechargeRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
     bool needsMvccRead,
-    NTable::TTagsRef pageFaultTags,
+    const NTable::TRemap* pageFaultRemap,
+    const NTable::ITransactionMapPtr& txMap,
     bool existingRowsOnly)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected PrechargeRow for an unknown table");
 
-    if (pageFaultTags.empty() || needsMvccRead) {
+    if (!pageFaultRemap || needsMvccRead) {
         // A finite version also precharges history for initial scan snapshots.
         const auto version = needsMvccRead ? MvccVersion : TRowVersion::Max();
         Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>(),
             NTable::EDirection::Forward, version);
     }
 
-    if (!pageFaultTags.empty()) {
+    if (pageFaultRemap) {
         // Probe the same visible row without observing conflicts. Precharging all
         // parts would pin obsolete column families even for rows replaced in memory.
-        NTable::TRowState row;
-        const auto txMap = GetReadTxMap(tableId);
-        // UPDATE skips missing rows. Avoid building the image column map for each absent key.
-        if (existingRowsOnly && Db.Select(localTableId, key, {}, row, 0, MvccVersion, txMap) != NTable::EReady::Data) {
-            return;
+        if (existingRowsOnly) {
+            // UPDATE skips missing rows. Avoid mapping image columns to each part before finding the key.
+            NTable::TRowState row;
+            if (Db.Select(localTableId, key, {}, row, 0, MvccVersion, txMap) != NTable::EReady::Data) {
+                return;
+            }
         }
-        Db.Select(localTableId, key, pageFaultTags, row, 0, MvccVersion, txMap);
+        Db.PrechargeRow(localTableId, key, *pageFaultRemap, MvccVersion, txMap);
     }
 }
 

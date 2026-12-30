@@ -418,7 +418,8 @@ public:
                     const auto* collector = userDb.GetChangeCollector(fullTableId);
                     TSmallVec<TRawTypeValue> key;
                     key.reserve(userTable.KeyColumnTypes.size());
-                    NTable::TTagsRef pageFaultTags;
+                    TMaybe<NTable::TRemap> pageFaultRemap;
+                    NTable::ITransactionMapPtr txMap;
                     if (operationIndex == operationIndexToPrecharge && !userDb.GetPageFaultTags().empty() &&
                         (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT ||
                          isUpdate ||
@@ -426,12 +427,13 @@ public:
                          operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) &&
                         txc.TryEnableSpeculativePrecharge())
                     {
-                        pageFaultTags = userDb.GetPageFaultTags();
+                        pageFaultRemap.ConstructInPlace(*txc.DB.GetRowScheme(userTable.LocalTid), userDb.GetPageFaultTags());
+                        txMap = userDb.GetReadTxMap(fullTableId);
                     }
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
                         FillKey(userTable, matrix, rowIdx, key);
                         const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
-                        userDb.PrechargeRow(fullTableId, key, needsMvccRead, pageFaultTags, isUpdate);
+                        userDb.PrechargeRow(fullTableId, key, needsMvccRead, pageFaultRemap.Get(), txMap, isUpdate);
                     }
                 }
             }

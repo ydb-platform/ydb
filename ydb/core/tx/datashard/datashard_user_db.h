@@ -245,7 +245,8 @@ public:
         const TTableId& tableId,
         const TArrayRef<const TRawTypeValue> key,
         bool needsMvccRead,
-        NTable::TTagsRef pageFaultTags,
+        const NTable::TRemap* pageFaultRemap,
+        const NTable::ITransactionMapPtr& txMap,
         bool existingRowsOnly);
 
 private:

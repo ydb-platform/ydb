@@ -218,6 +218,7 @@ namespace NTable {
             return bool(CurrentVersion);
         }
 
+        template<bool Precharge = false>
         void Apply(TRowState& row,
                    NTable::ITransactionMapSimplePtr committedTransactions,
                    NTable::ITransactionObserverSimplePtr transactionObserver) const
@@ -239,7 +240,7 @@ namespace NTable {
                         }
                         if (row.Touch(update->Rop)) {
                             for (auto& up : **update) {
-                                ApplyColumn(row, up);
+                                ApplyColumn<Precharge>(row, up);
                             }
                         }
                         if (isDelta && row.IsFinalized()) {
@@ -441,6 +442,7 @@ namespace NTable {
         }
 
     private:
+        template<bool Precharge = false>
         void ApplyColumn(TRowState& row, const NMem::TColumnUpdate &up) const
         {
             const auto pos = Remap->Has(up.Tag);
@@ -449,14 +451,20 @@ namespace NTable {
             if (!pos || row.IsFinalized(pos)) {
                 /* Out of remap or row slot is already filled */
             } else if (op == ELargeObj::Inline) {
-                row.Set(pos, op, up.Value);
+                if constexpr (Precharge) {
+                    row.SetOp(pos, op);
+                } else {
+                    row.Set(pos, op, up.Value);
+                }
             } else if (op != ELargeObj::Extern) {
                 Y_TABLET_ERROR("Got an unknown ELargeObj reference type");
             } else {
                 const auto ref = up.Value.AsValue<ui64>();
 
                 const auto blob = row.LoadBlobPayloads() ? Env->Locate(MemTable, ref, up.Tag) : IPages::TResult{false, nullptr};
-                if (blob) {
+                if constexpr (Precharge) {
+                    row.SetOp(pos, !blob && blob.Need ? TCellOp(ECellOp::Null, op) : op);
+                } else if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);

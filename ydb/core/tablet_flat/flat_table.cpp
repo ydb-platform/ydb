@@ -1380,6 +1380,21 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
                       const ITransactionMapPtr& visible,
                       const ITransactionObserverPtr& observer) const
 {
+    return SelectImpl<false>(key_, TRemap(*Scheme, tags), env, row, flg, snapshot, tempIterators, stats, visible, observer);
+}
+
+EReady TTable::PrechargeRow(TRawVals key, const TRemap& remap, IPages* env, TRowVersion snapshot,
+                            TDeque<TPartIter>& tempIterators, TSelectStats& stats, const ITransactionMapPtr& visible) const
+{
+    TRowState row;
+    return SelectImpl<true>(key, remap, env, row, 0, snapshot, tempIterators, stats, visible, nullptr);
+}
+
+template<bool Precharge>
+EReady TTable::SelectImpl(TRawVals key_, const TRemap& remap, IPages* env, TRowState& row,
+                          ui64 flg, TRowVersion snapshot, TDeque<TPartIter>& tempIterators, TSelectStats& stats,
+                          const ITransactionMapPtr& visible, const ITransactionObserverPtr& observer) const
+{
     Y_ENSURE(ColdParts.empty(), "Cannot select with cold parts");
     Y_ENSURE(key_.size() == Scheme->Keys->Types.size());
 
@@ -1390,12 +1405,17 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
 
     const TCelled key(key_, *Scheme->Keys, false);
 
-    const TRemap remap(*Scheme, tags);
-
-    row.Reset(remap.CellDefaults());
-
-    for (auto &pin: remap.KeyPins())
-        row.Set(pin.Pos, { ECellOp::Set, ELargeObj::Inline }, key[pin.Key]);
+    if constexpr (Precharge) {
+        row.ResetState(remap.Size());
+        for (auto& pin : remap.KeyPins()) {
+            row.SetOp(pin.Pos, ECellOp::Set);
+        }
+    } else {
+        row.Reset(remap.CellDefaults());
+        for (auto& pin : remap.KeyPins()) {
+            row.Set(pin.Pos, ECellOp::Set, key[pin.Key]);
+        }
+    }
 
     const NBloom::TPrefix prefix(key);
 
@@ -1415,7 +1435,7 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
             if (snapshotFound || it.SkipToRowVersion(snapshot, stats, committed, observer, DecidedTransactions)) {
                 // N.B. stop looking for snapshot after the first hit
                 snapshotFound = true;
-                it.Apply(row, committed, observer);
+                it.Apply<Precharge>(row, committed, observer);
             }
         }
     };
@@ -1450,7 +1470,7 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
                         part->MightHaveKeyPrefix(prefix))
                     {
                         ++stats.Sieved;
-                        TPartIter& it = tempIterators.emplace_back(part, tags, Scheme->Keys, env);
+                        TPartIter& it = tempIterators.emplace_back(part, remap.Tags, Scheme->Keys, env);
                         it.SetBounds(pos->Slice);
                         auto res = it.Seek(key, ESeek::Exact);
                         if (res == EReady::Data) {
@@ -1467,7 +1487,7 @@ EReady TTable::Select(TRawVals key_, TTagsRef tags, IPages* env, TRowState& row,
                         }
                         if (ready = ready && bool(res)) {
                             if (res == EReady::Data) {
-                                it.Apply(row, committed, observer);
+                                it.Apply<Precharge>(row, committed, observer);
                                 if (row.IsFinalized()) {
                                     break;
                                 }

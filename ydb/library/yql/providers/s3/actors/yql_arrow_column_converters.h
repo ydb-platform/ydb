@@ -36,9 +36,9 @@ struct TMissingColumns {
 };
 
 void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::shared_ptr<arrow::Schema> dataSchema,
-    std::vector<int>& columnIndices, std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns,
-    std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes, const NDB::FormatSettings& settings,
-    const parquet::SchemaDescriptor* parquetSchema, EParquetUuidByteOrder uuidByteOrder);
+    const parquet::SchemaDescriptor* parquetSchema, std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes,
+    const NDB::FormatSettings& settings, EParquetUuidByteOrder uuidByteOrder, std::vector<int>& columnIndices,
+    std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns);
 
 std::shared_ptr<arrow::RecordBatch> ConvertArrowColumns(
     std::shared_ptr<arrow::RecordBatch> batch, std::vector<TColumnConverter>& columnConverters, const TMissingColumns& missingColumns = {});

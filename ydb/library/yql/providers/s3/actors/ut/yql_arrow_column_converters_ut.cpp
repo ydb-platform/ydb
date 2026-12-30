@@ -41,7 +41,7 @@ struct TTestFixture {
     void Build(const std::shared_ptr<arrow::Schema>& outputSchema, const std::shared_ptr<arrow::Schema>& dataSchema,
         const parquet::SchemaDescriptor* parquetSchema = nullptr, EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::Rfc4122) {
         BuildColumnConverters(
-            outputSchema, dataSchema, ColumnIndices, ColumnConverters, MissingColumns, RowTypes, Settings, parquetSchema, uuidByteOrder);
+            outputSchema, dataSchema, parquetSchema, RowTypes, Settings, uuidByteOrder, ColumnIndices, ColumnConverters, MissingColumns);
     }
 
     std::shared_ptr<arrow::RecordBatch> Convert(const std::shared_ptr<arrow::RecordBatch>& batch) {

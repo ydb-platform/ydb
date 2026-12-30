@@ -921,9 +921,9 @@ TColumnConverter BuildOutputColumnConverter(const std::string& columnName, NKiki
 }
 
 void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::shared_ptr<arrow::Schema> dataSchema,
-    std::vector<int>& columnIndices, std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns,
-    std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes, const NDB::FormatSettings& settings,
-    const parquet::SchemaDescriptor* parquetSchema, EParquetUuidByteOrder uuidByteOrder) {
+    const parquet::SchemaDescriptor* parquetSchema, std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes,
+    const NDB::FormatSettings& settings, EParquetUuidByteOrder uuidByteOrder, std::vector<int>& columnIndices,
+    std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns) {
     for (int i = 0; i < dataSchema->num_fields(); ++i) {
         switch (dataSchema->field(i)->type()->id()) {
             case arrow::Type::LIST:

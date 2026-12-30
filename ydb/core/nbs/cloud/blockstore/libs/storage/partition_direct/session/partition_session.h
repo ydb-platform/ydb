@@ -46,6 +46,11 @@ public:
     // Identifies the partition incarnation, unchanged by session operations.
     TString GetRegistrationId() const;
 
+    // ClientId of the mounted writer session.
+    // Empty: not mounted, unmounted, or stopped.
+    // Threads: any thread; reads the published session version.
+    TString GetClientId() const;
+
     // Creates or reuses a writer session; failures leave it unchanged.
     // A greater mountSeqNumber replaces the active session.
     TResultOrError<TString> Mount(const TString& clientId, ui64 mountSeqNumber);

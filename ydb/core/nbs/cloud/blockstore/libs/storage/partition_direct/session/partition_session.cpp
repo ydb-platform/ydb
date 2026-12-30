@@ -34,6 +34,11 @@ TString TPartitionSession::GetRegistrationId() const
     return State.AtomicLoad()->GetRegistrationId();
 }
 
+TString TPartitionSession::GetClientId() const
+{
+    return State.AtomicLoad()->GetClientId();
+}
+
 TResultOrError<TString> TPartitionSession::Mount(
     const TString& clientId,
     ui64 mountSeqNumber)

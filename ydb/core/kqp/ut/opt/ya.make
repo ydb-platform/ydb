@@ -16,6 +16,7 @@ SRCS(
     kqp_named_expressions_ut.cpp
     kqp_ne_ut.cpp
     kqp_not_null_ut.cpp
+    kqp_pg_calls_ut.cpp
     kqp_ranges_ut.cpp
     kqp_returning_ut.cpp
     kqp_sort_ut.cpp

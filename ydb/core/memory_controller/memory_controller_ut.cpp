@@ -622,6 +622,29 @@ Y_UNIT_TEST(SharedCache) {
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 32_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), 32_MB);
 
+    const auto sharedCacheConsumption = [&] {
+        return server->SharedPageCacheCounters->UsedBytes->Val();
+    };
+    UNIT_ASSERT_GT(server->SharedPageCacheCounters->MetadataBytes->Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
+
+    server->ProcessMemoryInfo->AllocatedMemory = 60_MB; // idle reservations share the Hard reduction
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    server->PrintCounters();
+    UNIT_ASSERT_GT(server->SharedPageCacheCounters->MemLimitBytes->Val(), 0);
+    UNIT_ASSERT_LT(server->SharedPageCacheCounters->MemLimitBytes->Val(), i64(32_MB));
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->MemLimitBytes->Val());
+    UNIT_ASSERT_GT(server->SharedPageCacheCounters->ActiveBytes->Val(), 0);
+
+    server->ProcessMemoryInfo->AllocatedMemory = 1000_MB;
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveBytes->Val(), 0);
+    UNIT_ASSERT_GT(server->SharedPageCacheCounters->PassiveBytes->Val(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
+        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
+
     server->ProcessMemoryInfo->AllocatedMemory = 70_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
     server->PrintCounters();
@@ -658,28 +681,6 @@ Y_UNIT_TEST(SharedCache) {
     checkCacheBudget();
     UNIT_ASSERT_VALUES_EQUAL(
         server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Reservation")->Val(), 0);
-    const auto sharedCacheConsumption = [&] {
-        return server->SharedPageCacheCounters->UsedBytes->Val();
-    };
-    UNIT_ASSERT_GT(server->SharedPageCacheCounters->MetadataBytes->Val(), 0);
-    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
-        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
-
-    server->ProcessMemoryInfo->AllocatedMemory = 60_MB; // idle reservations share the Hard reduction
-    runtime.SimulateSleep(TDuration::Seconds(2));
-    server->PrintCounters();
-    UNIT_ASSERT_GT(server->SharedPageCacheCounters->MemLimitBytes->Val(), 0);
-    UNIT_ASSERT_LT(server->SharedPageCacheCounters->MemLimitBytes->Val(), i64(32_MB));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveLimitBytes->Val(), server->SharedPageCacheCounters->MemLimitBytes->Val());
-    UNIT_ASSERT_GT(server->SharedPageCacheCounters->ActiveBytes->Val(), 0);
-
-    server->ProcessMemoryInfo->AllocatedMemory = 1000_MB;
-    runtime.SimulateSleep(TDuration::Seconds(2));
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->MemLimitBytes->Val(), 0);
-    UNIT_ASSERT_VALUES_EQUAL(server->SharedPageCacheCounters->ActiveBytes->Val(), 0);
-    UNIT_ASSERT_GT(server->SharedPageCacheCounters->PassiveBytes->Val(), 0);
-    UNIT_ASSERT_VALUES_EQUAL(sharedCacheConsumption(),
-        server->MemoryControllerCounters->GetCounter("Consumer/SharedCache/Consumption")->Val());
 }
 
 Y_UNIT_TEST(SharedCache_ConfigLimit) {
@@ -1131,9 +1132,9 @@ Y_UNIT_TEST(MemTableCompactionContinuesWhileItsIncreaseWaits) {
         }
     });
     // The 9 MiB memtable exceeds its retained grant. Its 10 MiB minimum still needs
-    // new capacity while the cache holds 105 MiB and fixed grants remain reserved.
+    // new capacity while the cache holds 104 MiB and fixed grants remain reserved.
     fixture.Provider->ProcessMemoryInfo.CGroupLimit = 120_MB;
-    cacheConsumer->SetConsumption(105_MB);
+    cacheConsumer->SetConsumption(104_MB);
     memTable->SetConsumption(9_MB);
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), previousLimit);

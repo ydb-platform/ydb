@@ -22,10 +22,14 @@ void TPredicateFilter::ReportTracing(NCommon::IDataSource& source, const TFetchi
 }
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    const auto& filter = *filterConclusion;
     const ui32 filteredRows = filter.GetFilteredCount().value_or(source.GetRecordsCount());
     source.MutableStageData().AddFilter(filter);
     source.GetContext()->GetCommonContext()->GetCounters().OnPredicateFilterInvocation();

@@ -15,11 +15,14 @@
 namespace NKikimr::NOlap::NReader::NPlain {
 
 TConclusion<TExecutionResult> TPredicateFilter::DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& /*step*/) const {
-    auto filter = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
+    auto filterConclusion = source.GetContext()->GetReadMetadata()->GetPKRangesFilter().BuildFilter(
         source.GetStageData().GetTable().ToGeneralContainer(source.GetContext()->GetCommonContext()->GetResolver(),
             source.GetContext()->GetReadMetadata()->GetPKRangesFilter().GetColumnIds(
                 source.GetContext()->GetReadMetadata()->GetResultSchema()->GetIndexInfo()), true));
-    source.MutableStageData().AddFilter(filter);
+    if (filterConclusion.IsFail()) {
+        return filterConclusion.GetError();
+    }
+    source.MutableStageData().AddFilter(*filterConclusion);
     return TExecutionResult::Done();
 }
 

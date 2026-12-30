@@ -47,7 +47,7 @@ void TEvReadStart::ForEachInterval(const TAction& action) const {
     if (Filter->HasPoints()) {
         // A full key [key, key] range gives From and To with the include state of Equal, built here without the predicate objects
         const auto& points = Filter->GetPointsVerified();
-        YDB_LOG_VERIFY(points->num_columns() == Schema->num_fields());
+        AFL_VERIFY(points->num_columns() == Schema->num_fields());
         const auto pointSchema = std::make_shared<arrow::Schema>(Schema->fields());
         for (i64 i = 0; i < points->num_rows(); ++i) {
             const auto point = TIntervalPoint::Equal(NArrow::TSimpleRow(NArrow::TSimpleRowViewV0::BuildString(points, i), pointSchema));

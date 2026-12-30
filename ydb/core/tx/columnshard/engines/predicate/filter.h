@@ -128,7 +128,7 @@ public:
 
     // Full primary keys, sorted and unique, when HasPoints(); each of them is a [key, key] range.
     const std::shared_ptr<arrow::RecordBatch>& GetPointsVerified() const {
-        YDB_LOG_VERIFY(Points);
+        AFL_VERIFY(Points);
         return Data;
     }
 
@@ -148,7 +148,7 @@ public:
         const NArrow::NMerger::TSortableBatchPosition& start, const NArrow::NMerger::TSortableBatchPosition& end) const;
     bool CheckPoint(const NArrow::NMerger::TSortableBatchPosition& point) const;
 
-    NArrow::TColumnFilter BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
+    [[nodiscard]] TConclusion<NArrow::TColumnFilter> BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
 
     std::set<std::string> GetColumnNames() const {
         std::set<std::string> result;

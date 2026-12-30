@@ -11,9 +11,6 @@
 
 namespace NKikimr::NOlap {
 
-<<<<<<< HEAD
-NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
-=======
 namespace {
 
 // First index in [from, to) where isBefore is false; isBefore must hold on a prefix of the range. Takes O(log(distance from `from`)) probes,
@@ -61,14 +58,14 @@ size_t TPKRangesFilter::GetMemorySize() const {
 }
 
 ui64 TPKRangesFilter::LowerBoundPoint(const NArrow::NMerger::TSortableBatchPosition& key, const ui64 from) const {
-    YDB_LOG_VERIFY(Points);
+    AFL_VERIFY(Points);
     return GallopPartitionPoint(from, GetPointsCount(), [&](const ui64 pointIdx) {
         return Points->ComparePartial(pointIdx, *key.GetSorting(), key.GetPosition()) == std::partial_ordering::less;
     });
 }
 
 TPKRangeFilter TPKRangesFilter::BuildPointRange(const ui64 pointIdx) const {
-    YDB_LOG_VERIFY(pointIdx < GetPointsCount());
+    AFL_VERIFY(pointIdx < GetPointsCount());
     NArrow::NMerger::TSortableBatchPosition row(Data, pointIdx, false);
     auto from = TPredicateContainer::BuildPredicateFrom(TPredicate(NKernels::EOperation::GreaterEqual, row)).DetachResult();
     auto to = TPredicateContainer::BuildPredicateTo(TPredicate(NKernels::EOperation::LessEqual, row)).DetachResult();
@@ -100,7 +97,7 @@ TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildPointsFilter(const std:
     }
     NArrow::NMerger::TSortableScanData rows(0, data, Data->schema()->field_names());
     const auto compare = [&](const ui64 pointIdx, const ui64 rowIdx) {
-        YDB_LOG_VERIFY(rows.InitPosition(rowIdx));
+        AFL_VERIFY(rows.InitPosition(rowIdx));
         return Points->Compare(pointIdx, rows, rowIdx);
     };
     const ui64 pointsCount = GetPointsCount();
@@ -134,7 +131,6 @@ TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildPointsFilter(const std:
 }
 
 TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
->>>>>>> bb8307be7f1 (Fix upsert OOMs (#64952))
     if (IsEmpty()) {
         return NArrow::TColumnFilter::BuildAllowFilter();
     }
@@ -361,9 +357,7 @@ std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecor
     result->SortedRanges.clear();
     result->Points = std::make_shared<NArrow::NMerger::TSortableScanData>(0, batch);
     for (ui64 i = 1; i < result->GetPointsCount(); ++i) {
-        YDB_LOG_VERIFY(result->Points->Compare(i - 1, *result->Points, i) == std::partial_ordering::less,
-            {"event", "points_not_sorted"},
-            {"position", i});
+        AFL_VERIFY(result->Points->Compare(i - 1, *result->Points, i) == std::partial_ordering::less)("event", "points_not_sorted")("position", i);
     }
     result->MemoryGuard.Reset(result->GetMemorySize());
     return result;

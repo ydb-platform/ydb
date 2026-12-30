@@ -1,19 +1,24 @@
-#include "replication_utils.h"
 #include "query_utils.h"
+#include "replication_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
-
-#include <yql/essentials/public/issue/yql_issue.h>
-#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
+#include <yql/essentials/sql/v1/proto_parser/token.h>
 
 #include <format>
 #include <optional>
 
 namespace NYdb::NDump {
+
+using namespace NSQLv1Generated;
+using namespace NSQLTranslationV1;
 
 namespace {
 
@@ -128,6 +133,90 @@ void CleanQuery(TString& query, const TString& patternToRemove) {
     }
 }
 
+bool RewriteReplicationOrTransfer(
+    TString& query, TStringBuf restoreRoot, TStringBuf dbPath, TRule_sql_stmt_core::AltCase expected, NYql::TIssues& issues) {
+    // Archive metadata preceding a transfer lambda would otherwise become part of its stored SQL.
+    const auto sql = StripBackupHeaders(query);
+    TRule_sql_query ast;
+    TQueryTokens parsed;
+    if (!parsed.Parse(sql, ast, issues)) {
+        return false;
+    }
+
+    const auto createStatement = [expected](const TRule_sql_stmt& stmt) {
+        const auto& core = stmt.GetRule_sql_stmt_core2();
+        return !stmt.HasBlock1() && core.GetAltCase() == expected ? &core : nullptr;
+    };
+    const auto& list = ast.GetAlt_sql_query1().GetRule_sql_stmt_list1().GetBlock2();
+    const auto* stmt = createStatement(list.GetRule_sql_stmt1());
+    for (const auto& next : list.GetBlock2()) {
+        if (stmt) {
+            break;
+        }
+
+        stmt = createStatement(next.GetRule_sql_stmt2());
+    }
+
+    if (!stmt) {
+        issues.AddIssue("Expected a CREATE statement for the object being restored");
+        return false;
+    }
+
+    const TString databasePrefix = GetDatabase(query) + '/';
+    const auto backupRoot = GetBackupRoot(query);
+    const auto nameToken = [&](const TRule_object_ref& ref) -> TString& {
+        return parsed.Tokens.at(ref.GetRule_id_or_at2().GetRule_an_id_or_type2().GetStartTokenIndex()).Content;
+    };
+
+    // Keep relocating both source and destination for compatibility. A remote source can have the same database path.
+    bool valid = true;
+    const auto rewritePath = [&](const TRule_object_ref& ref) {
+        auto& token = nameToken(ref);
+
+        if (!token.StartsWith('`')) {
+            return;
+        }
+
+        const auto path = NKikimr::UnquoteYqlIdentifier(token);
+        if (!path) {
+            issues.AddIssue(TStringBuilder() << "Invalid quoted identifier: " << token);
+            valid = false;
+        } else if (path->StartsWith('/') && path->StartsWith(databasePrefix)) {
+            const auto relocated = RewriteAbsolutePath(*path, backupRoot, restoreRoot);
+            if (relocated != *path) {
+                token = NKikimr::QuoteYqlIdentifier(relocated);
+            }
+        }
+    };
+
+    if (stmt->HasAlt_sql_stmt_core33()) {
+        const auto& create = stmt->GetAlt_sql_stmt_core33().GetRule_create_replication_stmt1();
+        nameToken(create.GetRule_object_ref4()) = NKikimr::QuoteYqlIdentifier(dbPath);
+
+        const auto rewriteTarget = [&](const TRule_replication_target& target) {
+            rewritePath(target.GetRule_object_ref1());
+            rewritePath(target.GetRule_object_ref3());
+        };
+        rewriteTarget(create.GetRule_replication_target6());
+
+        for (const auto& next : create.GetBlock7()) {
+            rewriteTarget(next.GetRule_replication_target2());
+        }
+    } else {
+        const auto& create = stmt->GetAlt_sql_stmt_core58().GetRule_create_transfer_stmt1();
+        nameToken(create.GetRule_object_ref3()) = NKikimr::QuoteYqlIdentifier(dbPath);
+        rewritePath(create.GetRule_object_ref5());
+        rewritePath(create.GetRule_object_ref7());
+    }
+
+    if (!valid) {
+        return false;
+    }
+
+    query = QueryText(parsed.Tokens, GetTokenIndexRange(ast), { .IsSurroundingTriviaIncluded = true });
+    return true;
+}
+
 } // anonymous namespace
 
 TString BuildCreateReplicationQuery(
@@ -222,10 +311,7 @@ bool RewriteCreateAsyncReplicationQueryNoSecrets(
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateQuery(query, "CREATE ASYNC REPLICATION `{}`", dbPath, issues);
+    return RewriteReplicationOrTransfer(query, dbRestoreRoot, dbPath, TRule_sql_stmt_core::kAltSqlStmtCore33, issues);
 }
 
 bool RewriteCreateTransferQueryNoSecrets(
@@ -234,10 +320,7 @@ bool RewriteCreateTransferQueryNoSecrets(
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateQuery(query, "CREATE TRANSFER `{}`", dbPath, issues);
+    return RewriteReplicationOrTransfer(query, dbRestoreRoot, dbPath, TRule_sql_stmt_core::kAltSqlStmtCore58, issues);
 }
 
 bool RewriteCreateAsyncReplicationQuery(

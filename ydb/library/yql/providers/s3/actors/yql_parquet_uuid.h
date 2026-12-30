@@ -1,13 +1,12 @@
 #pragma once
 
+#include <ydb/library/yql/providers/s3/proto/source.pb.h>
+
 #include <utility>
 
 namespace NYql::NDq {
 
-enum class EParquetUuidByteOrder {
-    Rfc4122,
-    LegacyYql,
-};
+using NS3::EParquetUuidByteOrder;
 
 // Parquet UUIDs use RFC 4122 byte order. YQL stores the first three fields in little-endian order.
 inline void ParquetUuidToYql(char* bytes) {

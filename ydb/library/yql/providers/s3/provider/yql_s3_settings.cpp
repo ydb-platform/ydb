@@ -34,7 +34,17 @@ TS3Configuration::TS3Configuration(bool strictConfigValidation)
     REGISTER_SETTING(*this, AsyncDecoding);
     REGISTER_SETTING(*this, UsePredicatePushdown);
     REGISTER_SETTING(*this, UseUuidPredicatePushdown);
-    REGISTER_SETTING(*this, UseLegacyParquetUuidByteOrder);
+    REGISTER_SETTING(*this, ParquetUuidByteOrder)
+        .Parser([](const TString& value) {
+            NS3::EParquetUuidByteOrder order;
+            if (!NS3::EParquetUuidByteOrder_Parse(value, &order)) {
+                ythrow yexception() << "Expected YQL or Rfc4122, got " << value.Quote();
+            }
+            return order;
+        })
+        .Serializer([](NS3::EParquetUuidByteOrder order) {
+            return TString(NS3::EParquetUuidByteOrder_Name(order));
+        });
     REGISTER_SETTING(*this, AsyncDecompressing);
     REGISTER_SETTING(*this, OutputKeyFlushTimeout);
 }

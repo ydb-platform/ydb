@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/library/yql/providers/s3/actors_factory/yql_s3_actors_factory.h>
+#include <ydb/library/yql/providers/s3/proto/source.pb.h>
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/providers/common/config/yql_dispatch.h>
@@ -93,7 +94,7 @@ public:
     TS3ConfSettingDefault<bool, false> AsyncDecoding;   // Parse and decode input data at separate mailbox/thread of TaskRunner
     TS3ConfSettingDefault<bool, false> UsePredicatePushdown;
     TS3ConfSettingDefault<bool, false> UseUuidPredicatePushdown;
-    TS3ConfSettingDefault<bool, false> UseLegacyParquetUuidByteOrder;   // Read annotated UUIDs as raw YQL bytes
+    TS3ConfSettingDefault<NS3::EParquetUuidByteOrder, NS3::YQL> ParquetUuidByteOrder;
     TS3ConfSettingDefault<bool, false> AsyncDecompressing;   // Decompression and parsing input data in different mailbox/thread
     TS3ConfSettingOptional<TDuration> OutputKeyFlushTimeout;
 };

@@ -133,10 +133,10 @@ class TestS3ParquetPushdown:
         conn = client.create_external_data_source(unique_prefix + "conn", "fbucket").name
         return f"`{conn}`.`/{filename}`", parquet
 
-    @pytest.mark.parametrize("legacy", [None, False, True], ids=["default", "standard", "legacy"])
-    def test_s3_parquet_uuid_read_without_pushdown(self, client, parquet_uuid_source, legacy):
+    @pytest.mark.parametrize("byte_order", [None, "YQL", "Rfc4122"], ids=["default", "yql", "rfc4122"])
+    def test_s3_parquet_uuid_read_without_pushdown(self, client, parquet_uuid_source, byte_order):
         source, parquet = parquet_uuid_source
-        pragma = "" if legacy is None else f'PRAGMA s3.UseLegacyParquetUuidByteOrder = "{str(legacy).lower()}";'
+        pragma = "" if byte_order is None else f'PRAGMA s3.ParquetUuidByteOrder = "{byte_order}";'
         sql = f'''
             {pragma}
             PRAGMA s3.UsePredicatePushdown = "false";
@@ -149,30 +149,43 @@ class TestS3ParquetPushdown:
         expected = []
         for attempt, value in zip(data["attempt"], data["event_id"]):
             if value is not None:
-                value = str(UUID(bytes_le=value) if legacy else UUID(bytes=value))
+                value = str(UUID(bytes=value) if byte_order == "Rfc4122" else UUID(bytes_le=value))
             expected.append((attempt, value))
         rows = client.execute(sql).result_set().rows
         assert sorted((row[0], row[1]) for row in rows) == sorted(expected)
 
+    def test_s3_parquet_uuid_invalid_byte_order(self, client, parquet_uuid_source):
+        source, _ = parquet_uuid_source
+        sql = f'''
+            PRAGMA s3.ParquetUuidByteOrder = "true";
+            SELECT event_id
+            FROM {source}
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid));
+            '''
+        query = client.execute(sql).check(False)
+        assert "Expected YQL or Rfc4122" in query.error, query.error
+
     @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
     @pytest.mark.parametrize(
-        "legacy, operator, expected_attempts, ingress_rows",
+        "byte_order, operator, expected_attempts, ingress_rows",
         [
-            pytest.param(False, "=", [7, 8], 4, id="standard-eq"),
-            pytest.param(True, "=", [5, 6], 4, id="legacy-eq"),
-            pytest.param(False, "!=", [3, 4, 5, 6, 9, 10, 11, 12, 13, 14], 12, id="standard-ne"),
-            pytest.param(True, "!=", [3, 4, 7, 8, 9, 10, 11, 12, 13, 14], 12, id="legacy-ne"),
+            pytest.param(None, "=", [5, 6], 4, id="default-eq"),
+            pytest.param("YQL", "=", [5, 6], 4, id="yql-eq"),
+            pytest.param("Rfc4122", "=", [7, 8], 4, id="rfc4122-eq"),
+            pytest.param("YQL", "!=", [3, 4, 7, 8, 9, 10, 11, 12, 13, 14], 12, id="yql-ne"),
+            pytest.param("Rfc4122", "!=", [3, 4, 5, 6, 9, 10, 11, 12, 13, 14], 12, id="rfc4122-ne"),
         ],
     )
     def test_s3_parquet_uuid_comparison(
-        self, client, parquet_uuid_source, enabled, legacy, operator, expected_attempts, ingress_rows
+        self, client, parquet_uuid_source, enabled, byte_order, operator, expected_attempts, ingress_rows
     ):
         # Attempts 5 and 6 contain 33221100-5544-7746-8899-aabbccddeeff, the
         # byte-swapped counterpart of the literal in attempts 7 and 8.
         # Checking just the row count would miss a swap. Attempts 1 and 2 are NULL.
         source, _ = parquet_uuid_source
+        pragma = "" if byte_order is None else f'PRAGMA s3.ParquetUuidByteOrder = "{byte_order}";'
         sql = f'''
-            PRAGMA s3.UseLegacyParquetUuidByteOrder = "{str(legacy).lower()}";
+            {pragma}
             PRAGMA s3.UsePredicatePushdown = "false";
             PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
             SELECT attempt

@@ -9,9 +9,9 @@
 namespace NYql::NDq {
 
 TVector<ui64> MatchedRowGroups(std::shared_ptr<parquet::FileMetaData> fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate,
-    EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::Rfc4122);
+    EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::YQL);
 
 TVector<ui64> MatchedRowGroups(const std::unique_ptr<parquet::FileMetaData>& fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate,
-    EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::Rfc4122);
+    EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::YQL);
 
 }   // namespace NYql::NDq

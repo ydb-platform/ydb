@@ -450,7 +450,7 @@ public:
                 srcDesc.SetFormat(parseSettings.Format().StringValue().c_str());
                 srcDesc.SetParallelRowGroupCount(State_->Configuration->ArrowParallelRowGroupCount.GetOrDefault());
                 srcDesc.SetRowGroupReordering(State_->Configuration->ArrowRowGroupReordering.GetOrDefault());
-                srcDesc.SetUseLegacyParquetUuidByteOrder(State_->Configuration->UseLegacyParquetUuidByteOrder.GetOrDefault());
+                srcDesc.SetParquetUuidByteOrder(State_->Configuration->ParquetUuidByteOrder.GetOrDefault());
                 srcDesc.SetParallelDownloadCount(State_->Configuration->ParallelDownloadCount.GetOrDefault());
 
                 const TStructExprType* fullRowType =

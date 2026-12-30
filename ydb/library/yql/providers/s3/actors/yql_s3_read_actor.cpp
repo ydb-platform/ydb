@@ -177,7 +177,7 @@ struct TReadSpec {
     bool Arrow = false;
     ui64 ParallelRowGroupCount = 0;
     bool RowGroupReordering = true;
-    EParquetUuidByteOrder UuidByteOrder = EParquetUuidByteOrder::Rfc4122;
+    EParquetUuidByteOrder UuidByteOrder = EParquetUuidByteOrder::YQL;
     ui64 ParallelDownloadCount = 0;
     std::unordered_map<TStringBuf, TType*, THash<TStringBuf>> RowSpec;
     NDB::ColumnsWithTypeAndName CHColumns;
@@ -2597,9 +2597,7 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateS3ReadActor(cons
         readSpec->Arrow = params.GetFormat() == "parquet";
         readSpec->ParallelRowGroupCount = params.GetParallelRowGroupCount();
         readSpec->RowGroupReordering = params.GetRowGroupReordering();
-        if (params.GetUseLegacyParquetUuidByteOrder()) {
-            readSpec->UuidByteOrder = EParquetUuidByteOrder::LegacyYql;
-        }
+        readSpec->UuidByteOrder = params.GetParquetUuidByteOrder();
         readSpec->ParallelDownloadCount = params.GetParallelDownloadCount();
         readSpec->Predicate = params.GetPredicate();
 

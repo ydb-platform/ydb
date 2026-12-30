@@ -39,7 +39,7 @@ struct TTestFixture {
     }
 
     void Build(const std::shared_ptr<arrow::Schema>& outputSchema, const std::shared_ptr<arrow::Schema>& dataSchema,
-        const parquet::SchemaDescriptor* parquetSchema = nullptr, EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::Rfc4122) {
+        const parquet::SchemaDescriptor* parquetSchema = nullptr, EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::YQL) {
         BuildColumnConverters(
             outputSchema, dataSchema, parquetSchema, RowTypes, Settings, uuidByteOrder, ColumnIndices, ColumnConverters, MissingColumns);
     }
@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         UNIT_ASSERT(builder.AppendNull().ok());
         std::shared_ptr<arrow::Array> input;
         UNIT_ASSERT(builder.Finish(&input).ok());
-        for (auto order : { EParquetUuidByteOrder::Rfc4122, EParquetUuidByteOrder::LegacyYql }) {
+        for (auto order : { EParquetUuidByteOrder::Rfc4122, EParquetUuidByteOrder::YQL }) {
             TTestFixture f;
             f.AddOptionalColumn("plain", NUdf::TDataType<NUdf::TUuid>::Id);
             f.AddOptionalColumn("id", NUdf::TDataType<NUdf::TUuid>::Id);
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         f.AddOptionalColumn("id", NUdf::TDataType<NUdf::TUuid>::Id);
         const auto idField = arrow::field("id", arrow::fixed_size_binary(16));
         const auto dataSchema = arrow::schema({ arrow::field("labels", arrow::map(arrow::int32(), arrow::int32())), idField });
-        f.Build(arrow::schema({ idField }), dataSchema, &parquetSchema);
+        f.Build(arrow::schema({ idField }), dataSchema, &parquetSchema, EParquetUuidByteOrder::Rfc4122);
         UNIT_ASSERT_VALUES_EQUAL(f.ColumnIndices.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(f.ColumnIndices[0], 2);
         UNIT_ASSERT(f.ColumnConverters[0]);

@@ -125,9 +125,9 @@ protected:
             YDB_LOG_INFO("Listening",
                 {"schema", schema},
                 {"bindAddress", bindAddress->ToString()});
-            Send(NActors::MakePollerActorId(), new NActors::TEvPollerRegister(Socket, SelfId(), SelfId()));
+            Send(NActors::MakePollerActorId(), NActors::NewEvent<NActors::TEvPollerRegister>(Socket, SelfId(), SelfId()));
             TBase::Become(&TAcceptorActor::StateListening);
-            Send(event->Sender, new TEvHttpProxy::TEvConfirmListen(bindAddress, Endpoint), 0, event->Cookie);
+            Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvConfirmListen>(bindAddress, Endpoint), 0, event->Cookie);
             return;
         }
         YDB_LOG_WARN("Failed to init - retrying...");
@@ -140,7 +140,7 @@ protected:
     }
 
     void PassAway() override {
-        Send(Owner, new TEvHttpProxy::TEvHttpAcceptorClosed(SelfId()));
+        Send(Owner, NActors::NewEvent<TEvHttpProxy::TEvHttpAcceptorClosed>(SelfId()));
         for (const NActors::TActorId& connection : Connections) {
             Send(connection, new NActors::TEvents::TEvPoisonPill());
         }
@@ -185,7 +185,7 @@ protected:
                 RecycledRequests.pop_front();
             }
             NActors::TActorId connectionId = Register(connectionSocket);
-            Send(NActors::MakePollerActorId(), new NActors::TEvPollerRegister(socket, connectionId, connectionId));
+            Send(NActors::MakePollerActorId(), NActors::NewEvent<NActors::TEvPollerRegister>(socket, connectionId, connectionId));
             Connections.emplace(connectionId);
         }
     }

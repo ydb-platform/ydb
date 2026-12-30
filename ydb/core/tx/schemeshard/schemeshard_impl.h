@@ -254,6 +254,7 @@ public:
     TControlWrapper FillAllocatePQ;
     TControlWrapper TolerateOrphanedPaths;
     bool HasOrphanPlaceholders = false; // in-memory, set by TTxInit
+    bool IsUnderOrphanPlaceholder(TPathElement::TPtr path) const;
 
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;
@@ -360,19 +361,6 @@ public:
     THashMap<TTxId, TOperation::TPtr> Operations;
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
-    // One entry per database domain path; a SchemeShard may serve multiple databases.
-    THashMap<TPathId, NKikimrScheme::TDatabaseFreezeState> DatabaseFreezeStates;
-    THashMap<TPathId, TActorId> DatabaseFreezeWorkers;
-    // Pending progress is rebuilt by the worker after a restart, unlike the
-    // durable result in DatabaseFreezeStates.
-    THashMap<TPathId, TString> DatabaseFreezeProgress;
-    bool IsDatabaseFreezeBlocking(const NKikimrSchemeOp::TModifyScheme& transaction);
-    bool IsDatabaseFreezeBlocking(const TPathId& pathId) const;
-    bool HasDatabaseFreezeSchemaWork(const TPathId& domainId) const;
-    void Handle(TEvSchemeShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    void Handle(TEvSchemeShard::TEvDatabaseFreezeResult::TPtr& ev, const TActorContext& ctx);
-    struct TTxDatabaseFreeze;
-    struct TTxDatabaseFreezeDone;
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.
@@ -501,6 +489,10 @@ public:
     ui32 MaxRestoreBuildIndexShardsInFlight = 0;
     ui32 MaxBuildIndexShardsInFlight = 0;
     ui32 MaxStoredIndexBuilds = 0;
+    ui32 BuildIndexMaxBatchRows = 0;
+    ui64 BuildIndexMaxBatchBytes = 0;
+    ui32 BuildColumnsMaxBatchRows = 0;
+    ui64 BuildColumnsMaxBatchBytes = 0;
 
     TDuration StatsMaxExecuteTime;
     TDuration StatsBatchTimeout;
@@ -522,6 +514,7 @@ public:
     bool LocalIndexMigrationStarted = false;
     TActorId LocalIndexMigratorId;
     TActorId IndexShadowDataRepairerId;
+    TActorId OrphanedIndexesDropperId;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;
@@ -659,6 +652,7 @@ public:
     void ConfigureStatsOperations(
         const NKikimrConfig::TSchemeShardConfig& config,
         const TActorContext &ctx);
+
 
     void ConfigureCompactionQueues(
         const NKikimrConfig::TCompactionConfig& config,
@@ -1170,6 +1164,7 @@ public:
         TVector<TPathId> CdcStreamScans;
         TVector<TPathId> TablesToClean;
         TVector<TPathId> TablesWithShadowData;
+        TVector<TPathId> TablesWithOrphanedIndexes;
         TDeque<TPathId> BlockStoreVolumesToClean;
         TVector<TPathId> RestoreTablesToUnmark;
         TVector<ui64> IncrementalBackupIds;
@@ -1182,8 +1177,13 @@ public:
     void CollectSysViewUpdates(const TActorContext& ctx);
 
     void CollectLocalIndexMigrations(const TActorContext& ctx);
+    // Invalid index without impl tables: a prefix Bloom index whose prefix cannot be identified
+    bool IsUnresolvedLocalIndex(const TPathId& pathId) const;
 
     void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
+
+    void StartOrphanedIndexesDrop(const TActorContext& ctx, TVector<TPathId>&& tables);
+    void CleanDroppedTable(const TPathId& tableId, const TActorContext& ctx);
 
     void ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts);
 
@@ -2001,6 +2001,9 @@ public:
     void AddIndexBuild(const std::shared_ptr<TIndexBuildInfo>& indexInfo);
 
     void PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
+
+    NKikimrIndexBuilder::TIndexBuildScanSettings ResolveIndexBuildScanSettings(
+        const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const;
     void PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, const TIndexBuildInfo& info);
     void PersistBuildIndexState(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
     void PersistBuildIndexAddIssue(NIceDb::TNiceDb& db, TIndexBuildInfo& indexInfo, const TString& issue);

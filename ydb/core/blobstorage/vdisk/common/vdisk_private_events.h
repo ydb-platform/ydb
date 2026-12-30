@@ -99,11 +99,11 @@ namespace NKikimr {
 
         // create a message for compaction one database of type 'type'
         static TEvCompactVDisk *Create(EHullDbType type, EMode mode = EMode::FULL, bool force = true) {
-            return new TEvCompactVDisk(::NKikimr::Mask(type), mode, {}, force);
+            return NActors::NewEvent<TEvCompactVDisk>(::NKikimr::Mask(type), mode, THashSet<ui64>{}, force);
         }
 
         static TEvCompactVDisk *Create(EHullDbType type, THashSet<ui64> tablesToCompact) {
-            return new TEvCompactVDisk(::NKikimr::Mask(type), EMode::FULL, std::move(tablesToCompact));
+            return NActors::NewEvent<TEvCompactVDisk>(::NKikimr::Mask(type), EMode::FULL, std::move(tablesToCompact));
         }
 
         static const char *ModeToString(EMode mode) {

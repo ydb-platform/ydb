@@ -24,6 +24,8 @@ SRCS(
     yql_expr_type_annotation.h
     yql_expr_type_annotation_pg.cpp
     yql_expr_type_annotation_pg.h
+    yql_flexible_stats_helpers.cpp
+    yql_flexible_stats_helpers.h
     yql_func_stack.cpp
     yql_func_stack.h
     yql_gc_transformer.cpp

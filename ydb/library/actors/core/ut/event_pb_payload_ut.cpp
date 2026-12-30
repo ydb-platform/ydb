@@ -109,6 +109,29 @@ Y_UNIT_TEST_SUITE(TEventProtoWithPayload) {
         }
     }
 
+    Y_UNIT_TEST(PayloadCountAndLengthsAcrossVarintBoundary) {
+        for (size_t count : {127, 128}) {
+            TEvMessageWithPayload event;
+            event.Record.SetMeta("after payloads");
+            event.AddPayload(TRope(TString(127, 'a')));
+            event.AddPayload(TRope(TString(128, 'b')));
+            event.AddPayload(TRope(TString(16384, 'c')));
+            for (size_t i = 3; i < count; ++i) {
+                event.AddPayload(TRope());
+            }
+
+            THolder<TAllocChunkSerializer> serializer = MakeHolder<TAllocChunkSerializer>();
+            UNIT_ASSERT(event.SerializeToArcadiaStream(serializer.Get()));
+            TIntrusivePtr<TEventSerializedData> data = serializer->Release(event.CreateSerializationInfo(false));
+            THolder<TEvMessageWithPayload> parsed(TEvMessageWithPayload::Load(data.Get()));
+            UNIT_ASSERT_VALUES_EQUAL(parsed->Record.GetMeta(), "after payloads");
+            UNIT_ASSERT_VALUES_EQUAL(parsed->GetPayloadCount(), count);
+            for (ui32 i = 0; i < count; ++i) {
+                UNIT_ASSERT_EQUAL(parsed->GetPayload(i), event.GetPayload(i));
+            }
+        }
+    }
+
     Y_UNIT_TEST(CoroutineSerializerAbortDuringPayload) {
         TEvMessageWithPayload msg;
         msg.Record.SetMeta("record after payload");

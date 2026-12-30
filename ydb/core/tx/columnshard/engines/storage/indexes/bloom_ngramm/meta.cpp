@@ -19,6 +19,19 @@
 
 namespace NKikimr::NOlap::NIndexes::NBloomNGramm {
 
+TConclusionStatus TIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    const auto typeId = column->GetType().GetTypeId();
+    if (typeId != NScheme::NTypeIds::String && typeId != NScheme::NTypeIds::Utf8 &&
+        !(typeId == NScheme::NTypeIds::JsonDocument && GetDataExtractor().HasSubColumn())) {
+        return TConclusionStatus::Fail("inappropriate column type for bloom ngramm index: " + column->GetTypeName());
+    }
+    return TConclusionStatus::Success();
+}
+
 class TNGrammBuilder {
 private:
     const ui32 HashesCount;
@@ -73,7 +86,7 @@ private:
                 fakeString.Fill('\0', CharsCount - 1);
                 fakeString.Append((const char*)data, std::min(CharsCount - 1, dataSize));
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
             for (ui32 c = 0; c + CharsCount <= dataSize; ++c) {
@@ -88,7 +101,7 @@ private:
                 }
                 fakeString.Fill('\0', CharsCount - 1);
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
         }

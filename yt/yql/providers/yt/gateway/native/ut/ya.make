@@ -3,6 +3,7 @@ UNITTEST()
 SRCS(
     yql_yt_native_folders_ut.cpp
     yql_yt_op_tracker_ut.cpp
+    yql_yt_spec_ut.cpp
 )
 
 PEERDIR(

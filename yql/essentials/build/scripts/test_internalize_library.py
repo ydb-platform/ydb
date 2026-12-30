@@ -193,11 +193,34 @@ class InternalizeLibraryTest(unittest.TestCase):
         self.assertNotIn('.debug_', sections)
         self.assertNotIn('GROUP', sections)
 
-    def test_debug_sections_are_discarded_before_common_allocation(self):
+    def test_exception_unwind_tables_are_preserved(self):
+        entry = self.compile(
+            'throwing_entry',
+            '''
+            struct Guard {
+                int* Destroyed;
+                ~Guard() { ++*Destroyed; }
+            };
+            extern "C" void Throw(int* destroyed) {
+                Guard guard{destroyed};
+                throw 17;
+            }
+            ''',
+            '-ffunction-sections',
+        )
+        archive = self.path / 'throwing.a'
+        internalize(self.toolchain, entry, archive, 'throwing', self.path, ['Throw'])
+        sections = self.run_tool('llvm-readelf', '--sections', '--wide', archive)
+        self.assertIn('.eh_frame ', sections)
+        self.assertIn('.rela.eh_frame ', sections)
+
+    def test_sections_before_common_allocation(self):
         def check_intermediate(tools, source, temporary):
             sections = self.run_tool('llvm-readelf', '--sections', '--wide', source)
             self.assertNotIn('.debug', sections)
             self.assertNotIn('.zdebug', sections)
+            self.assertEqual(sections.count(' .comment '), 1)
+            self.assertGreater(sections.count(' .eh_frame '), 1)
             return allocate_common_symbols(tools, source, temporary)
 
         for split_globals, direct in ((False, False), (True, False), (True, True)):

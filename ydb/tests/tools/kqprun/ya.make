@@ -16,12 +16,14 @@ SRCS(
 PEERDIR(
     library/cpp/getopt
 
+    ydb/core/kqp/runtime
     ydb/core/protos
     ydb/library/testlib/common
     ydb/library/yql/providers/pq/gateway/dummy
     ydb/tests/tools/kqprun/runlib
     ydb/tests/tools/kqprun/src
 
+    yql/essentials/minikql
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
 

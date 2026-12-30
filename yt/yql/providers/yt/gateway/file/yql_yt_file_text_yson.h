@@ -2,6 +2,7 @@
 
 #include <yt/cpp/mapreduce/interface/fwd.h>
 #include <yt/cpp/mapreduce/interface/common.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
 
 namespace NYql::NFile {
 

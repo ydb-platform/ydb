@@ -1617,6 +1617,18 @@ void TDirectBlockGroup::BalanceDDisks(EDDiskBalanceStrategy strategy)
         });
 }
 
+void TDirectBlockGroup::RequestRemoveHost(THostIndex hostIndex)
+{
+    Executor->ExecuteSimple(
+        [weakSelf = weak_from_this(), hostIndex]   //
+        ()
+        {
+            if (auto self = weakSelf.lock()) {
+                self->QueryRemoveHost(hostIndex);
+            }
+        });
+}
+
 NThreading::TFuture<TVChunkStatsGatherResult>
 TDirectBlockGroup::GatherVChunkStats(EVChunkStatsDetail detail) const
 {
@@ -2586,11 +2598,18 @@ TDbgSnapshot TDirectBlockGroup::DoBuildMonSnapshot(
     }
 
     auto hostsStat = Oracle.BuildHostStats(TInstant::Now());
+    // Only the DBG detail page has the remove buttons.
+    if (detail == EDbgMonSnapshotDetail::Full) {
+        for (auto& host: hostsStat) {
+            host.RemoveRejectReason = ValidateRemoveHost(host.Index);
+            host.CanBeRemoved = host.RemoveRejectReason.empty();
+        }
+    }
     TDirtyMapStats dirtyMapStats;
     TCountAndSize pBuffersUsage;
     THashMap<ui32, THostMask> freshDDisks;
     TVector<TDbgVChunkSnapshot> vChunks;
-    const bool collectVChunkStats = detail == EDbgMonSnapshotDetail::PerVChunk;
+    const bool collectVChunkStats = detail == EDbgMonSnapshotDetail::Full;
     if (collectVChunkStats) {
         vChunks.reserve(VChunks.size());
     }

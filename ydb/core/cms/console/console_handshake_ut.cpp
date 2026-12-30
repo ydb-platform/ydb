@@ -66,9 +66,13 @@ private:
     TBlockEvents<TEvBlobStorage::TEvControllerProposeConfigRequest> BackgroundProposals;
 };
 
-auto Propose(TTenantTestRuntime& runtime, const TSession& session, bool distconf) {
+auto Propose(TTenantTestRuntime& runtime, const TSession& session, bool distconf, const TString& yaml = {}) {
     auto request = MakeHolder<TEvBlobStorage::TEvControllerProposeConfigRequest>();
     request->Record.SetDistconf(distconf);
+    if (yaml) {
+        request->Record.SetConfigVersion(*NYamlConfig::GetMainMetadata(yaml).Version);
+        request->Record.SetConfigHash(NYaml::GetConfigHash(NYamlConfig::UpgradeMainConfigVersion(yaml)));
+    }
     runtime.SendToPipe(session.Pipe, session.Sender, request.Release());
     return runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerProposeConfigResponse>(session.Sender);
 }
@@ -158,6 +162,73 @@ void TestDelayedCommit(bool distconf, bool sameSender, bool replaceSession) {
 }
 
 Y_UNIT_TEST_SUITE(TConsoleHandshakeTest) {
+    Y_UNIT_TEST(DistconfPublishesSkippedVersionsInOneCommit) {
+        using TPropose = NKikimrBlobStorage::TEvControllerProposeConfigResponse;
+        using TCommit = NKikimrBlobStorage::TEvControllerConsoleCommitResponse;
+        TConsoleTestRuntime runtime;
+        const auto initial = MakeYamlConfig(0, "initial");
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, initial);
+        const auto subscriber = Subscribe(runtime);
+        CheckNotification(runtime, subscriber, NYamlConfig::UpgradeMainConfigVersion(initial));
+
+        const auto session = runtime.CreateSession();
+        const auto yaml = MakeYamlConfig(42, "recovered");
+        const auto expected = NYamlConfig::UpgradeMainConfigVersion(yaml);
+        UNIT_ASSERT(Propose(runtime, session, true, yaml)->Get()->Record.GetStatus() == TPropose::CommitIsNeeded);
+        SendCommit(runtime, session, yaml);
+        UNIT_ASSERT(GrabCommit(runtime, session)->Get()->Record.GetStatus() == TCommit::Committed);
+        CheckStoredConfig(runtime, expected);
+        CheckNotification(runtime, subscriber, expected);
+
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor());
+        const auto next = runtime.CreateSession();
+        UNIT_ASSERT(Propose(runtime, next, true, yaml)->Get()->Record.GetStatus() == TPropose::CommitIsNotNeeded);
+        CheckStoredConfig(runtime, expected);
+        CheckDropConfig(runtime, Ydb::StatusIds::SUCCESS, "", 43);
+        GracefulRestartTablet(runtime, MakeConsoleID(), runtime.AllocateEdgeActor());
+        const auto empty = Propose(runtime, runtime.CreateSession(), true);
+        UNIT_ASSERT_VALUES_EQUAL(empty->Get()->Record.GetConsoleConfigVersion(), 0);
+        UNIT_ASSERT(empty->Get()->Record.GetYAML().empty());
+    }
+
+    Y_UNIT_TEST(DistconfCommitRequiresMatchingProposalAndUnchangedConsole) {
+        using TCommit = NKikimrBlobStorage::TEvControllerConsoleCommitResponse;
+        TConsoleTestRuntime runtime;
+        const auto session = runtime.CreateSession();
+        const auto yaml = MakeYamlConfig(42, "recovered");
+        Propose(runtime, session, true, yaml);
+        SendCommit(runtime, session, MakeYamlConfig(42, "different"));
+        UNIT_ASSERT(GrabCommit(runtime, session)->Get()->Record.GetStatus() == TCommit::NotCommitted);
+
+        const auto concurrent = MakeYamlConfig(0, "concurrent");
+        CheckReplaceConfig(runtime, Ydb::StatusIds::SUCCESS, concurrent);
+        SendCommit(runtime, session, yaml);
+        UNIT_ASSERT(GrabCommit(runtime, session)->Get()->Record.GetStatus() == TCommit::SessionMismatch);
+        CheckStoredConfig(runtime, NYamlConfig::UpgradeMainConfigVersion(concurrent));
+
+        const auto next = runtime.CreateSession();
+        Propose(runtime, next, true, yaml);
+        SendCommit(runtime, next, yaml);
+        UNIT_ASSERT(GrabCommit(runtime, next)->Get()->Record.GetStatus() == TCommit::Committed);
+        CheckStoredConfig(runtime, NYamlConfig::UpgradeMainConfigVersion(yaml));
+    }
+
+    Y_UNIT_TEST(LegacyMetadataAndControllerCommitsKeepConsoleNumbering) {
+        for (bool distconf : {false, true}) {
+            TConsoleTestRuntime runtime;
+            const auto session = runtime.CreateSession();
+            const auto config = MakeYamlConfig(42, "legacy");
+            const auto fetched = distconf ? TString{} : NYamlConfig::UpgradeMainConfigVersion(config);
+            auto request = MakeHolder<TEvBlobStorage::TEvControllerProposeConfigRequest>(NYaml::GetConfigHash(fetched), 42, distconf);
+            runtime.SendToPipe(session.Pipe, session.Sender, request.Release());
+            auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvControllerProposeConfigResponse>(session.Sender);
+            UNIT_ASSERT(response->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvControllerProposeConfigResponse::CommitIsNeeded);
+            SendCommit(runtime, session, config);
+            UNIT_ASSERT(GrabCommit(runtime, session)->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvControllerConsoleCommitResponse::Committed);
+            CheckStoredConfig(runtime, NYamlConfig::UpgradeMainConfigVersion(MakeYamlConfig(0, "legacy")));
+        }
+    }
+
     Y_UNIT_TEST(DelayedCommitRejectedAfterSessionReplacement) {
         for (bool distconf : {false, true}) {
             for (bool sameSender : {false, true}) {

@@ -1099,6 +1099,18 @@ struct TReconTest : public TLoadTest {
 // Direct access to the node sessions of both nodes, for the reconciliation scenarios below.
 struct TSessionTest : public TLoadTest {
 
+    // Single-channel tests must inspect and release the buffer outside the registry lock.
+    std::shared_ptr<TLocalBuffer> LocalBuffer() {
+        auto& registry = Service0->LocalBufferRegistry;
+        std::lock_guard lock(registry->Mutex);
+        for (auto& [info, weak] : registry->LocalBuffers) {
+            if (auto buffer = weak.lock()) {
+                return buffer;
+            }
+        }
+        return nullptr;
+    }
+
     static std::shared_ptr<TNodeState> FindNodeState(const std::shared_ptr<TDqChannelService>& service, ui32 peerNodeId) {
         std::lock_guard lock(service->Mutex);
         auto it = service->NodeStates.find(peerNodeId);

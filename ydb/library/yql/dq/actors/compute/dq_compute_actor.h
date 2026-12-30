@@ -377,10 +377,12 @@ struct TComputeMemoryLimits {
 
     IMemoryQuotaManager::TPtr MemoryQuotaManager;
     IMemoryQuotaManager::TPtr ChannelQuotaManager;
+    IMemoryQuotaManager::TPtr ArrowQuotaManager; // Shared by the query's compute actors on this node.
 
     // Bind the compute actor memory quota to the memory hungry operators (DqHashCombine, DqHashAggregate,
     // DqBlockHashJoin), see IDqOperatorMemoryQuota. Off: operators use the allocator heuristics only.
     bool EnableOperatorMemoryQuota = false;
+    bool EnableArrowQuotedAllocator = false;
 };
 
 using TTaskRunnerFactory = std::function<

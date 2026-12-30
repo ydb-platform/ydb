@@ -66,6 +66,7 @@ PEERDIR(
     ydb/core/scheme/mkql
     ydb/core/sys_view/scan_factory
     ydb/core/tablet_flat/base
+    ydb/core/tx/data_events/common
     ydb/core/tx/scheme_board
     ydb/core/ydb_convert
     ydb/library/aclib
@@ -80,6 +81,7 @@ PEERDIR(
     ydb/library/yql/dq/actors/protos
     ydb/library/yql/dq/actors/spilling
     ydb/library/yql/dq/common
+    ydb/library/yql/dq/comp_nodes/operator_memory_quota
     ydb/library/yql/dq/runtime
     ydb/library/yverify_stream
     ydb/public/sdk/cpp/src/client/params

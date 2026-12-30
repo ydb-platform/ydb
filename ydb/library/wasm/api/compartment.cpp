@@ -10,7 +10,8 @@ namespace NYdb::NWasm {
 // symbols with the strong overrides in library/wasm/engine.
 #if defined(__GNUC__)
 
-Y_WEAK void IWebAssemblyCompartment::AddPrecompiledModule(const TModuleBytecode& /*bytecode*/, TStringBuf /*name*/)
+Y_WEAK void IWebAssemblyCompartment::AddPrecompiledModule(
+    const TModuleBytecode& /*bytecode*/, TStringBuf /*name*/, std::span<const TNativeHostModulePtr> /*nativeModules*/)
 {
     YT_UNIMPLEMENTED();
 }

@@ -529,6 +529,14 @@ message TDqNodeStats {
     repeated TDqMemoryHistoryItem GlobalMemoryUsageMB = 17;
 }
 
+message TDqQueryMemoryHistoryItem {
+    uint64 TimeMs = 1; // relative to the execution's stage BaseTimeMs
+    uint64 TaskMemoryMB = 2; // excludes extra memory
+    uint64 ExtraMemoryMB = 3;
+    uint64 ChannelMemoryMB = 4;
+    uint64 ArrowMemoryMB = 5;
+}
+
 // graph execution stats
 message TDqExecutionStats {
     // basic stats
@@ -549,6 +557,7 @@ message TDqExecutionStats {
 
     repeated TDqStageStats Stages = 14;
     repeated TDqNodeStats Nodes = 18;
+    repeated TDqQueryMemoryHistoryItem QueryMemoryUsageMB = 19; // FULL and PROFILE
     repeated string TxPlansWithStats = 15;
 
     uint64 StatFinishBytes = 16;

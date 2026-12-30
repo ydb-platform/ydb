@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Int64) AS result
+FROM
+    Input
+;

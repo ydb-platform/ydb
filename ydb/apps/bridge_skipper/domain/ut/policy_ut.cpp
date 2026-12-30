@@ -752,6 +752,9 @@ Y_UNIT_TEST_SUITE(BridgeSkipperPolicy) {
         AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
         input.Health.Piles["b"].OwnFallback = true;
         AssertUpdate(input.DecideAt(), {{"a", EPileState::Disconnected}, {"b", EPileState::Primary}});
+        input.Health.Piles["b"].SelfQuorum = false;
+        AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
+        input.Health.Piles["b"].SelfQuorum = true;
         input.Health.Piles["b"].FallbackRed = true;
         AssertBlocked(input.DecideAt(), EBlockerReason::NoCandidate);
         input.Health.Piles["b"].FallbackRed = false;

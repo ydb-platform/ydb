@@ -371,39 +371,17 @@ public:
         return false;
     }
 
-    void FillOps(const NTable::TScheme& scheme, const TUserTable& userTable, const NTable::TScheme::TTableInfo& tableInfo, const TValidatedWriteTxOperation& validatedOperation, ui32 rowIdx, TSmallVec<NTable::TUpdateOp>& ops) {
-        const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
-        const auto& columnIds = validatedOperation.GetColumnIds();
-
-        ops.clear();
-        Y_ENSURE(matrix.GetColCount() >= userTable.KeyColumnIds.size());
-        ops.reserve(matrix.GetColCount() - userTable.KeyColumnIds.size());
-
-        for (ui16 valueColIdx = userTable.KeyColumnIds.size(); valueColIdx < matrix.GetColCount(); ++valueColIdx) {
-            ui32 columnTag = columnIds[valueColIdx];
-            const TCell& cell = matrix.GetCell(rowIdx, valueColIdx);
-
-            const NScheme::TTypeId vtypeId = scheme.GetColumnInfo(&tableInfo, columnTag)->PType.GetTypeId();
-            ops.emplace_back(columnTag, NTable::ECellOp::Set, cell.IsNull() ? TRawTypeValue() : TRawTypeValue(cell.Data(), cell.Size(), vtypeId));
-        }
-    };
-
-    void FillKey(const NTable::TScheme& scheme, const TUserTable& userTable, const NTable::TScheme::TTableInfo& tableInfo, const TValidatedWriteTxOperation& validatedOperation, ui32 rowIdx, TSmallVec<TRawTypeValue>& key) {
-        const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
-
+    void FillKey(const TUserTable& userTable, const TSerializedCellMatrix& matrix, ui32 rowIdx, TSmallVec<TRawTypeValue>& key) {
         key.clear();
-        key.reserve(userTable.KeyColumnIds.size());
-        for (ui16 keyColIdx = 0; keyColIdx < userTable.KeyColumnIds.size(); ++keyColIdx) {
-            const TCell& cell = matrix.GetCell(rowIdx, keyColIdx);
-            ui32 keyCol = tableInfo.KeyColumns[keyColIdx];
+        for (size_t i = 0; i < userTable.KeyColumnTypes.size(); ++i) {
+            const TCell& cell = matrix.GetCell(rowIdx, i);
             if (cell.IsNull()) {
                 key.emplace_back();
             } else {
-                NScheme::TTypeId vtypeId = scheme.GetColumnInfo(&tableInfo, keyCol)->PType.GetTypeId();
-                key.emplace_back(cell.Data(), cell.Size(), vtypeId);
+                key.emplace_back(cell.Data(), cell.Size(), userTable.KeyColumnTypes[i].GetTypeId());
             }
         }
-    };
+    }
 
     EExecutionStatus OnTabletNotReadyException(TDataShardUserDb& userDb, TWriteOperation& writeOp, size_t operationIndexToPrecharge, TTransactionContext& txc, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::OnTabletNotReadyException: tablet is not ready for execution",
@@ -419,13 +397,11 @@ public:
                 const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
                 const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
 
-                const NTable::TScheme& scheme = txc.DB.GetScheme();
-                const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
-
                 const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
+                if (matrix.GetRowCount() == 0) {
+                    continue;
+                }
                 const auto operationType = validatedOperation.GetOperationType();
-
-                TSmallVec<TRawTypeValue> key;
 
                 const bool operationNeedsRead =
                     operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT ||
@@ -439,8 +415,10 @@ public:
 
                 if (operationNeedsRead || userDb.NeedToReadBeforeWrite(fullTableId)) {
                     const auto* collector = userDb.GetChangeCollector(fullTableId);
+                    TSmallVec<TRawTypeValue> key;
+                    key.reserve(userTable.KeyColumnTypes.size());
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
-                        FillKey(scheme, userTable, tableInfo, validatedOperation, rowIdx, key);
+                        FillKey(userTable, matrix, rowIdx, key);
                         const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
                         userDb.PrechargeRow(fullTableId, key, needsMvccRead);
                     }
@@ -520,9 +498,6 @@ public:
         const TTableId fullTableId(DataShard.GetPathOwnerId(), tableId);
         const TUserTable& userTable = *DataShard.GetUserTables().at(tableId);
 
-        const NTable::TScheme& scheme = txc.DB.GetScheme();
-        const NTable::TScheme::TTableInfo& tableInfo = *scheme.GetTableInfo(userTable.LocalTid);
-
         const TSerializedCellMatrix& matrix = validatedOperation.GetMatrix();
         const auto operationType = validatedOperation.GetOperationType();
         auto userCtx = validatedOperation.GetUserCtx();
@@ -530,8 +505,25 @@ public:
             userCtx = NACLib::TUserContextBuilder().Build();
         }
 
+        const size_t keyCount = userTable.KeyColumnTypes.size();
         TSmallVec<TRawTypeValue> key;
         TSmallVec<NTable::TUpdateOp> ops;
+        if (matrix.GetRowCount() > 0) {
+            key.reserve(keyCount);
+            if (operationType != NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE) {
+                const auto& scheme = txc.DB.GetScheme();
+                const auto* tableInfo = scheme.GetTableInfo(userTable.LocalTid);
+                const auto& columnIds = validatedOperation.GetColumnIds();
+                Y_ENSURE(columnIds.size() >= keyCount);
+                ops.reserve(columnIds.size() - keyCount);
+                for (size_t i = keyCount; i < columnIds.size(); ++i) {
+                    const ui32 tag = columnIds[i];
+                    const auto type = scheme.GetColumnInfo(tableInfo, tag)->PType.GetTypeId();
+                    const auto& cell = matrix.GetCell(0, i);
+                    ops.emplace_back(tag, NTable::ECellOp::Set, TRawTypeValue(cell.AsRef(), type));
+                }
+            }
+        }
         const ui32 defaultFilledColumnCount = validatedOperation.GetDefaultFilledColumnCount();
 
         // Main update cycle
@@ -539,16 +531,22 @@ public:
         bool notReady = false;
         for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx)
         {
-            FillKey(scheme, userTable, tableInfo, validatedOperation, rowIdx, key);
+            FillKey(userTable, matrix, rowIdx, key);
+            if (rowIdx != 0) {
+                // TRawTypeValue keeps the column type even when the cell is null.
+                for (size_t i = 0; i < ops.size(); ++i) {
+                    const auto& cell = matrix.GetCell(rowIdx, keyCount + i);
+                    auto& value = ops[i].Value;
+                    value = TRawTypeValue(cell.AsRef(), value.Type());
+                }
+            }
 
             switch (operationType) {
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.UpsertRow(fullTableId, key, ops, defaultFilledColumnCount, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.ReplaceRow(fullTableId, key, ops, userCtx);
                     break;
                 }
@@ -557,22 +555,18 @@ public:
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.InsertRow(fullTableId, key, ops, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPDATE: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.UpdateRow(fullTableId, key, ops, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.IncrementRow(fullTableId, key, ops, false /*insertMissing*/, userCtx);
                     break;
                 }
                 case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT_INCREMENT: {
-                    FillOps(scheme, userTable, tableInfo, validatedOperation, rowIdx, ops);
                     userDb.IncrementRow(fullTableId, key, ops, true /*insertMissing*/, userCtx);
                     break;
                 }
@@ -606,6 +600,74 @@ public:
                 // Checked before in TWriteOperation
                 Y_ENSURE(false, operationType << " operation is not supported now");
         }
+    }
+
+    bool HasExpectedLock(const NKikimrDataEvents::TLock& lock) const {
+        const auto info = DataShard.SysLocksTable().GetRawLock(lock.GetLockId());
+        // A matching id alone does not identify a transferred ancestor lock.
+        return info && (lock.GetDataShard() == DataShard.TabletID()
+            || info->GetAncestorLocks().contains(TLockKey{lock.GetDataShard(), lock.GetCreatedOn()}));
+    }
+
+    std::optional<EExecutionStatus> CheckCommitRetry(TWriteOperation& op, NIceDb::TNiceDb& db,
+            const NKikimrDataEvents::TKqpLocks& locks) {
+        using TResult = NKikimrDataEvents::TEvWriteResult;
+        TWriteOperation::TCommitHistory history;
+        if (!DataShard.LoadCommitResults(db, op.GetCommitId(), history)) {
+            return EExecutionStatus::Restart;
+        }
+
+        if (op.IsImmediate() && !history.empty()) {
+            // An immediate commit is final even when its deltas still depend on a volatile predecessor.
+            // Once KQP has proposed a distributed attempt it never retries in immediate mode.
+            Y_ENSURE(history.size() == 1);
+            auto reply = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
+            reply->Record = std::move(*history.front());
+            if (reply->IsComplete()) {
+                Y_ENSURE(!reply->Record.HasStep() && reply->Record.HasCommitVersion());
+                // FinishProposeWrite gates the reply on this version, not the retry's new one.
+                op.CachedMvccVersion = TRowVersion::FromProto(reply->Record.GetCommitVersion());
+            } else {
+                op.SetAbortedFlag();
+            }
+            op.SetWriteResult(std::move(reply));
+            return EExecutionStatus::ExecutedNoMoreRestarts;
+        }
+
+        auto& manager = DataShard.GetVolatileTxManager();
+        // Wait for all volatile transactions that appear in our commit history or own our locks.
+        for (const auto& result : history) {
+            Y_ENSURE(result->GetTxId() != op.GetTxId());
+            if (manager.AttachWaitingRemovalOperation(result->GetTxId(), op.GetTxId())) {
+                op.AddVolatileDependency(result->GetTxId());
+            }
+        }
+        for (const auto& lock : locks.GetLocks()) {
+            if (const auto* owner = manager.FindByCommitTxId(lock.GetLockId())) {
+                Y_ENSURE(manager.AttachWaitingRemovalOperation(owner->TxId, op.GetTxId()));
+                op.AddVolatileDependency(owner->TxId);
+            }
+        }
+        if (op.HasVolatileDependencies()) {
+            // Re-read the history on wakeup. An abort may replace or erase a vote.
+            return EExecutionStatus::Continue;
+        }
+
+        if (!history.empty()) {
+            if (AnyOf(history, [](const auto& result) { return result->GetStatus() == TResult::STATUS_ABORTED_NOT_FATAL; })) {
+                op.SetError(TResult::STATUS_INTERNAL_ERROR, "Unexpected non-fatal abort in CommitResults");
+                return std::nullopt;
+            }
+            // TTxStartSplit advances CompleteEdge.Step to at least the IMMEDIATE
+            // commit step on every destination. HEAD reads include that whole step,
+            // so replay needs no separate mediator wait.
+            op.History = std::move(history);
+            op.SetError(TResult::STATUS_ABORTED_NOT_FATAL, "A previous commit attempt has a recorded result");
+        } else if (op.WriteRequest->Record.GetMayHaveCommittedBefore()
+                && !AnyOf(locks.GetLocks(), [&](const auto& lock) { return HasExpectedLock(lock); })) {
+            op.SetError(TResult::STATUS_UNDETERMINED, "Neither commit results nor expected locks remain on the shard");
+        }
+        return std::nullopt;
     }
 
     EExecutionStatus Execute(TOperation::TPtr op, TTransactionContext& txc, const TActorContext& ctx) override {
@@ -675,8 +737,21 @@ public:
             return EExecutionStatus::Executed;
         }
 
-        NMiniKQL::TEngineHostCounters engineHostCounters;
         const ui64 txId = op->GetTxId();
+        const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
+        const ui64 requestedCommitId = writeOp->GetCommitId();
+        const bool rollback = requestedCommitId && kqpLocks->GetOp() == NKikimrDataEvents::TKqpLocks::Rollback;
+        // A rollback may precede the first local vote. Without saved state the
+        // regular rollback path below still releases locks supplied by KQP.
+        if (rollback && DataShard.HasCommitState(requestedCommitId)) {
+            if (!DataShard.CleanupCommit(requestedCommitId, txc)) {
+                return EExecutionStatus::Restart;
+            }
+            writeOp->SetWriteResult(NEvents::TDataEvents::TEvWriteResult::BuildCompleted(tabletId, txId));
+            return EExecutionStatus::ExecutedNoMoreRestarts;
+        }
+
+        NMiniKQL::TEngineHostCounters engineHostCounters;
         const auto mvccVersion = DataShard.GetMvccVersion(writeOp);
 
         TDataShardUserDb userDb(DataShard, txc.DB, op->GetGlobalTxId(), mvccVersion, engineHostCounters, TAppData::TimeProvider->Now());
@@ -698,15 +773,40 @@ public:
         bool preparedOutReadSets = false;
         bool keepOutReadSets = writeOp->IsOutRSStored();
 
-        const auto* kqpLocks = writeTx->GetKqpLocks() ? &writeTx->GetKqpLocks().value() : nullptr;
+        const ui64 commitId = rollback ? 0 : requestedCommitId;
+        const ui32 ownerNodeId = writeOp->GetTarget().NodeId();
+        NIceDb::TNiceDb db(txc.DB);
 
-        auto ensureAbortOutReadSets = [&]() -> std::optional<EExecutionStatus> {
+        auto persistCommitResult = [&] {
+            DataShard.PersistCommitResult(db, commitId, ownerNodeId, writeOp->GetWriteResult()->Record);
+            DataShard.TrackCommitOwner(commitId, ownerNodeId);
+        };
+
+        auto persistCommitLockLinks = [&](bool eraseLocks) {
+            Y_ENSURE(commitId && kqpLocks);
+            auto& sysLocks = DataShard.SysLocksTable();
+            absl::flat_hash_set<ui64> processedLockIds;
+            for (const auto& lock : kqpLocks->GetLocks()) {
+                const ui64 lockId = lock.GetLockId();
+                // Several ancestor descriptions can name the same physical lock after a merge.
+                if (!processedLockIds.insert(lockId).second) {
+                    continue;
+                }
+                // Cleanup uses the physical LockId even if the logical lock is already gone.
+                DataShard.PersistCommitLockLink(db, commitId, lockId, ownerNodeId);
+                if (eraseLocks) {
+                    sysLocks.EraseLock(lockId);
+                }
+            }
+        };
+
+        auto ensureAbortOutReadSets = [&](ui32 flags = 0) -> std::optional<EExecutionStatus> {
             if (!op->IsImmediate() && !keepOutReadSets) {
                 op->OutReadSets().clear();
                 op->AwaitingDecisions().clear();
                 KqpFillOutReadSets(op->OutReadSets(), kqpLocks, NKikimrTx::TReadSetData::DECISION_ABORT, tabletId);
                 if (!op->OutReadSets().empty()) {
-                    DataShard.PrepareAndSaveOutReadSets(op->GetStep(), op->GetTxId(), op->OutReadSets(), op->PreparedOutReadSets(), txc, ctx);
+                    DataShard.PrepareAndSaveOutReadSets(op->GetStep(), op->GetTxId(), op->OutReadSets(), op->PreparedOutReadSets(), txc, ctx, flags);
                     preparedOutReadSets = true;
                 }
                 keepOutReadSets = true;
@@ -803,50 +903,96 @@ public:
                 }
             };
 
+            if (commitId) {
+                if (auto status = CheckCommitRetry(*writeOp, db, *kqpLocks)) {
+                    return *status;
+                }
+                if (writeOp->GetWriteResult()) {
+                    // NOTE: In principle, we could recompute UNDETERMINED on retry instead of persisting it.
+                    if (writeOp->GetWriteResult()->GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED) {
+                        persistCommitResult();
+                    }
+                    // KQP keeps the first fatal error. Without FLAG_NOT_FATAL, a peer's
+                    // STATUS_ABORTED could mask our UNDETERMINED if it arrives first.
+                    return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL)
+                        .value_or(EExecutionStatus::ExecutedNoMoreRestarts);
+                }
+            }
+
             const bool requireReadOnlyLocks = op->IsReadOnly() || op->HasFlag(TTxFlags::ReadOnlyPrepare);
 
-            auto [validated, brokenLocks] = op->HasVolatilePrepareFlag()
-                ? KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId,
-                    op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks)
-                : KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
-                    allowAncestorLocks, requireReadOnlyLocks);
+            auto [decision, brokenLocks] = [&]() {
+                if (op->HasVolatilePrepareFlag()) {
+                    return KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId, op->GetStep(), commitId,
+                        op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks);
+                }
+                auto [validated, brokenLocks] = KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
+                    allowAncestorLocks, requireReadOnlyLocks, commitId != 0);
+                return std::tuple(validated ? EVolatileReadSetDecision::Commit : EVolatileReadSetDecision::Abort,
+                    std::move(brokenLocks));
+            }();
 
-            if (!validated) {
-                YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
-                    {"operation", *op},
-                    {"tabletId", tabletId});
-                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because locks are not valid");
-                writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(brokenLocks.size());
+            if (decision == EVolatileReadSetDecision::Retry) {
+                // No local vote was recorded. Preserve the locks and deltas for a new TxId.
+                Y_ENSURE(commitId && brokenLocks.empty());
+                writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL,
+                    "Distributed commit attempt aborted by a readset");
+                persistCommitLockLinks(/* eraseLocks */ false);
+                // This path saves no commit result, so register the owner here.
+                DataShard.TrackCommitOwner(commitId, ownerNodeId);
 
-                // Get victim QuerySpanId from the first broken lock
-                TMaybe<ui64> victimQuerySpanId = brokenLocks.empty() ? Nothing()
-                    : sysLocks.GetVictimQuerySpanIdForLock(brokenLocks[0].GetLockId());
-                NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
-                                                  victimQuerySpanId);
+                // Neither remaining unit (CompleteWrite or CompletedOperations) can restart the LocalDB transaction.
+                // CompleteWrite sends the reply after commit even without WaitCompletion.
+                return ensureAbortOutReadSets(NKikimrTx::TEvReadSet::FLAG_NOT_FATAL).value_or(EExecutionStatus::Executed);
+            }
 
-                {
+            if (decision == EVolatileReadSetDecision::Abort) {
+                const bool localCommitError = commitId && !brokenLocks.empty();
+                // Local validation reports the broken locks. A peer can abort
+                // the attempt even when all of our locks are valid.
+                if (commitId && brokenLocks.empty()) {
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED,
+                        "Distributed commit aborted by a readset");
+                } else {
+                    YDB_LOG_TRACE_CTX_COMP(ctx, NKikimrServices::TX_DATASHARD, "TExecuteWriteUnit::Execute: aborting because locks are not valid",
+                        {"operation", *op},
+                        {"tabletId", tabletId});
+                    writeOp->SetError(NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "Operation is aborting because locks are not valid");
+                    writeOp->GetWriteResult()->Record.MutableTxStats()->SetLocksBrokenAsVictim(brokenLocks.size());
+
+                    // Get victim QuerySpanId from the first broken lock
+                    TMaybe<ui64> victimQuerySpanId = brokenLocks.empty() ? Nothing()
+                        : sysLocks.GetVictimQuerySpanIdForLock(brokenLocks[0].GetLockId());
+                    NDataIntegrity::LogVictimDetected(ctx, tabletId, "Write transaction was a victim of broken locks",
+                                                      victimQuerySpanId);
+
                     auto* txStats = writeOp->GetWriteResult()->Record.MutableTxStats();
-                    for (const auto& brokenLock : brokenLocks) {
+                    for (auto& brokenLock : brokenLocks) {
                         FillDeferredBreakerInfo(brokenLock.GetLockId(), txStats);
+                        writeOp->GetWriteResult()->Record.MutableTxLocks()->Add()->Swap(&brokenLock);
                     }
                 }
 
-                for (auto& brokenLock : brokenLocks) {
-                    writeOp->GetWriteResult()->Record.MutableTxLocks()->Add()->Swap(&brokenLock);
+                if (localCommitError) {
+                    persistCommitLockLinks(/* eraseLocks */ true);
+                } else {
+                    KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
                 }
-
-                KqpEraseLocks(kqpLocks, sysLocks, allowAncestorLocks);
                 auto [_, locksBrokenByTxCleanup] = sysLocks.ApplyLocks();
                 HandleBreakerLocks(locksBrokenByTxCleanup, writeOp->GetTxId(), guardLocks.QuerySpanId,
                     sysLocks, writeOp->GetWriteResult()->Record, ctx,
                     "Write transaction aborted, broke other transaction locks during cleanup");
                 DataShard.SubscribeNewLocks(ctx);
 
+                if (localCommitError) {
+                    persistCommitResult();
+                }
+
                 if (auto status = ensureAbortOutReadSets()) {
                     return *status;
                 }
 
-                if (locksDb.HasChanges()) {
+                if (locksDb.HasChanges() || localCommitError) {
                     op->SetWaitCompletionFlag(true);
                     return EExecutionStatus::ExecutedNoMoreRestarts;
                 }
@@ -855,7 +1001,11 @@ public:
 
             const bool isArbiter = op->HasVolatilePrepareFlag() && KqpLocksIsArbiter(tabletId, kqpLocks);
 
-            KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks);
+            // Only a distributed vote needs to retain locks until the final decision.
+            // IMMEDIATE has already decided to commit, so ApplyLocks erases its locks below.
+            // The result stays available for retries until Rollback or loss of the CommitId handle.
+            const bool retryablePrepare = commitId && op->HasVolatilePrepareFlag();
+            auto retainedLocks = KqpCommitLocks(kqpLocks, sysLocks, userDb, allowAncestorLocks, retryablePrepare);
 
             if (writeTx->HasOperations()) {
                 for (validatedOperationIndex = 0; validatedOperationIndex < writeTx->GetOperations().size(); ++validatedOperationIndex) {
@@ -914,7 +1064,8 @@ public:
             // Note: any transaction (e.g. immediate or non-volatile) may decide to commit as volatile due to dependencies
             // Such transactions would have no participants and become immediately committed
             auto commitTxIds = userDb.GetVolatileCommitTxIds();
-            if (commitTxIds || isArbiter) {
+            // A retryable lock-only participant still needs a final decision from its peers.
+            if (commitTxIds || isArbiter || retryablePrepare) {
                 if (op->GetRemainReadSets()) {
                     for (const auto& [key, received] : inReadSets) {
                         if (received.empty()) {
@@ -923,6 +1074,9 @@ public:
                     }
                 }
                 TVector<ui64> participants(awaitingDecisions.begin(), awaitingDecisions.end());
+                for (ui64 lockId : retainedLocks) {
+                    DataShard.PersistCommitLockLink(db, commitId, lockId, ownerNodeId);
+                }
                 DataShard.GetVolatileTxManager().PersistAddVolatileTx(
                     userDb.GetVolatileTxId(),
                     mvccVersion,
@@ -933,7 +1087,9 @@ public:
                     userDb.GetVolatileCommitOrdered(),
                     isArbiter,
                     /* disable expectations */ !participants.empty() && !op->HasVolatilePrepareFlag(),
-                    txc
+                    txc,
+                    commitId,
+                    std::move(retainedLocks)
                 );
             } else {
                 awaitingDecisions.clear();
@@ -983,6 +1139,11 @@ public:
             }
 
             StoreWriteSeqNumResult(writeOp, guardLocks, &locksDb);
+            if (commitId) {
+                // IMMEDIATE has released its locks. Any pending deltas belong to the
+                // volatile transaction, so result cleanup needs no links to those locks.
+                persistCommitResult();
+            }
 
         } catch (const TNeedGlobalTxId&) {
             Y_ENSURE(op->GetGlobalTxId() == 0,
@@ -1022,6 +1183,8 @@ public:
             writeOp->ReleaseTxData(txc);
             return EExecutionStatus::Executed;
         } catch (const TUniqueConstrainException&) {
+            // TODO: If PREPARE supports INSERT with CommitId != 0, persist the fatal
+            // error in CommitResults after rollback so retries return the same error.
             if (!OnUniqueConstrainException(userDb, *writeOp, guardLocks.LockTxId, txc, ctx)) {
                 return EExecutionStatus::Continue;
             }

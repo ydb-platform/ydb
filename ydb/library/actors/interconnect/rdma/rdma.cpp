@@ -238,6 +238,7 @@ int TQueuePair::ToRtsState(const THandshakeData& hd) noexcept {
         qpAttr.ah_attr.grh.dgid.global.interface_id = hd.InterfaceId;
         qpAttr.ah_attr.grh.sgid_index = Ctx->GetGidIndex();
         qpAttr.ah_attr.grh.hop_limit = 1;
+        qpAttr.ah_attr.grh.traffic_class = hd.TrafficClass;
         qpAttr.ah_attr.is_global = 1;
         qpAttr.ah_attr.port_num = Ctx->GetPortNum();
         qpAttr.max_dest_rd_atomic = 1;

@@ -40,10 +40,8 @@ Y_UNIT_TEST_SUITE(TColumnShardIndexPortionsByLastKey) {
         UNIT_ASSERT_VALUES_EQUAL(AssertIndexMatchesPortions(runtime, TTestTxConfig::TxTablet0, table.Pk), 3);
 
         controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        for (ui32 i = 0; i < 60 && !controller->GetCompactionFinishedCounter().Val(); ++i) {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvPrivate::TEvPeriodicWakeup(true));
-            runtime.SimulateSleep(TDuration::Seconds(1));
-        }
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(runtime, sender, TableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT_GT(controller->GetCompactionFinishedCounter().Val(), 0);
         // the compacted portions are added, the old ones stay until cleanup
         UNIT_ASSERT_GT(AssertIndexMatchesPortions(runtime, TTestTxConfig::TxTablet0, table.Pk), 3);

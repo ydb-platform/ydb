@@ -639,7 +639,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return ev->Recipient == proxy && ev->Get()->Tag == 1;
         });
         runtime.Send(
-            new IEventHandle(proxy, ack->Sender, new TEvPipeCache::TEvDeliveryProblem(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
+            IEventHandle::New(proxy, ack->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
         runtime.WaitFor("retry after lost first acknowledgement", [&] {
             return !retry.empty();
         }, TDuration::Seconds(30));
@@ -719,8 +719,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     UNIT_ASSERT_UNEQUAL(attempts.front(), attempts.back());
                     // The child committed, but its pipe disconnected before the acknowledgement.
                     holdRetry = true;
-                    runtime.Send(new IEventHandle(
-                        ev->Recipient, ev->Sender, new TEvPipeCache::TEvDeliveryProblem(attempts.back(), false), 0, ev->Cookie));
+                    runtime.Send(IEventHandle::New(
+                        ev->Recipient, ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(attempts.back(), false), 0, ev->Cookie));
                     ev.Reset();
                 }
             });
@@ -988,13 +988,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             }, TDuration::Seconds(5));
             UNIT_ASSERT(retainUntil > deadline);
             runtime.AdvanceCurrentTime(deadline - runtime.GetCurrentTime() + TDuration::MilliSeconds(1));
-            runtime.Send(new IEventHandle(scanTimesOutFirst ? scan : publisher, env.GetSender(), new TEvents::TEvWakeup()));
+            runtime.Send(IEventHandle::New(scanTimesOutFirst ? scan : publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             runtime.WaitFor("timeout record routed to DataShard", [&] {
                 return bool(pending);
             }, TDuration::Seconds(5));
             if (scanTimesOutFirst) {
                 // The query deadline fires while the scan failure is being enqueued.
-                runtime.Send(new IEventHandle(publisher, env.GetSender(), new TEvents::TEvWakeup()));
+                runtime.Send(IEventHandle::New(publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             }
             const auto reply = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, Ydb::StatusIds::TIMEOUT);
@@ -1150,6 +1150,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
     Y_UNIT_TEST(CheckpointAcrossTopicSplit) {
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags, true, ERuntimeMode::Simulated);
@@ -1165,7 +1166,16 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto description = DescribeReplication(env, info);
         const TString feed = description->Get()->Record.GetTargets(0).GetSrcStreamName();
         const TString feedPath = "/Root/table1/" + feed;
-        runtime.WaitFor("initial scan complete", [&] {
+        // Describe requests dispatch events themselves. Poll outside runtime.WaitFor,
+        // which evaluates its predicate under the runtime mutex during dispatch.
+        auto pollDescription = [&](TStringBuf what, const auto& ready, TDuration timeout) {
+            const auto deadline = runtime.GetCurrentTime() + timeout;
+            while (!ready()) {
+                UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, "Timed out waiting for " << what);
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            }
+        };
+        pollDescription("initial scan complete", [&] {
             return env.GetDescription(feedPath).GetPathDescription().GetCdcStreamDescription().GetState() ==
                    NKikimrSchemeOp::ECdcStreamStateReady;
         }, TDuration::Minutes(1));
@@ -1224,7 +1234,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             runtime.Send(ev.Release());
         }
         auto waitForMatch = [&](const TString& hash, ui64 count) {
-            runtime.WaitFor("destination checksum at the published snapshot", [&] {
+            pollDescription("destination checksum at the published snapshot", [&] {
                 const auto desc = DescribeReplication(env, info);
                 UNIT_ASSERT_C(!desc->Get()->Record.GetState().HasError(), desc->Get()->Record.DebugString());
                 const auto& status = desc->Get()->Record.GetTargets(0).GetChecksumStatus();
@@ -1779,7 +1789,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         config.SetChecksumHistoryLimit(0);
         RestartController(env, info.ControllerId);
         UNIT_ASSERT_VALUES_EQUAL(readStatus().SerializeAsString(), trimmedStatus);
-        env.SendAsync(info.ControllerId, new TEvents::TEvWakeup());
+        env.SendAsync(info.ControllerId, NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
             return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 &&
@@ -1799,7 +1809,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         failure.MutableVersion()->SetTxId(count + 2);
         failure.MutableChecksumResult()->MutableMeta()->SetSnapshotTxId(count + 2);
         report(failure);
-        env.SendAsync(info.ControllerId, new TEvents::TEvWakeup());
+        env.SendAsync(info.ControllerId, NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
             return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 && !remaining.back().ReplicaChecksumTable.HasCheckpoint() &&
@@ -1829,6 +1839,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
     void CheckCdcPublicationWithData(bool global, bool autoPartition = false) {
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(global);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(autoPartition);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags);
@@ -2077,6 +2088,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             InvalidateTabletResolverCache(runtime, info.ControllerId);
             return ResolveTablet(runtime, info.ControllerId) != previous;
         }));
+        destination.WaitTabletActive(info.ControllerId);
         const auto restarted = DescribeReplication(destination, info);
         const auto& record = restarted->Get()->Record;
         UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());

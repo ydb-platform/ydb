@@ -226,13 +226,14 @@ private:
         using TReturn = typename std::result_of<TFunc(TValue*, ui32)>::type;
 
         auto currTop = parent->Values_.begin();
+        const size_t valueOffset = parent->RowOffset_ * parent->Width_;
 
-        Y_DEBUG_ABORT_UNLESS(parent->PageSize_ > parent->RowOffset_);
-        Y_DEBUG_ABORT_UNLESS(parent->Width_ == 0 || (parent->PageSize_ - parent->RowOffset_) % parent->Width_ == 0);
+        Y_DEBUG_ABORT_UNLESS(parent->PageSize_ > valueOffset);
+        Y_DEBUG_ABORT_UNLESS(parent->Width_ == 0 || (parent->PageSize_ - valueOffset) % parent->Width_ == 0);
 
-        size_t valuesOnPage = parent->PageSize_ - parent->RowOffset_;
+        size_t valuesOnPage = parent->PageSize_ - valueOffset;
 
-        TValue* values = (parent->Width_ && parent->RowCount_) ? currTop->data() + parent->RowOffset_ : nullptr;
+        TValue* values = (parent->Width_ && parent->RowCount_) ? currTop->data() + valueOffset : nullptr;
         for (size_t i = 0; i < parent->RowCount_; ++i) {
             if constexpr (std::is_same_v<TReturn, bool>) {
                 if (!cb(values, parent->Width_)) {
@@ -244,7 +245,7 @@ private:
             }
             values += parent->Width_;
             valuesOnPage -= parent->Width_;
-            if (!valuesOnPage) {
+            if (!valuesOnPage && i + 1 < parent->RowCount_) {
                 valuesOnPage = parent->PageSize_;
                 ++currTop;
                 values = currTop->data();

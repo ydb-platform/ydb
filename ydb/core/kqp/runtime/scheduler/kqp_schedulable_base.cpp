@@ -144,14 +144,10 @@ void TSchedulableBase::StopExecution() {
             : TDuration::MicroSeconds(Timer.Passed() * 1'000'000);
         SchedulableTask->Query->CurrentTasksTime -= LastExecutionTime.MicroSeconds();
         LastExecutionTime = timePassed;
-        SchedulableTask->DecreaseUsage(timePassed, ForcedResume ? TSchedulableTask::CPU_RESUMED : TSchedulableTask::CPU_DEFAULT);
+        const auto usageType = ForcedResume ? TSchedulableTask::CPU_RESUMED : TSchedulableTask::CPU_DEFAULT;
         ForcedResume = false;
         Executed = false;
-
-        if (auto spareUsage = SchedulableTask->GetSpareUsage()) {
-            SchedulableTask->Query->ResumeTasks(spareUsage);
-        }
-        // TODO: resume tasks for all queries from parent leaf pool
+        SchedulableTask->DecreaseUsage(timePassed, usageType);
     } else if (Throttled) {
         if (const auto now = TimeProvider ? TimeProvider->Now() : TMonotonic::Now(); now > StartThrottle) {
             SchedulableTask->IncreaseBurstThrottle(now - StartThrottle);

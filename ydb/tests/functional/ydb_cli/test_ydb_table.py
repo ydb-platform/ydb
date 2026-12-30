@@ -46,6 +46,12 @@ class BaseTestTableService(BaseCliTestWithDatabase):
     def execute_ydb_cli_command(cls, args, stdin=None):
         return super().execute_ydb_cli_command(args, stdin=stdin).stdout
 
+    @classmethod
+    def assert_cli_error(cls, args, message):
+        result = super().execute_ydb_cli_command(args, check_exit_code=False)
+        assert result.exit_code != 0
+        assert message in result.stderr, result.stderr
+
     @staticmethod
     def canonical_result(output_result, tmp_path):
         with (tmp_path / "result.output").open("w") as f:
@@ -94,12 +100,37 @@ class TestExecuteQueryWithParams(BaseTestTableService):
                                                "$values=[{\"key\":1,\"value\":\"one\"},{\"key\":2,\"value\":\"two\"}]"])
         return self.canonical_result(output, self.tmp_path)
 
+    def test_backfill_new_column(self):
+        execute = ["table", "query", "execute"]
+        alter = execute + ["--type", "scheme", "--query", f"ALTER TABLE `{self.table_path}` ADD COLUMN reviewed Bool;"]
+        self.assert_cli_error(alter + ["--param", "$last=2"], "parameter options")
+        self.execute_ydb_cli_command(alter)
+
+        update = execute + [
+            "--query", f"DECLARE $last AS Uint32; UPDATE `{self.table_path}` SET reviewed = true WHERE key <= $last;",
+            "--param", "$last=2",
+        ]
+        self.assert_cli_error(update + ["--type", "data", "--tx-mode", "no-tx"], "only supported for generic queries")
+        update += ["--type", "generic"]
+        self.assert_cli_error(update + ["--tx-mode", "snapshot-ro"], "read only transaction")
+        self.execute_ydb_cli_command(update + ["--tx-mode", "no-tx"])
+
+        # Check both the backfilled rows and the untouched rows in a single snapshot.
+        result = self.execute_ydb_cli_command(execute + [
+            "--type", "data", "--tx-mode", "snapshot-ro", "--format", "json-unicode-array",
+            "--query", f"SELECT key FROM `{self.table_path}` WHERE reviewed ORDER BY key;"
+                       f"SELECT key FROM `{self.table_path}` WHERE reviewed IS NULL ORDER BY key;",
+        ])
+        reviewed, end = json.JSONDecoder().raw_decode(result)
+        assert reviewed == [{"key": 1}, {"key": 2}]
+        assert json.loads(result[end:]) == [{"key": 3}, {"key": 5}, {"key": 7}]
+
     def test_scan_query_with_parameters(self):
         query = "DECLARE $id AS Uint64; "\
                 "DECLARE $value AS String; "\
                 "SELECT * FROM `{}` WHERE id = $id OR value = $value;".format(self.table_path)
         output = self.execute_ydb_cli_command(["table", "query", "execute", "-t", "scan", "-q", query,
-                                               "--param", "$id=2222",
+                                               "--timeout", "30000", "--param", "$id=2222",
                                                "--param", "$value=\"seven\""])
         return self.canonical_result(output, self.tmp_path)
 
@@ -130,25 +161,28 @@ class TestExecuteQueryWithFormats(BaseTestTableService):
         preview = self.execute_ydb_cli_command(explain + ["--type", "data", "--ast"])
         assert preview.startswith("Query AST:") and self.table_path in preview
 
-        # Run the same read on the scan service and retain a profile for inspection.
-        graph = self.tmp_path / "range.svg"
-        output = self.execute_ydb_cli_command(explain + [
-            "--type", "scan", "--timeout", "30000", "--analyze", "--format", "json-unicode", "--flame-graph", str(graph),
-        ])
-        assert output.startswith("Query Plan:\n")
-        plan, _ = json.JSONDecoder().raw_decode(output[len("Query Plan:\n"):].lstrip())
-        assert "TableRangeScan" in json.dumps(plan["Plan"])
-        assert os.path.basename(self.table_path) in json.dumps(plan["Plan"])
-        assert "<title>Query TASKS" in graph.read_text()
+        # Check that all three execution engines retain the range predicate when profiling the query.
+        for kind in ("data", "generic", "scan"):
+            graph = self.tmp_path / f"{kind}.svg"
+            output = self.execute_ydb_cli_command(explain + [
+                "--type", kind, "--timeout", "30000", "--analyze", "--format", "json-unicode", "--flame-graph", str(graph),
+            ])
+            assert output.startswith("Query Plan:\n")
+            plan, _ = json.JSONDecoder().raw_decode(output[len("Query Plan:\n"):].lstrip())
+            assert "TableRangeScan" in json.dumps(plan["Plan"])
+            assert os.path.basename(self.table_path) in json.dumps(plan["Plan"])
+            assert "<title>Query TASKS" in graph.read_text()
 
     def test_query_diagnostics_after_migration_to_streaming(self):
         query = f"SELECT key FROM `{self.table_path}` WHERE key < 4 ORDER BY key;"
         # Compare the results and saved diagnostics before and after switching to the generic query service.
         for kind in ("data", "generic"):
             diagnostics = self.tmp_path / f"{kind}.json"
+            graph = self.tmp_path / f"{kind}.svg"
             output = self.execute_ydb_cli_command([
                 "table", "query", "execute", "--type", kind, "--query", query, "--format", "json-unicode",
-                "--stats", "full", "--diagnostics-file", str(diagnostics),
+                "--timeout", "30000", "--stats", "full",
+                "--diagnostics-file", str(diagnostics), "--flame-graph", str(graph),
             ])
             rows, stats = output.split("Statistics:", maxsplit=1)
             assert [json.loads(row) for row in rows.splitlines() if row] == [{"key": 1}, {"key": 2}, {"key": 3}]
@@ -156,6 +190,7 @@ class TestExecuteQueryWithFormats(BaseTestTableService):
             assert report["stats"] and report["stats"] in stats
             assert self.table_path in report["ast"]
             assert report["plan"]["meta"]["type"] == "query"
+            assert "<title>Query TASKS" in graph.read_text()
 
     def execute_scan_query(self, format):
         query = "SELECT * FROM `{}` WHERE key < 4;".format(self.table_path)
@@ -233,6 +268,8 @@ class TestExecuteQueryWithFormats(BaseTestTableService):
             "--ordered", "--limit", "2", "--columns", "key,value",
             "--to", "[7]", "--to-exclusive",
         ]
+        # A saved row cannot be used as a resume key: only the primary key belongs in --from.
+        self.assert_cli_error(read_args + ["--from", '[2,"two"]'], "more elements")
         expected_pages = [
             [{"key": 2, "value": "two"}, {"key": 3, "value": "three"}],
             [{"key": 5, "value": "five"}],

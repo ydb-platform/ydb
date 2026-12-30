@@ -50,7 +50,7 @@ Y_UNIT_TEST_SUITE(RollingWipe) {
         const ui32 blockedGeneration = 42;
         const TActorId blockEdge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
         env.Runtime->WrapInActorContext(blockEdge, [&] {
-            SendToBSProxy(blockEdge, groupId, new TEvBlobStorage::TEvBlock(tabletId, blockedGeneration, TInstant::Max()));
+            SendToBSProxy(blockEdge, groupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, blockedGeneration, TInstant::Max()));
         });
         const auto block = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(blockEdge);
         UNIT_ASSERT_VALUES_EQUAL(block->Get()->Status, NKikimrProto::OK);

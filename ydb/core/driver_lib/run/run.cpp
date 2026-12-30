@@ -4,13 +4,9 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
-#include <ydb/core/driver_lib/federated_query/init/initializers.h>
-#include <ydb/core/driver_lib/kqp/init/initializers.h>
-#include <ydb/core/driver_lib/workload_manager/init/initializers.h>
+#include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
-#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -119,7 +115,8 @@
 #include <ydb/core/blobstorage/other/mon_vdisk_stream.h>
 
 #include <ydb/public/lib/deprecated/client/msgbus_client.h>
-#include <ydb/core/client/minikql_compile/mkql_compile_service.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/grpc_common/constants.h>
 #include <ydb/core/client/server/msgbus_server_pq_metacache.h>
 
 #include <ydb/library/grpc/server/actors/logger.h>
@@ -160,7 +157,6 @@
 #include <ydb/services/ydb/ydb_secret.h>
 #include <ydb/services/ydb/ydb_scripting.h>
 #include <ydb/services/ydb/ydb_table.h>
-#include <ydb/services/ydb/ydb_udf.h>
 #include <ydb/services/ydb/ydb_object_storage.h>
 #include <ydb/services/tablet/ydb_tablet.h>
 #include <ydb/services/view/grpc_service.h>
@@ -181,7 +177,6 @@
 #include <ydb/core/util/sig.h>
 
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
-#include <ydb/core/tablet/node_tablet_monitor.h>
 
 #include <ydb/library/actors/util/memory_track.h>
 #include <ydb/library/actors/prof/tag.h>
@@ -344,12 +339,12 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
         if (!WarmupTimeout) {
             Start();
         } else {
-            Schedule(WarmupTimeout, new TEvWarmupTimeout());
+            Schedule(WarmupTimeout, NActors::NewEvent<TEvWarmupTimeout>());
         }
     }
 
@@ -429,7 +424,7 @@ public:
             endpoint += Sprintf(":%d", server->GetPort());
 
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint(name, endpoint));
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint>(name, endpoint));
 
             if (ProcessMemoryInfoProvider) {
                 auto memInfo = ProcessMemoryInfoProvider->Get();
@@ -469,7 +464,7 @@ public:
     void ScheduleRetiredServersCheck() {
         if (!RetiredServersCheckScheduled) {
             RetiredServersCheckScheduled = true;
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -1099,11 +1094,15 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             }
         }
 
+        std::unordered_set<TString> rateLimiterDisabled;
         for (const auto& [name, isEnabled] : names) {
             if (*isEnabled) {
                 enabled.insert(name);
             } else {
                 disabled.insert(name);
+            }
+            if (!isEnabled->IsRlAllowed()) {
+                rateLimiterDisabled.insert(name);
             }
         }
 
@@ -1168,11 +1167,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         if (hasSecretService) {
             server.AddService(new NGRpcService::TGRpcYdbSecretService(ActorSystem.Get(), Counters,
                 grpcRequestProxies[0], hasSecretService.IsRlAllowed()));
-        }
-
-        if (hasUdfService) {
-            server.AddService(new NGRpcService::TGRpcYdbUdfService(ActorSystem.Get(), Counters,
-                grpcRequestProxies[0], hasUdfService.IsRlAllowed()));
         }
 
         if (hasOperationService) {
@@ -1282,8 +1276,6 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
             const TFederatedQueryGrpcConfig fqConfig{
                 .Public = hasYandexQuery,
                 .Private = hasYandexQueryPrivate,
-                .Table = hasTableService,
-                .Scheme = hasSchemeService,
             };
             for (const auto& service : ModuleFactories->FederatedQueryGrpcServicesFactory->CreateGrpcServices(
                 fqConfig, ActorSystem.Get(), Counters, grpcRequestProxies[0]))
@@ -1348,7 +1340,8 @@ TGRpcServers TKikimrRunner::CreateGRpcServers(const TKikimrRunConfig& runConfig)
         }
 #endif
         if (ModuleFactories) {
-            for (const auto& service : ModuleFactories->GrpcServiceFactory.Create(enabled, disabled, ActorSystem.Get(), Counters, grpcRequestProxies[0])) {
+            for (const auto& service : ModuleFactories->GrpcServiceFactory.Create(
+                enabled, disabled, ActorSystem.Get(), Counters, grpcRequestProxies[0], rateLimiterDisabled)) {
                 server.AddService(service);
             }
         }
@@ -1669,11 +1662,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
     }
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their Federated Query gRPC services factory.
-    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
-        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
-    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
@@ -1869,16 +1857,11 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         AppData->UdfStoreConfig.CopyFrom(runConfig.AppConfig.GetUdfStoreConfig());
     }
 
-    auto initializerFactories = ModuleFactories
-        ? ModuleFactories->AppDataInitializerFactories
-        : TVector<TAppDataInitializersFactory>{};
-    // TODO: Remove the compatibility default after all server entry points supply their app-data initializers.
-    if (initializerFactories.empty()) {
-        initializerFactories = {CreateKqpAppDataInitializer};
-    }
-    for (const auto& factory : initializerFactories) {
-        if (auto initializer = factory({runConfig.AppConfig, this})) {
-            initializer->Initialize(AppData.Get());
+    if (ModuleFactories) {
+        for (const auto& factory : ModuleFactories->AppDataInitializerFactories) {
+            if (auto initializer = factory({runConfig.AppConfig, this})) {
+                initializer->Initialize(AppData.Get());
+            }
         }
     }
 
@@ -2190,6 +2173,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     using namespace NKikimrServicesInitializers;
     TIntrusivePtr<TServiceInitializersList> sil(new TServiceInitializersList);
     const auto actorSystemInfo = std::make_shared<TActorSystemInitializationInfo>();
+    const auto moduleInitializers = MakeIntrusive<TServiceInitializersList>();
 
     if (serviceMask.EnableMemoryLog) {
         sil->AddServiceInitializer(new TMemoryLogInitializer(runConfig));
@@ -2214,13 +2198,10 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TStateStorageServiceInitializer(runConfig));
     }
     if (serviceMask.EnableLocalService) {
-        sil->AddServiceInitializer(new TLocalServiceInitializer(runConfig));
+        sil->AddServiceInitializer(new TLocalServiceInitializer(runConfig, *moduleInitializers));
     }
     if (serviceMask.EnableSharedCache) {
         sil->AddServiceInitializer(new TSharedCacheInitializer(runConfig));
-    }
-    if (serviceMask.EnableBlobCache) {
-        sil->AddServiceInitializer(new TBlobCacheInitializer(runConfig));
     }
     if (serviceMask.EnableLogger) {
         sil->AddServiceInitializer(new TLoggerInitializer(runConfig, LogSettings, LogBackend));
@@ -2312,9 +2293,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (serviceMask.EnableViewerService) {
         sil->AddServiceInitializer(new TViewerInitializer(runConfig, ModuleFactories));
     }
-    if (serviceMask.EnableLoadService) {
-        sil->AddServiceInitializer(new TLoadInitializer(runConfig));
-    }
     if (serviceMask.EnableFailureInjectionService) {
         sil->AddServiceInitializer(new TFailureInjectionInitializer(runConfig));
     }
@@ -2341,64 +2319,21 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TYqlLogsInitializer(runConfig));
     }
 
-    auto initializerFactories = ModuleFactories
-        ? ModuleFactories->ServiceInitializerFactories
-        : TVector<TServiceInitializersFactory>{};
-    // TODO: Remove the compatibility defaults after all server entry points supply their initializers.
-    if (initializerFactories.empty()) {
-        TFederatedQueryDependencies fqDependencies;
-        if (ModuleFactories) {
-            fqDependencies.PqCmConnections = ModuleFactories->PqCmConnections;
-            fqDependencies.FolderServiceFactory = ModuleFactories->FolderServiceFactory;
-            fqDependencies.AdditionalComputationNodeFactories = ModuleFactories->AdditionalComputationNodeFactories;
-        }
-        initializerFactories = {
-            CreateWorkloadManagerServiceInitializer,
-            CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
-            CreateKqpServiceInitializer,
-        };
-    }
-
-    const TServiceInitializerContext context{
-        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
-        ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
-        MakeGRpcServersManagerId(runConfig.NodeId)};
-    ModuleServiceInitializers = MakeIntrusive<TServiceInitializersList>();
-    for (const auto& factory : initializerFactories) {
-        if (auto initializer = factory(context)) {
-            ModuleServiceInitializers->AddServiceInitializer(std::move(initializer));
+    if (ModuleFactories) {
+        const TServiceInitializerContext context{
+            runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
+            ModuleFactories->QueryReplayBackendFactory, MakeGRpcServersManagerId(runConfig.NodeId), FunctionRegistry.Get()};
+        for (const auto& factory : ModuleFactories->ServiceInitializerFactories) {
+            if (auto initializer = factory(context)) {
+                moduleInitializers->AddServiceInitializer(std::move(initializer));
+            }
         }
     }
-    sil->AddServiceInitializer(ModuleServiceInitializers);
+    ModuleServiceInitializers = moduleInitializers;
+    sil->AddServiceInitializer(moduleInitializers);
 
     if (serviceMask.EnableMetadataProvider) {
         sil->AddServiceInitializer(new TMetadataProviderInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCompDiskLimiter) {
-        sil->AddServiceInitializer(new TCompDiskLimiterInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGroupedMemoryLimiter) {
-        sil->AddServiceInitializer(new TScanGroupedMemoryLimiterInitializer(runConfig));
-        sil->AddServiceInitializer(new TCompGroupedMemoryLimiterInitializer(runConfig));
-        sil->AddServiceInitializer(new TDeduplicationGroupedMemoryLimiterInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCompPriorities) {
-        sil->AddServiceInitializer(new TCompPrioritiesInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCompConveyor || serviceMask.EnableInsertConveyor || serviceMask.EnableScanConveyor) {
-        sil->AddServiceInitializer(new TCompositeConveyorInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGeneralCachePortionsMetadata) {
-        sil->AddServiceInitializer(new TGeneralCachePortionsMetadataInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGeneralCacheColumnData) {
-        sil->AddServiceInitializer(new TGeneralCacheColumnDataInitializer(runConfig));
     }
 
     if (serviceMask.EnableCms) {
@@ -2407,10 +2342,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableSqs) {
         sil->AddServiceInitializer(new TSqsServiceInitializer(runConfig, ModuleFactories));
-    }
-
-    if (serviceMask.EnableHttpProxy) {
-        sil->AddServiceInitializer(new THttpProxyServiceInitializer(runConfig, ModuleFactories));
     }
 
     if (serviceMask.EnableConfigsDispatcher) {
@@ -2444,10 +2375,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TAuditWriterInitializer(runConfig));
     }
 
-    if (serviceMask.EnableLongTxService) {
-        sil->AddServiceInitializer(new TLongTxServiceInitializer(runConfig));
-    }
-
     if (serviceMask.EnableSequenceProxyService) {
         sil->AddServiceInitializer(new TSequenceProxyServiceInitializer(runConfig));
     }
@@ -2474,25 +2401,11 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TAwsApiInitializer(*this));
     }
 
-    if (serviceMask.EnableOverloadManager) {
-        sil->AddServiceInitializer(new TOverloadManagerInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCsFlowControlManager) {
-        sil->AddServiceInitializer(new TFlowControlManagerInitializer(runConfig));
-    }
-
 #if defined(YDB_EMBEDDED_NBS_ENABLED)
     if (serviceMask.EnableNBSService) {
         sil->AddServiceInitializer(new TNbsServiceInitializer(runConfig));
     }
 #endif
-
-    if (serviceMask.EnableUdfStore) {
-        Y_ABORT_UNLESS(NKqp::AsDynamicFunctionRegistry(FunctionRegistry.Get()),
-            "FunctionRegistry must implement NKqp::IDynamicFunctionRegistry for UDF store");
-        sil->AddServiceInitializer(new TUdfStoreInitializer(runConfig, FunctionRegistry));
-    }
 
     return sil;
 }
@@ -2570,7 +2483,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
     if (AppData->FeatureFlags.GetEnableDrainOnShutdown() && GracefulShutdownSupported && ActorSystem) {
         drainProgress = new TDrainProgress();
         drainProgress->OnSend();
-        ActorSystem->Send(new IEventHandle(MakeTenantPoolRootID(), {}, new TEvLocal::TEvLocalDrainNode(drainProgress)));
+        ActorSystem->Send(IEventHandle::Create(MakeTenantPoolRootID(), {}, NActors::NewEvent<TEvLocal::TEvLocalDrainNode>(drainProgress)));
     }
 
     if (KqpShutdownController) {
@@ -2613,7 +2526,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     if (ActorSystem) {
         ActorSystem->BroadcastToProxies([](const TActorId& proxyId) {
-            return new IEventHandle(proxyId, {}, new TEvInterconnect::TEvTerminate);
+            return IEventHandle::Create(proxyId, {}, NActors::NewEvent<TEvInterconnect::TEvTerminate>());
         });
         ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(false), {}, new TEvents::TEvPoisonPill));
         ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(true), {}, new TEvents::TEvPoisonPill));

@@ -14,6 +14,7 @@
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <functional>
 #include <optional>
 
 namespace NKikimr::NOlap {
@@ -95,6 +96,13 @@ public:
 
     virtual TTabletsByBlob GetBlobsToDelete() const = 0;
 
+    using TGCTaskFinishedCallback = std::function<void()>;
+
+    virtual void SetOnGCTaskFinished(TGCTaskFinishedCallback /*callback*/) {
+    }
+
+    virtual bool HasPendingDelete(const TUnifiedBlobId& blobId) const = 0;
+
     virtual TSmallBlobsStat CalcSmallBlobsToDelete() const {
         return {};
     }
@@ -155,6 +163,13 @@ public:
         YDB_LOG_VERIFY(CurrentGCAction == action);
         YDB_LOG_VERIFY(!!action && action->IsInProgress());
         StartGCAction(action);
+    }
+
+    const TBlobsByTablet& GetInFlightDirectDeletes() const {
+        if (CurrentGCAction && CurrentGCAction->IsInProgress()) {
+            return CurrentGCAction->GetBlobsToRemove().GetDirect();
+        }
+        return Default<TBlobsByTablet>();
     }
 
     [[nodiscard]] std::shared_ptr<IBlobsGCAction> CreateGC() {

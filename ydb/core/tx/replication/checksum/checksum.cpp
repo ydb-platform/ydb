@@ -142,7 +142,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         entry.SyncVersion = true;
         entry.ShowPrivatePath = Settings.ShowPrivatePath;
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& error) {
@@ -235,7 +235,7 @@ public:
             return Fail(Ydb::StatusIds::TIMEOUT, "Checksum deadline expired");
         }
 
-        Schedule(Settings.Deadline - now, new TEvents::TEvWakeup());
+        Schedule(Settings.Deadline - now, NActors::NewEvent<TEvents::TEvWakeup>());
         Navigate();
     }
 
@@ -267,18 +267,18 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
         const auto status = static_cast<EStatus>(record.GetStatus());
 
         if (status == EStatus::ExecComplete) {
-            auto result = MakeHolder<TEvSnapshot>();
+            auto result = NActors::MakeEventUnique<TEvSnapshot>();
             result->Status = record.GetStatusCode() == NKikimrIssues::TStatusIds::SUCCESS
                 ? Ydb::StatusIds::SUCCESS
                 : Ydb::StatusIds::PRECONDITION_FAILED;
             result->Snapshot = TRowVersion(record.GetStep(), record.GetTxId());
 
-            Send(Parent, result.Release());
+            Send(Parent, result.release());
             PassAway();
         } else if (status != EStatus::ExecInProgress && status != EStatus::ProxyAccepted &&
                    status != EStatus::ProxyResolved && status != EStatus::ProxyPrepared &&
                    status != EStatus::CoordinatorPlanned) {
-            auto result = MakeHolder<TEvSnapshot>();
+            auto result = THolder(NActors::NewEvent<TEvSnapshot>());
             if (record.GetStatusCode() == NKikimrIssues::TStatusIds::TIMEOUT) {
                 result->Status = Ydb::StatusIds::TIMEOUT;
             } else {
@@ -318,9 +318,9 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
     }
 
     void Timeout() {
-        auto result = MakeHolder<TEvSnapshot>();
+        auto result = NActors::MakeEventUnique<TEvSnapshot>();
         result->Status = Ydb::StatusIds::TIMEOUT;
-        Send(Parent, result.Release());
+        Send(Parent, result.release());
         PassAway();
     }
 
@@ -361,7 +361,7 @@ public:
         }
 
         Send(MakeTxProxyID(), request.Release());
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TThis::StateWork);
     }
 

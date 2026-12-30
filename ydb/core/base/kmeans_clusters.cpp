@@ -695,6 +695,15 @@ double CalcSquaredEuclideanDistance(TStringBuf a, TStringBuf b) {
     return KnnDistance<double>::SquaredEuclideanDistance(a, b).value();
 }
 
+bool IsCosineMetric(const Ydb::Table::VectorIndexSettings& settings) {
+    return settings.metric() == Ydb::Table::VectorIndexSettings::DISTANCE_COSINE
+        || settings.metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_COSINE;
+}
+
+float CalcCosineSimilarity(TStringBuf a, TStringBuf b) {
+    return KnnDistance<>::CosineSimilarity(a, b).value();
+}
+
 std::unique_ptr<IClusters> CreateClusters(const Ydb::Table::VectorIndexSettings& settings, ui32 maxRounds, TString& error, EClustersMode mode) {
     if (!ValidateSettings(settings, error)) {
         return nullptr;

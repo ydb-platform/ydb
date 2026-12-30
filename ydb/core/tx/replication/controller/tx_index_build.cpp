@@ -445,7 +445,7 @@ public:
                     for (const auto wid : workers) {
                         const TWorkerId id(key.first, key.second, wid);
                         if (!Self->RemoveQueue.contains(id)) {
-                            ctx.Send(ctx.SelfID, new TEvPrivate::TEvRemoveWorker(key.first, key.second, wid));
+                            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(key.first, key.second, wid));
                         }
                     }
                     if (workers.empty()) {
@@ -552,7 +552,14 @@ class TController::TTxIndexReady: public TTxBase {
         }
 
         auto* object = Self->FindSchemaObject(*Replication, *base);
-        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+        if (!object || AnyOf(object->NotReplicatedIndexes, [&](const auto& entry) { return entry.SrcPath == name; })) {
+            return;
+        }
+
+        auto entries = object->NotReplicatedIndexes;
+        entries.push_back({name, TString(IndexBuildCancelledReason)});
+        SortBy(entries, [](const auto& entry) { return entry.SrcPath; });
+        if (SetNotReplicatedIndexes(*object, entries)) {
             PersistSchemaObject(db, Replication->GetId(), *object);
         }
     }
@@ -652,14 +659,14 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (SavedTxId) {
-            ctx.Send(TxIdEvent->Sender, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(SavedTxId));
+            ctx.Send(TxIdEvent->Sender, NActors::NewEvent<TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved>(SavedTxId));
         }
 
         if (Finished) {
             Self->IndexReadyActors.erase(std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId));
             Replication->Progress(ctx);
             if (Self->DeferredAlters.contains(Replication->GetId()) && !Self->HasPendingAlter(Replication->GetId())) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(Replication->GetId()));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(Replication->GetId()));
             }
         }
     }

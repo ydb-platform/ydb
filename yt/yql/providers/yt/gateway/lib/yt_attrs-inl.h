@@ -25,7 +25,7 @@ void PrepareCommonAttributes(
     if (auto optimizeFor = execCtx->Options_.Config()->OptimizeFor.Get(cluster)) {
         attrs["optimize_for"] = ToString(*optimizeFor);
     }
-    if (auto ttl = execCtx->Options_.Config()->TempTablesTtl.Get().GetOrElse(TDuration::Zero())) {
+    if (auto ttl = GetTempTablesTtl(*execCtx->Options_.Config(), cluster)) {
         attrs["expiration_timeout"] = ttl.MilliSeconds();
     }
 

@@ -2,6 +2,7 @@
 #include "abstract.h"
 #include "aggr_common.h"
 #include "functions.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace CH {
 enum class AggFunctionId;
@@ -141,7 +142,7 @@ public:
         : Inputs(input)
         , Output(output)
         , AggregationId(aggregationId) {
-        YDB_LOG_VERIFY(Inputs.size() <= 1);
+        YDB_LOG_VERIFY_OR_THROW(Inputs.size() <= 1);
     }
 
     TString DebugString() const;

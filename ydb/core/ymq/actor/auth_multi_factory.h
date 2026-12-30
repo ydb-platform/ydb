@@ -66,7 +66,6 @@ public:
         : RequestHolder_(std::move(data.SQSRequest))
         , Callback_(std::move(data.HTTPCallback))
         , RequestId_(RequestHolder_->GetRequestId())
-        , EnableQueueLeader_(data.EnableQueueLeader)
         , PoolId_(data.ExecutorPoolID)
         , Signature_(std::move(data.AWSSignature))
         , Action_(std::move(data.Action))
@@ -131,7 +130,6 @@ protected:
     THolder<NKikimrClient::TSqsRequest> RequestHolder_;
     THolder<IReplyCallback> Callback_;
     const TString RequestId_;
-    const bool EnableQueueLeader_;
     const ui32 PoolId_;
     THolder<TAwsRequestSignV4> Signature_;
     THolder<TAccessKeySignature> AccessKeySignature_;

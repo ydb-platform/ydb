@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
@@ -26,7 +27,10 @@
 #include <ydb/library/wilson_ids/wilson.h>
 
 #include <util/generic/intrlist.h>
+#include <util/generic/scope.h>
 #include <util/string/vector.h>
+
+#include <limits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -596,7 +600,7 @@ public:
         ReadActorStateSpan = NWilson::TSpan(TWilsonKqp::ReadActorShardsResolve, ReadActorSpan.GetTraceId(),
             "Locate shards", NWilson::EFlags::AUTO_END);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, ReadActorStateSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, ReadActorStateSpan.GetTraceId());
     }
 
     void HandleResolve(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev) {
@@ -927,7 +931,7 @@ public:
             {"logPrefix", this->LogPrefix},
             {"readId", id},
             {"delay", delay});
-        TlsActivationContext->Schedule(delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+        TlsActivationContext->Schedule(delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
     }
 
     void DoRetryRead(ui64 id) {
@@ -1093,12 +1097,12 @@ public:
         FirstShardStarted = true;
 
         if (auto delay = ShardTimeout()) {
-            TlsActivationContext->Schedule(*delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+            TlsActivationContext->Schedule(*delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
         }
     }
 
     void NotifyCA() {
-        Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+        Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
     }
 
     TString DebugPrintContinuationToken(TString s) {
@@ -1125,7 +1129,7 @@ public:
             << "Read from column index " << columnIndex << ": got NULL from NOT NULL column");
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), NYql::NDqProto::StatusIds::INTERNAL_ERROR));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), NYql::NDqProto::StatusIds::INTERNAL_ERROR));
     }
 
     void HandleRead(TEvDataShard::TEvReadResult::TPtr ev) {
@@ -1381,6 +1385,13 @@ public:
         if (ResultColumns.empty()) {
             rowStats.AddStatistics({sizeof(ui64), sizeof(ui64)});
         }
+        const auto& top = Settings->GetVectorTopK();
+        if (top.GetReturnScores() || top.GetReturnCosineSimilarity()) {
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(float)});
+        }
+        if (top.GetReturnCosineSimilarity()) {
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(double)});
+        }
         return rowStats;
     }
 
@@ -1473,6 +1484,28 @@ public:
     NMiniKQL::TBytesStatistics PackCells(TResult& handle, i64& freeSpace) {
         auto& [shardId, result, batch, processedRows, packed, readId, seqNo] = handle;
         NMiniKQL::TBytesStatistics stats;
+        const auto& top = Settings->GetVectorTopK();
+        const auto& record = result->Get()->Record;
+        const bool returnCosineSimilarity = top.GetReturnCosineSimilarity();
+        const bool returnScores = top.GetReturnScores() || returnCosineSimilarity;
+        const bool hasScores = returnScores && record.VectorScoresSize() != 0;
+        const size_t scorePosition = Settings->ColumnsSize();
+        const size_t rowColumns = scorePosition + returnScores + returnCosineSimilarity;
+        if (hasScores) {
+            YQL_ENSURE(record.VectorScoresSize() == result->Get()->GetRowsCount(), "Invalid vector score count");
+            YQL_ENSURE(!returnCosineSimilarity || record.VectorCosineSimilaritiesSize() == record.VectorScoresSize(),
+                "Invalid cosine similarity count");
+        }
+        ui64 scoreRows = 0;
+        ui64 scoreVectorBytes = 0;
+        ui64 omittedScoreRows = 0;
+        Y_DEFER {
+            if (scoreRows) {
+                Counters->VectorScoreRows->Add(scoreRows);
+                Counters->VectorScoreEmbeddingPayloadBytes->Add(scoreVectorBytes);
+                Counters->VectorScoreOmittedRows->Add(omittedScoreRows);
+            }
+        };
         batch->reserve(batch->size());
         YDB_LOG_DEBUG("Entering PackCells for read result",
             {"logPrefix", this->LogPrefix},
@@ -1484,7 +1517,7 @@ public:
         for (size_t rowIndex = packed; rowIndex < result->Get()->GetRowsCount(); ++rowIndex) {
             const auto& row = result->Get()->GetCells(rowIndex);
             NUdf::TUnboxedValue* rowItems = nullptr;
-            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(Settings->ColumnsSize(), rowItems));
+            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(rowColumns, rowItems));
 
             i64 rowSize = 0;
             size_t columnIndex = 0;
@@ -1503,7 +1536,13 @@ public:
                 if (column.IsSystem) {
                     NMiniKQL::FillSystemColumn(rowItems[resultColumnIndex], shardId, column.Tag, column.TypeInfo);
                 } else {
-                    if (column.NotNull && row[columnIndex].IsNull()) {
+                    const bool scoreVector = returnScores && resultColumnIndex == top.GetColumn();
+                    const bool omittedVector = scoreVector && top.GetOmitVectorPayload() && hasScores;
+                    if (scoreVector) {
+                        scoreVectorBytes += row[columnIndex].Size();
+                        omittedScoreRows += omittedVector && row[columnIndex].IsNull();
+                    }
+                    if (column.NotNull && row[columnIndex].IsNull() && !omittedVector) {
                         ReportNullValue(result, columnIndex);
                         return stats;
                     }
@@ -1512,12 +1551,51 @@ public:
                 }
             }
 
+            if (returnScores) {
+                ++scoreRows;
+                const auto& embedding = rowItems[top.GetColumn()];
+                double distance;
+                if (hasScores) {
+                    distance = record.GetVectorScores(rowIndex);
+                } else {
+                    if (!VectorScoreClusters) {
+                        TString error;
+                        auto distanceSettings = NKMeans::MakeDistanceSettings(top.GetSettings());
+                        VectorScoreClusters = distanceSettings.vector_dimension()
+                            ? NKMeans::CreateClusters(distanceSettings, 0, error)
+                            : NKMeans::CreateClustersAutoDetect(std::move(distanceSettings), top.GetTargetVector(), 0, error);
+                        YQL_ENSURE(VectorScoreClusters, "Invalid vector score settings: " << error);
+                    }
+                    distance = embedding
+                        ? VectorScoreClusters->CalcDistance(embedding.AsStringRef(), top.GetTargetVector())
+                        : std::numeric_limits<double>::infinity();
+                }
+                rowSize += sizeof(double);
+                if (returnCosineSimilarity) {
+                    float similarity = -std::numeric_limits<float>::infinity();
+                    if (hasScores) {
+                        similarity = record.GetVectorCosineSimilarities(rowIndex);
+                    } else if (embedding) {
+                        similarity = NKMeans::CalcCosineSimilarity(embedding.AsStringRef(), top.GetTargetVector());
+                    }
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(similarity);
+                    rowItems[scorePosition + 1] = NUdf::TUnboxedValuePod(distance);
+                    rowSize += sizeof(float);
+                } else {
+                    const bool innerProduct = top.GetSettings().metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(static_cast<float>(innerProduct ? -distance : distance));
+                }
+            }
             stats.DataBytes += rowSize;
             stats.AllocatedBytes += GetRowSize(rowItems).AllocatedBytes;
             freeSpace -= rowSize;
             packed = rowIndex + 1;
 
             if (freeSpace <= 0) {
+                if (packed < result->Get()->GetRowsCount()) {
+                    // The buffered rows need another poll even if the shard has finished.
+                    NotifyCA();
+                }
                 break;
             }
         }
@@ -1627,7 +1705,7 @@ public:
                             IEventHandle::FlagTrackDelivery);
 
                         if (auto delay = ShardTimeout()) {
-                            TlsActivationContext->Schedule(*delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+                            TlsActivationContext->Schedule(*delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
                         }
                     } else {
                         Reads[id].Finished = true;
@@ -1725,9 +1803,9 @@ public:
             for (size_t i = 0; i < Reads.size(); ++i) {
                 ResetRead(i);
             }
-            Send(::MainPipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            Send(::MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             if (UseFollowers) {
-                Send(::FollowersPipeCacheId, new TEvPipeCache::TEvUnlink(0));
+                Send(::FollowersPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             }
         }
         if (ReadActorSpan) {
@@ -1755,7 +1833,7 @@ public:
             ReadActorSpan.EndError(issues.ToOneLineString());
         }
 
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
     TMaybe<google::protobuf::Any> ExtraData() override {
@@ -1819,6 +1897,7 @@ private:
 
     NMiniKQL::TBytesStatistics BytesStats;
     ui64 ReceivedRowCount = 0;
+    std::unique_ptr<NKMeans::IClusters> VectorScoreClusters;
     ui64 ScannedRowCount = 0;  // Actual rows scanned (for VectorTopK, may differ from ReceivedRowCount)
     ui64 ScannedBytesCount = 0;
     ui64 ProcessedRowCount = 0;

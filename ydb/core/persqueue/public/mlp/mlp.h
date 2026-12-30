@@ -140,7 +140,7 @@ struct TWriterSettings {
         std::optional<TString> MessageGroupId;
         std::optional<TString> MessageDeduplicationId;
         std::unordered_multimap<TString, TString> Attributes;
-        TDuration Delay;
+        std::optional<TDuration> Delay; // The default delay of the consumer is used if it is not set.
     };
     std::vector<TMessage> Messages;
 
@@ -158,7 +158,6 @@ struct TReaderSettings {
     std::optional<TDuration> WaitTime;
     std::optional<TDuration> ProcessingTimeout;
     ui32 MaxNumberOfMessage = 1;
-    std::vector<TString> SkipMessageGroups; // TODO remove after SQS migration was finished
 
     // SQS FIFO receive-request-attempt-id replay. When set, repeated reads with the same
     // attempt id within the configured period return the same messages.

@@ -2,9 +2,18 @@
 
 #include <yt/yt/core/misc/guid.h>
 
+#include <library/cpp/yt/yson/consumer.h>
+
 namespace NYT::NObjectClient {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+void Serialize(
+    const TVersionedObjectId& id,
+    NYson::IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(ToString(id));
+}
 
 NYPath::TYPath FromObjectId(TObjectId id)
 {
@@ -96,6 +105,7 @@ bool IsVersionedType(EObjectType type)
         case EObjectType::TabletNodeMap:
         case EObjectType::ChaosNodeMap:
         case EObjectType::Orchid:
+        case EObjectType::Plugin:
         case EObjectType::AccountMap:
         case EObjectType::UserMap:
         case EObjectType::GroupMap:

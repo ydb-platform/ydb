@@ -12,6 +12,8 @@
 
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/generic/is_in.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
@@ -773,7 +775,11 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
         return Self->GetVolatileTxManager().ProcessReadSet(rs, std::move(ack), txc);
     }
 
-    if (step <= OutdatedReadSetStep()) {
+    auto op = Self->TransQueue.FindTxInFly(txId);
+    const bool outdated = step <= OutdatedReadSetStep();
+    const auto* writeOp = op ? TWriteOperation::TryCastWriteOperation(op) : nullptr;
+    const bool retryableCommit = writeOp && writeOp->GetCommitId();
+    if (outdated && !retryableCommit) {
         YDB_LOG_INFO_CTX(ctx, "Outdated readset",
             {"step", step},
             {"txId", txId},
@@ -789,7 +795,7 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
     // But it's also possible tx was executed on this tablet but its step
     // is not finished yet (e.g. due to out-of-order). In this case we should
     // store ack and send it after its step become outdated.
-    if (!Self->TransQueue.Has(txId)) {
+    if (!op) {
         YDB_LOG_INFO_CTX(ctx, "Unexpected readset in state",
             {"state", Self->State},
             {"step", step},
@@ -801,16 +807,14 @@ bool TPipeline::SaveInReadSet(const TEvTxProcessing::TEvReadSet &rs,
         return false;
     }
 
-    TOperation::TPtr op = Self->TransQueue.FindTxInFly(txId);
-    Y_ENSURE(op);
-
     bool isActive = op->IsCompleted() || op->IsExecuting() || op->IsWaitingDependencies();
     bool isVolatile = op->HasVolatilePrepareFlag();
 
     // Avoid persisting small readsets and keep them delayed in memory instead
     // Note: readsets are usually 2 bytes with a single decision proto field
     if (isActive || isVolatile || rs.Record.GetReadSet().size() <= 8) {
-        if (isVolatile && !op->GetStep() && !op->GetPredictedStep()) {
+        // A retryable attempt can still classify an outdated vote after it gets a plan.
+        if (isVolatile && !outdated && !op->GetStep() && !op->GetPredictedStep()) {
             op->SetPredictedStep(step);
             AddPredictedPlan(step, txId, ctx);
         }
@@ -1247,13 +1251,6 @@ ui64 TPipeline::OutdatedCleanupStep() const
     return LastPlannedTx.Step;
 }
 
-ui64 TPipeline::AllowedSchemaStep() const {
-    // Database freeze may advance the write edge beyond the mediator step for
-    // its final resolved record. Every planned write after thaw must respect
-    // the same floor as immediate writes, including after a reboot.
-    return Max(LastPlannedTx.Step + 1, Self->SnapshotManager.GetImmediateWriteEdge().Step + 1);
-}
-
 ui64 TPipeline::AllowedDataStep() const
 {
     ui64 latestStep = 0;
@@ -1263,7 +1260,7 @@ ui64 TPipeline::AllowedDataStep() const
     }
 
     return Max(
-        AllowedSchemaStep(),
+        LastPlannedTx.Step + 1,
         latestStep ? latestStep + 1 : TAppData::TimeProvider->Now().MilliSeconds());
 }
 
@@ -1480,8 +1477,8 @@ void TPipeline::ProcessDisconnected(ui32 nodeId)
 {
     for (auto &pr : ActiveOps) {
         if (pr.second->HasProcessDisconnectsFlag()) {
-            auto *ev = new TDataShard::TEvPrivate::TEvNodeDisconnected(nodeId);
-            pr.second->AddInputEvent(new IEventHandle(Self->SelfId(), Self->SelfId(), ev));
+            auto *ev = NActors::NewEvent<TDataShard::TEvPrivate::TEvNodeDisconnected>(nodeId);
+            pr.second->AddInputEvent(IEventHandle::Create(Self->SelfId(), Self->SelfId(), ev));
             AddCandidateOp(pr.second);
         }
     }
@@ -1813,6 +1810,22 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
             return writeOp;
     }
 
+    if (rec.GetCommitId()) {
+        const auto tabletId = Self->TabletID();
+        const auto& locks = rec.GetLocks();
+        const bool rollback = writeOp->IsImmediate() && locks.GetOp() == NKikimrDataEvents::TKqpLocks::Rollback;
+        const bool prepare = writeOp->HasVolatilePrepareFlag()
+            && IsIn(locks.GetSendingShards(), tabletId) && IsIn(locks.GetReceivingShards(), tabletId);
+        const bool commit = locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit && locks.LocksSize()
+            && (writeOp->IsImmediate() || prepare);
+        if (rec.OperationsSize() || rec.GetLockTxId() || (!rollback && !commit)) {
+            badRequest(NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST,
+                "CommitId requires an immediate rollback or a lock-only commit in immediate or volatile prepare mode. "
+                "Volatile prepare requires the shard in both SendingShards and ReceivingShards");
+            return writeOp;
+        }
+    }
+
     bool hasWriteSeqNum = false;
     size_t opsWithWriteSeqNum = 0;
     std::optional<ui64> writerIndex;
@@ -1900,8 +1913,10 @@ TOperation::TPtr TPipeline::BuildOperation(NEvents::TDataEvents::TEvWrite::TPtr&
         writeOp->SetGlobalWriterFlag();
     }
 
-    // Make config checks for immediate op.
-    if (writeOp->IsImmediate()) {
+    // Skip both overrides for IMMEDIATE commits and rollbacks with CommitId.
+    // ForceOnline would wait for a plan step that KQP never schedules.
+    // ForceDirty could acknowledge the result or cleanup before it is durable in LocalDB.
+    if (writeOp->IsImmediate() && !rec.GetCommitId()) {
         if (Config.NoImmediate() || (Config.ForceOnlineRW())) {
             YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Force immediate writeOp to online according to config",
                 {"txId", writeOp->GetTxId()},

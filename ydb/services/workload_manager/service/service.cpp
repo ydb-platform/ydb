@@ -111,9 +111,14 @@ public:
         const auto& event = ev->Get()->Record;
 
         WorkloadManagerConfig = event.GetConfig().GetWorkloadManagerConfig();
-        EnabledResourcePools = event.GetConfig().GetFeatureFlags().GetEnableResourcePools() || WorkloadManagerConfig.GetEnabled();
-        EnabledResourcePoolsOnServerless =
+        const bool enabled = event.GetConfig().GetFeatureFlags().GetEnableResourcePools() || WorkloadManagerConfig.GetEnabled();
+        const bool enabledOnServerless =
             event.GetConfig().GetFeatureFlags().GetEnableResourcePoolsOnServerless() || WorkloadManagerConfig.GetEnabled();
+        if (EnabledResourcePools != enabled || EnabledResourcePoolsOnServerless != enabledOnServerless) {
+            EnabledResourcePools = enabled;
+            EnabledResourcePoolsOnServerless = enabledOnServerless;
+            Send(MakeResourcePoolRegistryId(SelfId().NodeId()), new TEvPrivate::TEvResourcePoolsEnabled(enabled, enabledOnServerless));
+        }
         EnableResourcePoolsCounters = event.GetConfig().GetFeatureFlags().GetEnableResourcePoolsCounters();
         // TODO: On disable, clear WM pool policy and subscriptions in the scheduler, preserving live query accounting.
         // Ignore late updates from old subscriptions and rediscover pools on enable as on first startup.

@@ -163,8 +163,8 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
                     if (element.IsColumnAccess()) { originals[output] = element.GetColumnAccess(); }
                 }
             } else if (item.Current->Kind == EOperator::Replicate) {
-                auto* port = static_cast<TOpReplicate*>(item.Current);
-                for (const auto& [input, output] : port->GetRebindings().Items()) { originals[output] = input; }
+                auto* replicateOutput = static_cast<TOpReplicate*>(item.Current);
+                for (const auto& [input, output] : replicateOutput->GetRebindings().Items()) { originals[output] = input; }
             }
         }
         TVector<TString> sourceColumns;
@@ -388,10 +388,47 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
-    Y_UNIT_TEST(AggregationTraitsAbsentFromCurrentRboRequestFallback) {
-        for (const TString sql : {"SELECT MIN_BY(value, id) FROM t;", "SELECT MAX_BY(id, value) FROM t;"}) {
+    Y_UNIT_TEST(MinMaxByResultTypes) {
+        for (const TString grouping : {"", " GROUP BY a", " GROUP BY ROLLUP(a)"}) {
             TFixture f;
-            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(sql), TNewYqlParserFallback, "unsupported RBO aggregation traits");
+            auto root = f.Run("SELECT MIN_BY(id, a), MaxBy(value, id), MINBY(id, value), MAX_BY(value, value), "
+                "MAX_BY(id, NULL), MIN_BY(NULL, id) FROM t" + grouping + ";");
+            auto annotator = CreateTypeAnnotationTransformer(CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+            TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+            UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
+            const TVector<TString> types = {grouping == " GROUP BY a" ? "Int64" : "Optional<Int64>",
+                "Optional<String>", "Optional<Int64>", "Optional<String>", "Optional<Int64>", "Null"};
+            const auto& columns = root->GetColumns().Items();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), types.size());
+            for (size_t i = 0; i < columns.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatType(root->GetInput()->GetIUType(columns[i].first, f.ExprCtx)), types[i], grouping << " column " << i);
+            }
+            f.Lower();
+        }
+    }
+
+    Y_UNIT_TEST(MinMaxByUnsupportedVariantsRequestFallback) {
+        for (const TString sql : {"SELECT MIN_BY(value, id, 2) FROM t;", "SELECT MAX_BY(DISTINCT id, value) FROM t;"}) {
+            TFixture f;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(sql), TNewYqlParserFallback, "MIN_BY/MAX_BY with limit or DISTINCT");
+        }
+        TFixture f;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run("SELECT MIN_BY(value, id) OVER () FROM t;"), TNewYqlParserFallback, "window function");
+    }
+
+    Y_UNIT_TEST(SetPresentationHintsFollowOuterSort) {
+        for (const TString op : {"UNION ALL", "UNION", "INTERSECT", "EXCEPT"}) {
+            for (const bool sorted : {false, true}) {
+                TFixture f;
+                auto root = f.Run("SELECT value AS z, id AS a FROM t " + op
+                    + " SELECT value AS z, id AS a FROM t" + (sorted ? " ORDER BY a;" : ";"));
+                const auto& columns = root->GetColumns().Items();
+                UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(columns[0].second, "z");
+                UNIT_ASSERT_VALUES_EQUAL(columns[1].second, "a");
+                UNIT_ASSERT_VALUES_EQUAL(root->GetQueryColumns(),
+                    sorted ? TVector<TString>{} : (TVector<TString>{"z", "a"}));
+            }
         }
     }
 
@@ -520,17 +557,17 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
     }
 
     // Shared computation and independent consumer identity are separate invariants:
-    // one read should feed two ports with disjoint IU sets.
+    // one read should feed two Replicate outputs with disjoint IU sets.
     Y_UNIT_TEST(CteReferencesShareProducerAndHaveDisjointIds) {
         TFixture f;
         auto root = f.Run("WITH c(k) AS (SELECT id + 1 FROM t) "
             "SELECT l.k AS a, r.k AS b FROM c AS l JOIN c AS r ON l.k = r.k;");
         UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Source).size(), 1);
-        auto ports = f.Find(*root, EOperator::Replicate);
-        UNIT_ASSERT_VALUES_EQUAL(ports.size(), 2);
-        UNIT_ASSERT(!ports[0]->GetOutputIUs().HasAny(ports[1]->GetOutputIUs()));
-        auto* a = static_cast<TOpReplicate*>(ports[0]);
-        auto* b = static_cast<TOpReplicate*>(ports[1]);
+        auto replicateOutputs = f.Find(*root, EOperator::Replicate);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutputs.size(), 2);
+        UNIT_ASSERT(!replicateOutputs[0]->GetOutputIUs().HasAny(replicateOutputs[1]->GetOutputIUs()));
+        auto* a = static_cast<TOpReplicate*>(replicateOutputs[0]);
+        auto* b = static_cast<TOpReplicate*>(replicateOutputs[1]);
         UNIT_ASSERT_EQUAL(&a->GetReplicate(), &b->GetReplicate());
     }
 
@@ -591,7 +628,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
-    // Named query aliases must share a producer while their self-join ports
+    // Named query aliases must share a producer while their Replicate outputs
     // define disjoint IUs. Reimport also checks annotation/AST immutability.
     Y_UNIT_TEST(PreambleLambdasAndNamedQueriesLowerDirectly) {
         TFixture f;
@@ -599,9 +636,9 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
             "$q = (SELECT $inc(id) AS k FROM t); $alias = $q; "
             "$offset = 100; SELECT l.k, r.k FROM $q AS l JOIN $alias AS r ON l.k = r.k ORDER BY l.k LIMIT 2;");
         UNIT_ASSERT_VALUES_EQUAL(f.Find(*root, EOperator::Source).size(), 1);
-        const auto ports = f.Find(*root, EOperator::Replicate);
-        UNIT_ASSERT_VALUES_EQUAL(ports.size(), 2);
-        UNIT_ASSERT(!ports[0]->GetOutputIUs().HasAny(ports[1]->GetOutputIUs()));
+        const auto replicateOutputs = f.Find(*root, EOperator::Replicate);
+        UNIT_ASSERT_VALUES_EQUAL(replicateOutputs.size(), 2);
+        UNIT_ASSERT(!replicateOutputs[0]->GetOutputIUs().HasAny(replicateOutputs[1]->GetOutputIUs()));
         auto annotator = CreateTypeAnnotationTransformer(CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
         TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
         UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());

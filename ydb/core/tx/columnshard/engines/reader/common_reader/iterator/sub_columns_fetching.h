@@ -582,7 +582,7 @@ public:
             JsonPaths.emplace_back(NArrow::NAccessor::NSubColumns::ToJsonPath(subColumn));
         }
         for (const auto& jsonPath : JsonPaths) {
-            auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPath(jsonPath);
+            auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
             YDB_LOG_VERIFY(parsedPath.IsSuccess(),
                 {"path", jsonPath},
                 {"error", parsedPath.GetErrorMessage()});

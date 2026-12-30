@@ -21,8 +21,6 @@ using namespace NKqp;
 using namespace NYql;
 using namespace NNodes;
 
-const THashSet<TString> SupportedAggregationFunctions = {"sum", "min", "max", "count", "distinct", "avg", "variance_1_1", "some"};
-
 std::pair<TString, const TKikimrTableDescription*> ResolveTable(const TExprNode* kqpTableNode, TExprContext& ctx,
     const TString& cluster, const TKikimrTablesData& tablesData)
 {
@@ -393,7 +391,7 @@ TStatus ComputeTypes(TIntrusivePtr<TOpAggregate> aggregate, TRBOContext& ctx) {
     for (const auto& [result, traits] : aggregate->GetAggregationTraits().Items()) {
         const auto originalColName = TString(ctx.ExprCtx.GetIndexAsString(traits.Input));
         const auto& aggFunction = traits.AggFunction;
-        Y_ENSURE(SupportedAggregationFunctions.contains(aggFunction), TStringBuilder() << "Unsupported aggregation function: " << aggFunction;);
+        Y_ENSURE(IsSupportedRboAggregation(aggFunction), "Unsupported aggregation function: " << aggFunction);
         const auto resultColName = ctx.ExprCtx.GetIndexAsString(result);
         const auto it = aggTraitsMap.find(originalColName);
         Y_ENSURE(it != aggTraitsMap.end(), "Cannot find aggregation input " << originalColName
@@ -402,6 +400,12 @@ TStatus ComputeTypes(TIntrusivePtr<TOpAggregate> aggregate, TRBOContext& ctx) {
 
         if (aggFunction == "count") {
             aggFieldType = ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Uint64);
+        } else if (aggFunction == "min_by" || aggFunction == "max_by") {
+            // The input and result are the same candidate, except for NULL
+            // padding added to required candidates by mixed DISTINCT expansion.
+            if (traits.Unwrap && !scalarAggregation) {
+                aggFieldType = &RemoveOptionality(*aggFieldType);
+            }
         } else if (aggFunction == "sum") {
             Y_ENSURE(GetSumResultType(pos, *it->second, aggFieldType, ctx.ExprCtx), "Unsupported type for sum aggregation function");
         } else if (aggFunction == "avg") {
@@ -887,7 +891,7 @@ TStatus TOpRoot::ComputeTypes(TRBOContext& ctx) {
             if (!replicate || it->second != replicate) {
                 ctx.ExprCtx.AddError(TIssue(ctx.ExprCtx.GetPosition(op->Pos),
                     TStringBuilder() << "Shared RBO " << op->GetExplainName()
-                        << ": sharing requires distinct ports of the same Replicate"));
+                        << ": sharing requires distinct outputs of the same Replicate"));
                 return TStatus::Error;
             }
             continue;

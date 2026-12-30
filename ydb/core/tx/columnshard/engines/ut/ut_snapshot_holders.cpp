@@ -281,6 +281,30 @@ Y_UNIT_TEST_SUITE(TSnapshotHoldersTests) {
         }
     }
 
+    Y_UNIT_TEST(CouldUseTruncateAtMinSnapshotForNewReads) {
+        const auto pathId = TInternalPathId::FromRawValue(1);
+        const TLegacySnapshotHolders holders(Step(10), {});
+
+        UNIT_ASSERT(!holders.CouldUseTruncate(pathId, Step(9)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, Step(10)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, Step(11)));
+    }
+
+    Y_UNIT_TEST(CouldUseTruncateAtOldestRegisteredSnapshot) {
+        const ui64 schemeShardId = 777;
+        const auto pathId = TInternalPathId::FromRawValue(1);
+        const auto ssPathId = NColumnShard::TSchemeShardLocalPathId::FromRawValue(20);
+        NTest::TTestPathIdTranslator translator;
+        translator.Add(pathId, { ssPathId });
+        const TTableId tableId(schemeShardId, ssPathId.GetRawValue(), 0);
+        auto registry = CreateSnapshotRegistry({ { tableId, TRowVersion(10, 2) }, { tableId, TRowVersion(15, 1) } });
+        const TRegistrySnapshotHolders holders(Step(20), registry, schemeShardId, translator);
+
+        UNIT_ASSERT(!holders.CouldUseTruncate(pathId, TSnapshot(10, 1)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, TSnapshot(10, 2)));
+        UNIT_ASSERT(holders.CouldUseTruncate(pathId, TSnapshot(10, 3)));
+    }
+
     Y_UNIT_TEST(ConstructorVerifiesInvariants) {
 #ifndef _win_
         const int unsortedTxs = RunInChild([] {

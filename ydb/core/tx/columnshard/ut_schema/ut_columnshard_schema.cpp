@@ -592,12 +592,13 @@ std::vector<std::pair<ui32, ui64>> TestTiers(bool reboots, const bool standalone
             csControllerGuard->OverrideTierConfigs(runtime, sender, TTestSchema::BuildSnapshot(specs[i]));
         }
 
+        // After a restart, TTL can commit beyond the last schema or write step.
+        planStep = TPlanStep{ csControllerGuard->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep() + 1 };
         if (reboots) {
             Cerr << "INTERMEDIATE REBOOT(" << i << ")" << Endl;
             RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         }
 
-        planStep = planStep + 1;
         AdvanceMediatorTime(runtime, sender, planStep.Val());
 
         // Read data after eviction

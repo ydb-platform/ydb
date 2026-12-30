@@ -14,6 +14,7 @@ namespace NKikimr::NBlobDepot {
 
         ui32 MaxItems = 10'000;
 
+        bool Admitted = false;
         bool Finished = false;
         bool MoreData = false;
 
@@ -30,6 +31,7 @@ namespace NKikimr::NBlobDepot {
             , Request(std::move(predecessor.Request))
             , KeepIndex(predecessor.KeepIndex)
             , DoNotKeepIndex(predecessor.DoNotKeepIndex)
+            , Admitted(predecessor.Admitted)
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
@@ -41,6 +43,15 @@ namespace NKikimr::NBlobDepot {
 
             Y_ABORT_UNLESS(Self->Data->IsLoaded());
 
+            if (!Admitted && Self->Config.HasRecommissionGeneration()) {
+                if (Self->RecommissionClosing) {
+                    Finish("group is switching to physical service");
+                    return true;
+                }
+                // A barrier may need several transactions to delete the covered keys.
+                Admitted = true;
+                ++Self->RecommissionGcInFlight;
+            }
             if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
                 Finish("bridge group generation changed", NKikimrProto::RACE);
                 return true;
@@ -74,6 +85,9 @@ namespace NKikimr::NBlobDepot {
                 Self->Execute(std::make_unique<TTxCollectGarbage>(*this));
             } else {
                 Finish(std::nullopt);
+            }
+            if (Admitted && !MoreData && !--Self->RecommissionGcInFlight) {
+                Self->OnRecommissionGcDrained();
             }
         }
 
@@ -122,6 +136,7 @@ namespace NKikimr::NBlobDepot {
 
             barrierGenCtr = genCtr;
             barrierGenStep = collectGenStep;
+            Self->TrackRecommissionBarrier(tabletId, channel);
 
             Self->BarrierServer->ValidateBlobInvariant(tabletId, channel);
 

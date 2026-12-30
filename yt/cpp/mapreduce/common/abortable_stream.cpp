@@ -29,7 +29,10 @@ public:
     {
         auto guard = Guard(Lock_);
         IsAborted_ = true;
-        CurrentFuture_.Cancel(TError("Stream was aborted"));
+        // A request cancelled while waiting for headers can be aborted before its first read.
+        if (CurrentFuture_) {
+            CurrentFuture_.Cancel(TError("Stream was aborted"));
+        }
     }
 
     bool IsAborted() const override

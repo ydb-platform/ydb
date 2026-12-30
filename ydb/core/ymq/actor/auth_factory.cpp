@@ -6,10 +6,7 @@ namespace NKikimr::NSQS {
 
 void TAuthFactory::RegisterAuthActor(TActorSystem& system, TAuthActorData&& data)
 {
-    IActor* const actor = CreateProxyActionActor(
-        *data.SQSRequest,
-        std::move(data.HTTPCallback),
-        data.EnableQueueLeader);
+    IActor* const actor = CreateActionActor(*data.SQSRequest, std::move(data.HTTPCallback));
 
     system.Register(actor, NActors::TMailboxType::HTSwap, data.ExecutorPoolID);
 }

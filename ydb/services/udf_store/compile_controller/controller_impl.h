@@ -288,6 +288,7 @@ private:
 
     std::deque<TGapKey> Queue;
     THashSet<TGapKey, TGapKeyHash> Queued;
+    THashSet<TGapKey, TGapKeyHash> DeferredUntilTick;
     THashMap<TGapKey, TAssignment, TGapKeyHash> Assignments;
     THashMap<TGapKey, TAttemptState, TGapKeyHash> Attempts;
 

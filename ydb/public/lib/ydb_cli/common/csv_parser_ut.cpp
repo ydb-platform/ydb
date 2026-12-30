@@ -30,7 +30,8 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         for (const auto& [name, value] : estimatedResult) {
             auto it = values.find(name);
             UNIT_ASSERT_UNEQUAL(it, values.end());
-            AssertValuesEqual(value, it->second);
+            UNIT_ASSERT_VALUES_EQUAL(FormatType(it->second.GetType()), FormatType(value.GetType()));
+            AssertValuesEqual(it->second, value);
         }
     }
 
@@ -46,16 +47,20 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         AssertValuesEqual(valueBuilder.Build(), estimatedResult);
     }
 
-    void CommonTestBuildList(TString&& header, std::vector<TString>&& data, const TValue& estimatedResult) {
+    void CommonTestBuildList(TString&& header, std::vector<TString>&& data, const TValue& estimatedResult,
+                             const std::optional<TString>& nullValue = TString()) {
         std::map<std::string, TType> columnTypes;
         for (auto member : estimatedResult.GetType().GetProto().list_type().item().struct_type().members()) {
             columnTypes.insert({member.name(), member.type()});
         }
 
-        TCsvParser parser(std::move(header), ',', "", &columnTypes, nullptr);
+        TCsvParser parser(std::move(header), ',', nullValue, &columnTypes, nullptr);
         parser.BuildLineType();
         TValue builtResult = parser.BuildList(data, "testFile.csv", 0);
         AssertValuesEqual(builtResult, estimatedResult);
+
+        google::protobuf::Arena arena;
+        AssertValuesEqual(parser.BuildListOnArena(data, "testFile.csv", &arena, 0), estimatedResult);
     }
 
     TValue MakeStruct(const TString& name, const TValue& value) {
@@ -142,6 +147,25 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
     }
 
     Y_UNIT_TEST(DateTypesTestBuildList) {
+        // A pre-epoch record uses signed counts, while the next record uses ISO timestamps.
+        CommonTestBuildList("day,started,finished,elapsed", {
+            "-1,-2,-500000,1500000",
+            "1970-01-02,1970-01-02T00:00:01Z,1970-01-02T00:00:01.250000Z,250000",
+        }, TValueBuilder().BeginList()
+            .AddListItem().BeginStruct()
+                .AddMember("day").Date32(std::chrono::sys_time<TWideDays>(TWideDays(-1)))
+                .AddMember("started").Datetime64(std::chrono::sys_time<TWideSeconds>(TWideSeconds(-2)))
+                .AddMember("finished").Timestamp64(std::chrono::sys_time<TWideMicroseconds>(TWideMicroseconds(-500000)))
+                .AddMember("elapsed").Interval64(TWideMicroseconds(1500000))
+            .EndStruct()
+            .AddListItem().BeginStruct()
+                .AddMember("day").Date32(std::chrono::sys_time<TWideDays>(TWideDays(1)))
+                .AddMember("started").Datetime64(std::chrono::sys_time<TWideSeconds>(TWideSeconds(86401)))
+                .AddMember("finished").Timestamp64(std::chrono::sys_time<TWideMicroseconds>(TWideMicroseconds(86401250000)))
+                .AddMember("elapsed").Interval64(TWideMicroseconds(250000))
+            .EndStruct()
+        .EndList().Build());
+
         CommonTestBuildList(
             "dateIso8601,dateTimeIso8601,timestampIso8601,date,datetime,timestamp,interval,tzDate,tzDatetime,tzTimestamp",
             {
@@ -199,6 +223,8 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         CommonTestParams("name", "строка", {{"$name", TValueBuilder().OptionalUtf8("строка").Build()}});
         CommonTestParams("name", "\"\"", {{"$name", TValueBuilder().OptionalUtf8({}).Build()}});
         CommonTestParams("name", "данные", {{"$name", TValueBuilder().Pg(TPgValue(TPgValue::VK_TEXT, "данные", TPgType("some_type"))).Build()}});
+        CommonTestParams("name", "\"\"", {{"$name", TValueBuilder().Pg(TPgValue(TPgValue::VK_NULL, {}, TPgType("text"))).Build()}});
+        CommonTestParams("tags", "[red;green;]", {{"$tags", TValueBuilder().Yson("[red;green;]").Build()}});
     }
 
     Y_UNIT_TEST(OtherPrimitiveTypesTestValue) {
@@ -257,6 +283,44 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
                 .EndList().Build());
     }
 
+    Y_UNIT_TEST(MixedNullableColumnsInBatch) {
+        // The marker is literal data in required columns. Empty strings are
+        // present values when a nonempty marker is configured.
+        CommonTestBuildList("key,unused,quantity,amount,note", {
+            "NULL,skip,NULL,12.50,",
+            ",skip,255,NULL,NULL",
+        }, TValueBuilder().BeginList()
+            .AddListItem().BeginStruct()
+                .AddMember("key").String("NULL")
+                .AddMember("quantity").OptionalUint8({})
+                .AddMember("amount").BeginOptional().Decimal(TDecimalValue("12.50", 12, 2)).EndOptional()
+                .AddMember("note").OptionalUtf8("")
+            .EndStruct()
+            .AddListItem().BeginStruct()
+                .AddMember("key").String("")
+                .AddMember("quantity").OptionalUint8(255)
+                .AddMember("amount").EmptyOptional(TTypeBuilder().Decimal(TDecimalType(12, 2)).Build())
+                .AddMember("note").OptionalUtf8({})
+            .EndStruct()
+        .EndList().Build(), "NULL");
+    }
+
+    Y_UNIT_TEST(InvalidOptionalFieldInBatch) {
+        const std::map<std::string, TType> types = {
+            {"count", TTypeBuilder().BeginOptional().Primitive(EPrimitiveType::Int16).EndOptional().Build()},
+            {"enabled", TTypeBuilder().Primitive(EPrimitiveType::Bool).Build()},
+        };
+        TCsvParser parser("count,enabled", ',', "", &types);
+        parser.BuildLineType();
+        google::protobuf::Arena arena;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildListOnArena({",true", "42x,false"}, "data.csv", &arena, 7), TCsvParseException,
+            "in line 8 in column `count` in file `data.csv`:\nExpected Int16 value, received: \"42x\".");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            parser.BuildListOnArena({"42,yes"}, "data.csv", &arena, 7), TCsvParseException,
+            "in line 7 in column `enabled` in file `data.csv`:\nExpected bool value");
+    }
+
     Y_UNIT_TEST(EdgeValuesTestParams) {
         CommonTestParams("name", "255", {{"$name", TValueBuilder().Uint8(255).Build()}});
         CommonTestParams("name", "65535", {{"$name", TValueBuilder().Uint16(65535).Build()}});
@@ -280,6 +344,20 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
     }
 
     Y_UNIT_TEST(MultipleFields) {
+        // A nullable tagged amount must retain its currency and precision even when missing.
+        const auto amount = TTypeBuilder().BeginTagged("USD").Decimal(TDecimalType(12, 2)).EndTagged().Build();
+        CommonTestParams("order,amount,metadata", R"(A-17,,"{""paid"":false}")", {
+            {"$order", TValueBuilder().Utf8("A-17").Build()},
+            {"$amount", TValueBuilder().EmptyOptional(amount).Build()},
+            {"$metadata", TValueBuilder().JsonDocument(R"({"paid":false})").Build()},
+        });
+        CommonTestParams("order,amount,metadata", R"(A-18,12.50,"{""paid"":true}")", {
+            {"$order", TValueBuilder().Utf8("A-18").Build()},
+            {"$amount", TValueBuilder().BeginOptional().BeginTagged("USD")
+                .Decimal(TDecimalValue("12.50", 12, 2)).EndTagged().EndOptional().Build()},
+            {"$metadata", TValueBuilder().JsonDocument(R"({"paid":true})").Build()},
+        });
+
         CommonTestParams("a,b,c,d", "строка,187.201,false,\"\"", {
             {"$a", TValueBuilder().Utf8("строка").Build()},
             {"$b", TValueBuilder().OptionalDouble(187.201).Build()},
@@ -299,6 +377,37 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
             .EndStruct()
             .Build()
         );
+    }
+
+    Y_UNIT_TEST(CsvQueryParameterErrors) {
+        // The same input can bind separate named parameters or a single struct.
+        const std::map<TString, TValue> params = {
+            {"$sku", TValueBuilder().Utf8("A-17").Build()},
+            {"$enabled", TValueBuilder().Bool(true).Build()},
+        };
+        const auto item = TValueBuilder().BeginStruct()
+            .AddMember("sku").Utf8("A-17")
+            .AddMember("enabled").Bool(true)
+            .EndStruct().Build();
+
+        for (const char* row : {"A-17", "A-17,true,unexpected"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(CommonTestParams("sku,enabled", row, params), TCsvParseException, row);
+            UNIT_ASSERT_EXCEPTION_CONTAINS(CommonTestValue("sku,enabled", row, item), TCsvParseException, row);
+        }
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestValue("sku,status", "A-17,true", item), TCsvParseException, "No member \"enabled\"");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestParams("sku,enabled", "A-17,yes", params), TCsvParseException, "Expected bool value");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            CommonTestParams("sku,enabled", "A\"17,true", params), TCsvParseException, "in column `sku`");
+
+        const std::map<std::string, TType> types = {{"$enabled", params.at("$enabled").GetType()}};
+        const std::map<TString, TString> sources = {{"$enabled", "param file defaults.json"}};
+        TCsvParser parser("sku,enabled", ',', "", &types, &sources);
+        TParamsBuilder builder;
+        TString row = "A-17,true";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(parser.BuildParams(row, builder, {}), TCsvParseException,
+            "Parameter $enabled value found in more than one source: stdin, param file defaults.json");
     }
 
     Y_UNIT_TEST(RepeatedEscaping) {

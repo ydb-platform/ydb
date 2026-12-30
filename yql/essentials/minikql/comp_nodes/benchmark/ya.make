@@ -1,3 +1,3 @@
 RECURSE(
-    block_coalesce
+    llvm16
 )

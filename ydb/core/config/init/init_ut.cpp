@@ -12,6 +12,11 @@
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
+// Inspect the SDK's effective TLS settings without opening a network connection.
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 
@@ -144,7 +149,8 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
 NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
         NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
         NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo,
-        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient()) {
+        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient(),
+        NYamlConfig::IConfigSwissKnife* validator = nullptr) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
@@ -178,7 +184,7 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
     NLastGetopt::TOptsParseResult parseResult(&opts, argv.size(), argv.data());
 
     initCfg->ValidateOptions(opts, parseResult);
-    initCfg->Parse(parseResult.GetFreeArgs(), nullptr);
+    initCfg->Parse(parseResult.GetFreeArgs(), validator);
 
     NKikimrConfig::TAppConfig appConfig;
     ui32 nodeId;
@@ -231,6 +237,60 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 } // namespace
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
+    Y_UNIT_TEST(StartupWithLegacyPDiskSchedulerWeight) {
+        TTempDir dir;
+        TFileOutput((dir.Path() / CONFIG_NAME).GetPath()).Write(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  self_management_config: {enabled: true}
+  host_configs:
+    - drive:
+        - path: disk1
+          type: SSD
+          pdisk_config: {low_read_weight: 0}
+  hosts: [{host: localhost, port: 9001}]
+)");
+        auto validator = NYamlConfig::CreateDefaultConfigSwissKnife();
+        TNodeBrokerClientMock nodeBroker;
+        TDynConfigClientMock console;
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator({"server", "--node", "static", "--ic-port", "9001",
+            "--config-dir", dir.Name()}, *GetEnvMock(), nodeBroker, console, dispatcher,
+            MakeNoopConfigClient(), validator.get());
+        const auto& drive = config.GetBlobStorageConfig().GetDefineHostConfig(0).GetDrive(0);
+        UNIT_ASSERT(drive.GetPDiskConfig().HasLowReadWeight());
+        UNIT_ASSERT_VALUES_EQUAL(drive.GetPDiskConfig().GetLowReadWeight(), 0);
+
+        std::vector<TString> messages;
+        UNIT_ASSERT_EQUAL(validator->ValidateStartupConfig(config, messages), NYamlConfig::EValidationResult::Warn);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "LowReadWeight");
+        messages.clear();
+        UNIT_ASSERT_EQUAL(validator->ValidateConfig(config, messages), NYamlConfig::EValidationResult::Error);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "LowReadWeight");
+    }
+
+    Y_UNIT_TEST(RejectDedicatedStorageConfig) {
+        TTempDir configDir;
+        const auto main = (configDir.Path() / CONFIG_NAME).GetPath();
+        const auto storage = (configDir.Path() / STORAGE_CONFIG_NAME).GetPath();
+        const TString mainYaml = "metadata: {kind: MainConfig, cluster: test, version: 1}\nconfig: {}\n";
+        const TString storageYaml = "metadata: {kind: StorageConfig, cluster: test, version: 1}\nconfig: {}\n";
+        TFileOutput(main).Write(mainYaml);
+        TFileOutput(storage).Write(storageYaml);
+
+        try {
+            Y_UNUSED(TransformConfig({"server", "--node", "static", "--config-dir", configDir.Name()}, GetEnvMock()));
+            UNIT_FAIL("Expected an error for a split configuration");
+        } catch (const TInitializationException& e) {
+            UNIT_ASSERT(e.HasErrorCode());
+            UNIT_ASSERT_VALUES_EQUAL(*e.GetErrorCode(), "YDBE-10027");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(), "storage.yaml");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(), "single config.yaml");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(main).ReadAll(), mainYaml);
+        UNIT_ASSERT_VALUES_EQUAL(TFileInput(storage).ReadAll(), storageYaml);
+    }
+
     Y_UNIT_TEST(ParseSeedNodesReportsMissingFileError) {
         TTempFileHandle configFile = CreateConfigFile("this content is never parsed");
         const TString missingSeedNodesPath = configFile.Name() + ".missing";
@@ -251,6 +311,16 @@ Y_UNIT_TEST_SUITE(InitStructuredErrors) {
 }
 
 Y_UNIT_TEST_SUITE(SeedNodeBootstrap) {
+    Y_UNIT_TEST(GrpcsUsesTlsWithoutExplicitCa) {
+        TEnvMock env;
+        auto config = CreateDriverConfig({}, "grpcs://localhost:2135", env, {}, "node@builtin");
+        config.SetDiscoveryMode(NYdb::EDiscoveryMode::Off);
+        NYdb::TDriver driver(config);
+        const auto state = CreateInternalInterface(driver)->GetDriverState({}, {}, {}, {}, {});
+        UNIT_ASSERT(state->SslCredentials.IsEnabled);
+        UNIT_ASSERT(state->SslCredentials.CaCert.empty());
+    }
+
     struct TDiscoveryService : Ydb::Discovery::V1::DiscoveryService::Service {
         int Port = 0;
 
@@ -400,7 +470,7 @@ Y_UNIT_TEST_SUITE(DynamicNodeNameservice) {
         const TString& GetDatabaseYamlConfig() const override { return Default<TString>(); }
     };
 
-    Y_UNIT_TEST(StorageYamlBridgeUsesRegisteredNodesAtStartup) {
+    Y_UNIT_TEST(BridgeUsesRegisteredNodesAtStartup) {
         auto registration = std::make_shared<TRegistrationResult>();
         UNIT_ASSERT(ParsePBFromString(R"(
             Node { NodeId: 1 InterconnectHost: "static-1" Port: 19001 Location { BridgePileName: "original" } }
@@ -421,9 +491,8 @@ config: {}
         console.SavedResult = response;
 
         TTempDir configDir;
-        TFileOutput((configDir.Path() / CONFIG_NAME).GetPath()).Write(*response->MainYaml);
-        TFileOutput((configDir.Path() / STORAGE_CONFIG_NAME).GetPath()).Write(R"(
-metadata: {kind: StorageConfig, cluster: test, version: 1}
+        TFileOutput((configDir.Path() / CONFIG_NAME).GetPath()).Write(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
 config:
   bridge_config:
     piles: [{name: original}, {name: added}]

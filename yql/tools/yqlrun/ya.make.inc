@@ -6,17 +6,12 @@ IF (OS_LINUX)
     EXPORTS_SCRIPT(${ARCADIA_ROOT}/yql/essentials/tools/exports.symlist)
 ENDIF()
 
-INCLUDE(
-    ${ARCADIA_ROOT}/yql/essentials/udfs/common/python/sanitizer_suppressions.inc
-)
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/udfs/common/python/sanitizer_suppressions.inc)
 
 PEERDIR(
-    yql/tools/yqlrun/http
     yql/tools/yqlrun/lib
-
     yt/yql/providers/yt/comp_nodes/llvm16
     yt/yql/providers/yt/codec/codegen
-
     yql/essentials/providers/common/provider
     yql/essentials/providers/common/udf_resolve
     yql/essentials/minikql/invoke_builtins
@@ -44,9 +39,7 @@ PEERDIR(
     yql/essentials/sql/v1/lexer/antlr4_ansi
     yql/essentials/sql/v1/proto_parser/antlr4
     yql/essentials/sql/v1/proto_parser/antlr4_ansi
-
     library/cpp/getopt
     library/cpp/logger
-
     contrib/libs/protobuf
 )

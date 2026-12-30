@@ -6,9 +6,9 @@ using namespace NYdb;
 using namespace NYdb::NConsoleClient;
 
 Y_UNIT_TEST_SUITE(PgDumpParserTests) {
-    TString ParseDump(const TString& data) {
+    TString ParseDump(const TString& data, bool ignoreUnsupported = true) {
         TStringStream in, out;
-        TPgDumpParser parser(out, true);
+        TPgDumpParser parser(out, ignoreUnsupported);
 
         in << data;
         parser.Prepare(in);
@@ -65,6 +65,8 @@ Y_UNIT_TEST_SUITE(PgDumpParserTests) {
             "-- SELECT pg_catalog.set_config('search_path', '', false);\n"
             "SET check_function_bodies = false;\n"
             "-- ALTER TABLE public.pgbench_accounts OWNER TO root;\n";
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDump(data, false), yexception, "SELECT pg_catalog.set_config");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDump(data.substr(data.find("ALTER TABLE")), false), yexception, "ALTER TABLE");
         UNIT_ASSERT_EQUAL(ParseDump(data), result);
         UNIT_ASSERT_EQUAL(ParseDumpFixedString(data), result);
     }
@@ -96,7 +98,8 @@ Y_UNIT_TEST_SUITE(PgDumpParserTests) {
             "ALTER TABLE ONLY public.pgbench_accounts\n"
             "    ADD CONSTRAINT pgbench_accounts_pkey PRIMARY KEY (aid);\n"
             "ALTER TABLE ONLY public.pgbench_branches\n"
-            "    ADD CONSTRAINT pgbench_branches_pkey PRIMARY KEY (bid);\n"
+            "    ADD CONSTRAINT pgbench_branches_pkey PRIMARY KEY (bid);\n";
+        const TString foreignKey =
             "ALTER TABLE ONLY public.pgbench_accounts\n"
             "    ADD CONSTRAINT c_widget_field_6 FOREIGN KEY (value_sysmapid) REFERENCES public.sysmaps(sysmapid) ON DELETE CASCADE;\n";
         TString result = 
@@ -129,6 +132,9 @@ Y_UNIT_TEST_SUITE(PgDumpParserTests) {
             "--     ADD CONSTRAINT pgbench_branches_pkey PRIMARY KEY (bid);\n"
             "-- ALTER TABLE ONLY public.pgbench_accounts\n"
             "--     ADD CONSTRAINT c_widget_field_6 FOREIGN KEY (value_sysmapid) REFERENCES public.sysmaps(sysmapid) ON DELETE CASCADE;\n";
+        // A non-primary constraint must not be silently discarded in strict mode.
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDump(foreignKey, false), yexception, "--ignore-unsupported");
+        data += foreignKey;
         UNIT_ASSERT_EQUAL(ParseDump(data), result);
         UNIT_ASSERT_EQUAL(ParseDumpFixedString(data), result);
     }

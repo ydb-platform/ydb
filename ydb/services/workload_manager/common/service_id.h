@@ -9,4 +9,8 @@ inline NActors::TActorId MakeServiceId(ui32 nodeId) {
     return NActors::TActorId(nodeId, name);
 }
 
+inline NActors::TActorId MakeResourcePoolRegistryId(ui32 nodeId) {
+    return NActors::TActorId(nodeId, "wlm_pools");
+}
+
 }   // namespace NKikimr::NWorkloadManager

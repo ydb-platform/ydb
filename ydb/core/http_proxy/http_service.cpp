@@ -78,24 +78,24 @@ namespace NKikimr::NHttpProxy {
         TBase::Become(&THttpProxyActor::StateWork);
         const auto& config = Config.GetHttpConfig();
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev =
-            MakeHolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(config.GetPort());
+            THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(config.GetPort()));
         ev->MaxRecycledRequestsCount = 0;
         ev->Secure = config.GetSecure();
         ev->CertificateFile = config.GetCert();
         ev->PrivateKeyFile = config.GetKey();
         ev->PreboundSocket = std::move(PreboundSocket);
 
-        ctx.Send(new NActors::IEventHandle(MakeHttpServerServiceID(), TActorId(),
+        ctx.Send(NActors::IEventHandle::Create(MakeHttpServerServiceID(), TActorId(),
                                            ev.Release(), 0, true));
         ctx.Send(MakeHttpServerServiceID(),
-                 new NHttp::TEvHttpProxy::TEvRegisterHandler("/", MakeHttpProxyID()));
+                 NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", MakeHttpProxyID()));
     }
 
     void THttpProxyActor::Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& ev,
                                  const TActorContext& ctx) {
         if (AsciiEqualsIgnoreCase(ev->Get()->Request->URL, "/ping")) {
             auto res = ev->Get()->Request->CreateResponseOK("");
-            ctx.Send(ev->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(res));
+            ctx.Send(ev->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(res));
             return;
         }
 

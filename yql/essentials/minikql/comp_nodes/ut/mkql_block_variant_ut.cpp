@@ -28,6 +28,18 @@ namespace {
 constexpr size_t LargeStringLength = MaxBlockSizeInBytes / 10;
 constexpr size_t IterationsCount = TBlockHelper::ManyIterations;
 
+template <typename TVariant>
+void TestRandomVariantRoundtrip(ui64 seed, const NYql::TGeneratorSettings<TVariant>& settings = {}) {
+    constexpr size_t rowsPerIteration = 5;
+    auto rng = CreateDeterministicRandomProvider(seed);
+    TBlockHelper().TestBlockOperation(
+        [&] {
+            const auto data = NYql::GenerateRandomData<TVariant>(rng, settings, rowsPerIteration);
+            return std::make_tuple(data, data);
+        },
+        [](TSetup<false>&, TRuntimeNode node) { return node; });
+}
+
 TType* MakeVariantTupleType(TProgramBuilder& pb) {
     auto tupleType = pb.NewTupleType({
         pb.NewDataType(NUdf::TDataType<ui32>::Id),
@@ -71,12 +83,7 @@ Y_UNIT_TEST(TupleVariantScalarRoundtrip) {
 
 Y_UNIT_TEST(OptionalTupleVariantRoundtrip) {
     using TVar = std::variant<ui32, ui64>;
-    auto rng = CreateDeterministicRandomProvider(11);
-    for (size_t iter = 0; iter < IterationsCount; ++iter) {
-        const TVector<TMaybe<TVar>> data =
-            NYql::GenerateRandomData<TMaybe<TVar>>(rng, NYql::TGeneratorSettings<TMaybe<TVar>>{.NullProbability = 0.3}, 5);
-        TBlockHelper().TestKernelFuzzied(data, data, [](TSetup<false>&, TRuntimeNode node) { return node; }, /*iterations=*/1);
-    }
+    TestRandomVariantRoundtrip<TMaybe<TVar>>(11, {.NullProbability = 0.3});
 }
 
 Y_UNIT_TEST(StructVariantRoundtrip) {
@@ -112,12 +119,7 @@ Y_UNIT_TEST(StructVariantRoundtrip) {
 
 Y_UNIT_TEST(SingleAlternativeOnlyRoundtrip) {
     using TVar = std::variant<ui32, ui64>;
-    auto rng = CreateDeterministicRandomProvider(14);
-    for (size_t iter = 0; iter < IterationsCount; ++iter) {
-        const TVector<TVar> data =
-            NYql::GenerateRandomData<TVar>(rng, NYql::TGeneratorSettings<TVar>{.Weights = {0.0, 1.0}}, 5);
-        TBlockHelper().TestKernelFuzzied(data, data, [](TSetup<false>&, TRuntimeNode node) { return node; }, /*iterations=*/1);
-    }
+    TestRandomVariantRoundtrip<TVar>(14, {.Weights = {0.0, 1.0}});
 }
 
 Y_UNIT_TEST(AsScalarSameArrowTypeAlternatives) {
@@ -379,8 +381,7 @@ Y_UNIT_TEST(VariantRoundtripFuzzied) {
     using TVar = std::variant<ui32, ui64>;
     auto rng = CreateDeterministicRandomProvider(50);
     const TVector<TVar> input = NYql::GenerateRandomData<TVar>(rng, 7);
-    TBlockHelper().TestKernelFuzzied(input, input,
-                                     [](TSetup<false>&, TRuntimeNode node) { return node; });
+    TBlockHelper().TestBlockOperation(input, [](TSetup<false>&, TRuntimeNode node) { return node; }, input);
 }
 
 Y_UNIT_TEST(OptionalVariantRoundtripFuzzied) {
@@ -388,8 +389,7 @@ Y_UNIT_TEST(OptionalVariantRoundtripFuzzied) {
     auto rng = CreateDeterministicRandomProvider(51);
     const TVector<TMaybe<TVar>> input =
         NYql::GenerateRandomData<TMaybe<TVar>>(rng, NYql::TGeneratorSettings<TMaybe<TVar>>{.NullProbability = 0.3}, 6);
-    TBlockHelper().TestKernelFuzzied(input, input,
-                                     [](TSetup<false>&, TRuntimeNode node) { return node; });
+    TBlockHelper().TestBlockOperation(input, [](TSetup<false>&, TRuntimeNode node) { return node; }, input);
 }
 
 Y_UNIT_TEST(VariantStringUi32ChopRoundtrip) {
@@ -934,23 +934,12 @@ Y_UNIT_TEST(TrimmerEmptySlice) {
 Y_UNIT_TEST(NestedOptionalVariantRoundtrip) {
     using TInner = std::variant<ui32, ui64>;
     using TOuter = std::variant<TMaybe<TInner>, TString>;
-    TBlockHelper helper;
-    auto rng = CreateDeterministicRandomProvider(100);
-    helper.WithScopedFuzzers([&]() {
-        const TVector<TOuter> data = NYql::GenerateRandomData<TOuter>(rng, 5);
-        helper.TestKernelFuzzied(data, data, [](TSetup<false>&, TRuntimeNode node) { return node; }, /*iterations=*/1);
-    });
+    TestRandomVariantRoundtrip<TOuter>(100);
 }
 
 Y_UNIT_TEST(NestedTupleRoundtrip) {
     using TOuter = std::variant<ui32, std::tuple<TString, bool>>;
-
-    TBlockHelper helper;
-    auto rng = CreateDeterministicRandomProvider(100);
-    helper.WithScopedFuzzers([&]() {
-        const TVector<TOuter> data = NYql::GenerateRandomData<TOuter>(rng, 5);
-        helper.TestKernelFuzzied(data, data, [](TSetup<false>&, TRuntimeNode node) { return node; }, /*iterations=*/1);
-    });
+    TestRandomVariantRoundtrip<TOuter>(100);
 }
 
 Y_UNIT_TEST(SerializerRoundtripNoOffsetAdjust) {

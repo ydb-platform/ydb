@@ -1,31 +1,30 @@
 #include "kqp_rules_include.h"
-#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 namespace NKikimr::NKqp {
 
 namespace {
 
 bool ReusesInput(const TOpJoin& join) {
-    const auto& left = join.Props.LeftShuffleBy;
-    const auto& right = join.Props.RightShuffleBy;
+    const auto& left = join.LeftShuffleBy;
+    const auto& right = join.RightShuffleBy;
     return (left && left->Items().empty()) || (right && right->Items().empty());
 }
 
 // The inherited hash must match the opposite shuffle in order. CBO may
 // have inferred equivalences across casts, so compare the actual IDs.
 bool CanReuseShuffle(const TOpJoin& join) {
-    const auto& left = join.Props.LeftShuffleBy;
-    const auto& right = join.Props.RightShuffleBy;
+    const auto& left = join.LeftShuffleBy;
+    const auto& right = join.RightShuffleBy;
     if (!left || !right) {
         return false;
     }
     const bool reuseLeft = left->Items().empty();
-    const auto& metadata = (reuseLeft ? join.GetLeftInput() : join.GetRightInput())->Props.Metadata;
-    if (!metadata) {
+    const auto& shuffle = (reuseLeft ? join.GetLeftInput() : join.GetRightInput())->Props.Metadata->ShuffledByColumns;
+    if (!shuffle) {
         return false;
     }
-    const auto& lhs = (reuseLeft ? metadata->ShuffledByColumns : *left).Items();
-    const auto& rhs = (reuseLeft ? *right : metadata->ShuffledByColumns).Items();
+    const auto& lhs = (reuseLeft ? *shuffle : *left).Items();
+    const auto& rhs = (reuseLeft ? *right : *shuffle).Items();
     if (lhs.empty() || lhs.size() != rhs.size()) {
         return false;
     }
@@ -43,8 +42,8 @@ void RecheckShuffle(TOpJoin& join) {
     if (!ReusesInput(join) || CanReuseShuffle(join)) {
         return;
     }
-    auto& left = join.Props.LeftShuffleBy.emplace();
-    auto& right = join.Props.RightShuffleBy.emplace();
+    auto& left = join.LeftShuffleBy.emplace();
+    auto& right = join.RightShuffleBy.emplace();
     for (const auto& key : join.JoinKeys.Items()) {
         left.Append(key.first);
         right.Append(key.second);
@@ -54,8 +53,8 @@ void RecheckShuffle(TOpJoin& join) {
 // Preserve the requested hash order. A column can participate in comparisons
 // at different types, so rebind each pair before TJoinIUs sorts the new IDs.
 void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
-    auto& left = join.Props.LeftShuffleBy;
-    auto& right = join.Props.RightShuffleBy;
+    auto& left = join.LeftShuffleBy;
+    auto& right = join.RightShuffleBy;
     if (!left || !right) {
         return;
     }
@@ -86,8 +85,11 @@ void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
 // A broadcast preserves the input hash, but its equalities can still affect
 // CBO's choice of keys for a later shuffle join.
 bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
-    if (join.Props.JoinAlgo == EJoinAlgoType::MapJoin ||
-        (!join.Props.JoinAlgo && ctx.KqpCtx.Config->GetHashJoinMode() == NYql::NDq::EHashJoinMode::Map)) {
+    // Domain elimination can change one of the key types. Encode NULLs only after
+    // choosing a common type, and before either producer partitions its rows.
+    const bool lowerEqualNulls = HasEqualNullsKey(join.JoinKeys) &&
+        (!ctx.KqpCtx.Config->GetEnableBlockHashJoinEqualNulls() || !CanUseBlockHashJoin(join, ctx));
+    if (!lowerEqualNulls && GetPhysicalJoinAlgo(join, ctx) == EJoinAlgoType::MapJoin) {
         return std::ranges::any_of(join.JoinKeys.Items(), [&](const TJoinKey& key) {
             const auto [left, right, common] = GetJoinKeyTypes(join, key, ctx.ExprCtx, ctx.TypeCtx);
             return !IsSameAnnotation(RemoveOptionality(*left), RemoveOptionality(*right));
@@ -97,14 +99,19 @@ bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props)
     // Only the comparison gets a new ID. Projections and later joins can
     // still reference the original value and its original distribution.
     auto& exprCtx = ctx.ExprCtx;
-    auto castKey = [&](TMapIUs& casts, TInfoUnitId id, const TTypeAnnotationNode* type, const TTypeAnnotationNode* target) {
-        if (IsSameAnnotation(RemoveOptionality(*type), RemoveOptionality(*target))) {
+    auto castKey = [&](TMapIUs& casts, TInfoUnitId id, const TTypeAnnotationNode* type, const TTypeAnnotationNode* target, bool encodeNulls) {
+        if (!encodeNulls && IsSameAnnotation(RemoveOptionality(*type), RemoveOptionality(*target))) {
             return id;
         }
-        const auto value = MakeColumnAccess(id, join.Pos, &exprCtx, &props);
-        auto cast = exprCtx.NewCallable(join.Pos, "StrictCast", {value.GetExpressionBody(), ExpandType(join.Pos, *target, exprCtx)});
-        const auto result = props.InfoUnitRegistry.AddGenerated("join_key_cast");
-        casts.Add(result, TExpression(cast, &exprCtx, &props));
+        auto value = MakeColumnAccess(id, join.Pos, &exprCtx, &props).GetExpressionBody();
+        if (!IsSameAnnotation(*type, *target)) {
+            value = exprCtx.NewCallable(join.Pos, "StrictCast", {value, ExpandType(join.Pos, *target, exprCtx)});
+        }
+        if (encodeNulls) {
+            value = exprCtx.NewCallable(join.Pos, "StablePickle", {value});
+        }
+        const auto result = props.InfoUnitRegistry.AddGenerated(encodeNulls ? "null_safe_key" : "join_key_cast");
+        casts.Add(result, TExpression(value, &exprCtx, &props));
         return result;
     };
 
@@ -113,10 +120,17 @@ bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props)
     for (auto& key : keys) {
         const auto [left, right, common] = GetJoinKeyTypes(join, key, exprCtx, ctx.TypeCtx);
         Y_ENSURE(common, "No common types for join keys.");
-        key.first = castKey(leftCasts, key.first, left, common);
-        key.second = castKey(rightCasts, key.second, right, common);
+        const bool encodeNulls = lowerEqualNulls && key.EqualNulls && left->HasOptionalOrNull() && right->HasOptionalOrNull();
+        key.first = castKey(leftCasts, key.first, left, common, encodeNulls);
+        key.second = castKey(rightCasts, key.second, right, common, encodeNulls);
+        if (lowerEqualNulls) {
+            key.EqualNulls = false;
+        }
     }
     if (leftCasts.Keys().Empty() && rightCasts.Keys().Empty()) {
+        if (lowerEqualNulls) {
+            join.JoinKeys = TJoinIUs(std::move(keys));
+        }
         return false;
     }
 

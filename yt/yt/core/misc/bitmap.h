@@ -149,6 +149,9 @@ public:
         TMutableBitmap(Chunks_.data()).Set(BitSize_++, value);
     }
 
+    //! Appends the low |bitCount| bits and preserves zero padding.
+    void AppendBits(ui64 bits, int bitCount);
+
     void Set(size_t bitIndex, bool value = true)
     {
         if (BitSize_ < bitIndex + 1) {
@@ -292,3 +295,7 @@ private:
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT
+
+#define BITMAP_INL_H_
+#include "bitmap-inl.h"
+#undef BITMAP_INL_H_

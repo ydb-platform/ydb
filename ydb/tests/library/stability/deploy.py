@@ -77,8 +77,7 @@ class StressUtilDeployer:
     nemesis_installed: bool
     hosts: list[str]
 
-    def __init__(self, binaries_deploy_path: str, cluster_path: str, yaml_config: str,
-                 static_location: Optional[str] = None):
+    def __init__(self, binaries_deploy_path: str, cluster_path: str, yaml_config: str):
         self.binaries_deploy_path = binaries_deploy_path
         self.nemesis_started = False
         self.nemesis_installed = False
@@ -86,7 +85,6 @@ class StressUtilDeployer:
         self.hosts = []
         self.cluster_path = cluster_path
         self.yaml_config = yaml_config
-        self.static_location = static_location
         self.nodes = _ssh_cluster_nodes(load_kafka_port=True)
         patch_max_suffix(1000000)
 
@@ -644,8 +642,6 @@ class StressUtilDeployer:
         )
         if database_config_location:
             cmd += f" --database-config-location {database_config_location}"
-        if self.static_location:
-            cmd += f" --static-location {self.static_location}"
         nemesis_log.append(f"Nemesis binary: {nemesis_binary}")
         nemesis_log.append(f"Cluster config: {yaml_config_location}")
         nemesis_log.append(f"Running: {cmd}")

@@ -2,10 +2,15 @@ RECURSE(
     cli_base
     cli_config_base
     cli_utils
+    columnshard
     federated_query
+    http_proxy
     kqp
+    load_test
+    long_tx_service
     run
     service_initializer
+    udf_store
     version
     workload_manager
 )

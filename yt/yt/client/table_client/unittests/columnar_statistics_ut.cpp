@@ -73,6 +73,230 @@ std::vector<TColumnarHyperLogLogDigest> ComputeHll(const std::vector<TVersionedR
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void CheckAccumulatedColumnStatistics(TRange<TUnversionedRow> rows, int columnCount)
+{
+    for (bool valueStatistics : {false, true}) {
+        for (bool largeStatistics : {false, true}) {
+            for (bool rowStatistics : {false, true}) {
+                auto actual = TColumnarStatistics::MakeEmpty(
+                    columnCount,
+                    valueStatistics,
+                    largeStatistics);
+                if (!rowStatistics) {
+                    actual.ChunkRowCount.reset();
+                }
+                auto expected = actual;
+                for (int iteration = 0; iteration < 2; ++iteration) {
+                    actual.ReadDataSizeEstimate = 42;
+                    expected.ReadDataSizeEstimate = 42;
+                    TColumnarStatisticsAccumulator accumulator(&actual);
+                    for (int startIndex = 0; startIndex < std::ssize(rows); startIndex += 2) {
+                        for (int columnIndex = 0; columnIndex < columnCount; ++columnIndex) {
+                            auto endIndex = std::min<int>(startIndex + 2, rows.Size());
+                            for (int rowIndex = startIndex; rowIndex < endIndex; ++rowIndex) {
+                                accumulator.Update(rows[rowIndex][columnIndex]);
+                            }
+                        }
+                    }
+                    accumulator.Finish(rows.Size());
+                    expected.Update(rows);
+                    EXPECT_EQ(expected, actual);
+                }
+            }
+        }
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatedScalarColumns)
+{
+    auto buffer = New<TRowBuffer>();
+    auto rows = CaptureRows(buffer, {
+        {
+            MakeUnversionedInt64Value(std::numeric_limits<i64>::min(), 0),
+            MakeUnversionedUint64Value(std::numeric_limits<ui64>::max(), 1),
+            MakeUnversionedDoubleValue(-0.0, 2),
+            MakeUnversionedBooleanValue(false, 3),
+            MakeUnversionedNullValue(4),
+        },
+        {
+            MakeUnversionedNullValue(0),
+            MakeUnversionedUint64Value(0, 1),
+            MakeUnversionedDoubleValue(std::numeric_limits<double>::quiet_NaN(), 2),
+            MakeUnversionedBooleanValue(true, 3),
+            MakeUnversionedNullValue(4),
+        },
+        {
+            MakeUnversionedInt64Value(std::numeric_limits<i64>::max(), 0),
+            MakeUnversionedNullValue(1),
+            MakeUnversionedDoubleValue(std::numeric_limits<double>::infinity(), 2),
+            MakeUnversionedNullValue(3),
+            MakeUnversionedNullValue(4),
+        },
+        {
+            MakeUnversionedInt64Value(0, 0),
+            MakeUnversionedUint64Value(1, 1),
+            MakeUnversionedDoubleValue(-std::numeric_limits<double>::infinity(), 2),
+            MakeUnversionedBooleanValue(false, 3),
+            MakeUnversionedNullValue(4),
+        },
+    });
+    CheckAccumulatedColumnStatistics(rows, /*columnCount*/ 5);
+}
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatedStringAndYsonColumns)
+{
+    auto buffer = New<TRowBuffer>();
+    std::string longValue(200, 'a');
+    std::string maxValue(200, '\xff');
+    auto rows = CaptureRows(buffer, {
+        {
+            MakeUnversionedStringValue(longValue, 0),
+            MakeUnversionedAnyValue("{a=1;}", 1),
+            MakeUnversionedCompositeValue("[1;2;]", 2),
+        },
+        {
+            MakeUnversionedStringValue(maxValue, 0),
+            MakeUnversionedNullValue(1),
+            MakeUnversionedCompositeValue("[]", 2),
+        },
+        {
+            MakeUnversionedStringValue("", 0),
+            MakeUnversionedAnyValue("#", 1),
+            MakeUnversionedNullValue(2),
+        },
+    });
+    CheckAccumulatedColumnStatistics(rows, /*columnCount*/ 3);
+}
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatedEmptyBatches)
+{
+    CheckAccumulatedColumnStatistics({}, /*columnCount*/ 3);
+    CheckAccumulatedColumnStatistics({}, /*columnCount*/ 0);
+    auto buffer = New<TRowBuffer>();
+    auto rows = CaptureRows(buffer, {{}, {}, {}});
+    CheckAccumulatedColumnStatistics(rows, /*columnCount*/ 0);
+}
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatedColumnsAreIndependent)
+{
+    auto actual = TColumnarStatistics::MakeEmpty(2);
+    auto expected = actual;
+    auto buffer = New<TRowBuffer>();
+    auto rows = CaptureRows(buffer, {
+        {
+            MakeUnversionedInt64Value(17, 0, EValueFlags::Aggregate),
+            MakeUnversionedInt64Value(17, 1),
+        },
+        {MakeUnversionedInt64Value(23, 0), MakeUnversionedInt64Value(23, 1)},
+    });
+    TColumnarStatisticsAccumulator accumulator(&actual);
+    for (auto row : rows) {
+        accumulator.Update(row[0]);
+        accumulator.Update(row[1]);
+    }
+    accumulator.Finish(rows.size());
+    expected.Update(rows);
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(
+        actual.LargeStatistics.ColumnHyperLogLogDigests[0],
+        actual.LargeStatistics.ColumnHyperLogLogDigests[1]);
+}
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatorGrowsWithColumnIds)
+{
+    auto actual = TColumnarStatistics::MakeEmpty(1);
+    auto expected = actual;
+    auto buffer = New<TRowBuffer>();
+    auto rows = CaptureRows(buffer, {
+        {MakeUnversionedInt64Value(17, 5)},
+        {MakeUnversionedInt64Value(23, 5)},
+        {MakeUnversionedInt64Value(-1, 9)},
+    });
+    TColumnarStatisticsAccumulator accumulator(&actual);
+    accumulator.Update(rows[0][0]);
+    accumulator.Update(rows[1][0]);
+    accumulator.Update(rows[2][0]);
+    accumulator.Finish(rows.size());
+    expected.Update(rows);
+    EXPECT_EQ(expected, actual);
+}
+
+TEST(TUpdateColumnarStatisticsTest, AccumulatedExtremaSurviveInput)
+{
+    auto actual = TColumnarStatistics::MakeEmpty(1);
+    auto expected = actual;
+    {
+        auto buffer = New<TRowBuffer>();
+        std::string minValue(200, 'a');
+        std::string maxValue(200, '\xff');
+        auto rows = CaptureRows(buffer, {
+            {MakeUnversionedStringValue(minValue, 0)},
+            {MakeUnversionedStringValue(maxValue, 0)},
+        });
+        TColumnarStatisticsAccumulator accumulator(&actual);
+        accumulator.Update(rows[0][0]);
+        accumulator.Update(rows[1][0]);
+        accumulator.Finish(rows.size());
+        expected.Update(rows);
+    }
+    EXPECT_EQ(expected, actual);
+    EXPECT_EQ(actual.ColumnMinValues[0].GetStringRef().ToStringBuf(), std::string(100, 'a'));
+    EXPECT_EQ(actual.ColumnMaxValues[0].Type(), EValueType::Max);
+}
+
+TEST(TUpdateColumnarStatisticsTest, ColumnarDictionaryReferences)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui64, 3> values{17, 23, 999999};
+    TColumn dense{
+        .StartIndex = 0,
+        .ValueCount = 3,
+        .Type = TColumnSchema("value", EValueType::Uint64).LogicalType(),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 64,
+            .Data = TRef(values.data(), sizeof(values)),
+        },
+    };
+    std::array<ui32, 6> indexes{3, 1, 0, 1, 2, 3};
+    TColumn column{
+        .Id = 5,
+        .StartIndex = 1,
+        .ValueCount = 4,
+        .Type = dense.Type,
+        .Dictionary = IUnversionedColumnarRowBatch::TDictionaryEncoding{
+            .ZeroMeansNull = true,
+            .ValueColumn = &dense,
+        },
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 32,
+            .Data = TRef(indexes.data(), sizeof(indexes)),
+        },
+    };
+    const TColumn* columnPointer = &column;
+    auto rowBuffer = New<TRowBuffer>();
+    auto rows = CaptureRows(rowBuffer, {
+        {MakeUnversionedUint64Value(17, 5)},
+        {MakeUnversionedNullValue(5)},
+        {MakeUnversionedUint64Value(17, 5)},
+        {MakeUnversionedUint64Value(23, 5)},
+    });
+    for (bool valueStatistics : {false, true}) {
+        for (bool largeStatistics : {false, true}) {
+            auto actual = TColumnarStatistics::MakeEmpty(1, valueStatistics, largeStatistics);
+            auto expected = actual;
+            actual.ReadDataSizeEstimate = 42;
+            expected.ReadDataSizeEstimate = 42;
+            for (int iteration = 0; iteration < 2; ++iteration) {
+                actual.Update(TRange(&columnPointer, 1), 4);
+                expected.Update(rows);
+                EXPECT_EQ(expected, actual);
+            }
+        }
+    }
+}
+
 TEST(TUpdateColumnarStatisticsTest, EmptyStruct)
 {
     auto rowBuffer = New<TRowBuffer>();

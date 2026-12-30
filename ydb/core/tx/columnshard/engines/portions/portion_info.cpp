@@ -75,14 +75,14 @@ TString TPortionInfo::DebugString(const bool withDetails) const {
     sb << "column_size:" << GetColumnBlobBytes() << ";"
        << "index_size:" << GetIndexBlobBytes() << ";"
        << "meta:(" << Meta.DebugString() << ");";
-    if (HasRemoveSnapshot()) {
-        sb << "remove_snapshot:(" << RemoveSnapshot.Get().DebugString() << ");";
+    if (const auto* removed = GetRemoveSnapshot()) {
+        sb << "remove_snapshot:(" << removed->DebugString() << ");";
     }
     return sb << ")";
 }
 
 ui64 TPortionInfo::GetMetadataMemorySize() const {
-    return sizeof(TPortionInfo) - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
+    return GetFixedSize() - sizeof(TPortionMeta) + Meta.GetMetadataMemorySize();
 }
 
 ui64 TPortionInfo::GetApproxChunksCount(const ui32 schemaColumnsCount) const {
@@ -93,8 +93,8 @@ void TPortionInfo::SerializeToProto(const std::vector<TUnifiedBlobId>& blobIds, 
     PathId.ToProto(proto);
     proto.SetPortionId(PortionId);
     proto.SetSchemaVersion(GetSchemaVersionVerified());
-    if (HasRemoveSnapshot()) {
-        *proto.MutableRemoveSnapshot() = RemoveSnapshot.Get().SerializeToProto();
+    if (const auto* removed = GetRemoveSnapshot()) {
+        *proto.MutableRemoveSnapshot() = removed->SerializeToProto();
     }
 
     *proto.MutableMeta() = Meta.SerializeToProto(blobIds, GetProduced());
@@ -114,7 +114,7 @@ TConclusionStatus TPortionInfo::DeserializeFromProto(const NKikimrColumnShardDat
             return parse;
         }
 
-        RemoveSnapshot.Set(std::move(tmp));
+        SetRemoveSnapshot(tmp);
     }
 
     return TConclusionStatus::Success();

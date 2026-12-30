@@ -245,10 +245,14 @@ void TProgramStep::ReportTracing(IDataSource& source, const NArrow::NAccessor::T
 TConclusion<TExecutionResult> TProgramStep::DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const {
     auto& executionContext = source.MutableExecutionContext();
     if (executionContext.HasProgramIterator()) {
-        executionContext.GetProgramIteratorVerified()->Next();
+        if (const auto conclusion = executionContext.GetProgramIteratorVerified()->Next(); conclusion.IsFail()) {
+            return conclusion;
+        }
         executionContext.OnFinishProgramStepExecution();
     } else {
-        executionContext.Start(source, Program, step);
+        if (const auto status = executionContext.Start(source, Program, step); status.IsFail()) {
+            return status;
+        }
     }
     const auto iterator = executionContext.GetProgramIteratorVerified();
     const auto visitor = executionContext.GetExecutionVisitorVerified();

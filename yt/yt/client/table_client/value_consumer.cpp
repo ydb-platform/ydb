@@ -17,6 +17,28 @@ using namespace NConcurrency;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+namespace {
+
+void WaitUntilWriterReady(const IUnversionedWriterPtr& writer)
+{
+    // We could have multiple value consumers writing into the same Writer.
+    // It means, that there could be multiple subscribers waiting to flush data on the same ready event.
+    // To make writing safe, we must double check that the writer is really ready, before flushing rows.
+    // The caller must write without yielding after this function returns.
+    while (true) {
+        auto readyEvent = writer->GetReadyEvent();
+        if (readyEvent.IsSetOK()) {
+            return;
+        }
+        WaitFor(readyEvent)
+            .ThrowOnError();
+    }
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
 bool ConvertToBooleanValue(TStringBuf stringValue)
 {
     if (stringValue == "true") {
@@ -344,20 +366,9 @@ TFuture<void> TWritingValueConsumer::Flush()
         return WriteNeedsWait_ ? Writer_->GetReadyEvent() : OKFuture;
     }
 
-    // We could have multiple value consumers writing into the same Writer.
-    // It means, that there could be multiple subscribers waiting to flush data on the same ready event.
-    // To make writing safe, we must double check that the writer is really ready, before flushing rows.
-
     return
         BIND([writer = Writer_, rowBuffer = RowBuffer_, rows = std::move(Rows_)] {
-            while (true) {
-                auto readyEvent = writer->GetReadyEvent();
-                if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
-                    break;
-                }
-                WaitFor(readyEvent)
-                    .ThrowOnError();
-            }
+            WaitUntilWriterReady(writer);
 
             Y_UNUSED(writer->Write(rows));
             rowBuffer->Clear();
@@ -383,14 +394,7 @@ void TWritingValueConsumer::Write(IUnversionedColumnarRowBatchPtr batch)
     WaitFor(Flush())
         .ThrowOnError();
 
-    while (true) {
-        auto readyEvent = Writer_->GetReadyEvent();
-        if (readyEvent.IsSet() && readyEvent.GetOrCrash().IsOK()) {
-            break;
-        }
-        WaitFor(readyEvent)
-            .ThrowOnError();
-    }
+    WaitUntilWriterReady(Writer_);
 
     WriteNeedsWait_ = !columnarWriter->Write(std::move(batch));
 }

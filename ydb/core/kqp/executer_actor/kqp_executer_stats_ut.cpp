@@ -30,6 +30,51 @@ TStageExecutionStats PreparedStage(ui32 taskCount) {
 
 Y_UNIT_TEST_SUITE(KqpExecuterStats) {
 
+    Y_UNIT_TEST(CurrentAndPeakMemoryUsage) {
+        TQueryExecutionStats query(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, nullptr, nullptr, 0);
+        auto& stage = query.StageStats[1];
+        stage = PreparedStage(2);
+        TNodeExecutionStats node;
+        stage.SetHistorySampleCount(32);
+        node.SetHistorySampleCount(32);
+
+        auto report = [&](ui64 taskId, ui64 bytes, ui64 peakBytes) {
+            auto task = TaskStats(taskId);
+            stage.UpdateStats(7, task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes, peakBytes, 0);
+            node.UpdateStats(task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes, peakBytes);
+        };
+        auto check = [&](ui64 bytes, ui64 minMB, ui64 maxMB) {
+            TAggExecStat metrics;
+            query.ExportAggExecStats(&metrics);
+            UNIT_ASSERT_VALUES_EQUAL(metrics.MemoryUsageBytes, bytes);
+            for (auto* memory : {&stage.MemoryUsage, &node.MemoryUsage}) {
+                NYql::NDqProto::TDqStatsAggr stats;
+                memory->ExportAggStats(0, stats);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetCnt(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMin(), minMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMax(), maxMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetSum(), bytes / 1_MB);
+                UNIT_ASSERT(!stats.GetHistory().empty());
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetHistory().rbegin()->GetValue(), bytes / 1_MB);
+            }
+        };
+
+        report(1, 2_MB, 2_MB);
+        report(2, 4_MB, 4_MB);
+        check(6_MB, 2, 4);
+        report(1, 8_MB, 8_MB);
+        check(12_MB, 4, 8);
+        report(1, 1_MB + 512_KB, 8_MB);
+        check(5_MB + 512_KB, 1, 4);
+
+        for (auto* peak : {&stage.MaxMemoryUsage, &node.MaxMemoryUsage}) {
+            NYql::NDqProto::TDqStatsAggr stats;
+            peak->ExportAggStats(stats);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetSum(), 12_MB);
+            UNIT_ASSERT(stats.GetHistory().empty());
+        }
+    }
+
     Y_UNIT_TEST(StageNodeCountedOnFirstReport) {
         auto stage = PreparedStage(3);
         Report(stage, 7, 1, NYql::NDqProto::COMPUTE_STATE_EXECUTING);
@@ -115,6 +160,80 @@ Y_UNIT_TEST_SUITE(KqpExecuterStats) {
         UNIT_ASSERT_VALUES_EQUAL(stage.TaskNodeId[stage.Task2Index.at(5)], 7);
         UNIT_ASSERT_VALUES_EQUAL(stage.Nodes.at(7).Tasks, 1);
         UNIT_ASSERT_VALUES_EQUAL(stage.Nodes.at(7).Finished, 1);
+    }
+
+    Y_UNIT_TEST(QueryMemoryByManager) {
+        TQueryMemoryStats memory;
+        memory.Usage.HistorySampleCount = 32;
+        const NActors::TActorId first(1, 0, 1, 0);
+        const NActors::TActorId second(2, 0, 1, 0);
+        const NActors::TActorId replacement(1, 0, 2, 0);
+        NYql::NDqProto::TDqQueryMemory report;
+        report.SetTaskMemoryBytes(2_MB);
+        report.SetExtraMemoryBytes(256_KB);
+        report.SetChannelMemoryBytes(3_MB);
+        report.SetArrowMemoryBytes(4_MB);
+        memory.Update(first, report, 100);
+        memory.Update(second, report, 100);
+        memory.Update(second, report, 101);
+
+        NYql::NDqProto::TDqExecutionStats stats;
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 2);
+        for (const auto& sample : stats.GetQueryMemoryUsageMB()) {
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetTaskMemoryMB(), 4);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetExtraMemoryMB(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetChannelMemoryMB(), 6);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetArrowMemoryMB(), 8);
+        }
+
+        report.Clear();
+        report.SetTaskMemoryBytes(1_MB);
+        memory.Update(second, report, 102);
+        memory.Update(replacement, report, 103);
+        memory.Update(first, {}, 104);
+        memory.Update(second, {}, 105);
+        memory.Update(replacement, {}, 106);
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(2).GetTaskMemoryMB(), 3);
+        const auto& released = stats.GetQueryMemoryUsageMB(4);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetTimeMs(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetTaskMemoryMB(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetExtraMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetChannelMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetArrowMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(5).GetTaskMemoryMB(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(6).GetTaskMemoryMB(), 0);
+    }
+
+    Y_UNIT_TEST(QueryMemoryShortAndPackedHistory) {
+        TQueryMemoryStats memory;
+        memory.Usage.HistorySampleCount = 4;
+        const NActors::TActorId manager(1, 0, 1, 0);
+        NYql::NDqProto::TDqQueryMemory report;
+        report.SetTaskMemoryBytes(2_MB);
+        memory.Update(manager, report, 99);
+        memory.Update(manager, {}, 99);
+        memory.Update(manager, {}, 100);
+        NYql::NDqProto::TDqExecutionStats stats;
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTimeMs(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTaskMemoryMB(), 2);
+
+        for (ui64 t = 101; t <= 125; ++t) {
+            report.SetArrowMemoryBytes(t * 1_MB);
+            memory.Update(manager, report, t);
+        }
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTimeMs(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(3).GetTimeMs(), 25);
+        for (const auto& sample : stats.GetQueryMemoryUsageMB()) {
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetTaskMemoryMB(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetArrowMemoryMB(), sample.GetTimeMs() ? sample.GetTimeMs() + 100 : 0);
+        }
     }
 
     Y_UNIT_TEST(NodeStateMemQueryAllocated) {

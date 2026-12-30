@@ -53,6 +53,7 @@ namespace NKikimr {
         TIntrusivePtr<TBlobStorageGroupInfo> Info;
         TNodeLayoutInfoPtr NodeLayoutInfo;
         TIntrusivePtr<TStoragePoolCounters> StoragePoolCounters;
+        TActorId PhysicalProxyId; // attach a new physical proxy to a running BlobDepot agent
 
         TEvConfigureProxy(TIntrusivePtr<TBlobStorageGroupInfo> info, TNodeLayoutInfoPtr nodeLayoutInfo,
                 TIntrusivePtr<TStoragePoolCounters> storagePoolCounters = nullptr)

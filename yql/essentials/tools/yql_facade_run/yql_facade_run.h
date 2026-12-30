@@ -109,7 +109,6 @@ public:
     bool PrintDiagnostics = false;
     int Verbosity = TLOG_ERR;
     bool ShowLog = false;
-    bool WithFinalIssues = false;
     bool ValidateResultFormat = false;
 
     IOutputStream* TraceOptStream = nullptr;

@@ -32,9 +32,6 @@ void TFairThrottlerConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("ipc_path", &TThis::IpcPath)
         .Default();
-
-    registrar.Parameter("use_shmem", &TThis::UseShmem)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -521,12 +518,14 @@ public:
     TFairThrottler(
         TFairThrottlerConfigPtr config,
         NLogging::TLogger logger,
-        NProfiling::TProfiler profiler)
+        NProfiling::TProfiler profiler,
+        IInvokerPtr updateInvoker)
         : Logger(std::move(logger))
         , Profiler_(std::move(profiler))
+        , UpdateInvoker_(std::move(updateInvoker))
         , Config_(std::move(config))
         , Ipc_(Config_->IpcPath
-            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Config_->UseShmem, Logger)
+            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Logger)
             : nullptr)
         , SharedBucket_(New<TSharedBucket>(
             Config_->GlobalAccumulationTicks,
@@ -559,12 +558,12 @@ public:
         const THashMap<std::string, TFairThrottlerBucketConfigPtr>& buckets) final
     {
         auto guard = Guard(Lock_);
-        bool ipcChanged = Config_->IpcPath != config->IpcPath || Config_->UseShmem != config->UseShmem;
+        bool ipcChanged = Config_->IpcPath != config->IpcPath;
         auto ipc = Ipc_;
         auto sharedBucket = SharedBucket_;
         if (ipcChanged) {
             ipc = config->IpcPath
-                ? CreateFairThrottlerFileIpc(*config->IpcPath, config->UseShmem, Logger)
+                ? CreateFairThrottlerFileIpc(*config->IpcPath, Logger)
                 : nullptr;
             sharedBucket = New<TSharedBucket>(
                 config->GlobalAccumulationTicks,
@@ -585,8 +584,7 @@ public:
         if (ipcChanged) {
             IsLeader_ = !Ipc_;
             YT_TLOG_INFO("Fair throttler IPC reconfigured")
-                .With("IpcPath", config->IpcPath)
-                .With("UseShmem", config->UseShmem);
+                .With("IpcPath", config->IpcPath);
         }
         Config_ = std::move(config);
     }
@@ -594,6 +592,7 @@ public:
 private:
     const NLogging::TLogger Logger;
     const NProfiling::TProfiler Profiler_;
+    const IInvokerPtr UpdateInvoker_;
 
     std::atomic<bool> IsLeader_ = false;
 
@@ -874,7 +873,8 @@ private:
     {
         TDelayedExecutor::Submit(
             BIND(&TFairThrottler::UpdateLimits, MakeWeak(this), at),
-            at);
+            at,
+            UpdateInvoker_);
     }
 };
 
@@ -885,12 +885,14 @@ private:
 IFairThrottlerPtr CreateFairThrottler(
     TFairThrottlerConfigPtr config,
     NLogging::TLogger logger,
-    NProfiling::TProfiler profiler)
+    NProfiling::TProfiler profiler,
+    IInvokerPtr updateInvoker)
 {
     return New<TFairThrottler>(
         std::move(config),
         std::move(logger),
-        std::move(profiler));
+        std::move(profiler),
+        std::move(updateInvoker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -232,7 +232,7 @@ namespace NKikimr::NBlobDepot {
                     const auto& [id, groupId] = kind.MakeBlobId(Agent, BlobSeqId, type, 0, buffer.size());
                     Y_ABORT_UNLESS(!locator->HasGroupId() || locator->GetGroupId() == groupId);
                     locator->SetGroupId(groupId);
-                    auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                    auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                         .BlobId = id,
                         .Buffer = std::move(buffer),
                         .Deadline = Request.Deadline,
@@ -274,6 +274,9 @@ namespace NKikimr::NBlobDepot {
                     put(EBlobType::VG_DATA_BLOB, std::move(Request.Buffer));
                     put(EBlobType::VG_FOOTER_BLOB, TRope(std::move(footerData)));
                 }
+
+                // The proxy owns the payload now. Keep the query metadata charged through commit.
+                ReleaseCharge(Request.Id.BlobSize());
 
                 if (IssueUncertainWrites) {
                     IssueCommitBlobSeq(true);

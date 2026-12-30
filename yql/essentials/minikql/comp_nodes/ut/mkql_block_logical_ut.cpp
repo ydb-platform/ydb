@@ -8,35 +8,43 @@ namespace NKikimr::NMiniKQL {
 namespace {
 
 template <typename T, typename U, typename V>
-void TestAndKernel(T left, U right, V expected) {
-    TBlockHelper().TestKernelFuzzied(left, right, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
-                                         return setup.PgmBuilder->BlockAnd(left, right);
-                                     });
+void TestAndKernel(const T& left, const U& right, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
+            return setup.PgmBuilder->BlockAnd(left, right);
+        },
+        left, right);
 }
 
 template <typename T, typename U, typename V>
-void TestOrKernel(T left, U right, V expected) {
-    TBlockHelper().TestKernelFuzzied(left, right, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
-                                         return setup.PgmBuilder->BlockOr(left, right);
-                                     });
+void TestOrKernel(const T& left, const U& right, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
+            return setup.PgmBuilder->BlockOr(left, right);
+        },
+        left, right);
 }
 
 template <typename T, typename U, typename V>
-void TestXorKernel(T left, U right, V expected) {
-    TBlockHelper().TestKernelFuzzied(left, right, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
-                                         return setup.PgmBuilder->BlockXor(left, right);
-                                     });
+void TestXorKernel(const T& left, const U& right, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
+            return setup.PgmBuilder->BlockXor(left, right);
+        },
+        left, right);
 }
 
 template <typename T, typename V>
-void TestNotKernel(T input, V expected) {
-    TBlockHelper().TestKernelFuzzied(input, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode input) {
-                                         return setup.PgmBuilder->BlockNot(input);
-                                     });
+void TestNotKernel(const T& input, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode input) {
+            return setup.PgmBuilder->BlockNot(input);
+        },
+        input);
 }
 
 } // namespace

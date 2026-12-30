@@ -1,0 +1,5 @@
+SELECT
+    Variant(Substring(CAST(index AS String) || EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmnop', 16u)))), 0, 128), '0', Variant<String, String>) AS value
+FROM
+    Input
+;

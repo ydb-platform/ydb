@@ -10,21 +10,31 @@
 #include <ydb/core/kqp/host/kqp_translate.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
+#include <ydb/core/kqp/opt/kqp_opt_generated_columns.h>
+#include <ydb/core/kqp/query_compiler/kqp_mkql_compiler.h>
+#include <ydb/core/kqp/runtime/kqp_compute.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <yql/essentials/ast/yql_expr.h>
+#include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
+#include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
+#include <yql/essentials/minikql/mkql_node_visitor.h>
+#include <yql/essentials/minikql/mkql_terminator.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
 #include <yql/essentials/providers/common/udf_resolve/yql_simple_udf_resolver.h>
 #include <yql/essentials/sql/v1/translation/context.h>
 #include <yql/essentials/sql/v1/translation/source.h>
+
+#include <set>
 
 namespace NYql {
 
@@ -106,6 +116,114 @@ TIntrusivePtr<NKikimr::NMiniKQL::IMutableFunctionRegistry> CreateStaticUdfRegist
     FillStaticModules(*registry);
     types.UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
     return registry;
+}
+
+// Used only by the computation graph, so advancing by a day cannot affect KQP deadlines.
+class TSteppingTimeProvider final: public ITimeProvider {
+public:
+    TInstant Now() override {
+        return TInstant::Days(20000 + Calls++);
+    }
+
+    ui64 Calls = 0;
+};
+
+void CheckDefaultIsPerRow(const TString& function, bool withTimezone) {
+    using namespace NNodes;
+    using namespace NKikimr::NKqp;
+    using namespace NKikimr::NMiniKQL;
+
+    TExprContext ctx;
+    const auto types = MakeIntrusive<TTypeAnnotationContext>();
+    auto registry = CreateFunctionRegistry(CreateBuiltinRegistry())->Clone();
+    FillStaticModules(*registry);
+    types->UdfResolver = NCommon::CreateSimpleUdfResolver(registry.Get());
+    types->UserDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, TUserDataTable(), nullptr, nullptr);
+
+    TKikimrTableDescription table;
+    table.Metadata = MakeIntrusive<TKikimrTableMetadata>("kikimr", "/Root/TestTable");
+    const auto pos = TPositionHandle();
+    const auto atom = [&](TStringBuf value) { return ctx.NewAtom(pos, value); };
+    const TString prefix = function + (withTimezone ? "('UTC', " : "(");
+
+    for (const TString name : {"per_row", "shared"}) {
+        const TString expression = "CAST(" + prefix + (name == "per_row" ? "TableRow()" : "1") + ") AS String)";
+        const TString sql = AssembleDefaultQuery(expression);
+        TKqpTranslationSettingsBuilder settings(EKikimrQueryType::Query, "kikimr", sql,
+                                                NSQLTranslation::EBindingsMode::ENABLED, {});
+        auto lambda = CompileDefaultExpr(expression, 1, name, ctx, {settings.Build(ctx), settings.GetIsAmbiguityError(), {}});
+        UNIT_ASSERT_C(lambda, function << ": " << ctx.IssueManager.GetIssues().ToString());
+        table.Metadata->Columns[name].SetDefaultFromExpression();
+        table.DefaultExpressionLambdas.emplace(name, std::move(lambda));
+    }
+
+    auto row = ctx.NewArgument(pos, "row");
+    const TCoAtomList columns(ctx.NewList(pos, {atom("per_row"), atom("shared")}));
+    const auto members = NOpt::BuildDefaultExpressionMembers(columns, table, TExprBase(row), pos, ctx);
+    const auto dependsOnRow = [&](const TExprNode::TPtr& node) {
+        return node->IsCallable("DependsOn") && FindNode(node->HeadPtr(), [&](const TExprNode::TPtr& arg) {
+            return arg == row;
+        });
+    };
+    UNIT_ASSERT_C(FindNode(members[0].Ptr(), dependsOnRow), function);
+    UNIT_ASSERT_C(!FindNode(members[1].Ptr(), dependsOnRow), function);
+    TExprNode::TListType fields;
+    for (const auto& member : members) {
+        fields.push_back(member.Ptr());
+    }
+
+    auto projection = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), ctx.NewCallable(pos, "AsStruct", std::move(fields)));
+    TExprNode::TListType rows;
+    for (TStringBuf key : {"1", "2", "3"}) {
+        rows.push_back(ctx.NewCallable(pos, "AsStruct", {ctx.NewList(pos, {atom("k"), ctx.NewCallable(pos, "Int32", {atom(key)})})}));
+    }
+
+    auto input = ctx.NewCallable(pos, "Map", {ctx.NewCallable(pos, "AsList", std::move(rows)), projection});
+    TExprNode::TPtr optimized;
+    bool hasNonDeterministicFunctions = false;
+    UNIT_ASSERT_VALUES_EQUAL_C(PeepHoleOptimizeNode(input, optimized, ctx, *types, nullptr,
+                                                    hasNonDeterministicFunctions), IGraphTransformer::TStatus::Ok, function << ": " << ctx.IssueManager.GetIssues().ToString());
+
+    TScopedAlloc alloc(__LOCATION__);
+    TTypeEnvironment env(alloc);
+    TKqpComputeContextBase computeCtx;
+
+    const TKqlCompileContext compileCtx("kikimr", MakeIntrusive<TKikimrTablesData>(), env, *registry);
+    const auto compiler = CreateKqlCompiler(compileCtx, *types);
+    NCommon::TMkqlBuildContext buildCtx(*compiler, compileCtx.PgmBuilder(), ctx);
+    const auto program = NCommon::MkqlBuildExpr(*optimized, buildCtx);
+
+    TExploringNodeVisitor explorer;
+    explorer.Walk(program.GetNode(), env.GetNodeStack());
+
+    const TComputationPatternOpts options(alloc.Ref(), env, GetKqpBaseComputeFactory(&computeCtx),
+                                          registry.Get(), NUdf::EValidateMode::Greedy, NUdf::EValidatePolicy::Exception, "OFF", EGraphPerProcess::Multi);
+
+    const auto pattern = MakeComputationPattern(explorer, program, {}, options);
+    const auto random = CreateDeterministicRandomProvider(1);
+    TSteppingTimeProvider time;
+    const auto graph = pattern->Clone(options.ToComputationOptions(*random, time));
+    const TBindTerminator bindTerminator(graph->GetTerminator());
+
+    const auto result = graph->GetValue();
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetListLength(), 3u, function);
+
+    std::set<TString> perRow, shared;
+    NUdf::TUnboxedValue item;
+
+    const auto iterator = result.GetListIterator();
+    while (iterator.Next(item)) {
+        const auto dependentValue = item.GetElement(0);
+        const auto constantValue = item.GetElement(1);
+        const auto dependent = dependentValue.AsStringRef();
+        const auto constant = constantValue.AsStringRef();
+        perRow.emplace(dependent.Data(), dependent.Size());
+        shared.emplace(constant.Data(), constant.Size());
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL_C(perRow.size(), 3u, function);
+    UNIT_ASSERT_VALUES_EQUAL_C(shared.size(), 1u, function);
+    UNIT_ASSERT_VALUES_EQUAL_C(time.Calls, function == "RandomNumber" ? 0u : 4u, function);
 }
 
 } // anonymous namespace
@@ -274,6 +392,22 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         UNIT_ASSERT(CheckResolvedRowExpression(*unwrap, NoUdfs).Result == RowDeterministic);
     }
 
+    Y_UNIT_TEST(DefaultRandomNumberIsPerRow) {
+        CheckDefaultIsPerRow("RandomNumber", false);
+    }
+
+    Y_UNIT_TEST(DefaultCurrentUtcFunctionsArePerRow) {
+        for (const TString function : {"CurrentUtcDate", "CurrentUtcDatetime", "CurrentUtcTimestamp"}) {
+            CheckDefaultIsPerRow(function, false);
+        }
+    }
+
+    Y_UNIT_TEST(DefaultCurrentTzFunctionsArePerRow) {
+        for (const TString function : {"CurrentTzDate", "CurrentTzDatetime", "CurrentTzTimestamp"}) {
+            CheckDefaultIsPerRow(function, true);
+        }
+    }
+
     Y_UNIT_TEST(DefaultCompileTimeEvaluationRejectsRuntimeInputs) {
         TExprContext ctx;
         TTypeAnnotationContext types;
@@ -367,7 +501,7 @@ Y_UNIT_TEST_SUITE(KikimrProvider) {
         const TVector<TString> expressions = {"RandomNumber(1) * 0ul + 11ul"};
         const TVector<TString> columnNames = {"default_number"};
         const TString query = AssembleDefaultQuery(expressions);
-        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul;");
+        UNIT_ASSERT_VALUES_EQUAL(query, "SELECT RandomNumber(1) * 0ul + 11ul\nFROM AS_TABLE([<||>]);");
 
         TExprContext ctx;
         NKikimr::NKqp::TKqpTranslationSettingsBuilder settings(

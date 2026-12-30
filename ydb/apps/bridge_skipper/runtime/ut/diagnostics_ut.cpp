@@ -138,13 +138,14 @@ Y_UNIT_TEST_SUITE(TDiagnostics) {
 
     Y_UNIT_TEST(FiltersKeepSeverityThresholdAndCaseInsensitiveSearchAndPile) {
         TDiagnosticStore store("boot", "debug");
-        store.Log("debug", "PileA preparing", TInstant::Seconds(1));
+        store.Log("debug", "PileA lost quorum", TInstant::Seconds(1));
         store.Log("warn", "PileA lost quorum", TInstant::Seconds(2));
         store.Log("error", "PileB lost quorum", TInstant::Seconds(3));
+        store.Log("info", "PileA preparing", TInstant::Seconds(4));
         const auto filtered = store.ReadLogs({}, "info", "LOST", "pilea");
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"].GetArray().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(filtered["rows"][0]["level"].GetString(), "warn");
-        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:3");
+        UNIT_ASSERT_VALUES_EQUAL(filtered["next_cursor"].GetString(), "boot:4");
         UNIT_ASSERT(filtered["debug_available"].GetBoolean());
     }
 

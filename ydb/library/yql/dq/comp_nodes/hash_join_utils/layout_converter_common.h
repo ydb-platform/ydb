@@ -5,7 +5,20 @@
 #include <util/string/printf.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 
+#include <concepts>
+#include <limits>
+#include <memory>
+#include <ranges>
+
 namespace NKikimr::NMiniKQL {
+
+enum class EHashJoinColumnLayout {
+    Direct,
+    Composite,
+    Serialized,
+};
+
+EHashJoinColumnLayout GetHashJoinColumnLayout(TType* type);
 
 // Common types used by both IBlockLayoutConverter and IScalarLayoutConverter
 struct TPackResult {
@@ -87,6 +100,28 @@ struct TPackResult {
 using TPackedTuple = std::vector<ui8, TMKQLAllocator<ui8>>;
 using TOverflow = std::vector<ui8, TMKQLAllocator<ui8>>;
 
+template <typename TExtractor>
+THolder<NPackedTuple::TTupleLayout> MakePackedTupleLayout(
+    const TVector<std::unique_ptr<TExtractor>>& extractors, const TVector<NPackedTuple::EColumnRole>& roles,
+    std::vector<TExtractor*>& inner, TVector<TVector<ui32>>& mapping)
+{
+    Y_ENSURE(roles.size() == extractors.size());
+    TVector<NPackedTuple::TColumnDesc> columns;
+    for (size_t i = 0; i < extractors.size(); ++i) {
+        extractors[i]->AppendInnerExtractors(inner);
+        while (columns.size() < inner.size()) {
+            auto* field = inner[columns.size()];
+            mapping[i].push_back(columns.size());
+            auto& column = columns.emplace_back();
+            column.Role = field->GetColumnRole(roles[i]);
+            column.DataSize = field->GetElementSize();
+            column.SizeType = field->GetElementSizeType();
+            column.FloatingPoint = field->IsFloatingPoint();
+        }
+    }
+    return NPackedTuple::TTupleLayout::Create(columns);
+}
+
 template <typename TKeyColumns>
 TVector<NPackedTuple::EColumnRole> MakeColumnRoles(size_t width, const TKeyColumns& keyColumns) {
     TVector<NPackedTuple::EColumnRole> roles(width, NPackedTuple::EColumnRole::Payload);
@@ -94,6 +129,36 @@ TVector<NPackedTuple::EColumnRole> MakeColumnRoles(size_t width, const TKeyColum
         roles[column] = NPackedTuple::EColumnRole::Key;
     }
     return roles;
+}
+
+// Concatenates pages in order into one page.
+template <std::ranges::forward_range TPages>
+    requires std::same_as<std::ranges::range_value_t<TPages>, TPackResult>
+TPackResult Flatten(const NPackedTuple::TTupleLayout& layout, const TPages& pages) {
+    TPackResult flattened;
+    i64 totalTuplesSize = 0;
+    i64 totalOverflowSize = 0;
+    for (const TPackResult& page : pages) {
+        flattened.NTuples += page.NTuples;
+        totalTuplesSize += std::ssize(page.PackedTuples);
+        totalOverflowSize += std::ssize(page.Overflow);
+    }
+    flattened.PackedTuples.reserve(totalTuplesSize);
+    flattened.Overflow.reserve(totalOverflowSize);
+
+    const ui32 tupleSize = layout.TotalRowSize;
+    for (const TPackResult& page : pages) {
+        MKQL_ENSURE(flattened.PackedTuples.size() / tupleSize <= std::numeric_limits<ui32>::max(),
+                    "dstCount exceeds ui32 range");
+        MKQL_ENSURE(page.PackedTuples.size() / tupleSize <= std::numeric_limits<ui32>::max(),
+                    "srcCount exceeds ui32 range");
+        MKQL_ENSURE(page.Overflow.size() <= std::numeric_limits<ui32>::max(),
+                    "srcOverflowSize exceeds ui32 range");
+        layout.Concat(flattened.PackedTuples, flattened.Overflow, flattened.PackedTuples.size() / tupleSize,
+                      page.PackedTuples.data(), page.Overflow.data(), page.PackedTuples.size() / tupleSize,
+                      page.Overflow.size());
+    }
+    return flattened;
 }
 
 }   // namespace NKikimr::NMiniKQL

@@ -5,6 +5,7 @@
 #include <yt/yt/library/erasure/codec_params.h>
 
 #include <library/cpp/yt/memory/blob.h>
+#include <library/cpp/yt/memory/range.h>
 #include <library/cpp/yt/memory/ref.h>
 
 #include <library/cpp/erasure/codec.h>
@@ -21,7 +22,7 @@ struct ICodec
     virtual ECodec GetId() const = 0;
 
     //! Encodes data blocks, returns parity blocks.
-    virtual std::vector<TSharedRef> Encode(const std::vector<TSharedRef>& blocks) const = 0;
+    virtual std::vector<TSharedRef> Encode(TRange<TSharedRef> blocks) const = 0;
 
     //! Decodes (repairs) missing blocks.
     /*!

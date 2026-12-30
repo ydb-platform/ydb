@@ -258,8 +258,9 @@ TLockInfo::TPtr TDataShard::FindValidLockOwner(ui64 lockId) {
     }
 
     auto* info = GetVolatileTxManager().FindByCommitTxId(lockId);
-    if (info) {
-        // When volatile transaction starts to commit it implicitly unlocks all locks
+    if (info && !info->CommitId) {
+        // Non-retryable volatile commits implicitly unlock rows at the local vote.
+        // A retryable attempt keeps the owner until the lock is actually erased.
         return nullptr;
     }
 
@@ -363,7 +364,7 @@ void TDataShard::HandleLockRowsRequest(NEvents::TDataEvents::TEvLockRows::TPtr e
                     status = NKikimrDataEvents::TEvLockRowsResult::STATUS_OVERLOADED;
                     break;
                 case NKikimrTxDataShard::TEvProposeTransactionResult::ERROR:
-                    if ((rejectReasons & ERejectReasons::WrongState) != ERejectReasons::None) {
+                    if ((rejectReasons & (ERejectReasons::WrongState | ERejectReasons::Dropping)) != ERejectReasons::None) {
                         status = NKikimrDataEvents::TEvLockRowsResult::STATUS_WRONG_SHARD_STATE;
                     } else {
                         status = NKikimrDataEvents::TEvLockRowsResult::STATUS_INTERNAL_ERROR;

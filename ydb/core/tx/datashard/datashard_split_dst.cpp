@@ -552,9 +552,21 @@ public:
 
         RestoreLocksFromSnapshot(record, txc, ctx);
 
+        // Defer subscriptions until all sources have finished lending their data.
+        for (const auto& entry : record.GetCommitResults()) {
+            // Merge sources may carry identical copies of the original result.
+            Self->PersistCommitResult(db, entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetResult());
+            Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId());
+        }
+        for (const auto& entry : record.GetCommitLockLinks()) {
+            Self->PersistCommitLockLink(db, entry.GetCommitId(), entry.GetLockId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
+            Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
+        }
+
         // Persist the fact that the snapshot has been received, so that duplicate event can be ignored
         db.Table<Schema::SplitDstReceivedSnapshots>().Key(srcTabletId).Update();
         Self->ReceiveSnapshotsFrom.erase(srcTabletId);
+        Self->RemoveLockChangeRecordsTransfer(db, srcTabletId);
 
         if (record.GetWaitForActivation()) {
             Self->ReceiveActivationsFrom.insert(srcTabletId);
@@ -940,6 +952,21 @@ void TDataShard::Handle(TEvDataShard::TEvInitSplitMergeDestination::TPtr& ev, co
 }
 
 void TDataShard::Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx) {
+    const ui64 srcTabletId = ev->Get()->Record.GetSrcTabletId();
+    if (IsLockChangeRecordsTransferRunning(srcTabletId)) {
+        auto& snapshot = LockChangeRecordsTransfers[srcTabletId].Snapshot;
+        if (ev->Get()->Record.GetSrcTabletGeneration() >= snapshot->Get()->Record.GetSrcTabletGeneration()) {
+            snapshot = std::move(ev);
+        }
+    } else if (ShouldTransferLockChangeRecords(*ev->Get())) {
+        LockChangeRecordsTransfers[srcTabletId].Snapshot = std::move(ev);
+        TransferLockChangeRecords(srcTabletId);
+    } else {
+        ApplySplitSnapshot(std::move(ev), ctx);
+    }
+}
+
+void TDataShard::ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
     const ui64 srcTabletId = msg->Record.GetSrcTabletId();
     const ui64 srcTabletGen = msg->Record.GetSrcTabletGeneration();

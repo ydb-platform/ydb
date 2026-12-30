@@ -29,13 +29,15 @@ class RuntimeControlsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_hold_is_method_and_stage_specific_and_release_unblocks(self):
         self.rt.configure_failpoint(METHOD, "after_snapshot")
-        await self.rt.checkpoint(METHOD, "after_commit", None)
-        await self.rt.checkpoint("/Other.Service/GetClusterState", "after_snapshot", None)
-        task = asyncio.create_task(self.rt.checkpoint(METHOD, "after_snapshot", None))
-        await asyncio.sleep(0)
-        self.assertFalse(task.done())
-        self.assertEqual(self.rt.failpoints_json()[0]["hits"], 1)
-        self.rt.release_failpoint(METHOD, "after_snapshot")
+        try:
+            await asyncio.wait_for(self.rt.checkpoint(METHOD, "after_commit", None), 1)
+            await asyncio.wait_for(self.rt.checkpoint("/Other.Service/GetClusterState", "after_snapshot", None), 1)
+            task = asyncio.create_task(self.rt.checkpoint(METHOD, "after_snapshot", None))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.assertEqual(self.rt.failpoints_json()[0]["hits"], 1)
+        finally:
+            self.rt.release_failpoint(METHOD, "after_snapshot")
         await asyncio.wait_for(task, 1)
         self.assertEqual(self.rt.failpoints_json(), [])
         self.assertEqual(self.events.kinds(), ["failpoint.hit", "failpoint.released"])

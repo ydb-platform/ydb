@@ -1,6 +1,7 @@
 import os
 
 import pytest
+import yatest.common
 
 import yql_utils
 import test_file_common
@@ -26,6 +27,12 @@ def udf_bridge_path():
 
 
 def pytest_generate_tests(metafunc):
+    project_path = yatest.common.context.project_path.replace('\\', '/')
+    if not project_path.startswith('yql/essentials/'):
+        raise pytest.UsageError(
+            'YQL_UDF_MINITEST is only supported inside yql/essentials. Current project: {}'.format(project_path)
+        )
+
     params = []
     for case in discover_cases():
         for flavour in ('Results', 'LLVM', 'Blocks', 'Peephole'):
@@ -68,6 +75,7 @@ def test(case, mode):
     program_text = '\n'.join(spec.program)
     exec_args = dict(
         program=program_text,
+        attrs=yql_utils.get_langver_attrs(spec.cfg),
         run_sql=True,
         files=spec.files,
         extra_env=spec.extra_env,

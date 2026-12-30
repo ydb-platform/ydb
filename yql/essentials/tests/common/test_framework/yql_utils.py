@@ -28,6 +28,8 @@ import getpass
 
 logger = logging.getLogger(__name__)
 
+UDF_LIBRARY_SUFFIX = {'darwin': '.dylib', 'win32': '.dll'}.get(sys.platform, '.so')
+
 KSV_ATTR = '''{_yql_row_spec={
     Type=[StructType;
         [[key;[DataType;String]];
@@ -603,6 +605,11 @@ def get_langver(cfg):
     return langver
 
 
+def get_langver_attrs(cfg):
+    # Keep warnings visible when a runner default needs to be bumped.
+    return {'suppress_langver_warnings': True} if get_langver(cfg) is not None else {}
+
+
 def get_envs(cfg):
     envs = dict()
     for item in cfg:
@@ -655,13 +662,6 @@ def get_gateway_cfg_patch(cfg):
         if item[0] == 'gateway_cfg_patch':
             return item[1]
     return None
-
-
-def is_with_final_result_issues(cfg):
-    for item in cfg:
-        if item[0] == 'with_final_result_issues':
-            return True
-    return False
 
 
 def skip_test_if_required(cfg):
@@ -960,7 +960,7 @@ def get_udfs_path(extra_paths=None):
             if _udfs_path:
                 for dirpath, dnames, fnames in os.walk(_udfs_path):
                     for f in fnames:
-                        if f.endswith('.so'):
+                        if f.endswith(UDF_LIBRARY_SUFFIX):
                             f = os.path.join(dirpath, f)
                             if not os.path.exists(f) and os.path.lexists(f):  # seems like broken symlink
                                 try:
@@ -1019,7 +1019,9 @@ def normalize_plan_ids(plan, no_detailed=False):
                 if k == "DependsOn":
                     res[k] = sorted([remapOps.get(i) for i in v])
                 elif k == "Providers":
-                    res[k] = v
+                    res[k] = [dict(p, Id=remapProviders[p["Id"]]) for p in v]
+                elif k in {"Inputs", "Outputs"}:
+                    res[k] = [[remapProviders[pin[0]]] + pin[1:] for pin in v]
                 elif k in {'OperationRoot', 'Id'}:
                     res[k] = remapOps.get(v)
                 else:
@@ -1029,6 +1031,11 @@ def normalize_plan_ids(plan, no_detailed=False):
 
     if no_detailed:
         return {"Basic": subst_basic(plan["Basic"])}
+    # Providers are ordered by (path, kind), but IDs depend on first use.
+    providers = plan["Detailed"].get("Providers", [])
+    remapProviders = {p["Id"]: str(i) for i, p in enumerate(providers, 1)}
+    if len(remapProviders) != len(providers):
+        raise ValueError("Duplicate provider ID")
     return {"Basic": subst_basic(plan["Basic"]), "Detailed": subst_detailed(plan["Detailed"])}
 
 

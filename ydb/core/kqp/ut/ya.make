@@ -1,5 +1,6 @@
 RECURSE_FOR_TESTS(
     tracing
+    anonymous_compute
     arrow
     batch_operations
     channels

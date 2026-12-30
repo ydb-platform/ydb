@@ -8,9 +8,7 @@ namespace NKikimr::NDataShard {
 enum class EBuildKind { Snapshot, StoredColumn, Invalid };
 
 inline EBuildKind GetBuildTargetKind(const auto& build) {
-    // Older SchemeShards and persisted requests identify STORED builds by their target.
-    const bool stored = build.HasIsStoredColumnBuild() ? build.GetIsStoredColumnBuild() : build.BuildColumnIdsSize() != 0;
-    if (!stored) {
+    if (!build.GetIsStoredColumnBuild()) {
         return build.BuildColumnIdsSize() ? EBuildKind::Invalid : EBuildKind::Snapshot;
     }
     return build.BuildColumnIdsSize() == 1 && build.GetBuildColumnIds(0) && build.GetBuildIndexId()
@@ -31,12 +29,12 @@ inline EBuildKind GetBuildKind(const NKikimrTxDataShard::TFinalizeBuildIndex& bu
     const auto kind = GetBuildTargetKind(build);
     const auto& outcome = build.GetOutcome();
     if (kind == EBuildKind::StoredColumn) {
-        if (!outcome.HasApply() || outcome.GetApply().HasIndexPathId() || build.HasSnapshotStep()
+        if (!outcome.HasApplyStoredColumn() || build.HasSnapshotStep()
             || build.HasSnapshotTxId() || build.HasExtraSnapshotStep() || build.HasExtraSnapshotTxId())
         {
             return EBuildKind::Invalid;
         }
-    } else if (outcome.HasApply() && !outcome.GetApply().HasIndexPathId()) {
+    } else if (outcome.HasApplyStoredColumn() || (outcome.HasApply() && !outcome.GetApply().HasIndexPathId())) {
         return EBuildKind::Invalid;
     }
     return kind;

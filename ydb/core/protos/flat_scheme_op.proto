@@ -1624,6 +1624,7 @@ message TBuildIndexOutcome {
     oneof Result {
         TCancel Cancel = 2;
         TApply Apply = 3;
+        google.protobuf.Empty ApplyStoredColumn = 4;
     }
 }
 

@@ -127,12 +127,6 @@ std::optional<EExecutionStatus> TCheckSchemeTxUnit::CheckPreparedBuild(TActiveTr
 
     const auto normalize = [](auto& body) {
         body.ClearSeqNo();
-        // A SchemeShard upgrade can add the discriminator to an otherwise identical retry.
-        if (GetBuildKind(body.GetInitiateBuildIndex()) == EBuildKind::StoredColumn) {
-            body.MutableInitiateBuildIndex()->SetIsStoredColumnBuild(true);
-        } else if (GetBuildKind(body.GetFinalizeBuildIndex()) == EBuildKind::StoredColumn) {
-            body.MutableFinalizeBuildIndex()->SetIsStoredColumnBuild(true);
-        }
         if (body.GetAlterTable().DropColumnsSize() > 1) {
             auto& drops = *body.MutableAlterTable()->MutableDropColumns();
             SortBy(drops.pointer_begin(), drops.pointer_end(), [](const auto* column) { return column->GetId(); });

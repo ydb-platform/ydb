@@ -66,7 +66,7 @@ public:
         Y_ENSURE(generated || params.GetSnapshotStep() != 0);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
-        if (!generated && outcome.HasApply()) {
+        if (outcome.HasApply()) {
             const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
@@ -75,7 +75,7 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (!generated && outcome.HasCancel()) {
+        } else if (outcome.HasCancel()) {
             const auto indexPathId = TPathId::FromProto(outcome.GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();

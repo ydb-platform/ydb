@@ -92,6 +92,7 @@ ydb/core/kqp/ut/tli KqpTli.TwoVictimsOneBreaker
 ydb/core/kqp/ut/tli unittest.[*/*] chunk
 ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Serializable+IsOlap
 ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Snapshot+IsOlap
+ydb/core/kqp/ut/tx KqpSinkMvcc.OlapMultiSinks
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationOnlineRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationReadCommittedRW
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSerializableRW
@@ -174,6 +175,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexFai
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexKeepsReplicationRunning
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneFromPausedRetriesFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneIgnoresRemovalBackoff
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneRetriesFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropAfterSchemaChangeKeepsControllerBootable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropCascadeAfterFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropDuringCollectingBarrierDoesNotDeferAlter
@@ -222,6 +224,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceDatabaseKeepsReplica
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceRootKeepsReplicaWithoutDatabaseIdentity
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignTableDescribeDoesNotJoinItsIndexes
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.IdleRoundSkipsTheWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.InitialRoundIsTheDiscovery
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyAdoptionShowsBuildingIndex+DoneWhileDeferred
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyDestinationDescribeTimeoutEndsRound
@@ -238,6 +241,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyWorkerE
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.PartialFirstWalkKeepsDiscoveryWhilePaused
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.PauseAfterRootMismatchKeepsCreateBlocked
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.PausedCatalogWithoutIdentityWaitsForAWalk
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.UndescribableRootKeepsTargets
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.UndescribedRecreatedLegacyTopicStaysListedAtDone
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.BlockedJoinIsCountedUntilThePathIsFreed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.FailedJoinCleanupIsNotAFailedTarget

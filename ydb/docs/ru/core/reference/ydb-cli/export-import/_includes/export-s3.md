@@ -49,6 +49,20 @@
 
 {% endcut %}
 
+### Формат данных таблиц {#file-format}
+
+Параметр `--file-format FORMAT` задаёт формат [файлов с данными таблиц](../file-structure.md#datafiles). Можно указать `csv` (по умолчанию) или `parquet`. Параметр `--format` влияет только на формат вывода команды.
+
+#### Apache Parquet {#parquet}
+
+{% include [parquet-export-experimental-warning](../../../../_includes/parquet-export-experimental-warning.md) %}
+
+Чтобы выгрузить данные таблиц в [формате Apache Parquet](../file-structure.md#parquet), укажите `--file-format parquet`. Для этого требуются [{{ ydb-short-name }} CLI версии 2.36.0](../../../../changelog-cli.md#2-36-0) или выше и сервер {{ ydb-short-name }} версии 26.3 или выше. [Проверьте, что флаг `enable_export_in_parquet` включён](../../../configuration/feature_flags.md#check-availability) на исходном кластере.
+
+Параметр `--parquet-row-group-size ROWS` задаёт максимальное число строк в одной группе Parquet. Он доступен только с `--file-format parquet` и принимает целые значения от `1` до `10000000` (по умолчанию `10000`). Сервер начинает новую группу раньше, если размер группы при добавлении следующей строки превысит лимит (по умолчанию 32 МиБ).
+
+Шифрование резервных копий средствами {{ ydb-short-name }} пока недоступно для Parquet. Если нужно зашифровать копию, используйте CSV.
+
 ### Дополнительные параметры {#aux}
 
 {% include [export-additional-params.md](export-additional-params.md) %}
@@ -143,6 +157,19 @@
   --access-key <access-key> --secret-key <secret-key> \
   --item src=dir1,dst=export1/dir1 --item src=dir2,dst=export1/dir2
 ```
+
+### Выгрузка таблицы в формате Parquet {#example-parquet}
+
+Выгрузите таблицу `series` с префиксом `export1/series` в бакет `mybucket`. В этом примере используется [формат Parquet](#parquet) со сжатием Zstandard и ограничением в 50 000 строк на группу.
+
+```bash
+{{ ydb-cli }} -p quickstart export s3 \
+  --s3-endpoint storage.yandexcloud.net --bucket mybucket \
+  --item src=series,dst=export1/series \
+  --file-format parquet --parquet-row-group-size 50000 --compression zstd
+```
+
+После [завершения выгрузки](#status) можно [восстановить таблицу командой `import s3`](../import-s3.md#example-parquet).
 
 ### Выгрузка с шифрованием {#example-encryption}
 

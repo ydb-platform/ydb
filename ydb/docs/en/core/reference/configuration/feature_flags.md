@@ -86,6 +86,8 @@ feature_flags:
 | `enable_column_statistics` | Collecting [column statistics](../../yql/reference/syntax/analyze.md) with `ANALYZE` and using them in the [cost-based optimizer](../../concepts/query_execution/optimizer.md#statistics) to choose query plans |
 | `enable_analyze_sampling` | [Sampled statistics collection](../../yql/reference/syntax/analyze.md#sampling) with `ANALYZE ... SAMPLE` |
 | `enable_backup_table_checksum` | Calculates row table checksums on the source cluster during server-side export to S3 or the filesystem and validates them on the destination cluster during import. Filesystem operations also require `enable_fs_backups`. |
+| `enable_export_in_parquet` | Allows the source cluster to [export table data in Apache Parquet format](../ydb-cli/export-import/export-s3.md#parquet) to S3-compatible storage |
+| `enable_import_in_parquet` | Allows the destination cluster to [restore a Parquet backup](../ydb-cli/export-import/import-s3.md#parquet) from S3-compatible storage |
 | `enable_view_export` | Support for views (`VIEW`) in backup and restore operations |
 | `enable_export_auto_dropping` | Automatic deletion of temporary directories and tables when exporting to S3 |
 | `enable_followers_stats` | System views with information about the [history of overloaded partitions](../../dev/system-views.md#top-overload-partitions) |

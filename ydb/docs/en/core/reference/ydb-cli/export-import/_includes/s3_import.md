@@ -10,7 +10,23 @@ The `import s3` command starts, on the server side, the process of importing dat
 
 As opposed to the [`tools restore` command](../tools-restore.md), the `import s3` command always creates objects in entirety, so none of the imported objects (directories or tables) should already exist.
 
-If you need to load additional data into existing tables from S3, you can copy the S3 contents to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
+To load additional data into existing tables from an uncompressed CSV backup in S3, copy the backup to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
+
+## Restoring a backup in Apache Parquet format {#parquet}
+
+{% include [parquet-import-experimental-warning](../../../../_includes/parquet-import-experimental-warning.md) %}
+
+To restore a [Parquet backup created with `export s3`](../export-s3.md#parquet), use {{ ydb-short-name }} server 26.4 or later on the destination cluster. [Check that the `enable_import_in_parquet` flag is enabled](../../../configuration/feature_flags.md#check-availability) on that cluster.
+
+Specify the S3 prefix of the backup. The server detects the [table data format](../file-structure.md#datafiles) automatically. The `import s3` command reads the table schema and metadata from the backup and takes no `--file-format` parameter.
+
+Import fails if a row group does not fit in the destination server's read buffer. If the source table is available, export it to a new prefix with a smaller [`--parquet-row-group-size`](../export-s3.md#parquet) and retry the import.
+
+{% note info %}
+
+For standalone files in S3, including Parquet files without {{ ydb-short-name }} backup metadata, use [federated queries](../../../../concepts/query_execution/federated_query/import_and_export.md#import) with [external tables](../../../../concepts/query_execution/federated_query/s3/external_table.md).
+
+{% endnote %}
 
 ## Command line parameters {#pars}
 
@@ -151,6 +167,16 @@ Importing items from the `dir1` and `dir2` directories of an export located in `
   --access-key <access-key> --secret-key <secret-key> \
   --source-prefix export1
   --include dir1 --include dir2
+```
+
+### Restoring a table from a Parquet backup {#example-parquet}
+
+Restore the `series` table from the [Parquet export example](../export-s3.md#example-parquet) as `series_copy`. The `src` value points to the table directory in the `mybucket` bucket. The destination table must not already exist.
+
+```bash
+{{ ydb-cli }} -p quickstart import s3 \
+  --s3-endpoint storage.yandexcloud.net --bucket mybucket \
+  --item src=export1/series,dst=series_copy
 ```
 
 ### List objects in existing encrypted export {#example-list}

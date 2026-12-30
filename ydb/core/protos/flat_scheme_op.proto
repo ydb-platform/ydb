@@ -2150,6 +2150,7 @@ message TLockGuard {
 message TDropIndex {
     optional string TableName = 1;
     optional string IndexName = 2;
+    optional uint32 BloomPrefixLength = 3; // index without metadata: length of the Bloom prefix it owns, 0 if none
 }
 
 message TConsistencyShardsModification {

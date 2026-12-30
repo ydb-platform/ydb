@@ -223,6 +223,30 @@ bool TSchemeShard::IsUnresolvedLocalIndex(const TPathId& pathId) const {
     });
 }
 
+TVector<ui32> TSchemeShard::UnclaimedBloomPrefixLengths(const TPathId& tablePathId) const {
+    TVector<ui32> result;
+    const auto* table = Tables.FindPtr(tablePathId);
+    if (!table) {
+        return result;
+    }
+    const auto& tablePath = PathsById.at(tablePathId);
+    for (const auto& prefix : (*table)->PartitionConfig().GetByKeyFilterPrefixes()) {
+        const ui32 len = prefix.GetPrefixLength();
+        if (!len || len > (*table)->KeyColumnIds.size()) {
+            continue;
+        }
+        const bool claimed = AnyOf(tablePath->GetChildren(), [&](const auto& child) {
+            const auto* index = Indexes.FindPtr(child.second);
+            return index && !PathsById.at(child.second)->Dropped()
+                && (*index)->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter && (*index)->IndexKeys.size() == len;
+        });
+        if (!claimed) {
+            result.push_back(len);
+        }
+    }
+    return result;
+}
+
 void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
     if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
         return;

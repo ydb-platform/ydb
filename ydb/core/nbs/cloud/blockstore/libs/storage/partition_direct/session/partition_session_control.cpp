@@ -17,7 +17,8 @@ public:
         const NActors::TActorId& actorId);
 
     NThreading::TFuture<TResultOrError<TString>> Mount(
-        const TString& clientId) override;
+        const TString& clientId,
+        ui64 mountSeqNumber) override;
 
     NThreading::TFuture<NProto::TError> Unmount(
         const TString& clientId,
@@ -38,9 +39,12 @@ TPartitionSessionControl::TPartitionSessionControl(
 }
 
 NThreading::TFuture<TResultOrError<TString>> TPartitionSessionControl::Mount(
-    const TString& clientId)
+    const TString& clientId,
+    ui64 mountSeqNumber)
 {
-    auto event = std::make_unique<TEvPartitionSession::TEvMount>(clientId);
+    auto event = std::make_unique<TEvPartitionSession::TEvMount>(
+        clientId,
+        mountSeqNumber);
     auto future = event->Result.GetFuture();
     ActorSystem->Send(ActorId, event.release());
     return future;

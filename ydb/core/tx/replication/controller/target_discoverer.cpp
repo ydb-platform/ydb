@@ -469,11 +469,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     void MaybeReply() {
-        if (Pending || Listings) {
-            return;
-        }
-
         if (!Failed) {
+            if (Pending || Listings) {
+                return;
+            }
+
             ValidateAndDeduplicateTargets();
         }
 

@@ -3777,6 +3777,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableHtapTx(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableCreateTableAs(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetAllowNullableColumnsInPK(false);
         TKikimrRunner kikimr(settings);
 
         const TString query = R"(

@@ -6,7 +6,7 @@ The mechanism is enabled by default and starts automatically under space pressur
 
 ## Observable Effects {#effects}
 
-- Compaction jobs on one PDisk start sequentially. An individual VDisk can wait longer for its turn, while the selected job has a better chance to finish and free space.
+- In planned mode, a PDisk starts one new level compaction at a time. Jobs already in progress can finish. [Fresh compaction](vdisk-fresh-space-projection.md) runs independently.
 - After sufficient free space is restored, VDisks return to independent compaction scheduling.
 - Space is reclaimed gradually as jobs complete.
 
@@ -18,17 +18,17 @@ The `PDiskControls.CompactionAdmissionColor` immediate control sets the threshol
 
 Keep `enable_vdisk_planned_compaction` enabled. Disabling it restores independent scheduling and increases the risk that concurrent compactions cannot finish under space pressure.
 
+{% note warning %}
+
+If `enable_tight_pdisk_space_colors` is enabled, [restore the standard thresholds](tight-pdisk-space-colors.md#disabling) and restart all storage nodes before disabling this safeguard. With tight thresholds, there may be too little free space to complete compaction without it.
+
+{% endnote %}
+
 ```yaml
 feature_flags:
   enable_vdisk_planned_compaction: false
 ```
 
 Keep the flag value consistent for a PDisk and all VDisks it serves. Apply the configuration, restart the affected storage nodes, and check the [resolved configuration](../../reference/configuration/feature_flags.md#check-availability). Existing data requires no conversion.
-
-{% note warning %}
-
-If `enable_tight_pdisk_space_colors` is enabled, do not disable `enable_vdisk_planned_compaction` or `enable_vdisk_fresh_space_projection`. First ensure that free space is sufficient for the default thresholds, then disable tight thresholds, apply the configuration, and restart the storage nodes. Only then disable the selected safeguard and perform another restart.
-
-{% endnote %}
 
 The task-selection algorithm and internal thresholds are described in the [developer article](../../contributor/distributed-storage/vdisk-planned-compaction.md).

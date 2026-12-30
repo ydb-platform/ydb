@@ -21,7 +21,7 @@ Custom PDisk free-space thresholds can change the expected capacity benefit. Che
      enable_tight_pdisk_space_colors: true
    ```
 
-1. Apply the configuration using the procedure for [configuration V1](../configuration-management/configuration-v1/dynamic-config.md) or [configuration V2](../configuration-management/configuration-v2/update-config.md). Check again that all three values are `true` on every storage node.
+1. For configuration V1, update the [static configuration file](../configuration-management/configuration-v1/config-overview.md#static-config) used at startup on each storage node. For V2, [update the cluster configuration](../configuration-management/configuration-v2/update-config.md). Verify that all three flags are `true` for every storage node.
 1. Perform a [rolling restart](../../reference/ydbops/rolling-restart-scenario.md) of the storage nodes and wait for it to finish. Do not rely on the additional cluster-wide capacity until every node has restarted.
 
 Monitor PDisk free space and colors. If a state changes earlier than expected, check the effective configuration and custom PDisk thresholds.

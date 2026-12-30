@@ -21,7 +21,7 @@
      enable_tight_pdisk_space_colors: true
    ```
 
-1. Примените конфигурацию по инструкции для [конфигурации V1](../configuration-management/configuration-v1/dynamic-config.md) или [конфигурации V2](../configuration-management/configuration-v2/update-config.md). Ещё раз проверьте, что все три значения равны `true` на каждом узле хранения.
+1. Для конфигурации V1 обновите [файл статической конфигурации](../configuration-management/configuration-v1/config-overview.md#static-config), который используется при запуске каждого узла хранения. Для V2 [обновите конфигурацию кластера](../configuration-management/configuration-v2/update-config.md). Проверьте, что на каждом узле хранения все три флага имеют значение `true`.
 1. Выполните [скользящий перезапуск](../../reference/ydbops/rolling-restart-scenario.md) узлов хранения и дождитесь его завершения. До перезапуска всех узлов нельзя рассчитывать на дополнительную ёмкость во всём кластере.
 
 Для контроля следите за свободным местом и цветовыми состояниями PDisk. Если состояние меняется раньше ожидаемого, проверьте действующую конфигурацию и собственные пороги PDisk.

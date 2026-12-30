@@ -2,7 +2,7 @@
 
 A storage space color indicates the free-space headroom on a [PDisk](../../concepts/glossary.md#pdisk). Based on this color, {{ ydb-short-name }} reassigns tablet channels and progressively restricts writes while preserving data deletion and recovery operations.
 
-A [VDisk](../../concepts/glossary.md#vdisk) reports a color based on the free space on its PDisk. A [storage group](../../concepts/glossary.md#storage-group) takes the worst color among its VDisks.
+A [VDisk](../../concepts/glossary.md#vdisk) reports a color based on the free space on its PDisk. A [storage group](../../concepts/glossary.md#storage-group) takes the worst color among the VDisks participating in the current write calculation.
 
 ## Thresholds and Reactions {#thresholds}
 

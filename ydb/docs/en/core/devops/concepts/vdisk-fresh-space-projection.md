@@ -16,17 +16,17 @@ For unexpected `OUT_OF_SPACE` responses, check PDisk free space and the **Fresh 
 
 Keep `enable_vdisk_fresh_space_projection` enabled. Disable it only to diagnose write-admission problems or perform a controlled rollback. After disabling, writes can again accumulate space requirements for future compaction.
 
+{% note warning %}
+
+If `enable_tight_pdisk_space_colors` is enabled, [restore the standard thresholds](tight-pdisk-space-colors.md#disabling) and restart all storage nodes before disabling this safeguard. With tight thresholds, there may be too little free space to complete compaction without it.
+
+{% endnote %}
+
 ```yaml
 feature_flags:
   enable_vdisk_fresh_space_projection: false
 ```
 
 Apply the configuration and restart the affected storage nodes. Check the effective value in the [resolved configuration](../../reference/configuration/feature_flags.md#check-availability). Re-enabling the flag and restarting restores advance reservation for new writes. Existing data requires no conversion.
-
-{% note warning %}
-
-If `enable_tight_pdisk_space_colors` is enabled, do not disable `enable_vdisk_fresh_space_projection` or `enable_vdisk_planned_compaction`. First ensure that free space is sufficient for the default thresholds, then disable tight thresholds, apply the configuration, and restart the storage nodes. Only then disable the selected safeguard and perform another restart.
-
-{% endnote %}
 
 The internal estimation and reservation design is described in the [developer article](../../contributor/distributed-storage/vdisk-fresh-space-projection.md).

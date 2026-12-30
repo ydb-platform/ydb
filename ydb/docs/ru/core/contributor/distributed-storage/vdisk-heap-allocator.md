@@ -1,6 +1,6 @@
 # Heap-аллокатор VDisk
 
-{% if feature_flags.enable_vdisk_heap_allocator == false %}
+{% if feature_flags.enable_v_disk_heap_allocator == false %}
 {% note warning "Экспериментальная функциональность" %}
 
 Функциональность находится в разработке и по умолчанию выключена флагом [`enable_vdisk_heap_allocator`](../../reference/configuration/feature_flags.md). Её поведение может измениться без сохранения обратной совместимости, а сама функциональность может так и не стать общедоступной. Включение флага может привести к ошибкам, нестабильной работе кластера или невозможности сменить версию YDB. Не включайте флаг в production-кластерах. [Подробнее](../../reference/configuration/feature_flags.md#experimental).

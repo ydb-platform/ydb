@@ -15,7 +15,7 @@ By default, restoring writes requires more free space than initial blocking. Thi
 | Setting | Default for a new cluster | Meaning |
 | --- | --- | --- |
 | Block color | `YELLOW` | Block new data when every group in a pool is `YELLOW` or worse. |
-| Unblock color | `LIGHT_YELLOW` | Restore writes when at least one group is strictly better than `LIGHT_YELLOW`, that is, `CYAN` or `GREEN`. |
+| Unblock color | `LIGHT_YELLOW` | Restore writes when at least one group in every exhausted pool is strictly better than `LIGHT_YELLOW`, that is, `CYAN` or `GREEN`. |
 
 When a group changes from `YELLOW` to `LIGHT_YELLOW`, writes remain blocked until it reaches `CYAN` or `GREEN`.
 
@@ -45,42 +45,66 @@ The unblock color must not be worse than the block color.
 
 ## Configuration and Upgrades {#configuration}
 
-The thresholds are cluster-wide settings. New clusters in the YDB 26.4 release line use `YELLOW` and `LIGHT_YELLOW` by default. On a cluster upgraded from YDB 26.3 or an earlier release line, both settings remain `GREEN` and the safeguard stays disabled until explicitly enabled.
+### Write Protection Thresholds {#thresholds}
 
-When upgrading from YDB 26.3 or an earlier release line to YDB 26.4 or newer, keep the safeguard disabled until every node has been updated. Subsequent upgrades within 26.4 and to newer versions do not require disabling it. Before rolling back to YDB 26.3 or an earlier version, disable the safeguard and verify that both settings are `GREEN`. This prevents the older version from interpreting saved storage state as disk quota state.
+The thresholds apply to the entire cluster. New clusters use `YELLOW` and `LIGHT_YELLOW` by default starting with YDB 26.4. On the first upgrade from YDB 26.3 or earlier to a version that supports this safeguard, both thresholds remain `GREEN`. Keep the safeguard disabled until all nodes have been updated.
 
-Use [{{ ydb-short-name }} DSTool](../../reference/ydb-dstool/index.md) to enable the recommended values:
+For later upgrades between versions that support the safeguard, leave the thresholds in place. Before rolling back to YDB 26.3 or earlier, disable the safeguard and verify that both thresholds are `GREEN`. An older version can interpret a saved low-space restriction as a disk quota violation.
 
-```bash
-ydb-dstool -e <bs_endpoint> cluster set --database-space-block-color <block_color> --database-space-unblock-color <unblock_color>
-```
-
-Where:
-
-- `<bs_endpoint>` is the endpoint of a cluster storage node, for example `grpc://localhost:2135`. See [Connecting to a cluster](../../reference/ydb-dstool/connect.md) for connection and authentication settings.
-- `<block_color>` is `YELLOW` for the default configuration.
-- `<unblock_color>` is `LIGHT_YELLOW` for the default configuration.
-
-If `--database-space-unblock-color` is omitted or set to `GREEN`, the block color is used and no hysteresis is applied. To disable the safeguard, set `--database-space-block-color GREEN` without `--database-space-unblock-color`.
-
-Check the effective settings with:
+Use [{{ ydb-short-name }} DSTool](../../reference/ydb-dstool/index.md) to check the settings. In the following examples, replace `grpc://localhost:2135` with the [storage node endpoint](../../reference/ydb-dstool/connect.md) for your cluster.
 
 ```bash
-ydb-dstool -e <bs_endpoint> cluster get
+ydb-dstool -e grpc://localhost:2135 cluster get
 ```
 
-Check `DatabaseSpaceBlockColor` and `DatabaseSpaceUnblockColor` in the output. Changes apply immediately and survive restarts.
+Check `DatabaseSpaceBlockColor` and `DatabaseSpaceUnblockColor`. To enable protection with the recommended thresholds, run the following command.
+
+```bash
+ydb-dstool -e grpc://localhost:2135 cluster set --database-space-block-color YELLOW --database-space-unblock-color LIGHT_YELLOW
+```
+
+If you omit `--database-space-unblock-color` or set it to `GREEN`, the controller uses the block color for both thresholds and disables hysteresis. To disable protection, set `--database-space-block-color GREEN` without `--database-space-unblock-color`.
+
+### Separate Error Reporting {#separate-errors}
+
+Check `EnableSeparateDatabaseSpaceErrors` in the output of `cluster get`. When it is `true`, clients can distinguish low storage space from a disk quota violation. Changing it leaves the write protection thresholds in place. The controller saves the setting across restarts.
+
+On versions that support separate reporting, it is enabled by default for new clusters. Upgrades preserve the existing setting. If the previous version had no such setting, reporting stays combined.
+
+YDB 26.4.1.1 supports write protection thresholds but lacks separate reporting. [Check the version of every storage and dynamic node](../../devops/deployment-options/manual/update-executable.md#upgrade_check) on the **Nodes** page in Monitoring. Use the matching version of DSTool. Keep separate reporting disabled unless you can confirm support for every node version, for example in the [release notes](../../changelog-server.md). The controller does not check node versions, and older nodes may accept writes when storage is exhausted.
+
+If you deploy a new cluster with older nodes, set `blob_storage_config.bsc_settings.enable_separate_database_space_errors` to `false` in the cluster configuration before the first startup.
+
+Once all nodes support separate reporting, use the following command to enable it. Run it separately from any threshold changes.
+
+```bash
+ydb-dstool -e grpc://localhost:2135 cluster set --enable-separate-database-space-errors
+```
+
+Before downgrading to a version that lacks separate reporting, switch back to combined reporting.
+
+```bash
+ydb-dstool -e grpc://localhost:2135 cluster set --disable-separate-database-space-errors
+```
+
+If you manage this setting in the cluster configuration, explicitly set it to `false` there as well. Otherwise, reapplying the configuration can enable it again. Verify that `cluster get` shows `EnableSeparateDatabaseSpaceErrors` set to `false` and wait for the change to propagate to all nodes before downgrading.
 
 ## Affected Operations and Client Errors {#operations}
 
-While blocking is active:
+The safeguard blocks YQL statements and uploads that add or update data in row-oriented and column-oriented tables, including `BulkUpsert`. It can also delay or reject topic writes that require additional space. The safeguard allows reads, row deletion and table deletion. Other low-space checks can still cause `DELETE` to fail.
 
-- **Blocked:** YQL statements and upload operations that add or update data in row-oriented and column-oriented tables, including `BulkUpsert`. Topic writes can also be rejected when they would consume additional storage.
-- **Permitted by this safeguard:** reads and row deletion, including `SELECT` and `DELETE`, and table deletion to free space.
+When a YQL write or `BulkUpsert` returns `UNAVAILABLE` because of a space restriction, check the issue codes in the response, including nested issues. With [separate reporting](#separate-errors) enabled, the codes identify the cause.
 
-Other low-space checks can independently restrict operations, so `DELETE` can still fail even though this safeguard permits it.
+| Issue code | Cause | How to restore writes |
+| --- | --- | --- |
+| `2033` | The database exceeded its disk quota. | Reduce the amount of data charged to the database or increase its quota. |
+| `2037` | A storage pool ran low on physical space. | [Check the affected pools](#observability) and [free space or add capacity](#recovery). |
 
-By default, rejected YQL and `BulkUpsert` requests return `UNAVAILABLE` with messages such as `Disk space exhausted` or `Cannot perform writes: database is out of disk space`. Rejected topic writes return `OVERLOADED` with the reason `database size exceeded`. Similar errors can indicate a disk quota violation, so use pool diagnostics to confirm the cause.
+If both conditions apply, the response lists `2033` first and includes `2037`. Resolve both conditions to restore writes.
+
+A topic write that times out waiting for space returns `OVERLOADED`. The message can include `database disk space quota exceeded`, `database storage space exhausted`, or both.
+
+With combined reporting, low storage space can produce the quota code `2033` or a generic message such as `Disk space exhausted` or `database size exceeded`. [Check the storage pools](#observability) before increasing the quota.
 
 ## Diagnostics {#observability}
 

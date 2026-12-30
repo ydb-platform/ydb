@@ -3227,6 +3227,59 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                                     MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(2), 60000000, "storage"));
     }
 
+    Y_UNIT_TEST(StateStorageIndependentBoardLayouts)
+    {
+        TTestEnvOpts opts(9, 0);
+        opts.NRings = 3;
+        opts.RingSize = 1;
+        opts.NToSelect = 3;
+        TCmsTestEnv env(opts);
+
+        // State Storage uses nodes 0..2. Both boards have their own group 0.
+        auto makeLayout = [&](ui32 first) {
+            NKikimrConfig::TStateStorageConfig config;
+            config.SetSSId(1);
+            auto* group = config.AddRingGroups();
+            group->SetNToSelect(3);
+            for (ui32 i = 0; i < 3; ++i) {
+                group->AddNode(env.GetNodeId(first + i));
+            }
+            return BuildStateStorageInfo(config);
+        };
+        auto schemeBoard = makeLayout(3);
+        auto board = makeLayout(6);
+        auto schemeObserver = env.AddObserver<TEvStateStorage::TEvListSchemeBoardResult>([&](auto& ev) {
+            ev->Get()->Info = schemeBoard;
+        });
+        auto boardObserver = env.AddObserver<TEvStateStorage::TEvListBoardResult>([&](auto& ev) {
+            ev->Get()->Info = board;
+        });
+
+        auto restart = [&](ui32 index, TStatus::ECode expected) {
+            return env.CheckPermissionRequest("user", false, false, false, true, MODE_KEEP_AVAILABLE, expected,
+                                              MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(index), 60000000, "storage"));
+        };
+        const auto first = restart(3, TStatus::ALLOW);
+        const auto denied = restart(4, TStatus::DISALLOW_TEMP);
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetStatus().GetReason(), "Too many unavailable SchemeBoard rings");
+        env.CheckDonePermission("user", first.GetPermissions(0).GetId());
+
+        restart(6, TStatus::ALLOW);
+        const auto second = restart(7, TStatus::DISALLOW_TEMP);
+        UNIT_ASSERT_STRING_CONTAINS(second.GetStatus().GetReason(), "Too many unavailable Board rings");
+    }
+
+    Y_UNIT_TEST(StateStorageMissingBoardConfig)
+    {
+        TTestEnvOpts opts(5, 0);
+        TCmsTestEnv env(opts);
+        auto observer = env.AddObserver<TEvStateStorage::TEvListBoardResult>([](auto& ev) {
+            ev->Get()->Info = nullptr;
+        });
+        env.CheckPermissionRequest("user", false, false, false, true, MODE_KEEP_AVAILABLE, TStatus::ERROR_TEMP,
+                                   MakeAction(TAction::RESTART_SERVICES, env.GetNodeId(4), 60000000, "storage"));
+    }
+
     Y_UNIT_TEST(StateStorageTwoReadWriteRingGroups)
     {
         TTestEnvOpts opts(5, 0);

@@ -539,14 +539,14 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         group.Rings[1].Replicas.push_back(TActorId(42, 0, 0, 0));
         group.Rings[2].Replicas.push_back(TActorId(99, 0, 0, 0));
 
-        cluster->ApplyStateStorageInfo(info);
+        cluster->ApplyStateStorageInfo(cluster->StateStorage, info);
 
-        UNIT_ASSERT_VALUES_EQUAL(cluster->StateStorageRings.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(cluster->StateStorageRings[0].size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(cluster->StateStorage.Rings.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cluster->StateStorage.Rings[0].size(), 3);
 
-        auto& ring0 = *cluster->StateStorageRings[0][0];
-        auto& ring1 = *cluster->StateStorageRings[0][1];
-        auto& ring2 = *cluster->StateStorageRings[0][2];
+        auto& ring0 = *cluster->StateStorage.Rings[0][0];
+        auto& ring1 = *cluster->StateStorage.Rings[0][1];
+        auto& ring2 = *cluster->StateStorage.Rings[0][2];
 
         UNIT_ASSERT_VALUES_EQUAL(ring0.Replicas.size(), 2);
         UNIT_ASSERT(!ring0.IsDisabled);
@@ -583,9 +583,9 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         UNIT_ASSERT(!cluster->HasNode(42));
         UNIT_ASSERT(!cluster->HasNode(99));
 
-        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(1) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
-        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(2) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
-        UNIT_ASSERT((*cluster->FindStateStorageReplicaRings(3) == TClusterInfo::TStateStorageReplicaRings{{0, 1}}));
+        UNIT_ASSERT((*cluster->StateStorage.NodeToRings.FindPtr(1) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
+        UNIT_ASSERT((*cluster->StateStorage.NodeToRings.FindPtr(2) == TClusterInfo::TStateStorageReplicaRings{{0, 0}}));
+        UNIT_ASSERT((*cluster->StateStorage.NodeToRings.FindPtr(3) == TClusterInfo::TStateStorageReplicaRings{{0, 1}}));
     }
 
     Y_UNIT_TEST(SysTabletNonActiveStateIgnored) {
@@ -815,7 +815,7 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         ssGroup.Rings.resize(2);
         ssGroup.Rings[0].Replicas.push_back(TActorId(1, 0, 0, 0));
         ssGroup.Rings[1].Replicas.push_back(TActorId(4, 0, 0, 0));
-        cluster->ApplyStateStorageInfo(ssInfo);
+        cluster->ApplyStateStorageInfo(cluster->StateStorage, ssInfo);
         UNIT_ASSERT(cluster->IsStateStorageReplicaNode(1));
         UNIT_ASSERT(cluster->IsStateStorageReplicaNode(4));
 

@@ -33,7 +33,6 @@ public:
         , Info(new TClusterInfo)
         , BootstrapConfigReceived(false)
         , BaseConfigReceived(false)
-        , StateStorageInfoReceived(false)
     {
     }
 
@@ -47,6 +46,8 @@ private:
 
             // State Storage Config
             hFunc(TEvStateStorage::TEvListStateStorageResult, Handle);
+            hFunc(TEvStateStorage::TEvListSchemeBoardResult, Handle);
+            hFunc(TEvStateStorage::TEvListBoardResult, Handle);
 
             // Nodes
             hFunc(TEvInterconnect::TEvNodesInfo, Handle);
@@ -86,7 +87,11 @@ private:
 
     // State Storage
     void RequestStateStorageConfig();
+    void HandleReplicaConfig(TIntrusiveConstPtr<TStateStorageInfo>& target,
+                             const TIntrusiveConstPtr<TStateStorageInfo>& info);
     void Handle(TEvStateStorage::TEvListStateStorageResult::TPtr& ev);
+    void Handle(TEvStateStorage::TEvListSchemeBoardResult::TPtr& ev);
+    void Handle(TEvStateStorage::TEvListBoardResult::TPtr& ev);
 
     // BSC
     void RequestBaseConfig();
@@ -116,7 +121,13 @@ private:
     TActorId BscPipe;
     bool BootstrapConfigReceived;
     bool BaseConfigReceived;
-    bool StateStorageInfoReceived;
+    TIntrusiveConstPtr<TStateStorageInfo> StateStorageInfo;
+    TIntrusiveConstPtr<TStateStorageInfo> SchemeBoardInfo;
+    TIntrusiveConstPtr<TStateStorageInfo> BoardInfo;
+
+    bool HasReplicaConfigs() const {
+        return StateStorageInfo && SchemeBoardInfo && BoardInfo;
+    }
 
     THashSet<ui32> UndeliveredNodes;
     THashMap<ui32, TSet<ui32>> NodeEvents; // nodeId -> expected events
@@ -129,7 +140,7 @@ void TInfoCollector::ReplyAndDie() {
     auto ev = MakeHolder<TCms::TEvPrivate::TEvClusterInfo>();
     ev->Success = BaseConfigReceived
                   && BootstrapConfigReceived
-                  && StateStorageInfoReceived;
+                  && HasReplicaConfigs();
 
     if (BaseConfigReceived) {
         for (const auto& [id, info] : PDiskInfo) {
@@ -144,8 +155,10 @@ void TInfoCollector::ReplyAndDie() {
         ev->Info->SetTimestamp(TlsActivationContext->Now());
     }
 
-    if (StateStorageInfoReceived) {
-        Info->ApplyStateStorageInfo(Info->StateStorageInfo);
+    if (ev->Success) {
+        Info->ApplyStateStorageInfo(Info->StateStorage, StateStorageInfo);
+        Info->ApplyStateStorageInfo(Info->SchemeBoard, SchemeBoardInfo);
+        Info->ApplyStateStorageInfo(Info->Board, BoardInfo);
     }
 
     // It is also necessary to mark the disks,
@@ -161,7 +174,7 @@ void TInfoCollector::ReplyAndDie() {
 void TInfoCollector::MaybeReplyAndDie() {
     if (!BaseConfigReceived
         || !BootstrapConfigReceived
-        || !StateStorageInfoReceived) {
+        || !HasReplicaConfigs()) {
         return;
     }
 
@@ -256,20 +269,32 @@ void TInfoCollector::RequestStateStorageConfig() {
     if (AppData()->DomainsInfo->Domain) {
         const auto ssProxyId = MakeStateStorageProxyID();
         Send(ssProxyId, new TEvStateStorage::TEvListStateStorage());
+        Send(ssProxyId, new TEvStateStorage::TEvListSchemeBoard(false));
+        Send(ssProxyId, new TEvStateStorage::TEvListBoard());
     }
 }
 
 void TInfoCollector::Handle(TEvStateStorage::TEvListStateStorageResult::TPtr& ev) {
-    auto& info = ev->Get()->Info;
-    if (!info) {
-        YDB_LOG_ERROR("[InfoCollector] Couldn't collect state storage config");
+    HandleReplicaConfig(StateStorageInfo, ev->Get()->Info);
+}
+
+void TInfoCollector::Handle(TEvStateStorage::TEvListSchemeBoardResult::TPtr& ev) {
+    HandleReplicaConfig(SchemeBoardInfo, ev->Get()->Info);
+}
+
+void TInfoCollector::Handle(TEvStateStorage::TEvListBoardResult::TPtr& ev) {
+    HandleReplicaConfig(BoardInfo, ev->Get()->Info);
+}
+
+void TInfoCollector::HandleReplicaConfig(TIntrusiveConstPtr<TStateStorageInfo>& target,
+                                         const TIntrusiveConstPtr<TStateStorageInfo>& info) {
+    if (!info || info->RingGroups.empty()) {
+        YDB_LOG_ERROR("[InfoCollector] Couldn't collect replica configuration");
         ReplyAndDie();
         return;
     }
 
-    StateStorageInfoReceived = true;
-    Info->StateStorageInfo = info;
-
+    target = info;
     MaybeReplyAndDie();
 }
 

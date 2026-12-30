@@ -79,25 +79,10 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             actual = [(item["id"], item["value"]) for item in result_sets[0].rows]
             assert actual == self.rows
 
-    def _read_leader_sensors(self, node, deadline=None):
+    def _read_leader_sensors(self, node, timeout=MONITORING_TIMEOUT):
         url = f"http://{node.host}:{node.mon_port}/counters/counters=vdisks/json"
-        last_error = None
-        while True:
-            timeout = self.MONITORING_TIMEOUT if deadline is None else deadline - time.monotonic()
-            if timeout <= 0:
-                raise TimeoutError(
-                    f"VDisk monitoring unavailable on node {node.node_id} ({node.binary_path}): {url}"
-                ) from last_error
-            try:
-                with urlopen(url, timeout=timeout) as response:
-                    sensors = json.load(response)["sensors"]
-                break
-            except URLError as error:
-                if deadline is None or not isinstance(error.reason, ConnectionRefusedError) or not node.is_alive():
-                    raise
-                last_error = error
-                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-
+        with urlopen(url, timeout=timeout) as response:
+            sensors = json.load(response)["sensors"]
         return [
             sensor for sensor in sensors
             if sensor.get("labels", {}).get("subsystem") == "leader"
@@ -125,7 +110,17 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
         # SQL can succeed on other nodes before the restarted node starts listening.
         deadline = time.monotonic() + self.MONITORING_TIMEOUT
         for node_id, node in self.cluster.nodes.items():
-            sensors = self._read_leader_sensors(node, deadline)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"VDisk monitoring unavailable on node {node_id} ({node.host}:{node.mon_port})")
+                try:
+                    sensors = self._read_leader_sensors(node, remaining)
+                    break
+                except URLError as error:
+                    if not isinstance(error.reason, ConnectionRefusedError) or not node.is_alive():
+                        raise
+                    time.sleep(min(0.5, max(0, deadline - time.monotonic())))
             assert not sensors, f"Election-disabled node {node_id} exports leader gauges: {sensors}"
 
     def _group_gauges(self, snapshot):

@@ -6,22 +6,44 @@
 #include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/stream.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
 #include <ydb/services/metadata/abstract/events.h>
+
+#include <fmt/format.h>
 
 namespace NKikimr::NKqp {
 namespace {
 
 using namespace NYdb;
 using namespace NYdb::NQuery;
+using namespace fmt::literals;
+
+TString LookupQuery(const TString& input, const TString& output, const TString& options) {
+    return fmt::format(R"(
+        CREATE STREAMING QUERY Enrich AS DO BEGIN
+            PRAGMA ydb.MaxTasksPerStage = "2";
+            INSERT INTO Source.`{output}`
+            SELECT s.Data || ':' || (r.v ?? 'missing')
+            FROM Source.`{input}` AS s
+            LEFT JOIN /*+ streamlookup({options}) */ SljLookup AS r
+                ON s.Data = r.k;
+        END DO;)", "input"_a = input, "output"_a = output, "options"_a = options);
+}
+
+struct TLookupFeatures {
+    bool Shuffle = false;
+    bool Fullscan = false;
+};
 
 // The topics run in the recipe cluster. Only the local database needs a
 // simulated runtime, so we can control individual Query Service replies.
 struct TLocalLookup {
-    static std::shared_ptr<TKikimrRunner> CreateRunner() {
+    static std::shared_ptr<TKikimrRunner> CreateRunner(TLookupFeatures features) {
         NKikimrConfig::TAppConfig config;
         config.MutableQueryServiceConfig()->SetAllExternalDataSourcesAreAvailable(true);
         config.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(true);
@@ -29,18 +51,26 @@ struct TLocalLookup {
         flags.SetEnableStreamingQueries(true);
         flags.SetEnableStreamingQueriesCounters(true);
         flags.SetEnableDqSourceStreamLookupJoinLocalLookups(true);
+        flags.SetEnableDqSourceStreamLookupJoinShuffleMode(features.Shuffle);
+        flags.SetEnableDqSourceStreamLookupJoinFullscan(features.Fullscan);
         flags.SetEnableSecureScriptExecutions(false);
         return NFederatedQueryTest::MakeKikimrRunner(false, nullptr, nullptr, config, NYql::NDq::CreateS3ActorsFactory(),
             { .EnableScriptExecutionBackgroundChecks = false, .UseLocalCheckpointsInStreamingQueries = true, .UseRealThreads = false });
     }
 
-    std::shared_ptr<TKikimrRunner> Runner = CreateRunner();
+    std::shared_ptr<TKikimrRunner> Runner;
+    TString InputTopic;
+    TString OutputTopic;
     TTestActorRuntime& Runtime = *Runner->GetTestServer().GetRuntime();
     TQueryClient Client = Runner->GetQueryClient(TClientSettings().AuthToken(BUILTIN_ACL_ROOT));
     std::shared_ptr<NTopic::IReadSession> Reader;
     std::vector<std::string> Output;
 
-    TLocalLookup(TStreamingTestFixture& fixture, const TString& input, const TString& output) {
+    TLocalLookup(TStreamingTestFixture& fixture, const TString& input, const TString& output, TLookupFeatures features = {})
+        : Runner(CreateRunner(features))
+        , InputTopic(input)
+        , OutputTopic(output)
+    {
         Runtime.SetRegistrationObserverFunc([](auto& runtime, const TActorId&, const TActorId& actor) {
             runtime.EnableScheduleForActor(actor);
         });
@@ -53,20 +83,32 @@ struct TLocalLookup {
         });
         Reader = fixture.GetTopicClient()->CreateReadSession(settings);
 
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '" << fixture.YDB_ENDPOINT
-                              << "', DATABASE_NAME = '" << fixture.YDB_DATABASE << "', AUTH_METHOD = 'NONE')");
+        Exec(fmt::format(R"(
+            CREATE EXTERNAL DATA SOURCE Source WITH (
+                SOURCE_TYPE = 'Ydb',
+                LOCATION = '{endpoint}',
+                DATABASE_NAME = '{database_name}',
+                AUTH_METHOD = 'NONE'
+            );)", "endpoint"_a = fixture.YDB_ENDPOINT, "database_name"_a = fixture.YDB_DATABASE));
         Exec("CREATE TABLE SljLookup (id Int32 NOT NULL, k String NOT NULL, v String NOT NULL, PRIMARY KEY (id))");
         Exec("UPSERT INTO SljLookup (id, k, v) VALUES (1, 'a', 'one'), (2, 'a', 'two'), (3, 'b', 'three'), (4, 'c', 'four')");
-        Exec(TStringBuilder() << R"(
-            CREATE STREAMING QUERY Enrich AS DO BEGIN
-                INSERT INTO Source.`)"
-                              << output << R"(`
-                SELECT s.Data || ':' || (r.v ?? 'missing')
-                FROM Source.`)"
-                              << input << R"(` AS s
-                LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */ SljLookup AS r
-                    ON s.Data = r.k;
-            END DO;)");
+    }
+
+    auto ObserveLookupTasks(auto callback) {
+        return Runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([callback](auto& ev) {
+            for (const auto& task : ev->Get()->Record.GetTasks()) {
+                for (const auto& in : task.GetInputs()) {
+                    NYql::NDqProto::TDqInputTransformLookupSettings settings;
+                    if (in.GetTransform().GetSettings().UnpackTo(&settings)) {
+                        callback(task.GetId(), in, settings);
+                    }
+                }
+            }
+        });
+    }
+
+    void Start(const TString& options = "FullscanLimit 0 MaxCachedRows 0") {
+        Exec(LookupQuery(InputTopic, OutputTopic, options));
         WaitCheckpoints();
     }
 
@@ -118,11 +160,14 @@ struct TLocalLookup {
         return request.GetQuery().Contains("SljLookup") && request.GetYdbParameters().contains("$keyTupleList");
     }
 
-    auto SourceCounters() {
+    auto QueryCounters() {
         // The default label traversal descends into host="", a sibling of DqLookup.
         auto kqp = GetServiceCounters(Runtime.GetAppData().Counters, "kqp", /* skipAddedLabels */ false);
-        auto query = kqp->GetSubgroup("subsystem", "DqLookup")->GetSubgroup("tx_id", "/Root/Enrich");
-        auto task = query->FindSubgroup("task_id");
+        return kqp->GetSubgroup("subsystem", "DqLookup")->GetSubgroup("tx_id", "/Root/Enrich");
+    }
+
+    auto SourceCounters() {
+        auto task = QueryCounters()->FindSubgroup("task_id");
         UNIT_ASSERT(task);
         auto input = task->FindSubgroup("input");
         UNIT_ASSERT(input);
@@ -153,6 +198,7 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         CreateScopedTopic(input);
         CreateScopedTopic(output);
         TLocalLookup test(*this, input, output);
+        test.Start();
 
         // Replace just the first two executions of the keyed SELECT. The
         // real local RPC, session, response decoder and retry timer stay in use.
@@ -206,6 +252,7 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         CreateScopedTopic(input);
         CreateScopedTopic(output);
         TLocalLookup test(*this, input, output);
+        test.Start();
 
         WriteTopicMessage(input, "b");
         test.WaitOutput("b:three");
@@ -262,6 +309,118 @@ Y_UNIT_TEST_SUITE(KqpLocalStreamLookup) {
         SortUnique(test.Output);
         UNIT_ASSERT_VALUES_EQUAL(test.Output, (std::vector<std::string>{ "a:one", "a:two", "b:three", "c:four" }));
         UNIT_ASSERT_VALUES_EQUAL(test.SourceCounters()->GetCounter("InFlight")->Val(), 0);
+        test.Exec("DROP STREAMING QUERY Enrich");
+    }
+
+    Y_UNIT_TEST_F(ShuffleRouting, TStreamingTestFixture) {
+        for (const TString mode : { "Off", "Map", "Hash" }) {
+            const auto input = MakeExternalName("lookupInput");
+            const auto output = MakeExternalName("lookupOutput");
+            CreateScopedTopic(input);
+            CreateScopedTopic(output);
+            AlterTopic(input, NTopic::TAlterTopicSettings{}.AlterPartitioningSettings(2, 2));
+            TLocalLookup test(*this, input, output, { .Shuffle = true });
+
+            TSet<ui64> upstream;
+            TMap<ui64, ui32> channels;
+            auto observer = test.ObserveLookupTasks([&](ui64 id, const auto& in, const auto& settings) {
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetFullscanLimit(), 0);
+                channels[id] = in.ChannelsSize();
+                for (const auto& channel : in.GetChannels()) {
+                    upstream.insert(channel.GetSrcTaskId());
+                }
+            });
+            test.Start("ShuffleMode " + mode + " FullscanLimit 0 MaxCachedRows 10 TTL 300");
+            UNIT_ASSERT_VALUES_EQUAL_C(upstream.size(), 2, mode);
+            UNIT_ASSERT_VALUES_EQUAL_C(channels.size(), mode == "Off" ? 1 : 2, mode);
+            for (const auto& [id, count] : channels) {
+                UNIT_ASSERT_VALUES_EQUAL_C(count, mode == "Map" ? 1 : 2, mode << " task " << id);
+            }
+
+            // Map preserves partition affinity. Off funnels both partitions into one
+            // task, while Hash sends equal keys to the same one of two tasks.
+            auto query = test.QueryCounters();
+            for (ui32 step = 0; step < 4; ++step) {
+                WriteTopicMessage(input, "b", step % 2);
+                test.WaitOutput("b:three");
+                UNIT_ASSERT_VALUES_EQUAL(test.Output.size(), 1);
+                test.Output.clear();
+                ui64 reads = 0;
+                for (const auto& [id, _] : channels) {
+                    auto task = query->FindSubgroup("task_id", ToString(id));
+                    UNIT_ASSERT(task);
+                    auto transform = task->FindSubgroup("input");
+                    UNIT_ASSERT(transform);
+                    auto source = transform->FindSubgroup("component", "LookupSrc");
+                    UNIT_ASSERT(source);
+                    auto keys = source->GetCounter("Keys", true)->Val();
+                    UNIT_ASSERT(keys <= 1);
+                    UNIT_ASSERT_VALUES_EQUAL(source->GetCounter("Reqs", true)->Val(), keys);
+                    UNIT_ASSERT_VALUES_EQUAL(source->GetCounter("Fullscans", true)->Val(), 0);
+                    reads += keys;
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(reads, mode == "Map" && step > 0 ? 2 : 1, mode);
+            }
+            test.Exec("DROP STREAMING QUERY Enrich");
+        }
+    }
+
+    Y_UNIT_TEST_F(DisabledLookupFeatures, TStreamingTestFixture) {
+        auto& config = SetupAppConfig();
+        config.MutableQueryServiceConfig()->SetProgressStatsPeriodMs(0);
+        config.MutableTableServiceConfig()->SetEnableDqSourceStreamLookupJoin(true);
+        auto& flags = *config.MutableFeatureFlags();
+        flags.SetEnableDqSourceStreamLookupJoinLocalLookups(true);
+        flags.SetEnableDqSourceStreamLookupJoinShuffleMode(false);
+        flags.SetEnableDqSourceStreamLookupJoinFullscan(false);
+
+        const auto input = MakeExternalName("lookupInput");
+        const auto output = MakeExternalName("lookupOutput");
+        CreateScopedTopic(input);
+        CreateScopedTopic(output);
+        CreatePqSource("Source");
+        ExecQuery("CREATE TABLE SljLookup (k String NOT NULL, v String, PRIMARY KEY (k))");
+
+        auto reject = [&](const TString& options, const TString& issue) {
+            ExecQuery(LookupQuery(input, output, options), EStatus::GENERIC_ERROR, issue);
+            // The object is registered before startup validates the task graph.
+            ExecQuery("DROP STREAMING QUERY Enrich");
+        };
+        reject("ShuffleMode Map FullscanLimit 0", "EnableDqSourceStreamLookupJoinShuffleMode disabled, but ShuffleMode is Map");
+        reject("ShuffleMode Hash FullscanLimit 0", "EnableDqSourceStreamLookupJoinShuffleMode disabled, but ShuffleMode is Hash");
+        reject("ShuffleMode Off FullscanLimit 1", "EnableDqSourceStreamLookupJoinFullscan disabled, but FullscanLimit is 1");
+        ExecQuery(LookupQuery(input, output, "ShuffleMode Off FullscanLimit 0"));
+        ExecQuery("DROP STREAMING QUERY Enrich");
+    }
+
+    Y_UNIT_TEST_TWIN_F(OmittedLookupOptions, Fullscan, TStreamingTestFixture) {
+        const auto input = MakeExternalName("lookupInput");
+        const auto output = MakeExternalName("lookupOutput");
+        CreateScopedTopic(input);
+        CreateScopedTopic(output);
+        TLocalLookup test(*this, input, output, { .Fullscan = Fullscan });
+
+        bool seen = false;
+        auto tasks = test.ObserveLookupTasks([&](ui64, const auto&, const auto& settings) {
+            seen = true;
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetCacheTtlSeconds(), 300);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetCacheLimit(), 1'000'000);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetMaxDelayedRows(), 1'000'000);
+            // Disabled scans are explicitly zero. Otherwise the transform
+            // uses the cache limit, capped by the local lookup source.
+            UNIT_ASSERT_VALUES_EQUAL(settings.HasFullscanLimit(), !Fullscan);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetFullscanLimit(), 0);
+        });
+        TVector<size_t> limits;
+        auto requests = test.Runtime.AddObserver<NYql::NDq::IDqAsyncLookupSource::TEvLookupRequest>([&](auto& ev) {
+            limits.push_back(ev->Get()->FullscanLimit);
+        });
+        test.Start("");
+        UNIT_ASSERT(seen);
+        WriteTopicMessage(input, "b");
+        test.WaitOutput("b:three");
+        Sort(limits);
+        UNIT_ASSERT_VALUES_EQUAL(limits, Fullscan ? (TVector<size_t>{ 0, 20'000 }) : TVector<size_t>{ 0 });
         test.Exec("DROP STREAMING QUERY Enrich");
     }
 }

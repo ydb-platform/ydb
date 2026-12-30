@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "build_index/build_kind.h"
 #include "cdc_schema_change.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
@@ -345,7 +346,7 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
     for (const auto& dropped : alterTableTx.GetDropColumns()) {
         const auto& column = oldInfo->Columns.at(dropped.GetId());
         if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
-            DataShard.CleanupBuildIndexScan(oldInfo->LocalTid, column.BuildIndexId, txc, /*generated=*/true);
+            DataShard.CleanupBuildIndexScan(oldInfo->LocalTid, column.BuildIndexId, txc, EBuildKind::WithoutSnapshot);
         }
     }
 

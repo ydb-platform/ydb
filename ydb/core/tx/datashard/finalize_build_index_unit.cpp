@@ -8,9 +8,12 @@
 namespace NKikimr {
 namespace NDataShard {
 
-void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, bool generated) {
+void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, EBuildKind kind) {
     // STORED has no scheme snapshot. Another operation may already own the shared scan slot.
-    if (const auto* record = generated ? ScanManager.Find(buildId) : ScanManager.Get(buildId)) {
+    const auto* record = kind == EBuildKind::WithoutSnapshot
+        ? ScanManager.Find(buildId)
+        : ScanManager.Get(buildId);
+    if (record) {
         for (auto scanId : record->ScanIds) {
             CancelScan(localTid, scanId);
         }
@@ -61,9 +64,11 @@ public:
 
         const auto kind = GetBuildKind(params);
         Y_ENSURE(kind != EBuildKind::Invalid);
-        const bool generated = kind == EBuildKind::StoredColumn;
+        if (kind == EBuildKind::WithSnapshot) {
+            Y_ENSURE(params.GetSnapshotStep() != 0);
+        }
+
         const auto& outcome = params.GetOutcome();
-        Y_ENSURE(generated || params.GetSnapshotStep() != 0);
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
         if (outcome.HasApply()) {
@@ -87,7 +92,7 @@ public:
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (generated) {
+            if (kind == EBuildKind::WithoutSnapshot) {
                 schemaChanged = tableInfo->PublishGeneratedColumn(params.GetBuildColumnIds(0), params.GetBuildIndexId());
                 Y_ENSURE(schemaChanged,
                     "Cannot publish generated column for build " << params.GetBuildIndexId() << " on table " << pathId);
@@ -110,8 +115,8 @@ public:
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
-        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc, generated);
-        if (!generated) {
+        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc, kind);
+        if (kind == EBuildKind::WithSnapshot) {
             const TSnapshotKey key(pathId, params.GetSnapshotStep(), params.GetSnapshotTxId());
             DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
 

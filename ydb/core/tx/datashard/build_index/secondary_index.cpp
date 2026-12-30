@@ -392,6 +392,7 @@ protected:
 
         UploadStatus.StatusCode = ev->Get()->Status;
         if (ColumnBuild) {
+            // A successful STORED retry must not report earlier errors in progress or DONE.
             UploadStatus.Issues = ev->Get()->Issues;
         } else {
             UploadStatus.Issues.AddIssues(ev->Get()->Issues);

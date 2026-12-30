@@ -37,7 +37,6 @@ public:
 
         const auto kind = GetBuildKind(params);
         Y_ENSURE(kind != EBuildKind::Invalid);
-        const bool generated = kind == EBuildKind::StoredColumn;
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
         Y_ENSURE(tx->GetStep());
@@ -54,7 +53,7 @@ public:
             }
 
             tableInfo = DataShard.AlterTableAddIndex(ctx, txc, pathId, version, indexDesc);
-        } else if (generated) {
+        } else if (kind == EBuildKind::WithoutSnapshot) {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
             tableInfo->InitiateGeneratedColumnBuild(params.GetBuildColumnIds(0), params.GetBuildIndexId());
             NIceDb::TNiceDb db(txc.DB);
@@ -71,7 +70,7 @@ public:
             DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (!generated) {
+        if (kind == EBuildKind::WithSnapshot) {
             const TSnapshotKey key(pathId, tx->GetStep(), tx->GetTxId());
             const ui64 flags = TSnapshot::FlagScheme;
 

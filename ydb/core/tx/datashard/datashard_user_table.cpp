@@ -57,6 +57,11 @@ void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDesc
 
 } // namespace
 
+bool SetsStoredExpression(const NKikimrSchemeOp::TColumnDescription& column) {
+    const auto& expr = column.GetDefaultFromExpression();
+    return expr.GetStored() && !expr.GetWritable();
+}
+
 TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid)
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
@@ -114,16 +119,26 @@ bool TUserTable::ResetTableSchemaVersion()
 }
 
 bool TUserTable::CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, EColumnBuildPhase phase) const {
-    const auto* column = Columns.FindPtr(columnId);
-    if (!buildIndexId || !columnId || !column || column->IsKey || !column->IsBuildingStoredColumn()
-        || column->BuildIndexId != (phase == EColumnBuildPhase::Initiate ? 0 : buildIndexId))
-    {
+    if (!columnId || !buildIndexId) {
         return false;
     }
 
-    return !AnyOf(Columns, [&](const auto& entry) {
-        return entry.first != columnId && entry.second.MatchesActiveBuild(buildIndexId);
-    });
+    const auto* column = Columns.FindPtr(columnId);
+    if (!column || column->IsKey || !column->IsBuildingStoredColumn()) {
+        return false;
+    }
+
+    const ui64 expectedOwner = phase == EColumnBuildPhase::Initiate ? 0 : buildIndexId;
+    if (column->BuildIndexId != expectedOwner) {
+        return false;
+    }
+
+    for (const auto& [id, other] : Columns) {
+        if (id != columnId && other.MatchesActiveBuild(buildIndexId)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
@@ -160,10 +175,14 @@ bool TUserTable::FinishColumnBuilding(std::optional<ui32> generatedColumnId) {
             continue;
         }
         auto& userColumn = Columns.at(column.GetId());
-        // DEFAULT publishes its pending columns together. STORED publishes only the owned target.
-        if (generatedColumnId ? column.GetId() != *generatedColumnId : userColumn.IsStoredGenerated) {
+        if (generatedColumnId && column.GetId() != *generatedColumnId) {
             continue;
         }
+        // A DEFAULT build publishes all pending ordinary columns together.
+        if (!generatedColumnId && userColumn.IsStoredGenerated) {
+            continue;
+        }
+
         userColumn.IsBuildInProgress = false;
         userColumn.BuildIndexId = 0;
         column.SetIsBuildInProgress(false);
@@ -412,8 +431,7 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         }
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
-                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
-                    && !col.GetDefaultFromExpression().GetWritable();
+                column.IsStoredGenerated = SetsStoredExpression(col);
                 break;
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
                 column.IsStoredGenerated = false;

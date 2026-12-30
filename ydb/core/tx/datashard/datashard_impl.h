@@ -89,6 +89,8 @@ namespace NDataShard {
 
 extern TStringBuf SnapshotTransferReadSetMagic;
 
+enum class EBuildKind;
+
 using NTabletFlatExecutor::ITransaction;
 using NTabletFlatExecutor::TScanOptions;
 using NLongTxService::TEvLongTxService;
@@ -1769,7 +1771,7 @@ class TDataShard
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, bool value) const;
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, const TActorId& value) const;
     void PersistUserTable(NIceDb::TNiceDb& db, ui64 tableId, const TUserTable& tableInfo);
-    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, bool generated);
+    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, EBuildKind kind);
     void PersistUserTableFullCompactionTs(NIceDb::TNiceDb& db, ui64 tableId, ui64 ts);
     void PersistMoveUserTable(NIceDb::TNiceDb& db, ui64 prevTableId, ui64 tableId, const TUserTable& tableInfo);
 

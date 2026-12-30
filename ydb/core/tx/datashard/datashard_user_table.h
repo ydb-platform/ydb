@@ -23,6 +23,8 @@ class TTransactionContext;
 
 namespace NDataShard {
 
+bool SetsStoredExpression(const NKikimrSchemeOp::TColumnDescription& column);
+
 //
 struct TUserTable : public TThrRefBase {
     using TPtr = TIntrusivePtr<TUserTable>;

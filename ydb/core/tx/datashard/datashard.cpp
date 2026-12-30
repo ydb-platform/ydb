@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "build_index/build_kind.h"
 #include "datashard_txs.h"
 #include "datashard_locks_db.h"
 #include "memory_state_migration.h"
@@ -2295,7 +2296,7 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     // A restart in PreOffline still replays persisted build reports.
     for (const auto& [_, column] : ti->second->Columns) {
         if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
-            CleanupBuildIndexScan(ti->second->LocalTid, column.BuildIndexId, txc, /*generated=*/true);
+            CleanupBuildIndexScan(ti->second->LocalTid, column.BuildIndexId, txc, EBuildKind::WithoutSnapshot);
         }
     }
 

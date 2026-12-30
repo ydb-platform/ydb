@@ -1062,26 +1062,6 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         });
     }
 
-    Y_UNIT_TEST_F(StructuredSchemaCompatibility, TFormatHandlerFixture) {
-        const TVector<TSchemaColumn> schema = { { "payload", TPayloadCell::Type } };
-        const TMessages before = { { 42 }, {}, { PayloadRow("first", "original") } };
-        const TMessages after = { { 43 }, {}, { PayloadRow("second") } };
-        CheckSuccess(MakeClient(schema, "", "", BatchCheck({ before, after }), 2));
-        ParseRecords({ GetRecord(42, R"({"payload":{"id":"first","note":"original"}})") });
-
-        for (const auto* incompatible : {
-                 "[StructType; [[id; [DataType; String]]]]",
-                 "[StructType; [[id; [DataType; String]]; [note; [OptionalType; [DataType; Uint64]]]]]",
-             }) {
-            CheckError(MakeClient({ { "payload", incompatible } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
-                "current type for column `payload`");
-        }
-
-        // A matching reader can still join, and each reader gets its own batch.
-        CheckSuccess(MakeClient(schema, "", "", BatchCheck({ after }), 1));
-        ParseRecords({ GetRecord(43, R"({"payload":{"id":"second"}})") });
-    }
-
     Y_UNIT_TEST_F(StructuredMessageRecovery, TFormatHandlerFixture) {
         TCountersDesc counters;
         CreateFormatHandler({

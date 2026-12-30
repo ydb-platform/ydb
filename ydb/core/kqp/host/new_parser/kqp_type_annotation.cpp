@@ -419,26 +419,7 @@ private:
             bindings.Parameters[name] = parameter;
         }
         TNode body;
-        if (const auto* star = Names.Stars.FindPtr(&expression)) {
-            TExprNode::TListType items;
-            const auto* coalesces = Names.StarCoalesces.FindPtr(&expression);
-            for (const auto id : *star) {
-                if (const auto* inputs = coalesces ? coalesces->FindPtr(id) : nullptr) {
-                    TExprNode::TListType arguments;
-                    for (const auto input : *inputs) {
-                        auto argument = bindColumn(input);
-                        Y_ENSURE(argument, "Missing star column " << input);
-                        arguments.push_back(std::move(argument));
-                    }
-                    items.push_back(Call(pos, "Coalesce", std::move(arguments)));
-                } else {
-                    auto argument = bindColumn(id);
-                    Y_ENSURE(argument, "Missing star column " << id);
-                    items.push_back(std::move(argument));
-                }
-            }
-            body = Ctx.NewList(pos, std::move(items));
-        } else {
+        {
             TAnnotationProfile::TScope loweringProfile(Profile.ScalarLowering, bool(Profile.Span));
             body = LowerExpression(expression, Script, bindings, Ctx, Settings.Expressions);
             if (!body) { throw TAnnotationError{}; }

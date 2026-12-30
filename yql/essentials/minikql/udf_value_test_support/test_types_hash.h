@@ -125,10 +125,14 @@ struct TTestTypeHash<NYql::NDecimal::TInt128> {
 template <>
 struct TTestTypeHash<NTest::TTestDyNumber> {
     size_t operator()(const NTest::TTestDyNumber& value) const {
-        const auto bytes = NKikimr::NDyNumber::ParseDyNumberString(value.Value);
-        Y_ENSURE(bytes, "Invalid DyNumber string: " << value.Value);
-        return TTestTypeHash<TString>{}(*bytes);
+        return (*this)(value.ToBytes());
     }
+
+    size_t operator()(const TString& bytes) const {
+        return TTestTypeHash<TString>{}(bytes);
+    }
+
+    using is_transparent = void;
 };
 
 template <>

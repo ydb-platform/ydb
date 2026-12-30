@@ -402,3 +402,40 @@ Y_UNIT_TEST_SUITE(SqsTopicDescribeStatus) {
         }
     }
 }
+
+Y_UNIT_TEST_SUITE(SqsTopicReadResponseStatus) {
+    Y_UNIT_TEST(UnavailableIsRetryableServiceUnavailableNotInternalFailure) {
+        using namespace NKikimr::NSqsTopic::V1;
+
+        const auto error = MapReadResponseError(
+            Ydb::StatusIds::UNAVAILABLE,
+            "Error reading from topic: Actor destroyed");
+
+        UNIT_ASSERT_VALUES_EQUAL(error.GetErrorCode(), "ServiceUnavailable");
+        UNIT_ASSERT_VALUES_EQUAL(error.GetMessage(), "Error reading from topic: Actor destroyed");
+    }
+
+    Y_UNIT_TEST(SchemeErrorIsNonExistentQueue) {
+        using namespace NKikimr::NSqsTopic::V1;
+
+        const auto error = MapReadResponseError(
+            Ydb::StatusIds::SCHEME_ERROR,
+            "Error reading from topic: topic not found");
+
+        UNIT_ASSERT_VALUES_EQUAL(error.GetErrorCode(), "AWS.SimpleQueueService.NonExistentQueue");
+    }
+
+    Y_UNIT_TEST(OtherStatusesAreInternalFailure) {
+        using namespace NKikimr::NSqsTopic::V1;
+
+        for (const auto status : {
+                 Ydb::StatusIds::ABORTED,
+                 Ydb::StatusIds::TIMEOUT,
+                 Ydb::StatusIds::UNDETERMINED,
+             })
+        {
+            const auto error = MapReadResponseError(status, "boom");
+            UNIT_ASSERT_VALUES_EQUAL(error.GetErrorCode(), "InternalFailure");
+        }
+    }
+}

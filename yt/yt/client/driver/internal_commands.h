@@ -256,4 +256,24 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TExecutePluginCommand
+    : public TTypedCommand<NApi::TExecutePluginOptions>
+{
+public:
+    REGISTER_YSON_STRUCT_LITE(TExecutePluginCommand);
+
+    static void Register(TRegistrar registrar);
+
+private:
+    NYPath::TYPath Path_;
+    NTransactionClient::TTransactionId TransactionId_;
+    std::vector<NTransactionClient::TTransactionId> PrerequisiteTransactionIds_;
+    std::vector<NApi::TPrerequisiteRevisionConfigPtr> PrerequisiteRevisions_;
+
+    void DoExecute(ICommandContextPtr context) override;
+    bool HasResponseParameters() const override;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NDriver

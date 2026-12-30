@@ -552,23 +552,23 @@ Y_UNIT_TEST(TestBlockContainersWithChunkedScalarsWideStream) {
     }
 
     TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunNodeOverWideStream(
-            expected,
-            [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode id, TRuntimeNode right) {
-                return setup.PgmBuilder->BlockAsTuple({left, id, right});
-            },
-            first, ids, second);
+    helper.TestBlockOperation(
+        {.Iterations = 10, .CheckWholeBlocksAndScalars = false},
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode id, TRuntimeNode right) {
+            return setup.PgmBuilder->BlockAsTuple({left, id, right});
+        },
+        first, ids, second);
 
-        helper.RunNodeOverWideStream(
-            ids,
-            [](TSetup<false>& setup, TRuntimeNode id, TRuntimeNode text) {
-                auto& pb = *setup.PgmBuilder;
-                std::vector<std::pair<std::string_view, TRuntimeNode>> members{{"id", id}, {"text", text}};
-                return pb.BlockMember(pb.BlockAsStruct(members), "id");
-            },
-            ids, first);
-    }, /*iterations=*/10);
+    helper.TestBlockOperation(
+        {.Iterations = 10, .CheckWholeBlocksAndScalars = false},
+        ids,
+        [](TSetup<false>& setup, TRuntimeNode id, TRuntimeNode text) {
+            auto& pb = *setup.PgmBuilder;
+            std::vector<std::pair<std::string_view, TRuntimeNode>> members{{"id", id}, {"text", text}};
+            return pb.BlockMember(pb.BlockAsStruct(members), "id");
+        },
+        ids, first);
 }
 
 Y_UNIT_TEST_LLVM(TestWideFromBlocks) {

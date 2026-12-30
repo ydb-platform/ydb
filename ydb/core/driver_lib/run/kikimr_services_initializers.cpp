@@ -81,7 +81,6 @@
 
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/test_tablet/test_tablet.h>
-#include <ydb/core/load_test/nbs_dbg_like_load_tablet.h>
 #include <ydb/core/test_tablet/state_server_interface.h>
 
 #include <ydb/core/blob_depot/blob_depot.h>
@@ -97,9 +96,6 @@
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
 #include <ydb/core/kqp/common/warmup/warmup.h>
-
-#include <ydb/core/load_test/service_actor.h>
-
 
 #include <ydb/core/metering/metering.h>
 
@@ -202,9 +198,6 @@
 #include <ydb/services/metadata/service.h>
 
 #include <ydb/core/backup/controller/tablet.h>
-
-#include <ydb/services/udf_store/service.h>
-#include <ydb/services/udf_store/compile_controller/compile_controller.h>
 
 #include <ydb/library/actors/protos/services_common.pb.h>
 
@@ -1509,14 +1502,12 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::Hive, &CreateDefaultHive, TMailboxType::ReadAsFilled, importantPoolId);
     addToLocalConfig(TTabletTypes::SysViewProcessor, &NSysView::CreateSysViewProcessor, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::TestShard, &NTestShard::CreateTestShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::NbsLoadTablet, &NKikimr::NNbsDbgLike::CreateNbsDbgLikeLoadTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::SequenceShard, &NSequenceShard::CreateSequenceShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::ReplicationController, &NReplication::CreateController, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlobDepot, &NBlobDepot::CreateBlobDepot, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::StatisticsAggregator, &NStat::CreateStatisticsAggregator, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::GraphShard, &NGraph::CreateGraphShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BackupController, &NBackup::CreateBackupController, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::WasmCompileController, &NUdfStore::CreateWasmCompileController, TMailboxType::ReadAsFilled, appData->UserPoolId);
 #if defined(YDB_EMBEDDED_NBS_ENABLED)
     addToLocalConfig(TTabletTypes::BlockStoreVolumeDirect, &NYdb::NBS::NStorage::CreateVolumeTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlockStorePartitionDirect, &NYdb::NBS::NBlockStore::NStorage::NPartitionDirect::CreatePartitionTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -2264,7 +2255,8 @@ void TStatsCollectorInitializer::InitializeServices(
         IActor* statsCollector = CreateStatsCollector(
                 1, // seconds
                 *setup,
-                appData->Counters);
+                appData->Counters,
+                Config.GetActorSystemConfig().GetExcludeSpinFromPoolUsage());
         setup->LocalServices.emplace_back(
             TActorId(),
             TActorSetupCmd(
@@ -2381,18 +2373,6 @@ void TViewerInitializer::InitializeServices(
                                                                        TActorSetupCmd(viewer,
                                                                                       TMailboxType::HTSwap,
                                                                                       appData->BatchPoolId)));
-}
-
-// TLoadInitializer
-
-TLoadInitializer::TLoadInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TLoadInitializer::InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) {
-    IActor *bsActor = CreateLoadTestActor(appData->Counters);
-    setup->LocalServices.emplace_back(MakeLoadServiceID(NodeId), TActorSetupCmd(bsActor, TMailboxType::HTSwap, appData->UserPoolId));
-    // FIXME: correct service id
 }
 
 // TFailureInjectionInitializer
@@ -3103,24 +3083,5 @@ void TNbsServiceInitializer::InitializeServices(NActors::TActorSystemSetup *setu
 }
 
 #endif
-
-TUdfStoreInitializer::TUdfStoreInitializer(const TKikimrRunConfig& runConfig, TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> functionRegistry)
-    : IKikimrServicesInitializer(runConfig)
-    , FunctionRegistry(std::move(functionRegistry)) {
-}
-
-void TUdfStoreInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    if (!Config.HasUdfStoreConfig()) {
-        return;
-    }
-    auto service = NUdfStore::CreateService(Config.GetUdfStoreConfig(), FunctionRegistry);
-    if (!service) {
-        return;
-    }
-    setup->LocalServices.push_back(std::make_pair(
-        NUdfStore::MakeServiceId(NodeId),
-        TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
 
 } // namespace NKikimr::NKikimrServicesInitializers

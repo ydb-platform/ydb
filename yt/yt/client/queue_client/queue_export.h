@@ -76,7 +76,7 @@ struct TQueueExportStaticTable
 struct TExportQueueIntoStaticTableOptions
     : public NApi::TTransactionalOptions
 {
-    //! If set, specifies the maximum number of exported tables.
+    //! If set, specifies the maximum number of exported tables. Must be positive.
     std::optional<i64> TableCountLimit;
 
     //! If set to a value larger than zero, the created output tables will be created with an expiration time
@@ -100,7 +100,7 @@ struct TExportQueueIntoStaticTableOptions
     //! whereas setting it to false would mean that it has data from 17:00 to 18:00.
     //! NB: In any case, it should be understood that the table exported with an upper bound timestamp of T is not guaranteed to contain all
     //! data with timestamp <= T. In case of delays, some of the data can end up in latter tables. You should be especially careful with
-    //! commit_ordering=weak queues, since commit timestamp monotonicty within a tablet is not guaranteed for them.
+    //! commit_ordering=weak queues, since commit timestamp monotonicity within a tablet is not guaranteed for them.
     bool UseUpperBoundForTableNames = false;
 
     // COMPAT(akozhikhov)
@@ -110,8 +110,9 @@ struct TExportQueueIntoStaticTableOptions
 struct TExportQueueIntoStaticTableResult
 {
     std::vector<TQueueExportStaticTable> Tables;
-    //! Flag specifying whether queue has more data to be exported right away.
-    //! Used in case the number of exported tables reaches internal hard limit per call.
+    //! Whether there were more tables to export than the effective limit of this call, which is the minimum of
+    //! #TExportQueueIntoStaticTableOptions::TableCountLimit and the internal hard limit per call.
+    //! NB: Compares against #PreparedTableCount, so it does not account for tables that failed to be exported.
     bool HasMore = false;
 
     //! Number of tables this call was going to create, i.e. #Tables plus the tables that were skipped

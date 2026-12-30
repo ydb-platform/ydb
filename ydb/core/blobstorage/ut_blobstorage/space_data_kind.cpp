@@ -65,7 +65,7 @@ struct TSpaceColorEnv {
         NKikimrProto::EReplyStatus status = NKikimrProto::UNKNOWN;
         Env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(partId, TRope(Part),
+            Env.Runtime->Send(IEventHandle::New(queueId, edge, new TEvBlobStorage::TEvVPut(partId, TRope(Part),
                 vdiskId, ignoreBlock, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog,
                 false, TWriteSource::Unknown, dataKind)), queueId.NodeId());
             status = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge)->Get()->Record.GetStatus();

@@ -86,7 +86,6 @@ PEERDIR(
     ydb/core/kqp/common/shutdown
     ydb/core/kqp/common/warmup
     ydb/core/kqp/runtime
-    ydb/core/load_test
     ydb/core/log_backend
     ydb/core/memory_controller
     ydb/core/metering
@@ -201,8 +200,6 @@ PEERDIR(
     ydb/services/replication
     ydb/services/tablet
     ydb/services/test_shard
-    ydb/services/udf_store
-    ydb/services/udf_store/compile_controller
     ydb/services/view
     ydb/services/ydb
     yql/essentials/minikql

@@ -2,9 +2,24 @@
 
 #include <arrow/datum.h>
 #include <library/cpp/json/writer/json_value.h>
+#include <util/system/types.h>
+
 namespace NKikimr::NArrow::NAccessor {
 
 struct TMinMax {
+    enum class ESerializationHeader : ui8 {
+        // Older writers used this one-byte payload for an absent column.
+        LegacyAllNulls = '\0',
+        AllNulls = '0',
+        // The bounds do not record whether the original data contained NULL or NaN.
+        MinMaxWithoutFlags = '1',
+        // Old readers skip the header and read the same two length-prefixed scalars.
+        MinMaxWithoutNullsOrNaNs = 0x80,
+        MinMaxWithNulls = 0x81,
+        MinMaxWithNaNs = 0x82,
+        MinMaxWithNullsAndNaNs = 0x83,
+    };
+
     arrow::StructScalar MinMax;
     TMinMax(arrow::StructScalar minmax)
         : MinMax(minmax) 

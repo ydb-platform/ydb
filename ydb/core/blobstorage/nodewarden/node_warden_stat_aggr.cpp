@@ -54,7 +54,7 @@ void TNodeWarden::StartAggregator(const TActorId& vdiskServiceId, ui32 groupId, 
 void TNodeWarden::StopAggregator(const TActorId& vdiskServiceId) {
     if (RunningVDiskServiceIds.erase(vdiskServiceId)) {
         const TActorId groupStatAggregatorId = MakeGroupStatAggregatorId(vdiskServiceId);
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, groupStatAggregatorId, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, groupStatAggregatorId, {}, nullptr, 0));
         PerAggregatorInfo.erase(vdiskServiceId);
     }
 }

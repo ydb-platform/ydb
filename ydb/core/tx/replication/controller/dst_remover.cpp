@@ -224,7 +224,7 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
     void Retry() {
         YDB_LOG_DEBUG("Retry");
         WaitingTxId = 0;
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TThis::StateRetry);
     }
 

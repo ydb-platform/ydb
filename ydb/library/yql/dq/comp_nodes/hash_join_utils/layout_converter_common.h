@@ -7,9 +7,18 @@
 
 #include <concepts>
 #include <limits>
+#include <memory>
 #include <ranges>
 
 namespace NKikimr::NMiniKQL {
+
+enum class EHashJoinColumnLayout {
+    Direct,
+    Composite,
+    Serialized,
+};
+
+EHashJoinColumnLayout GetHashJoinColumnLayout(TType* type);
 
 // Common types used by both IBlockLayoutConverter and IScalarLayoutConverter
 struct TPackResult {
@@ -90,6 +99,28 @@ struct TPackResult {
 
 using TPackedTuple = std::vector<ui8, TMKQLAllocator<ui8>>;
 using TOverflow = std::vector<ui8, TMKQLAllocator<ui8>>;
+
+template <typename TExtractor>
+THolder<NPackedTuple::TTupleLayout> MakePackedTupleLayout(
+    const TVector<std::unique_ptr<TExtractor>>& extractors, const TVector<NPackedTuple::EColumnRole>& roles,
+    std::vector<TExtractor*>& inner, TVector<TVector<ui32>>& mapping)
+{
+    Y_ENSURE(roles.size() == extractors.size());
+    TVector<NPackedTuple::TColumnDesc> columns;
+    for (size_t i = 0; i < extractors.size(); ++i) {
+        extractors[i]->AppendInnerExtractors(inner);
+        while (columns.size() < inner.size()) {
+            auto* field = inner[columns.size()];
+            mapping[i].push_back(columns.size());
+            auto& column = columns.emplace_back();
+            column.Role = field->GetColumnRole(roles[i]);
+            column.DataSize = field->GetElementSize();
+            column.SizeType = field->GetElementSizeType();
+            column.FloatingPoint = field->IsFloatingPoint();
+        }
+    }
+    return NPackedTuple::TTupleLayout::Create(columns);
+}
 
 template <typename TKeyColumns>
 TVector<NPackedTuple::EColumnRole> MakeColumnRoles(size_t width, const TKeyColumns& keyColumns) {

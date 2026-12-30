@@ -40,7 +40,7 @@ NJson::TJsonValue ReadDumpJson(const TString& body) {
 NJson::TJsonValue DumpActorState(NActors::TTestActorRuntimeBase& actorSystem, const NActors::TActorId& actorId) {
     TAutoPtr<NActors::IEventHandle> handle;
     const NActors::TActorId edgeId = actorSystem.AllocateEdgeActor();
-    actorSystem.Send(NActors::IEventHandle::Create(actorId, edgeId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpDumpStateRequest>()), 0, true);
+    actorSystem.Send(NActors::IEventHandle::New(actorId, edgeId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpDumpStateRequest>()), 0, true);
     auto* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpDumpStateResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(response->ContentType, "application/json");
     return ReadDumpJson(response->Body);
@@ -251,7 +251,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         // Create outgoing cache with a policy that caches everything
@@ -265,13 +265,13 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
 
         // Register a handler on the server side
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
 
         // First request: client requests with Accept-Encoding: gzip
         NActors::TActorId client1Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest1 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         httpRequest1->Set("Accept-Encoding", "gzip");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
 
         // Server receives the request - Accept-Encoding should be stripped by the cache
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* serverRequest = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -281,7 +281,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
         // Server responds with plain (uncompressed) data since cache stripped Accept-Encoding
         TString responseBody = "response data from server";
         NHttp::THttpOutgoingResponsePtr serverResponse = serverRequest->Request->CreateResponseOK(responseBody, "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverResponse)), 0, true);
 
         // Client 1 receives the response
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse1 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -291,7 +291,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
         // Second request from a different client with no Accept-Encoding - should get cached response
         NActors::TActorId client2Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest2 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
 
         // Client 2 should receive the cached response directly (server should NOT get another request)
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse2 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -302,7 +302,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
         NActors::TActorId client3Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest3 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         httpRequest3->Set("Accept-Encoding", "deflate");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, client3Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest3)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, client3Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest3)), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse3 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponse3->Response->Status, "200");
@@ -319,7 +319,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NHttp::TCachePolicy policy;
@@ -331,18 +331,18 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
         NActors::TActorId cacheId = actorSystem.Register(cache);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
 
         // Send two requests before the server responds
         NActors::TActorId client1Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest1 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         httpRequest1->Set("Accept-Encoding", "gzip");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
 
         NActors::TActorId client2Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest2 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         httpRequest2->Set("Accept-Encoding", "deflate");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
 
         // Server should only get ONE request (second is waiting)
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* serverRequest = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -351,7 +351,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
 
         TString responseBody = "shared response data";
         NHttp::THttpOutgoingResponsePtr serverResponse = serverRequest->Request->CreateResponseOK(responseBody, "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverResponse)), 0, true);
 
         // Both clients should get the response
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse1 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -372,7 +372,7 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NHttp::TCachePolicy policy;
@@ -386,32 +386,32 @@ Y_UNIT_TEST_SUITE(HttpOutgoingCache) {
         NActors::TActorId cacheId = actorSystem.Register(cache);
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/data", serverId)), 0, true);
 
         NActors::TActorId clientAId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestA = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         requestA->Set("X-Variant", "a");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, clientAId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestA)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, clientAId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestA)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* serverRequestA = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
         TString responseBodyA = "response A";
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverRequestA->Request->CreateResponseOK(responseBodyA, "text/plain"))), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverRequestA->Request->CreateResponseOK(responseBodyA, "text/plain"))), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponseA = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponseA->Response->Body, responseBodyA);
 
         NActors::TActorId clientBId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestB = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         requestB->Set("X-Variant", "b");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, clientBId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestB)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, clientBId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestB)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* serverRequestB = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
         TString responseBodyB = "response B";
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverRequestB->Request->CreateResponseOK(responseBodyB, "text/plain"))), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(serverRequestB->Request->CreateResponseOK(responseBodyB, "text/plain"))), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponseB = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponseB->Response->Body, responseBodyB);
 
         NActors::TActorId clientHitId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestHit = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/data");
         requestHit->Set("X-Variant", "a");
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, clientHitId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestHit)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, clientHitId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestHit)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* hitResponse = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(hitResponse->Response->Body, responseBodyA);
 
@@ -435,7 +435,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NHttp::TCachePolicy policy;
@@ -448,13 +448,13 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
 
         // Register the handler via the cache
         NActors::TActorId handlerId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
 
         // First client request: with Accept-Encoding: gzip
         NActors::TActorId client1Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest1 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         httpRequest1->Set("Accept-Encoding", "gzip");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
 
         // The incoming cache receives the request and forwards to handler WITHOUT compression
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* handlerRequest = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -465,7 +465,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
         // Handler responds with uncompressed data
         TString responseBody = "response data from the handler";
         NHttp::THttpOutgoingResponsePtr handlerResponse = handlerRequest->Request->CreateResponseOK(responseBody, "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerResponse)), 0, true);
 
         // Client 1 receives the response
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse1 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -475,7 +475,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
         // Second client request: with no Accept-Encoding - should get cached response
         NActors::TActorId client2Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest2 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
 
         // Handler should NOT receive another request (it's cached)
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse2 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -486,7 +486,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
         NActors::TActorId client3Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest3 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         httpRequest3->Set("Accept-Encoding", "deflate");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, client3Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest3)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, client3Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest3)), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse3 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponse3->Response->Status, "200");
@@ -503,7 +503,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NHttp::TCachePolicy policy;
@@ -515,18 +515,18 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
         NActors::TActorId cacheId = actorSystem.Register(cache);
 
         NActors::TActorId handlerId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
 
         // Send two requests: first with gzip, second with deflate
         NActors::TActorId client1Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest1 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         httpRequest1->Set("Accept-Encoding", "gzip");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, client1Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest1)), 0, true);
 
         NActors::TActorId client2Id = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest2 = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         httpRequest2->Set("Accept-Encoding", "deflate");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, client2Id, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest2)), 0, true);
 
         // Handler receives only ONE request (the cache combining them)
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* handlerRequest = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -535,7 +535,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
 
         TString responseBody = "shared cache response";
         NHttp::THttpOutgoingResponsePtr handlerResponse = handlerRequest->Request->CreateResponseOK(responseBody, "text/plain");
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerResponse)), 0, true);
 
         // Both clients get correct responses
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponse1 = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -556,7 +556,7 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
 
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NHttp::TCachePolicy policy;
@@ -570,32 +570,32 @@ Y_UNIT_TEST_SUITE(HttpIncomingCache) {
         NActors::TActorId cacheId = actorSystem.Register(cache);
 
         NActors::TActorId handlerId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(NActors::IEventHandle::Create(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(cacheId, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/api/data", handlerId)), 0, true);
 
         NActors::TActorId clientAId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestA = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         requestA->Set("X-Variant", "a");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientAId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestA)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientAId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestA)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* handlerRequestA = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
         TString responseBodyA = "incoming response A";
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerRequestA->Request->CreateResponseOK(responseBodyA, "text/plain"))), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerRequestA->Request->CreateResponseOK(responseBodyA, "text/plain"))), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponseA = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponseA->Response->Body, responseBodyA);
 
         NActors::TActorId clientBId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestB = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         requestB->Set("X-Variant", "b");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientBId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestB)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientBId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestB)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* handlerRequestB = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
         TString responseBodyB = "incoming response B";
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerRequestB->Request->CreateResponseOK(responseBodyB, "text/plain"))), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, handlerId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handlerRequestB->Request->CreateResponseOK(responseBodyB, "text/plain"))), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* clientResponseB = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(clientResponseB->Response->Body, responseBodyB);
 
         NActors::TActorId clientHitId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr requestHit = NHttp::THttpOutgoingRequest::CreateRequestGet("http://127.0.0.1:" + ToString(port) + "/api/data");
         requestHit->Set("X-Variant", "a");
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, clientHitId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestHit)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, clientHitId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(requestHit)), 0, true);
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* hitResponse = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(hitResponse->Response->Body, responseBodyA);
 

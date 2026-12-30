@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       ydbd: ${{ steps.refs.outputs.ydbd_git_ref }}
+      ydbd_version: ${{ steps.refs.outputs.ydbd_version }}
       local_ydb: ${{ steps.refs.outputs.local_ydb_git_ref }}
       dockerfile: ${{ steps.refs.outputs.dockerfile_branch }}
     steps:
@@ -45,6 +46,13 @@ jobs:
             const revisions = new Map()
             for (const input of ['ydbd_git_ref', 'local_ydb_git_ref', 'dockerfile_branch']) {
               const ref = context.payload.inputs?.[input] || 'main'
+              if (ref === context.ref || ref === process.env.GITHUB_REF_NAME) {
+                core.setOutput(input, context.sha)
+                if (input === 'ydbd_git_ref') {
+                  core.setOutput('ydbd_version', context.ref.split('/').pop())
+                }
+                continue
+              }
               if (!revisions.has(ref)) {
                 const { data } = await github.rest.repos.getCommit({ ...context.repo, ref })
                 revisions.set(ref, data.sha)
@@ -54,7 +62,7 @@ jobs:
 
   binaries:
     needs: resolve
-    runs-on: [self-hosted, auto-provisioned]
+    runs-on: [self-hosted, auto-provisioned, build-preset-relwithdebinfo]
     timeout-minutes: 720
     strategy:
       fail-fast: false
@@ -79,7 +87,8 @@ jobs:
       - name: Checkout repository for build ydbd
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.resolve.outputs.ydbd }}
+          # An empty ref lets checkout fetch the event SHA under its branch or tag for ya make.
+          ref: ${{ !needs.resolve.outputs.ydbd_version && needs.resolve.outputs.ydbd || '' }}
           path: ydbd
           persist-credentials: false
 
@@ -116,11 +125,23 @@ jobs:
 
   build:
     needs: [resolve, binaries]
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE: local-ydb:acceptance
+      DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
+      EXPECTED_REVISION: ${{ needs.resolve.outputs.ydbd }}
     outputs:
-      revision: ${{ needs.resolve.outputs.ydbd }}
+      amd64: ${{ matrix.arch == 'amd64' && steps.upload.outputs.artifact-id || '' }}
+      arm64: ${{ matrix.arch == 'arm64' && steps.upload.outputs.artifact-id || '' }}
       tags: ${{ steps.meta.outputs.tags }}
-      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Checkout .github
         uses: actions/checkout@v5
@@ -133,14 +154,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.binaries.outputs.amd64 }},${{ needs.binaries.outputs.arm64 }}
+          artifact-ids: ${{ needs.binaries.outputs[matrix.arch] }}
           path: binaries
           merge-multiple: true
-
-      - name: Set up QEMU for the ARM64 runtime stage
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
 
       - name: Set up Docker buildx
         uses: docker/setup-buildx-action@v4
@@ -165,37 +181,11 @@ jobs:
           context: .
           file: main/.github/docker/Dockerfile
           build-contexts: binaries=./binaries
-          outputs: type=oci,dest=${{ runner.temp }}/local-ydb.tar
+          outputs: type=oci,dest=${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar
           labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           provenance: false
 
-      - name: Save multi-platform image
-        id: upload
-        uses: actions/upload-artifact@v7
-        with:
-          name: local-ydb-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/local-ydb.tar
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-
-  acceptance:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    env:
-      IMAGE: local-ydb:acceptance
-      DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
-      EXPECTED_REVISION: ${{ needs.build.outputs.revision }}
-    steps:
       - name: Checkout Docker acceptance tests
         uses: actions/checkout@v5
         with:
@@ -205,16 +195,12 @@ jobs:
           sparse-checkout: |
             .github/docker/tests
 
-      - uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
-          merge-multiple: true
-
       - name: Load the native image
-        run: skopeo copy oci-archive:local-ydb.tar "docker-daemon:$IMAGE"
+        run: skopeo copy oci-archive:${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar "docker-daemon:$IMAGE"
 
       - name: Run Docker acceptance tests
         env:
+          EXPECTED_YDBD_VERSION: ${{ needs.resolve.outputs.ydbd_version }}
           ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/local-ydb-acceptance
         run: bash workflow/.github/docker/tests/run_acceptance_tests.sh
 
@@ -226,16 +212,31 @@ jobs:
           path: ${{ runner.temp }}/local-ydb-acceptance
           if-no-files-found: ignore
 
+      - name: Save the accepted image
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: local-ydb-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/local-ydb-${{ matrix.arch }}.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
-    needs: [build, acceptance]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       packages: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact }}
+          artifact-ids: ${{ needs.build.outputs.amd64 }},${{ needs.build.outputs.arm64 }}
           merge-multiple: true
+
+      - name: Assemble the multi-platform image
+        run: |
+          buildah manifest create local-ydb oci-archive:local-ydb-amd64.tar oci-archive:local-ydb-arm64.tar
+          buildah manifest push --all --format oci local-ydb oci-archive:local-ydb.tar
 
       - name: Log in to the Container registry
         uses: docker/login-action@v4

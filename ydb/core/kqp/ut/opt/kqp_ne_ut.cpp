@@ -4053,6 +4053,7 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
     Y_UNIT_TEST_TWIN(IndexAutochooserTopSort, NewRbo) {
         TKikimrSettings settings(RowTablePlanConfig(NewRbo));
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetQueryClient();
         auto session = db.GetSession().GetValueSync().GetSession();
@@ -4064,6 +4065,7 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                     a Utf8,
                     b Utf8,
                     c Utf8,
+                    INDEX idx_bloom LOCAL USING bloom_filter ON (id),
                     INDEX idx_my_table_table_a_b GLOBAL ON (a,b),
                     INDEX idx_my_table_table_a_c GLOBAL ON (a,c),
                     PRIMARY KEY (id)

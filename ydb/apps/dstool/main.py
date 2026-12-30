@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from ydb.apps.dstool.lib.arg_parser import ArgumentParser
+from ydb.apps.dstool.lib.auth import AuthenticationError
 import ydb.apps.dstool.lib.common as common
 import ydb.apps.dstool.lib.commands as commands
 
@@ -31,6 +32,11 @@ def main(args=None):
     try:
         common.apply_args(args)
         commands.run_command(command_map, args)
+    except AuthenticationError as e:
+        output = commands.TerminationOutput()
+        output.add_line(f'Authentication error: {e}')
+        output.print(args)
+        sys.exit(1)
     except common.InvalidParameterError as e:
         e.print()
         sys.exit(1)

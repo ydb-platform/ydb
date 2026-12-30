@@ -21521,12 +21521,6 @@
         ]
       },
       {
-        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_002.sql",
-        "sources": [
-          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
-        ]
-      },
-      {
         "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_003.sql",
         "sources": [
           "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
@@ -21534,18 +21528,6 @@
       },
       {
         "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_004.sql",
-        "sources": [
-          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
-        ]
-      },
-      {
-        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_005.sql",
-        "sources": [
-          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
-        ]
-      },
-      {
-        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_006.sql",
         "sources": [
           "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
         ]
@@ -21564,12 +21546,6 @@
       },
       {
         "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_009.sql",
-        "sources": [
-          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
-        ]
-      },
-      {
-        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_010.sql",
         "sources": [
           "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
         ]
@@ -21855,6 +21831,30 @@
     "schema": "schemas/t_c0f6522b1b.sql",
     "native_only": true,
     "queries": [
+      {
+        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_002.sql",
+        "sources": [
+          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
+        ]
+      },
+      {
+        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_005.sql",
+        "sources": [
+          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
+        ]
+      },
+      {
+        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_006.sql",
+        "sources": [
+          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
+        ]
+      },
+      {
+        "query": "queries/native/KqpNewYqlRboLowering_DeclarationsAndParameterTablesLowerDirectly_010.sql",
+        "sources": [
+          "native/KqpNewYqlRboLowering::DeclarationsAndParameterTablesLowerDirectly"
+        ]
+      },
       {
         "query": "queries/native/KqpNewYqlRboLowering_CteReferencesShareProducerAndHaveDisjointIds_001.sql",
         "sources": [

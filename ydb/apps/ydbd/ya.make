@@ -52,8 +52,10 @@ PEERDIR(
     ydb/core/driver_lib/federated_query/init
     ydb/core/driver_lib/http_proxy/init
     ydb/core/driver_lib/kqp/init
+    ydb/core/driver_lib/load_test/init
     ydb/core/driver_lib/long_tx_service/init
     ydb/core/driver_lib/run
+    ydb/core/driver_lib/udf_store/init
     ydb/core/driver_lib/workload_manager/init
     ydb/core/http_proxy
     ydb/core/protos

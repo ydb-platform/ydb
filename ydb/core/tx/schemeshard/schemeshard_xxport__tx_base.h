@@ -27,7 +27,7 @@ protected:
     virtual ~TTxBase() = default;
 
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
-        SendOnComplete.push_back(IEventHandle::CreateUnique(recipient, Self->SelfId(), ev, flags, cookie));
+        SendOnComplete.push_back(IEventHandle::MakeUnique(recipient, Self->SelfId(), ev, flags, cookie));
     }
 
     template <typename TEvent>

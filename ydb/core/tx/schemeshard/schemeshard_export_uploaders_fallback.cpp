@@ -30,7 +30,7 @@ public:
     }
 
     void Bootstrap() {
-        this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, false,
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportSchemeUploadResult>(ExportId, ItemIdx, false,
             GetExportDisabledMessage<TSettings>()
         ));
         this->PassAway();
@@ -55,7 +55,7 @@ public:
     }
 
     void Bootstrap() {
-        this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, false,
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportUploadMetadataResult>(ExportId, false,
             GetExportDisabledMessage<TSettings>()
         ));
         this->PassAway();
@@ -90,7 +90,7 @@ public:
 
 private:
     void Fail() {
-        Send(SchemeShard, new TEvPrivate::TEvExportCompletionUploadResult(
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportCompletionUploadResult>(
             ExportId, ItemIdx, false, GetExportDisabledMessage<Ydb::Export::ExportToS3Settings>()));
         PassAway();
     }

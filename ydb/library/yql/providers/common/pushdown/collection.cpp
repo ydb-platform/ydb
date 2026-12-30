@@ -234,6 +234,19 @@ private:
         return false;
     }
 
+    bool IsSupportedLookup(const TCoLookup& lookup) {
+        if (Settings.IsEnabled(EFlag::ListOperators)) {
+            auto collection = lookup.Collection().Ptr();
+            if (collection->IsCallable("ToIndexDict") && collection->ChildrenSize() == 1) {
+                collection = collection->ChildPtr(0);
+            }
+            if (CheckExpressionNodeForPushdown(TExprBase(collection)) && CheckExpressionNodeForPushdown(lookup.Lookup())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool IsMemberColumn(const TExprBase& node) {
         if (const auto member = node.Maybe<TCoMember>()) {
             return IsMemberColumn(member.Cast());
@@ -338,6 +351,12 @@ public:
         }
         if (auto maybeNth = node.Maybe<TCoNth>()) {
             return IsSupportedNth(maybeNth.Cast());
+        }
+        if (auto maybeLookup = node.Maybe<TCoLookup>()) {
+            return IsSupportedLookup(maybeLookup.Cast());
+        }
+        if (auto list = ExtractListHeadInput(node)) {
+            return Settings.IsEnabled(EFlag::ListOperators) && CheckExpressionNodeForPushdown(list.Cast());
         }
         if (auto maybeSafeCast = node.Maybe<TCoSafeCast>()) {
             return IsSupportedSafeCast(maybeSafeCast.Cast());
@@ -793,6 +812,28 @@ private:
 };
 
 }   // namespace
+
+TMaybeNode<TExprBase> ExtractListHeadInput(const TExprBase& node) {
+    if (auto head = node.Maybe<TCoHead>()) {
+        return head.Cast().Input().Ptr();
+    }
+
+    // ListHead on an optional list becomes FlatMap(list, x -> Head(x)).
+    // A FlatMap over a list of lists has different semantics.
+    if (auto flatMap = node.Maybe<TCoFlatMap>()) {
+        const auto input = flatMap.Cast().Input();
+        const auto type = input.Ref().GetTypeAnn();
+        if (type && type->GetKind() == ETypeAnnotationKind::Optional &&
+            type->Cast<TOptionalExprType>()->GetItemType()->GetKind() == ETypeAnnotationKind::List) {
+            const auto lambda = flatMap.Cast().Lambda();
+            const auto head = lambda.Body().Maybe<TCoHead>();
+            if (head && lambda.Args().Size() == 1 && head.Cast().Input().Raw() == lambda.Args().Arg(0).Raw()) {
+                return input.Ptr();
+            }
+        }
+    }
+    return {};
+}
 
 std::optional<TLikeSettings> ExtractLikeSettings(const NNodes::TExprBase& node)
 {

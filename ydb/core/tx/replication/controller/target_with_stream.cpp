@@ -308,7 +308,8 @@ bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
     }
 
     return AnyOf(GetReplication()->GetCdcChildren(GetId()), [](const auto* child) {
-        return child->GetDstState() != EDstState::Ready;
+        const bool skipped = child->GetDstState() == EDstState::Done && !child->GetDstPathId();
+        return !skipped && child->GetDstState() != EDstState::Ready;
     });
 }
 

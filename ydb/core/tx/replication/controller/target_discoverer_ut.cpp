@@ -76,6 +76,17 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         };
     }
 
+    ui64 GrabDescribeTableRequest(TTestActorRuntime& runtime, const TActorId& proxy) {
+        const auto path = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
+        runtime.Send(new IEventHandle(path->Sender, proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, path->Cookie));
+
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+        return request->Cookie;
+    }
+
     Y_UNIT_TEST(Basic) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -140,16 +151,9 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         });
         const auto actor = runtime.Register(CreateTargetDiscoverer(parent, 1, proxy, config, owner));
         auto describe = [&](Ydb::Table::DescribeTableResult result, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
-            const auto path = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
-            NYdb::NScheme::TSchemeEntry entry;
-            entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
-            runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribePathResponse(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, path->Cookie));
-
-            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+            const auto cookie = GrabDescribeTableRequest(runtime, proxy);
             runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
-                NYdb::TStatus(status, {}), std::move(result), NYdb::NTable::TDescribeTableSettings()),
-                0, request->Cookie));
+                NYdb::TStatus(status, {}), std::move(result), NYdb::NTable::TDescribeTableSettings()), 0, cookie));
         };
         if (scanFirst) {
             runtime.EnableScheduleForActor(actor);
@@ -215,6 +219,50 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         feed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         feed.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
         return table;
+    }
+
+    Y_UNIT_TEST(RejectsStaticCredentialsForCdc) {
+        auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
+        config.MutableConsistencySettings()->MutableRow();
+        config.MutableSrcConnectionParams()->MutableStaticCredentials()->SetUser("user");
+
+        const auto result = DiscoverTable(TableWithChangefeed(), config, false);
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->ToAdd.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "OAuth");
+    }
+
+    Y_UNIT_TEST(ScanDoesNotExtendServerRetries) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
+        auto config = CreateConfig({{"/Root/Scanning", "/Root/A"}, {"/Root/Busy", "/Root/B"}});
+        config.MutableConsistencySettings()->MutableRow();
+        const auto actor = runtime.Register(CreateTargetDiscoverer(parent, 1, proxy, config, TPathId(1, 2)));
+        runtime.EnableScheduleForActor(actor);
+
+        auto scanning = TableWithChangefeed();
+        scanning.mutable_changefeeds(0)->set_state(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+        for (ui32 attempt = 0; attempt <= 5; ++attempt) {
+            const auto first = GrabDescribeTableRequest(runtime, proxy);
+            const auto second = GrabDescribeTableRequest(runtime, proxy);
+            UNIT_ASSERT(first != second);
+
+            // The scan always schedules its retry before the server error arrives.
+            runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), attempt < 5 ? scanning : TableWithChangefeed(),
+                NYdb::NTable::TDescribeTableSettings()), 0, 0));
+            runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::OVERLOADED, {}), Ydb::Table::DescribeTableResult(),
+                NYdb::NTable::TDescribeTableSettings()), 0, 1));
+        }
+
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.front().SrcPath, "/Root/Busy");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.front().Error.GetStatus(), NYdb::EStatus::OVERLOADED);
     }
 
     Y_UNIT_TEST(LocalTableSkipsChangefeeds) {

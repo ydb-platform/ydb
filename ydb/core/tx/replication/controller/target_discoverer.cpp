@@ -278,7 +278,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"iteration", Backoff.GetIteration()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it, Backoff);
+                return RetryDescribe(*it);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -320,8 +320,12 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
 
             auto targets = ExpandTableTargets(path.first, path.second, description);
             if (CanMirrorChangefeeds()) {
-                if (!CollectChangefeeds(targets.front(), description)) {
-                    return RetryDescribe(*it, ScanBackoff);
+                const bool ready = CollectChangefeeds(targets.front(), description);
+                if (TopicMirrorError && !targets.front().CdcStreams.empty()) {
+                    return RejectTarget(ev->Cookie, TopicMirrorError);
+                }
+                if (!ready) {
+                    return RetryScan(*it);
                 }
             }
 
@@ -333,7 +337,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it, Backoff);
+                return RetryDescribe(*it);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -394,7 +398,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             if (IsRetryableError(result, Backoff)) {
-                return RetryDescribe(*it, Backoff);
+                return RetryDescribe(*it);
             } else {
                 Failed.emplace_back(path.first, result);
             }
@@ -632,23 +636,40 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    void ScheduleRetry(TBackoff& backoff) {
+    static constexpr ui64 ScanWakeup = 1;
+
+    void RetryScan(ui32 idx) {
+        if (ScanRetries.empty()) {
+            Schedule(ScanBackoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(ScanWakeup));
+        }
+        ScanRetries.insert(idx);
+    }
+
+    void ScheduleRetry() {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
+            Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
-    void RetryDescribe(ui32 idx, TBackoff& backoff) {
-        ScheduleRetry(backoff);
+    void RetryDescribe(ui32 idx) {
+        ScheduleRetry();
         DescribeRetries.insert(idx);
     }
 
     void RetryListing(ui64 id) {
-        ScheduleRetry(Backoff);
+        ScheduleRetry();
         ListingRetries.insert(id);
     }
 
-    void Retry() {
+    void Retry(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == ScanWakeup) {
+            for (const ui32 idx : ScanRetries) {
+                DescribePath(idx);
+            }
+            ScanRetries.clear();
+            return;
+        }
+
         for (const ui32 idx : DescribeRetries) {
             DescribePath(idx);
         }
@@ -701,7 +722,7 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         TopicReplicationEnabled = AppData()->FeatureFlags.GetEnableTopicReplication();
-        if (TopicReplicationEnabled && IsReplication()) {
+        if (IsReplication() && (TopicReplicationEnabled || CdcOwner)) {
             TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
         }
 
@@ -720,7 +741,7 @@ public:
             hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableResponse, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
-            sFunc(TEvents::TEvWakeup, Retry);
+            hFunc(TEvents::TEvWakeup, Retry);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -744,6 +765,7 @@ private:
 
     THashSet<ui32> Pending;
     THashSet<ui32> TopicParents;
+    THashSet<ui32> ScanRetries;
     THashSet<ui32> DescribeRetries;
     THashSet<ui64> ListingRetries;
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ToAdd;

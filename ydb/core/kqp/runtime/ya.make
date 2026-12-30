@@ -70,13 +70,11 @@ PEERDIR(
     ydb/library/aclib
     ydb/library/actors/core
     ydb/library/json_index
-    ydb/library/mkql_proto
     ydb/library/yql/dq/actors
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/dq/actors/protos
     ydb/library/yql/dq/common
     ydb/library/yql/dq/runtime
-    ydb/library/yverify_stream
     yql/essentials/minikql/comp_nodes
     yql/essentials/minikql/computation/llvm16
     yql/essentials/utils

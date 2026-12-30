@@ -57,10 +57,6 @@ bool IsAsyncReplicationStream(const NKikimrSchemeOp::TCdcStreamDescription& stre
     });
 }
 
-bool IsIncrementalBackupStream(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
-    return streamDesc.GetName().EndsWith("_continuousBackupImpl");
-}
-
 bool SupportsKeyRangePartitioning(const NKikimrSchemeOp::TCreateCdcStream& op) {
     const auto& streamDesc = op.GetStreamDescription();
     if (IsAsyncReplicationStream(streamDesc)) {
@@ -81,11 +77,8 @@ bool ShouldUseKeyRangePartitioning(
         return false;
     }
 
-    if (IsIncrementalBackupStream(op.GetStreamDescription())) {
-        return false;
-    }
-
-    const bool requiresKeyRange = op.GetStreamDescription().GetResolvedTimestampsIntervalMs() > 0;
+    const auto& streamDesc = op.GetStreamDescription();
+    const bool requiresKeyRange = IsAsyncReplicationStream(streamDesc) && streamDesc.GetResolvedTimestampsIntervalMs() > 0;
     const TCdcPqPartParams keyRangeParams{.TotalGroupCount = static_cast<ui32>(tablePartitionCount)};
     return requiresKeyRange || keyRangeParams.ShardsToCreate() <= maxShardsInPath;
 }
@@ -1281,6 +1274,15 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
 
     if (op.HasTopicPartitions() && op.GetTopicPartitions() <= 0) {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
+    }
+
+    if (access.ExpectedOwner) {
+        op.SetTopicAutoPartitioning(false);
+    } else if (AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()
+        && op.HasTopicAutoPartitioning() && !op.GetTopicAutoPartitioning())
+    {
+        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+            "Topic auto partitioning cannot be disabled for changefeeds with key range partitioning")};
     }
 
     if (op.TopicPartitionBoundariesSize()) {

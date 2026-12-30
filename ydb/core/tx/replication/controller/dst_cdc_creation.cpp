@@ -326,7 +326,6 @@ void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
     stream = Definition;
     // Inherit the table's split boundaries, including for non-numeric keys.
     stream.ClearTopicPartitions();
-    stream.SetTopicAutoPartitioning(false);
     auto& condition = *tx.AddApplyIf();
     condition.SetPathId(Settings.TablePathId.LocalPathId);
     condition.SetPathVersion(TableVersion);

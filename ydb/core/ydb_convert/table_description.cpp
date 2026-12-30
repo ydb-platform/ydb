@@ -959,16 +959,14 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
             op->SetTopicPartitions(minActivePartitions);
 
-            const bool keyRangeEnabled = AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
-            if (add.topic_partitioning_settings().has_auto_partitioning_settings() || keyRangeEnabled) {
+            const bool hasAutoPartitioning = add.topic_partitioning_settings().has_auto_partitioning_settings();
+            if (hasAutoPartitioning) {
                 auto& partitioningSettings = add.topic_partitioning_settings().auto_partitioning_settings();
                 op->SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
-                if (!op->GetTopicAutoPartitioning() && keyRangeEnabled) {
-                    code = Ydb::StatusIds::BAD_REQUEST;
-                    error = "Topic auto partitioning cannot be disabled for changefeeds with key range partitioning";
-                    return false;
-                }
+            }
 
+            const bool keyRangeEnabled = AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
+            if (hasAutoPartitioning || keyRangeEnabled) {
                 i64 maxActivePartitions =
                     add.topic_partitioning_settings().max_active_partitions();
                 if (maxActivePartitions < 0) {

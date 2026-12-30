@@ -1420,7 +1420,6 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
                     Name: "%s" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
                     %s
                 }
-                TopicAutoPartitioning: false
             )", name, streamSettings)));
             auto& tx = *request->Record.MutableTransaction(0);
             Owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
@@ -1527,6 +1526,19 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         }
 
     };
+
+    Y_UNIT_TEST(ShouldCreateFixedCdcMirrorWhenKeyRangeEnabled) {
+        // when
+        TCdcAttachmentFixture test;
+
+        // then
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        const auto& config = test.Topic.GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetSplitByPartitionKey());
+        UNIT_ASSERT(config.GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED);
+    }
 
     Y_UNIT_TEST(CdcCreationRequiresInternalDisabledStreamAndOwner) {
         TCdcAttachmentFixture test;

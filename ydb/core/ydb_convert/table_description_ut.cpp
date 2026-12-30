@@ -329,14 +329,15 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         // then
         UNIT_ASSERT_C(accepted, error);
         const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT(!stream.HasTopicAutoPartitioning());
         UNIT_ASSERT_VALUES_EQUAL(stream.HasMaxPartitionCount(), MaxRequested);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetMaxPartitionCount(), MaxRequested ? 10 : 0);
     }
 
-    Y_UNIT_TEST_TWIN(ShouldRejectDisabledTopicAutoPartitioningOnlyWhenKeyRangeEnabled, KeyRangeEnabled) {
+    Y_UNIT_TEST(ShouldPassDisabledTopicAutoPartitioningWhenKeyRangeEnabled) {
         // given
         TActorSystemStub actorSystem;
-        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(KeyRangeEnabled);
+        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
         Ydb::Table::AlterTableRequest request;
         request.set_path("/Root/Table");
         auto& changefeed = *request.add_add_changefeeds();
@@ -353,11 +354,10 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL_C(accepted, !KeyRangeEnabled, error);
-        if (KeyRangeEnabled) {
-            UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);
-            UNIT_ASSERT_STRING_CONTAINS(error, "Topic auto partitioning cannot be disabled");
-        }
+        UNIT_ASSERT_C(accepted, error);
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT(stream.HasTopicAutoPartitioning());
+        UNIT_ASSERT(!stream.GetTopicAutoPartitioning());
     }
 
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {

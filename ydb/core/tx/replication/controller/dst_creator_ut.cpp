@@ -1989,24 +1989,6 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!setup.GetAlterPersQueueGroup().GetPQTabletConfig().HasMetricsLevel());
     }
 
-    Y_UNIT_TEST(ShouldRequestFixedTopicWhenCdcDestinationIsCreated) {
-        // given
-        NKikimrSchemeOp::TCreateCdcStream definition;
-        NKikimrPQ::TPQTabletConfig source;
-        TCdcCreation creation(definition, source);
-        creation.Settings.TablePathId = TPathId(1, 1);
-        creation.TablePath = "/Root/Table";
-
-        // when
-        NKikimrSchemeOp::TModifyScheme tx;
-        creation.FillCreate(tx);
-
-        // then
-        const auto& stream = tx.GetCreateCdcStream();
-        UNIT_ASSERT(stream.HasTopicAutoPartitioning());
-        UNIT_ASSERT(!stream.GetTopicAutoPartitioning());
-    }
-
     Y_UNIT_TEST(RecoverCdcAttachmentAfterConsumerAlter) {
         NKikimrSchemeOp::TCreateCdcStream definition;
         NKikimrPQ::TPQTabletConfig source;

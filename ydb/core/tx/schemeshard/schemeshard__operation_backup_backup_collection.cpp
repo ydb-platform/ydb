@@ -175,6 +175,7 @@ TVector<ISubOperation::TPtr> CreateBackupBackupCollection(TOperationId opId, con
             streamDescription.SetName(streamName);
             streamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
             streamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+            createCdcStreamOp.SetTopicAutoPartitioning(false);
 
             TString oldStreamName;
             for (const auto& [childName, childId] : sPath.Base()->GetChildren()) {
@@ -241,6 +242,7 @@ TVector<ISubOperation::TPtr> CreateBackupBackupCollection(TOperationId opId, con
                         indexStreamDescription.SetName(streamName);
                         indexStreamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
                         indexStreamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+                        indexCdcStreamOp.SetTopicAutoPartitioning(false);
 
                         NCdc::DoCreateStreamImpl(result, indexCdcStreamOp, opId, indexTablePath, false, false);
                         const TString key = TStringBuilder() << childName << '/' << implTableName;
@@ -288,6 +290,7 @@ TVector<ISubOperation::TPtr> CreateBackupBackupCollection(TOperationId opId, con
             streamDescription.SetName(streamName);
             streamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
             streamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+            createCdcStreamOp.SetTopicAutoPartitioning(false);
 
             const auto sPath = TPath::Resolve(item.GetPath(), context.SS);
             
@@ -355,6 +358,7 @@ TVector<ISubOperation::TPtr> CreateBackupBackupCollection(TOperationId opId, con
                         indexStreamDescription.SetName(streamName);
                         indexStreamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
                         indexStreamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+                        indexCdcStreamOp.SetTopicAutoPartitioning(false);
 
                         TVector<TString> indexBoundaries;
                         const auto& indexPartitions = indexTable->GetPartitions();

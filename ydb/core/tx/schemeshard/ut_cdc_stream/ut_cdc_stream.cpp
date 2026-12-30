@@ -2922,7 +2922,28 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         checkFeed("After", true);
     }
 
-    Y_UNIT_TEST(ShouldKeepHashPartitioningForContinuousBackupWhenKeyRangeEnabled) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenChangefeedIsNamedLikeBackup) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", OrdinaryChangefeed("0_continuousBackupImpl").DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/0_continuousBackupImpl"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/0_continuousBackupImpl/streamImpl");
+        UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
+    }
+
+    Y_UNIT_TEST(ShouldKeepHashPartitioningWhenBackupHasCustomNameAndKeyRangeEnabled) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2934,29 +2955,73 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // when
         TestCreateContinuousBackup(runtime, ++txId, "/MyRoot", R"(
             TableName: "Table"
-            ContinuousBackupDescription { StreamName: "0_continuousBackupImpl" }
+            ContinuousBackupDescription { StreamName: "CustomBackup" }
         )");
         env.TestWaitNotification(runtime, txId);
 
         // then
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/0_continuousBackupImpl"), {
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/CustomBackup"), {
             NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/CustomBackup/streamImpl");
+        const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetSplitByPartitionKey());
+        UNIT_ASSERT(config.GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED);
     }
 
-    Y_UNIT_TEST(ShouldKeepHashPartitioningWhenTopicAutoPartitioningIsDisabled) {
+    Y_UNIT_TEST(ShouldRejectChangefeedWhenTopicAutoPartitioningIsDisabledAndKeyRangeEnabled) {
         // given
-        TFeatureFlags featureFlags;
-        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
         auto changefeed = OrdinaryChangefeed();
         changefeed.SetTopicAutoPartitioning(false);
 
         // when
-        const auto choice = NCdc::ChoosePartitioningMode(changefeed, 4, TSchemeLimits{}.MaxShardsInPath, featureFlags);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", changefeed.DebugString(),
+            {{NKikimrScheme::StatusInvalidParameter, "Topic auto partitioning cannot be disabled"}});
 
         // then
-        UNIT_ASSERT_C(choice.first, choice.second);
-        UNIT_ASSERT(*choice.first == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(ShouldFallBackToHashWhenChangefeedWithResolvedTimestampsExceedsPathShardLimit) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 8
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TSchemeLimits limits;
+        limits.MaxShardsInPath = 4;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        auto changefeed = OrdinaryChangefeed();
+        changefeed.MutableStreamDescription()->SetResolvedTimestampsIntervalMs(1000);
+        changefeed.SetTopicPartitions(1);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", changefeed.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        const auto& group = topic.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT_VALUES_EQUAL(group.GetTotalGroupCount(), 1);
+        UNIT_ASSERT(group.GetPQTabletConfig().GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED);
     }
 
     Y_UNIT_TEST_FLAG(ShouldUseKeyRangePartitioningWhenTopicSettingsAreCompatible, topicAutoPartitioning) {

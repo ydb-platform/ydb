@@ -1,7 +1,7 @@
 #include <ydb/core/protos/kqp_physical_types.pb.h>
 #include <ydb/core/resource_pools/regex_predicate.h>
 
-#include <ydb/services/workload_manager/has_full_scan_matcher.h>
+#include <ydb/services/workload_manager/classifiers/has_full_scan_matcher.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

@@ -145,10 +145,10 @@
 #include <ydb/services/tablet/ydb_tablet.h>
 #include <ydb/services/udf_store/compile_controller/compile_controller.h>
 #include <ydb/services/view/grpc_service.h>
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
-#include <ydb/services/workload_manager/registry/resource_pool_registry.h>
+#include <ydb/services/workload_manager/registry/resource_pool_registry_actor.h>
 #include <ydb/services/workload_manager/service/service.h>
+#include <ydb/services/workload_manager/state/gateway_internal.h>
+#include <ydb/services/workload_manager/state/workload_manager_state_actor.h>
 #include <ydb/services/ydb/ydb_clickhouse_internal.h>
 #include <ydb/services/ydb/ydb_dummy.h>
 #include <ydb/services/ydb/ydb_export.h>
@@ -1453,7 +1453,7 @@ namespace Tests {
 
             const auto registryId = NWorkloadManager::MakeResourcePoolRegistryId(Runtime->GetNodeId(nodeIdx));
             if (!Runtime->GetLocalServiceId(registryId, nodeIdx)) {
-                const auto registry = Runtime->Register(NWorkloadManager::CreateResourcePoolRegistry(), nodeIdx, userPoolId, TMailboxType::HTSwap, 0);
+                const auto registry = Runtime->Register(NWorkloadManager::CreateResourcePoolRegistryActor(), nodeIdx, userPoolId, TMailboxType::HTSwap, 0);
                 Runtime->RegisterService(registryId, registry, nodeIdx);
             }
 

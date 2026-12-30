@@ -3,8 +3,8 @@
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/services/workload_manager/classifiers/query_classifier.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/snapshot.h>
-#include <ydb/services/workload_manager/query_classifier.h>
 
 #include <util/generic/string.h>
 

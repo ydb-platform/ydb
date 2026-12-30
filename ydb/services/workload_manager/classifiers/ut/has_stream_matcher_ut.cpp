@@ -1,4 +1,4 @@
-#include <ydb/services/workload_manager/has_stream_matcher.h>
+#include <ydb/services/workload_manager/classifiers/has_stream_matcher.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

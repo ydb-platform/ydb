@@ -1,9 +1,9 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
-#include <ydb/services/workload_manager/bulk_upsert_classifier.h>
+#include <ydb/services/workload_manager/classifiers/bulk_upsert_classifier.h>
 #include <ydb/services/workload_manager/events.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
+#include <ydb/services/workload_manager/state/gateway_internal.h>
 #include <ydb/services/workload_manager/ut/common/query_classifier_ut_common.h>
 
 namespace NKikimr::NWorkloadManager {

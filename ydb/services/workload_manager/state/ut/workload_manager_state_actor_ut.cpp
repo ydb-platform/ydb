@@ -10,12 +10,12 @@
 #include <ydb/services/metadata/ds_table/config.h>
 #include <ydb/services/metadata/ds_table/service.h>
 #include <ydb/services/metadata/service.h>
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/snapshot.h>
 #include <ydb/services/workload_manager/service/service.h>
+#include <ydb/services/workload_manager/state/gateway_internal.h>
+#include <ydb/services/workload_manager/state/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/ut/common/query_classifier_ut_common.h>
 
 #include <library/cpp/testing/unittest/registar.h>

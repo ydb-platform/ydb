@@ -2,7 +2,7 @@
 #include <ydb/core/resource_pools/regex_predicate.h>
 
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
-#include <ydb/services/workload_manager/has_path_matcher.h>
+#include <ydb/services/workload_manager/classifiers/has_path_matcher.h>
 
 #include <google/protobuf/any.pb.h>
 #include <library/cpp/testing/unittest/registar.h>

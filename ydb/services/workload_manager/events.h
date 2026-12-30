@@ -8,8 +8,10 @@
 
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/actors/core/event_local.h>
+#include <ydb/library/actors/core/monotonic.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <util/datetime/base.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
@@ -28,7 +30,9 @@ struct TWorkloadManagerEvents {
         EvFetchDatabaseResponse,
         EvWmStateChanged,
         EvEnsurePoolSubscribed,
-        EvTrackPool,
+        EvTrackDatabase,
+        EvCheckPoolExists,
+        EvCheckPoolExistsResponse,
     };
 };
 
@@ -73,15 +77,42 @@ struct TEvEnsurePoolSubscribed: public NActors::TEventLocal<TEvEnsurePoolSubscri
     const TString PoolId;
 };
 
-struct TEvTrackPool: public NActors::TEventLocal<TEvTrackPool, TWorkloadManagerEvents::EvTrackPool> {
-    TEvTrackPool(const TString& databaseId, const TString& poolId)
+struct TEvTrackDatabase: public NActors::TEventLocal<TEvTrackDatabase, TWorkloadManagerEvents::EvTrackDatabase> {
+    explicit TEvTrackDatabase(const TString& databaseId)
+        : DatabaseId(databaseId)
+    {
+    }
+
+    const TString DatabaseId;
+};
+
+enum class EPoolStatus {
+    Ready,
+    NonExists,
+    Pending,
+    Unavailable,
+};
+
+struct TEvCheckPoolExists: public NActors::TEventLocal<TEvCheckPoolExists, TWorkloadManagerEvents::EvCheckPoolExists> {
+    TEvCheckPoolExists(const TString& databaseId, const TString& poolId, NActors::TMonotonic deadline)
         : DatabaseId(databaseId)
         , PoolId(poolId)
+        , Deadline(deadline)
     {
     }
 
     const TString DatabaseId;
     const TString PoolId;
+    const NActors::TMonotonic Deadline;
+};
+
+struct TEvCheckPoolExistsResponse: public NActors::TEventLocal<TEvCheckPoolExistsResponse, TWorkloadManagerEvents::EvCheckPoolExistsResponse> {
+    explicit TEvCheckPoolExistsResponse(EPoolStatus status)
+        : Status(status)
+    {
+    }
+
+    const EPoolStatus Status;
 };
 
 struct TEvPlaceRequestIntoPool: public NActors::TEventLocal<TEvPlaceRequestIntoPool, TWorkloadManagerEvents::EvPlaceRequestIntoPool> {

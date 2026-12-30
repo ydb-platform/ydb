@@ -5,8 +5,8 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/services/workload_manager/classifiers/query_classifier.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/snapshot.h>
-#include <ydb/services/workload_manager/query_classifier.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

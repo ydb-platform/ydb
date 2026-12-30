@@ -2,10 +2,10 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/actors/core/actorsystem.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
-#include <ydb/services/workload_manager/registry/resource_pool_registry.h>
+#include <ydb/services/workload_manager/registry/resource_pool_registry_actor.h>
 #include <ydb/services/workload_manager/service/service.h>
+#include <ydb/services/workload_manager/state/gateway_internal.h>
+#include <ydb/services/workload_manager/state/workload_manager_state_actor.h>
 
 namespace NKikimr {
     namespace {
@@ -29,7 +29,7 @@ namespace NKikimr {
 
                 setup->LocalServices.emplace_back(
                     NWorkloadManager::MakeResourcePoolRegistryId(NodeId),
-                    NActors::TActorSetupCmd(NWorkloadManager::CreateResourcePoolRegistry(), NActors::TMailboxType::HTSwap, appData->UserPoolId));
+                    NActors::TActorSetupCmd(NWorkloadManager::CreateResourcePoolRegistryActor(), NActors::TMailboxType::HTSwap, appData->UserPoolId));
 
                 auto workloadManager = NWorkloadManager::CreateService(NWorkloadManager::GetWorkloadManagerCounters(appData->Counters));
                 setup->LocalServices.emplace_back(

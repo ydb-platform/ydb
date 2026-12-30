@@ -1,7 +1,8 @@
 #pragma once
 
+#include "gateway_internal.h"
+
 #include <ydb/library/actors/core/actor.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
 
 namespace NKikimr::NWorkloadManager {
 

@@ -1,13 +1,12 @@
 #pragma once
 
-#include "pools_tracker.h"
+#include "pools_directory_tracker.h"
 
-#include <util/generic/hash_set.h>
+#include <optional>
 
 namespace NKikimr::NWorkloadManager::NPrivate {
 
 // Watches database lifecycles and manages pool tracking for each database.
-// Retains explicitly tracked pool names while resource pools are disabled.
 class TDatabasesTracker {
 public:
     explicit TDatabasesTracker(ITrackerContext& ctx);
@@ -20,37 +19,41 @@ public:
         bool operator==(const TPoolEnableSettings&) const = default;
     };
 
+    struct TDatabaseInfo {
+        TString DatabaseId;
+        TPathId DomainKey;
+        ui64 SchemeShardId;
+    };
+
     void UpdateSettings(TPoolEnableSettings settings);
-    void TrackPool(const TString& databaseId, const TString& poolId);
+    TPoolsDirectoryTracker& TrackDatabase(const TString& databaseId);
+    // Returns true if the check needs a timeout.
+    bool CheckPoolExists(const TString& databaseId, const TPoolCheck& check);
+    void ExpireChecks(const TString& databaseId, TMonotonic now);
     void Subscribe(const TString& databaseId, const TString& poolId, TActorId subscriber);
-    void OnDatabaseUpdate(const TString& databaseId, TPathId domainKey, ui64 schemeShardId);
+    // nullopt means the watched path now belongs to a different kind of object.
+    void OnDatabaseUpdate(const TString& databaseId, std::optional<TDatabaseInfo> info);
     void OnDatabaseDelete(const TString& databaseId, TPathId pathId);
 
-    TPoolsTracker& GetPools(const TString& databaseId);
-    void RemoveIfEmpty(const TString& databaseId);
+    TPoolsDirectoryTracker& GetPoolsDirectoryTracker(const TString& databaseId);
+
+    TPoolsTracker& GetPoolsTracker(const TString& databaseId) {
+        return GetPoolsDirectoryTracker(databaseId).GetPoolsTracker();
+    }
+
     void Clear();
 
 private:
     struct TDatabase {
         TDatabase(ITrackerContext& ctx, const TString& databaseId)
             : Watcher(ctx.WatchDatabase(databaseId))
-            , Pools(ctx, databaseId)
+            , Directory(ctx, databaseId)
         {
         }
 
-        void RestoreTrackedPools() {
-            for (const auto& poolId : TrackedPools) {
-                Pools.Track(poolId);
-            }
-        }
-
         TActorId Watcher;
-        THashSet<TString> TrackedPools;
-        TPoolsTracker Pools;
-        bool Deleted = false;
+        TPoolsDirectoryTracker Directory;
     };
-
-    TDatabase& GetOrCreate(const TString& databaseId);
 
     ITrackerContext& Ctx;
     TPoolEnableSettings Settings;

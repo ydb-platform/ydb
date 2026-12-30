@@ -2,11 +2,13 @@
 
 #include <ydb/services/workload_manager/common/helpers.h>
 
+#include <util/generic/mapfindptr.h>
+
 namespace NKikimr::NWorkloadManager::NPrivate {
 
 bool TResourcePoolTracker::TrySubscribe(const TString& databaseId, const TString& poolId) {
     const TString poolKey = GetPoolKey(databaseId, poolId);
-    if (const auto it = Pools_.find(poolKey); it != Pools_.end() && !it->second.Expired) {
+    if (const auto* pool = MapFindPtr(Pools_, poolKey); pool && !pool->Expired) {
         return false;
     }
     return InFlightFetches_.insert(poolKey).second;

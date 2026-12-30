@@ -1,5 +1,5 @@
-#include <ydb/services/workload_manager/actors/resource_pool_tracker.h>
 #include <ydb/services/workload_manager/common/helpers.h>
+#include <ydb/services/workload_manager/state/resource_pool_tracker.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

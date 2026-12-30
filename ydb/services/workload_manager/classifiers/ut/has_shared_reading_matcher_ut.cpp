@@ -1,6 +1,6 @@
 #include <ydb/library/yql/providers/pq/common/yql_names.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
-#include <ydb/services/workload_manager/has_shared_reading_matcher.h>
+#include <ydb/services/workload_manager/classifiers/has_shared_reading_matcher.h>
 
 #include <google/protobuf/any.pb.h>
 #include <library/cpp/testing/unittest/registar.h>

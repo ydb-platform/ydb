@@ -135,6 +135,7 @@ PEERDIR(
     ydb/services/tablet
     ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
+    ydb/services/workload_manager/state
     ydb/services/ydb
     ydb/services/ymq
     yql/essentials/minikql/comp_nodes/llvm16

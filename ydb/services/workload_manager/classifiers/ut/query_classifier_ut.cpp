@@ -2,9 +2,9 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/testlib/test_client.h>
 
+#include <ydb/services/workload_manager/classifiers/query_classifier.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway.h>
-#include <ydb/services/workload_manager/query_classifier.h>
 
 #include <fmt/format.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -48,7 +48,11 @@ private:
 
 class TTestGateway: public IGateway {
 public:
-    void TrackPool(const TString&, const TString&) override {
+    void TrackDatabase(const TString&) override {
+    }
+
+    EPoolStatus CheckPoolExists(const TString&, const TString&, TActorId, ui64, TDuration) override {
+        return EPoolStatus::Unavailable;
     }
 
     IQueryClassifierPtr TryCreateQueryClassifier(const TString&, TClassifyContext) override {

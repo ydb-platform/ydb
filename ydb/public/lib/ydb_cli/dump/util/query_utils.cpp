@@ -171,18 +171,6 @@ private:
     NYql::TIssues& Issues;
 };
 
-std::optional<TString> DecodeIdentifier(TStringBuf token) {
-    if (token.StartsWith('`')) {
-        return NKikimr::UnquoteYqlIdentifier(token);
-    }
-
-    if (token.size() >= 2 && token.StartsWith('"') && token.EndsWith('"')) {
-        return NKikimr::UnescapeAnsiQuoted(token);
-    }
-
-    return TString(token);
-}
-
 TString GetToken(TStringInput query, TStringBuf pattern) {
     TString line;
     while (query.ReadLine(line)) {
@@ -212,7 +200,7 @@ void VisitQueryFields(const NProtoBuf::Message& msg, const std::function<bool(co
     }
 }
 
-class TReferenceRewriter final {
+class TReferenceRewriter {
 public:
     TReferenceRewriter(TQueryTokens& query, const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase,
         TStringBuf restoreRoot, TStringBuf objectDescription, NYql::TIssues& issues)
@@ -519,7 +507,7 @@ private:
                 const auto& key = read->GetBlock3();
                 if (!cluster && key.HasAlt2()) {
                     const auto& call = key.GetAlt2();
-                    auto name = DecodeIdentifier(Tokens.at(call.GetRule_an_id_expr1().GetStartTokenIndex()).Content);
+                    auto name = NKikimr::DecodeYqlIdentifier(Tokens.at(call.GetRule_an_id_expr1().GetStartTokenIndex()).Content);
                     if (call.HasBlock3() && call.GetBlock3().GetBlock2().empty() && name && !NYql::NormalizeName({}, *name) &&
                         *name == "astable") {
                         return true;   // AS_TABLE takes a row expression, which can contain nested reads.
@@ -604,7 +592,7 @@ private:
     }
 
     TString IdentifierValue(TStringBuf token) {
-        if (auto name = DecodeIdentifier(token)) {
+        if (auto name = NKikimr::DecodeYqlIdentifier(token)) {
             return std::move(*name);
         }
 
@@ -1049,7 +1037,7 @@ bool RewriteObjectRefs(TString& query, const TString& restoreDatabase, TStringBu
             return false;
         }
 
-        const auto path = DecodeIdentifier(token);
+        const auto path = NKikimr::DecodeYqlIdentifier(token);
         if (!path) {
             issues.AddIssue(TStringBuilder() << "Invalid quoted identifier: " << token);
             valid = false;

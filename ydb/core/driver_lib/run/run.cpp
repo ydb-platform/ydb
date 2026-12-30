@@ -1664,8 +1664,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
-    AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
-
     AppData->SqsAuthFactory = ModuleFactories
         ? ModuleFactories->SqsAuthFactory.get()
         : nullptr;
@@ -2000,6 +1998,11 @@ void TKikimrRunner::InitializeActorSystem(
     THolder<TActorSystemSetup> setup(new TActorSystemSetup());
 
     serviceInitializers->InitializeServices(setup.Get(), AppData.Get());
+
+    // Initialize PureCalc after YQL logging is configured and before the actor system starts.
+    if (ModuleFactories && ModuleFactories->CreateTransferWriterFactory) {
+        AppData->TransferWriterFactory = ModuleFactories->CreateTransferWriterFactory();
+    }
 
     if (Monitoring) {
         setup->LocalServices.emplace_back(MakeWebLoginServiceId(), TActorSetupCmd(CreateWebLoginService(),

@@ -183,8 +183,9 @@ void Init(const NFq::NConfig::TConfig& protoConfig, ui32 nodeId, const TActorReg
         NYql::TPqGatewayServices pqServices(yqSharedResources->UserSpaceYdbDriver, nullptr, nullptr, std::make_shared<NYql::TPqGatewayConfig>(),
             nullptr, nullptr, commonTopicClientSettings);
 
-        auto rowDispatcher = NFq::NewRowDispatcherService(protoConfig.GetRowDispatcher(), NKikimr::CreateYdbCredentialsProviderFactory,
-            credentialsFactory, appData->FunctionRegistry, tenant, yqCounters->GetSubgroup("subsystem", "row_dispatcher"),
+        auto rowDispatcher = NFq::NewRowDispatcherService(protoConfig.GetRowDispatcher(), NRowDispatcher::CreateActorFactory(),
+            NKikimr::CreateYdbCredentialsProviderFactory, credentialsFactory, appData->FunctionRegistry, tenant,
+            yqCounters->GetSubgroup("subsystem", "row_dispatcher"),
             pqGatewayFactory ? pqGatewayFactory->CreatePqGateway() : CreatePqNativeGateway(pqServices), yqSharedResources->UserSpaceYdbDriver,
             appData->Mon, appData->Counters, MakeNodesManagerId(), true);
         actorRegistrator(NFq::RowDispatcherServiceActorId(), rowDispatcher.release());

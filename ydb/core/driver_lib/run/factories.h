@@ -78,7 +78,7 @@ struct TModuleFactories {
     TGrpcServiceFactory GrpcServiceFactory;
 
     std::shared_ptr<NPQ::IPersQueueMirrorReaderFactory> PersQueueMirrorReaderFactory;
-    std::shared_ptr<NReplication::NService::ITransferWriterFactory> TransferWriterFactory;
+    std::function<std::shared_ptr<NReplication::NService::ITransferWriterFactory>()> CreateTransferWriterFactory;
     /// Factory for pdisk's aio engines
     std::shared_ptr<NPDisk::IIoContextFactory> IoContextFactory;
 

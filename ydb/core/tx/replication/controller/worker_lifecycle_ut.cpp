@@ -82,9 +82,10 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
     Y_UNIT_TEST_QUAD(BrokenCompressedTransferStopsWithIssue, Local, InternalDecompression) {
         for (const auto codec : {NYdb::NTopic::ECodec::GZIP, NYdb::NTopic::ECodec::ZSTD}) {
+            auto factory = std::make_shared<NTransfer::TTransferWriterFactory>();
             TEnv env(TFeatureFlags().SetTransferInternalDataDecompression(InternalDecompression));
             auto& runtime = env.GetRuntime();
-            runtime.GetAppData().TransferWriterFactory = std::make_shared<NTransfer::TTransferWriterFactory>();
+            runtime.GetAppData().TransferWriterFactory = std::move(factory);
             const auto counters = std::make_shared<TTransferErrorCounters>();
             runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)),
                 runtime.Register(new TObservedReplicationService(counters)));

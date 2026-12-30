@@ -236,6 +236,7 @@ NKikimrReplication::TBatchingSettings MakeBatching(ui64 flushMs = 1000, ui64 bat
 }
 
 IActor* CreateWriter(
+    const TTransferWriterFactory& factory,
     const TString& lambda,
     const TPathId& pathId,
     const TActorId& compileService,
@@ -244,13 +245,13 @@ IActor* CreateWriter(
     const NKikimrReplication::TBatchingSettings& batching = MakeBatching())
 {
     TString runAsUser;
-    TTransferWriterFactory factory;
     ITransferWriterFactory::Parameters params{
         lambda, pathId, compileService, batching, runAsUser, directory, database};
     return factory.Create(params);
 }
 
 struct TWriterEnv {
+    TTransferWriterFactory Factory;
     TTestBasicRuntime Runtime;
     TActorId Edge;
     TActorId Compile;
@@ -316,7 +317,7 @@ struct TWriterEnv {
         const NKikimrReplication::TBatchingSettings& batching = MakeBatching(),
         bool enableSchedule = false)
     {
-        auto writer = Runtime.Register(CreateWriter(lambda, TablePathId, Compile, directory, database, batching));
+        auto writer = Runtime.Register(CreateWriter(Factory, lambda, TablePathId, Compile, directory, database, batching));
         if (enableSchedule) {
             Runtime.EnableScheduleForActor(writer);
         }
@@ -451,11 +452,45 @@ Y_UNIT_TEST(MockCompilationServiceStopsOnPoison) {
     UNIT_ASSERT(!runtime.FindActor(service));
 }
 
-Y_UNIT_TEST(CompilationServiceCompilesProgram) {
+Y_UNIT_TEST(CompilationServicesReuseProgramFactoriesByLLVMMode) {
+    struct TCaptureFactory : NFq::IProgramHolder {
+        void CreateProgram(NYql::NPureCalc::IProgramFactoryPtr factory) override {
+            Factory = std::move(factory);
+        }
+
+        NYql::NPureCalc::IProgramFactoryPtr Factory;
+    };
+
+    TTransferWriterFactory factory;
     TTestBasicRuntime runtime;
     runtime.Initialize(TAppPrepare().Unwrap());
     const auto edge = runtime.AllocateEdgeActor();
+    const auto compile = [&](TActorId service, bool enableLLVM) {
+        auto holder = MakeIntrusive<TCaptureFactory>();
+        runtime.Send(IEventHandle::Create(service, edge,
+            NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileRequest>(holder, TPurecalcCompileSettings{.EnabledLLVM = enableLLVM})));
+        const auto response = runtime.GrabEdgeEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(holder->Factory);
+        return holder->Factory;
+    };
+
+    const auto first = runtime.Register(factory.CreateCompilationService());
+    const auto withLLVM = compile(first, true);
+    const auto withoutLLVM = compile(first, false);
+    UNIT_ASSERT(withLLVM != withoutLLVM);
+    runtime.Send(new IEventHandle(first, edge, new TEvents::TEvPoison()));
+
+    const auto second = runtime.Register(factory.CreateCompilationService());
+    UNIT_ASSERT(compile(second, false) == withoutLLVM);
+    UNIT_ASSERT(compile(second, true) == withLLVM);
+}
+
+Y_UNIT_TEST(CompilationServiceCompilesProgram) {
     TTransferWriterFactory factory;
+    TTestBasicRuntime runtime;
+    runtime.Initialize(TAppPrepare().Unwrap());
+    const auto edge = runtime.AllocateEdgeActor();
     const auto service = runtime.Register(factory.CreateCompilationService());
 
     TAutoPtr<TNavigate> nav(new TNavigate());
@@ -690,7 +725,7 @@ Y_UNIT_TEST(DirectoryUnderDatabaseIsAccepted) {
 
 Y_UNIT_TEST(RelativeDirectoryPathThrowsInConstructor) {
     UNIT_ASSERT_EXCEPTION_CONTAINS(
-        CreateWriter(DefaultLambda(), TPathId(1, 2), TActorId(), "dir", "/Root"),
+        CreateWriter(TTransferWriterFactory(), DefaultLambda(), TPathId(1, 2), TActorId(), "dir", "/Root"),
         yexception,
         "No common parts");
 }

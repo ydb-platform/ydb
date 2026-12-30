@@ -11,7 +11,6 @@
 #include <ydb/core/fq/libs/metrics/sanitize_label.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
 #include <ydb/core/fq/libs/row_dispatcher/protos/events.pb.h>
-#include <ydb/core/fq/libs/row_dispatcher/purecalc_compilation/compile_service.h>
 #include <ydb/core/mon/mon.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -582,7 +581,7 @@ void TRowDispatcher::Bootstrap() {
                                                                     : NewLocalLeaderElection(SelfId(), LocalCoordinatorActorId, Counters);
     LeaderElectionActorId = Register(leaderElection.release(), TMailboxType::HTSwap, NKikimr::AppData()->SystemPoolId);
 
-    CompileServiceActorId = Register(NRowDispatcher::CreatePurecalcCompileService(Config.GetCompileService(), Counters));
+    CompileServiceActorId = Register(ActorFactory->CompileServiceFactory.Create(Config.GetCompileService(), Counters));
 
     Schedule(TDuration::Seconds(CoordinatorPingPeriodSec), NActors::NewEvent<TEvPrivate::TEvCoordinatorPing>());
     Schedule(TDuration::Seconds(UpdateMetricsPeriodSec), NActors::NewEvent<NFq::TEvPrivate::TEvUpdateMetrics>());

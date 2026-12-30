@@ -9,17 +9,22 @@
 
 #include <yql/essentials/public/udf/udf_value.h>
 #include <yql/essentials/public/udf/arrow/memory_pool.h>
+#include <yql/essentials/minikql/computation/mkql_block_builder.h>
+#include <yql/essentials/minikql/computation/mkql_block_reader.h>
 #include <yql/essentials/minikql/computation/mkql_value_builder.h>
+#include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 
 #include <arrow/array/util.h>
+#include <arrow/buffer.h>
+#include <arrow/memory_pool.h>
 #include <arrow/scalar.h>
+#include <arrow/type.h>
+#include <arrow/util/bit_util.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/size_literals.h>
-#include <arrow/buffer.h>
-#include <arrow/type.h>
 
 #include <cstring>
 
@@ -894,7 +899,7 @@ void TestBackPressureInMemory(TTestContext& ctx, bool multi) {
             }
             TVector<TColumnInfo> keyColumns;
             keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "x"));
-            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr));
+            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr));
         }
         {
             TVector<IDqOutput::TPtr> outputs;
@@ -903,7 +908,7 @@ void TestBackPressureInMemory(TTestContext& ctx, bool multi) {
             }
             TVector<TColumnInfo> keyColumns;
             keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "x"));
-            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr));
+            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr));
         }
         consumer = CreateOutputMultiConsumer(std::move(consumers));
     } else {
@@ -913,7 +918,7 @@ void TestBackPressureInMemory(TTestContext& ctx, bool multi) {
         }
         TVector<TColumnInfo> keyColumns;
         keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "0")); // index !!!
-        consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr);
+        consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr);
     }
 
 
@@ -996,7 +1001,7 @@ void TestBackPressureWithSpilling(TTestContext& ctx, bool multi) {
             }
             TVector<TColumnInfo> keyColumns;
             keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "x"));
-            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr));
+            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr));
         }
         {
             TVector<IDqOutput::TPtr> outputs;
@@ -1005,7 +1010,7 @@ void TestBackPressureWithSpilling(TTestContext& ctx, bool multi) {
             }
             TVector<TColumnInfo> keyColumns;
             keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "x"));
-            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr));
+            consumers.emplace_back(CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr));
         }
         consumer = CreateOutputMultiConsumer(std::move(consumers));
     } else {
@@ -1015,7 +1020,7 @@ void TestBackPressureWithSpilling(TTestContext& ctx, bool multi) {
         }
         TVector<TColumnInfo> keyColumns;
         keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "0")); // index !!!
-        consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr);
+        consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr);
     }
 
     UNIT_ASSERT_VALUES_EQUAL(NoLimit, consumer->GetFillLevel());
@@ -1098,7 +1103,7 @@ void TestBackPressureInMemoryLoad(TTestContext& ctx) {
     }
     TVector<TColumnInfo> keyColumns;
     keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "0")); // index !!!
-    consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr);
+    consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr);
 
     UNIT_ASSERT_VALUES_EQUAL(NoLimit, consumer->GetFillLevel());
 
@@ -1172,7 +1177,7 @@ void TestBackPressureWithSpillingLoad(TTestContext& ctx) {
     }
     TVector<TColumnInfo> keyColumns;
     keyColumns.emplace_back(GetColumnInfo(ctx.GetOutputType(), "0")); // index !!!
-    consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, EValuePackerVersion::V0, minFillPercentage, hashPartition, nullptr);
+    consumer = CreateOutputHashPartitionConsumer(std::move(outputs), std::move(keyColumns), ctx.GetOutputType(), ctx.HolderFactory, {EValuePackerVersion::V0, minFillPercentage}, hashPartition, nullptr);
 
     UNIT_ASSERT_VALUES_EQUAL(NoLimit, consumer->GetFillLevel());
 
@@ -1212,8 +1217,27 @@ void TestBackPressureWithSpillingLoad(TTestContext& ctx) {
     Cerr << "Blocked " << blockCount << " time(s) emptyPops " << emptyPops << Endl;
 }
 
-void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
+class TShuffleTestPool : public arrow::ProxyMemoryPool {
+public:
+    TShuffleTestPool()
+        : arrow::ProxyMemoryPool(arrow::default_memory_pool())
+    {}
+
+    arrow::Status Allocate(int64_t size, uint8_t** out) override {
+        if (++Allocations == FailAt) {
+            return arrow::Status::OutOfMemory("Shuffle test quota exceeded");
+        }
+        return ProxyMemoryPool::Allocate(size, out);
+    }
+
+    size_t Allocations = 0;
+    size_t FailAt = 0;
+};
+
+void TestFastBlockStringSlicing(EValuePackerVersion packerVersion, bool enabled, TMaybe<ui8> minFillPercentage = {}) {
     TTestContext ctx;
+    TShuffleTestPool shufflePool;
+    const bool fast = enabled && packerVersion == EValuePackerVersion::V1;
 
     auto* i64Type = TDataType::Create(NUdf::TDataType<i64>::Id, ctx.TypeEnv);
     auto* stringType = TDataType::Create(NUdf::TDataType<char*>::Id, ctx.TypeEnv);
@@ -1248,7 +1272,9 @@ void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
         offsets[i] = i * stringSize;
     }
     std::shared_ptr<arrow::Buffer> valuesBuffer = ARROW_RESULT(arrow::AllocateBuffer(rowCount * stringSize, pool));
-    std::memset(valuesBuffer->mutable_data(), 'x', valuesBuffer->size());
+    for (ui64 i = 0; i < rowCount; ++i) {
+        std::memset(valuesBuffer->mutable_data() + i * stringSize, i, stringSize);
+    }
     auto stringArray = arrow::ArrayData::Make(arrow::binary(), rowCount, {nullptr, offsetsBuffer, valuesBuffer}, 0);
 
     auto structArray = arrow::ArrayData::Make(
@@ -1271,8 +1297,10 @@ void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
             .PackerVersion = packerVersion,
             .MaxStoredBytes = 4_MB,
             .MaxChunkBytes = 4_MB,
+            .ArrayBufferMinFillPercentage = minFillPercentage,
         };
         auto channel = CreateDqOutputChannel(settings, Log);
+        channel->Bind(TActorId(1, 0, 1, 0), TActorId(2, 0, 2, 0));
         channels.emplace_back(channel);
         outputs.emplace_back(channel);
     }
@@ -1281,7 +1309,7 @@ void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
     keyColumns.emplace_back(GetColumnInfo(outputType, "0"));
     auto consumer = CreateOutputHashPartitionConsumer(
         std::move(outputs), std::move(keyColumns), outputType, ctx.HolderFactory,
-        packerVersion, Nothing(), NDqProto::TTaskOutputHashPartition(), nullptr);
+        {packerVersion, minFillPercentage, enabled ? &shufflePool : nullptr}, NDqProto::TTaskOutputHashPartition(), nullptr);
 
     TUnboxedValueVector values;
     values.emplace_back(ctx.HolderFactory.CreateArrowBlock(arrow::Datum(keyArray), NYql::DefaultDatumTestValidationMode));
@@ -1289,13 +1317,22 @@ void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
     values.emplace_back(ctx.HolderFactory.CreateArrowBlock(arrow::Datum(structArray), NYql::DefaultDatumTestValidationMode));
     values.emplace_back(ctx.HolderFactory.CreateArrowBlock(
         arrow::Datum(std::make_shared<arrow::UInt64Scalar>(rowCount)), NYql::DefaultDatumTestValidationMode));
+    if (fast && !minFillPercentage) {
+        shufflePool.FailAt = 3;
+        UNIT_ASSERT_EXCEPTION(consumer->WideConsume(values.data(), values.size()), TMemoryLimitExceededException);
+        UNIT_ASSERT_VALUES_EQUAL(shufflePool.bytes_allocated(), 0);
+        UNIT_ASSERT(AllOf(channels, [](const auto& channel) { return !channel->HasData(); }));
+        shufflePool.FailAt = 0;
+        shufflePool.Allocations = 0;
+    }
     consumer->WideConsume(values.data(), values.size());
+    UNIT_ASSERT_VALUES_EQUAL(shufflePool.Allocations, fast ? 6 : 0);
 
     TDqDataSerializer deserializer(
         ctx.TypeEnv, ctx.HolderFactory, NDqProto::DATA_TRANSPORT_OOB_PICKLE_1_0,
         packerVersion, DefaultDatumTestValidationMode);
     ui64 serializedBytes = 0;
-    ui64 deserializedRows = 0;
+    THashSet<i64> seen;
     ui32 nonEmptyChannels = 0;
     for (const auto& channel : channels) {
         TDqSerializedBatch data;
@@ -1309,24 +1346,227 @@ void TestFastBlockStringSlicing(EValuePackerVersion packerVersion) {
         deserializer.Deserialize(std::move(data), outputType, batch);
         batch.ForEachRowWide([&](const NUdf::TUnboxedValue* row, ui32 width) {
             UNIT_ASSERT_VALUES_EQUAL(width, std::size(columnTypes));
-            deserializedRows += TArrowBlock::From(row[width - 1]).GetDatum().scalar_as<arrow::UInt64Scalar>().value;
+            const ui64 count = TArrowBlock::From(row[width - 1]).GetDatum().scalar_as<arrow::UInt64Scalar>().value;
+            const auto& keys = *TArrowBlock::From(row[0]).GetDatum().array();
+            const auto& strings = TArrowBlock::From(row[1]).GetDatum().array();
+            const auto& pairs = *TArrowBlock::From(row[2]).GetDatum().array();
+            for (ui64 i = 0; i < count; ++i) {
+                const auto key = keys.GetValues<i64>(1)[i];
+                UNIT_ASSERT(key >= 0 && key < static_cast<i64>(rowCount));
+                UNIT_ASSERT(seen.insert(key).second);
+                UNIT_ASSERT_VALUES_EQUAL(pairs.child_data[0]->GetValues<i64>(1)[i], key);
+                for (const auto* column : {strings.get(), pairs.child_data[1].get()}) {
+                    const auto* offsets = column->GetValues<i32>(1);
+                    UNIT_ASSERT_VALUES_EQUAL(offsets[i + 1] - offsets[i], stringSize);
+                    UNIT_ASSERT_EQUAL(std::memcmp(column->buffers[2]->data() + offsets[i], valuesBuffer->data() + key * stringSize, stringSize), 0);
+                }
+            }
         });
     }
 
     UNIT_ASSERT_GT(nonEmptyChannels, 1);
-    UNIT_ASSERT_VALUES_EQUAL(deserializedRows, rowCount);
+    UNIT_ASSERT_VALUES_EQUAL(seen.size(), rowCount);
+    UNIT_ASSERT_VALUES_EQUAL(shufflePool.bytes_allocated(), 0);
     const ui64 logicalStringBytes = 2 * rowCount * stringSize;
-    UNIT_ASSERT_LT(serializedBytes, 2 * logicalStringBytes);
+    UNIT_ASSERT_LT(serializedBytes, logicalStringBytes + 16_KB);
 }
 
 Y_UNIT_TEST_SUITE(HashShuffle) {
 
 Y_UNIT_TEST(BlockStringSlicingV0Fallback) {
-    TestFastBlockStringSlicing(EValuePackerVersion::V0);
+    TestFastBlockStringSlicing(EValuePackerVersion::V0, true);
 }
 
 Y_UNIT_TEST(FastBlockStringSlicingV1) {
-    TestFastBlockStringSlicing(EValuePackerVersion::V1);
+    TestFastBlockStringSlicing(EValuePackerVersion::V1, true);
+    for (ui8 percent : {0, 25, 75, 100}) {
+        TestFastBlockStringSlicing(EValuePackerVersion::V1, true, percent);
+    }
+}
+
+Y_UNIT_TEST(BlockStringSlicingV1Disabled) {
+    TestFastBlockStringSlicing(EValuePackerVersion::V1, false);
+}
+
+Y_UNIT_TEST(AllNullStringKeyWithEmptyPartitions) {
+    TTestContext ctx;
+    constexpr ui64 rows = 5;
+    auto* keyType = TOptionalType::Create(TDataType::Create(NUdf::TDataType<char*>::Id, ctx.TypeEnv), ctx.TypeEnv);
+    auto keys = ARROW_RESULT(arrow::MakeArrayOfNull(arrow::binary(), rows));
+    for (bool withVoid : {false, true}) {
+        TShuffleTestPool pool;
+        TVector<TType*> types{TBlockType::Create(keyType, TBlockType::EShape::Many, ctx.TypeEnv)};
+        TUnboxedValueVector values{ctx.HolderFactory.CreateArrowBlock(arrow::Datum(keys))};
+        if (withVoid) {
+            types.emplace_back(TBlockType::Create(ctx.TypeEnv.GetTypeOfVoidLazy(), TBlockType::EShape::Many, ctx.TypeEnv));
+            values.emplace_back(ctx.HolderFactory.CreateArrowBlock(arrow::Datum(NUdf::MakeSingularArray(false, rows))));
+        }
+        types.emplace_back(TBlockType::Create(ctx.TypeEnv.GetUi64Lazy(), TBlockType::EShape::Scalar, ctx.TypeEnv));
+        values.emplace_back(ctx.HolderFactory.CreateArrowBlock(arrow::Datum(std::make_shared<arrow::UInt64Scalar>(rows))));
+        auto* outputType = TMultiType::Create(types.size(), types.data(), ctx.TypeEnv);
+        TVector<IDqAsyncOutputBuffer::TPtr> channels;
+        TVector<IDqOutput::TPtr> outputs;
+        for (ui32 i = 0; i < 8; ++i) {
+            channels.emplace_back(CreateDqAsyncOutputBuffer(i, "shuffle", outputType, 4_MB, TCollectStatsLevel::None));
+            outputs.emplace_back(channels.back());
+        }
+        auto consumer = CreateOutputHashPartitionConsumer(std::move(outputs), {GetColumnInfo(outputType, "0")},
+            outputType, ctx.HolderFactory, {EValuePackerVersion::V1, 100, &pool}, NDqProto::TTaskOutputHashPartition(), nullptr);
+        consumer->WideConsume(values.data(), values.size());
+        UNIT_ASSERT_VALUES_EQUAL(pool.Allocations == 0, withVoid);
+        size_t nonEmpty = 0;
+        for (auto& channel : channels) {
+            TUnboxedValueBatch batch(outputType);
+            if (channel->Pop(batch, 4_MB)) {
+                ++nonEmpty;
+                UNIT_ASSERT_VALUES_EQUAL(batch.RowCount(), 1);
+                const auto& result = *TArrowBlock::From(batch.Head()[0]).GetDatum().array();
+                UNIT_ASSERT_VALUES_EQUAL(result.length, rows);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetNullCount(), rows);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(nonEmpty, 1);
+    }
+}
+
+Y_UNIT_TEST(FastBlockAllDataSlots) {
+    TTestContext ctx;
+    TShuffleTestPool pool;
+    TTypeInfoHelper helper;
+    constexpr size_t prefix = 3;
+    constexpr size_t rows = 97;
+    constexpr size_t length = prefix + rows;
+    auto* keyType = ctx.TypeEnv.GetUi64Lazy();
+    auto keys = MakeArrayBuilder(helper, keyType, *NUdf::GetYqlMemoryPool(), length, nullptr);
+    for (ui64 i = 0; i < length; ++i) {
+        keys->Add(NUdf::TUnboxedValuePod(i));
+    }
+
+    TVector<TType*> fields;
+    std::vector<std::shared_ptr<arrow::ArrayData>> children;
+    for (ui32 id = 0; id < NUdf::DataSlotCount; ++id) {
+        const auto slot = static_cast<NUdf::EDataSlot>(id);
+        const auto& info = NUdf::GetDataTypeInfo(slot);
+        auto* type = slot == NUdf::EDataSlot::Decimal
+            ? TDataDecimalType::Create(22, 9, ctx.TypeEnv)
+            : TDataType::Create(info.TypeId, ctx.TypeEnv);
+        fields.emplace_back(TOptionalType::Create(type, ctx.TypeEnv));
+        auto builder = MakeArrayBuilder(helper, fields.back(), *NUdf::GetYqlMemoryPool(), length, nullptr);
+        for (ui64 i = 0; i < length; ++i) {
+            NUdf::TUnboxedValue value;
+            if ((i + id) % 4) {
+                if (slot == NUdf::EDataSlot::Uuid) {
+                    value = MakeString(TString(16, 'a' + i % 26));
+                } else if (slot == NUdf::EDataSlot::Decimal) {
+                    value = NUdf::TUnboxedValuePod(-static_cast<NYql::NDecimal::TInt128>(i));
+                } else if (slot == NUdf::EDataSlot::Bool) {
+                    value = NUdf::TUnboxedValuePod(bool(i % 2));
+                } else if (slot == NUdf::EDataSlot::Float) {
+                    value = NUdf::TUnboxedValuePod(float(i) / 3);
+                } else if (slot == NUdf::EDataSlot::Double) {
+                    value = NUdf::TUnboxedValuePod(double(i) / 7);
+                } else if ((info.Features & NUdf::StringType) || slot == NUdf::EDataSlot::JsonDocument || slot == NUdf::EDataSlot::DyNumber) {
+                    value = MakeString(TString(i % 11, '0' + i % 10));
+                } else {
+                    value = NUdf::TUnboxedValuePod(i);
+                    if (info.Features & NUdf::TzDateType) {
+                        value.SetTimezoneId(i % 13);
+                    }
+                }
+            }
+            builder->Add(value);
+        }
+        children.emplace_back(builder->Build(true).array());
+    }
+
+    auto* tuple = TTupleType::Create(fields.size(), fields.data(), ctx.TypeEnv);
+    auto* payloadType = TOptionalType::Create(tuple, ctx.TypeEnv);
+    auto validity = ARROW_RESULT(arrow::AllocateEmptyBitmap(length));
+    for (size_t i = 0; i < length; ++i) {
+        arrow::BitUtil::SetBitTo(validity->mutable_data(), i, i % 5 != 0);
+    }
+    auto payload = arrow::ArrayData::Make(NUdf::GetArrowType(helper, payloadType), length, {validity}, std::move(children));
+    auto input = NUdf::DeepSlice(*payload, prefix, rows);
+    TType* columnTypes[] = {
+        TBlockType::Create(keyType, TBlockType::EShape::Many, ctx.TypeEnv),
+        TBlockType::Create(payloadType, TBlockType::EShape::Many, ctx.TypeEnv),
+        TBlockType::Create(ctx.TypeEnv.GetUi32Lazy(), TBlockType::EShape::Scalar, ctx.TypeEnv),
+        TBlockType::Create(keyType, TBlockType::EShape::Scalar, ctx.TypeEnv),
+    };
+    auto* outputType = TMultiType::Create(std::size(columnTypes), columnTypes, ctx.TypeEnv);
+    TVector<IDqAsyncOutputBuffer::TPtr> channels;
+    TVector<IDqOutput::TPtr> outputs;
+    for (size_t i = 0; i < 13; ++i) {
+        channels.emplace_back(CreateDqAsyncOutputBuffer(i, "shuffle", outputType, 4_MB, TCollectStatsLevel::None));
+        outputs.emplace_back(channels.back());
+    }
+    NDqProto::TTaskOutputHashPartition hash;
+    hash.MutableHashV2();
+    auto consumer = CreateOutputHashPartitionConsumer(std::move(outputs), {GetColumnInfo(outputType, "0")},
+        outputType, ctx.HolderFactory, {EValuePackerVersion::V1, Nothing(), &pool}, hash, nullptr);
+    NUdf::TUnboxedValue values[] = {
+        ctx.HolderFactory.CreateArrowBlock(arrow::Datum(keys->Build(true).array()->Slice(prefix, rows))),
+        ctx.HolderFactory.CreateArrowBlock(arrow::Datum(input)),
+        ctx.HolderFactory.CreateArrowBlock(arrow::Datum(std::make_shared<arrow::UInt32Scalar>(42))),
+        ctx.HolderFactory.CreateArrowBlock(arrow::Datum(std::make_shared<arrow::UInt64Scalar>(rows))),
+    };
+    consumer->WideConsume(values, std::size(values));
+    consumer.Reset();
+    UNIT_ASSERT_GT(pool.bytes_allocated(), 0);
+
+    auto reader = MakeBlockReader(helper, payloadType);
+    TDqDataSerializer serializer(ctx.TypeEnv, ctx.HolderFactory, NDqProto::DATA_TRANSPORT_OOB_PICKLE_1_0,
+        EValuePackerVersion::V1, DefaultDatumTestValidationMode);
+    THashSet<ui64> seen;
+    TVector<std::shared_ptr<arrow::Buffer>> owners;
+    size_t nonEmpty = 0;
+    for (auto& channel : channels) {
+        TUnboxedValueBatch batch(outputType);
+        if (!channel->Pop(batch, 4_MB)) {
+            continue;
+        }
+        ++nonEmpty;
+        UNIT_ASSERT_VALUES_EQUAL(batch.RowCount(), 1);
+        const auto* row = batch.Head();
+        const auto& tuple = *TArrowBlock::From(row[1]).GetDatum().array();
+        const auto& strings = *tuple.child_data[static_cast<ui32>(NUdf::EDataSlot::String)];
+        UNIT_ASSERT_VALUES_EQUAL(strings.offset, 0);
+        UNIT_ASSERT_VALUES_EQUAL(strings.buffers[1]->size(), (strings.length + 1) * sizeof(i32));
+        const auto* offsets = strings.GetValues<i32>(1);
+        UNIT_ASSERT_VALUES_EQUAL(offsets[0], 0);
+        UNIT_ASSERT_VALUES_EQUAL(offsets[strings.length], strings.buffers[2]->size());
+        TVector<std::shared_ptr<arrow::Buffer>> buffers{
+            TArrowBlock::From(row[0]).GetDatum().array()->buffers[1], tuple.buffers[0],
+            strings.buffers[0]->parent(), strings.buffers[1]->parent(), strings.buffers[2]->parent()};
+        UNIT_ASSERT(AllOf(buffers, [](const auto& buffer) { return bool(buffer); }));
+        if (owners.empty()) {
+            owners = buffers;
+        }
+        UNIT_ASSERT(owners == buffers);
+
+        TUnboxedValueBatch decoded(outputType);
+        serializer.Deserialize(serializer.Serialize(batch, outputType), outputType, decoded);
+        UNIT_ASSERT_VALUES_EQUAL(decoded.RowCount(), 1);
+        row = decoded.Head();
+        const auto& ids = *TArrowBlock::From(row[0]).GetDatum().array();
+        const auto& items = *TArrowBlock::From(row[1]).GetDatum().array();
+        UNIT_ASSERT_VALUES_EQUAL(TArrowBlock::From(row[2]).GetDatum().scalar_as<arrow::UInt32Scalar>().value, 42);
+        UNIT_ASSERT_VALUES_EQUAL(TArrowBlock::From(row[3]).GetDatum().scalar_as<arrow::UInt64Scalar>().value, ids.length);
+        for (i64 i = 0; i < ids.length; ++i) {
+            const auto key = ids.GetValues<ui64>(1)[i];
+            UNIT_ASSERT(key >= prefix && key < length);
+            UNIT_ASSERT(seen.insert(key).second);
+            UNIT_ASSERT(!i || key > ids.GetValues<ui64>(1)[i - 1]);
+            NUdf::TOutputBuffer expected, actual;
+            reader->SaveItem(*input, key - prefix, expected);
+            reader->SaveItem(items, i, actual);
+            UNIT_ASSERT_VALUES_EQUAL(actual.Finish(), expected.Finish());
+        }
+    }
+    UNIT_ASSERT_GT(nonEmpty, 1);
+    UNIT_ASSERT_VALUES_EQUAL(seen.size(), rows);
+    owners.clear();
+    UNIT_ASSERT_VALUES_EQUAL(pool.bytes_allocated(), 0);
 }
 
 Y_UNIT_TEST(BackPressureInMemory) {

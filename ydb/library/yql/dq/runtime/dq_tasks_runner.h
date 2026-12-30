@@ -255,12 +255,7 @@ NUdf::TUnboxedValue DqBuildInputValue(
 IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outputDesc, const NKikimr::NMiniKQL::TType* type,
     const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv, const NKikimr::NMiniKQL::THolderFactory& holderFactory,
     TVector<IDqOutput::TPtr>&& channels, NUdf::IPgBuilder* pgBuilder,
-    NKikimr::NMiniKQL::EValuePackerVersion packerVersion, TMaybe<ui8> minFillPercentage = {});
-
-IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outputDesc, const NKikimr::NMiniKQL::TType* type,
-    const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv, const NKikimr::NMiniKQL::THolderFactory& holderFactory,
-    TVector<IDqOutput::TPtr>&& channels, NKikimr::NMiniKQL::EValuePackerVersion packerVersion,
-    TMaybe<ui8> minFillPercentage = {});
+    const TBlockHashShuffleSettings& settings);
 
 using TDqTaskRunnerParameterProvider = std::function<
     bool(std::string_view name, NKikimr::NMiniKQL::TType* type, const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,

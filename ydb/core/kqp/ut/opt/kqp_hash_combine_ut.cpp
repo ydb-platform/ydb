@@ -185,8 +185,9 @@ Y_UNIT_TEST_SUITE(KqpHashCombineReplacement) {
         }
     }
 
-    Y_UNIT_TEST(DqHashCombineBlockTest) {
+    Y_UNIT_TEST_TWIN(DqHashCombineBlockTest, FastPath) {
         auto settings = CreateSettings();
+        settings.AppConfig.MutableTableServiceConfig()->SetBlockHashShuffleConsumerFastPath(FastPath);
         TKikimrRunner kikimr(settings);
 
         auto queryClient = kikimr.GetQueryClient();
@@ -221,7 +222,11 @@ Y_UNIT_TEST_SUITE(KqpHashCombineReplacement) {
         auto resultSet = status.GetResultSets()[0];
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1024);
         TResultSetParser resultParser(resultSet);
+        THashSet<i64> groups;
         while (resultParser.TryNextRow()) {
+            const auto group = resultParser.ColumnParser("group_key").GetInt64();
+            UNIT_ASSERT(group >= 0 && group < 1024);
+            UNIT_ASSERT(groups.insert(group).second);
             UNIT_ASSERT_VALUES_EQUAL(resultParser.ColumnParser("data_sum").GetInt64(), 4);
         }
 

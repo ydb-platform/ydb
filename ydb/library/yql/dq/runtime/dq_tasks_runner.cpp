@@ -190,7 +190,7 @@ NUdf::TUnboxedValue DqBuildInputValue(
 IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outputDesc, const NMiniKQL::TType* type,
     const NMiniKQL::TTypeEnvironment& typeEnv, const NKikimr::NMiniKQL::THolderFactory& holderFactory,
     TVector<IDqOutput::TPtr>&& outputs, NUdf::IPgBuilder* pgBuilder,
-    NMiniKQL::EValuePackerVersion packerVersion, TMaybe<ui8> minFillPercentage)
+    const TBlockHashShuffleSettings& settings)
 {
     TMaybe<ui32> outputWidth;
     if (type->IsMulti()) {
@@ -215,8 +215,7 @@ IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outpu
                 std::move(outputs),
                 std::move(keyColumns),
                 type, holderFactory,
-                packerVersion,
-                minFillPercentage,
+                settings,
                 outputDesc.GetHashPartition(),
                 pgBuilder
             );
@@ -240,22 +239,13 @@ IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outpu
     }
 }
 
-IDqOutputConsumer::TPtr DqBuildOutputConsumer(const NDqProto::TTaskOutput& outputDesc, const NKikimr::NMiniKQL::TType* type,
-    const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv, const NKikimr::NMiniKQL::THolderFactory& holderFactory,
-    TVector<IDqOutput::TPtr>&& channels, NMiniKQL::EValuePackerVersion packerVersion,
-    TMaybe<ui8> minFillPercentage)
-{
-    return DqBuildOutputConsumer(
-        outputDesc, type, typeEnv, holderFactory, std::move(channels), nullptr, packerVersion, minFillPercentage);
-}
-
 IDqOutputConsumer::TPtr TDqTaskRunnerExecutionContextBase::CreateOutputConsumer(const TTaskOutput& outputDesc,
     const NKikimr::NMiniKQL::TType* type, NUdf::IApplyContext*, const TTypeEnvironment& typeEnv,
     const NKikimr::NMiniKQL::THolderFactory& holderFactory, TVector<IDqOutput::TPtr>&& outputs,
     NUdf::IPgBuilder* pgBuilder, NMiniKQL::EValuePackerVersion packerVersion) const
 {
     return DqBuildOutputConsumer(
-        outputDesc, type, typeEnv, holderFactory, std::move(outputs), pgBuilder, packerVersion, {});
+        outputDesc, type, typeEnv, holderFactory, std::move(outputs), pgBuilder, {.PackerVersion = packerVersion});
 }
 
 inline TCollectStatsLevel StatsModeToCollectStatsLevel(NDqProto::EDqStatsMode statsMode) {

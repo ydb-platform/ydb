@@ -389,6 +389,7 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
     }
 
     bool hasTimeout = false;
+    bool hasLowerPriorityPermission = false;
     TErrorInfo error;
     for (auto &node : Replicas) {
         if (node->IsDown(error, now + retryTime)
@@ -401,9 +402,20 @@ TStateStorageRingInfo::RingState TStateStorageRingInfo::CountState(TInstant now,
             }
         }
 
+        // A lower-priority permission still covers this ring. It does not
+        // belong to the pending request, and a later replica may have a
+        // temporary lock from that request that SMART needs to see.
+        if (!node->Locks.empty()) {
+            hasLowerPriorityPermission = true;
+        }
+
         if (now <= node->StartTime + restartCooldown) {
             hasTimeout = true;
         }
+    }
+
+    if (hasLowerPriorityPermission) {
+        return Restart;
     }
 
     if (hasTimeout) {

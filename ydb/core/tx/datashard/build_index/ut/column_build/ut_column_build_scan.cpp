@@ -1872,6 +1872,31 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(column.BuildIndexId, 0u);
     }
 
+    Y_UNIT_TEST(GeneratedExpressionRefreshRequiresMatchingTable) {
+        TGeneratedColumnScanTest test(/*seedRow=*/false);
+        const auto txId = test.BuildId + 1;
+        const auto pathId = test.GetTableId().PathId;
+        const auto columnId = NDataShard::GetAllTags(*test.Table()).at("b");
+        const auto reject = [&] {
+            auto refresh = test.MakeHiddenAddTx(columnId);
+            auto& alter = *refresh.MutableAlterTable();
+            alter.MutableColumns(0)->SetName("b");
+            alter.MutableColumns(0)->ClearIsBuildInProgress();
+            alter.MutablePathId()->SetLocalId(pathId.LocalPathId + 1);
+            test.ExpectSchemeChanged(txId, refresh);
+            alter.MutablePathId()->SetLocalId(pathId.LocalPathId);
+            alter.MutablePathId()->SetOwnerId(pathId.OwnerId + 1);
+            test.ExpectSchemeChanged(txId, refresh);
+        };
+        reject();
+        const auto prepared = test.PrepareSchemeTx(txId, test.MakeAlterTx({columnId}));
+        test.RestartShard();
+        reject();
+        test.PlanSchemeTx(txId, prepared);
+        test.WaitSchemeTx(txId);
+        UNIT_ASSERT(!test.Table()->Columns.contains(columnId));
+    }
+
     Y_UNIT_TEST(PreparedHiddenAddKeepsTargetAfterRestart) {
         TColumnBuildScanTest test(TShardedTableOptions(), {}, {}, /*buildId=*/0);
         const auto txId = test.BuildId + 1;

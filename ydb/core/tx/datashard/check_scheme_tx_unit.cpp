@@ -900,7 +900,8 @@ bool TCheckSchemeTxUnit::AltersGeneratedBuild(const NKikimrSchemeOp::TTableDescr
         return false;
     }
 
-    const auto table = DataShard.FindUserTable(GetAlterTablePathId(alter));
+    const auto pathId = GetAlterTablePathId(alter);
+    const auto table = DataShard.FindUserTable(pathId);
     const auto current = [&](ui32 id) {
         return table ? table->Columns.FindPtr(id) : nullptr;
     };
@@ -920,10 +921,10 @@ bool TCheckSchemeTxUnit::AltersGeneratedBuild(const NKikimrSchemeOp::TTableDescr
                 || alter.GetTableSchemaVersion() != table->GetTableSchemaVersion() + 1);
     }) || AnyOf(alter.GetColumns(), [&](const auto& col) {
         const auto* column = current(col.GetId());
-        // A visible column can receive STORED expression metadata in an ordinary ALTER.
-        const bool addsColumn = table && !column;
+        // FindUserTable uses only the local ID. A visible column can receive a STORED refresh only for its owner.
+        const bool existingColumn = column && pathId.OwnerId == DataShard.GetPathOwnerId();
         return AltersStoredColumnBuild(column, col)
-            || (SetsStoredExpression(col) && (addsColumn || buildingColumns.contains(col.GetId())));
+            || (SetsStoredExpression(col) && (!existingColumn || buildingColumns.contains(col.GetId())));
     }) || AnyOf(alter.GetKeyColumnIds(), [&](ui32 id) {
         const auto* column = current(id);
         return column && column->IsBuildingStoredColumn();

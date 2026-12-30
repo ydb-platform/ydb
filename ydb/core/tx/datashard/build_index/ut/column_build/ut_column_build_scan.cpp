@@ -6,6 +6,9 @@
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet_flat/flat_executor_counters.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/scheme_board/events.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/generated_columns/row_program.h>
 
 #include <yql/essentials/minikql/mkql_program_builder.h>
@@ -48,7 +51,9 @@ public:
     using TColumnBuildTest::Server;
 
     THolder<TScanRequest> MakeDefaultScan(ui64 round, const TRowVersion& snapshot) {
-        auto request = MakeScanWithRange(round, snapshot);
+        auto request = MakeScanWithRange(round);
+        request->Record.SetSnapshotStep(snapshot.Step);
+        request->Record.SetSnapshotTxId(snapshot.TxId);
         auto* column = request->Record.MutableColumnBuildSettings()->add_column();
         column->SetColumnName("value");
         auto* literal = column->mutable_default_from_literal();
@@ -57,9 +62,11 @@ public:
         return request;
     }
 
-    THolder<TScanRequest> MakeGeneratedScanWithRange(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression) {
-        auto request = MakeScanWithRange(1, TRowVersion::Max());
-        AddGeneratedColumn(*request, expression);
+    THolder<TScanRequest> MakeGeneratedScanWithRange(
+        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression, TString program)
+    {
+        auto request = MakeScanWithRange(1);
+        AddGeneratedColumn(*request, expression)->SetGeneratedProgram(std::move(program));
         return request;
     }
 
@@ -117,15 +124,34 @@ public:
         return tx;
     }
 
-    TSchemeTx MakeHiddenAddTx(ui32 id) {
+    TSchemeTx MakeHiddenAddTx(ui32 id, const TString& name = "generated") {
         auto tx = MakeAlterTx();
-        auto& column = AddUint32Column(tx, id, "generated");
+        auto& column = AddUint32Column(tx, id, name);
         column.SetIsBuildInProgress(true);
         auto& expr = *column.MutableDefaultFromExpression();
         expr.SetStored(true);
         expr.SetExprText("key");
         expr.AddDependencyColumnNames("key");
         return tx;
+    }
+
+    void UpdateSchemeCacheForUpload() {
+        // Direct DataShard schema transactions bypass SchemeShard and its cache updates.
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeScheme>("/Root/Table");
+        request->Record.MutableOptions()->SetReturnPartitioningInfo(true);
+        Runtime.SendToPipe(TableId.PathId.OwnerId, Writer, request.Release());
+        const auto reply = Runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(
+            Writer, TDuration::Seconds(10));
+        UNIT_ASSERT_C(reply, "Missing table description for /Root/Table");
+        auto description = reply->Get()->GetRecord();
+        UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
+
+        auto& path = *description.MutablePathDescription();
+        const auto table = Table();
+        table->GetSchema(*path.MutableTable());
+        path.MutableSelf()->MutableVersion()->SetTableSchemaVersion(table->GetTableSchemaVersion());
+        Runtime.Send(MakeSchemeCacheID(), Writer,
+            new TSchemeBoardEvents::TEvNotifyUpdate("/Root/Table", TableId.PathId, std::move(description)));
     }
 
     auto WaitSchemeResult(ui64 txId) {
@@ -260,12 +286,9 @@ private:
         return tx;
     }
 
-    THolder<TScanRequest> MakeScanWithRange(ui64 round, const TRowVersion& snapshot) {
+    THolder<TScanRequest> MakeScanWithRange(ui64 round) {
         auto request = MakeScanRequest(round);
-        auto& record = request->Record;
-        record.SetSnapshotStep(snapshot.Step);
-        record.SetSnapshotTxId(snapshot.TxId);
-        FirstShard().GetUserTables().at(TableId.PathId.LocalPathId)->Range.Serialize(*record.MutableKeyRange());
+        Table()->Range.Serialize(*request->Record.MutableKeyRange());
         return request;
     }
 };
@@ -382,14 +405,14 @@ private:
     NDataShard::TScanRecord::TScanIds ScanIds;
 };
 
-TString MakeIncrementProgram(TTestActorRuntime& runtime) {
+TString MakeIncrementProgram(TTestActorRuntime& runtime, TStringBuf input) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment types(alloc);
     NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
     NMiniKQL::TStructTypeBuilder rowType(types);
-    rowType.Add("a", builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32)));
+    rowType.Add(input, builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32)));
     const auto row = builder.Arg(rowType.Build());
-    const auto value = builder.Add(builder.Member(row, "a"), builder.NewOptional(builder.NewDataLiteral<ui32>(1)));
+    const auto value = builder.Add(builder.Member(row, input), builder.NewOptional(builder.NewDataLiteral<ui32>(1)));
     return NGeneratedColumns::SerializeRowProgram(row, value, types);
 }
 
@@ -456,8 +479,7 @@ void CheckGeneratedKeyBackfill(const TString& keyType, const TVector<TString>& k
     test.Runtime.SendToPipe(test.GetShardId(), writer, write.release(), 0, GetPipeConfigWithRetries());
     WaitForWriteCompleted(test.Runtime, writer);
 
-    auto request = test.MakeGeneratedScanWithRange(expression);
-    request->Record.MutableColumnBuildSettings()->mutable_column(0)->SetGeneratedProgram(MakeIncrementProgram(test.Runtime));
+    auto request = test.MakeGeneratedScanWithRange(expression, MakeIncrementProgram(test.Runtime, "a"));
     const auto response = test.SendAndWait(std::move(request));
     UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
     UNIT_ASSERT_VALUES_EQUAL(response.GetMeteringStats().GetUploadRows(), keys.size());
@@ -483,6 +505,40 @@ void CheckGeneratedKeyBackfill(const TString& keyType, const TVector<TString>& k
 } // namespace
 
 Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
+    Y_UNIT_TEST(GeneratedColumnBuildLifecycle) {
+        TColumnBuildScanTest test(TShardedTableOptions().Columns({{"key", "Uint32", true, false}}));
+        test.InsertKeys({1, 7, 42});
+
+        constexpr ui32 columnId = 2;
+        auto add = test.MakeHiddenAddTx(columnId, "value");
+        auto& expression = *add.MutableAlterTable()->MutableColumns(0)->MutableDefaultFromExpression();
+        expression.SetExprText("key + 1");
+        const auto addId = test.BuildId + 1;
+        test.ExecuteSchemeTx(addId, add);
+        UNIT_ASSERT(test.Table()->Columns.at(columnId).IsBuildingStoredColumn());
+        UNIT_ASSERT_VALUES_EQUAL(test.Table()->Columns.at(columnId).BuildIndexId, 0u);
+
+        test.ExecuteSchemeTx(addId + 1, test.MakeGeneratedBuildTx(/*finalize=*/false, columnId));
+        UNIT_ASSERT(test.Table()->Columns.at(columnId).MatchesActiveBuild(test.BuildId));
+
+        test.UpdateSchemeCacheForUpload();
+        auto request = test.MakeGeneratedScanWithRange(expression, MakeIncrementProgram(test.Runtime, "key"));
+        const auto schemeShard = ResolveTablet(test.Runtime, test.GetTableId().PathId.OwnerId);
+        const auto response = test.SendAndWait(std::move(request), schemeShard);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(response.GetMeteringStats().GetUploadRows(), 3u);
+
+        test.ExecuteSchemeTx(addId + 2, test.MakeGeneratedBuildTx(/*finalize=*/true, columnId));
+        test.RestartShard();
+        const auto table = test.Table();
+        const auto& column = table->Columns.at(columnId);
+        UNIT_ASSERT(column.IsStoredGenerated);
+        UNIT_ASSERT(!column.IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(column.BuildIndexId, 0u);
+        UNIT_ASSERT(!test.FirstShard().GetBuildIndexScanManager().GetScans().contains(test.BuildId));
+        test.ExpectRows({{1, 2}, {7, 8}, {42, 43}});
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedScanPreservesPgKeyTypeMod, CompositeKey) {
         TVector<TString> keys;
         const auto* type = NPg::TypeDescFromPgTypeName("pgvarchar");
@@ -570,8 +626,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
             WaitForWriteCompleted(runtime, client);
         }
 
-        auto request = test.MakeGeneratedScanWithRange(expression);
-        request->Record.MutableColumnBuildSettings()->mutable_column(0)->SetGeneratedProgram(MakePayloadLengthProgram(runtime));
+        auto request = test.MakeGeneratedScanWithRange(expression, MakePayloadLengthProgram(runtime));
         request->Record.MutableScanSettings()->SetMaxBatchRows(1);
 
         // Only the terminal response should reach the receiver.

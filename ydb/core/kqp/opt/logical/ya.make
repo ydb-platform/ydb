@@ -23,6 +23,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
+    ydb/core/kqp/opt/logical/equijoin
     ydb/core/kqp/tracing
     ydb/library/json_index
     ydb/library/yql/dq/common

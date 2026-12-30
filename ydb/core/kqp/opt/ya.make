@@ -29,6 +29,7 @@ PEERDIR(
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/opt/logical
+    ydb/core/kqp/opt/logical/equijoin
     ydb/core/kqp/opt/peephole
     ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/rbo
@@ -53,5 +54,6 @@ END()
 
 RECURSE(
     cbo
+    logical/equijoin
     rbo
 )

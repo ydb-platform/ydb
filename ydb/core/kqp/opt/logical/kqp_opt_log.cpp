@@ -1,10 +1,10 @@
+#include "equijoin/kqp_opt_equi_join_cbo.h"
+#include "equijoin/kqp_opt_join.h"
 #include "kqp_opt_cbo.h"
 #include "kqp_opt_log_rules.h"
 
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cost_based.h>
 #include <ydb/core/kqp/opt/kqp_opt_impl.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
@@ -375,24 +375,24 @@ protected:
         bool useBlockJoin = Config->UseBlockHashJoin.Get().GetOrElse(false);
         bool enableShuffleElimination = KqpCtx.Config->OptShuffleElimination.Get().GetOrElse(KqpCtx.Config->GetDefaultEnableShuffleElimination());
         auto providerCtx = TKqpProviderContext(KqpCtx, optLevel, useBlockJoin, Config);
-        auto stats = KqpCtx.KqpStats.GetStats(node.Raw());
-        TTableAliasMap* tableAliases = stats? stats->TableAliases.Get(): nullptr;
-        auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(providerCtx, settings, ctx, enableShuffleElimination, KqpCtx.KqpStats.ShufflingsFSM, tableAliases));
-        TExprBase output = KqpOptimizeEquiJoinWithCosts(node, ctx, TypesCtx, KqpCtx.KqpStats, optLevel,
-            *opt, [](TStringBuf label, const auto& input, const auto& inputStats) {
+        TExprBase output = KqpOptimizeEquiJoinWithCosts(node, ctx, TypesCtx, KqpCtx.KqpStats, providerCtx,
+            [](TStringBuf label, const auto& input, const auto& inputStats) {
                 return std::make_shared<TKqpRelOptimizerNode>(TString(label), inputStats, input);
             },
-            KqpCtx.EquiJoinsCount,
-            KqpCtx.GetOptimizerHints(),
-            enableShuffleElimination,
-            &KqpCtx.ShufflingOrderingsByJoinLabels,
-            &KqpCtx.CBOStats,
-            [trace = KqpCtx.GetCompileTrace()](const std::function<void()>& search) {
-                // Exponential in the number of joins at worst, so it is a phase.
-                TCompileTraceScope scope(trace, TCompileTraceLevels::Phase, "Search join order");
-                search();
-            }
-        );
+            {
+                .OptLevel = optLevel,
+                .Settings = settings,
+                .EnableShuffleElimination = enableShuffleElimination,
+                .Hints = KqpCtx.GetOptimizerHints(),
+                .EquiJoinCounter = &KqpCtx.EquiJoinsCount,
+                .ShufflingOrderingsByJoinLabels = &KqpCtx.ShufflingOrderingsByJoinLabels,
+                .CBOStats = &KqpCtx.CBOStats,
+                .RunSearch = [trace = KqpCtx.GetCompileTrace()](const std::function<void()>& search) {
+                    // Exponential in the number of joins at worst, so it is a phase.
+                    TCompileTraceScope scope(trace, TCompileTraceLevels::Phase, "Search join order");
+                    search();
+                },
+            });
         DumpAppliedRule("OptimizeEquiJoinWithCosts", node.Ptr(), output.Ptr(), ctx);
         return output;
     }

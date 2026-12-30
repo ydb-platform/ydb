@@ -4,9 +4,9 @@
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/opt/cbo/cbo_interesting_orderings.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_hints.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_cost_based.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
+#include <ydb/core/kqp/opt/logical/equijoin/kqp_opt_equi_join_cbo.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
@@ -1167,7 +1167,7 @@ private:
 
     private:
         void CollectEquiJoin(const TCoEquiJoin& equiJoin) {
-            CollectInterestingOrderingsFromJoinTree(equiJoin, FDStorage, TypeCtx, *KqpStats);
+            CollectInterestingOrderingsFromJoinTree(equiJoin, FDStorage, *KqpStats);
         }
 
     private:

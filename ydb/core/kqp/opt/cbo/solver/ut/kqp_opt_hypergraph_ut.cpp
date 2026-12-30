@@ -1,7 +1,6 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <ydb/library/yql/dq/opt/dq_opt_log.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join.h>
 
 #include <util/string/split.h>
 

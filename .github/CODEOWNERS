@@ -105,21 +105,6 @@
 /ydb/tests/functional/tenants/test_dynamic_tenants.py @ydb-platform/schemeshard
 /ydb/core/tx/tx_proxy/schemereq.cpp @ydb-platform/schemeshard
 
-/ydb/core/formats/arrow @ydb-platform/cs
-/ydb/core/tx/columnshard @ydb-platform/cs
-/ydb/core/tx/schemeshard/olap @ydb-platform/cs
-/ydb/core/tx/schemeshard/ut_olap @ydb-platform/cs
-/ydb/core/tx/schemeshard/ut_olap_reboots @ydb-platform/cs
-/ydb/core/tx/tiering @ydb-platform/cs
-/ydb/core/keyvalue @ydb-platform/cs
-/ydb/services/keyvalue @ydb-platform/cs
-/ydb/tests/olap @ydb-platform/cs
-
-/ydb/tests/functional/tpc @ydb-platform/Engineering
-/ydb/tests/olap/load/lib @ydb-platform/Engineering
-/ydb/tests/olap/lib @ydb-platform/Engineering
-/ydb/tests/library @ydb-platform/Engineering
-
 /ydb/apps/ydb/experimental/ydb/commands/udf_package.* @ydb-platform/fq
 /ydb/apps/ydb/experimental/ydb/commands/ut/udf_package_ut.cpp @ydb-platform/fq
 /ydb/apps/ydb/experimental/ydb/commands/ydb_service_udf.* @ydb-platform/fq
@@ -234,7 +219,6 @@
 /ydb/tests/compatibility/workloads/test_workload_manager.py @ydb-platform/fq
 /ydb/tests/fq/ @ydb-platform/fq
 /ydb/tests/functional/udf_store/ @ydb-platform/fq
-/ydb/tests/library/logbroker_federation/ @ydb-platform/fq
 /ydb/tests/solomon/ @ydb-platform/fq
 /ydb/tests/sql/large/test_workload_manager.py @ydb-platform/fq
 /ydb/tests/stress/federated_queries/ @ydb-platform/fq
@@ -260,6 +244,16 @@
 /ydb/core/tx/schemeshard/ut_shred @ydb-platform/datashard
 /ydb/core/tx/schemeshard/ut_shred_reboots @ydb-platform/datashard
 /ydb/core/tx/schemeshard/ut_vector_index_build_reboots @ydb-platform/datashard
+
+/ydb/core/formats/arrow @ydb-platform/cs
+/ydb/core/tx/columnshard @ydb-platform/cs
+/ydb/core/tx/schemeshard/olap @ydb-platform/cs
+/ydb/core/tx/schemeshard/ut_olap @ydb-platform/cs
+/ydb/core/tx/schemeshard/ut_olap_reboots @ydb-platform/cs
+/ydb/core/tx/tiering @ydb-platform/cs
+/ydb/core/keyvalue @ydb-platform/cs
+/ydb/services/keyvalue @ydb-platform/cs
+/ydb/tests/olap @ydb-platform/cs
 
 /ydb/apps/dstool @ydb-platform/blobstorage
 /ydb/library/actors/core @ydb-platform/blobstorage
@@ -293,6 +287,12 @@
 /ydb/tests/functional/tenants/test_system_views.py @ydb-platform/Security
 /ydb/tests/functional/secrets @ydb-platform/Security
 /ydb/tests/functional/security @ydb-platform/Security
+
+/ydb/tests/functional/tpc @ydb-platform/Engineering
+/ydb/tests/olap/load/lib @ydb-platform/Engineering
+/ydb/tests/olap/lib @ydb-platform/Engineering
+/ydb/tests/library @ydb-platform/Engineering
+/ydb/tests/library/logbroker_federation/ @ydb-platform/fq
 
 /ydb/core/nbs @ydb-platform/nbs_yandex
 /ydb/tests/functional/nbs @ydb-platform/nbs_yandex

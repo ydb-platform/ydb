@@ -854,6 +854,17 @@ private:
 
     void UpdateLimits(TInstant at)
     {
+        try {
+            DoUpdateLimits(at);
+        } catch (const std::exception& ex) {
+            // A failed update can leave the leader holding the lock without ever distributing quota again.
+            YT_TLOG_FATAL("Failed to update fair throttler limits")
+                .With("Exception", ex.what());
+        }
+    }
+
+    void DoUpdateLimits(TInstant at)
+    {
         auto guard = Guard(Lock_);
 
         if (!IsLeader_ && Ipc_->TryLock()) {

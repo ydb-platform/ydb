@@ -102,3 +102,8 @@ feature_flags:
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |
 | `enable_alter_database_create_hive_first` | Creating a dedicated Hive for a database's system tablets when the database is created |
+| `enable_collect_by_complete_deletion_block` | Removal of obsolete metadata after [complete tablet deletion](../../devops/concepts/tablet-deletion.md) |
+| `enable_vdisk_fresh_space_projection` | [Fresh compaction space projection](../../devops/concepts/vdisk-fresh-space-projection.md) with advance disk-space reservation |
+| `enable_vdisk_planned_compaction` | [VDisk planned compaction](../../devops/concepts/vdisk-planned-compaction.md) with coordinated jobs under space pressure |
+| `enable_tight_pdisk_space_colors` | [Tight PDisk space colors](../../devops/concepts/tight-pdisk-space-colors.md) for increasing usable storage capacity |
+| `enable_vdisk_heap_allocator` | [VDisk heap allocator](../../devops/concepts/vdisk-heap-allocator.md) for denser data placement on selected VDisks |

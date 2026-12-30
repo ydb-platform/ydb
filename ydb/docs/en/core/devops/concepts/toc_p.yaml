@@ -5,6 +5,18 @@ items:
   href: cpu-production-settings.md
 - name: Storage capacity planning
   href: capacity-planning.md
+- name: Storage space colors
+  href: storage-space-colors.md
+- name: Storage reclamation after tablet deletion
+  href: tablet-deletion.md
+- name: Fresh compaction space projection
+  href: vdisk-fresh-space-projection.md
+- name: VDisk planned compaction
+  href: vdisk-planned-compaction.md
+- name: Tight PDisk space colors
+  href: tight-pdisk-space-colors.md
+- name: VDisk heap allocator
+  href: vdisk-heap-allocator.md
 - name: Versioning
   href: versioning.md
 - name: Maintenance

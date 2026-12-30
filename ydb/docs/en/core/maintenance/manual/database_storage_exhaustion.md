@@ -23,19 +23,23 @@ The safeguard is independent of a database disk quota. A quota limits data attri
 
 ## Valid Threshold Values {#colors}
 
-Both settings accept the following values. Each lower row in the table corresponds to less free space and a later block as disks fill.
+Both settings accept the following values. Each lower row in the table corresponds to less free space and a later block as disks fill. For the system reactions to each color, see [Storage space colors](../../devops/concepts/storage-space-colors.md#thresholds).
 
-| Value | Description |
-| --- | --- |
-| `GREEN` | Sufficient free-space headroom. As the block color, it disables the safeguard. As the unblock color, it selects the block color without hysteresis. |
-| `CYAN` | The first low-space level after `GREEN`. It can be used for early blocking or unblocking. |
-| `LIGHT_YELLOW` | Moderate space pressure. The default unblock value. |
-| `YELLOW` | Substantial space pressure. The default block value. |
-| `LIGHT_ORANGE` | A later threshold with a smaller free-space reserve than `YELLOW`. |
-| `PRE_ORANGE` | At this level, VDisk rejects new reservations for ordinary user writes. |
-| `ORANGE` | Critical space pressure with even less headroom for recovery. |
-| `RED` | Nearly exhausted free space. Late blocking leaves minimal reaction time. |
-| `BLACK` | The highest space-pressure level. This threshold delays blocking until minimal free space remains. |
+| Value | Appearance threshold: standard mode | Appearance threshold: tight thresholds |
+| --- | --- | --- |
+| `GREEN` | Above 13% free space | Above 3% free space |
+| `CYAN` | 13% or less | 3% or less |
+| `LIGHT_YELLOW` | 10% or less | 2.3% or less |
+| `YELLOW` | 8% or less | 1.8% or less |
+| `LIGHT_ORANGE` | 6.5% or less | 1.5% or less |
+| `PRE_ORANGE` | 5% or less | 1.1% or less |
+| `ORANGE` | 3% or less | 0.6% or less |
+| `RED` | 1% or less | 0.2% or less |
+| `BLACK` | 0.1% or less | 0.1% or less |
+
+The percentages are approximate and apply to the main data area of a PDisk. Minimum system reserves and insufficient space in the system log can raise the actual threshold. As free space decreases further, the color changes to the next, more critical one.
+
+As the block color, `GREEN` disables the safeguard. As the unblock color, it disables hysteresis. The defaults are `YELLOW` for blocking and `LIGHT_YELLOW` for unblocking. The other values select earlier or later blocking.
 
 The unblock color must not be worse than the block color.
 

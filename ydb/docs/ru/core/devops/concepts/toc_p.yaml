@@ -5,6 +5,18 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Цветовые состояния хранилища
+  href: storage-space-colors.md
+- name: Освобождение места после удаления таблетки
+  href: tablet-deletion.md
+- name: Прогнозирование места для компакшна Fresh
+  href: vdisk-fresh-space-projection.md
+- name: Плановый компакшн VDisk
+  href: vdisk-planned-compaction.md
+- name: Сниженные пороги цветовых состояний PDisk
+  href: tight-pdisk-space-colors.md
+- name: Heap-аллокатор VDisk
+  href: vdisk-heap-allocator.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

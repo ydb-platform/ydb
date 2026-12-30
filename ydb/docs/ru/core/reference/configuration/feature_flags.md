@@ -102,3 +102,8 @@ feature_flags:
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |
 | `enable_alter_database_create_hive_first`                | Создание отдельного Hive для системных таблеток базы при создании базы данных |
+| `enable_collect_by_complete_deletion_block` | Удаление устаревших метаданных после [полного удаления таблетки](../../devops/concepts/tablet-deletion.md) |
+| `enable_vdisk_fresh_space_projection` | [Прогнозирование места для компакшна Fresh](../../devops/concepts/vdisk-fresh-space-projection.md) с упреждающим резервированием дискового пространства |
+| `enable_vdisk_planned_compaction` | [Плановый компакшн VDisk](../../devops/concepts/vdisk-planned-compaction.md) с координацией задач при нехватке места |
+| `enable_tight_pdisk_space_colors` | [Сниженные пороги цветовых состояний PDisk](../../devops/concepts/tight-pdisk-space-colors.md) для увеличения полезной ёмкости хранилища |
+| `enable_vdisk_heap_allocator` | [Heap-аллокатор VDisk](../../devops/concepts/vdisk-heap-allocator.md) для более плотного размещения данных на выбранных VDisk |

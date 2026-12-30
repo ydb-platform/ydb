@@ -40,10 +40,7 @@ template <typename TStreamOp, typename... TExpected, typename... TInputs>
 void RunTopOrSortTest(TStreamOp&& streamOp, bool unordered,
                       const std::tuple<TVector<TExpected>...>& expected,
                       const std::tuple<TInputs...>& input) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(expected, streamOp, unordered, input);
-    });
+    TBlockHelper().TestBlockStreamOperation({.Unordered = unordered}, expected, streamOp, input);
 }
 
 constexpr std::array<TStringBuf, 9> KeyColumnData = {

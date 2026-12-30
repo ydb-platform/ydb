@@ -10,11 +10,13 @@ using namespace NTest;
 namespace {
 
 template <typename T, typename V>
-void TestJustKernelFuzzied(T input, V expected) {
-    TBlockHelper().TestKernelFuzzied(input, expected,
-                                     [&](TSetup<false>& setup, TRuntimeNode input) {
-                                         return setup.PgmBuilder->BlockJust(input);
-                                     });
+void TestBlockJust(const T& input, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode input) {
+            return setup.PgmBuilder->BlockJust(input);
+        },
+        input);
 }
 
 } // namespace
@@ -26,14 +28,14 @@ Y_UNIT_TEST(NotOptIntTest) {
     // For non-optional types, BlockJust should add one level of optionality
     TVector<ui32> input{1, 2, 3, 4};
     TVector<TMaybe<ui32>> expected{1, 2, 3, 4};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(NotOptSingularNullTest) {
     // Test with non-optional TSingularNull
     TVector<TSingularNull> input{TSingularNull(), TSingularNull(), TSingularNull(), TSingularNull()};
     TVector<TMaybe<TSingularNull>> expected{TSingularNull(), TSingularNull(), TSingularNull(), TSingularNull()};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(NotOptTaggedTest) {
@@ -44,7 +46,7 @@ Y_UNIT_TEST(NotOptTaggedTest) {
         TTagged<ui32, ETag::A>(2),
         TTagged<ui32, ETag::A>(3),
         TTagged<ui32, ETag::A>(4)};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 // Tests for already optional input
@@ -57,7 +59,7 @@ Y_UNIT_TEST(OptIntTest) {
         TMaybe<TMaybe<ui32>>{TMaybe<ui32>{2}},
         TMaybe<TMaybe<ui32>>{TMaybe<ui32>()},
         TMaybe<TMaybe<ui32>>{TMaybe<ui32>{4}}};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(OptSingularVoidTest) {
@@ -69,7 +71,7 @@ Y_UNIT_TEST(OptSingularVoidTest) {
         TMaybe<TMaybe<TSingularVoid>>{TMaybe<TSingularVoid>{TSingularVoid()}},
         TMaybe<TMaybe<TSingularVoid>>{TMaybe<TSingularVoid>()},
         TMaybe<TMaybe<TSingularVoid>>{TMaybe<TSingularVoid>{TSingularVoid()}}};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(OptSingularNullTest) {
@@ -81,7 +83,7 @@ Y_UNIT_TEST(OptSingularNullTest) {
         TMaybe<TMaybe<TSingularNull>>{TMaybe<TSingularNull>{TSingularNull()}},
         TMaybe<TMaybe<TSingularNull>>{TMaybe<TSingularNull>()},
         TMaybe<TMaybe<TSingularNull>>{TMaybe<TSingularNull>{TSingularNull()}}};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(OptTaggedTest) {
@@ -97,14 +99,14 @@ Y_UNIT_TEST(OptTaggedTest) {
         TMaybe<TMaybe<TTagged<ui32, ETag::A>>>{TMaybe<TTagged<ui32, ETag::A>>{TTagged<ui32, ETag::A>(2)}},
         TMaybe<TMaybe<TTagged<ui32, ETag::A>>>{TMaybe<TTagged<ui32, ETag::A>>()},
         TMaybe<TMaybe<TTagged<ui32, ETag::A>>>{TMaybe<TTagged<ui32, ETag::A>>{TTagged<ui32, ETag::A>(4)}}};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(PgIntTest) {
     // Test with TPgInt (which is internally optional)
     TVector<TPgInt> input{TPgInt(1), TPgInt(2), TPgInt(), TPgInt(4)};
     TVector<TMaybe<TPgInt>> expected{TPgInt(1), TPgInt(2), TPgInt(), TPgInt(4)};
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 Y_UNIT_TEST(TaggedOptTest) {
@@ -117,7 +119,7 @@ Y_UNIT_TEST(TaggedOptTest) {
         expected.push_back(TMaybe<TTagged<TMaybe<ui32>, ETag::A>>(item));
     }
 
-    TestJustKernelFuzzied(input, expected);
+    TestBlockJust(input, expected);
 }
 
 } // Y_UNIT_TEST_SUITE(TMiniKQLBlockJustTest)

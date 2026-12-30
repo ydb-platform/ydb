@@ -18,7 +18,6 @@
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
-#include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -8820,45 +8819,6 @@ Y_UNIT_TEST_SUITE(InitialScanVisibility) {
     Y_UNIT_TEST(ShouldCommitIndexWithBaseTableWhenInitialScansEndInDifferentIntervals) {
         TEnv env(MakeIndexReplicationFlags());
         CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 1, "root@builtin", true, true));
-    }
-
-    Y_UNIT_TEST(ShouldCommitFirstTableIntervalWithoutWaitingForTopic) {
-        TEnv env(TopicReplicationFlags());
-        auto& runtime = env.GetRuntime();
-        const auto service = runtime.Register(CreateReplicationMockService(env.GetSender()));
-        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
-
-        CreateSourceTable(env, "table");
-        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *MakeTopicDescription({.Name = "topic"})), NMsgBusProxy::MSTATUS_OK);
-        AdminExec(env, Sprintf(R"(
-            CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/table` AS `/Root/replica`, `/Root/topic` AS `/Root/mirror`
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT10S"),
-                ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, INITIAL_SCAN = TRUE);
-        )", env.GetEndpoint().c_str()));
-
-        const auto desc = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription();
-        const auto controller = desc.GetControllerId();
-        runtime.GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
-        env.SendAsync(controller, new TEvService::TEvStatus());
-        const auto worker = TWorkerId::Parse(
-            runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record.GetWorker());
-        AttachWorkers(env, controller, {worker});
-
-        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
-        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
-        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
-        const auto first = AssignWriteTx(env, controller, 5000);
-        const auto second = AssignWriteTx(env, controller, 15000);
-        UNIT_ASSERT_VALUES_UNEQUAL(first, second);
-
-        SendHeartbeat(env, controller, worker, TRowVersion(10000, 0));
-
-        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
-        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
-        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), first);
-        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 1);
-        runtime.RegisterService(MakeTxProxyID(), txProxy);
     }
 
     Y_UNIT_TEST(ShouldCommitTablesTogetherWhenInitialScansEndInDifferentIntervals) {

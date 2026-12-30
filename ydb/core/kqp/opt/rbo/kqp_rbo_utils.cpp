@@ -303,6 +303,17 @@ TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprCon
     return {left, right, common};
 }
 
+bool IsSupportedRboAggregation(const TString& function) {
+    static const THashSet<TString> functions{
+        "sum", "min", "max", "min_by", "max_by", "count", "distinct", "avg", "variance_1_1", "some"};
+    return functions.contains(function);
+}
+
+std::pair<TString, TString> SplitAggregationFunction(const TString& function) {
+    Y_ENSURE(IsSupportedRboAggregation(function), "Cannot split aggregation " << function);
+    return {function, function == "count" ? "sum" : function};
+}
+
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {
     if (!aggregate.IsDistinctAll()) {
         return aggregate.GetKeyColumns();

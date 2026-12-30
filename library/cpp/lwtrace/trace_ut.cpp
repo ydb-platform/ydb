@@ -853,6 +853,37 @@ Y_UNIT_TEST_SUITE(LWTraceTrace) {
         mngr.ReadDepot("Query2", reader);
     }
 
+    Y_UNIT_TEST(ShouldAssignDistinctSpanIdsWhenReusingChildShuttle)
+    {
+        TManager manager(*Singleton<TProbeRegistry>(), true);
+        TQuery query;
+        auto* block = query.AddBlocks();
+        block->MutableProbeDesc()->SetName("NoParam");
+        block->MutableProbeDesc()->SetProvider("LWTRACE_UT_PROVIDER");
+        block->AddAction()->MutableRunLogShuttleAction()->SetShuttlesCount(2);
+        manager.New("Query", query);
+
+        TOrbit parent;
+        LWTRACK(NoParam, parent);
+
+        auto forkAndJoin = [&]
+        {
+            TOrbit child;
+            UNIT_ASSERT(parent.Fork(child));
+            ui64 spanId = 0;
+            child.ForEachShuttle([&](const IShuttle* shuttle)
+                                 { spanId = shuttle->GetSpanId(); });
+            UNIT_ASSERT(spanId);
+            parent.Join(child);
+            UNIT_ASSERT(!child.HasShuttles());
+            return spanId;
+        };
+
+        const auto firstSpanId = forkAndJoin();
+        const auto secondSpanId = forkAndJoin();
+        UNIT_ASSERT_VALUES_UNEQUAL(firstSpanId, secondSpanId);
+    }
+
     Y_UNIT_TEST(TrackForkError) {
         TManager mngr(*Singleton<TProbeRegistry>(), true);
         TQuery q;

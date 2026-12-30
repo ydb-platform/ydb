@@ -4,6 +4,7 @@
 #include "sql_ddl_backup.h"
 #include "sql_ddl_identity.h"
 #include "sql_ddl_module.h"
+#include "sql_ddl_replication.h"
 #include "sql_ddl_resource_pool.h"
 #include "sql_ddl_session.h"
 #include "sql_ddl_streaming_query.h"
@@ -135,156 +136,6 @@ TMaybe<TIssue> ParseProjectPragmaName(const TString& fullName, TString& prefix, 
     name = dot == TString::npos ? fullName : fullName.substr(dot + 1);
     return NormalizeName({}, name);
 }
-
-bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
-                                   const TRule_replication_settings_entry& in, TSqlExpression& ctx, bool create)
-{
-    auto key = IdEx(in.GetRule_an_id1(), ctx);
-    TNodePtr value = Unwrap(ctx.Build(in.GetRule_expr3()));
-
-    if (!value) {
-        ctx.Context().Error() << "Invalid replication setting: " << key.Name;
-        return false;
-    }
-
-    static const TSet<TString> ConfigSettings = [] {
-        TSet<TString> settings = {
-            "connection_string",
-            "endpoint",
-            "database",
-            "token",
-            "user",
-            "password",
-            "service_account_id",
-            "initial_token",
-            "resource_id",
-            "ca_cert",
-        };
-        for (const auto& names : REPLICATION_AND_TRANSFER_SECRETS_SETTINGS) {
-            settings.insert(names.Name);
-            settings.insert(names.Path);
-        }
-
-        return settings;
-    }();
-
-    static const TSet<TString> ModeSettings = {
-        "consistency_level",
-        "commit_interval",
-        "initial_scan",
-        "allow_row_consistency_for_topics",
-        "consumer",
-        "bootstrap",
-        "bootstrap_storage",
-        "bootstrap_prefix",
-        "availability_period",
-    };
-
-    static const TSet<TString> StateSettings = {
-        "state",
-        "failover_mode",
-    };
-
-    const auto keyName = to_lower(key.Name);
-    if (!ConfigSettings.contains(keyName) && !ModeSettings.contains(keyName) && !StateSettings.contains(keyName)) {
-        ctx.Context().Error() << "Unknown replication setting: " << key.Name;
-        return false;
-    }
-
-    if (create && StateSettings.contains(keyName)) {
-        ctx.Context().Error() << key.Name << " is not supported in CREATE";
-        return false;
-    }
-
-    if (!create && ModeSettings.contains(keyName)) {
-        ctx.Context().Error() << key.Name << " is not supported in ALTER";
-        return false;
-    }
-
-    if (keyName == "availability_period") {
-        if (value->GetOpName() != "Interval") {
-            if (!value->IsLiteral() || value->GetLiteralType() != "String") {
-                ctx.Context().Error() << "UNLIMITED or a literal of Interval type is expected for " << key.Name;
-                return false;
-            }
-            if (to_lower(value->GetLiteralValue()) != "unlimited") {
-                ctx.Context().Error() << "Unknown availability period: " << value->GetLiteralValue();
-                return false;
-            }
-        }
-    } else if (keyName == "commit_interval") {
-        if (value->GetOpName() != "Interval") {
-            ctx.Context().Error() << "Literal of Interval type is expected for " << key.Name;
-            return false;
-        }
-    } else if (keyName == "initial_scan" || keyName == "allow_row_consistency_for_topics") {
-        if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
-            ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
-            return false;
-        }
-    } else if (keyName == "consumer") {
-        if (!value->IsLiteral() || value->GetLiteralType() != "String" || value->GetLiteralValue().empty()) {
-            ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
-            return false;
-        }
-    } else if (!create && keyName == "initial_token_secret_path") {
-        const auto* path = value->GetLiteral("String");
-        if (!path) {
-            ctx.Context().Error(in.GetRule_expr3()) << "Literal of String type is expected for " << key.Name;
-            return false;
-        }
-        if (path->empty() && !out.contains("initial_token_secret_name")) {
-            ctx.Context().Error(in.GetRule_expr3()) << "INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER ASYNC REPLICATION";
-            return false;
-        }
-    } else {
-        if (!value->IsLiteral() || value->GetLiteralType() != "String") {
-            ctx.Context().Error() << "Literal of String type is expected for " << key.Name;
-            return false;
-        }
-    }
-
-    if (!out.emplace(keyName, value).second) {
-        ctx.Context().Error() << "Duplicate replication setting: " << key.Name;
-    }
-
-    return true;
-}
-
-bool AsyncReplicationSettings(std::map<TString, TNodePtr>& out,
-                              const TRule_replication_settings& in, TSqlExpression& ctx, bool create,
-                              const TStringBuf& tablePathPrefix)
-{
-    if (!AsyncReplicationSettingsEntry(out, in.GetRule_replication_settings_entry1(), ctx, create)) {
-        return false;
-    }
-
-    for (auto& block : in.GetBlock2()) {
-        if (!AsyncReplicationSettingsEntry(out, block.GetRule_replication_settings_entry2(), ctx, create)) {
-            return false;
-        }
-    }
-
-    return VerifyAndAdjustSecretSettings(out, ctx.Context(), REPLICATION_AND_TRANSFER_SECRETS_SETTINGS, tablePathPrefix);
-}
-
-bool AsyncReplicationTarget(std::vector<std::pair<TString, TString>>& out, TStringBuf prefixPath,
-                            const TRule_replication_target& in, TTranslation& ctx)
-{
-    const TString remote = Id(in.GetRule_object_ref1().GetRule_id_or_at2(), ctx).second;
-    const TString local = Id(in.GetRule_object_ref3().GetRule_id_or_at2(), ctx).second;
-    out.emplace_back(remote, BuildTablePath(prefixPath, local));
-    return true;
-}
-
-bool AsyncReplicationAlterAction(std::map<TString, TNodePtr>& settings,
-                                 const TRule_alter_replication_action& in, TSqlExpression& ctx, const TStringBuf& tablePathPrefix)
-{
-    // TODO(ilnaz): support other actions
-    return AsyncReplicationSettings(settings, in.GetRule_alter_replication_set_setting1().GetRule_replication_settings3(), ctx, /*create=*/false,
-                                    tablePathPrefix);
-}
-
 } // namespace
 
 bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& core, const TTokenIndexRange& range) {
@@ -1031,61 +882,19 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore33: {
-            // create_replication_stmt: CREATE ASYNC REPLICATION
-            auto& node = core.GetAlt_sql_stmt_core33().GetRule_create_replication_stmt1();
-            TObjectOperatorContext context(Ctx_.Scoped);
-            if (node.GetRule_object_ref4().HasBlock1()) {
-                const auto& cluster = node.GetRule_object_ref4().GetBlock1().GetRule_cluster_expr1();
-                if (!ClusterExpr(cluster, /*allowWildcard=*/false, context.ServiceId, context.Cluster)) {
-                    return false;
-                }
-            }
-
-            auto prefixPath = Ctx_.GetPrefixPath(context.ServiceId, context.Cluster);
-
-            std::vector<std::pair<TString, TString>> targets;
-            if (!AsyncReplicationTarget(targets, prefixPath, node.GetRule_replication_target6(), *this)) {
+            auto node = TReplicationTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core33().GetRule_create_replication_stmt1());
+            if (!node) {
                 return false;
             }
-            for (auto& block : node.GetBlock7()) {
-                if (!AsyncReplicationTarget(targets, prefixPath, block.GetRule_replication_target2(), *this)) {
-                    return false;
-                }
-            }
-
-            std::map<TString, TNodePtr> settings;
-            TSqlExpression expr(*this);
-            if (!AsyncReplicationSettings(settings, node.GetRule_replication_settings10(), expr, /*create=*/true, prefixPath)) {
-                return false;
-            }
-
-            const TString id = Id(node.GetRule_object_ref4().GetRule_id_or_at2(), *this).second;
-            AddStatementToBlocks(blocks, BuildCreateAsyncReplication(Ctx_.Pos(), BuildTablePath(prefixPath, id),
-                                                                     std::move(targets), std::move(settings), context));
+            AddStatementToBlocks(blocks, node);
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore34: {
-            // drop_replication_stmt: DROP ASYNC REPLICATION
-            auto& node = core.GetAlt_sql_stmt_core34().GetRule_drop_replication_stmt1();
-            TObjectOperatorContext context(Ctx_.Scoped);
-            if (node.GetRule_object_ref4().HasBlock1()) {
-                const auto& cluster = node.GetRule_object_ref4().GetBlock1().GetRule_cluster_expr1();
-                if (!ClusterExpr(cluster, /*allowWildcard=*/false, context.ServiceId, context.Cluster)) {
-                    return false;
-                }
+            auto node = TReplicationTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core34().GetRule_drop_replication_stmt1());
+            if (!node) {
+                return false;
             }
-
-            const TString id = Id(node.GetRule_object_ref4().GetRule_id_or_at2(), *this).second;
-            TString mode = "drop";
-            if (node.HasBlock5()) {
-                mode += "Cascade";
-            }
-            if (node.HasBlock6()) {
-                mode += "Force";
-            }
-            AddStatementToBlocks(blocks, BuildDropAsyncReplication(Ctx_.Pos(),
-                                                                   BuildTablePath(Ctx_.GetPrefixPath(context.ServiceId, context.Cluster), id),
-                                                                   mode, context));
+            AddStatementToBlocks(blocks, node);
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore35: {
@@ -1263,32 +1072,11 @@ bool TSqlQuery::Statement(TVector<TNodePtr>& blocks, const TRule_sql_stmt_core& 
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore44: {
-            // alter_replication_stmt: ALTER ASYNC REPLICATION
-            auto& node = core.GetAlt_sql_stmt_core44().GetRule_alter_replication_stmt1();
-            TObjectOperatorContext context(Ctx_.Scoped);
-            if (node.GetRule_object_ref4().HasBlock1()) {
-                const auto& cluster = node.GetRule_object_ref4().GetBlock1().GetRule_cluster_expr1();
-                if (!ClusterExpr(cluster, /*allowWildcard=*/false, context.ServiceId, context.Cluster)) {
-                    return false;
-                }
-            }
-            const auto prefixPath = Ctx_.GetPrefixPath(context.ServiceId, context.Cluster);
-
-            std::map<TString, TNodePtr> settings;
-            TSqlExpression expr(*this);
-            if (!AsyncReplicationAlterAction(settings, node.GetRule_alter_replication_action5(), expr, prefixPath)) {
+            auto node = TReplicationTranslation(Ctx_, Mode_).Build(core.GetAlt_sql_stmt_core44().GetRule_alter_replication_stmt1());
+            if (!node) {
                 return false;
             }
-            for (auto& block : node.GetBlock6()) {
-                if (!AsyncReplicationAlterAction(settings, block.GetRule_alter_replication_action2(), expr, prefixPath)) {
-                    return false;
-                }
-            }
-
-            const TString id = Id(node.GetRule_object_ref4().GetRule_id_or_at2(), *this).second;
-            AddStatementToBlocks(blocks, BuildAlterAsyncReplication(Ctx_.Pos(),
-                                                                    BuildTablePath(prefixPath, id),
-                                                                    std::move(settings), context));
+            AddStatementToBlocks(blocks, node);
             break;
         }
         case TRule_sql_stmt_core::kAltSqlStmtCore45: {

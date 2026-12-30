@@ -170,10 +170,11 @@ wait_for_exit() {
 run_sql() {
     local container=$1
     local query=$2
+    shift 2
 
     docker exec "$container" \
         /ydb --endpoint grpc://localhost:2136 --database /local --no-discovery \
-        sql -s "$query"
+        sql -s "$query" "$@"
 }
 
 assert_sql_contains() {

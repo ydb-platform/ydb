@@ -1215,13 +1215,16 @@ TLocalBufferRegistry::~TLocalBufferRegistry() {
 }
 
 std::shared_ptr<TLocalBuffer> TLocalBufferRegistry::GetOrCreateLocalBuffer(const std::shared_ptr<TLocalBufferRegistry>& registry, const TChannelFullInfo& info, IMemoryQuotaManager::TPtr quotaManager) {
-    std::lock_guard lock(Mutex);
+    std::unique_lock registryLock(Mutex);
 
     auto it = LocalBuffers.find(info);
     if (it != LocalBuffers.end()) {
         auto result = it->second.lock();
         if (result) {
-            std::lock_guard lock(result->Mutex);
+            // The strong reference keeps the buffer alive. Release the registry lock before taking
+            // the buffer lock, since a buffer can send actor events while holding its lock.
+            registryLock.unlock();
+            std::lock_guard bufferLock(result->Mutex);
             if (info.SrcStageId) {
                 result->Info.SrcStageId = info.SrcStageId;
             }

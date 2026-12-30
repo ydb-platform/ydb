@@ -30,17 +30,22 @@
 #include <ydb/core/protos/kqp_table_sink.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
 #include <ydb/core/tx/data_events/shards_splitter.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
+#include <ydb/core/tx/long_tx_service/public/lock_handle.h>
 #include <ydb/core/tx/tx.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/interconnect.h>
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <ydb/library/yql/dq/actors/dq.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
@@ -451,6 +456,16 @@ bool ShouldAttachWriteSeqNum(bool inconsistentTx, bool isOlap) {
     return AppData()->FeatureFlags.GetEnableDataShardUncommittedWriteSeqNum()
         && !inconsistentTx
         && !isOlap;
+}
+
+static void CountShardWrite(TKqpCounters& counters, bool isPrepare, ui64 dataSize, ui64 operations) {
+    (isPrepare ? counters.WriteActorPrepareWrites : counters.WriteActorImmediateWrites)->Inc();
+    counters.WriteActorWritesSizeHistogram->Collect(dataSize);
+    counters.WriteActorWritesOperationsHistogram->Collect(operations);
+}
+
+static void CountShardWriteResult(TKqpCounters& counters, bool local) {
+    (local ? counters.WriteActorLocalShardWrites : counters.WriteActorRemoteShardWrites)->Inc();
 }
 
 class TKqpTableWriteActor : public TActorBootstrapped<TKqpTableWriteActor> {
@@ -1007,11 +1022,7 @@ public:
 
         TxManager->AddParticipantNode(ev->Sender.NodeId());
 
-        if (ev->Sender.NodeId() == SelfId().NodeId()) {
-            Counters->WriteActorLocalShardWrites->Inc();
-        } else {
-            Counters->WriteActorRemoteShardWrites->Inc();
-        }
+        CountShardWriteResult(*Counters, ev->Sender.NodeId() == SelfId().NodeId());
 
         if (!(Mode == EMode::COMMIT && ev->Get()->Record.GetTxId() == *TxId) // not commit response
                 && IsSupersededWriteResult(ev->Cookie, metadata)
@@ -1078,6 +1089,16 @@ public:
         }
         case NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED: {
             ProcessWriteCompletedShard(ev);
+            return;
+        }
+        case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED: {
+            const auto status = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus());
+            YDB_LOG_ENSURE(status.IsSuccess());
+            UpdateStats(ev->Get()->Record.GetTxStats());
+            TxManager->SetError(ev->Get()->Record.GetOrigin());
+            RuntimeError(NYql::NDq::YdbStatusToDqStatus(status->GetYdbStatusCode()),
+                status->GetIssueCode(), status->GetIssueGeneralText(), getIssues());
             return;
         }
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED: {
@@ -1552,13 +1573,7 @@ public:
         YQL_ENSURE(isPrepare || isImmediateCommit || evWrite->Record.OperationsSize() > 0);
 
         if (metadata.SendAttempts == 0) {
-            if (!isPrepare) {
-                Counters->WriteActorImmediateWrites->Inc();
-            } else {
-                Counters->WriteActorPrepareWrites->Inc();
-            }
-            Counters->WriteActorWritesSizeHistogram->Collect(serializationResult.TotalDataSize);
-            Counters->WriteActorWritesOperationsHistogram->Collect(metadata.OperationsCount);
+            CountShardWrite(*Counters, isPrepare, serializationResult.TotalDataSize, metadata.OperationsCount);
 
             for (const auto& operation : evWrite->Record.GetOperations()) {
                 if (operation.GetType() == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT
@@ -3879,6 +3894,19 @@ public:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvKqpBuffer::TEvTerminate, Handle);
                 hFunc(TEvKqpBuffer::TEvRollback, Handle);
+                hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
+                case TEvents::TSystem::Wakeup:
+                    // Retry IMMEDIATE after backoff without allocating a new TxId.
+                    StartResolveRound();
+                    break;
+                // Responses to the previous attempt may arrive throughout re-resolution.
+                IgnoreFunc(TEvTxProxy::TEvProposeTransactionStatus);
+                IgnoreFunc(NEvents::TDataEvents::TEvWriteResult);
+                IgnoreFunc(TEvDataShard::TEvOverloadReady);
+                IgnoreFunc(TEvPipeCache::TEvDeliveryProblem);
+                IgnoreFunc(TEvDataShard::TEvProposeTransactionRestart);
+                IgnoreFunc(TEvDataShard::TEvProposeTransactionAttachResult);
+                IgnoreFunc(TEvPrivate::TEvReattachToShard);
             default:
                 YDB_LOG_ENSURE(false,
                     {"unknownMessage", ev->GetTypeRewrite()});
@@ -3918,6 +3946,8 @@ public:
                 hFunc(TEvDataShard::TEvOverloadReady, Handle);
                 hFunc(TEvColumnShard::TEvOverloadReady, HandlePrepare);
 
+                // A coordinator reply before proposal can only belong to an earlier attempt.
+                IgnoreFunc(TEvTxProxy::TEvProposeTransactionStatus);
                 hFunc(TEvDataShard::TEvProposeTransactionAttachResult, HandlePrepare);
                 hFunc(TEvPrivate::TEvReattachToShard, Handle);
                 hFunc(TEvDataShard::TEvProposeTransactionRestart, Handle);
@@ -5093,7 +5123,7 @@ public:
             // A quiet split can turn an immediate commit into a distributed one.
             YDB_LOG_ENSURE(txId);
             TxId = txId;
-            PendingResolveRoundImmediateCommit = immediate;
+            IsImmediateCommit = immediate;
             StartResolveRound();
             return true;
         }
@@ -5136,12 +5166,13 @@ public:
     // Completes when every actor reported OnResolveCompleted (resolve done and all
     // in-flight batches acknowledged); only then does the commit proceed — either
     // the distributed prepare, or the immediate commit if the round was started
-    // from the immediate-commit branch and the transaction is still single-shard.
+    // from the immediate-commit branch and the transaction is still eligible.
     void StartResolveRound() {
         // ONLY READ COMMITTED
         YDB_LOG_ENSURE(TxManager->GetIsolationLevel() == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
         YDB_LOG_ENSURE(CurrentStateFunc() == &TThis::StateWaitTasks
-            || CurrentStateFunc() == &TThis::StateFlush);
+            || CurrentStateFunc() == &TThis::StateFlush
+            || (CommitRetryInfo && CurrentStateFunc() == &TThis::StateResolveRound));
         YDB_LOG_DEBUG("Start pre-prepare resolve round",
             {"logPrefix", this->LogPrefix});
         Become(&TThis::StateResolveRound);
@@ -5166,12 +5197,18 @@ public:
         YDB_LOG_ENSURE(CurrentStateFunc() == &TThis::StateResolveRound);
         YDB_LOG_ENSURE(PendingResolveRoundActors > 0);
         if (--PendingResolveRoundActors == 0) {
-            const bool immediateCommit = std::exchange(PendingResolveRoundImmediateCommit, false);
-            if (immediateCommit && TxManager->CanUseImmediateCommit()) {
-                // The resolve round confirmed a still-single-shard transaction:
-                // commit immediately as before, just one resolve hop later. If the
-                // resolve revealed a split, CanUseImmediateCommit() is false and
-                // the distributed prepare path below takes over (TxId is set).
+            // Once we switch to the coordinator, never go back to IMMEDIATE.
+            IsImmediateCommit = IsImmediateCommit && TxManager->CanUseImmediateCommit();
+            if (CommitRetryInfo) {
+                return StartCommitAttempt();
+            } else if (AppData()->FeatureFlags.GetEnableCommitRetry()
+                    && (IsImmediateCommit ? TxManager->HasLocks() && !TxManager->HasTopics() : TxManager->IsVolatile())) {
+                YDB_LOG_ENSURE(AppData()->FeatureFlags.GetEnableDataShardUncommittedWriteSeqNum());
+                YDB_LOG_ENSURE(AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit());
+                CommitRetryInfo.emplace();
+                // TODO: Avoid extra TxId allocations and round trips to the TxAllocator.
+                Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
+            } else if (IsImmediateCommit) {
                 TxManager->StartExecute();
                 return ImmediateCommit();
             } else {
@@ -5180,6 +5217,252 @@ public:
             }
         }
         return true;
+    }
+
+    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
+        const ui64 id = ev->Get()->TxId;
+        YDB_LOG_ENSURE(id && CommitRetryInfo);
+        if (!CommitRetryInfo->Handle) {
+            // The executer's TxId may already identify a lock. Allocate the cleanup handle independently.
+            CommitRetryInfo->Handle = NLongTxService::TLockHandle(id, TActivationContext::ActorSystem());
+            StartCommitAttempt();
+        } else {
+            TxId = id;
+            StartResolveRound();
+        }
+    }
+
+    bool StartCommitAttempt() {
+        YDB_LOG_ENSURE(TxId && CommitRetryInfo->Handle);
+        ++CommitRetryInfo->Attempts;
+        if (IsImmediateCommit) {
+            TxManager->StartExecute();
+            return ImmediateCommit();
+        }
+        if (!TxManager->IsVolatile()) {
+            ReplyCommitRetryFailure("Cannot retry an immediate commit on changed shards without volatile transactions");
+            return false;
+        }
+        TxManager->StartPrepare(/* retryableCommit */ true);
+        const auto& participants = TxManager->GetPrepareTransactionInfo().ReceivingShards;
+        CommitRetryInfo->MayHaveCommittedBefore = TxManager->StartCommitAttempt(*TxId, participants);
+        Become(&TThis::StatePrepare);
+        StartCommitPhase({"Prepare shards", "CommitPrepareShards", "TKqpBufferWriteActor", nullptr, "DataShard"});
+        OperationStartTime = TInstant::Now();
+
+        // ReadCommittedRW has flushed all rows. Send one lock-only request per
+        // participant and leave writers in WRITE mode for the next resolve.
+        // TODO: Move all shard sends to the write actor and remove ExternalShards.
+        for (ui64 shardId : participants) {
+            SendToExternalShard(shardId, /* isImmediate */ false, /* isRollback */ false);
+        }
+        return true;
+    }
+
+    void ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& record) {
+        if (!TxManager->ConsumeCommitAttemptResult(record)) {
+            return;
+        }
+        if (record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL) {
+            // A local vote can break other transactions' locks before the global abort.
+            // Report those conflicts on failure, but keep successful commit stats separate.
+            const auto& stats = record.GetTxStats();
+            CommitRetryInfo->AbortedLocksBrokenAsBreaker += stats.GetLocksBrokenAsBreaker();
+            for (ui64 id : stats.GetBreakerQuerySpanIds()) {
+                CommitRetryInfo->AbortedBreakerQuerySpanIds.push_back(id);
+            }
+        } else {
+            CollectTliStats(record);
+        }
+    }
+
+    void HandleRetryableCommit(NEvents::TDataEvents::TEvWriteResult::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (ev->Cookie != CommitRetryInfo->WriteCookie()) {
+            return;
+        }
+        // A PREPARE resent after OverloadReady may already have returned PREPARED.
+        // The delayed rejection shares its cookie but cannot finish the commit.
+        if (!IsImmediateCommit && record.HasOverloadSubscribed()) {
+            return;
+        }
+        YDB_LOG_ENSURE(record.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        TxManager->AddParticipantNode(ev->Sender.NodeId());
+        if (IsImmediateCommit) {
+            CountShardWriteResult(*Counters, ev->Sender.NodeId() == SelfId().NodeId());
+            YDB_LOG_ENSURE(CommitRetryInfo->PendingShardToSubscriptionCookie.size() == 1);
+            const auto [shardId, subscription] = *CommitRetryInfo->PendingShardToSubscriptionCookie.begin();
+            // OverloadReady may have already triggered a resend with a new subscription.
+            if (record.HasOverloadSubscribed() && record.GetOverloadSubscribed() != subscription) {
+                return;
+            }
+            OnMessageReceived(shardId);
+            if (record.HasOverloadSubscribed()) {
+                TxManager->MarkCommitAttemptNotPlanned(0);
+                return;
+            }
+            using TResult = NKikimrDataEvents::TEvWriteResult;
+            if (record.GetStatus() == TResult::STATUS_OVERLOADED || record.GetStatus() == TResult::STATUS_WRONG_SHARD_STATE
+                    || record.GetStatus() == TResult::STATUS_DISK_GROUP_OUT_OF_SPACE) {
+                TxManager->MarkCommitAttemptNotPlanned(0);
+                FinishCommitAttempt(/* notPlanned */ false, /* backoff */ record.GetStatus() != TResult::STATUS_DISK_GROUP_OUT_OF_SPACE);
+                return;
+            }
+            ConsumeCommitAttemptResult(record);
+            FinishCommitShard(shardId, /* receivedReply */ true);
+            return;
+        }
+        // A final reply after proposal proves planning even before StatusPlanned.
+        // Only a non-fatal abort can also come from cleanup of an unplanned PREPARE.
+        if (record.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL) {
+            TxPlanned = true;
+        }
+        ConsumeCommitAttemptResult(record);
+        if (record.GetTxId() == *TxId && CommitRetryInfo->PendingShardToSubscriptionCookie.contains(record.GetOrigin())) {
+            // A late final reply may arrive after a failed reattach closed this shard's stream.
+            CountShardWriteResult(*Counters, ev->Sender.NodeId() == SelfId().NodeId());
+            FinishCommitShard(record.GetOrigin(), /* receivedReply */ true);
+        }
+    }
+
+    void HandleRetryableCommit(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        const ui64 tabletId = ev->Get()->TabletId;
+        if (Coordinator == tabletId) {
+            if (ev->Cookie != *TxId || TxPlanned) {
+                return;
+            }
+            FinishCommitAttempt(/* notPlanned */ ev->Get()->NotDelivered);
+            return;
+        }
+
+        auto* subscription = CommitRetryInfo->PendingShardToSubscriptionCookie.FindPtr(tabletId);
+        if (!subscription || *subscription != ev->Cookie) {
+            return;
+        }
+        if (IsImmediateCommit) {
+            // No coordinator or reattach. A lost reply leaves this attempt unresolved.
+            if (ev->Get()->NotDelivered) {
+                TxManager->MarkCommitAttemptNotPlanned(0);
+            }
+            FinishCommitAttempt();
+            return;
+        }
+        auto& state = TxManager->GetReattachState(tabletId);
+        if (ev->Get()->IsDeleted || !ShouldReattach(TlsActivationContext->Now(), state.ReattachInfo)) {
+            FinishCommitShard(tabletId, /* receivedReply */ false);
+            return;
+        }
+        // Invalidate both the failed subscription and any in-flight attach.
+        *subscription = ++CommitRetryInfo->LastIssuedSubscriptionCookie;
+        ++state.Cookie;
+        TlsActivationContext->Schedule(state.ReattachInfo.Delay, IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvPrivate::TEvReattachToShard>(tabletId), 0, *TxId));
+    }
+
+    void FinishCommitShard(ui64 shardId, bool receivedReply) {
+        if (!CommitRetryInfo->PendingShardToSubscriptionCookie.erase(shardId)) {
+            return;
+        }
+        // This closes the current shard's stream, regardless of which attempt won.
+        const bool done = TxManager->ConsumeCommitResult(shardId);
+        if (receivedReply) {
+            CommitPhase.Acknowledge(shardId, done);
+        }
+        if (done) {
+            FinishCommitAttempt();
+        }
+    }
+
+    void ReplyCommitError(const NKikimrDataEvents::TEvWriteResult& error) {
+        NYql::TIssues issues;
+        NYql::IssuesFromMessage(error.GetIssues(), issues);
+        if (error.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN) {
+            // A historical origin may have retired. Its lock copies and victim
+            // spans now belong to the current participants of the same table.
+            const ui64 origin = error.GetOrigin();
+            if (TxManager->HasShard(origin)) {
+                TxManager->BreakLock(origin);
+                SetVictimQuerySpanIdFromBrokenLocks(origin, error.GetTxLocks(), TxManager);
+            } else {
+                const auto pathId = TxManager->GetShardMeta(origin).PathId;
+                for (ui64 shard : TxManager->GetParticipatingShards()) {
+                    if (TxManager->GetShardMeta(shard).PathId == pathId) {
+                        TxManager->BreakLock(shard);
+                        SetVictimQuerySpanIdFromBrokenLocks(shard, error.GetTxLocks(), TxManager);
+                    }
+                }
+            }
+            ReplyError(NYql::NDqProto::StatusIds::ABORTED, MakeLockIssues(TxManager, issues));
+            return;
+        }
+        // Unlike lock validation, an admission error (e.g. DROP in progress)
+        // can precede the history lookup and cannot resolve an earlier IMMEDIATE.
+        const bool unknown = IsImmediateCommit && CommitRetryInfo->MayHaveCommittedBefore;
+        const auto status = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(
+            unknown ? NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED : error.GetStatus());
+        YDB_LOG_ENSURE(status.IsSuccess());
+        ReplyError(NYql::NDq::YdbStatusToDqStatus(status->GetYdbStatusCode()),
+            status->GetIssueCode(), status->GetIssueGeneralText(), issues);
+    }
+
+    void ReplyCommitRetryFailure(const TString& message) {
+        const auto status = TxManager->GetCommitRetryLimitStatus();
+        ReplyError(NYql::NDq::YdbStatusToDqStatus(status),
+            status == Ydb::StatusIds::UNDETERMINED ? NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN
+                : NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
+            message);
+    }
+
+    void FinishCommitAttempt(bool notPlanned = false, bool backoff = false) {
+        if (notPlanned) {
+            TxManager->MarkCommitAttemptNotPlanned(*TxId);
+            // StartExecute already marked the prepared shards EXECUTING.
+            // They won't get a plan step, even on the last allowed attempt.
+            CancelProposal(/* notPlanned */ true);
+        }
+        using EState = IKqpTransactionManager::ECommitRetryState;
+        const auto result = TxManager->GetCommitRetryResult();
+        if (result.State == EState::COMMITTED) {
+            TxId = result.CommittedTxId;
+            // Rollback by CommitId cleans up stored CommitResults on the current shards.
+            for (ui64 shardId : TxManager->GetParticipatingShards()) {
+                SendToExternalShard(shardId, /* isImmediate */ true, /* isRollback */ true);
+            }
+            ReplyCommitted();
+            return;
+        }
+        if (result.State == EState::FATAL_ABORTED) {
+            // Session cleanup requests rollback with the same CommitId after we report the error.
+            ReplyCommitError(*result.FatalError);
+            return;
+        }
+        if (CommitRetryInfo->Attempts >= MessageSettings.MaxWriteAttempts) {
+            ReplyCommitRetryFailure("Commit attempt limit reached");
+            return;
+        }
+
+        if (CurrentStateFunc() == &TThis::StatePrepare) {
+            CancelProposal();
+        }
+        CommitPhase.End(Ydb::StatusIds::UNAVAILABLE);
+        TxManager->ResetForCommitRetry();
+        CommitRetryInfo->PendingShardToSubscriptionCookie.clear();
+        Coordinator.reset();
+        TxPlanned = false;
+        Become(&TThis::StateResolveRound);
+        // The first PREPARE can reuse the executer's unused TxId after a split or merge.
+        if (IsImmediateCommit) {
+            if (backoff) {
+                Schedule(CalculateNextAttemptDelay(MessageSettings, CommitRetryInfo->Attempts), NActors::NewEvent<TEvents::TEvWakeup>());
+            } else {
+                StartResolveRound();
+            }
+        } else if (backoff) {
+            TlsActivationContext->Schedule(CalculateNextAttemptDelay(MessageSettings, CommitRetryInfo->Attempts),
+                IEventHandle::Create(MakeTxProxyID(), SelfId(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
+        } else {
+            Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
+        }
     }
 
     bool Prepare() {
@@ -5222,9 +5505,15 @@ public:
             || CurrentStateFunc() == &TThis::StateFlush
             || CurrentStateFunc() == &TThis::StateResolveRound);
         Become(&TThis::StateCommit);
-        PendingCommitShards = CountParticipatingShards();
-
         IsImmediateCommit = true;
+        if (CommitRetryInfo) {
+            const auto participants = TxManager->GetParticipatingShards();
+            YDB_LOG_ENSURE(participants.size() == 1);
+            SendToExternalShard(*participants.begin(), /* isImmediate */ true, /* isRollback */ false);
+            return true;
+        }
+
+        PendingCommitShards = CountParticipatingShards();
         ForEachWriteActor([](TKqpTableWriteActor* actor, const TActorId) {
             actor->SetImmediateCommit();
         });
@@ -5247,10 +5536,14 @@ public:
             {"txId", *TxId});
         YQL_ENSURE(CurrentStateFunc() == &TThis::StatePrepare);
         Become(&TThis::StateCommit);
-        PendingCommitShards = CountParticipatingShards();
-        ForEachWriteActor([](TKqpTableWriteActor* actor, const TActorId) {
-            actor->SetDistributedCommit();
-        });
+        if (CommitRetryInfo) {
+            TxManager->MarkCommitAttemptProposed(*TxId);
+        } else {
+            PendingCommitShards = CountParticipatingShards();
+            ForEachWriteActor([](TKqpTableWriteActor* actor, const TActorId) {
+                actor->SetDistributedCommit();
+            });
+        }
         SendCommitToCoordinator();
     }
 
@@ -5331,22 +5624,41 @@ public:
             UserCtx->SerializeToEvent(evWrite->Record);
         }
 
+        ui64 subscribeCookie = 0;
         if (isRollback) {
             FillEvWriteRollback(evWrite.get(), shardId, TxManager);
-        } else if (isImmediate) {
-            FillEvWriteImmediate(evWrite.get(), shardId, TxManager);
-            evWrite->Record.SetOverloadSubscribe(++ExternalShardIdToOverloadSeqNo[shardId]);
         } else {
-            YQL_ENSURE(TxId);
-            // BreakerQuerySpanId comes from TxManager (set by per-table write actors), not this actor
-            FillEvWritePrepare(evWrite.get(), shardId, *TxId, TxManager);
-            evWrite->Record.SetOverloadSubscribe(++ExternalShardIdToOverloadSeqNo[shardId]);
+            if (isImmediate) {
+                FillEvWriteImmediate(evWrite.get(), shardId, TxManager);
+                if (CommitRetryInfo) {
+                    CommitRetryInfo->MayHaveCommittedBefore = TxManager->StartCommitAttempt(0, {shardId});
+                }
+            } else {
+                YQL_ENSURE(TxId);
+                // BreakerQuerySpanId comes from TxManager (set by per-table write actors), not this actor
+                FillEvWritePrepare(evWrite.get(), shardId, *TxId, TxManager);
+            }
+            if (CommitRetryInfo) {
+                evWrite->Record.SetMayHaveCommittedBefore(CommitRetryInfo->MayHaveCommittedBefore);
+                // Both notifications refer to this send. A resend supersedes both subscriptions.
+                subscribeCookie = ++CommitRetryInfo->LastIssuedSubscriptionCookie;
+                CommitRetryInfo->PendingShardToSubscriptionCookie[shardId] = subscribeCookie;
+                evWrite->Record.SetOverloadSubscribe(subscribeCookie);
+                CountShardWrite(*Counters, /* isPrepare */ !isImmediate, /* dataSize */ 0, /* operations */ 1);
+            } else {
+                evWrite->Record.SetOverloadSubscribe(++ExternalShardIdToOverloadSeqNo[shardId]);
+            }
         }
 
         NDataIntegrity::LogIntegrityTrails("EvWriteTx", evWrite->Record.GetTxId(), shardId, TlsActivationContext->AsActorContext(), "BufferActor");
 
-        const auto rollbackCookie = isRollback ? RollbackMessageCookie : 0;
-        SendTime[shardId] = TInstant::Now();
+        const ui64 cookie = isRollback ? RollbackMessageCookie : (CommitRetryInfo ? CommitRetryInfo->WriteCookie() : 0);
+        if (CommitRetryInfo) {
+            evWrite->Record.SetCommitId(CommitRetryInfo->Handle.GetLockId());
+        }
+        if (!isRollback) {
+            SendTime[shardId] = TInstant::Now();
+        }
 
         YDB_LOG_DEBUG("Send EvWrite (external)",
             {"logPrefix", this->LogPrefix},
@@ -5358,16 +5670,16 @@ public:
             {"lockNodeId", evWrite->Record.GetLockNodeId()},
             {"locks", FormatLocksForLog(evWrite->Record.GetLocks().GetLocks())},
             {"size", 0},
-            {"cookie", rollbackCookie},
+            {"cookie", cookie},
             {"operationsCount", 0},
             {"isFinal", 1},
             {"attempts", 0});
 
         Send(
             NKikimr::MakePipePerNodeCacheID(false),
-            new TEvPipeCache::TEvForward(evWrite.release(), shardId, /* subscribe */ true),
+            new TEvPipeCache::TEvForward(evWrite.release(), shardId, /* subscribe */ true, subscribeCookie),
             0,
-            isRollback ? RollbackMessageCookie : 0,
+            cookie,
             BufferWriteActorStateSpan.GetTraceId());
     }
 
@@ -5479,7 +5791,7 @@ public:
             {"shards", affectedSet.size()});
         Send(
             MakePipePerNodeCacheID(false),
-            new TEvPipeCache::TEvForward(ev.Release(), *Coordinator, /* subscribe */ true),
+            new TEvPipeCache::TEvForward(ev.Release(), *Coordinator, /* subscribe */ true, CommitRetryInfo ? *TxId : 0),
             0,
             0,
             BufferWriteActorStateSpan.GetTraceId());
@@ -5558,6 +5870,9 @@ public:
 
     void Handle(TEvTxProxy::TEvProposeTransactionStatus::TPtr &ev) {
         TEvTxProxy::TEvProposeTransactionStatus* res = ev->Get();
+        if (CommitRetryInfo && res->Record.GetTxId() != *TxId) {
+            return;
+        }
         YDB_LOG_DEBUG("Got transaction status",
             {"logPrefix", this->LogPrefix},
             {"status", res->GetStatus()});
@@ -5591,6 +5906,10 @@ public:
             case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusDeclinedNoSpace:
             case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusRestarting:
                 TxProxyMon->ClientTxStatusCoordinatorDeclined->Inc();
+                if (CommitRetryInfo) {
+                    FinishCommitAttempt(/* notPlanned */ true);
+                    return;
+                }
                 ReplyError(
                     NYql::NDqProto::StatusIds::UNAVAILABLE,
                     NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
@@ -5719,6 +6038,10 @@ public:
     }
 
     void HandlePrepare(TEvDataShard::TEvProposeTransactionAttachResult::TPtr& ev) {
+        // Retryable commits only reattach after proposal.
+        if (CommitRetryInfo) {
+            return;
+        }
         const auto result = HandleAttachResult(TxManager, ev);
         if (!result) {
             return;
@@ -5739,6 +6062,15 @@ public:
     }
 
     void HandleCommit(TEvDataShard::TEvProposeTransactionAttachResult::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        const ui64 tabletId = record.GetTabletId();
+        // Attach cookies start over on each attempt. A previous shard may also have retired.
+        if (CommitRetryInfo && (record.GetTxId() != *TxId
+                || !CommitRetryInfo->PendingShardToSubscriptionCookie.contains(tabletId)
+                || !TxManager->GetReattachState(tabletId).ReattachInfo.Reattaching)) {
+            return;
+        }
+
         const auto result = HandleAttachResult(TxManager, ev);
         if (!result) {
             return;
@@ -5746,7 +6078,11 @@ public:
         if (*result) {
             YDB_LOG_DEBUG("Reattached to shard.",
                 {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->Record.GetTabletId()});
+                {"tabletId", tabletId});
+            return;
+        }
+        if (CommitRetryInfo) {
+            FinishCommitShard(tabletId, /* receivedReply */ false);
             return;
         }
 
@@ -5754,11 +6090,15 @@ public:
             NYql::NDqProto::StatusIds::UNDETERMINED,
             NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN,
             TStringBuilder()
-                << "Disconnected from shard " << ev->Get()->Record.GetTabletId() << "."
-                << GetPathes(ev->Get()->Record.GetTabletId()) << ".");
+                << "Disconnected from shard " << tabletId << "."
+                << GetPathes(tabletId) << ".");
     }
 
     void Handle(TEvDataShard::TEvProposeTransactionRestart::TPtr& ev) {
+        if (CommitRetryInfo) {
+            // Retryable commits reattach on pipe failure without advance notice of a restart.
+            return;
+        }
         YDB_LOG_DEBUG("Got transaction restart event",
             {"logPrefix", this->LogPrefix},
             {"tabletId", ev->Get()->Record.GetTabletId()});
@@ -5774,6 +6114,14 @@ public:
 
     void Handle(TEvPrivate::TEvReattachToShard::TPtr& ev) {
         const ui64 tabletId = ev->Get()->TabletId;
+        ui64 subscribeCookie = 0;
+        if (CommitRetryInfo) {
+            const auto* subscription = CommitRetryInfo->PendingShardToSubscriptionCookie.FindPtr(tabletId);
+            if (ev->Cookie != *TxId || !subscription) {
+                return;
+            }
+            subscribeCookie = *subscription;
+        }
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
         const auto& state = TxManager->GetReattachState(tabletId);
@@ -5785,7 +6133,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
+            tabletId, /* subscribe */ true, subscribeCookie), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
@@ -5818,6 +6166,14 @@ public:
     }
 
     void HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        if (CommitRetryInfo) {
+            const auto* subscription = CommitRetryInfo->PendingShardToSubscriptionCookie.FindPtr(ev->Get()->TabletId);
+            if (subscription && *subscription == ev->Cookie) {
+                // No proposal yet. There is no final decision to recover.
+                FinishCommitAttempt();
+            }
+            return;
+        }
         YDB_LOG_WARN("TEvDeliveryProblem was received",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
@@ -5837,6 +6193,9 @@ public:
     }
 
     void HandleCommit(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        if (CommitRetryInfo) {
+            return HandleRetryableCommit(ev);
+        }
         YDB_LOG_WARN("TEvDeliveryProblem was received",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
@@ -5890,7 +6249,7 @@ public:
         YDB_LOG_WARN("TEvDeliveryProblem was received",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
-        if (Coordinator == ev->Get()->TabletId) {
+        if (Coordinator == ev->Get()->TabletId || (CommitRetryInfo && ev->Cookie != 0)) {
             return;
         }
 
@@ -5968,6 +6327,9 @@ public:
     }
 
     void HandlePrepare(NKikimr::NEvents::TDataEvents::TEvWriteResult::TPtr& ev) {
+        if (CommitRetryInfo && ev->Cookie != CommitRetryInfo->WriteCookie()) {
+            return;
+        }
         YDB_LOG_DEBUG("Recv EvWriteResult (external)",
             {"logPrefix", this->LogPrefix},
             {"shardID", ev->Get()->Record.GetOrigin()},
@@ -5977,6 +6339,9 @@ public:
             {"cookie", ev->Cookie});
 
         TxManager->AddParticipantNode(ev->Sender.NodeId());
+        if (CommitRetryInfo) {
+            CountShardWriteResult(*Counters, ev->Sender.NodeId() == SelfId().NodeId());
+        }
 
         switch (ev->Get()->GetStatus()) {
         case NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED: {
@@ -5993,12 +6358,25 @@ public:
             }
         }
         default:
+            if (CommitRetryInfo) {
+                const auto& record = ev->Get()->Record;
+                ConsumeCommitAttemptResult(record);
+                // During split a live shard may reject PREPARE before the new partitioning is visible.
+                const bool backoff = !record.HasOverloadSubscribed()
+                    && (record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED
+                        || record.GetStatus() == NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+                FinishCommitAttempt(/* notPlanned */ false, backoff);
+                return;
+            }
             if (HandleDeferredLocksBrokenOnPrepare(&ev->Get()->Record)) return;
             HandleError(ev);
         }
     }
 
     void HandleCommit(NKikimr::NEvents::TDataEvents::TEvWriteResult::TPtr& ev) {
+        if (CommitRetryInfo) {
+            return HandleRetryableCommit(ev);
+        }
         YDB_LOG_DEBUG("Recv EvWriteResult (external)",
             {"logPrefix", this->LogPrefix},
             {"shardID", ev->Get()->Record.GetOrigin()},
@@ -6041,16 +6419,25 @@ public:
         TxManager->AddParticipantNode(ev->Sender.NodeId());
 
         if (RollbackMessageCookie == ev->Cookie
-                || ev->Get()->GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED) {
+                || (!CommitRetryInfo && ev->Get()->GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED)) {
             OnRolledback(ev->Get()->Record.GetOrigin());
         }
     }
 
     void OnOverloadReady(const ui64 shardId, const ui64 seqNo) {
-        if (seqNo == ExternalShardIdToOverloadSeqNo.at(shardId)) {
+        if (CommitRetryInfo && !IsImmediateCommit && CurrentStateFunc() != &TThis::StatePrepare) {
+            return;
+        }
+        const auto& subscriptions = CommitRetryInfo
+            ? CommitRetryInfo->PendingShardToSubscriptionCookie : ExternalShardIdToOverloadSeqNo;
+        if (const auto* current = subscriptions.FindPtr(shardId); current && *current == seqNo) {
             YDB_LOG_DEBUG("Retry Overloaded",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", shardId});
+            if (CommitRetryInfo && IsImmediateCommit) {
+                // Ready alone proves this send was rejected, even if its reply is still in flight.
+                TxManager->MarkCommitAttemptNotPlanned(0);
+            }
             SendToExternalShard(shardId, IsImmediateCommit, false);
         }
     }
@@ -6097,6 +6484,15 @@ public:
         case NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED:
         case NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED:
             YDB_LOG_ENSURE(false);
+        case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED: {
+            const auto status = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus());
+            YDB_LOG_ENSURE(status.IsSuccess());
+            TxManager->SetError(ev->Get()->Record.GetOrigin());
+            ReplyError(NYql::NDq::YdbStatusToDqStatus(status->GetYdbStatusCode()),
+                status->GetIssueCode(), status->GetIssueGeneralText(), getIssues());
+            return;
+        }
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED: {
             YDB_LOG_ERROR("Received external EvWriteResult with aborted status.",
                 {"logPrefix", this->LogPrefix},
@@ -6439,19 +6835,7 @@ public:
             if (TxManager->GetIsolationLevel() == NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE) {
                 YDB_LOG_ENSURE(CommitTimestamp.has_value());
             }
-            YDB_LOG_DEBUG("Committed",
-                {"logPrefix", this->LogPrefix},
-                {"txId", TxId.value_or(0)});
-            OnOperationFinished(Counters->BufferActorCommitLatencyHistogram);
-            CommitPhase.End(Ydb::StatusIds::SUCCESS);
-            EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
-            Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
-                BuildStats(),
-                std::move(CommitTimestamp)
-            ));
-            ExecuterActorId = {};
-            YDB_LOG_ENSURE(GetTotalMemory() == 0);
-            PassAway();
+            ReplyCommitted();
             return;
         }
         // Fallback: when a shard error arrived via OnError (without shardId),
@@ -6461,6 +6845,22 @@ public:
         if (PendingCommitShards == 0) {
             FlushDeferredLocksBrokenIfPending();
         }
+    }
+
+    void ReplyCommitted() {
+        YDB_LOG_DEBUG("Committed",
+            {"logPrefix", this->LogPrefix},
+            {"txId", TxId.value_or(0)});
+        OnOperationFinished(Counters->BufferActorCommitLatencyHistogram);
+        CommitPhase.End(Ydb::StatusIds::SUCCESS);
+        EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
+            BuildStats(),
+            std::move(CommitTimestamp)
+        ));
+        ExecuterActorId = {};
+        YDB_LOG_ENSURE(GetTotalMemory() == 0);
+        PassAway();
     }
 
     void OnRolledback(ui64 shardId) {
@@ -6724,9 +7124,7 @@ public:
         ReplyError(statusCode, id, message, subIssues);
     }
 
-    void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, auto id, const TString& message, const NYql::TIssues& subIssues = {}) {
-        BufferWriteActorStateSpan.EndError(message);
-
+    static NYql::TIssues MakeErrorIssues(auto id, const TString& message, const NYql::TIssues& subIssues) {
         NYql::TIssue issue(message);
         SetIssueCode(id, issue);
         for (const auto& i : subIssues) {
@@ -6735,8 +7133,12 @@ public:
 
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
+        return issues;
+    }
 
-        ReplyErrorImpl(statusCode, std::move(issues));
+    void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, auto id, const TString& message, const NYql::TIssues& subIssues = {}) {
+        BufferWriteActorStateSpan.EndError(message);
+        ReplyErrorImpl(statusCode, MakeErrorIssues(id, message, subIssues));
     }
 
     void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::TIssues&& issues) {
@@ -6770,6 +7172,18 @@ public:
     }
 
     void ReplyErrorImpl(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::TIssues&& issues) {
+        if (CommitRetryInfo) {
+            // A local failure (e.g. resolving a dropped table) cannot rule out a prior commit.
+            if (statusCode != NYql::NDqProto::StatusIds::UNDETERMINED
+                    && TxManager->GetCommitRetryResult().State == IKqpTransactionManager::ECommitRetryState::UNDETERMINED) {
+                statusCode = NYql::NDqProto::StatusIds::UNDETERMINED;
+                issues = MakeErrorIssues(NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN,
+                    "Transaction outcome is unknown. A previous attempt may have committed.", issues);
+            }
+            LocksBrokenAsBreaker += CommitRetryInfo->AbortedLocksBrokenAsBreaker;
+            BreakerQuerySpanIds.insert(BreakerQuerySpanIds.end(),
+                CommitRetryInfo->AbortedBreakerQuerySpanIds.begin(), CommitRetryInfo->AbortedBreakerQuerySpanIds.end());
+        }
         const auto ydbStatus = NYql::NDq::DqStatusToYdbStatus(statusCode);
         CommitPhase.End(ydbStatus);
         EndQueryTraceSpan(BufferWriteActorStateSpan, ydbStatus);
@@ -6839,9 +7253,11 @@ public:
         return result;
     }
 
-    void CancelProposal() noexcept {
+    void CancelProposal(bool notPlanned = false) noexcept {
         try {
-            if (!TxId || !(CurrentStateFunc() == &TThis::StatePrepare || CurrentStateFunc() == &TThis::StateCommit)) {
+            // The TxId reserved for a possible PREPARE was never sent in IMMEDIATE.
+            if (!TxId || (CommitRetryInfo && IsImmediateCommit)
+                    || !(CurrentStateFunc() == &TThis::StatePrepare || CurrentStateFunc() == &TThis::StateCommit)) {
                 return;
             }
             for (const auto& shardId : TxManager->GetShards()) {
@@ -6849,7 +7265,7 @@ public:
 
                 if (state == IKqpTransactionManager::EShardState::PREPARING
                         || state == IKqpTransactionManager::EShardState::PREPARED
-                        || (state == IKqpTransactionManager::EShardState::EXECUTING && IsImmediateCommit)) {
+                        || (state == IKqpTransactionManager::EShardState::EXECUTING && (IsImmediateCommit || notPlanned))) {
                     TxManager->SetError(shardId);
                     Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
                         new TEvDataShard::TEvCancelTransactionProposal(*TxId), shardId, false));
@@ -6930,6 +7346,23 @@ private:
     THashSet<TPathId> DirectWrittenIndexImplTables;
     // Include these DML targets in affected-row statistics even if the input was empty.
     THashSet<TString> AffectedRowsTargets;
+
+    struct TCommitRetryInfo {
+        NLongTxService::TLockHandle Handle;
+        bool MayHaveCommittedBefore = false;
+        ui64 Attempts = 0;
+        ui64 LastIssuedSubscriptionCookie = 0;
+        // A resend or reattach replaces the cookie. Remove the shard when we stop waiting for its reply.
+        THashMap<ui64, ui64> PendingShardToSubscriptionCookie;
+        ui64 AbortedLocksBrokenAsBreaker = 0;
+        TVector<ui64> AbortedBreakerQuerySpanIds;
+
+        // IMMEDIATE has no TxId. Keep write cookies unique across the transition to PREPARE.
+        ui64 WriteCookie() const {
+            return RollbackMessageCookie + Attempts;
+        }
+    };
+    std::optional<TCommitRetryInfo> CommitRetryInfo;
 
     bool IsImmediateCommit = false;
     bool TxPlanned = false;
@@ -7019,10 +7452,6 @@ private:
     // Pre-prepare resolve round: how many actors have not reported
     // OnResolveCompleted yet.
     ui64 PendingResolveRoundActors = 0;
-    // Set when the resolve round was started from the immediate-commit branch of
-    // Commit(): OnResolveCompleted then commits immediately (if the transaction
-    // is still single-shard) instead of falling through to the distributed prepare.
-    bool PendingResolveRoundImmediateCommit = false;
 
     // The buffer actor owns this phase span and closes it at phase transitions, success, or error.
     NWilson::TSpan BufferWriteActorStateSpan;

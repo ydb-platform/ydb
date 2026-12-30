@@ -28,6 +28,7 @@ def test(case):
 
     res = RUNNER_FACTORY(spec.langver).yql_exec(
         program=program_text,
+        attrs=yql_utils.get_langver_attrs(spec.cfg),
         run_sql=True,
         tables=in_tables,
         files=spec.files,

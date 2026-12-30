@@ -532,7 +532,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         UNIT_ASSERT_STRINGS_EQUAL(list.collection().column(), "items");
         UNIT_ASSERT(list.index().typed_value().type().type_id() == Ydb::Type::UINT64);
         UNIT_ASSERT_VALUES_EQUAL(list.index().typed_value().value().uint64_value(), 1);
-        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`items`)[1] = 42)");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`items`)[1ul] = 42)");
 
         settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
         UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, lookup, settings));
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
             UNIT_ASSERT(index.type().type_id() == Ydb::Type::UINT64);
             UNIT_ASSERT(index.value().has_uint64_value());
             UNIT_ASSERT_VALUES_EQUAL(index.value().uint64_value(), 0);
-            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`" + column + "`)[0]");
+            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`" + column + "`)[0ul]");
 
             settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
             UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, expr, settings));
@@ -616,7 +616,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         NConnector::NApi::TPredicate proto;
         TStringBuilder error;
         UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, pushed.ExprNode.Cast(), row, &proto, error), error);
-        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0] AND `enabled`)");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0ul] AND `enabled`)");
     }
 
     Y_UNIT_TEST(DictLookupPushdown) {

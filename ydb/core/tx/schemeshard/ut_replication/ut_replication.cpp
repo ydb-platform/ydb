@@ -1420,6 +1420,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
                     Name: "%s" Mode: ECdcStreamModeKeysOnly Format: ECdcStreamFormatJson State: ECdcStreamStateDisabled
                     %s
                 }
+                TopicAutoPartitioning: false
             )", name, streamSettings)));
             auto& tx = *request->Record.MutableTransaction(0);
             Owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());

@@ -1,5 +1,3 @@
-* Added `TChangefeedDescription::WithPartitioningMode` to choose whether the topic of a changefeed is partitioned by a key hash or by primary key ranges of the table. `GetPartitioningMode` reports `KeyRange` for an existing changefeed that uses it.
-
 ## v3.32.0
 
 * Fixed a deadlock when a Topic ACK handler releases the last producer reference. Write session event handlers and `WaitEvent` subscribers can now release the session during notification.

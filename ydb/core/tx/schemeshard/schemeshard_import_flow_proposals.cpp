@@ -679,14 +679,6 @@ static bool RestoreTopicPartitionBoundaries(
     return true;
 }
 
-static bool IsKeyRangeTopic(const Ydb::Table::ChangefeedDescription& changefeed) {
-    return changefeed.partitioning_mode() == Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_RANGE;
-}
-
-bool ShouldRestoreKeyRangeTopicAsHash(const Ydb::Table::ChangefeedDescription& changefeed) {
-    return IsKeyRangeTopic(changefeed) && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
-}
-
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -728,17 +720,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    const bool keyRangeTopic = IsKeyRangeTopic(changefeed) && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
-    cdcStream.SetRequestedPartitioningMode(keyRangeTopic
-        ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
-        : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
-
-    if (keyRangeTopic) {
-        const i64 maxActivePartitions = topic.partitioning_settings().max_active_partitions();
-        if (maxActivePartitions > 0) {
-            cdcStream.SetMaxPartitionCount(static_cast<ui32>(std::min<i64>(maxActivePartitions, Max<ui32>())));
-        }
-    } else if (topic.has_partitioning_settings()) {
+    if (topic.has_partitioning_settings() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
         const auto& settings = topic.partitioning_settings();
         const bool topicAutoPartitioning = settings.has_auto_partitioning_settings()
             && settings.auto_partitioning_settings().strategy() != Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED;

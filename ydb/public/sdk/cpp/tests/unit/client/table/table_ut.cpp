@@ -347,39 +347,6 @@ TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
 }
 
-TEST(TableTest, ChangefeedPartitioningModeRoundTrip) {
-    using namespace NTable;
-
-    const auto unspecified = TChangefeedDescription("feed", EChangefeedMode::NewAndOldImages, EChangefeedFormat::Json);
-    EXPECT_FALSE(unspecified.GetPartitioningMode());
-
-    for (const auto mode : {EChangefeedPartitioningMode::KeyHash, EChangefeedPartitioningMode::KeyRange}) {
-        const auto changefeed = TChangefeedDescription(unspecified).WithPartitioningMode(mode);
-
-        Ydb::Table::Changefeed proto;
-        changefeed.SerializeTo(proto);
-        EXPECT_EQ(TProtoAccessor::FromProto(proto).GetPartitioningMode(), mode);
-        EXPECT_EQ(TProtoAccessor::FromProto(proto), changefeed);
-        EXPECT_NE(TProtoAccessor::FromProto(proto), unspecified);
-        EXPECT_NE(changefeed.ToString(), unspecified.ToString());
-
-        Ydb::Table::ChangefeedDescription description;
-        changefeed.SerializeTo(description);
-        EXPECT_EQ(TProtoAccessor::FromProto(description).GetPartitioningMode(), mode);
-
-        unspecified.SerializeTo(proto);
-        EXPECT_EQ(proto.partitioning_mode(), Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED);
-    }
-
-    Ydb::Table::Changefeed unknownProto;
-    unspecified.SerializeTo(unknownProto);
-    unknownProto.set_partitioning_mode(static_cast<Ydb::Table::ChangefeedPartitioningMode::Mode>(100));
-    const auto unknown = TProtoAccessor::FromProto(unknownProto);
-    EXPECT_EQ(unknown.GetPartitioningMode(), EChangefeedPartitioningMode::Unknown);
-    unknown.SerializeTo(unknownProto);
-    EXPECT_EQ(unknownProto.partitioning_mode(), Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED);
-}
-
 TEST(TableTest, ZstdColumnFamilyRequests) {
     TMockTableService tableService;
     std::unique_ptr<grpc::Server> grpcServer;

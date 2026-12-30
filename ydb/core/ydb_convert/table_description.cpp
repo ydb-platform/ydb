@@ -959,9 +959,15 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
             op->SetTopicPartitions(minActivePartitions);
 
-            if (add.topic_partitioning_settings().has_auto_partitioning_settings()) {
+            const bool keyRangeEnabled = AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
+            if (add.topic_partitioning_settings().has_auto_partitioning_settings() || keyRangeEnabled) {
                 auto& partitioningSettings = add.topic_partitioning_settings().auto_partitioning_settings();
                 op->SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+                if (!op->GetTopicAutoPartitioning() && keyRangeEnabled) {
+                    code = Ydb::StatusIds::BAD_REQUEST;
+                    error = "Topic auto partitioning cannot be disabled for changefeeds with key range partitioning";
+                    return false;
+                }
 
                 i64 maxActivePartitions =
                     add.topic_partitioning_settings().max_active_partitions();
@@ -969,7 +975,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
                     code = Ydb::StatusIds::BAD_REQUEST;
                     error = "Topic max active partitions count must be positive";
                     return false;
-                } else if (maxActivePartitions == 0) {
+                } else if (maxActivePartitions == 0 && !keyRangeEnabled) {
                     // Unset max keeps the historical ceiling of 50, but never
                     // below the requested min. The effective value is
                     // materialized on the wire so older schemeshards keep
@@ -982,28 +988,10 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
                     error = TStringBuilder() << "max_active_partitions must not exceed " << Max<ui32>();
                     return false;
                 }
-                op->SetMaxPartitionCount(maxActivePartitions);
+                if (maxActivePartitions > 0) {
+                    op->SetMaxPartitionCount(maxActivePartitions);
+                }
             }
-        }
-
-        switch (add.partitioning_mode()) {
-        case Ydb::Table::ChangefeedPartitioningMode::MODE_UNSPECIFIED:
-            break;
-        case Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_HASH:
-            op->SetRequestedPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
-            break;
-        case Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_RANGE:
-            if (!AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
-                code = Ydb::StatusIds::UNSUPPORTED;
-                error = "Changefeed key range partitioning is not supported yet";
-                return false;
-            }
-            op->SetRequestedPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
-            break;
-        default:
-            code = Ydb::StatusIds::BAD_REQUEST;
-            error = "Invalid changefeed partitioning mode";
-            return false;
         }
 
         if (!FillChangefeedDescription(*op->MutableStreamDescription(), add, code, error)) {
@@ -3148,10 +3136,6 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_user_sids(in.GetUserSIDs());
     out.set_trace_ids(in.GetTraceIds());
     out.set_aws_region(in.GetAwsRegion());
-
-    if (in.GetPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange) {
-        out.set_partitioning_mode(Ydb::Table::ChangefeedPartitioningMode::MODE_KEY_RANGE);
-    }
 
     switch (in.GetCompression()) {
     case NKikimrSchemeOp::ECdcStreamCompressionZstd: {

@@ -1989,7 +1989,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!setup.GetAlterPersQueueGroup().GetPQTabletConfig().HasMetricsLevel());
     }
 
-    Y_UNIT_TEST(ShouldRequestHashPartitioningWhenCdcDestinationIsCreated) {
+    Y_UNIT_TEST(ShouldRequestFixedTopicWhenCdcDestinationIsCreated) {
         // given
         NKikimrSchemeOp::TCreateCdcStream definition;
         NKikimrPQ::TPQTabletConfig source;
@@ -2003,8 +2003,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
         // then
         const auto& stream = tx.GetCreateCdcStream();
-        UNIT_ASSERT(stream.HasRequestedPartitioningMode());
-        UNIT_ASSERT(stream.GetRequestedPartitioningMode() == NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        UNIT_ASSERT(stream.HasTopicAutoPartitioning());
+        UNIT_ASSERT(!stream.GetTopicAutoPartitioning());
     }
 
     Y_UNIT_TEST(RecoverCdcAttachmentAfterConsumerAlter) {

@@ -8659,13 +8659,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
     void TestImportChangefeeds(const TVector<TTableWithChangefeeds>& tables, bool enableDataShardDirectPartImport,
             const TString& extraTopicFields = "", Ydb::StatusIds::StatusCode expectedStatus = Ydb::StatusIds::SUCCESS,
-            bool replica = false, bool keyRangeByDefault = false) {
+            bool replica = false) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
-        if (keyRangeByDefault) {
-            runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
-            runtime.GetAppData().FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
-        }
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         ui64 txId = 100;
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
@@ -8741,22 +8737,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             };
         };
         TestImportChangefeeds(false, 0, addLegacyArchive, "UINT32");
-    }
-
-    Y_UNIT_TEST(ShouldRestoreHashChangefeedWithoutTopicSettingsWhenKeyRangeIsDefault) {
-        const auto addArchive = [](auto& bucket, const TString& pkType, const TString& table) {
-            AddedScheme(bucket, pkType, table);
-            NAttr::TAttributes attrs;
-            attrs.emplace(NAttr::EKeys::TOPIC_DESCRIPTION, "retention_period { seconds: 86400 }");
-            const TString description = R"(name: "feed" mode: MODE_UPDATES state: STATE_ENABLED format: FORMAT_JSON)";
-            bucket.emplace("/" + table + "/feed", GenerateTestData({EPathTypeCdcStream, description, std::move(attrs)}));
-            return [table](TTestBasicRuntime& runtime) {
-                TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/" + table + "/feed"), {
-                    NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
-                });
-            };
-        };
-        TestImportChangefeeds({{"Table", "UTF8", 0, addArchive, 3}}, false, "", Ydb::StatusIds::SUCCESS, false, true);
     }
 
     Y_UNIT_TEST_FLAG(ReplicaImportChangefeeds, EnableDataShardDirectPartImport) {
@@ -8940,11 +8920,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         ChangefeedsExportRestore(false, EnableDataShardDirectPartImport);
     }
 
-    void CheckChangefeedPartitioningModeAfterImport(
-        NKikimrSchemeOp::ECdcStreamPartitioningMode savedMode,
-        bool keyRangeEnabled,
-        bool integerKey)
-    {
+    Y_UNIT_TEST_TWIN(ShouldImportHashChangefeedAsKeyRangeWhenKeyRangeEnabled, TopicAutoPartitioning) {
         // given
         TPortManager portManager;
         const ui16 port = portManager.GetPort();
@@ -8954,15 +8930,14 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TTestEnv env(runtime);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
         ui64 txId = 100;
-        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Original"
-            Columns { Name: "key" Type: "%s" }
+            Columns { Name: "key" Type: "Uint32" }
             Columns { Name: "value" Type: "Utf8" }
             KeyColumnNames: ["key"]
-            SplitBoundary { KeyPrefix { Tuple { Optional { %s } } } }
-        )", integerKey ? "Uint32" : "Utf8", integerKey ? "Uint32: 100" : "Text: \"m\""));
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 100 } } } }
+        )");
         env.TestWaitNotification(runtime, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", Sprintf(R"(
             TableName: "Original"
@@ -8971,23 +8946,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
               Mode: ECdcStreamModeNewAndOldImages
               Format: ECdcStreamFormatJson
             }
-            RequestedPartitioningMode: %s
-            MaxPartitionCount: 100
-        )", NKikimrSchemeOp::ECdcStreamPartitioningMode_Name(savedMode).c_str()));
-        env.TestWaitNotification(runtime, txId);
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, InternalTransaction(AlterPQGroupRequest(++txId,
-            "/MyRoot/Original/Stream", R"(
-                Name: "streamImpl"
-                PQTabletConfig {
-                    PartitionConfig {
-                        LifetimeSeconds: 3600
-                    }
-                    Consumers {
-                        Name: "consumer"
-                    }
-                }
-            )")));
-        TestModificationResults(runtime, txId, {NKikimrScheme::StatusAccepted});
+            TopicPartitions: 5
+            %s
+        )", TopicAutoPartitioning ? "TopicAutoPartitioning: true MaxPartitionCount: 10" : ""));
         env.TestWaitNotification(runtime, txId);
         TestExport(runtime, ++txId, "/MyRoot", Sprintf(R"(
             ExportToS3Settings {
@@ -9001,8 +8962,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )", port));
         env.TestWaitNotification(runtime, txId);
         TestGetExport(runtime, txId, "/MyRoot");
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
-        runtime.GetAppData().FeatureFlags.SetEnableChangefeedKeyRangePartitioningByDefault(true);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
 
         // when
         TestImport(runtime, ++txId, "/MyRoot", Sprintf(R"(
@@ -9016,32 +8976,17 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
         )", port));
         env.TestWaitNotification(runtime, txId);
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
 
         // then
-        const auto issues = NYql::IssuesFromMessageAsString(
-            TestGetImport(runtime, txId, "/MyRoot").GetResponse().GetEntry().GetIssues());
-        const bool keyRangeSaved = savedMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            issues.Contains("restored without key range partitioning"), keyRangeSaved && !keyRangeEnabled, issues);
-        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Restored/Stream"), {
-            NLs::StreamPartitioningMode(keyRangeEnabled ? savedMode : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        TestGetImport(runtime, txId, "/MyRoot");
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Original/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
-        const auto topic = DescribePath(runtime, "/MyRoot/Restored/Stream/streamImpl", false, false, true);
-        TestDescribeResult(topic, {NLs::ConsumerExist("consumer")});
-        if (keyRangeSaved) {
-            TestDescribeResult(topic, {NLs::MaxTopicPartitionsCountEqual(100)});
-        }
-    }
-
-    Y_UNIT_TEST_QUAD(ShouldRestoreKeyRangeChangefeedAccordingToFlag, keyRangeEnabled, integerKey) {
-        CheckChangefeedPartitioningModeAfterImport(
-            NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, keyRangeEnabled, integerKey);
-    }
-
-    Y_UNIT_TEST_TWIN(ShouldRestoreHashChangefeedWhenKeyRangeIsDefault, integerKey) {
-        CheckChangefeedPartitioningModeAfterImport(
-            NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, true, integerKey);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Restored/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Restored/Stream/streamImpl");
+        UNIT_ASSERT_VALUES_EQUAL(topic.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 2);
     }
 
     // Async replication manages its own changefeed and consumer on the source

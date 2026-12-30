@@ -57,9 +57,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         NYdb::NTable::EChangefeedMode mode = NYdb::NTable::EChangefeedMode::Updates,
         NYdb::NTable::EChangefeedFormat format = NYdb::NTable::EChangefeedFormat::Json) {
         const auto settings = NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(name, mode, format));
+        auto& featureFlags = env.GetRuntime().GetAppData().FeatureFlags;
+        const bool keyRangeEnabled = featureFlags.GetEnableCdcKeyRangePartitioning();
+        featureFlags.SetEnableCdcKeyRangePartitioning(false);
         const auto result = env.RunCall([&] {
             return session.AlterTable("/Root/source", settings).GetValueSync();
         });
+        featureFlags.SetEnableCdcKeyRangePartitioning(keyRangeEnabled);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 

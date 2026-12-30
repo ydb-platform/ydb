@@ -223,7 +223,7 @@ public:
             return true;
         }
         auto* target = replication->FindTarget(key.second);
-        if (!target->IsExpectedWorkerRegistar(Event->Sender)) {
+        if (!target->IsExpectedWorkerRegistrar(Event->Sender)) {
             YDB_LOG_DEBUG_CTX(ctx, "Ignore obsolete worker registrar",
                 {"rid", key.first},
                 {"tid", key.second},

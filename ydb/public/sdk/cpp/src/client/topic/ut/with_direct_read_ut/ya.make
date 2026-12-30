@@ -10,6 +10,9 @@ ELSE()
 ENDIF()
 
 FORK_SUBTESTS()
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(16)
+ENDIF()
 
 PEERDIR(
     contrib/libs/opentelemetry-cpp

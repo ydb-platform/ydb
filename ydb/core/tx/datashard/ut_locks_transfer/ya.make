@@ -1,5 +1,10 @@
 UNITTEST_FOR(ydb/core/tx/datashard)
 
+IF (SANITIZER_TYPE)
+    FORK_SUBTESTS()
+    SPLIT_FACTOR(2)
+ENDIF()
+
 IF (SANITIZER_TYPE == "thread")
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)

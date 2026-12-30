@@ -7,7 +7,11 @@ import string
 import time
 from operator import add
 from datetime import datetime, timezone
+from html import unescape
 from typing import Callable
+from urllib.parse import parse_qs, urlsplit
+
+import requests
 
 import ydb
 
@@ -18,6 +22,7 @@ from ydb.tests.fq.streaming_common.common import (
     counter_nodes,
     get_sensors,
     max_json_depth,
+    monitoring_endpoint,
 )
 from ydb.tests.library.common.helpers import plain_or_under_sanitizer
 from ydb.tests.library.common.wait_for import wait_for
@@ -4403,3 +4408,87 @@ FROM `{table_name}`"""
         kikimr.ydb_client.query(f"""
             DROP STREAMING QUERY `{query_name}`;
         """)
+
+    def test_streamlookup_join_backpressure(self, kikimr: Kikimr, entity_name: Callable[[str], str]) -> None:
+        inp, out, endpoint = self.get_io_names(kikimr, "slj_backpressure", True, entity_name)
+        table = entity_name("lookup")
+        query = entity_name("slj")
+        copies = 64
+        data = "x" * 1024
+
+        query_path = f"{kikimr.get_database_name()}/{query}"
+
+        def transform_stats(execution_id):
+            # The transform buffer records the bytes charged against free space even after
+            # the rows have been consumed. Source and channel bytes don't measure this.
+            stats = {}
+            for node_id in counter_nodes(kikimr.cluster):
+                # The dump's Type field can be empty. DqLookup counters identify
+                # the lookup transform by query path, task and input index.
+                counters = get_sensors(kikimr.cluster, node_id, "kqp")
+                lookups = {
+                    (labels["task_id"], labels["input"])
+                    for labels in (sensor["labels"] for sensor in counters.data)
+                    if labels.get("subsystem") == "DqLookup"
+                    and labels.get("tx_id") == query_path
+                    and labels.get("component") == "Lookup"
+                }
+                if not lookups:
+                    continue
+                url = monitoring_endpoint(kikimr.cluster, node_id) + "/actors/kqp_node"
+                headers = {"Authorization": "root@builtin"}
+                response = requests.get(url, headers=headers, timeout=5)
+                response.raise_for_status()
+                actors = set()
+                for link in re.findall(r'href=["\']?([^"\'\s>]+)', response.text, re.IGNORECASE):
+                    actors.update(parse_qs(urlsplit(unescape(link)).query).get("ca", []))
+                for actor in actors:
+                    response = requests.get(url, params={"ca": actor, "view": "dump"}, headers=headers, timeout=5)
+                    response.raise_for_status()
+                    transforms = response.text.partition("<h3>InputTransform</h3>")[2].partition("<h3>")[0]
+                    for block in transforms.split("<h4>Input Transform Id: ")[1:]:
+                        input_id, _, body = block.partition("</h4>")
+                        prefix = body.partition("<br />")[0]
+                        if f" CurrentExecutionId : {execution_id}. " not in prefix:
+                            continue
+                        task = re.search(r", task: (\d+)\.", prefix)
+                        if not task or (task[1], input_id) not in lookups:
+                            continue
+                        fields = dict(re.findall(r"DqInputBuffer\.(Rows|Bytes):\s*(\d+)", block))
+                        if int(fields.get("Rows", 0)):
+                            stats[actor, input_id] = (int(fields["Rows"]), int(fields["Bytes"]))
+            return stats
+
+        run = kikimr.ydb_client.query
+        run(f"CREATE TABLE `{table}` (K Uint64 NOT NULL, V String, PRIMARY KEY (K));")
+        try:
+            run(f'UPSERT INTO `{table}` (K, V) VALUES ({copies}, "matched");')
+            run(f"""
+                CREATE STREAMING QUERY `{query}` AS DO BEGIN
+                    $input = SELECT ListReplicate(Data, {copies}) AS items FROM {inp};
+                    $keys = SELECT items, ListLength(items) AS K FROM $input;
+                    INSERT INTO {out} (Data)
+                    SELECT Unwrap(t.V || ListConcat(i.items))
+                    FROM $keys AS i
+                    LEFT JOIN /*+ streamlookup(FullscanLimit 0 MaxCachedRows 0) */
+                        ANY `{table}` AS t ON i.K = t.K;
+                END DO;
+            """)
+            try:
+                self.wait_completed_checkpoints(kikimr, query)
+                state = run(f"""
+                    SELECT Ast, LastExecutionId FROM `.sys/streaming_queries`
+                    WHERE Path = "{query_path}";
+                """)[0].rows[0]
+                assert "DqCnStreamLookup" in state["Ast"], state["Ast"]
+                assert state["LastExecutionId"]
+                self.write_stream([data], endpoint=endpoint)
+                assert self.read_stream(1, endpoint=endpoint) == ["matched" + data * copies]
+
+                stats = transform_stats(state["LastExecutionId"])
+                assert sum(rows for rows, _ in stats.values()) == 1, stats
+                assert sum(size for _, size in stats.values()) >= len(data) * copies, stats
+            finally:
+                run(f"DROP STREAMING QUERY `{query}`;")
+        finally:
+            run(f"DROP TABLE `{table}`;")

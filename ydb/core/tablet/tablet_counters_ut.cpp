@@ -16,9 +16,14 @@
 #include <ydb/core/protos/sys_view.pb.h>
 #include <ydb/core/tablet_flat/flat_executor_counters.h>
 
+#include <google/protobuf/descriptor.pb.h>
+#include <library/cpp/monlib/consumers/collecting_consumer.h>
+#include <library/cpp/monlib/dynamic_counters/encode.h>
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/xrange.h>
+#include <util/stream/str.h>
 
 namespace NKikimr {
 
@@ -260,6 +265,271 @@ Y_UNIT_TEST_SUITE(TTabletCountersPublish) {
         replication.Initialize(&replicationCounters);
         UNIT_ASSERT(!replicationGroup->FindCounter("ReplicationController/TxPrepareAttachDst/RwCompleted"));
         UNIT_ASSERT(replicationGroup->FindCounter("ReplicationController/TxIndexBuild/RwCompleted"));
+    }
+
+    static const NProtoBuf::FileDescriptor* TestCountersFile() {
+        static NProtoBuf::DescriptorPool pool(NProtoBuf::DescriptorPool::generated_pool());
+        static const auto* descriptor = [] {
+            NProtoBuf::FileDescriptorProto file;
+            file.set_name("test_lazy_counters.proto");
+            file.add_dependency(TCounterOptions::descriptor()->file()->name());
+            auto* counters = file.add_enum_type();
+            counters->set_name("ETestCounters");
+            auto* bytes = counters->add_value();
+            bytes->set_name("TEST_BYTES");
+            bytes->set_number(0);
+            auto* bytesOpts = bytes->mutable_options()->MutableExtension(CounterOpts);
+            bytesOpts->SetName("TestBytes");
+            bytesOpts->SetLazy(true);
+
+            auto* histograms = file.add_enum_type();
+            histograms->set_name("ETestHistograms");
+            auto* range = histograms->mutable_options()->MutableExtension(GlobalCounterOpts)->AddRanges();
+            range->SetName("small");
+            range->SetValue(10);
+            auto add = [&](const char* name) {
+                auto* counter = histograms->add_value();
+                counter->set_number(histograms->value_size() - 1);
+                counter->set_name("TEST_" + ToString(counter->number()));
+                auto* opts = counter->mutable_options()->MutableExtension(CounterOpts);
+                opts->SetName(name);
+                return opts;
+            };
+            add("Eager");
+            add("Latency")->SetLazy(true);
+            auto* integral = add("Depth");
+            integral->SetIntegral(true);
+            integral->SetLazy(true);
+            add("HIST(TestBytes)")->SetLazy(true);
+            const auto* built = pool.BuildFile(file);
+            UNIT_ASSERT(built);
+            return built;
+        }();
+        return descriptor;
+    }
+
+    static const NProtoBuf::EnumDescriptor* TestLazyCounters() {
+        return TestCountersFile()->FindEnumTypeByName("ETestCounters");
+    }
+
+    static const NProtoBuf::EnumDescriptor* TestHistogramCounters() {
+        return TestCountersFile()->FindEnumTypeByName("ETestHistograms");
+    }
+
+    Y_UNIT_TEST(LazyCounterMetadataSurvivesSliceAndReport) {
+        using TFirst = TAppProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor,
+            NDataShard::ECumulativeCounters_descriptor, NDataShard::EPercentileCounters_descriptor>;
+        using TSecond = TAppProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor,
+            TestLazyCounters, TestHistogramCounters>;
+        TProtobufTabletCountersPair<TFirst, TSecond> pair;
+        auto& counters = *pair.GetSecondTabletCounters();
+        TTabletCountersBase baseline;
+        counters.RememberCurrentStateAsBaseline(baseline);
+        auto report = counters.MakeDiffForAggr(baseline);
+
+        TTabletCountersBase populated;
+        populated.Populate(*report);
+        const THashSet<TString> selected{"TestBytes", "Latency"};
+        auto group = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        NPrivate::TAggregatedTabletCounters owner(group);
+        owner.Initialize(&populated, &selected);
+        const auto histogram = group->FindHistogram("Latency");
+        UNIT_ASSERT(histogram && histogram->IsIdleLazy());
+        const auto rate = group->FindCounter("TestBytes");
+        UNIT_ASSERT(rate && rate->IsIdleLazy());
+        counters.Cumulative()[0].Increment(7);
+        report = counters.MakeDiffForAggr(baseline);
+        owner.Apply(1, report.Get(), TTabletTypes::DataShard, TInstant::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 10u);
+
+        NKikimrSysView::TDbCounters sum, max;
+        owner.ToProto(sum, max);
+        group->ResetCounters(true);
+        UNIT_ASSERT(rate->IsIdleLazy());
+        owner.FromProto(sum, max);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 0u);
+        sum.SetCumulative(0, 0);
+        owner.FromProto(sum, max);
+        UNIT_ASSERT(rate->IsIdleLazy());
+    }
+
+    Y_UNIT_TEST(LazyCumulativeFirstDelta) {
+        const char* names[] = {"Bytes"};
+        const ui8 lazy[] = {1};
+        constexpr ui64 highBit = ui64{1} << 63;
+        for (ui64 delta : {highBit - 1, highBit}) {
+            TTabletCountersBase counters(0, 1, 0, nullptr, names, nullptr, lazy);
+            auto group = MakeIntrusive<NMonitoring::TDynamicCounters>();
+            NPrivate::TAggregatedTabletCounters owner(group);
+            owner.Initialize(&counters);
+            counters.Cumulative()[0].Increment(delta);
+            owner.Apply(1, &counters, TTabletTypes::DataShard, TInstant::Seconds(10));
+            const auto rate = group->FindCounter("Bytes");
+            UNIT_ASSERT(rate && rate->StartTimeSeconds());
+            UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 10u);
+            UNIT_ASSERT_VALUES_EQUAL(ui64(rate->Val()), delta);
+        }
+    }
+
+    Y_UNIT_TEST(LazyHistogramRatePublication) {
+        using namespace NMonitoring;
+        TProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor, TestLazyCounters,
+            TestHistogramCounters, NDataShard::ETxTypes_descriptor> counters;
+        TTabletCountersBase baseline;
+        counters.RememberCurrentStateAsBaseline(baseline);
+        auto group = MakeIntrusive<TDynamicCounters>();
+        NPrivate::TAggregatedTabletCounters owner(group);
+        const THashSet<TString> selected{"Eager", "Latency", "Depth", "HIST(TestBytes)"};
+        owner.Initialize(counters.MakeDiffForAggr(baseline).Get(), &selected);
+        const auto rate = group->FindHistogram("Latency");
+        UNIT_ASSERT(rate && rate->ForDerivative() && rate->IsIdleLazy());
+        const auto eager = group->FindHistogram("Eager");
+        UNIT_ASSERT(eager && eager->ForDerivative() && !eager->IsLazy());
+        for (const auto* name : {"Depth", "HIST(TestBytes)"}) {
+            const auto histogram = group->FindHistogram(name);
+            UNIT_ASSERT(histogram && !histogram->ForDerivative() && !histogram->IsLazy());
+        }
+
+        auto apply = [&](ui32 seconds) {
+            owner.Apply(1, counters.MakeDiffForAggr(baseline).Get(), TTabletTypes::DataShard, TInstant::Seconds(seconds));
+            counters.RememberCurrentStateAsBaseline(baseline);
+        };
+        auto check = [&](TMaybe<ui32> start, ui64 small = 0, ui64 overflow = 0) {
+            TStringStream spack;
+            auto encoder = EncoderSpackV14(&spack, ETimePrecision::SECONDS, ECompression::IDENTITY);
+            encoder->OnCommonStartTimeSeconds(123);
+            group->Accept("", "", *AsCountableConsumer(std::move(encoder)));
+            struct TConsumer : TCollectingConsumer {
+                void OnMetricBegin(EMetricType type) override {
+                    TCollectingConsumer::OnMetricBegin(type);
+                    Metrics.back().StartTimeSeconds = CommonStartTimeSeconds;
+                }
+            } decoded;
+            DecodeSpackV1(&spack, &decoded);
+            UNIT_ASSERT_VALUES_EQUAL(decoded.CommonStartTimeSeconds, 123u);
+            const auto latency = FindIf(decoded.Metrics.begin(), decoded.Metrics.end(), [](const TMetricData& metric) {
+                const auto sensor = metric.Labels.Find("sensor");
+                return sensor && sensor->Value() == "Latency";
+            });
+            if (!start) {
+                UNIT_ASSERT(latency == decoded.Metrics.end());
+                return;
+            }
+            UNIT_ASSERT(latency != decoded.Metrics.end());
+            UNIT_ASSERT_EQUAL(latency->Kind, EMetricType::HIST_RATE);
+            UNIT_ASSERT_VALUES_EQUAL(latency->StartTimeSeconds, *start);
+            UNIT_ASSERT_VALUES_EQUAL(latency->Values->Size(), 1u);
+            const auto* buckets = (*latency->Values)[0].GetValue().AsHistogram();
+            UNIT_ASSERT_VALUES_EQUAL(buckets->Value(0), small);
+            UNIT_ASSERT_VALUES_EQUAL(buckets->Value(1), overflow);
+        };
+
+        apply(10);
+        check(Nothing());
+        NKikimrSysView::TDbCounters empty, sum, max;
+        owner.ToProto(empty, max);
+        counters.Percentile()[1].AddFor(15, 7);
+        apply(20);
+        check(20u, 0, 7);
+        counters.Percentile()[1].IncrementFor(0);
+        apply(30);
+        apply(40);
+        check(20u, 1, 7);
+        owner.ToProto(sum, max);
+        owner.FromProto(empty, max);
+        check(Nothing());
+        owner.FromProto(sum, max);
+        check(0u, 1, 7);
+    }
+
+    Y_UNIT_TEST(LazyHistogramRefresh) {
+        using namespace NMonitoring;
+        struct TCollector : IHistogramCollector {
+            IHistogramCollectorPtr Inner = ExplicitHistogram({10});
+            ui32 Resets = 0;
+
+            void Collect(double value, ui64 count) noexcept override { Inner->Collect(value, count); }
+            void Reset() noexcept override {
+                ++Resets;
+                Inner->Reset();
+            }
+            IHistogramSnapshotPtr Snapshot() const override { return Inner->Snapshot(); }
+            IHistogramCollectorPtr Clone() override { return Inner->Clone(); }
+        };
+
+        TAppProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor,
+            TestLazyCounters, TestHistogramCounters> counters;
+        auto group = MakeIntrusive<TDynamicCounters>();
+        auto collector = MakeHolder<TCollector>();
+        const auto& probe = *collector;
+        const auto rate = group->GetLazyHistogramRate("Latency", std::move(collector));
+        NPrivate::TAggregatedTabletCounters owner(group);
+        const THashSet<TString> selected{"Latency"};
+        owner.Initialize(&counters, &selected);
+
+        NKikimrSysView::TDbCounters sum, max;
+        owner.ToProto(sum, max);
+        auto refresh = [&](ui64 overflow) {
+            sum.MutableHistogram(1)->SetBuckets(1, overflow);
+            owner.FromProto(sum, max);
+            UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(1), overflow);
+            UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 0u);
+        };
+        refresh(7);
+        const auto resets = probe.Resets;
+        refresh(7);
+        refresh(7 + 3);
+        refresh(3);
+        UNIT_ASSERT_VALUES_EQUAL(probe.Resets, resets);
+        sum.MutableHistogram(1)->SetBuckets(1, 0);
+        owner.FromProto(sum, max);
+        UNIT_ASSERT(rate->IsIdleLazy());
+    }
+
+    Y_UNIT_TEST(AnnexExportsIdleZeroAndFirstWrite) {
+        using namespace NMonitoring;
+        const TString annex = "DataShard/TxRead/AnnexWrittenBytes";
+        const THashSet<TString> selected{annex};
+        TProtobufTabletCounters<NDataShard::ESimpleCounters_descriptor, NDataShard::ECumulativeCounters_descriptor,
+            NDataShard::EPercentileCounters_descriptor, NDataShard::ETxTypes_descriptor> counters;
+        auto group = MakeIntrusive<TDynamicCounters>();
+        NPrivate::TAggregatedTabletCounters owner(group);
+        owner.Initialize(&counters, &selected);
+
+        auto checkPull = [&](ui64 expected) {
+            TString spack;
+            TStringOutput binary(spack);
+            group->Accept("", "", *CreateEncoder(&binary, EFormat::SPACK));
+            TStringInput input(spack);
+            TCollectingConsumer decoded;
+            DecodeSpackV1(&input, &decoded);
+            const auto rate = FindIf(decoded.Metrics.begin(), decoded.Metrics.end(), [&](const TMetricData& metric) {
+                const auto sensor = metric.Labels.Find("sensor");
+                return sensor && sensor->Value() == annex;
+            });
+            UNIT_ASSERT(rate != decoded.Metrics.end());
+            UNIT_ASSERT_EQUAL(rate->Kind, EMetricType::RATE);
+            UNIT_ASSERT_VALUES_EQUAL(rate->Values->Size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL((*rate->Values)[0].GetValue().AsUint64(), expected);
+
+            TString text;
+            TStringOutput prometheus(text);
+            group->Accept("", "", *CreateEncoder(&prometheus, EFormat::PROMETHEUS));
+            UNIT_ASSERT_STRING_CONTAINS(text, "\nDataShard_TxRead_AnnexWrittenBytes " + ToString(expected) + "\n");
+        };
+        auto report = [&](ui32 seconds, ui64 bytes) {
+            counters.TxCumulative(NDataShard::TXTYPE_READ, COUNTER_TT_ANNEX_WRITTEN_BYTES).Increment(bytes);
+            owner.Apply(1, &counters, TTabletTypes::DataShard, TInstant::Seconds(seconds));
+            counters.Cumulative().ResetCounters();
+        };
+        report(10, 0);
+        checkPull(0);
+        report(20, 4096);
+        checkPull(4096);
+        report(30, 0);
+        checkPull(4096);
     }
 }
 

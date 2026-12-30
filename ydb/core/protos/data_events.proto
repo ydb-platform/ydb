@@ -165,6 +165,11 @@ message TEvWrite {
 
     optional string DatabaseId = 15;
     optional string PoolId = 16;
+
+    // Identifies the logical commit across attempts. Zero disables commit retries.
+    optional uint64 CommitId = 17;
+    // A previous attempt for this CommitId may have committed.
+    optional bool MayHaveCommittedBefore = 18;
 }
 
 message TEvWriteResult {
@@ -184,6 +189,10 @@ message TEvWriteResult {
         STATUS_CONSTRAINT_VIOLATION = 12;
         STATUS_DISK_GROUP_OUT_OF_SPACE = 13;
         STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED = 14;
+        // The shard cannot establish the outcome of the logical commit.
+        STATUS_UNDETERMINED = 15;
+        // This origin aborted the attempt. KQP can consider a retry after collecting the outcomes.
+        STATUS_ABORTED_NOT_FATAL = 16;
     }
 
     // Status

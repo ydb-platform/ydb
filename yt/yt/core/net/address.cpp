@@ -1048,6 +1048,8 @@ public:
     {
         const auto config = Config_.Acquire();
         if (config->LocalHostNameOverride) {
+            YT_TLOG_INFO("Localhost name configured via config override")
+                .With("LocalHostName", config->LocalHostNameOverride);
             return;
         }
 
@@ -1083,8 +1085,6 @@ public:
 
         if (config->LocalHostNameOverride) {
             SetLocalHostName(*config->LocalHostNameOverride);
-            YT_TLOG_INFO("Localhost name configured via config override")
-                .With("LocalHostName", config->LocalHostNameOverride);
         }
 
         UpdateLoopbackAddress(config);

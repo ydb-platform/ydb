@@ -918,6 +918,15 @@ void KqpRm::ConcurrentTasks() {
 
 namespace {
 
+void CheckQueryMemoryStats(const TQueryQuotaManagerPtr& query, ui64 reserved, ui64 extra, ui64 channel, ui64 arrow) {
+    NYql::NDqProto::TDqQueryMemory stats;
+    query->FillMemoryStats(stats);
+    UNIT_ASSERT_VALUES_EQUAL(stats.GetTaskMemoryBytes(), reserved - extra - channel - arrow);
+    UNIT_ASSERT_VALUES_EQUAL(stats.GetExtraMemoryBytes(), extra);
+    UNIT_ASSERT_VALUES_EQUAL(stats.GetChannelMemoryBytes(), channel);
+    UNIT_ASSERT_VALUES_EQUAL(stats.GetArrowMemoryBytes(), arrow);
+}
+
 void CheckArrowQuota(const TQueryQuotaManagerPtr& query) {
     const ui64 initial = query->GetCurrentQuota();
     // Even a single step must be refused if it exceeds the query's remaining memory.
@@ -932,6 +941,7 @@ void CheckArrowQuota(const TQueryQuotaManagerPtr& query) {
         UNIT_ASSERT_VALUES_EQUAL(details.Total.ReservedMemory, reserved);
         UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryTotals().ReservedMemory, reserved);
         UNIT_ASSERT_VALUES_EQUAL(details.Total.ExtraMemory, 0);
+        CheckQueryMemoryStats(query, reserved, 0, 0, reserved);
     };
 
     check(0, 0);
@@ -964,6 +974,7 @@ void CheckArrowQuota(const TQueryQuotaManagerPtr& query) {
     arrow.reset();
     UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), initial);
     UNIT_ASSERT_VALUES_EQUAL(query->GetMemoryDetails().ArrowReservedMemory, 0);
+    CheckQueryMemoryStats(query, 0, 0, 0, 0);
 }
 
 void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAware = true) {
@@ -986,6 +997,7 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAwa
         UNIT_ASSERT_VALUES_EQUAL(totals.ExtraMemory, extra);
         UNIT_ASSERT_VALUES_EQUAL(details.Total.ReservedMemory, reserved);
         UNIT_ASSERT_VALUES_EQUAL(details.Total.ExtraMemory, extra);
+        CheckQueryMemoryStats(query, reserved, extra, channel, 0);
     };
 
     UNIT_ASSERT(query->AllocateTasks(2, 60));
@@ -1006,6 +1018,11 @@ void CheckQueryMemoryAccounting(const TQueryQuotaManagerPtr& query, bool taskAwa
     UNIT_ASSERT(first->AllocateQuota(10, true));
     UNIT_ASSERT(second->AllocateQuota(33, true));
     check(26, {{11, {20, 10}}, {22, {46, 33}}});
+    {
+        auto arrow = CreateArrowQuotaManager(query, 16);
+        UNIT_ASSERT(arrow->AllocateQuota(11, false));
+        CheckQueryMemoryStats(query, 20 + 46 + 26 + 16, 10 + 33, 26, 16);
+    }
 
     // The reservations differ by 26 bytes. The local prepaid leftovers are 10 and 13 bytes.
     UNIT_ASSERT_VALUES_EQUAL(first->GetMemoryAvailability(), query->GetMemoryAvailability() + 10);
@@ -1079,6 +1096,10 @@ void KqpRm::ConcurrentChannels() {
                     const auto details = query->GetMemoryDetails();
                     UNIT_ASSERT_GE(details.Tasks.size(), 1);
                     UNIT_ASSERT_LE(details.Total.ExtraMemory, 10);
+                    NYql::NDqProto::TDqQueryMemory stats;
+                    query->FillMemoryStats(stats);
+                    UNIT_ASSERT_LE(stats.GetTaskMemoryBytes(), 10);
+                    UNIT_ASSERT_LE(stats.GetExtraMemoryBytes(), 10 - stats.GetTaskMemoryBytes());
                     for (auto j = 0u; j < 20u; j++) {
                         if (!qm->AllocateQuota(j * 10u, /* isOptional = */ false)) {
                             failedAllocations++;

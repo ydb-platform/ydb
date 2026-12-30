@@ -4,8 +4,6 @@ namespace NKikimr {
 namespace NKqp {
 
 namespace {
-const THashSet<TString> AllowedAggFunction{"sum", "min", "max", "count", "avg", "variance_1_1", "some", "distinct"};
-
 bool IsValidConnectionToPushAggregation(const TConnection& connection) {
     return IsConnection<TUnionAllConnection>(connection) || IsConnection<TShuffleConnection>(connection) || IsConnection<TMapConnection>(connection);
 }
@@ -29,7 +27,7 @@ bool CanPushAggregateToStage(const TIntrusivePtr<TOpAggregate>& aggregate, const
 
 bool AggregationTraitsAreValidForPropagation(const TAggregationIUs& aggregationTraitsList) {
     for (const auto& [output, aggTraits] : aggregationTraitsList.Items()) {
-        if (!AllowedAggFunction.contains(aggTraits.AggFunction)) {
+        if (!IsSupportedRboAggregation(aggTraits.AggFunction)) {
             return false;
         }
     }
@@ -47,17 +45,6 @@ bool IsSuitableToPropagateAggregateThroughStage(const TIntrusivePtr<IOperator>& 
     return aggregate->GetAggregationPhase() != EOpPhase::Final && AggregationTraitsAreValidForPropagation(aggTraits);
 }
 
-std::pair<TString, TString> GetAggFunctions(const TString& aggFunc) {
-    if (aggFunc == "min" || aggFunc == "max" || aggFunc == "sum" || aggFunc == "avg" || aggFunc == "variance_1_1" || aggFunc == "some" ||
-        aggFunc == "distinct") {
-        return std::make_pair(aggFunc, aggFunc);
-    }
-    if (aggFunc == "count") {
-        return std::make_pair("count", "sum");
-    }
-    Y_ENSURE(false, "Aggregation function is not supported for splitting.");
-}
-
 TIntrusivePtr<TOpAggregate> EmitFinalAndIntermediateAggregates(const TIntrusivePtr<TOpAggregate>& aggregate, TInfoUnitRegistry& registry) {
     const auto pos = aggregate->Pos;
     const auto props = aggregate->Props;
@@ -73,7 +60,7 @@ TIntrusivePtr<TOpAggregate> EmitFinalAndIntermediateAggregates(const TIntrusiveP
     for (const auto output : aggregationTraitsList.Keys()) {
         const auto& originalTraits = *aggregationTraitsList.Find(output);
         const auto intermediateId = registry.AddGenerated("intermediate_agg");
-        const auto [interAggFunc, finalAggFunc] = GetAggFunctions(originalTraits.AggFunction);
+        const auto [interAggFunc, finalAggFunc] = SplitAggregationFunction(originalTraits.AggFunction);
         intermediateTraits.Add(intermediateId, TOpAggregationTraits{originalTraits.Input, interAggFunc});
         finalTraits.Add(output, TOpAggregationTraits{intermediateId, finalAggFunc});
 

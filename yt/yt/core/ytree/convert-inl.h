@@ -17,6 +17,7 @@
 #include <yt/yt/core/yson/producer.h>
 #include <yt/yt/core/yson/pull_parser.h>
 #include <yt/yt/core/yson/pull_parser_deserialize.h>
+#include <yt/yt/core/yson/writer.h>
 
 #include <library/cpp/yt/misc/cast.h>
 #include <library/cpp/yt/string/stream.h>
@@ -31,7 +32,16 @@ namespace NYT::NYson {
 template <class T>
 TYsonString ConvertToYsonString(const T& value)
 {
-    return ConvertToYsonString(value, EYsonFormat::Binary);
+    using NYTree::Serialize;
+
+    auto type = NYTree::GetYsonType(value);
+    TStdStringStream stream;
+    {
+        TBufferedBinaryYsonWriter writer(&stream, type, /*enableRaw*/ false);
+        Serialize(value, &writer);
+        writer.Flush();
+    }
+    return TYsonString(std::move(stream.Str()), type);
 }
 
 template <class T>

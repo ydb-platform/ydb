@@ -13,25 +13,6 @@ def pytest_generate_tests(metafunc):
     pytest_generate_tests_for_run(metafunc, template=['.sql', '.yql', '.sqlx'], data_path=DATA_PATH)
 
 
-def _get_cfg_path(suite, case, data_path):
-    cfg_path = os.path.join(data_path, suite, case)
-    if os.path.exists(cfg_path + '.cfg'):
-        return ""
-    else:
-        return "default.txt"
-
-
-def _get_langver(suite, case, data_path):
-    cfg_path = _get_cfg_path(suite, case, data_path)
-    config = get_config(suite, case, cfg_path, data_path=DATA_PATH)
-
-    langver = get_langver(config)
-    if langver is None:
-        langver = DEFAULT_LANG_VER
-
-    return langver
-
-
 def run_sql2yql(program_sql, out_dir, err_file_path, langver, gateway_args):
     def out_file(name):
         return os.path.join(out_dir, name)
@@ -84,7 +65,7 @@ def test(suite, case, cfg, tmpdir):
     files = []
 
     err_file_path = os.path.join(out_dir, 'err_file.out')
-    langver = _get_langver(suite, case, data_path=DATA_PATH)
+    langver = get_langver(config) or DEFAULT_LANG_VER
     gateway_args = get_sql2yql_gateway_args(config, suite, DATA_PATH, out_dir)
     res = run_sql2yql(program_sql, out_dir, err_file_path, langver, gateway_args)
 

@@ -83,6 +83,7 @@ public:
 
     void Load(INodePtr node, const TYsonStructLoadOptions& options);
     void Load(NYson::TYsonPullParserCursor* cursor, const TYsonStructLoadOptions& options);
+    void Load(NYson::TYsonStringBuf yson, const TYsonStructLoadOptions& options);
 
     void Load(
         INodePtr node,
@@ -92,6 +93,12 @@ public:
 
     void Load(
         NYson::TYsonPullParserCursor* cursor,
+        bool postprocess = true,
+        bool setDefaults = true,
+        const std::function<NYPath::TYPath()>& pathGetter = {});
+
+    void Load(
+        NYson::TYsonStringBuf yson,
         bool postprocess = true,
         bool setDefaults = true,
         const std::function<NYPath::TYPath()>& pathGetter = {});
@@ -104,6 +111,12 @@ public:
 
     void Load(
         NYson::TYsonPullParserCursor* cursor,
+        bool postprocess,
+        bool setDefaults,
+        const NYPath::TYPath& path);
+
+    void Load(
+        NYson::TYsonStringBuf yson,
         bool postprocess,
         bool setDefaults,
         const NYPath::TYPath& path);

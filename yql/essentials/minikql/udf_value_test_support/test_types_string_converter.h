@@ -1,9 +1,13 @@
 #pragma once
 
 #include <yql/essentials/minikql/udf_value_test_support/dynumber.h>
+#include <yql/essentials/minikql/udf_value_test_support/pg_int.h>
+#include <yql/essentials/minikql/udf_value_test_support/singular_null.h>
 #include <yql/essentials/minikql/udf_value_test_support/singular_void.h>
 #include <yql/essentials/minikql/udf_value_test_support/stream_view.h>
 #include <yql/essentials/minikql/udf_value_test_support/struct_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/struct_variant_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/tagged.h>
 #include <yql/essentials/minikql/udf_value_test_support/utf8.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
 
@@ -73,6 +77,37 @@ template <>
 struct TValueToStringConverter<NTest::TUtf8> {
     static TString Convert(const NTest::TUtf8& value) {
         return value.Value;
+    }
+};
+
+template <>
+struct TValueToStringConverter<NTest::TSingularNull> {
+    static TString Convert(NTest::TSingularNull) {
+        return "Null";
+    }
+};
+
+template <>
+struct TValueToStringConverter<NTest::TPgInt> {
+    static TString Convert(const NTest::TPgInt& value) {
+        const auto number = value.Value();
+        return number ? TValueToStringConverter<i32>::Convert(*number) : TString("NULL");
+    }
+};
+
+template <typename T, NTest::ETag Tag>
+struct TValueToStringConverter<NTest::TTagged<T, Tag>> {
+    static TString Convert(const NTest::TTagged<T, Tag>& value) {
+        return TStringBuilder() << value.Tag() << "(" << TValueToStringConverter<T>::Convert(value.Value()) << ")";
+    }
+};
+
+template <typename... TMembers>
+struct TValueToStringConverter<NTest::TStructVariant<TMembers...>> {
+    static TString Convert(const NTest::TStructVariant<TMembers...>& value) {
+        return value.VisitActive([&]<typename T>(const T& item) -> TString {
+            return TStringBuilder() << value.Name() << "(" << TValueToStringConverter<T>::Convert(item) << ")";
+        });
     }
 };
 

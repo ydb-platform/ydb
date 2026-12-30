@@ -1698,12 +1698,12 @@ message TImmediateControlsConfig {
             MaxValue: 1000000,
             DefaultValue: 2000 }];
         optional uint64 FastSplitSizeThreshold = 9 [(ControlOptions) = {
-            Description: "FastSplitSize Threshold",
+            Description: "Deprecated: ignored, kept for backward compatibility",
             MinValue: 100000,
             MaxValue: 411000000000,
             DefaultValue: 4000000 }];
         optional uint64 FastSplitRowCountThreshold = 10 [(ControlOptions) = {
-            Description: "Disable publications of dropping",
+            Description: "Deprecated: ignored, kept for backward compatibility",
             MinValue: 1000,
             MaxValue: 111000000000,
             DefaultValue: 100000 }];
@@ -1718,7 +1718,7 @@ message TImmediateControlsConfig {
             MaxValue: 1,
             DefaultValue: 1 }];
         optional uint64 SplitByLoadMaxShardsDefault = 13 [(ControlOptions) = {
-            Description: "Max shards that cant be split by load",
+            Description: "Deprecated: not used for split-by-load anymore, MaxPartitionsCount is the single split ceiling",
             MinValue: 0,
             MaxValue: 10000,
             DefaultValue: 50 }];
@@ -1772,6 +1772,11 @@ message TImmediateControlsConfig {
             MinValue: 1,
             MaxValue: 100000,
             DefaultValue: 500 }];
+        optional uint64 MaxPartitionsCountDefault = 24 [(ControlOptions) = {
+            Description: "Default max partitions count for tables without an explicit MaxPartitionsCount",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 32768 }];
     }
 
     message TTCMallocControls {

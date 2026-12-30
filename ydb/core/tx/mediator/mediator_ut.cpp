@@ -523,7 +523,7 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
             return Sync(queue, TCoordinatorIndex(0), genCookie);
         }
 
-        void SendStep(const TActorId& queue, TCoordinatorIndex coordinatorIndex, ui32 gen, ui64 step, THashMap<ui64, std::vector<ui64>> txs = {}) {
+        void SendStep(const TActorId& queue, TCoordinatorIndex coordinatorIndex, ui32 gen, ui64 step, THashMap<ui64, std::vector<ui64>> txs = {}, ui64 pacedTxId = 0) {
             auto& runtime = GetRuntime();
 
             TActorId client = QueuePipeClient(queue);
@@ -534,6 +534,9 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
             for (auto& pr : txs) {
                 auto* protoTx = msg->Record.AddTransactions();
                 protoTx->SetTxId(pr.first);
+                if (pr.first == pacedTxId) {
+                    protoTx->SetPacedCopy(true);
+                }
                 for (ui64 tabletId : pr.second) {
                     protoTx->AddAffectedSet(tabletId);
                     ++totalAffected;
@@ -1175,6 +1178,129 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
         UNIT_ASSERT_VALUES_EQUAL(WatcherState->Updates, MakeUpdates(
             TGranularUpdate(1010, {}, {tablet1}),
             TWatchUpdate(1010)));
+    }
+
+    Y_UNIT_TEST_F(PacedCopyBatchesShareOneStep, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        std::vector<ui64> tablets;
+        for (size_t i = 0; i < 65; ++i) {
+            tablets.push_back(AddTargetTablet());
+        }
+
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        TBlockEvents<TEvents::TEvWakeup> ticks(runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == bucket; });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime);
+
+        SendStep(queue, TCoordinatorIndex(0), 1, 1010, {{1, tablets}}, /* pacedTxId */ 1);
+        runtime.WaitFor("first batch ready", [&]{ return !ticks.empty(); });
+        UNIT_ASSERT(plans.empty());
+        ticks.Unblock(1);
+        runtime.WaitFor("second batch ready", [&]{ return !ticks.empty() && plans.size() >= 64; });
+        UNIT_ASSERT_VALUES_EQUAL(plans.size(), 64u);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+
+        // Acks from the first group must not be required to release the next.
+        ticks.Unblock(1);
+        runtime.WaitFor("all plans", [&]{ return plans.size() >= tablets.size(); });
+        THashSet<ui64> seen;
+        for (const auto& plan : plans) {
+            const auto& record = plan->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStep(), 1010u);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTransactions(0).GetTxId(), 1u);
+            UNIT_ASSERT(seen.insert(record.GetTabletID()).second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(seen.size(), tablets.size());
+        plans.Unblock();
+        runtime.WaitFor("all accepted", [&]{ return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PacedCopyRetriesFailedPrewarmAtDispatch, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        const auto queue = runtime.AllocateEdgeActor();
+        const auto bucket = StartCopyBucket(queue);
+        const ui64 tablet = AddTargetTablet(true);
+        TBlockEvents<TEvTabletPipe::TEvConnectResult> handshake(runtime,
+            [&](const auto& ev){ return ev->Get()->Record.GetTabletId() == tablet; });
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket && ev->Get()->TabletId == tablet; });
+        TBlockEvents<TEvents::TEvWakeup> ticks(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+
+        SendPrewarm(queue, {tablet});
+        runtime.WaitFor("speculative pipe", [&]{ return !handshake.empty(); });
+        const auto client = handshake.front()->GetRecipientRewrite();
+        SendStep(queue, TCoordinatorIndex(0), 1, 1010, {{1, {tablet}}}, /* pacedTxId */ 1);
+        runtime.WaitFor("registered copy", [&]{ return WatcherState->LatestStep == 1010; });
+
+        // Fail the speculative attempt while the plan is waiting for its turn.
+        runtime.Send(client, Sender, new TEvents::TEvPoison);
+        runtime.WaitFor("failed preconnect", [&]{ return !connections.empty(); });
+        UNIT_ASSERT(connections.front()->Get()->Status != NKikimrProto::OK);
+        connections.Unblock();
+        handshake.Stop().Unblock();
+        runtime.WaitFor("dispatch tick", [&]{ return !ticks.empty(); });
+        runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        UNIT_ASSERT(connections.empty());
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+
+        ticks.Stop().Unblock();
+        runtime.WaitFor("ordinary pipe", [&]{ return !connections.empty(); });
+        UNIT_ASSERT(connections.front()->Get()->ClientId != client);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->Status, NKikimrProto::OK);
+        connections.Stop().Unblock();
+        runtime.WaitFor("copy accepted", [&]{ return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PacedCopyReplayAndLaterSteps, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        ui64 copy = AddTargetTablet();
+        ui64 other = AddTargetTablet();
+        AddWatchTablet(copy);
+        AddWatchTablet(other);
+        WaitNoPending();
+
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        TBlockEvents<TEvents::TEvWakeup> ticks(runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == bucket; });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime);
+
+        SendStep(queue, TCoordinatorIndex(0), 1, 1010, {{1, {copy}}}, /* pacedTxId */ 1);
+        runtime.WaitFor("scheduled copy", [&]{ return !ticks.empty(); });
+        UNIT_ASSERT(plans.empty());
+
+        // The coordinator restarted and restored the plan without the hint.
+        auto restored = runtime.AllocateEdgeActor();
+        Sync(restored, 2);
+        SendStep(restored, 2, 1010, {{1, {copy}}});
+        SendStep(restored, 2, 1020, {{2, {copy, other}}});
+        runtime.WaitFor("unrelated tablet", [&]{ return !plans.empty() && WatcherState->LatestStep == 1020; });
+        UNIT_ASSERT_VALUES_EQUAL(plans.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTabletID(), other);
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetStep(), 1020u);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->Frozen.at(copy), 1009u);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+
+        ticks.Unblock(1);
+        runtime.WaitFor("ordered delivery", [&]{ return plans.size() >= 3; });
+        UNIT_ASSERT_VALUES_EQUAL(plans[1]->Get()->Record.GetTabletID(), copy);
+        UNIT_ASSERT_VALUES_EQUAL(plans[1]->Get()->Record.GetStep(), 1010u);
+        UNIT_ASSERT_VALUES_EQUAL(plans[2]->Get()->Record.GetTabletID(), copy);
+        UNIT_ASSERT_VALUES_EQUAL(plans[2]->Get()->Record.GetStep(), 1020u);
+        plans.Unblock();
+        runtime.WaitFor("all accepted", [&]{ return WatcherState->SafeStep == 1020 && WatcherState->Frozen.empty(); });
+        // The original copy must be acknowledged to the replacement coordinator.
+        THashSet<ui64> acked;
+        for (size_t i = 0; i < 3; ++i) {
+            auto ack = runtime.GrabEdgeEventRethrow<TEvTxProcessing::TEvPlanStepAck>(restored);
+            for (ui64 txId : ack->Get()->Record.GetTxId()) {
+                acked.insert(txId);
+            }
+        }
+        UNIT_ASSERT(acked.contains(1));
+        UNIT_ASSERT(acked.contains(2));
     }
 
     Y_UNIT_TEST_F(PlanStepAckToReconnectedMediator, TMediatorTestWithWatcher) {

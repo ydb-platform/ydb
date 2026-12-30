@@ -13,6 +13,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
@@ -1644,7 +1645,14 @@ void TOperation::DoPropose(TSchemeShard* ss, TSideEffects& sideEffects, const TA
     TTabletId coordinatorId = InvalidTabletId; //common for all parts
     TStepId effectiveMinStep = TStepId(0);
 
-    for (auto [_, pathId, minStep]: Proposes) {
+    bool paceCopy = !Proposes.empty() && AppData(ctx)->SchemeShardConfig.GetEnablePacedCopyPlan();
+    for (auto [partId, pathId, minStep]: Proposes) {
+        // The delivery hint applies to the whole plan. Leave mixed operations
+        // alone and derive eligibility from restored path and transaction state.
+        if (paceCopy) {
+            const auto* tx = ss->FindTx(TOperationId(TxId, partId));
+            paceCopy = tx && tx->TxType == TTxState::TxCopyTable && ss->IsBackupTable(tx->TargetPathId);
+        }
         {
             TTabletId curCoordinatorId = ss->SelectCoordinator(TxId, pathId);
             if (coordinatorId == InvalidTabletId) {
@@ -1671,6 +1679,9 @@ void TOperation::DoPropose(TSchemeShard* ss, TSideEffects& sideEffects, const TA
         THolder<TEvTxProxy::TEvProposeTransaction> message(
             new TEvTxProxy::TEvProposeTransaction(ui64(coordinatorId), ui64(TxId), execLevel, ui64(effectiveMinStep), ui64(maxStep)));
         auto* proposal = message->Record.MutableTransaction();
+        if (paceCopy) {
+            proposal->SetFlags(proposal->GetFlags() | TEvTxProxy::TEvProposeTransaction::FlagPacedCopy);
+        }
         auto* reqAffectedSet = proposal->MutableAffectedSet();
         reqAffectedSet->Reserve(shards.size());
         for (auto affectedTablet : shards) {

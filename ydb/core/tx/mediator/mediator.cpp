@@ -22,10 +22,8 @@ namespace NTxMediator {
         for (std::size_t i = 0; i != txsize; ++i) {
             const NKikimrTx::TCoordinatorTransaction &c = record.GetTransactions(i);
 
-            Transactions.emplace_back(
-                    c.HasModerator() ? c.GetModerator() : 0,
-                    c.GetTxId()
-                );
+            auto& tx = Transactions.emplace_back(c.GetModerator(), c.GetTxId());
+            tx.PacedCopy = c.GetPacedCopy();
 
             for (ui32 tabi = 0, tabe = c.GetAffectedSet().size(); tabi != tabe; ++tabi)
                 TabletsToTransaction.emplace_back(c.GetAffectedSet(tabi), i);

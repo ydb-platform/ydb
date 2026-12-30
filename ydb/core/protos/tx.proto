@@ -14,6 +14,9 @@ message TProxyTransaction {
         // and may be discarded at any time during execution, which will
         // cause transaction to abort.
         FLAG_VOLATILE = 1;
+
+        // Advisory. The plan still uses a single durable step for all participants.
+        FLAG_PACED_COPY = 2;
     }
 
     enum EAffectedFlags {
@@ -164,6 +167,9 @@ message TCoordinatorTransaction {
     optional bytes Body = 3;
 
     optional uint64 Moderator = 5; // tablet id of moderator (if any)
+
+    // May be omitted by older coordinators or on replay.
+    optional bool PacedCopy = 6;
 }
 
 message TEvSubDomainConfigurationAck {

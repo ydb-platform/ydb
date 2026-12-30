@@ -29,6 +29,7 @@ namespace NTxMediator {
         ui64 Moderator;
         TTxId TxId;
         TActorId AckTo;
+        bool PacedCopy = false;
 
         TTx(ui64 moderator, TTxId txid)
             : Moderator(moderator)

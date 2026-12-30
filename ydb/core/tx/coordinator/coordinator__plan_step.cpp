@@ -199,7 +199,8 @@ struct TTxCoordinator::TTxPlanStep : public TTransactionBase<TTxCoordinator> {
                                 {"mediatorId", mediatorId},
                                 {"tabletId", tabletId});
                         }
-                        m.Transactions.emplace_back(txId, affected.data(), affected.size());
+                        auto& tx = m.Transactions.emplace_back(txId, affected.data(), affected.size());
+                        tx.PacedCopy = !volatileTx && (proposal.Flags & TEvTxProxy::TEvProposeTransaction::FlagPacedCopy);
                     }
                 }
 

@@ -7,6 +7,8 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/tx_processing.h>
+#include <ydb/core/tx/mediator/mediator_impl.h>
 #include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/protos/schemeshard_config.pb.h>
 
@@ -710,6 +712,200 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         copy("Disabled", true, false);
         runtime.GetAppData().SchemeShardConfig.SetEnableBackupPipePrewarm(true);
         copy("Regular", false, false);
+        copy("Backup", true, true);
+    }
+
+    Y_UNIT_TEST(PacedBackupCopyKeepsSnapshotBeforeDistributedWrite) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        // The root domain in TTestEnv uses a fake coordinator without a
+        // mediator. A tenant gives us the real plan and timecast machinery.
+        TestCreateSubDomain(runtime, 100, "/MyRoot", R"(Name: "Tenant")");
+        TestAlterSubDomain(runtime, 101, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 1
+        )");
+        env.TestWaitNotification(runtime, 101);
+        const auto tenant = DescribePath(runtime, "/MyRoot/Tenant");
+        const auto& params = tenant.GetPathDescription().GetDomainDescription().GetProcessingParams();
+        UNIT_ASSERT_VALUES_EQUAL(params.CoordinatorsSize(), 1);
+        const auto coordinator = params.GetCoordinators(0);
+
+        TActorId bucket;
+        ui64 registered = 0;
+        auto observeBucket = runtime.AddObserver<TEvTxMediator::TEvStepPlanComplete>([&](const auto& ev) {
+            bucket = ev->GetRecipientRewrite();
+            registered = ev->Get()->Step;
+        });
+        TestCreateTable(runtime, 102, "/MyRoot/Tenant", R"(
+            Name: "Source"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 2
+        )");
+        env.TestWaitNotification(runtime, 102);
+        UNIT_ASSERT(bucket);
+        runtime.EnableScheduleForActor(bucket);
+        const TString source = "/MyRoot/Tenant/Source";
+        WriteRow(runtime, 201, source, 0, 1, "before-a");
+        WriteRow(runtime, 202, source, 1, 3000000000u, "before-b");
+
+        // Check the visible rows through DataShard's MVCC read path. Private
+        // backup tables only support batch scans with the backup read hint.
+        auto checkRows = [&](const TString& path, bool backup, TStringBuf first, TStringBuf second) {
+            const auto description = DescribePath(runtime, path, true, true);
+            TestDescribeResult(description, {NLs::IsBackupTable(backup)});
+            const auto& table = description.GetPathDescription();
+            UNIT_ASSERT_VALUES_EQUAL(table.TablePartitionsSize(), 2);
+            for (int i = 0; i < 2; ++i) {
+                const auto sender = runtime.AllocateEdgeActor();
+                auto request = std::make_unique<TEvDataShard::TEvRead>();
+                auto& record = request->Record;
+                record.SetReadId(1);
+                record.SetResultFormat(NKikimrDataEvents::FORMAT_CELLVEC);
+                record.MutableTableId()->SetOwnerId(table.GetSelf().GetSchemeshardId());
+                record.MutableTableId()->SetTableId(table.GetSelf().GetPathId());
+                record.AddColumns(1);
+                record.AddColumns(2);
+                if (backup) {
+                    record.SetHints(NKikimrTxDataShard::TEvRead::HINT_BATCH |
+                        NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY);
+                }
+                const auto unbounded = TSerializedCellVec::Serialize({});
+                request->Ranges.emplace_back(unbounded, unbounded, true, true);
+                ForwardToTablet(runtime, table.GetTablePartitions(i).GetDatashardId(), sender, request.release());
+
+                auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(sender);
+                const auto& result = *response->Get();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS,
+                    path << " partition " << i << " " << result.Record.ShortDebugString());
+                UNIT_ASSERT(result.Record.GetFinished());
+                UNIT_ASSERT_VALUES_EQUAL(result.GetRowsCount(), 1u);
+                const auto cells = result.GetCells(0);
+                UNIT_ASSERT_VALUES_EQUAL(cells.size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(cells[0].AsValue<ui32>(), i == 0 ? 1u : 3000000000u);
+                UNIT_ASSERT_VALUES_EQUAL(cells[1].AsBuf(), i == 0 ? first : second);
+            }
+        };
+        checkRows(source, false, "before-a", "before-b");
+
+        constexpr ui64 copyId = 103;
+        constexpr ui64 writeId = 203;
+        ui64 copyStep = 0, writeStep = 0;
+        auto observeCoordinator = runtime.AddObserver<TEvTxCoordinator::TEvCoordinatorStep>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            for (const auto& tx : record.GetTransactions()) {
+                if (tx.GetTxId() == copyId) {
+                    UNIT_ASSERT(tx.GetPacedCopy());
+                    copyStep = record.GetStep();
+                } else if (tx.GetTxId() == writeId) {
+                    writeStep = record.GetStep();
+                }
+            }
+        });
+        TBlockEvents<TEvents::TEvWakeup> ticks(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> delivery(runtime, [](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                if (tx.GetTxId() == copyId || tx.GetTxId() == writeId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        runtime.GetAppData().SchemeShardConfig.SetEnablePacedCopyPlan(true);
+        TestCreateTable(runtime, copyId, "/MyRoot/Tenant", R"(
+            Name: "Copy"
+            CopyFromTable: "/MyRoot/Tenant/Source"
+            IsBackup: true
+        )");
+        runtime.WaitFor("deferred copy", [&]{ return copyStep && !ticks.empty(); });
+        UNIT_ASSERT(delivery.empty());
+
+        // Plan one later transaction on both source shards while the earlier
+        // copy is registered in the bucket but has not reached either shard.
+        TFakeDataReq write(runtime, writeId, source, R"(
+            (
+                (let a '( '('key (Uint32 '1)) ))
+                (let b '( '('key (Uint32 '3000000000)) ))
+                (let upd '( '('value (Utf8 'after)) ))
+                (return (AsList
+                    (UpdateRow '/MyRoot/Tenant/Source a upd)
+                    (UpdateRow '/MyRoot/Tenant/Source b upd)
+                ))
+            )
+        )");
+        bool activeZone = false;
+        UNIT_ASSERT(write.Propose(false, activeZone) == NMiniKQL::IEngineFlat::EStatus::Unknown);
+        write.Plan(coordinator);
+        runtime.WaitFor("later write registered", [&]{ return writeStep && registered >= writeStep; });
+        UNIT_ASSERT(writeStep > copyStep);
+        UNIT_ASSERT(delivery.empty());
+        delivery.Stop();
+        ticks.Stop().Unblock();
+
+        TSet<ui64> committed;
+        for (size_t i = 0; i < 2; ++i) {
+            TAutoPtr<IEventHandle> handle;
+            auto* result = runtime.GrabEdgeEventIf<TEvDataShard::TEvProposeTransactionResult>(handle,
+                [](const auto& msg){ return msg.GetTxId() == writeId; });
+            UNIT_ASSERT(result && result->IsComplete());
+            UNIT_ASSERT(committed.insert(result->GetOrigin()).second);
+        }
+        env.TestWaitNotification(runtime, copyId);
+        checkRows(source, false, "after", "after");
+        checkRows("/MyRoot/Tenant/Copy", true, "before-a", "before-b");
+    }
+
+    Y_UNIT_TEST(PacedCopyPlanRequiresOptInAndBackupTargets) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        for (const char* name : {"A", "B"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        auto copy = [&](const char* suffix, bool backupB, bool expectPacing) {
+            bool observed = false;
+            auto observer = runtime.AddObserver<TEvTxProxy::TEvProposeTransaction>([&](const auto& ev) {
+                const auto& proposal = ev->Get()->Record.GetTransaction();
+                if (proposal.GetTxId() == txId) {
+                    observed = true;
+                    // Both source-destination pairs and SchemeShard still
+                    // participate in the same durable transaction.
+                    UNIT_ASSERT_VALUES_EQUAL(proposal.AffectedSetSize(), 5);
+                    UNIT_ASSERT_VALUES_EQUAL(proposal.GetFlags(), expectPacing
+                        ? TEvTxProxy::TEvProposeTransaction::FlagPacedCopy : 0u);
+                }
+            });
+            TestConsistentCopyTables(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                CopyTableDescriptions {
+                    SrcPath: "/MyRoot/A"
+                    DstPath: "/MyRoot/A%s"
+                    IsBackup: true
+                }
+                CopyTableDescriptions {
+                    SrcPath: "/MyRoot/B"
+                    DstPath: "/MyRoot/B%s"
+                    IsBackup: %s
+                }
+            )", suffix, suffix, backupB ? "true" : "false"));
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT(observed);
+        };
+
+        copy("Default", true, false);
+        runtime.GetAppData().SchemeShardConfig.SetEnablePacedCopyPlan(true);
+        copy("Mixed", false, false);
         copy("Backup", true, true);
     }
 

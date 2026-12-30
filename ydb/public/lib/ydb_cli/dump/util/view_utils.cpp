@@ -169,9 +169,9 @@ TString BuildCreateViewQuery(
         return {};
     }
 
-    TReferenceRewriterBase rewriter(
-        parsed, database, backupRoot, /* restoreDatabase */ {}, /* restoreRoot */ {}, TStringBuilder() << "view " << dbPath.Quote(), subIssues);
-    if (!rewriter.Visit(ast)) {
+    const auto result = RewriteQueryReferences(parsed, ast, database, backupRoot, /* restoreDatabase */ {}, /* restoreRoot */ {},
+        TStringBuilder() << "view " << dbPath.Quote(), subIssues);
+    if (!result) {
         issues.AddIssues(subIssues);
         return {};
     }
@@ -179,7 +179,7 @@ TString BuildCreateViewQuery(
     ReportViewIssues(viewQuery, dbPath, subIssues, issues);
 
     auto& select = parsed.Tokens.at(statement->GetStartTokenIndex()).Content;
-    select = TStringBuilder() << "CREATE VIEW IF NOT EXISTS " << (rewriter.UsesExternalCluster() ? "db." : "") << viewDefinition << select;
+    select = TStringBuilder() << "CREATE VIEW IF NOT EXISTS " << (result->UsesExternalCluster ? "db." : "") << viewDefinition << select;
 
     for (ui32 i = 0; i < ast.GetStartTokenIndex(); ++i) {
         auto& token = parsed.Tokens.at(i);
@@ -236,9 +236,9 @@ bool RewriteCreateViewQueryWithDatabase(
 
     const auto database = GetDatabase(query);
     const auto backupRoot = GetBackupRoot(query);
-    TReferenceRewriterBase rewriter(
-        parsed, database, backupRoot, restoreDatabase, restoreRoot, TStringBuilder() << "view " << dbPath.Quote(), issues);
-    if (!rewriter.Visit(ast)) {
+    const auto result = RewriteQueryReferences(
+        parsed, ast, database, backupRoot, restoreDatabase, restoreRoot, TStringBuilder() << "view " << dbPath.Quote(), issues);
+    if (!result) {
         return false;
     }
 
@@ -248,14 +248,13 @@ bool RewriteCreateViewQueryWithDatabase(
         parsed.Tokens.at(i).Content.clear();
     }
 
-    parsed.Tokens.at(range.End).Content = TStringBuilder()
-                                          << (rewriter.UsesExternalCluster() ? "db." : "") << NKikimr::QuoteYqlIdentifier(dbPath);
+    parsed.Tokens.at(range.End).Content = TStringBuilder() << (result->UsesExternalCluster ? "db." : "") << NKikimr::QuoteYqlIdentifier(dbPath);
 
     TStringBuilder sql;
     sql << parsed.LexerDirective();
 
-    if (auto pragma = rewriter.ImplicitPrefixPragma()) {
-        sql << pragma << '\n';
+    if (result->ImplicitPrefixPragma) {
+        sql << result->ImplicitPrefixPragma << '\n';
     }
 
     sql << QueryText(parsed.Tokens, GetTokenIndexRange(ast));

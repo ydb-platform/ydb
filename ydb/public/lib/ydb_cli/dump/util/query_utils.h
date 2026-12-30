@@ -2,12 +2,9 @@
 
 #include <yql/essentials/parser/lexer_common/lexer.h>
 
-#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
-#include <deque>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,17 +21,8 @@ namespace NSQLTranslation {
 struct TTranslationSettings;
 }
 
-namespace NSQLTranslationV1 {
-struct TTokenIndexRange;
-}
-
 namespace NSQLv1Generated {
-class TRule_bind_parameter;
-class TRule_cluster_expr;
-class TRule_expr;
-class TRule_named_nodes_stmt;
 class TRule_object_ref;
-class TRule_pragma_stmt;
 class TRule_sql_query;
 class TRule_sql_stmt_core;
 }
@@ -57,81 +45,15 @@ struct TQueryTokens {
     TStringBuf LexerDirective() const;
 };
 
-class TReferenceRewriterBase {
-public:
-    // An empty restore root checks references for backup without changing the SQL.
-    TReferenceRewriterBase(TQueryTokens& query, const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TString objectDescription, NYql::TIssues& issues);
-    virtual ~TReferenceRewriterBase();
-
-    bool Visit(const google::protobuf::Message& root);
-    TString ImplicitPrefixPragma() const;
-    bool UsesExternalCluster() const;
-
-protected:
-    virtual bool VisitSpecific(const google::protobuf::Message& message);
-    void VisitTable(const NSQLv1Generated::TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken,
-        const NSQLTranslationV1::TTokenIndexRange& range);
-
-private:
-    class TPathRewriter;
-
-    struct TPathPrefix {
-        TString Backup;
-        TString Restore;
-    };
-
-    struct TCteBinding {
-        TString Name;
-        const TCteBinding* Outer = nullptr;
-    };
-
-    struct TTableReference {
-        ui32 TokenIndex = 0;
-        TString Path;
-        const TCteBinding* VisibleCte = nullptr;
-        TString RelocatedPath;
-    };
-
-    void BindCte(TString name);
-    static bool IsVisibleCte(const TCteBinding* binding, const TString& name);
-    TString BindingName(const NSQLv1Generated::TRule_bind_parameter& binding);
-    bool IsSourceExpression(const NSQLv1Generated::TRule_expr& expr);
-    void VisitAssignment(const NSQLv1Generated::TRule_named_nodes_stmt& stmt);
-    void VisitScopedReferences(const google::protobuf::Message& root, const google::protobuf::Message* parameters = nullptr);
-    void VisitReferences(const google::protobuf::Message& root);
-    void RewriteTables();
-    TString PragmaStringValue(TStringBuf token);
-    TString QuotePrefix(TStringBuf path) const;
-    TString IdentifierValue(TStringBuf token);
-    const TPathPrefix& LocalPrefix() const;
-    void UseImplicitPrefix();
-    void Warn(const NSQLTranslationV1::TTokenIndexRange& range);
-    bool RewriteCluster(const NSQLv1Generated::TRule_cluster_expr& cluster, bool allowBinding);
-    void RewritePragma(const NSQLv1Generated::TRule_pragma_stmt& stmt);
-
-    TPathPrefix GlobalPrefix;
-    TPathPrefix ProviderPrefix;
-    TPathPrefix ClusterPrefix;
-    std::optional<ui32> GlobalPrefixReset;
-    std::optional<ui32> ClusterPrefixToken;
-    bool ExternalCluster = false;
-    THashSet<TString> NamedSources;
-    std::deque<TCteBinding> CteBindings;
-    const TCteBinding* VisibleCte = nullptr;
-    TVector<TTableReference> Tables;
-    std::unique_ptr<TPathRewriter> Paths;
-    NSQLTranslation::TParsedTokenList& Tokens;
-    bool AnsiLexer;
-    TString BackupDatabase;
-    TStringBuf RestoreRoot;
-    TString RestoreDatabase;
-    TString ObjectDescription;
-    NYql::TIssues& Issues;
-    bool Failed = false;
-    bool NeedsImplicitPrefix = false;
-    bool HasComputedPath = false;
-    TString LiteralTablePrefix;
+struct TReferenceRewriteResult {
+    TString ImplicitPrefixPragma;
+    bool UsesExternalCluster = false;
 };
+
+// An empty restore root checks references for backup without changing the SQL.
+std::optional<TReferenceRewriteResult> RewriteQueryReferences(TQueryTokens& query, const google::protobuf::Message& root,
+    const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf objectDescription,
+    NYql::TIssues& issues);
 
 TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot);
 using TCreateTargetSelector = const NSQLv1Generated::TRule_object_ref* (*)(const NSQLv1Generated::TRule_sql_stmt_core&);

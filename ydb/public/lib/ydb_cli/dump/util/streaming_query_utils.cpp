@@ -85,32 +85,6 @@ private:
     }
 };
 
-class TStreamingQueryReferenceRewriter final: public TReferenceRewriterBase {
-public:
-    using TReferenceRewriterBase::TReferenceRewriterBase;
-
-private:
-    bool VisitSpecific(const google::protobuf::Message& message) override {
-        const auto* write = dynamic_cast<const TRule_simple_table_ref_core*>(&message);
-        if (!write) {
-            return true;
-        }
-
-        if (write->HasAlt_simple_table_ref_core1()) {
-            const auto& ref = write->GetAlt_simple_table_ref_core1().GetRule_object_ref1();
-            const auto& key = ref.GetRule_id_or_at2();
-            VisitTable(ref.HasBlock1() ? &ref.GetBlock1().GetRule_cluster_expr1() : nullptr, key.HasBlock1(),
-                key.GetRule_an_id_or_type2().GetStartTokenIndex(), GetTokenIndexRange(*write));
-        } else {
-            const auto& ref = write->GetAlt_simple_table_ref_core2();
-            VisitTable(
-                ref.HasBlock1() ? &ref.GetBlock1().GetRule_cluster_expr1() : nullptr, ref.HasBlock2(), std::nullopt, GetTokenIndexRange(*write));
-        }
-
-        return false;
-    }
-};
-
 }   // namespace
 
 TString BuildCreateStreamingQuery(
@@ -132,9 +106,8 @@ TString BuildCreateStreamingQuery(
         }
     }
 
-    TStreamingQueryReferenceRewriter rewriter(parsed.Query, database, backupRoot, /* restoreDatabase */ {}, /* restoreRoot */ {},
-        TStringBuilder() << "streaming query " << queryName.Quote(), subIssues);
-    if (!rewriter.Visit(*body)) {
+    if (!RewriteQueryReferences(parsed.Query, *body, database, backupRoot, /* restoreDatabase */ {}, /* restoreRoot */ {},
+            TStringBuilder() << "streaming query " << queryName.Quote(), subIssues)) {
         issues.AddIssues(subIssues);
         return {};
     }
@@ -187,15 +160,15 @@ bool RewriteCreateStreamingQuery(TString& createDdlQuery, const TString& restore
         options.push_back(setting.Sql);
     }
 
-    TStreamingQueryReferenceRewriter rewriter(parsed.Query, database, backupRoot, restoreDatabase, restoreRoot,
+    const auto result = RewriteQueryReferences(parsed.Query, *body, database, backupRoot, restoreDatabase, restoreRoot,
         TStringBuilder() << "streaming query " << destinationQueryPath.Quote(), issues);
-    if (!rewriter.Visit(*body)) {
+    if (!result) {
         return false;
     }
 
     TStringBuilder sql;
     sql << parsed.Query.LexerDirective();
-    parsed.WriteCreateStatement(sql, destinationQueryPath, options, *body, rewriter.ImplicitPrefixPragma());
+    parsed.WriteCreateStatement(sql, destinationQueryPath, options, *body, result->ImplicitPrefixPragma);
     createDdlQuery = std::move(sql);
     return true;
 }

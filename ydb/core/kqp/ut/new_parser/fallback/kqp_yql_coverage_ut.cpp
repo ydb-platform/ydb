@@ -1,3 +1,5 @@
+#include "kqp_frontend_observer.h"
+
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -8,6 +10,7 @@
 namespace NKikimr::NKqp {
 namespace {
 
+using namespace NFrontendTests;
 using namespace NYdb;
 using namespace NYqlTests;
 
@@ -43,9 +46,9 @@ struct TCoverageFixture {
         return settings;
     }
 
-    explicit TCoverageFixture(bool native, bool optimizerFallback = false)
-        : Kikimr(Settings(native, optimizerFallback))
-        , Session(Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
+    explicit TCoverageFixture(bool native, bool optimizerFallback = false, bool observeFrontend = false)
+        : Kikimr(Settings(native, optimizerFallback).SetUseRealThreads(!observeFrontend))
+        , Session(observeFrontend ? CreateQuerySession(Kikimr) : Kikimr.GetQueryClient().GetSession().GetValueSync().GetSession())
         , Native(native)
     {}
 
@@ -85,6 +88,59 @@ struct TCoverageFixture {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
+    Y_UNIT_TEST_TWIN(MinMaxBy, ColumnStore) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE t (id Int64 NOT NULL, g Int64 NOT NULL, score Int64, v String, PRIMARY KEY(id))")
+            + (ColumnStore ? " WITH (STORE = COLUMN);" : ";"));
+        f.Check("SELECT MIN_BY(id, g), MAX_BY(v, score), COUNT(*) FROM t;", "[[#;#;0u]]");
+        f.Check("SELECT g, MIN_BY(id, score) FROM t GROUP BY g;", "[]");
+        // Column-table writes use the legacy frontend. Every SELECT below must run natively.
+        f.Run("UPSERT INTO t (id, g, score, v) VALUES "
+            "(1, 1, NULL, 'ignored'), (2, 1, 30, NULL), (3, 1, 10, 'low'), "
+            "(4, 2, NULL, 'four'), (5, 2, NULL, 'five'), (6, 3, 20, 'six');");
+
+        // A missing payload can win. Rows without a score still contribute to COUNT.
+        f.Check("SELECT MinBy(v, score), MAX_BY(v, score), MIN_BY(id, score), MaxBy(id, score), COUNT(*) FROM t;",
+            R"([[["low"];#;[3];[2];6u]])");
+        f.Check("SELECT MAX_BY(id, NULL), MIN_BY(NULL, id) FROM t;", "[[#;#]]");
+        // A list nested in the candidate requires the row combiner even with block aggregation enabled.
+        f.Check("SELECT MIN_BY(AsList(id), id) FROM t;", "[[[[1]]]]");
+        f.Check("SELECT g, MAX_BY(AsList(id), score) FROM t GROUP BY g ORDER BY g;",
+            "[[1;[[2]]];[2;#];[3;[[6]]]]");
+        f.Check("SELECT g, MIN_BY(id, score), MAX_BY(v, score), MIN_BY(id, id), MAX_BY(id, id) "
+            "FROM t GROUP BY g ORDER BY g;", R"([[1;[3];#;1;3];[2;#;#;4;5];[3;[6];["six"];6;6]])");
+        f.Check("SELECT g, MIN_BY(id, id), MAX_BY(id, score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;[1];[2]];[[1];[1];[2]];[[2];[4];#];[[3];[6];[6]]]");
+        f.Check("SELECT g, MAX_BY(id + 10, -score) AS winner FROM t GROUP BY g "
+            "HAVING MAX_BY(id + 10, -score) > 0 ORDER BY winner;", "[[1;[13]];[3;[16]]]");
+        // Which of the two tied rows wins is unspecified.
+        f.Check("SELECT MIN_BY(id, g) IN (4, 5), MAX_BY(id, g) IN (4, 5) FROM t WHERE g = 2;", "[[[%true];[%true]]]");
+        for (const TString peephole : {"true", "false"}) {
+            const auto pragma = "PRAGMA ydb.EnableNewRBOPhysicalStagePeephole = '" + peephole + "'; ";
+            f.Check(pragma + "SELECT g, COUNT(DISTINCT score), MIN_BY(id, id), MAX_BY(id, score), MAX_BY(v, id) "
+                "FROM t GROUP BY g ORDER BY g;",
+                R"([[1;2u;1;[2];["low"]];[2;0u;4;#;["five"]];[3;1u;6;[6];["six"]]])");
+            f.Check(pragma + "SELECT MIN_BY(id, id), MIN_BY(id, -id), MIN_BY(v, score), AVG(score) FROM t;",
+                R"([[[1];[6];["low"];[20.0]]])");
+            f.Check(pragma + "SELECT MIN_BY(id, AsTuple(g, -id)), MAX_BY(id, AsTuple(g, -id)), "
+                "MIN_BY(id, AsTuple(g, score)) FROM t;", "[[[3];[6];[1]]]");
+        }
+        f.Check("PRAGMA ydb.DqHashOperatorsUseBlocks = 'false'; "
+            "SELECT MIN_BY(id, score), MAX_BY(v, id), COUNT(DISTINCT g) FROM t;", R"([[[3];["six"];3u]])");
+    }
+
+    Y_UNIT_TEST_TWIN(RollupDistinctPerGroupingSet, ColumnStore) {
+        TCoverageFixture f(true);
+        f.Schema(TString("CREATE TABLE t (id Int64 NOT NULL, g Int64 NOT NULL, score Int64, PRIMARY KEY(id))")
+            + (ColumnStore ? " WITH (STORE = COLUMN);" : ";"));
+        f.Run("UPSERT INTO t (id, g, score) VALUES (1, 1, 10), (2, 2, 10);");
+        // Both groups contribute 10, but the grand total must count it only once.
+        f.Check("SELECT g, MIN_BY(id, id), SUM(DISTINCT score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;[1];[10]];[[1];[1];[10]];[[2];[2];[10]]]");
+        f.Check("SELECT g, COUNT(DISTINCT score) FROM t GROUP BY ROLLUP(g) ORDER BY g;",
+            "[[#;1u];[[1];1u];[[2];1u]]");
+    }
+
     Y_UNIT_TEST_TWIN(BigSerialValuesAndReturning, Indexed) {
         TCoverageFixture f(true);
         f.Schema(TString("CREATE TABLE `/Root/t` (id BigSerial NOT NULL, value String, ")
@@ -137,16 +193,15 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
                 UNIT_ASSERT_C(!TIFStream(SRC_("../corpus/data/" + query["query"].GetStringSafe())).ReadAll().empty(), name);
             }
             for (const bool native : {false, true}) {
-                TCoverageFixture f(native, true);
-                const auto start = f.Logs.Snapshot().size();
-                const auto result = f.Session.ExecuteQuery(schema, NQuery::TTxControl::NoTx()).GetValueSync();
+                TCoverageFixture f(native, true, true);
+                const auto [result, frontend] = ExecuteObserved(f.Kikimr, f.Session, schema, NQuery::TTxControl::NoTx());
                 UNIT_ASSERT_C(!result.IsSuccess(), name);
                 UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), fixture["expected_schema_error"].GetStringSafe());
                 UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "RandomNumber");
-                const auto evidence = f.Logs.Snapshot().substr(start);
-                UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
-                UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
-                if (native) { UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL parser fallback:"); }
+                frontend.AssertLegacy();
+                if (native) {
+                    UNIT_ASSERT(!frontend.FallbackReason.empty());
+                }
             }
         }
     }
@@ -319,14 +374,17 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
     }
 
     Y_UNIT_TEST(ViewMetadataRetainsExplicitExpansionFallback) {
-        TCoverageFixture f(true, true);
-        f.Schema("CREATE VIEW `/Root/v` WITH (security_invoker = true) AS SELECT 42 AS answer;");
-        const auto start = f.Logs.Snapshot().size();
-        const auto result = f.Run("SELECT answer FROM `/Root/v`;");
+        TCoverageFixture f(true, true, true);
+        f.Kikimr.RunCall([&] {
+            f.Schema("CREATE VIEW `/Root/v` WITH (security_invoker = true) AS SELECT 42 AS answer;");
+            return true;
+        });
+        const auto [result, frontend] = ExecuteObserved(f.Kikimr, f.Session, "SELECT answer FROM `/Root/v`;",
+            NQuery::TTxControl::BeginTx().CommitTx());
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[42]]");
-        const auto evidence = f.Logs.Snapshot().substr(start);
-        UNIT_ASSERT_STRING_CONTAINS(evidence, "SQL view expansion");
-        UNIT_ASSERT_C(!evidence.Contains("Unsupported catalog schema"), evidence);
+        frontend.AssertFallback("SQL view expansion");
+        UNIT_ASSERT(!frontend.FallbackReason.Contains("Unsupported catalog schema"));
     }
 
     Y_UNIT_TEST(VirtualGeneratedColumnsStayNative) {

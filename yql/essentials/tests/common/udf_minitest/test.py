@@ -75,6 +75,7 @@ def test(case, mode):
     program_text = '\n'.join(spec.program)
     exec_args = dict(
         program=program_text,
+        attrs=yql_utils.get_langver_attrs(spec.cfg),
         run_sql=True,
         files=spec.files,
         extra_env=spec.extra_env,

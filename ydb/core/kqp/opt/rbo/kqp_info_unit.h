@@ -870,8 +870,8 @@ private:
 
     TMap Values_;
     TUnorderedIUs Keys_;
-    [[no_unique_address]] TValuePolicy Policy_;
-    [[no_unique_address]] mutable TDependencyCache Mapped_;
+    Y_NO_UNIQUE_ADDRESS TValuePolicy Policy_;
+    Y_NO_UNIQUE_ADDRESS mutable TDependencyCache Mapped_;
 };
 
 // Old ID -> new ID. Applying substitutions is simultaneous: each use is

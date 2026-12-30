@@ -6,6 +6,8 @@
 
 #include <yt/yt/library/erasure/public.h>
 
+#include <yt/yt/core/concurrency/public.h>
+
 #include <library/cpp/yt/memory/ref.h>
 
 namespace NYT::NApi {
@@ -145,6 +147,13 @@ struct TGetConnectionOrchidValueOptions
 
 ////////////////////////////////////////////////////////////////////////////////
 
+struct TExecutePluginOptions
+    : public TTimeoutOptions
+    , public TMutatingOptions
+{ };
+
+////////////////////////////////////////////////////////////////////////////////
+
 //! Provides a set of private APIs.
 /*!
  *  Only native clients are expected to implement this.
@@ -230,6 +239,11 @@ struct IInternalClient
 
     virtual TFuture<NYson::TYsonString> GetConnectionOrchidValue(
         const TGetConnectionOrchidValueOptions& options = {}) = 0;
+
+    virtual TFuture<TSharedRef> ExecutePlugin(
+        const NYPath::TYPath& path,
+        const NConcurrency::IAsyncZeroCopyInputStreamPtr& inputStream,
+        const TExecutePluginOptions& options = {}) = 0;
 };
 
 DEFINE_REFCOUNTED_TYPE(IInternalClient)

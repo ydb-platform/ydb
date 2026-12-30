@@ -389,6 +389,11 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     };
     applyStats(applyStats, txPlanJson);
 
+    // Each transaction carries the whole plan but only its own execution's memory.
+    if (txPlans.size() > 1 && txPlanJson["Plans"].GetArraySafe().size() == 1) {
+        AddRboQueryMemory(txPlanJson["Plans"][0], queryStats);
+    }
+
     AddStatsToSimplifiedPlan(txPlanJson);
     return SerializeRBOExplainPlan(enableCompilerOptimizations ? std::move(txPlanJson) : txPlanJson, BuildQueryStats(queryStats, poolId), enableCompilerOptimizations);
 }

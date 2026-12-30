@@ -446,11 +446,11 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
         )) {
             splitReason = ESplitReason::SPLIT_BY_LOAD;
 
-            if (tableInfo->GetPartitions().size() >= tableInfo->GetMaxPartitionsCount()) {
+            if (tableInfo->GetPartitions().size() >= tableInfo->GetMaxPartitionsCount(Self->SplitSettings.MaxPartitionsCountDefault)) {
                 YDB_LOG_DEBUG_CTX(ctx, "TTxPartitionHistogram Do not want to split tablet by load, its table already has the maximum number of partitions",
                     {"datashard", datashardId},
                     {"partitions", tableInfo->GetPartitions().size()},
-                    {"maxPartitions", tableInfo->GetMaxPartitionsCount()},
+                    {"maxPartitions", tableInfo->GetMaxPartitionsCount(Self->SplitSettings.MaxPartitionsCountDefault)},
                 );
 
                 return true;

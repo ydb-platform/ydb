@@ -2,8 +2,9 @@
 
 namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
-TEvPartitionSession::TEvMount::TEvMount(TString clientId)
+TEvPartitionSession::TEvMount::TEvMount(TString clientId, ui64 mountSeqNumber)
     : ClientId(std::move(clientId))
+    , MountSeqNumber(mountSeqNumber)
     , Result(NThreading::NewPromise<TResultOrError<TString>>())
 {}
 

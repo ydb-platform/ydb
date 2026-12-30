@@ -859,10 +859,10 @@ public:
         auto srcShardIdx = tableInfo->GetPartitions()[srcPartitionIdx]->ShardIdx;
         const auto forceShardSplitSettings = context.SS->SplitSettings.GetForceShardSplitSettings();
 
-        if (tableInfo->GetExpectedPartitionCount() + count - 1 > tableInfo->GetMaxPartitionsCount() &&
+        if (tableInfo->GetExpectedPartitionCount() + count - 1 > tableInfo->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault) &&
             !tableInfo->IsForceSplitBySizeShardIdx(srcShardIdx, forceShardSplitSettings))
         {
-            errStr = "Reached MaxPartitionsCount limit: " + ToString(tableInfo->GetMaxPartitionsCount());
+            errStr = "Reached MaxPartitionsCount limit: " + ToString(tableInfo->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault));
             return false;
         }
 

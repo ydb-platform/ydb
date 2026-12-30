@@ -7,6 +7,15 @@
 // One channel with a TMockChannelStorage on its output buffer, the window small enough to spill
 struct TSpillTest : public TSessionTest {
 
+    ~TSpillTest() override {
+        // Actor callbacks borrow Storage because its refcount is non-atomic. Stop the runtime
+        // before releasing it even if an assertion skipped Finish().
+        if (Runner) {
+            ReleaseBuffers();
+            Destroy();
+        }
+    }
+
     void Prepare() override {
         Limits.RemoteChannelInflightBytes = Window;
         Limits.RemoteChannelColdInflightBytes = ColdWindow;
@@ -22,7 +31,7 @@ struct TSpillTest : public TSessionTest {
         ProducerSettings.PushOnSoftLimit = true;
     }
 
-    // the output buffer of the single channel, remote or local
+    // the output descriptor of the single remote channel
     std::shared_ptr<TOutputDescriptor> OutputDescriptor() {
         auto session = FindNodeState(Service0, Runtime->GetNodeId(1));
         if (!session) {
@@ -30,17 +39,6 @@ struct TSpillTest : public TSessionTest {
         }
         auto descriptors = GetOutputDescriptors(session);
         return descriptors.empty() ? nullptr : descriptors.front();
-    }
-
-    std::shared_ptr<TLocalBuffer> LocalBuffer() {
-        auto& registry = Service0->LocalBufferRegistry;
-        std::lock_guard lock(registry->Mutex);
-        for (auto& [info, weak] : registry->LocalBuffers) {
-            if (auto buffer = weak.lock()) {
-                return buffer;
-            }
-        }
-        return nullptr;
     }
 
     // the buffer is looked up once it exists and kept: a finished channel takes it off the registry
@@ -105,7 +103,7 @@ struct TSpillTest : public TSessionTest {
 
     // the wake-up of a storage comes from an actor: the local buffer notifies through the activation context
     void WakeUp() {
-        RunInActor(NodeIndex0, [storage = Storage]() { storage->WakeUp(); });
+        RunInActor(NodeIndex0, [storage = Storage.Get()]() { storage->WakeUp(); });
     }
 
     // the next TEvResumeExecution of an edge actor producer, nullptr if none comes: the runtime throws on a timeout
@@ -133,9 +131,13 @@ struct TSpillTest : public TSessionTest {
         UNIT_ASSERT_C(Storage->IsEmpty(), Details());
     }
 
-    void Finish() {
+    void ReleaseBuffers() {
         Buffer.reset();
         Descriptor.reset();
+    }
+
+    void Finish() {
+        ReleaseBuffers();
         CheckSensors();
         Destroy();
         CheckQuota();
@@ -265,7 +267,7 @@ struct TSpillSoftLimitWakeupTest : public TSpillTest {
         Storage->SetFull(true);
 
         auto drained = std::make_shared<std::atomic<bool>>(false);
-        RunInActor(NodeIndex0, [output, input, storage = Storage, local = Local, drained] {
+        RunInActor(NodeIndex0, [output, input, storage = Storage.Get(), local = Local, drained] {
             for (ui32 i = 0; i < 3; ++i) {
                 output->Push(TProducerActor::BuildData(i, 100));
             }
@@ -345,7 +347,7 @@ struct TSpillHardLimitWakeupTest : public TSpillTest {
         UNIT_ASSERT_C(GrabWakeup(producer), "No notification when the queue became empty");
 
         auto released = std::make_shared<std::atomic<bool>>(false);
-        RunInActor(NodeIndex0, [output, storage = Storage, released] {
+        RunInActor(NodeIndex0, [output, storage = Storage.Get(), released] {
             storage->SetFull(false);
             storage->WakeUp();
             UNIT_ASSERT_VALUES_EQUAL(output->GetFillLevel(), EDqFillLevel::SoftLimit);

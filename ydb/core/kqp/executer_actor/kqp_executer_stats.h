@@ -95,8 +95,28 @@ struct THistoryStats {
     std::vector<std::pair<ui64, T>> History;
     ui32 HistorySampleCount = 0;
     void Append(T value);
-    void AppendHistory();
+    void AppendHistory(ui64 nowMs);
     void Pack();
+};
+
+struct TQueryMemoryStats {
+    struct TUsage {
+        ui64 Task = 0;
+        ui64 Extra = 0;
+        ui64 Channel = 0;
+        ui64 Arrow = 0;
+
+        ui64 Total() const {
+            return Task + Extra + Channel + Arrow;
+        }
+    };
+
+    // A replacement manager can start on the same node before the old one's last report arrives.
+    THashMap<NActors::TActorId, TUsage> ByManager;
+    THistoryStats<TUsage> Usage;
+
+    void Update(const NActors::TActorId& manager, const NYql::NDqProto::TDqQueryMemory& memory, ui64 nowMs);
+    void Export(ui64 baseTimeMs, NYql::NDqProto::TDqExecutionStats& stats);
 };
 
 struct TExternalStats : public TTimeMultiSeriesStats {
@@ -438,6 +458,7 @@ private:
     std::unordered_map<ui32, std::map<ui32, ui32>> ShardsCountByNode;
     std::unordered_map<ui32, bool> UseLlvmByStageId;
     THashMap<ui32, TNodeExecutionStats> NodeStats;
+    TQueryMemoryStats QueryMemory;
     std::unordered_map<ui32, TIngressExternalPartitionStat> ExternalPartitionStats; // FIXME: several ingresses
     ui64 BaseTimeMs = 0;
     std::unordered_map<ui32, TDuration> LongestTaskDurations;
@@ -531,7 +552,7 @@ public:
     void UpdateStorageTables(const NYql::NDqProto::TDqTaskStats& taskStats, NKikimrQueryStats::TTxStats* txStats);
     void UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
-    void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
+    void UpdateNodeStats(const NActors::TActorId& manager, const NYql::NDqProto::TEvNodeState& state);
     void AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta);
     TColumnResolverFactory GetColumnResolverFactory() const;
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);

@@ -689,6 +689,8 @@ struct TEvBlobStorage {
         EvBridgeProxyReadLayouts,
         EvNodeConfigBeat,
         EvNodeConfigBeatAck,
+        EvInterpileAssimilate,
+        EvInterpileAssimilateResult,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -2588,6 +2590,9 @@ struct TEvBlobStorage {
         bool Reverse;
         std::optional<ui32> ExpectedGeneration;
         bool IncludePartPlacement = false;
+        // The group is in another pile: let a node of that pile merge the copies of records from different VDisks. It has no
+        // effect along with IncludePartPlacement.
+        bool ReduceInterpileTraffic = false;
 
         TEvAssimilate(TCloneEventPolicy, const TEvAssimilate& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
@@ -2598,6 +2603,7 @@ struct TEvBlobStorage {
             , Reverse(origin.Reverse)
             , ExpectedGeneration(origin.ExpectedGeneration)
             , IncludePartPlacement(origin.IncludePartPlacement)
+            , ReduceInterpileTraffic(origin.ReduceInterpileTraffic)
         {}
 
         TEvAssimilate(std::optional<ui64> skipBlocksUpTo, std::optional<std::tuple<ui64, ui8>> skipBarriersUpTo,
@@ -2626,6 +2632,9 @@ struct TEvBlobStorage {
             if (SkipBlobsUpTo) {
                 str << " SkipBlobsUpTo# ";
                 SkipBlobsUpTo->Out(str);
+            }
+            if (ReduceInterpileTraffic) {
+                str << " ReduceInterpileTraffic# " << ReduceInterpileTraffic;
             }
             str << "}";
             return str.Str();
@@ -2744,7 +2753,7 @@ struct TEvBlobStorage {
         std::deque<TBlock> Blocks;
         std::deque<TBarrier> Barriers;
         std::deque<TBlob> Blobs;
-        ui64 ReplyBytes = 0; // total size of the VDisk replies the proxy has got for this result
+        ui64 ReplyBytes = 0; // total size of the replies (from VDisks, or a merged one) the proxy has got for this result
 
         TEvAssimilateResult(NKikimrProto::EReplyStatus status, TString errorReason = {})
             : TEvResultCommon(status)

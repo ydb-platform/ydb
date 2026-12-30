@@ -37,6 +37,8 @@ TString FormatIfExpression(const TExpression::TIf& sqlIf);
 TString FormatUnwrap(const TExpression::TUnwrap& unwrap);
 TString FormatStructMember(const TExpression::TStructMember& structMember);
 TString FormatTupleNth(const TExpression::TTupleNth& tupleNth);
+TString FormatListLookup(const TExpression::TListLookup& listIndex);
+TString FormatDictLookup(const TExpression::TDictLookup& dictIndex);
 TString FormatMinOf(const TExpression::TMinOf& minOf);
 TString FormatMaxOf(const TExpression::TMaxOf& maxOf);
 TString FormatCurrentUtcTimestamp(const TExpression::TCurrentUtcTimestamp& currentUtcTimestamp);
@@ -85,6 +87,18 @@ bool SerializeNth(const TCoNth& nth, TExpression* proto, TSerializationContext& 
     }
     tupleNth->set_field(*index);
     return SerializeExpression(nth.Tuple(), tupleNth->mutable_operand(), ctx, depth + 1);
+}
+
+bool SerializeLookup(const TCoLookup& lookup, TExpression* proto, TSerializationContext& ctx, ui64 depth) {
+    auto collection = lookup.Collection().Ptr();
+    if (collection->IsCallable("ToIndexDict") && collection->ChildrenSize() == 1) {
+        auto listLookup = proto->mutable_list_lookup();
+        return SerializeExpression(TExprBase(collection->ChildPtr(0)), listLookup->mutable_collection(), ctx, depth + 1) &&
+               SerializeExpression(lookup.Lookup(), listLookup->mutable_index(), ctx, depth + 1);
+    }
+    auto dictLookup = proto->mutable_dict_lookup();
+    return SerializeExpression(lookup.Collection(), dictLookup->mutable_collection(), ctx, depth + 1) &&
+           SerializeExpression(lookup.Lookup(), dictLookup->mutable_index(), ctx, depth + 1);
 }
 
 bool SerializeLambdaArgument(const TExprBase& node, TExpression* proto, TSerializationContext& ctx) {
@@ -344,6 +358,16 @@ bool SerializeExpression(const TExprBase& expression, TExpression* proto, TSeria
     }
     if (auto nth = expression.Maybe<TCoNth>()) {
         return SerializeNth(nth.Cast(), proto, ctx, depth);
+    }
+    if (auto lookup = expression.Maybe<TCoLookup>()) {
+        return SerializeLookup(lookup.Cast(), proto, ctx, depth);
+    }
+    if (auto list = NPushdown::ExtractListHeadInput(expression)) {
+        auto* lookup = proto->mutable_list_lookup();
+        auto* index = lookup->mutable_index()->mutable_typed_value();
+        index->mutable_type()->set_type_id(Ydb::Type::UINT64);
+        index->mutable_value()->set_uint64_value(0);
+        return SerializeExpression(list.Cast(), lookup->mutable_collection(), ctx, depth + 1);
     }
     if (auto coalesce = expression.Maybe<TCoCoalesce>()) {
         return SerializeCoalesceExpression(coalesce.Cast(), proto, ctx, depth);
@@ -613,6 +637,10 @@ bool SerializeNth(const TCoNth& nth, TPredicate* proto, TSerializationContext& c
     return SerializeNth(nth, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
 }
 
+bool SerializeLookup(const TCoLookup& Lookup, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
+    return SerializeLookup(Lookup, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
+}
+
 bool SerializeRegexp(const TCoUdf& regexp, const TExprNode::TListType& children, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
     if (children.size() != 2) {
         ctx.Err << "expected exactly one argument for UDF function Re2.Grep, but got: " << children.size() - 1;
@@ -687,6 +715,9 @@ bool SerializePredicate(const TExprBase& predicate, TPredicate* proto, TSerializ
     if (auto nth = predicate.Maybe<TCoNth>()) {
         return SerializeNth(nth.Cast(), proto, ctx, depth);
     }
+    if (auto lookup = predicate.Maybe<TCoLookup>()) {
+        return SerializeLookup(lookup.Cast(), proto, ctx, depth);
+    }
     if (auto exists = predicate.Maybe<TCoExists>()) {
         return SerializeExists(exists.Cast(), proto, ctx, false, depth);
     }
@@ -722,6 +753,14 @@ TString FormatStructMember(const TExpression::TStructMember& structMember) {
 
 TString FormatTupleNth(const TExpression::TTupleNth& tupleNth) {
     return TStringBuilder() << '(' << FormatExpression(tupleNth.operand()) << ')' << ".`" << tupleNth.field() << "`";
+}
+
+TString FormatListLookup(const TExpression::TListLookup& listLookup) {
+    return TStringBuilder() << '(' << FormatExpression(listLookup.collection()) << ')' << "[" << FormatExpression(listLookup.index()) << "]";
+}
+
+TString FormatDictLookup(const TExpression::TDictLookup& dictLookup) {
+    return TStringBuilder() << '(' << FormatExpression(dictLookup.collection()) << ')' << "[" << FormatExpression(dictLookup.index()) << "]";
 }
 
 TString FormatValue(const Ydb::Value& value) {
@@ -967,6 +1006,10 @@ TString FormatExpression(const TExpression& expression) {
             return FormatStructMember(expression.struct_member());
         case TExpression::kTupleNth:
             return FormatTupleNth(expression.tuple_nth());
+        case TExpression::kListLookup:
+            return FormatListLookup(expression.list_lookup());
+        case TExpression::kDictLookup:
+            return FormatDictLookup(expression.dict_lookup());
         case TExpression::kMinOf:
             return FormatMinOf(expression.min_of());
         case TExpression::kMaxOf:

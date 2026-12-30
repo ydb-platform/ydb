@@ -46,6 +46,8 @@ private:
     virtual void DoSerializeToProto(NKikimrColumnShardTxProto::TEvent& proto) const override;
     virtual void DoAddToInteraction(const ui64 lockId, TInteractionsContext& context) const override;
     virtual void DoRemoveFromInteraction(const ui64 lockId, TInteractionsContext& context) const override;
+    template <class TAction>
+    void ForEachInterval(const TAction& action) const;
     static inline const TFactory::TRegistrator<TEvReadStart> Registrator = TFactory::TRegistrator<TEvReadStart>(GetClassNameStatic());
 
 public:

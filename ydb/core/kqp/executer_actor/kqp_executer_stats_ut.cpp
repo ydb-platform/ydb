@@ -162,6 +162,80 @@ Y_UNIT_TEST_SUITE(KqpExecuterStats) {
         UNIT_ASSERT_VALUES_EQUAL(stage.Nodes.at(7).Finished, 1);
     }
 
+    Y_UNIT_TEST(QueryMemoryByManager) {
+        TQueryMemoryStats memory;
+        memory.Usage.HistorySampleCount = 32;
+        const NActors::TActorId first(1, 0, 1, 0);
+        const NActors::TActorId second(2, 0, 1, 0);
+        const NActors::TActorId replacement(1, 0, 2, 0);
+        NYql::NDqProto::TDqQueryMemory report;
+        report.SetTaskMemoryBytes(2_MB);
+        report.SetExtraMemoryBytes(256_KB);
+        report.SetChannelMemoryBytes(3_MB);
+        report.SetArrowMemoryBytes(4_MB);
+        memory.Update(first, report, 100);
+        memory.Update(second, report, 100);
+        memory.Update(second, report, 101);
+
+        NYql::NDqProto::TDqExecutionStats stats;
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 2);
+        for (const auto& sample : stats.GetQueryMemoryUsageMB()) {
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetTaskMemoryMB(), 4);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetExtraMemoryMB(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetChannelMemoryMB(), 6);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetArrowMemoryMB(), 8);
+        }
+
+        report.Clear();
+        report.SetTaskMemoryBytes(1_MB);
+        memory.Update(second, report, 102);
+        memory.Update(replacement, report, 103);
+        memory.Update(first, {}, 104);
+        memory.Update(second, {}, 105);
+        memory.Update(replacement, {}, 106);
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(2).GetTaskMemoryMB(), 3);
+        const auto& released = stats.GetQueryMemoryUsageMB(4);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetTimeMs(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetTaskMemoryMB(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetExtraMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetChannelMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(released.GetArrowMemoryMB(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(5).GetTaskMemoryMB(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(6).GetTaskMemoryMB(), 0);
+    }
+
+    Y_UNIT_TEST(QueryMemoryShortAndPackedHistory) {
+        TQueryMemoryStats memory;
+        memory.Usage.HistorySampleCount = 4;
+        const NActors::TActorId manager(1, 0, 1, 0);
+        NYql::NDqProto::TDqQueryMemory report;
+        report.SetTaskMemoryBytes(2_MB);
+        memory.Update(manager, report, 99);
+        memory.Update(manager, {}, 99);
+        memory.Update(manager, {}, 100);
+        NYql::NDqProto::TDqExecutionStats stats;
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTimeMs(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTaskMemoryMB(), 2);
+
+        for (ui64 t = 101; t <= 125; ++t) {
+            report.SetArrowMemoryBytes(t * 1_MB);
+            memory.Update(manager, report, t);
+        }
+        memory.Export(100, stats);
+        UNIT_ASSERT_VALUES_EQUAL(stats.QueryMemoryUsageMBSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(0).GetTimeMs(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetQueryMemoryUsageMB(3).GetTimeMs(), 25);
+        for (const auto& sample : stats.GetQueryMemoryUsageMB()) {
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetTaskMemoryMB(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetArrowMemoryMB(), sample.GetTimeMs() ? sample.GetTimeMs() + 100 : 0);
+        }
+    }
+
     Y_UNIT_TEST(NodeStateMemQueryAllocated) {
         TNodeExecutionStats node;
         node.SetHistorySampleCount(32);

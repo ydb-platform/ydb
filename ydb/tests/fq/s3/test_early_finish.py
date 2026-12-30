@@ -1,6 +1,7 @@
 import boto3
 
 from ydb.tests.fq.s3.s3_helpers import create_bucket_and_put_object
+from ydb.tests.fq.s3.sql_client import sql_string
 from ydb.tests.fq.streaming_common.common import StreamingTestBase
 
 
@@ -15,7 +16,10 @@ class TestEarlyFinish(StreamingTestBase):
         topic, endpoint = self.get_input_name(kikimr, unique_prefix + 'early_finish', True, lambda name: name)
         sql = f'''
             SELECT input_rows.Data AS Data1, dictionary.Data AS Data2
-            FROM {topic} WITH (STREAMING='TRUE', FORMAT=raw, SCHEMA=(Data String NOT NULL)) AS input_rows
+            FROM {topic} WITH (
+                CONSUMER={sql_string(self.consumer_name)}, STREAMING='TRUE',
+                FORMAT=raw, SCHEMA=(Data String NOT NULL)
+            ) AS input_rows
             INNER JOIN (
                 SELECT Data FROM `{client.path(source)}`.`*`
                 WITH (FORMAT=raw, SCHEMA=(Data String NOT NULL))

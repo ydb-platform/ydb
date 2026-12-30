@@ -1151,14 +1151,10 @@ TRestoreResult TRestoreClient::RestoreFolder(
     if (auto result = ListBackupEntries(fsBackupRoot, dbRestoreRoot, backupEntries); !result.IsSuccess()) {
         return result;
     }
-
     if (backupEntries.size() == 1) {
-        auto& entry = backupEntries.front();
-        TStringBuf parent(entry.DbPath);
-        parent.ChopSuffix("/");
-        entry.DbPath = Join('/', parent, entry.FsPath.Basename());
+        auto& [fsPath, dbPath, type] = backupEntries.front();
+        dbPath += (TStringBuilder() << '/' << fsPath.Basename());
     }
-
     LOG_D("List of entries in the backup: " << NJson::WriteJson(ConvertToJson(backupEntries), false));
 
     for (const auto& [fsPath, dbPath, type] : backupEntries) {

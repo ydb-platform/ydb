@@ -959,8 +959,8 @@ protected:
     }
 
     void HandleNodeState(NYql::NDq::TEvDqCompute::TEvNodeState::TPtr& ev) {
-        if (CollectProfileStats(Request.StatsMode)) {
-            Stats->UpdateNodeStats(ev->Sender.NodeId(), ev->Get()->Record);
+        if (CollectFullStats(Request.StatsMode)) {
+            Stats->UpdateNodeStats(ev->Sender, ev->Get()->Record);
         }
     }
 

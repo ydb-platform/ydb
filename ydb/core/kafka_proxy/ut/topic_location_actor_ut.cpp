@@ -66,7 +66,7 @@ namespace NKafka::NTests {
                     self->Info.SetSchemeshardId(7);
                     entry.Self = self;
                 }
-                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
             }
 
             ui32 Partitions;
@@ -229,10 +229,10 @@ namespace NKafka::NTests {
                     ++broken;
                     const ui64 tabletId = ev->Get()->TabletId;
                     const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
-                    rt->Send(new IEventHandle(
+                    rt->Send(IEventHandle::Create(
                         ev->Sender,
                         ev->Recipient,
-                        new TEvPipeCache::TEvDeliveryProblem(tabletId, true /*notDelivered*/),
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true /*notDelivered*/),
                         0,
                         subscribeCookie));
                     ev.Reset();

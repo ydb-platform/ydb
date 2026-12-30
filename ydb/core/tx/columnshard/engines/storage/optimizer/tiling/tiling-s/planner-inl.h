@@ -116,7 +116,7 @@ auto TSnapshotTiling<TKey, TPortion, TSnapshot>::TakeAdvanceTask(TIsLocked isLoc
     const TLockMemo memo(isLocked);
     const TIsLocked cached(memo);
     Resync(cached);
-    auto advance = BuildAdvanceTask(cached);
+    auto advance = BuildAdvanceTask(cached, /*forcedOnly=*/false);
     if (!advance) {
         StallAdvance();
         return std::nullopt;
@@ -149,7 +149,7 @@ std::optional<TOptimizationPriority> TSnapshotTiling<TKey, TPortion, TSnapshot>:
     }
     consider(AccumulatorPriority());
     if (const auto advance = AdvancePriority()) {
-        const bool yields = AdvancesByBuckets() && IsBucketAdvanceHeldBack();
+        const bool yields = AdvancesByBuckets() && !IsForcedTarget(*Layout.GetOutsideUnlocked().begin()) && IsBucketAdvanceHeldBack();
         if (!yields) {
             consider(advance);
         }
@@ -198,6 +198,37 @@ bool TSnapshotTiling<TKey, TPortion, TSnapshot>::IsOverloaded() const {
         }
     }
     return false;
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+void TSnapshotTiling<TKey, TPortion, TSnapshot>::StartForcedCompaction(const ui64 operationId, const TSnapshot& marker) {
+    if (ForcedOperationId == operationId) {
+        return;
+    }
+    ForcedOperationId = operationId;
+    ForcedMarker = marker;
+    // A new request asks the blocked targets again.
+    AdvanceStalled = false;
+    ResetAdvanceScan();
+    PublishHighestLevel();
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+void TSnapshotTiling<TKey, TPortion, TSnapshot>::FinishForcedCompaction() {
+    if (ForcedMarker) {
+        ForcedMarker.reset();
+        PublishHighestLevel();
+    }
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+bool TSnapshotTiling<TKey, TPortion, TSnapshot>::NeedsForcedCompaction() const {
+    return ForcedMarker && !IsSettled() && !(*ForcedMarker < (*Layout.GetOutside().begin())->RecordSnapshotMin());
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+const std::optional<TSnapshot>& TSnapshotTiling<TKey, TPortion, TSnapshot>::GetForcedMarker() const {
+    return ForcedMarker;
 }
 
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
@@ -282,6 +313,7 @@ NJson::TJsonValue TSnapshotTiling<TKey, TPortion, TSnapshot>::SerializeToJsonVis
     result.InsertValue("s_scheduling", scheduling ? TString(TStringBuilder() << *scheduling) : TString("none"));
     const auto& y = Placement.GetThreshold();
     result.InsertValue("y", y ? TString(TStringBuilder() << *y) : TString("none"));
+    result.InsertValue("forced_marker", ForcedMarker ? TString(TStringBuilder() << *ForcedMarker) : TString("none"));
     result.InsertValue("advance_stalled", AdvanceStalled);
     result.InsertValue("delay_bucket", (ui64)GetDelayBucket());
     return result;
@@ -431,18 +463,32 @@ ui64 TSnapshotTiling<TKey, TPortion, TSnapshot>::SnapshotDistanceSeconds(const T
 }
 
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+bool TSnapshotTiling<TKey, TPortion, TSnapshot>::IsForcedTarget(const TConstPtr& p) const {
+    return ForcedMarker && !(*ForcedMarker < p->RecordSnapshotMin());
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
+bool TSnapshotTiling<TKey, TPortion, TSnapshot>::IsDelayTriggered() const {
+    return Settings.DelayTrigger && GetDelaySeconds() >= Settings.DelayTrigger->Seconds();
+}
+
+template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
 std::optional<TOptimizationPriority> TSnapshotTiling<TKey, TPortion, TSnapshot>::AdvancePriority() const {
-    if (AdvanceStalled || !HasAdvanceTarget() || !Settings.DelayTrigger) {
+    if (AdvanceStalled || !HasAdvanceTarget()) {
         return std::nullopt;
     }
     const ui64 delay = GetDelaySeconds();
-    if (delay < Settings.DelayTrigger->Seconds()) {
-        return std::nullopt;
-    }
-    if (Settings.DelayOverload) {
+    const bool triggered = IsDelayTriggered();
+    if (triggered && Settings.DelayOverload) {
         return NormalizePriority(Settings.DelayTrigger->Seconds(), Settings.DelayOverload->Seconds(), delay);
     }
-    return TOptimizationPriority::Optimization(std::max<ui32>(1, GetDelayBucket()));
+    if (IsForcedTarget(*Layout.GetOutsideUnlocked().begin())) {
+        return TOptimizationPriority::LevelOptimization(static_cast<i64>(delay));
+    }
+    if (triggered) {
+        return TOptimizationPriority::Optimization(std::max<ui32>(1, GetDelayBucket()));
+    }
+    return std::nullopt;
 }
 
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
@@ -507,24 +553,30 @@ auto TSnapshotTiling<TKey, TPortion, TSnapshot>::TakeFromUnit(const TSource& sou
 
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
 auto TSnapshotTiling<TKey, TPortion, TSnapshot>::TakeFromAdvance(const TSource& source, TRequest& request) -> std::optional<TTask> {
-    if (IsAdvanceBelowGap(source.Priority, request)) {
+    if (!IsForcedTarget(*Layout.GetOutsideUnlocked().begin()) && IsAdvanceBelowGap(source.Priority, request)) {
         request.HeldBack = true;
         return std::nullopt;
     }
-    auto advance = BuildAdvanceTask(request.IsLocked);
+    // Below the delay trigger only the forced compaction asks for the advance, up to its marker.
+    auto advance = BuildAdvanceTask(request.IsLocked, /*forcedOnly=*/!IsDelayTriggered());
     if (!advance) {
         StallAdvance();
         return std::nullopt;
     }
     auto& [task, target] = *advance;
     task.Priority = source.Priority;
+    if (!IsForcedTarget(target) && IsAdvanceBelowGap(task.Priority, request)) {
+        request.HeldBack = true;
+        return std::nullopt;
+    }
     Counters.GeneratedTasksPriorityLevel->Collect(task.Priority.GetLevel());
     Issue(task, target);
     return std::move(task);
 }
 
 template <std::totally_ordered TKey, typename TPortion, std::totally_ordered TSnapshot>
-auto TSnapshotTiling<TKey, TPortion, TSnapshot>::BuildAdvanceTask(TIsLocked isLocked) -> std::optional<std::pair<TTask, TConstPtr>> {
+auto TSnapshotTiling<TKey, TPortion, TSnapshot>::BuildAdvanceTask(
+    TIsLocked isLocked, const bool forcedOnly) -> std::optional<std::pair<TTask, TConstPtr>> {
     const TAdvanceComposer<TKey, TPortion> composer(Settings, Layout, isLocked);
     const auto& targets = Layout.GetOutsideUnlocked();
     auto it = AdvanceScanFrom ? targets.lower_bound(*AdvanceScanFrom) : targets.begin();
@@ -532,6 +584,9 @@ auto TSnapshotTiling<TKey, TPortion, TSnapshot>::BuildAdvanceTask(TIsLocked isLo
         const TConstPtr& candidate = *it;
         if (Clock.SettledBefore < candidate->RecordSnapshotMin()) {
             break;   // ordered by snapshot: nothing from here on is settled
+        }
+        if (forcedOnly && !IsForcedTarget(candidate)) {
+            break;   // nor at or below the marker
         }
         if (isLocked(candidate)) {
             continue;
@@ -541,7 +596,8 @@ auto TSnapshotTiling<TKey, TPortion, TSnapshot>::BuildAdvanceTask(TIsLocked isLo
             return std::make_pair(std::move(*task), candidate);
         }
     }
-    // Resume at the first unsettled target. At the end, remember the last target to keep the cursor inside the set.
+    // Blocked up to the first target that is not settled or is beyond the marker, or to the end: the last one is
+    // looked at again, cheaply, so that the position stays inside the set.
     if (it != targets.end()) {
         SaveAdvanceScan(*it);
     } else if (!targets.empty()) {

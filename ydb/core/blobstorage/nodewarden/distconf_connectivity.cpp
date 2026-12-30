@@ -115,7 +115,7 @@ namespace NKikimr::NStorage {
                         {"marker", "NWDCC00"},
                         {"peerNodeId", nodeId},
                         {"bridgePileId", pile.BridgePileId});
-                    as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
+                    as->Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
                         {}, nullptr, 0));
                 }
                 // request nameservice for node list to disconnect from dynamic nodes too
@@ -142,7 +142,7 @@ namespace NKikimr::NStorage {
                     {"marker", "NWDCC03"},
                     {"peerNodeId", node.NodeId},
                     {"bridgePileId", pile->BridgePileId});
-                as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
+                as->Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
                     {}, nullptr, 0));
             }
         }
@@ -215,7 +215,7 @@ namespace NKikimr::NStorage {
                 {"marker", "NWDCC08"},
                 {"peerNodeId", peerNodeId},
                 {"bridgeFeatureLevel", level});
-            TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+            TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                 TActivationContext::InterconnectProxy(peerNodeId), {}, nullptr, 0));
         }
 
@@ -535,21 +535,33 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            ExchangeConfigs(incoming, outgoing);
+            ExchangeConfigs(incoming, outgoing, IsSelfStatic && peerNodeId <= MaxStaticNodeId ? peerPile : nullptr);
 
             return error;
         }
 
         void ExchangeConfigs(const NKikimrBlobStorage::TConnectivityPayload& incoming,
-                NKikimrBlobStorage::TConnectivityPayload *outgoing) {
+                NKikimrBlobStorage::TConnectivityPayload *outgoing, const TBridgeInfo::TPile *staticPeerPile = nullptr) {
             const NKikimrBlobStorage::TStorageConfig& config = incoming.GetStorageConfig();
             if (StorageConfig) {
-                if (config.GetGeneration() < StorageConfig->GetGeneration()) {
+                // A disconnected static node may have learned the config from a dynamic node without a committed
+                // copy. At equal generations the applied fingerprints have already been checked above.
+                const auto& peerCommit = incoming.GetCommittedStorageConfig();
+                const auto& localCommit = CommittedStorageConfig ? *CommittedStorageConfig
+                    : NKikimrBlobStorage::TStorageConfig::default_instance();
+                const auto needsCommit = [&](const TBridgeInfo::TPile *pile, const auto& have, const auto& offer) {
+                    return staticPeerPile && config.GetGeneration() == StorageConfig->GetGeneration()
+                        && pile->State == TClusterState::DISCONNECTED && have.GetGeneration() < config.GetGeneration()
+                        && TStorageConfigMeta(offer) == TStorageConfigMeta(config);
+                };
+                if (config.GetGeneration() < StorageConfig->GetGeneration() ||
+                        needsCommit(staticPeerPile, peerCommit, localCommit)) {
                     outgoing->MutableStorageConfig()->CopyFrom(*StorageConfig);
                     if (CommittedStorageConfig) {
                         outgoing->MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
                     }
-                } else if (StorageConfig->GetGeneration() < config.GetGeneration()) {
+                } else if (StorageConfig->GetGeneration() < config.GetGeneration() ||
+                        needsCommit(BridgeInfo->SelfNodePile, localCommit, peerCommit)) {
                     UpdateLocalConfig(incoming);
                 }
             }

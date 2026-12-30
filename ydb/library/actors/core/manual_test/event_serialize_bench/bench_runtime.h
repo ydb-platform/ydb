@@ -70,7 +70,7 @@ public:
     void Bootstrap() {
         this->Become(&TSenderActor::StateWork);
         if (Target.NodeId() != this->SelfId().NodeId()) {
-            this->Send(TActivationContext::InterconnectProxy(Target.NodeId()), new TEvInterconnect::TEvConnectNode, IEventHandle::FlagTrackDelivery);
+            this->Send(TActivationContext::InterconnectProxy(Target.NodeId()), NActors::NewEvent<TEvInterconnect::TEvConnectNode>(), IEventHandle::FlagTrackDelivery);
         } else {
             StartBenchmark();
         }
@@ -120,7 +120,7 @@ private:
     void StartBenchmark() {
         Started = true;
         Start = TInstant::Now();
-        this->Schedule(Duration, new TEvents::TEvWakeup());
+        this->Schedule(Duration, NActors::NewEvent<TEvents::TEvWakeup>());
         SendBurst(Window);
     }
 

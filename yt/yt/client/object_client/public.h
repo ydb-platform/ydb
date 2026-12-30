@@ -234,6 +234,7 @@ DEFINE_ENUM(EObjectType,
     ((Table)                                        (401))
     ((Journal)                                      (423))
     ((Orchid)                                       (412))
+    ((Plugin)                                       (438))
     ((Link)                                         (417))
     ((Document)                                     (421))
     ((ReplicatedTable)                              (425))

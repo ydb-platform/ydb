@@ -34,8 +34,10 @@ def do(args):
         'PDiskSpaceColorBorder',
         'DatabaseSpaceBlockColor',
         'DatabaseSpaceUnblockColor',
+        'EnableSeparateDatabaseSpaceErrors',
         'BridgeSyncTotalRateBytesPerSecond',
         'BridgeSyncMaxSyncers',
+        'BridgeSyncVerticalSlots',
         'SerialManagementStage',
     ]
     color_columns = {'PDiskSpaceColorBorder', 'DatabaseSpaceBlockColor', 'DatabaseSpaceUnblockColor'}

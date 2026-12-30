@@ -121,7 +121,7 @@ private:
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
-        Send(Owner, new TEvSnapshotQueryResponse(status, std::move(issues), std::move(ResultSets)));
+        Send(Owner, NActors::NewEvent<TEvSnapshotQueryResponse>(status, std::move(issues), std::move(ResultSets)));
     }
 
     const TString Sql;
@@ -178,9 +178,9 @@ public:
     TRowVersion AcquireSnapshot() {
         const auto edge = Runtime().AllocateEdgeActor();
         SnapshotManager = Runtime().Register(CreateKqpSnapshotManager("/Root", TDuration::Minutes(5)));
-        auto request = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(TVector<TTableId>{}, 1);
+        auto request = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(TVector<TTableId>{}, 1);
         // Queue behind the manager's bootstrap instead of delivering synchronously.
-        Runtime().Send(new IEventHandle(SnapshotManager, edge, request.release()), 0, true);
+        Runtime().Send(IEventHandle::Create(SnapshotManager, edge, request.release()), 0, true);
         auto response = Runtime().GrabEdgeEventRethrow<TEvKqpSnapshot::TEvCreateSnapshotResponse>(edge);
         UNIT_ASSERT_C(response->Get()->Status == NKikimrIssues::TStatusIds::SUCCESS, response->Get()->Issues.ToString());
         SnapshotHandle = std::move(response->Get()->SnapshotHandle);
@@ -384,7 +384,7 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             { NKikimrKqp::QUERY_ACTION_EXECUTE, NKikimrKqp::QUERY_TYPE_AST_SCAN },
         };
         for (const auto& [action, type] : requests) {
-            auto request = std::make_unique<TEvKqp::TEvQueryRequest>();
+            auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
             auto& query = *request->Record.MutableRequest();
             query.SetDatabase("/Root");
             if (action != NKikimrKqp::QUERY_ACTION_EXECUTE) {
@@ -397,7 +397,7 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             query.SetType(type);
             query.SetQuery(ReadSql);
             query.MutableTxControl()->mutable_begin_tx()->mutable_snapshot_read_only();
-            env.Runtime().Send(new IEventHandle(MakeKqpProxyID(env.Runtime().GetNodeId()), edge, request.release()));
+            env.Runtime().Send(IEventHandle::Create(MakeKqpProxyID(env.Runtime().GetNodeId()), edge, request.release()));
             auto response = env.Runtime().GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(edge);
             UNIT_ASSERT_VALUES_EQUAL_C(
                 response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST, response->Get()->Record.DebugString());

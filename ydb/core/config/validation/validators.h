@@ -68,9 +68,15 @@ EValidationResult ValidateDatabaseConfig(
     const NKikimrConfig::TAppConfig& config,
     std::vector<TString>& msg);
 
+enum class EConfigValidationMode {
+    Proposed,
+    Startup,
+};
+
 EValidationResult ValidateConfig(
     const NKikimrConfig::TAppConfig& config,
-    std::vector<TString>& msg);
+    std::vector<TString>& msg,
+    EConfigValidationMode mode = EConfigValidationMode::Proposed);
 
 TString ValidateStateStorageConfigLayout(const char* name, const NKikimrConfig::TStateStorageConfig& config);
 

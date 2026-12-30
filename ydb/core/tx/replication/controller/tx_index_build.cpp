@@ -445,7 +445,7 @@ public:
                     for (const auto wid : workers) {
                         const TWorkerId id(key.first, key.second, wid);
                         if (!Self->RemoveQueue.contains(id)) {
-                            ctx.Send(ctx.SelfID, new TEvPrivate::TEvRemoveWorker(key.first, key.second, wid));
+                            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(key.first, key.second, wid));
                         }
                     }
                     if (workers.empty()) {
@@ -659,14 +659,14 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         if (SavedTxId) {
-            ctx.Send(TxIdEvent->Sender, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(SavedTxId));
+            ctx.Send(TxIdEvent->Sender, NActors::NewEvent<TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved>(SavedTxId));
         }
 
         if (Finished) {
             Self->IndexReadyActors.erase(std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId));
             Replication->Progress(ctx);
             if (Self->DeferredAlters.contains(Replication->GetId()) && !Self->HasPendingAlter(Replication->GetId())) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(Replication->GetId()));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(Replication->GetId()));
             }
         }
     }

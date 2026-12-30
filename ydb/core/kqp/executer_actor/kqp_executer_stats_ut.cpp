@@ -30,6 +30,51 @@ TStageExecutionStats PreparedStage(ui32 taskCount) {
 
 Y_UNIT_TEST_SUITE(KqpExecuterStats) {
 
+    Y_UNIT_TEST(CurrentAndPeakMemoryUsage) {
+        TQueryExecutionStats query(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, nullptr, nullptr, 0);
+        auto& stage = query.StageStats[1];
+        stage = PreparedStage(2);
+        TNodeExecutionStats node;
+        stage.SetHistorySampleCount(32);
+        node.SetHistorySampleCount(32);
+
+        auto report = [&](ui64 taskId, ui64 bytes, ui64 peakBytes) {
+            auto task = TaskStats(taskId);
+            stage.UpdateStats(7, task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes, peakBytes, 0);
+            node.UpdateStats(task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes, peakBytes);
+        };
+        auto check = [&](ui64 bytes, ui64 minMB, ui64 maxMB) {
+            TAggExecStat metrics;
+            query.ExportAggExecStats(&metrics);
+            UNIT_ASSERT_VALUES_EQUAL(metrics.MemoryUsageBytes, bytes);
+            for (auto* memory : {&stage.MemoryUsage, &node.MemoryUsage}) {
+                NYql::NDqProto::TDqStatsAggr stats;
+                memory->ExportAggStats(0, stats);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetCnt(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMin(), minMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMax(), maxMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetSum(), bytes / 1_MB);
+                UNIT_ASSERT(!stats.GetHistory().empty());
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetHistory().rbegin()->GetValue(), bytes / 1_MB);
+            }
+        };
+
+        report(1, 2_MB, 2_MB);
+        report(2, 4_MB, 4_MB);
+        check(6_MB, 2, 4);
+        report(1, 8_MB, 8_MB);
+        check(12_MB, 4, 8);
+        report(1, 1_MB + 512_KB, 8_MB);
+        check(5_MB + 512_KB, 1, 4);
+
+        for (auto* peak : {&stage.MaxMemoryUsage, &node.MaxMemoryUsage}) {
+            NYql::NDqProto::TDqStatsAggr stats;
+            peak->ExportAggStats(stats);
+            UNIT_ASSERT_VALUES_EQUAL(stats.GetSum(), 12_MB);
+            UNIT_ASSERT(stats.GetHistory().empty());
+        }
+    }
+
     Y_UNIT_TEST(StageNodeCountedOnFirstReport) {
         auto stage = PreparedStage(3);
         Report(stage, 7, 1, NYql::NDqProto::COMPUTE_STATE_EXECUTING);

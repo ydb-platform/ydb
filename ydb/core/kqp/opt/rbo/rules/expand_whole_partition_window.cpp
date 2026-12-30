@@ -42,21 +42,17 @@ TIntrusivePtr<IOperator> TExpandWholePartitionWindowRule::SimpleMatchAndApply(co
 
     const auto hub = TReplicate::Create(windowInput, pos, registry);
     TIntrusivePtr<IOperator> rows = hub->AddOutput();
-    const auto groupsPort = hub->AddOutput();
-    const auto& rebindings = groupsPort->GetRebindings();
+    const auto groupsReplicateOutput = hub->AddOutput();
+    const auto& rebindings = groupsReplicateOutput->GetRebindings();
 
     const bool grouped = !window->GetPartitionKeys().Items().empty();
     TOrderedIUs<> groupKeys;
     TJoinIUs joinKeys;
-    TJoinIUs nullableJoinKeys;
     for (const auto key : window->GetPartitionKeys().Items()) {
         const auto groupKey = rebindings.At(key);
         groupKeys.Append(groupKey);
-        if (IsNullableIU(windowInput, key, ctx)) {
-            nullableJoinKeys.Add(key, groupKey);
-        } else {
-            joinKeys.Add(key, groupKey);
-        }
+        // A window puts NULL keys into one partition.
+        joinKeys.Add({key, groupKey, IsNullableIU(windowInput, key, ctx)});
     }
 
     TAggregationIUs aggregations;
@@ -83,15 +79,7 @@ TIntrusivePtr<IOperator> TExpandWholePartitionWindowRule::SimpleMatchAndApply(co
     }
 
     TIntrusivePtr<IOperator> groups =
-        MakeIntrusive<TOpAggregate>(groupsPort, std::move(aggregations), std::move(groupKeys), EOpPhase::Undefined, /*distinctAll=*/false, pos);
-
-    // A window puts NULL keys into one partition. Both join inputs are new and
-    // untyped here, so every key passed below gets the null-safe semantics.
-    if (!nullableJoinKeys.Items().empty()) {
-        for (const auto& key : MakeNullSafeJoinKeys(rows, groups, nullableJoinKeys, pos, rboCtx, props).Items()) {
-            joinKeys.Add(key);
-        }
-    }
+        MakeIntrusive<TOpAggregate>(groupsReplicateOutput, std::move(aggregations), std::move(groupKeys), EOpPhase::Undefined, /*distinctAll=*/false, pos);
 
     TIntrusivePtr<IOperator> result = MakeIntrusive<TOpJoin>(rows, groups, pos, grouped ? "Inner" : "Cross", std::move(joinKeys));
     result = MakeIntrusive<TOpMap>(result, pos, std::move(results));

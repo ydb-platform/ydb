@@ -2,7 +2,6 @@
 
 #include "mkql_block_fuzzer.h"
 
-#include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/comp_nodes/test_support/mkql_test_setup.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -10,12 +9,13 @@
 #include <yql/essentials/minikql/udf_value_test_support/stream_view.h>
 #include <yql/essentials/public/udf/udf_type_printer.h>
 
+#include <util/generic/array_ref.h>
+
+#include <array>
 #include <tuple>
-#include <variant>
+#include <type_traits>
 
 namespace NKikimr::NMiniKQL {
-
-arrow::Datum ConvertDatumToArrowFormat(arrow::Datum datum, arrow::MemoryPool& pool);
 
 template <class T>
 struct TIsVector: std::false_type {};
@@ -41,8 +41,6 @@ TVector<std::tuple<Ts...>> TupleZip(const TVector<Ts>&... vecs) {
 
 class TBlockHelper {
 public:
-    constexpr static size_t SignleIteration = 1;
-
 #if defined(_asan_enabled_) || defined(_msan_enabled_)
     constexpr static size_t ManyIterations = 100;
 #else
@@ -65,11 +63,6 @@ public:
     }
 
     template <typename T>
-    TRuntimeNode ConvertNodeWithSpecificFuzzer(const TVector<T>& nodes, ui64 fuzzId) {
-        return ConvertLiteralListToDatum(NTest::ConvertValueToLiteralNode(Pb_, nodes), fuzzId);
-    }
-
-    template <typename T>
         requires(!TIsVectorV<T>)
     TRuntimeNode ConvertNodeFuzzied(const T& node, bool) {
         return Pb_.AsScalar(NTest::ConvertValueToLiteralNode(Pb_, node));
@@ -78,44 +71,10 @@ public:
     template <typename T>
     TRuntimeNode ConvertNodeFuzzied(const TVector<T>& nodes, bool chunked) {
         ui64 fuzzId = FuzzerHolder_.ReserveFuzzer();
-        auto convertedNode = ConvertNodeWithSpecificFuzzer(nodes, fuzzId);
+        auto convertedNode = ConvertLiteralListToDatum(NTest::ConvertValueToLiteralNode(Pb_, nodes), fuzzId);
         FuzzerHolder_.CreateFuzzers(fuzzId, convertedNode.GetStaticType(), Pb_.GetTypeEnvironment(),
                                     Setup_.RuntimeSettings->DatumValidation.Get(), chunked);
         return convertedNode;
-    }
-
-    template <typename T>
-        requires(!TIsVectorV<T>)
-    TRuntimeNode ConvertNodeUnfuzzied(const T& node) {
-        return Pb_.AsScalar(NTest::ConvertValueToLiteralNode(Pb_, node));
-    }
-
-    template <typename T>
-    TRuntimeNode ConvertNodeUnfuzzied(const TVector<T>& nodes) {
-        return ConvertNodeWithSpecificFuzzer(nodes, TFuzzerHolder::EmptyFuzzerId);
-    }
-
-    TRuntimeNode ConvertLiteralListToDatum(TRuntimeNode list, ui64 fuzzId);
-
-    template <typename T, typename U, typename V>
-    void TestKernel(const T& left, const U& right, const V& expected, std::function<TRuntimeNode(TSetup<false>&, TRuntimeNode, TRuntimeNode)> binaryOp, TMaybe<size_t> iterations = Nothing()) {
-        size_t iterationCount = (TIsVectorV<T> || TIsVectorV<U>) ? ManyIterations : SignleIteration;
-        if (iterations) {
-            iterationCount = *iterations;
-        }
-        for (size_t i = 0; i < iterationCount; i++) {
-            NYql::TExprContext exprCtx;
-            auto leftNode = ConvertNodeFuzzied(left, /*chunked=*/false);
-            auto rightNode = ConvertNodeFuzzied(right, /*chunked=*/false);
-            auto expectedNode = ConvertNodeUnfuzzied(expected);
-
-            auto resultValue = Setup_.BuildGraph(binaryOp(Setup_, leftNode, rightNode))->GetValue();
-            auto expectedValue = Setup_.BuildGraph(expectedNode)->GetValue();
-            auto outDatum = ConvertDatumToArrowFormat(TArrowBlock::From(resultValue).GetDatum(), *arrow::default_memory_pool());
-            auto expectedDatum = ConvertDatumToArrowFormat(TArrowBlock::From(expectedValue).GetDatum(), *arrow::default_memory_pool());
-
-            UNIT_ASSERT_EQUAL_C(outDatum, expectedDatum, "Expected : " << DatumToString(expectedDatum) << "\n but got : " << DatumToString(outDatum));
-        }
     }
 
     template <typename T>
@@ -140,57 +99,90 @@ public:
         return {std::move(graph), std::move(value)};
     }
 
-    template <typename TExpected, typename TOp, typename... TInputs>
-    void RunNodeOverWideStream(const TExpected& expected, const TOp& blockOp, const TInputs&... inputs) {
-        static_assert(sizeof...(TInputs) > 0, "At least one input is required");
-        constexpr size_t N = sizeof...(TInputs);
-        static_assert(TIsVectorV<TExpected> || (!TIsVectorV<TInputs> && ...), "A scalar expected requires all-scalar inputs");
-        auto resolved = ResolveBlockOpInputs(inputs...);
+    struct TBlockRunOptions {
+        size_t Iterations = ManyIterations;
+        bool CheckWholeBlocksAndScalars = true;
+    };
 
-        RunFuzzedWideStreamOp(expected, resolved.VectorLists, [&](TRuntimeNode fuzzed) {
-            return BlockWideMap(fuzzed, [&](TRuntimeNode::TList columns) -> TRuntimeNode::TList {
-                auto args = AssembleBlockOpArguments<N>(columns, resolved.ScalarNodes, resolved.ColumnIndex);
-                auto resultBlock = [&]<size_t... Is>(std::index_sequence<Is...>) {
-                    return blockOp(Setup_, args[Is]...);
-                }(std::make_index_sequence<N>{});
-                return {resultBlock, columns.back()};
-            });
-        });
+    struct TStreamRunOptions {
+        size_t Iterations = ManyIterations;
+        bool Unordered = false;
+    };
+
+    /// blockOp(setup, block1, ..., blockN) takes one block per input and returns a single block.
+    template <typename TExpected, typename TBlockOp, typename... TInputs>
+        requires(sizeof...(TInputs) > 0)
+    void TestBlockOperation(const TExpected& expected, const TBlockOp& blockOp, const TInputs&... inputs) {
+        TestBlockOperation(TBlockRunOptions{}, expected, blockOp, inputs...);
     }
 
-    template <typename... TExpected, typename TStreamOp, typename... TInputs>
-    void RunWideStreamNode(const std::tuple<TVector<TExpected>...>& expected, TStreamOp&& streamOp,
-                           bool unordered, const std::tuple<TInputs...>& inputs) {
-        static_assert(sizeof...(TInputs) > 0, "At least one input column is required");
-        constexpr size_t N = sizeof...(TInputs);
+    template <typename TExpected, typename TBlockOp, typename... TInputs>
+        requires(sizeof...(TInputs) > 0)
+    void TestBlockOperation(const TBlockRunOptions& options, const TExpected& expected, const TBlockOp& blockOp, const TInputs&... inputs) {
+        MKQL_ENSURE(options.Iterations > 0, "At least one iteration is required");
+        const auto fuzzerScope = FuzzerHolder_.MakeScope();
+        if constexpr ((TIsVectorV<TInputs> || ...)) {
+            static_assert(TIsVectorV<TExpected>, "Vector inputs require a vector of expected results");
+            (CheckRowCount(inputs, expected.size()), ...);
+            const auto resolved = ResolveBlockOpInputs(inputs...);
+            auto checkBlocks = [&](bool chunked) {
+                auto column = BuildBlockOpStream(resolved, blockOp, chunked);
+                RunAndCheckStreamOutput(column, MakeArrayRef(expected), options.Iterations);
+            };
 
-        auto resolved = std::apply([this](const TInputs&... cols) { return ResolveBlockOpInputs(cols...); }, inputs);
-        auto fuzzed = BuildFuzzedWideStream(resolved.VectorLists);
-        auto assembled = BlockWideMap(fuzzed, [&](TRuntimeNode::TList columns) -> TRuntimeNode::TList {
-            auto args = AssembleBlockOpArguments<N>(columns, resolved.ScalarNodes, resolved.ColumnIndex);
-            TRuntimeNode::TList result(args.begin(), args.end());
-            result.push_back(columns.back());
-            return result;
-        });
-
-        auto applied = streamOp(Setup_, assembled);
-        auto collected = ReadWideStreamColumnsAsTuples(applied);
-        auto graph = Setup_.BuildGraph(collected);
-        auto value = graph->GetValue();
-
-        const auto expectedRows = std::apply([](const TVector<TExpected>&... cols) { return TupleZip(cols...); }, expected);
-        const auto expectedType = NTest::ConvertToMinikqlType<std::tuple<TExpected...>>(Pb_);
-        const auto streamType = AS_TYPE(TStreamType, collected.GetStaticType());
-        UNIT_ASSERT_C(expectedType->IsSameType(*streamType->GetItemType()),
-                      "Expected type mismatch " << TypeToString(expectedType)
-                                                << " != "
-                                                << TypeToString(streamType->GetItemType()));
-        if (unordered) {
-            NYql::NUdf::AssertUnboxedValueElementEqualUnordered(
-                value, NYql::NUdf::TUnboxedValueComparatorStreamView<std::tuple<TExpected...>>(expectedRows));
+            checkBlocks(/*chunked=*/true);
+            if (options.CheckWholeBlocksAndScalars) {
+                checkBlocks(/*chunked=*/false);
+                for (size_t row = 0; row < expected.size(); ++row) {
+                    CheckScalar(expected[row], blockOp, ScalarAt(inputs, row)...);
+                }
+            }
         } else {
-            NYql::NUdf::AssertUnboxedValueElementEqual(
-                value, NYql::NUdf::TUnboxedValueComparatorStreamView<std::tuple<TExpected...>>(expectedRows));
+            CheckScalar(expected, blockOp, inputs...);
+        }
+    }
+
+    /// generate() returns a fresh (expected, inputs...) tuple for blockOp on each iteration.
+    template <typename TGenerate, typename TBlockOp>
+    void TestBlockOperation(const TGenerate& generate, const TBlockOp& blockOp) {
+        TestBlockOperation(TBlockRunOptions{}, generate, blockOp);
+    }
+
+    template <typename TGenerate, typename TBlockOp>
+    void TestBlockOperation(const TBlockRunOptions& options, const TGenerate& generate, const TBlockOp& blockOp) {
+        const TBlockRunOptions perSampleOptions{
+            .Iterations = 1,
+            .CheckWholeBlocksAndScalars = options.CheckWholeBlocksAndScalars,
+        };
+        WithScopedFuzzers([&] {
+            std::apply([&](const auto& expected, const auto&... inputs) {
+                TestBlockOperation(perSampleOptions, expected, blockOp, inputs...);
+            }, generate());
+        }, options.Iterations);
+    }
+
+    /// streamOp(setup, wideBlockStream) returns a wide stream of blocks or rows.
+    template <typename... TExpected, typename TStreamOp, typename... TInputs>
+    void TestBlockStreamOperation(const std::tuple<TVector<TExpected>...>& expected,
+                                  const TStreamOp& streamOp, const std::tuple<TInputs...>& inputs) {
+        TestBlockStreamOperation(TStreamRunOptions{}, expected, streamOp, inputs);
+    }
+
+    // A stream operator can change row counts and order, so only compare the complete result.
+    template <typename... TExpected, typename TStreamOp, typename... TInputs>
+    void TestBlockStreamOperation(const TStreamRunOptions& options, const std::tuple<TVector<TExpected>...>& expected,
+                                  const TStreamOp& streamOp, const std::tuple<TInputs...>& inputs) {
+        static_assert(sizeof...(TInputs) > 0, "At least one input column is required");
+        MKQL_ENSURE(options.Iterations > 0, "At least one iteration is required");
+        const auto fuzzerScope = FuzzerHolder_.MakeScope();
+        const auto resolved = std::apply([this](const TInputs&... cols) { return ResolveBlockOpInputs(cols...); }, inputs);
+        auto stream = streamOp(Setup_, BuildWideStreamInput(resolved));
+        auto rows = ReadWideStreamColumnsAsTuples(stream);
+        const auto expectedRows = std::apply([](const auto&... cols) { return TupleZip(cols...); }, expected);
+        if (options.Unordered) {
+            RunAndCheckStreamOutput<true>(rows, MakeArrayRef(expectedRows), options.Iterations);
+        } else {
+            RunAndCheckStreamOutput(rows, MakeArrayRef(expectedRows), options.Iterations);
         }
     }
 
@@ -204,73 +196,34 @@ public:
         return std::make_tuple(std::move(graph), std::move(returnValue), itemType, blockType);
     }
 
-    template <typename T, typename V>
-    void TestKernel(const T& operand, const V& expected, std::function<TRuntimeNode(TSetup<false>&, TRuntimeNode)> unaryOp, TMaybe<size_t> iterations = Nothing()) {
-        size_t iterationCount = (TIsVectorV<T> || TIsVectorV<V>) ? ManyIterations : SignleIteration;
-        if (iterations) {
-            iterationCount = *iterations;
-        }
-        for (size_t i = 0; i < iterationCount; i++) {
-            NYql::TExprContext exprCtx;
-            auto node = ConvertNodeFuzzied(operand, /*chunked=*/false);
-            auto expectedNode = ConvertNodeUnfuzzied(expected);
-
-            auto resultValue = Setup_.BuildGraph(unaryOp(Setup_, node))->GetValue();
-            auto expectedValue = Setup_.BuildGraph(expectedNode)->GetValue();
-
-            auto outDatum = ConvertDatumToArrowFormat(TArrowBlock::From(resultValue).GetDatum(), *arrow::default_memory_pool());
-            auto expectedDatum = ConvertDatumToArrowFormat(TArrowBlock::From(expectedValue).GetDatum(), *arrow::default_memory_pool());
-            CompareDatums(expectedDatum, outDatum);
-        }
-    }
-
-    template <typename T, typename V>
-    void TestKernelFuzzied(const TVector<T>& operand, const TVector<V>& expected, std::function<TRuntimeNode(TSetup<false>&, TRuntimeNode)> unaryOp, TMaybe<size_t> iterations = Nothing()) {
-        MKQL_ENSURE(operand.size() == expected.size(), "Size mismatch.");
-        TestKernel(operand, expected, unaryOp, iterations);
-        for (size_t i = 0; i < operand.size(); i++) {
-            TestKernel(operand[i], expected[i], unaryOp, iterations);
-        }
-    }
-
-    template <typename T, typename U, typename V>
-    void TestKernelFuzzied(const T& left, const U& right, const V& expected, std::function<TRuntimeNode(TSetup<false>&, TRuntimeNode, TRuntimeNode)> binaryOp, TMaybe<size_t> iterations = Nothing()) {
-        if constexpr (TIsVectorV<T> && TIsVectorV<U>) {
-            MKQL_ENSURE(left.size() == right.size(), "Size mismatch.");
-            MKQL_ENSURE(left.size() == expected.size(), "Size mismatch.");
-        }
-
-        if constexpr (TIsVectorV<T> && TIsVectorV<U>) {
-            TestKernel(left, right, expected, binaryOp, iterations);
-            for (size_t i = 0; i < left.size(); i++) {
-                TestKernel(left[i], right[i], expected[i], binaryOp, iterations);
-            }
-        } else if constexpr (TIsVectorV<T>) {
-            TestKernel(left, right, expected, binaryOp, iterations);
-            for (size_t i = 0; i < left.size(); i++) {
-                TestKernel(left[i], right, expected[i], binaryOp, iterations);
-            }
-        } else if constexpr (TIsVectorV<U>) {
-            TestKernel(left, right, expected, binaryOp, iterations);
-            for (size_t i = 0; i < right.size(); i++) {
-                TestKernel(left, right[i], expected[i], binaryOp, iterations);
-            }
-        } else {
-            TestKernel(left, right, expected, binaryOp, iterations);
-        }
-    }
-
     template <typename F>
     void WithScopedFuzzers(F&& f, size_t iterations = ManyIterations) {
+        MKQL_ENSURE(iterations > 0, "At least one iteration is required");
         for (size_t i = 0; i < iterations; i++) {
-            Y_DEFER {
-                ClearFuzzers();
-            };
+            const auto fuzzerScope = FuzzerHolder_.MakeScope();
             f();
         }
     }
 
 private:
+    template <typename T>
+    static void CheckRowCount(const T& input, size_t expected) {
+        if constexpr (TIsVectorV<T>) {
+            MKQL_ENSURE(input.size() == expected, "Row count mismatch: expected " << expected << ", got " << input.size());
+        }
+    }
+
+    template <typename T>
+    static decltype(auto) ScalarAt(const T& input, size_t row) {
+        if constexpr (TIsVectorV<T>) {
+            return input[row];
+        } else {
+            return input;
+        }
+    }
+
+    TRuntimeNode ConvertLiteralListToDatum(TRuntimeNode list, ui64 fuzzId);
+
     TRuntimeNode BlockWideMap(TRuntimeNode flowOrStream, const TProgramBuilder::TWideLambda& handler);
 
     template <size_t N>
@@ -291,39 +244,58 @@ private:
                     resolved.VectorLists.push_back(NTest::ConvertValueToLiteralNode(Pb_, inputs));
                 } else {
                     resolved.ColumnIndex[Is] = -1;
-                    resolved.ScalarNodes[Is] = ConvertNodeUnfuzzied(inputs);
+                    resolved.ScalarNodes[Is] = Pb_.AsScalar(NTest::ConvertValueToLiteralNode(Pb_, inputs));
                 }
             }(), ...);
         }(std::index_sequence_for<TInputs...>{});
         return resolved;
     }
 
-    template <typename TExpected, typename TApplyOp>
-    void RunFuzzedWideStreamOp(const TExpected& expected, const TVector<TRuntimeNode>& vectorLists, TApplyOp&& applyOp) {
-        auto fuzzed = BuildFuzzedWideStream(vectorLists);
-        auto applied = applyOp(fuzzed);
-        auto singleColumn = ReadSingleWideStreamColumn(applied);
-        auto graph = Setup_.BuildGraph(singleColumn);
-        auto value = graph->GetValue();
-        const auto streamType = AS_TYPE(TStreamType, singleColumn.GetStaticType());
+    template <size_t N>
+    TRuntimeNode BuildWideStreamInput(const TResolvedBlockOpInputs<N>& resolved) {
+        auto fuzzed = BuildFuzzedWideStream(resolved.VectorLists, /*chunked=*/true);
+        return BlockWideMap(fuzzed, [&](TRuntimeNode::TList columns) -> TRuntimeNode::TList {
+            const auto args = AssembleBlockOpArguments(columns, resolved.ScalarNodes, resolved.ColumnIndex);
+            TRuntimeNode::TList result(args.begin(), args.end());
+            result.push_back(columns.back());
+            return result;
+        });
+    }
 
-        if constexpr (TIsVectorV<TExpected>) {
-            const auto expectedType = NTest::ConvertToMinikqlType<typename TExpected::value_type>(Pb_);
-            UNIT_ASSERT_C(expectedType->IsSameType(*streamType->GetItemType()),
-                          "Expected type mismatch " << TypeToString(expectedType)
-                                                    << " != "
-                                                    << TypeToString(streamType->GetItemType()));
-            NYql::NUdf::AssertUnboxedValueElementEqual(
-                value, NYql::NUdf::TUnboxedValueComparatorStreamView<typename TExpected::value_type>(expected));
-        } else {
-            const auto expectedType = NTest::ConvertToMinikqlType<TExpected>(Pb_);
-            UNIT_ASSERT_C(expectedType->IsSameType(*streamType->GetItemType()),
-                          "Expected type mismatch " << TypeToString(expectedType)
-                                                    << " != "
-                                                    << TypeToString(streamType->GetItemType()));
-            const TVector<TExpected> expectedValue = {expected};
-            NYql::NUdf::AssertUnboxedValueElementEqual(
-                value, NYql::NUdf::TUnboxedValueComparatorStreamView<TExpected>(expectedValue));
+    template <size_t N, typename TOp>
+    TRuntimeNode BuildBlockOpStream(const TResolvedBlockOpInputs<N>& resolved, const TOp& blockOp, bool chunked) {
+        const auto expectedShape = resolved.VectorLists.empty() ? TBlockType::EShape::Scalar : TBlockType::EShape::Many;
+        auto fuzzed = BuildFuzzedWideStream(resolved.VectorLists, chunked);
+        auto applied = BlockWideMap(fuzzed, [&](TRuntimeNode::TList columns) -> TRuntimeNode::TList {
+            const auto args = AssembleBlockOpArguments(columns, resolved.ScalarNodes, resolved.ColumnIndex);
+            const auto result = std::apply([&](auto... nodes) { return blockOp(Setup_, nodes...); }, args);
+            UNIT_ASSERT_EQUAL(AS_TYPE(TBlockType, result.GetStaticType())->GetShape(), expectedShape);
+            return {result, columns.back()};
+        });
+        return ReadSingleWideStreamColumn(applied);
+    }
+
+    template <typename TExpected, typename TOp, typename... TInputs>
+    void CheckScalar(const TExpected& expected, const TOp& blockOp, const TInputs&... inputs) {
+        auto column = BuildBlockOpStream(ResolveBlockOpInputs(inputs...), blockOp, /*chunked=*/false);
+        RunAndCheckStreamOutput(column, MakeArrayRef(&expected, 1), 1);
+    }
+
+    template <bool Unordered = false, typename T>
+    void RunAndCheckStreamOutput(TRuntimeNode column, TArrayRef<const T> expected, size_t iterations) {
+        const auto expectedType = NTest::ConvertToMinikqlType<T>(Pb_);
+        const auto itemType = AS_TYPE(TStreamType, column.GetStaticType())->GetItemType();
+        UNIT_ASSERT_C(expectedType->IsSameType(*itemType),
+                      "Expected " << TypeToString(expectedType) << ", got " << TypeToString(itemType));
+
+        const NYql::NUdf::TUnboxedValueComparatorStreamView<T> expectedRows(expected);
+        for (size_t iteration = 0; iteration < iterations; ++iteration) {
+            const auto graph = Setup_.BuildGraph(column);
+            if constexpr (Unordered) {
+                NYql::NUdf::AssertUnboxedValueElementEqualUnordered(graph->GetValue(), expectedRows);
+            } else {
+                NYql::NUdf::AssertUnboxedValueElementEqual(graph->GetValue(), expectedRows);
+            }
         }
     }
 
@@ -355,19 +327,11 @@ private:
         return Pb_.FromFlow(narrow);
     }
 
-    void ClearFuzzers() {
-        FuzzerHolder_.ClearFuzzers();
-    }
-
     IComputationNode* WrapFuzzStream(TCallable& callable, const TComputationNodeFactoryContext& ctx);
 
     IComputationNode* WrapWideFuzzStream(TCallable& callable, const TComputationNodeFactoryContext& ctx);
 
     TComputationNodeFactory GetNodeTestFactory();
-
-    TString DatumToString(arrow::Datum datum);
-
-    void CompareDatums(arrow::Datum expected, arrow::Datum got);
 
     TString TypeToString(TType* type);
 
@@ -377,11 +341,11 @@ private:
 
     TRuntimeNode MaterializeBlockStream(TProgramBuilder& pgmBuilder, TRuntimeNode stream);
 
-    TRuntimeNode BuildFuzzedWideStream(const TVector<TRuntimeNode>& vectorLists);
+    TRuntimeNode BuildFuzzedWideStream(const TVector<TRuntimeNode>& vectorLists, bool chunked);
 
     TRuntimeNode BuildScalarOnlyWideBlockStream();
 
-    TVector<ui64> MakeWideStreamColumnsFuzzers(TMultiType* multiType);
+    TVector<ui64> MakeWideStreamColumnsFuzzers(TMultiType* multiType, bool chunked);
 
     TRuntimeNode ReadSingleWideStreamColumn(TRuntimeNode wideBlocks);
 

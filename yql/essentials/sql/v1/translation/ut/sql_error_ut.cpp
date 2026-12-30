@@ -86,7 +86,17 @@ Y_UNIT_TEST(UnknownBuiltinSuggestsSparkAlias) {
     settings.LangVer = NYql::NFeature::SparkTranslator.MinLangVer;
     result = SqlToYqlWithSettings("SELECT raise_error('error');", settings);
     UNIT_ASSERT(!result.IsOk());
-    UNIT_ASSERT(!Err2Str(result).Contains("Spark::raise_error"));
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "Spark::raise_error");
+}
+
+Y_UNIT_TEST(SparkFunctionsTableArguments) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::SparkTranslator.MinLangVer;
+    for (const auto* query : {"SELECT * FROM SparkFunctions(1);", "SELECT * FROM plato.SparkFunctions();"}) {
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "SparkFunctions() accepts no cluster or arguments");
+    }
 }
 
 Y_UNIT_TEST(SparkFunctionArity) {

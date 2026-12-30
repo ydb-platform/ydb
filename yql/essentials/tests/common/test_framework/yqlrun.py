@@ -8,6 +8,7 @@ import yql.essentials.providers.common.proto.gateways_config_pb2 as gateways_con
 import yql.essentials.core.file_storage.proto.file_storage_pb2 as file_storage_pb2
 
 import six
+from six.moves import shlex_quote
 
 from google.protobuf import text_format
 
@@ -119,7 +120,7 @@ class YQLRun(object):
                  run_sql=False, verbose=False, check_error=True, tables=None, pretty_plan=True,
                  wait=True, parameters={}, extra_env={}, require_udf_resolver=False, scan_udfs=True, langver=None,
                  attrs={}):
-        del pretty_plan, attrs
+        del pretty_plan
 
         res_dir = self.res_dir
 
@@ -344,16 +345,25 @@ class YQLRun(object):
                 ]:
             if var in os.environ:
                 env[var] = os.environ[var]
+        command = cmd.split()
+        if attrs:
+            command.append('--yson-attrs=' + six.ensure_str(yson.dumps(attrs)))
+
         if yql_utils.get_param('STDERR'):
             debug_udfs_dir = os.path.join(os.path.abspath('.'), '..', '..', '..')
-            env_setters = ";".join("{}={}".format(k, v) for k, v in six.iteritems(env))
+            env_setters = ' '.join('{}={}'.format(k, shlex_quote(v)) for k, v in six.iteritems(env))
+            debug_args = [
+                arg.replace(udfs_dir, debug_udfs_dir) if udfs_dir and arg.startswith(('--udfs-dir=', '--udf=')) else arg
+                for arg in command
+            ]
+            debug_command = ' '.join(map(shlex_quote, debug_args))
             yql_utils.log('GDB launch command:')
-            yql_utils.log('(cd "%s" && %s ya tool gdb --args %s)' % (res_dir, env_setters, cmd.replace(udfs_dir, debug_udfs_dir)))
+            yql_utils.log('(cd %s && %s ya tool gdb --args %s)' % (shlex_quote(res_dir), env_setters, debug_command))
 
         stderr_file = res_file_path('stderr.txt')
         with open(stderr_file, 'w') as stderr:
             proc_result = yatest.common.process.execute(
-                command=cmd.strip().split(),
+                command=command,
                 stderr=stderr,
                 check_exit_code=False,
                 cwd=res_dir,

@@ -5,6 +5,8 @@
 
 #include <util/string/vector.h>
 
+#include <array>
+
 namespace NYT::NYPath {
 namespace {
 
@@ -187,14 +189,47 @@ TEST_F(TYPathTokenizerTest, EscapedAsInRealWorld)
     EXPECT_EQ(std::vector<std::string>(1, "Madness? This is Sparta!"), GetLiterals());
 }
 
+TEST_F(TYPathTokenizerTest, PreviousType)
+{
+    auto check = [] (auto tokenizer) {
+        while (tokenizer.GetType() != ETokenType::EndOfStream) {
+            auto previousType = tokenizer.GetType();
+            tokenizer.Advance();
+            EXPECT_EQ(previousType, tokenizer.GetPreviousType());
+        }
+    };
+
+    TYPathBuf path = "//foo/@bar/&/*/{column}";
+    check(TTokenizer(path));
+    check(TTokenizerWithoutDecoding(path));
+}
+
 TEST_F(TYPathTokenizerTest, InvalidEscapeSequences)
 {
-    EXPECT_THROW({ PrepareAndTokenize("This is \\"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\w"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x0"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\xx0"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x0x"); }, std::exception);
+    auto inputs = std::to_array<TYPathBuf>({
+        R"(This is \)",
+        R"(This is \w)",
+        R"(This is \x)",
+        R"(This is \x0)",
+        R"(This is \xx0)",
+        R"(This is \x0x)",
+        R"(t\x4g{a})",
+    });
+
+    for (const auto& input : inputs) {
+        SCOPED_TRACE(input);
+        EXPECT_THROW(TTokenizer(input).Advance(), std::exception);
+        EXPECT_THROW(TTokenizerWithoutDecoding(input).Advance(), std::exception);
+    }
+}
+
+TEST_F(TYPathTokenizerTest, EscapedDelimitersWithoutDecoding)
+{
+    TTokenizerWithoutDecoding tokenizer(R"(a\{b\\{c})");
+    EXPECT_EQ(ETokenType::Literal, tokenizer.Advance());
+    EXPECT_EQ(R"(a\{b\\)", tokenizer.GetToken());
+    EXPECT_EQ(ETokenType::Range, tokenizer.Advance());
+    EXPECT_EQ("{c}", tokenizer.GetToken());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

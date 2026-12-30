@@ -544,17 +544,16 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.RestartAndWaitForMediator();
 
         shard.Controller->EnableBackground(EBackground::Compaction);
-        ForwardToTablet(shard.Runtime, shard.Tablet().TabletID(), shard.Sender, new TEvDataShard::TEvCompactTable(1, TableId));
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(shard.Runtime, shard.Sender, TableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         const auto& tablet = shard.Tablet();
         const auto pathId = *tablet.GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
         const auto& portions = tablet.GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleVerified(pathId).GetPortions();
-        shard.Runtime.WaitFor("compaction installed the replacement portion", [&] {
-            return portions.size() == 3;
-        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
 
         for (const auto& [_, portion] : portions) {
             if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {
-                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), schemaSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppearanceSnapshotVerified(), schemaSnapshot);
                 UNIT_ASSERT_VALUES_EQUAL(portion->RecordSnapshotMax(), writeSnapshot);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), schemaSnapshot);
@@ -815,7 +814,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto step = shard.QueueNoTxWriteBehindSchemaChange();
         constexpr ui64 readerLockId = 123;
         TBlockEvents<TEvPrivate::TEvReadFinished> readFinished(shard.Runtime, [](const auto& ev) {
-            return ev->Get()->TxId == readerLockId;
+            // Other actors reuse the same private event ID.
+            const auto* finished = dynamic_cast<const TEvPrivate::TEvReadFinished*>(ev->GetBase());
+            return finished && finished->TxId == readerLockId;
         });
 
         const auto readAt = NOlap::TSnapshot::MaxForPlanStep(step.Val() - 1);

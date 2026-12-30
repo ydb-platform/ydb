@@ -27,7 +27,7 @@ namespace NActors {
      */
     template<typename TCallback>
     static void InvokeIoCallback(TCallback&& callback, ui32 poolId, IActor::EActivityType activityType) {
-        if (!TActivationContext::Send(IEventHandle::Create(MakeIoDispatcherActorId(), TActorId(),
+        if (!TActivationContext::Send(IEventHandle::New(MakeIoDispatcherActorId(), TActorId(),
                 NActors::NewEvent<TEvInvokeQuery>(callback)))) {
             TActivationContext::Register(CreateExecuteLaterActor(std::move(callback), activityType), TActorId(),
                 TMailboxType::HTSwap, poolId);

@@ -30,15 +30,15 @@ public:
     }
 
     TTabletStats PublishAndRead(std::vector<TTabletStatsSample> samples, ui64 tabletId) {
-        Runtime.Send(IEventHandle::Create(Actor, Owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+        Runtime.Send(IEventHandle::New(Actor, Owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
         Runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(Owner, false);
         auto batch = NActors::MakeEventUnique<TEvTabletStatsBatch>();
         batch->Samples = std::move(samples);
-        Runtime.Send(IEventHandle::Create(Actor, Owner, batch.release()), 1);
+        Runtime.Send(IEventHandle::New(Actor, Owner, batch.release()), 1);
 
         auto request = NActors::MakeEventUnique<TEvGetTabletStats>();
         request->TabletId = tabletId;
-        Runtime.Send(IEventHandle::Create(Actor, Owner, request.release()), 1);
+        Runtime.Send(IEventHandle::New(Actor, Owner, request.release()), 1);
         auto reply = Runtime.WaitForEdgeActorEvent<TEvTabletStats>(Owner, false);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.front().TabletId, tabletId);
@@ -245,10 +245,10 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         const auto reader = runtime.AllocateEdgeActor(1);
         const auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
         const auto publish = [&](std::unique_ptr<TEvTabletStatsBatch> batch) {
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
             runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
             runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         };
         for (ui64 first = 1; first <= 201; first += 100) {
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
             request->AfterTabletId = after;
             request->TabletId = id;
             request->Limit = limit;
-            runtime.Send(IEventHandle::Create(actor, reader, request.release(), 0, 71), 1);
+            runtime.Send(IEventHandle::New(actor, reader, request.release(), 0, 71), 1);
             auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStats>(reader, false);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             return reply;
@@ -316,15 +316,15 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
             sample.Elapsed = TDuration::Seconds(1);
             batch->Samples.push_back(sample);
         }
-        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
         runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-        runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, batch.release()), 1);
         for (auto& [sort, first] : std::initializer_list<std::pair<TString, ui64>>{
                 {"iops", 20}, {"throughput", 7}, {"chunks", 1}}) {
             auto request = NActors::MakeEventUnique<TEvGetTabletStats>();
             request->RankBy = sort;
             request->Limit = 100;
-            runtime.Send(IEventHandle::Create(actor, owner, request.release(), 0, 71), 1);
+            runtime.Send(IEventHandle::New(actor, owner, request.release(), 0, 71), 1);
             auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Tablets.size(), 10);
@@ -351,10 +351,10 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
                 }
                 batch->Samples.push_back(sample);
             }
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
             runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
             return runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         };
 
@@ -366,7 +366,7 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         UNIT_ASSERT(idle->Get()->TotalIops == 0);
         UNIT_ASSERT(idle->Get()->TotalBytesPerSecond == 0);
 
-        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStatsSnapshot>()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvGetTabletStatsSnapshot>()), 1);
         auto snapshot = runtime.WaitForEdgeActorEvent<TEvTabletStatsSnapshot>(owner, false);
         const auto& info = snapshot->Get()->Info;
         UNIT_ASSERT_VALUES_EQUAL(info.StatsTablets, 2u);
@@ -391,17 +391,17 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
                 sample.Elapsed = TDuration::Seconds(1);
                 batch->Samples.push_back(sample);
             }
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
             runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
-            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
             runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         }
         auto snapshot = [&](std::optional<ui64> search, std::optional<ui64> after = {}) {
             auto request = NActors::MakeEventUnique<TEvGetTabletStatsSnapshot>();
             request->Query.SearchTabletId = search;
             request->Query.AfterTabletId = after;
-            runtime.Send(IEventHandle::Create(actor, reader, request.release(), 0, 71), 1);
+            runtime.Send(IEventHandle::New(actor, reader, request.release(), 0, 71), 1);
             auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStatsSnapshot>(reader, false);
             UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
             return reply->Get()->Info;
@@ -446,10 +446,10 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         retired.TabletId = 300;
         retired.Retired = true;
         batch->Samples.push_back(retired);
-        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
         runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
-        runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
-        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, batch.release()), 1);
+        runtime.Send(IEventHandle::New(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
         runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
         auto changed = snapshot({});
         UNIT_ASSERT_VALUES_EQUAL(changed.StatsTablets, 299);

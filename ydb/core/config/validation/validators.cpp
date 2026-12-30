@@ -65,16 +65,6 @@ bool IsSame(const NKikimrBlobStorage::TNodeWardenServiceSet::TVDisk& lhs, const 
         IsSame(lhs.GetVDiskID(), rhs.GetVDiskID()) && IsSame(lhs.GetVDiskLocation(), rhs.GetVDiskLocation());
 }
 
-bool ValidatePDiskConfig(const NKikimrBlobStorage::TPDiskConfig& config, const TString& context,
-        std::vector<TString>& msg) {
-    if (auto error = ::NKikimr::ValidatePDiskConfig(config, context)) {
-        msg.push_back(*error);
-        return false;
-    }
-
-    return true;
-}
-
 EValidationResult ValidateStaticGroup(const NKikimrConfig::TAppConfig& current, const NKikimrConfig::TAppConfig& proposed, std::vector<TString>& msg) {
     const auto& currentBsConfig = current.GetBlobStorageConfig();
     const auto& proposedBsConfig = proposed.GetBlobStorageConfig();
@@ -320,7 +310,8 @@ EValidationResult ValidateDatabaseConfig(const NKikimrConfig::TAppConfig& config
     return EValidationResult::Ok;
 }
 
-EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::vector<TString>& msg) {
+EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::vector<TString>& msg,
+        EConfigValidationMode mode) {
     try {
         NPathAliasing::TPathNormalizer{config.GetResourcePathPrefixMapping()};
     } catch (const yexception& e) {
@@ -394,7 +385,23 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
             return EValidationResult::Error;
         }
     }
+    std::vector<TString> schedulerWarnings;
     if (config.HasBlobStorageConfig()) {
+        auto validatePDisk = [&](const NKikimrBlobStorage::TPDiskConfig& pdisk, TStringBuf context) {
+            if (auto error = ValidatePDiskSlotConfig(pdisk, context)) {
+                msg.push_back(*error);
+                return false;
+            }
+            if (auto error = ValidatePDiskSchedulerConfig(pdisk, context)) {
+                if (mode != EConfigValidationMode::Startup) {
+                    msg.push_back(*error);
+                    return false;
+                }
+                // NodeWarden falls back to safe weights when loading an existing configuration.
+                schedulerWarnings.push_back(*error);
+            }
+            return true;
+        };
         const auto& blobStorageConfig = config.GetBlobStorageConfig();
         if (blobStorageConfig.HasInferPDiskSlotCountSettings()) {
             if (auto error = ValidateInferPDiskSlotCountSettings(
@@ -406,20 +413,18 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
         }
         for (ui32 hostConfigIndex = 0; hostConfigIndex < blobStorageConfig.DefineHostConfigSize(); ++hostConfigIndex) {
             const auto& hostConfig = blobStorageConfig.GetDefineHostConfig(hostConfigIndex);
-            if (hostConfig.HasDefaultHostPDiskConfig() && !ValidatePDiskConfig(
+            if (hostConfig.HasDefaultHostPDiskConfig() && !validatePDisk(
                     hostConfig.GetDefaultHostPDiskConfig(),
                     TStringBuilder() << "BlobStorageConfig.DefineHostConfig[" << hostConfigIndex
-                        << "].DefaultHostPDiskConfig",
-                    msg)) {
+                        << "].DefaultHostPDiskConfig")) {
                 return EValidationResult::Error;
             }
             for (ui32 driveIndex = 0; driveIndex < hostConfig.DriveSize(); ++driveIndex) {
                 const auto& drive = hostConfig.GetDrive(driveIndex);
-                if (drive.HasPDiskConfig() && !ValidatePDiskConfig(
+                if (drive.HasPDiskConfig() && !validatePDisk(
                         drive.GetPDiskConfig(),
                         TStringBuilder() << "BlobStorageConfig.DefineHostConfig[" << hostConfigIndex
-                            << "].Drive[" << driveIndex << "].PDiskConfig",
-                        msg)) {
+                            << "].Drive[" << driveIndex << "].PDiskConfig")) {
                     return EValidationResult::Error;
                 }
             }
@@ -428,10 +433,9 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
             const auto& serviceSet = blobStorageConfig.GetServiceSet();
             for (ui32 pdiskIndex = 0; pdiskIndex < serviceSet.PDisksSize(); ++pdiskIndex) {
                 const auto& pdisk = serviceSet.GetPDisks(pdiskIndex);
-                if (pdisk.HasPDiskConfig() && !ValidatePDiskConfig(
+                if (pdisk.HasPDiskConfig() && !validatePDisk(
                         pdisk.GetPDiskConfig(),
-                        TStringBuilder() << "BlobStorageConfig.ServiceSet.PDisks[" << pdiskIndex << "].PDiskConfig",
-                        msg)) {
+                        TStringBuilder() << "BlobStorageConfig.ServiceSet.PDisks[" << pdiskIndex << "].PDiskConfig")) {
                     return EValidationResult::Error;
                 }
             }
@@ -453,6 +457,7 @@ EValidationResult ValidateConfig(const NKikimrConfig::TAppConfig& config, std::v
     if (result == NKikimr::NConfig::EValidationResult::Error) {
         return EValidationResult::Error;
     }
+    msg.insert(msg.end(), schedulerWarnings.begin(), schedulerWarnings.end());
     if (msg.size() > 0) {
         return EValidationResult::Warn;
     }

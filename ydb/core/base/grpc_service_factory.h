@@ -12,7 +12,8 @@ private:
             TServicePtr(
                 NActors::TActorSystem*,
                 TIntrusivePtr<::NMonitoring::TDynamicCounters>,
-                NActors::TActorId
+                NActors::TActorId,
+                bool
             )
         >;
 
@@ -32,6 +33,15 @@ private:
     std::unordered_map<TString, std::vector<TServiceParams>> Registry;
 
 public:
+    void Register(
+        const TString& name,
+        TFactoryMethod method,
+        bool enableByDefault = false,
+        std::optional<NActors::TActorId> grpcRequestProxyIdForService = std::nullopt
+    ) {
+        Registry[name].emplace_back(std::move(method), enableByDefault, grpcRequestProxyIdForService);
+    }
+
     template <class TService, typename...TParams>
     void Register(
         const TString& name,
@@ -42,7 +52,8 @@ public:
         const auto method = [params...](
             NActors::TActorSystem* actorSystem,
             TIntrusivePtr<::NMonitoring::TDynamicCounters> counters,
-            NActors::TActorId grpcRequestProxyId
+            NActors::TActorId grpcRequestProxyId,
+            bool /*rlAllowed*/
         ) {
             return TServicePtr(new TService(actorSystem, counters, grpcRequestProxyId, params...));
         };
@@ -58,7 +69,8 @@ public:
         const std::unordered_set<TString>& disabled,
         NActors::TActorSystem* actorSystem,
         TIntrusivePtr<::NMonitoring::TDynamicCounters> counters,
-        NActors::TActorId grpcRequestProxyId
+        NActors::TActorId grpcRequestProxyId,
+        const std::unordered_set<TString>& rateLimiterDisabled = {}
     ) {
         std::vector<TServicePtr> services;
         for (const auto& [name, methods] : Registry) {
@@ -67,7 +79,8 @@ public:
                     services.emplace_back(method(
                         actorSystem,
                         counters,
-                        grpcRequestProxyIdForService.value_or(grpcRequestProxyId)
+                        grpcRequestProxyIdForService.value_or(grpcRequestProxyId),
+                        !rateLimiterDisabled.contains(name)
                     ));
                 }
             }

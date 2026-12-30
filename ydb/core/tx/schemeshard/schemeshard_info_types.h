@@ -1487,6 +1487,9 @@ public:
     bool IsShardsStatsDetached() const {
         return ShardsStatsDetached;
     }
+    // One-way latch: detached tables keep their in-memory stats (possibly
+    // populated after a mid-move restart) but are excluded from subdomain disk
+    // usage accounting; check IsShardsStatsDetached() before using them there.
     void DetachShardsStats() {
         ShardsStatsDetached = true;
     }
@@ -3382,16 +3385,13 @@ struct TBlockStoreVolumeInfo : public TSimpleRefCount<TBlockStoreVolumeInfo> {
                     space.SSDSystem += blockCount * blockSize; // merged blobs
                 } else {
                     space.SSD += blockCount * blockSize; // merged blobs
-                    space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 }
                 break;
             case 2: // STORAGE_MEDIA_HYBRID
                 space.HDD += blockCount * blockSize; // merged blobs
-                space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 break;
             case 3: // STORAGE_MEDIA_HDD
                 space.HDD += blockCount * blockSize; // merged blobs
-                space.SSD += (blockCount / 8) * blockSize; // mixed blobs
                 break;
             case 4: // STORAGE_MEDIA_SSD_NONREPLICATED
                 space.SSDNonrepl += blockCount * blockSize; // blocks are stored directly

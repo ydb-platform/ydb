@@ -1167,7 +1167,7 @@ namespace NKikimr::NBsController {
 
             if (UpdateSelfHealInfoMsg) {
                 UpdateSelfHealInfoMsg->ConfigTxSeqNo = Self.NextConfigTxSeqNo;
-                TActivationContext::Send(IEventHandle::Create(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
+                TActivationContext::Send(IEventHandle::New(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
             for (ui32 groupId : GroupStateUpdates) {
@@ -2225,6 +2225,7 @@ namespace NKikimr::NBsController {
             settings->AddPDiskSpaceColorBorder(PDiskSpaceColorBorder);
             settings->AddDatabaseSpaceBlockColor(DatabaseSpace.GetBlockColor());
             settings->AddDatabaseSpaceUnblockColor(DatabaseSpace.GetUnblockColor());
+            settings->AddEnableSeparateDatabaseSpaceErrors(DatabaseSpace.GetSeparateErrors());
             settings->AddEnableGroupLayoutSanitizer(GroupLayoutSanitizerEnabled);
             // TODO: settings->AddSerialManagementStage(SerialManagementStage);
             settings->AddAllowMultipleRealmsOccupation(AllowMultipleRealmsOccupation);
@@ -2232,6 +2233,7 @@ namespace NKikimr::NBsController {
             settings->AddTryToRelocateBrokenDisksLocallyFirst(TryToRelocateBrokenDisksLocallyFirst);
             settings->AddBridgeSyncTotalRateBytesPerSecond(BridgeSyncTotalRate);
             settings->AddBridgeSyncMaxSyncers(BridgeSyncMaxSyncers);
+            settings->AddBridgeSyncVerticalSlots(BridgeSyncVerticalSlots);
         }
 
         void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TGetInterfaceVersion& /*cmd*/,

@@ -6,6 +6,7 @@
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/core/ydb_convert/tx_proxy_status.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT Service
@@ -13,6 +14,22 @@
 namespace NKikimr::NPQ::NSchema {
 
 namespace {
+
+// 5 attempts total: the first try plus 4 TBackoff retries.
+constexpr size_t MaxConcurrentModificationRetries = 4;
+constexpr TDuration InitialConcurrentModificationRetryDelay = TDuration::MilliSeconds(50);
+constexpr TDuration MaxConcurrentModificationRetryDelay = TDuration::Seconds(1);
+
+bool IsConcurrentModification(Ydb::StatusIds::StatusCode status, const TString& errorMessage) {
+    if (errorMessage.Contains("StatusMultipleModifications")) {
+        return true;
+    }
+    // A concurrent alter can finish between describe and propose. ApplyIf then
+    // fails because the path version captured at describe is already stale.
+    return status == Ydb::StatusIds::PRECONDITION_FAILED
+        && errorMessage.Contains("ApplyIf")
+        && errorMessage.Contains("path version");
+}
 
 class TAlterTopicOperationActor: public TBaseActor<TAlterTopicOperationActor>
                                , public TConstantLogPrefix {
@@ -190,12 +207,39 @@ private:
     void Handle(TEvSchemaOperationResponse::TPtr& ev) {
         LOG_D("Handle TEvSchemaOperationResponse");
         auto& response = *ev->Get();
+        if (response.Status != Ydb::StatusIds::SUCCESS
+            && IsConcurrentModification(response.Status, response.ErrorMessage)
+            && ConcurrentModificationBackoff.HasMore())
+        {
+            const TDuration delay = ConcurrentModificationBackoff.Next();
+            LOG_D(
+                "Retry alter after concurrent modification",
+                {"attempt", ConcurrentModificationBackoff.GetIteration()},
+                {"delayMs", delay.MilliSeconds()},
+                {"errorMessage", response.ErrorMessage}
+            );
+            Become(&TAlterTopicOperationActor::RetryWaitState);
+            Schedule(delay, new TEvents::TEvWakeup());
+            return;
+        }
         return ReplyAndDie(response.Status, std::move(response.ErrorMessage));
     }
 
     STFUNC(AlterState) {
         switch(ev->GetTypeRewrite()) {
             hFunc(TEvSchemaOperationResponse, Handle);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void HandleRetryWakeup(TEvents::TEvWakeup::TPtr&) {
+        LOG_D("HandleRetryWakeup", {"attempt", ConcurrentModificationBackoff.GetIteration()});
+        DoDescribe();
+    }
+
+    STFUNC(RetryWaitState) {
+        switch(ev->GetTypeRewrite()) {
+            hFunc(TEvents::TEvWakeup, HandleRetryWakeup);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -277,6 +321,10 @@ private:
     std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> Proposal;
     NKikimrSchemeOp::TModifyScheme ModifyScheme;
     NPQ::NClusterTracker::TClustersList::TConstPtr ClustersList;
+    TBackoff ConcurrentModificationBackoff = TBackoff(
+        MaxConcurrentModificationRetries,
+        InitialConcurrentModificationRetryDelay,
+        MaxConcurrentModificationRetryDelay);
 };
 
 }

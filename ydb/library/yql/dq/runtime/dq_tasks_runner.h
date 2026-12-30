@@ -237,6 +237,7 @@ struct TDqTaskRunnerMemoryLimits {
     TMaybe<ui8> ArrayBufferMinFillPercentage;
     TMaybe<size_t> BufferPageAllocSize;
     IMemoryQuotaManager::TPtr ChannelQuotaManager;
+    bool EnableArrowQuotedAllocator = false;
 };
 
 NUdf::TUnboxedValue DqBuildInputValue(

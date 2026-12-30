@@ -19,6 +19,7 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
         bridge_data_kind.cpp
         bridge_decommit.cpp
         bridge_failover.cpp
+        bridge_failover_wait.cpp
         bridge_get.cpp
         bridge_group_deletion.cpp
         bridge_hot_standby.cpp

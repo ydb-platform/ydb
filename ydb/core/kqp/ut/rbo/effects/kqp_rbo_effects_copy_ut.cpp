@@ -22,8 +22,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         UNIT_ASSERT(sequencer->GetUsedIUs(root->PlanProps) == TUnorderedIUs{source});
         NTests::AssertIdInvariants(*root, root->PlanProps);
 
-        UNIT_ASSERT(!CanDuplicateOperator(*sequencer));
-        UNIT_ASSERT(!CanDuplicateSubtree(*map, root->PlanProps.Subplans));
+        UNIT_ASSERT(!CanDuplicateOperator(*sequencer, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!CanDuplicateSubtree(*map, root->PlanProps.Subplans, f.RboCtx.UdfDeterminism));
         TSubstitutions copyRenames;
         UNIT_ASSERT(!map->Copy(root->PlanProps.InfoUnitRegistry, copyRenames));
         TPushMapElementsThroughInputRule push;

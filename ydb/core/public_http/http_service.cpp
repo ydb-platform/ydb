@@ -64,13 +64,14 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         TBase::Become(&TPublicHttpActor::StateWork);
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev = MakeHolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(Config.GetPort());
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev =
+            THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(Config.GetPort()));
         ev->Secure = Config.GetSecure();
         ev->CertificateFile = Config.GetCert();
         ev->PrivateKeyFile = Config.GetKey();
 
-        ctx.Send(new NActors::IEventHandle(MakePublicHttpServerID(), TActorId(), ev.Release(), 0, true));
-        ctx.Send(MakePublicHttpServerID(), new NHttp::TEvHttpProxy::TEvRegisterHandler("/", MakePublicHttpID()));
+        ctx.Send(NActors::IEventHandle::Create(MakePublicHttpServerID(), TActorId(), ev.Release(), 0, true));
+        ctx.Send(MakePublicHttpServerID(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", MakePublicHttpID()));
     }
 
 private:

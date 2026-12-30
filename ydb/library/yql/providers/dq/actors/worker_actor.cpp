@@ -286,7 +286,7 @@ private:
         auto errorCallback = [this](const TString& error){ this->Send(this->SelfId(), new TEvDqFailure(StatusIds::INTERNAL_ERROR, error)); };
         std::shared_ptr<IDqTaskRunnerExecutionContext> execCtx = std::make_shared<TDqTaskRunnerExecutionContext>(TraceId, std::move(wakeupCallback), std::move(errorCallback));
 
-        Send(TaskRunnerActor, new TEvTaskRunnerCreate(std::move(ev->Get()->Record.GetTask()), limits, NDqProto::DQ_STATS_MODE_BASIC, execCtx));
+        Send(TaskRunnerActor, NActors::NewEvent<TEvTaskRunnerCreate>(std::move(ev->Get()->Record.GetTask()), limits, NDqProto::DQ_STATS_MODE_BASIC, execCtx));
     }
 
     void OnTaskRunnerCreated(TEvTaskRunnerCreateFinished::TPtr& ev, const TActorContext& ) {
@@ -374,7 +374,7 @@ private:
             });
 
             if (PingTimeout) {
-                Schedule(PingPeriod, new TEvents::TEvWakeup);
+                Schedule(PingPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
             }
         } catch (...) {
             SendFailure(MakeHolder<TEvDqFailure>(NYql::NDqProto::StatusIds::INTERNAL_ERROR, CurrentExceptionMessage()));
@@ -398,7 +398,7 @@ private:
         auto& outChannel = OutputMap[ev->Sender];
         outChannel.RequestTime = now;
 
-        Send(TaskRunnerActor, new TEvOutputChannelDataRequest(outChannel.ChannelId, false, 0));
+        Send(TaskRunnerActor, NActors::NewEvent<TEvOutputChannelDataRequest>(outChannel.ChannelId, false, 0));
     }
 
     void OnOutputChannelData(TEvOutputChannelData::TPtr& ev, const NActors::TActorContext& ctx) {
@@ -470,7 +470,7 @@ private:
         }
         Y_ABORT_UNLESS(responseType == FINISH || responseType == CONTINUE);
         if (responseType == FINISH) {
-            Send(TaskRunnerActor, new TEvInputChannelData(channel.ChannelId, {}, true, false));
+            Send(TaskRunnerActor, NActors::NewEvent<TEvInputChannelData>(channel.ChannelId, std::nullopt, true, false));
         } else {
             TDqSerializedBatch data;
             if (response.GetData().HasPayloadId()) {
@@ -478,7 +478,7 @@ private:
             }
             data.Proto = std::move(*response.MutableData());
             data.Proto.ClearPayloadId();
-            Send(TaskRunnerActor, new TEvInputChannelData(channel.ChannelId, {std::move(data)}, false, false));
+            Send(TaskRunnerActor, NActors::NewEvent<TEvInputChannelData>(channel.ChannelId, std::move(data), false, false));
         }
     }
 
@@ -509,7 +509,7 @@ private:
             }
         }
 
-        Schedule(PingPeriod, new TEvents::TEvWakeup);
+        Schedule(PingPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     NActors::TActorId ResolveEndpoint(const TEndpoint& ep) {
@@ -579,7 +579,7 @@ private:
             }
         }
 
-        Send(TaskRunnerActor, new TEvContinueRun(std::move(inputChannels), Settings->MemoryLimit.Get().GetOrElse(0)));
+        Send(TaskRunnerActor, NActors::NewEvent<TEvContinueRun>(std::move(inputChannels), Settings->MemoryLimit.Get().GetOrElse(0)));
     }
 
     void OnRunFinished(TEvTaskRunFinished::TPtr& ev, const TActorContext& ctx) {
@@ -644,7 +644,7 @@ private:
                 for (auto& [index, sink] : SinksMap) {
                     const i64 sinkFreeSpaceBeforeSend = sink.Sink->GetFreeSpace();
                     if (sinkFreeSpaceBeforeSend > 0 && !sink.Finished) {
-                        Send(TaskRunnerActor, new TEvSinkDataRequest(index, sinkFreeSpaceBeforeSend));
+                        Send(TaskRunnerActor, NActors::NewEvent<TEvSinkDataRequest>(index, sinkFreeSpaceBeforeSend));
                     }
                 }
                 break;
@@ -726,7 +726,7 @@ private:
             }
             auto& source = SourcesMap[ev->Get()->InputIndex];
             source.HasData = true;
-            Send(SelfId(), new TEvContinueRun());
+            Send(SelfId(), NActors::NewEvent<TEvContinueRun>());
         } catch (...) {
             SendFailure(MakeHolder<TEvDqFailure>(NYql::NDqProto::StatusIds::UNSPECIFIED, CurrentExceptionMessage()));
         }
@@ -748,7 +748,7 @@ private:
     /*_________________________________________________________*/
     /*______________________ Sink Events ----__________________*/
     void ResumeExecution(EResumeSource) override {
-        Send(SelfId(), new TEvContinueRun());
+        Send(SelfId(), NActors::NewEvent<TEvContinueRun>());
     }
 
     void OnAsyncOutputError(ui64 outputIndex, const TIssues& issues, NYql::NDqProto::StatusIds::StatusCode fatalCode) override {

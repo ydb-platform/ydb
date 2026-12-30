@@ -32,7 +32,6 @@ NO_COMPILER_WARNINGS()
 NO_RUNTIME()
 
 CFLAGS(
-    -DAES_ASM
     -DENGINESDIR=\"/var/empty/openssl-3.5.8/lib64/engines-3\"
     -DL_ENDIAN
     -DMODULESDIR=\"/var/empty/openssl-3.5.8/lib64/ossl-modules\"
@@ -40,9 +39,24 @@ CFLAGS(
     -DOPENSSL_BUILDING_OPENSSL
     -DOPENSSL_PIC
     -DOPENSSL_TLS_SECURITY_LEVEL=0
-    -DOPENSSL_USE_NODELETE
     -DZLIB
 )
+
+IF (OS_DARWIN AND ARCH_AARCH64)
+    CFLAGS(
+        -DOPENSSL_NO_AFALGENG
+        -DOPENSSL_NO_KTLS
+        -DOPENSSL_SYS_MACOSX=1
+    )
+ELSE()
+    CFLAGS(
+        -DAES_ASM
+        -DOPENSSL_USE_NODELETE
+    )
+    SRCS(
+        ssl/record/methods/ktls_meth.c
+    )
+ENDIF()
 
 SRCS(
     ssl/bio_ssl.c
@@ -95,7 +109,6 @@ SRCS(
     ssl/quic/quic_wire_pkt.c
     ssl/quic/uint_set.c
     ssl/record/methods/dtls_meth.c
-    ssl/record/methods/ktls_meth.c
     ssl/record/methods/ssl3_meth.c
     ssl/record/methods/tls13_meth.c
     ssl/record/methods/tls1_meth.c

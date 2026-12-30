@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+
 #include "hive.h"
 #include "tablet_info.h"
 #include "follower_tablet_info.h"
@@ -75,6 +77,9 @@ public:
     TIntrusivePtr<TTabletStorageInfo> TabletStorageInfo;
     TChannelsBindings BoundChannels;
     std::bitset<MAX_TABLET_CHANNELS> ChannelProfileNewGroup;
+    // A channel can have an applied target awaiting a storage block and a newer pending target.
+    std::map<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> ForcedGroupTargets;
+    std::map<ui32, NKikimrBlobStorage::TGroupMetrics::TGroupParameters> UnconfirmedForcedGroupTargets;
     std::queue<TChannelHistoryEntry> DeletedHistory;
     bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;

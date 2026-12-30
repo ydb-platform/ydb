@@ -66,16 +66,22 @@ Y_UNIT_TEST_SUITE(YqlSelect) {
 
 Y_UNIT_TEST(LangVer) {
     NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::MakeLangVersion(2025, 5);
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
+    const TString query = R"sql(
         PRAGMA YqlSelect = 'force';
         SELECT 1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(
-        Err2Str(res),
-        "YqlSelect is not available before language version 2026.03");
+    )sql";
+    NYql::EnumerateLangVersions([&](NYql::TLangVersion version) {
+        settings.LangVer = version;
+        const auto res = SqlToYqlWithSettings(query, settings);
+        if (version == NYql::GetMaxLangVersion()) {
+            UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        } else {
+            UNIT_ASSERT_C(!res.IsOk(), version);
+            UNIT_ASSERT_STRING_CONTAINS(
+                Err2Str(res),
+                "YqlSelect is not available before language version 2027.01");
+        }
+    });
 }
 
 Y_UNIT_TEST(AutoTopLevel) {
@@ -973,10 +979,16 @@ Y_UNIT_TEST(ImplicitCrossJoin2) {
         SELECT id FROM plato.xx, plato.yy;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'inner", "'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'inner"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 0);
 }
 
 Y_UNIT_TEST(ImplicitCrossJoin3) {
     NSQLTranslation::TTranslationSettings settings;
+    settings.Flags.insert("YqlSelectEmitCrossJoin");
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
 
     NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
@@ -985,6 +997,10 @@ Y_UNIT_TEST(ImplicitCrossJoin3) {
         SELECT id FROM plato.xx, plato.yy, plato.zz;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 2);
 }
 
 Y_UNIT_TEST(ImplicitCrossJoinAndExplicitJoin) {
@@ -1041,6 +1057,8 @@ Y_UNIT_TEST(ImplicitCrossJoinColumnNameRename) {
 
 Y_UNIT_TEST(ExplicitCrossJoin) {
     NSQLTranslation::TTranslationSettings settings;
+    settings.StrictConfigValidation = true;
+    settings.Flags.insert("YqlSelectEmitCrossJoin");
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
 
     NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
@@ -1048,6 +1066,10 @@ Y_UNIT_TEST(ExplicitCrossJoin) {
         SELECT id FROM plato.xx CROSS JOIN plato.yy;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 1);
 }
 
 Y_UNIT_TEST(LeftRightOuterJoin) {

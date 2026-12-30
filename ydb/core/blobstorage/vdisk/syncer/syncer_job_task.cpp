@@ -107,6 +107,8 @@ namespace NKikimr {
                 Ctx->SyncerCtx->VCtx->VDiskLogPrefix << Sublog.Get());
             Phase = EStart;
             Type = EFullRecover;
+            Current.ReportedGeneration.reset();
+            Current.SnapshotGeneration.reset();
             Current.LastSyncStatus = TSyncStatusVal::FullRecover;
             Current.SyncState = syncState;
             // we send initial request with unordered data protocol
@@ -145,6 +147,10 @@ namespace NKikimr {
             Current.LastTry = now;
             if (NSyncer::TPeerSyncState::Good(status)) {
                 Current.LastGood = now;
+                if (IsFullRecoveryTask()) {
+                    Current.SnapshotGeneration = VDiskId.GroupGeneration;
+                    Current.SnapshotGuid = Current.SyncState.Guid;
+                }
             } else if (IsFullRecoveryTask() && status != TSyncStatusVal::FullRecover) {
                 Current.SyncState = OldSyncState;
             }
@@ -246,20 +252,28 @@ namespace NKikimr {
         }
 
         bool TSyncerJobTask::MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {
-            if (Current.ReportedGeneration != VDiskId.GroupGeneration
-                    && Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                    && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)
-                    && VDiskIDFromVDiskID(reply.GetVDiskID()) == VDiskId
-                    && SyncStateFromSyncState(reply.GetNewSyncState()).Guid == applied.Guid
-                    // Legacy peers do not advertise a SyncLog boundary during a rolling upgrade.
-                    && (!reply.HasGenerationStartLsn() || applied.SyncedLsn >= reply.GetGenerationStartLsn())) {
-                Current.ReportedGeneration = VDiskId.GroupGeneration;
-                return true;
+            if (Current.ReportedGeneration == VDiskId.GroupGeneration
+                    || Ctx->SyncerCtx->VCtx->Top->GType.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc
+                    || (reply.GetStatus() != NKikimrProto::OK && reply.GetStatus() != NKikimrProto::ALREADY)
+                    || VDiskIDFromVDiskID(reply.GetVDiskID()) != VDiskId
+                    || SyncStateFromSyncState(reply.GetNewSyncState()).Guid != applied.Guid) {
+                return false;
             }
-            return false;
+
+            // Legacy peers cannot prove a generation boundary during a rolling upgrade.
+            // Accept their first matching success, even with data in flight. Under
+            // continuous writes there may never be an empty terminal reply.
+            const bool legacyPeer = !reply.HasGenerationStartLsn();
+            if (!legacyPeer && applied.SyncedLsn < reply.GetGenerationStartLsn()) {
+                return false;
+            }
+            Current.ReportedGeneration = VDiskId.GroupGeneration;
+            return true;
         }
 
         void TSyncerJobTask::ConfirmTailCheckpoint(const TSyncState& checkpoint) {
+            Current.SnapshotGeneration = VDiskId.GroupGeneration;
+            Current.SnapshotGuid = checkpoint.Guid;
             TailCheckpoint = checkpoint;
             SetSyncState(checkpoint);
         }

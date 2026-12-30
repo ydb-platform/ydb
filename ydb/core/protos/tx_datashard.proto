@@ -2009,6 +2009,7 @@ message TEvBuildIndexProgressResponse {
 
     optional uint64 RequestSeqNoGeneration = 12;
     optional uint64 RequestSeqNoRound = 13;
+    optional NKikimrIndexBuilder.TMeteringStats MeteringStats = 14;
 }
 
 message TEvSampleKRequest {

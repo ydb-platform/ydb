@@ -1,5 +1,12 @@
 #include "dq_channel_test_harness.h"
 
+#include <arrow/array/builder_primitive.h>
+#include <arrow/scalar.h>
+
+#include <algorithm>
+#include <array>
+#include <future>
+
 // IMemoryQuotaManager accounting of the 3 buffer kinds: what happens when the quota runs out, and the
 // quota manager which arrives after the descriptor - assigned late on the output side, reallocated on
 // bind on the input side, reassigned on the local buffer.
@@ -370,17 +377,8 @@ struct TLocalProducerWithoutQuotaTest : public TSessionTest {
         Actors.insert(consumer);
         Runtime->Send(producer, Control0, new TEvTestPrivate::TEvStart(consumer), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() {
-            auto& registry = Service0->LocalBufferRegistry;
-            std::lock_guard lock(registry->Mutex);
-            for (const auto& [info, weakBuffer] : registry->LocalBuffers) {
-                if (auto buffer = weakBuffer.lock()) {
-                    std::lock_guard bufferLock(buffer->Mutex);
-                    if (buffer->InflightBytes.load() == 506) {
-                        return true;
-                    }
-                }
-            }
-            return false;
+            auto buffer = LocalBuffer();
+            return buffer && buffer->InflightBytes.load() == 506;
         }, TDuration::Seconds(10)), "the unquoted producer did not queue its data");
         UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->Allocated.load(), 0);
         Runtime->Send(consumer, Control0, new TEvTestPrivate::TEvStart(producer), NodeIndex0, true);
@@ -403,7 +401,178 @@ struct TLocalProducerWithoutQuotaTest : public TSessionTest {
     }
 };
 
+// The channel window still counts the serialized bytes when only the block metadata
+// is charged. The finish is a separate control message in both modes.
+struct TArrowBlockQuotaTest : public TSessionTest {
+    void CheckChannel(ui64 channelId, bool quoted, bool lateBind, bool legacyStruct = false) {
+        namespace MKQL = NKikimr::NMiniKQL;
+        MKQL::TScopedAlloc alloc(__LOCATION__);
+        MKQL::TTypeEnvironment env(alloc);
+        MKQL::TMemoryUsageHolder memInfo("ArrowBlockQuota");
+        MKQL::THolderFactory factory(alloc.Ref(), memInfo);
+        auto* itemType = MKQL::TDataType::Create(NYql::NUdf::TDataType<ui64>::Id, env);
+        MKQL::TType* columns[] = {
+            MKQL::TBlockType::Create(itemType, MKQL::TBlockType::EShape::Many, env),
+            MKQL::TBlockType::Create(itemType, MKQL::TBlockType::EShape::Scalar, env),
+        };
+        TDqChannelSettings channel;
+        if (legacyStruct) {
+            MKQL::TStructMember members[] = {{"A", columns[0]}, {"_yql_block_length", columns[1]}};
+            channel.RowType = MKQL::TStructType::Create(std::size(members), members, env);
+        } else {
+            channel.RowType = MKQL::TMultiType::Create(std::size(columns), columns, env);
+        }
+        channel.HolderFactory = &factory;
+        channel.ChannelId = channelId;
+        channel.EnableArrowQuotedAllocator = quoted;
+        // A planner-local producer can queue data before a consumer supplies the quota manager.
+        channel.ChannelQuotaManager = Local && lateBind ? nullptr : OutputQuotaManager;
+        auto output = Service0->GetOutputChannel(channel);
+        channel.ChannelQuotaManager = InputQuotaManager;
+        auto input = Service1->GetInputChannel(channel);
+        const auto producer = Control0;
+        const auto consumer = Callback1;
+        output->Bind(producer, consumer);
+        if (!lateBind) {
+            input->Bind(producer, consumer);
+        }
+
+        const auto before = OutputQuotaManager->Allocated.load();
+        for (ui64 rows : {128, 256}) {
+            arrow::UInt64Builder builder;
+            UNIT_ASSERT(builder.AppendEmptyValues(rows).ok());
+            std::shared_ptr<arrow::Array> array;
+            UNIT_ASSERT(builder.Finish(&array).ok());
+            std::array<NYql::NUdf::TUnboxedValue, 2> values;
+            values[0] = factory.CreateArrowBlock(arrow::Datum(array));
+            values[1] = factory.CreateArrowBlock(arrow::Datum(std::make_shared<arrow::UInt64Scalar>(rows)));
+            if (legacyStruct) {
+                NYql::NUdf::TUnboxedValue* items;
+                NYql::NUdf::TUnboxedValue value = factory.CreateDirectArrayHolder(values.size(), items);
+                std::move(values.begin(), values.end(), items);
+                output->Push(std::move(value));
+            } else {
+                output->WidePush(values.data(), values.size());
+            }
+        }
+        output->Finish();
+
+        if (!Local) {
+            UNIT_ASSERT_C(WaitFor([&] {
+                auto receiver = FindNodeState(Service1, Runtime->GetNodeId(NodeIndex0));
+                auto descriptor = receiver ? FindInputDescriptor(receiver, channelId) : nullptr;
+                return descriptor && descriptor->QueueSize.load() == 3;
+            }, WaitTimeout), "the two blocks and the finish did not reach the receiver");
+        }
+        if (lateBind) {
+            UNIT_ASSERT_VALUES_EQUAL(InputQuotaManager->GetCurrentQuota(), 0);
+            input->Bind(producer, consumer);
+        }
+        const ui64 bytes = GetCounter(Service1, Local ? "LocalBuffer/InflightBytes" : "InputBuffer/InflightBytes");
+        UNIT_ASSERT(bytes > 2 * BlockMetadataSize + 1);
+        const ui64 expected = quoted ? 2 * BlockMetadataSize + 1 : bytes;
+        const auto& manager = Local && !lateBind ? OutputQuotaManager : InputQuotaManager;
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), expected);
+        if (!Local) {
+            UNIT_ASSERT_VALUES_EQUAL(OutputQuotaManager->Allocated.load() - before, expected);
+        }
+
+        auto& buffer = dynamic_cast<TFastDqInputChannel&>(*input).Buffer;
+        TDataChunk data;
+        UNIT_ASSERT(buffer->Pop(data));
+        UNIT_ASSERT_VALUES_EQUAL(data.Rows, legacyStruct ? 1 : 128);
+        const ui64 first = data.Bytes;
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), quoted ? BlockMetadataSize + 1 : bytes - first);
+        UNIT_ASSERT(buffer->Pop(data));
+        UNIT_ASSERT_VALUES_EQUAL(data.Rows, legacyStruct ? 1 : 256);
+        UNIT_ASSERT_VALUES_EQUAL(first + data.Bytes + 1, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 1);
+        UNIT_ASSERT(buffer->Pop(data));
+        UNIT_ASSERT(data.Finished);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+        UNIT_ASSERT(WaitFor([&] { return input->IsFinished() && output->IsFinished(); }, WaitTimeout));
+    }
+
+    void Run() override {
+        Prepare();
+        Init();
+        auto check = [this] {
+            CheckChannel(1, false, false);
+            CheckChannel(2, true, false);
+            CheckChannel(3, true, true);
+            CheckChannel(4, true, false, /* legacyStruct */ true);
+        };
+        if (Local) {
+            // Local push and pop notify their peer through TActivationContext.
+            auto task = std::make_shared<std::packaged_task<void()>>(check);
+            auto done = task->get_future();
+            RunInActor(NodeIndex0, [task] { (*task)(); });
+            done.get();
+        } else {
+            check();
+        }
+        CheckSensors();
+        Destroy();
+        CheckQuota();
+    }
+};
+
 Y_UNIT_TEST_SUITE(Channels20Quota) {
+
+    Y_UNIT_TEST(ArrowBlockQuota1n) {
+        TArrowBlockQuotaTest test;
+        test.Local = true;
+        test.Run();
+    }
+
+    Y_UNIT_TEST(ArrowBlockQuota2n) {
+        TArrowBlockQuotaTest test;
+        test.Local = false;
+        test.Run();
+    }
+
+    Y_UNIT_TEST(LocalBufferRegistryLockReleasedOnBind) {
+        struct TCheckingQuotaManager : TTestQuotaManager {
+            explicit TCheckingQuotaManager(std::mutex& registryMutex)
+                : RegistryCheck(registryMutex)
+            {}
+
+            bool AllocateQuota(ui64 bytes, bool isOptional) override {
+                RegistryCheck.Check();
+                return TTestQuotaManager::AllocateQuota(bytes, isOptional);
+            }
+
+            TMutexFreeCheck RegistryCheck;
+        };
+
+        auto registry = std::make_shared<TLocalBufferRegistry>(nullptr, MakeIntrusive<NMonitoring::TDynamicCounters>(),
+            1_MB, 512_KB, 128_KB, false);
+        auto quota = std::make_shared<TCheckingQuotaManager>(registry->Mutex);
+        const TChannelFullInfo info(1, {}, {}, 0, 1, TCollectStatsLevel::None);
+        auto producer = registry->GetOrCreateLocalBuffer(registry, info, nullptr);
+        std::future<std::shared_ptr<TLocalBuffer>> binding;
+        {
+            std::lock_guard lock(producer->Mutex);
+            UNIT_ASSERT(producer->ReserveInflight(100));
+            binding = std::async(std::launch::async, [&] {
+                return registry->GetOrCreateLocalBuffer(registry, info, quota);
+            });
+            // The registry holds only a weak reference. A second owner means the binder
+            // found the buffer, but it still needs the mutex held here to assign quota.
+            UNIT_ASSERT_C(TLoadTest::WaitFor([&] { return producer.use_count() > 1; }, TDuration::Seconds(5)),
+                "the binder did not acquire the buffer reference");
+            quota->RegistryCheck.Check();
+        }
+        auto consumer = binding.get();
+        quota->RegistryCheck.Wait();
+        UNIT_ASSERT(consumer == producer);
+        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Violations.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(quota->RegistryCheck.Checks.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(quota->Allocated.load(), 100);
+        consumer.reset();
+        producer.reset();
+        UNIT_ASSERT_VALUES_EQUAL(quota->Freed.load(), 100);
+    }
 
     Y_UNIT_TEST(LocalBufferLateQuotaAllocationFails1n) {
         TLocalProducerWithoutQuotaTest test;

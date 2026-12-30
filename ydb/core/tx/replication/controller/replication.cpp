@@ -224,7 +224,7 @@ class TReplication::TImpl: public TLagProvider {
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
         if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
-            || VersionCoversScope != true || SchemaWalkAgain)
+            || VersionCoversScope != true || SchemaWalkAgain || SourceVerifiedRevision != CredentialsRevision)
         {
             return true;
         }
@@ -252,18 +252,30 @@ class TReplication::TImpl: public TLagProvider {
     }
 
     void ProgressSchemaSync(const TActorContext& ctx) {
-        if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
+        if (SchemaPoller || !YdbProxy) {
             return;
         }
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
-            return;
+        bool verifyOnly = false;
+        const bool done = DesiredState == EState::Done;
+        if (done || (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused))) {
+            // PAUSED and DONE run no walks, but a stream create or drop still needs its source checked.
+            const bool streamWaits = AnyOf(Targets, [](const auto& target) {
+                const auto state = target.second->GetStreamState();
+                return state == EStreamState::Creating || state == EStreamState::Removing;
+            });
+            if (SourceVerifiedRevision == CredentialsRevision || !streamWaits
+                || (done && SourceCheckFailedRevision == CredentialsRevision))
+            {
+                return;
+            }
+            verifyOnly = true;
         }
 
         const auto monotonic = ctx.Monotonic();
         if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
             if (!SchemaRoundScheduled) {
                 SchemaRoundScheduled = true;
-                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+                ctx.Schedule(NextSchemaRound - monotonic, NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(ReplicationId));
             }
             return;
         }
@@ -287,6 +299,7 @@ class TReplication::TImpl: public TLagProvider {
             }
             if (target->GetKind() == ETargetKind::Table) {
                 request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+                request.LegacyTables.insert(CanonizePath(target->GetSrcPath()));
             } else if (target->GetKind() == ETargetKind::Topic) {
                 request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
             }
@@ -296,10 +309,13 @@ class TReplication::TImpl: public TLagProvider {
         }
         request.Database = Database;
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        request.SourceDatabaseIdentity = SchemaSync.SourceDatabaseIdentity;
+        request.SourceRootIdentities = SchemaSync.SourceRootIdentities;
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
             TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
+        request.VerifyOnly = verifyOnly;
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
         for (const auto& [tid, target] : Targets) {
@@ -335,12 +351,11 @@ class TReplication::TImpl: public TLagProvider {
     }
 
 public:
-    template <typename T, typename D>
-    explicit TImpl(ui64 id, const TPathId& pathId, T&& config, D&& database)
+    explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
         : ReplicationId(id)
         , PathId(pathId)
-        , Config(std::forward<T>(config))
-        , Database(std::forward<D>(database))
+        , Config(std::move(config))
+        , Database(std::move(database))
     {
     }
 
@@ -451,6 +466,9 @@ public:
                 if (auto ydbProxy = MakeYdbProxyWithoutResolving()) {
                     YdbProxy = ctx.Register(ydbProxy.Release());
                 }
+            }
+            if (IsSchemaSync(Config)) {
+                ProgressSchemaSync(ctx); // a check-only round for a pending stream create or drop
             }
             return ProgressTargets(ctx);
         }
@@ -700,13 +718,16 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
-    ui64 TargetDescriberCursor = 0;
+    ui64 TopicLagCursor = 0;
+    ui64 DetailedStatsCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
     TSchemaSyncState SchemaSync;
     TActorId SchemaPoller;
     ui64 SchemaPollerRevision = 0;
+    std::optional<ui64> SourceVerifiedRevision;
+    std::optional<ui64> SourceCheckFailedRevision;
     ui64 SchemaRoundId = 0;
     TMonotonic NextSchemaRound;
     bool SchemaRoundScheduled = false;
@@ -716,7 +737,7 @@ private:
 }; // TImpl
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, config, database))
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database))
 {
 }
 
@@ -732,7 +753,7 @@ static auto ParseConfig(const TString& config) {
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+    : TReplication(id, pathId, ParseConfig(config), TString(database))
 {
 }
 
@@ -842,12 +863,16 @@ const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
     return Impl->TargetDescribers;
 }
 
-ui64 TReplication::GetTargetDescriberCursor() const {
-    return Impl->TargetDescriberCursor;
+ui64 TReplication::GetTargetDescriberCursor(bool includeStats) const {
+    return includeStats ? Impl->DetailedStatsCursor : Impl->TopicLagCursor;
 }
 
-void TReplication::SetTargetDescriberCursor(ui64 value) {
-    Impl->TargetDescriberCursor = value;
+void TReplication::SetTargetDescriberCursor(bool includeStats, ui64 value) {
+    if (includeStats) {
+        Impl->DetailedStatsCursor = value;
+    } else {
+        Impl->TopicLagCursor = value;
+    }
 }
 
 ui64 TReplication::GetCredentialsRevision() const {
@@ -1033,6 +1058,26 @@ void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
     Impl->SchemaPoller = {};
     const auto interval = Impl->SchemaPollInterval();
     Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
+}
+
+void TReplication::SetSourceVerified() {
+    Impl->SourceVerifiedRevision = Impl->SchemaPollerRevision;
+}
+
+void TReplication::RevokeSourceVerified() {
+    Impl->SourceVerifiedRevision.reset();
+}
+
+bool TReplication::IsSourceVerified() const {
+    return Impl->SourceVerifiedRevision == Impl->CredentialsRevision;
+}
+
+void TReplication::SetSourceCheckFailed() {
+    Impl->SourceCheckFailedRevision = Impl->SchemaPollerRevision;
+}
+
+bool TReplication::IsSourceCheckFailed() const {
+    return Impl->SourceCheckFailedRevision == Impl->CredentialsRevision;
 }
 
 void TReplication::RequestSchemaRound() {

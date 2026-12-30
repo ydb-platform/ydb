@@ -120,7 +120,7 @@ void IViewer::UpdateSharedCacheData(std::unique_ptr<TEvViewer::TEvUpdateSharedCa
 }
 
 void TViewerPipeClient::UpdateSharedCacheTablet(TTabletId tabletId, std::unique_ptr<IEventBase> request) {
-    Send(MakeViewerID(SelfId().NodeId()), new TEvViewer::TEvUpdateSharedCacheTabletRequest(tabletId, std::move(request)));
+    Send(MakeViewerID(SelfId().NodeId()), NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletRequest>(tabletId, std::move(request)));
 }
 
 NTabletPipe::TClientConfig TViewerPipeClient::GetPipeClientConfig() {
@@ -322,7 +322,7 @@ void TViewerPipeClient::SendEvent(std::unique_ptr<IEventHandle> event) {
 }
 
 void TViewerPipeClient::SendRequest(TActorId recipient, IEventBase* ev, ui32 flags, ui64 cookie, NWilson::TTraceId traceId) {
-    SendEvent(std::make_unique<IEventHandle>(recipient, SelfId(), ev, flags, cookie, nullptr /*forwardOnNondelivery*/, std::move(traceId)));
+    SendEvent(IEventHandle::CreateUnique(recipient, SelfId(), ev, flags, cookie, nullptr /*forwardOnNondelivery*/, std::move(traceId)));
 }
 
 void TViewerPipeClient::SendRequestToPipe(TActorId pipe, IEventBase* ev, ui64 cookie, NWilson::TTraceId traceId) {
@@ -918,7 +918,7 @@ void TViewerPipeClient::RequestSchemeCacheNavigate(const TString& path) {
     if (tokenObj) {
         request->UserToken = new NACLib::TUserToken(tokenObj);
     }
-    SendRequest(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+    SendRequest(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
 }
 
 void TViewerPipeClient::RequestSchemeCacheNavigate(const TPathId& pathId) {
@@ -930,7 +930,7 @@ void TViewerPipeClient::RequestSchemeCacheNavigate(const TPathId& pathId) {
     if (tokenObj) {
         request->UserToken = new NACLib::TUserToken(tokenObj);
     }
-    SendRequest(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+    SendRequest(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
 }
 
 TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResult> TViewerPipeClient::MakeRequestSchemeCacheNavigate(const TString& path, ui64 cookie) {
@@ -945,7 +945,7 @@ TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResu
     if (tokenObj) {
         request->UserToken = new NACLib::TUserToken(tokenObj);
     }
-    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0 /*flags*/, cookie);
+    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0 /*flags*/, cookie);
     if (response.Span) {
         response.Span.Attribute("path", path);
     }
@@ -965,7 +965,7 @@ TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResu
     if (tokenObj) {
         request->UserToken = new NACLib::TUserToken(tokenObj);
     }
-    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0 /*flags*/, cookie);
+    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0 /*flags*/, cookie);
     if (response.Span) {
         response.Span.Attribute("path_id", pathId.ToString());
     }
@@ -981,7 +981,7 @@ TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResu
     entry.ShowPrivatePath = true;
     entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
     request->ResultSet.emplace_back(entry);
-    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0 /*flags*/, cookie);
+    auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0 /*flags*/, cookie);
     if (response.Span) {
         response.Span.Attribute("path_id", pathId.ToString());
     }
@@ -1018,7 +1018,7 @@ TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResu
 
     auto response = MakeRequest<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
             MakeSchemeCacheID(),
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0 /*flags*/, cookie
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0 /*flags*/, cookie
     );
     if (response.Span) {
         response.Span.Attribute("path", path);
@@ -1234,10 +1234,10 @@ void TViewerPipeClient::ReplyAndPassAway(TString data, const TString& error) {
         return;
     }
     if (Event) {
-        Send(Event->Sender, new NMon::TEvHttpInfoRes(data, 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+        Send(Event->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(data, 0, NMon::IEvHttpInfoRes::EContentType::Custom));
     } else if (HttpEvent) {
         auto response = HttpEvent->Get()->Request->CreateResponseString(data);
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response.Release()));
+        Send(HttpEvent->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(std::move(response)));
     }
     ReplySent = true;
     if (error) {
@@ -1490,7 +1490,7 @@ void TViewerPipeClient::RedirectToDatabase(const TString& database) {
 
 bool TViewerPipeClient::NeedToRedirect(bool checkDatabaseAuth) {
     if (HttpEvent) {
-        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(HttpEvent->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvSubscribeForCancel>(), IEventHandle::FlagTrackDelivery);
     }
     auto request = GetRequest();
     CheckDatabase = checkDatabaseAuth;
@@ -1528,7 +1528,7 @@ void TViewerPipeClient::PassAway() {
     std::sort(SubscriptionNodeIds.begin(), SubscriptionNodeIds.end());
     SubscriptionNodeIds.erase(std::unique(SubscriptionNodeIds.begin(), SubscriptionNodeIds.end()), SubscriptionNodeIds.end());
     for (TNodeId nodeId : SubscriptionNodeIds) {
-        Send(TActivationContext::InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe());
+        Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
     }
     ClosePipes();
     CancelAllRequests();

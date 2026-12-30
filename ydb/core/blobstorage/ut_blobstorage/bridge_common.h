@@ -114,9 +114,9 @@ namespace NBridgeTest {
         const TActorId forwardOnNondelivery = ev->GetForwardOnNondeliveryRecipient();
         const TActorId *forward = forwardOnNondelivery ? &forwardOnNondelivery : nullptr;
         env.Runtime->Send(ev->HasEvent()
-            ? IEventHandle::Create(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
+            ? IEventHandle::New(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
             // events coming from other nodes are kept serialized, and some local ones have no event object
-            : IEventHandle::Create(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
+            : IEventHandle::New(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
                 forward), nodeId);
     }
 
@@ -277,12 +277,14 @@ namespace NBridgeTest {
 
     class TDataChecker {
         TEnvironmentSetup& Env;
+        const size_t MinBlobSize;
         ui32 Step = 1;
         std::vector<std::tuple<ui32, TLogoBlobID, TString>> Written;
 
     public:
-        TDataChecker(TEnvironmentSetup& env)
+        TDataChecker(TEnvironmentSetup& env, size_t minBlobSize = 0)
             : Env(env)
+            , MinBlobSize(minBlobSize)
         {}
 
         void Write(ui32 groupId, ui32 nodeId = 1) {
@@ -294,7 +296,8 @@ namespace NBridgeTest {
 
         // send put without waiting for its result, which is to be checked by the caller
         void SendPut(ui32 groupId, TActorId edge) {
-            const TString data = TStringBuilder() << "data for step " << Step;
+            TString data = TStringBuilder() << "data for step " << Step;
+            data.resize(Max(data.size(), MinBlobSize), 'x');
             const TLogoBlobID id(100500, 1, Step++, 0, data.size(), 0);
             Env.Runtime->WrapInActorContext(edge, [&] {
                 SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
@@ -349,7 +352,7 @@ namespace NBridgeTest {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fill(ev->Record);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
         return edge;
     }
 
@@ -766,7 +769,7 @@ namespace NBridgeTest {
     // current generation of the group as the node knows it
     inline ui32 GetNodeGroupGeneration(TEnvironmentSetup& env, ui32 groupId, ui32 nodeId) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
             new TEvNodeWardenQueryGroupInfo(groupId)), nodeId);
         auto info = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(edge, false);
         UNIT_ASSERT_C(info->Get()->Record.HasGroup(), info->Get()->Record.DebugString());
@@ -856,6 +859,20 @@ namespace NBridgeTest {
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
     }
 
+    inline void SetBridgeSyncTotalRate(TEnvironmentSetup& env, ui64 total) {
+        NKikimrBlobStorage::TConfigRequest request;
+        request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncTotalRateBytesPerSecond(total);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    }
+
+    inline void SetBridgeSyncVerticalSlots(TEnvironmentSetup& env, ui32 verticalSlots) {
+        NKikimrBlobStorage::TConfigRequest request;
+        request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncVerticalSlots(verticalSlots);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    }
+
     // Follows the syncers of dynamic groups as BSC assigns them to nodes, and holds their completions on demand, so that
     // they stay running. Updates for different nodes may come in any order, so the numbers are exact when things settle.
     struct TSyncerTracker {
@@ -908,6 +925,26 @@ namespace NBridgeTest {
             Held.pop_front();
             Released.insert(ev->Get<NStorage::TEvNodeWardenNotifySyncerFinished>());
             env.Runtime->Send(ev.release(), nodeId);
+        }
+
+        // the held completion of the syncer of the target group, nullptr if there is none
+        NStorage::TEvNodeWardenNotifySyncerFinished *FindHeld(ui32 targetGroupId) {
+            for (auto& [nodeId, ev] : Held) {
+                if (auto *msg = ev->Get<NStorage::TEvNodeWardenNotifySyncerFinished>(); msg->TargetGroupId.GetRawId() == targetGroupId) {
+                    return msg;
+                }
+            }
+            return nullptr;
+        }
+
+        void Release(TEnvironmentSetup& env, ui32 targetGroupId) {
+            const auto *msg = FindHeld(targetGroupId);
+            UNIT_ASSERT(msg);
+            const auto it = std::ranges::find_if(Held, [&](const auto& held) {
+                return held.second->template Get<NStorage::TEvNodeWardenNotifySyncerFinished>() == msg;
+            });
+            std::swap(*it, Held.front());
+            ReleaseOne(env);
         }
 
         // lets held syncers finish one by one until the condition is met, checking the number of the running ones

@@ -190,11 +190,13 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 }
 
 bool IsSupportedObject(TStringBuf& key) {
-    return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
+    const bool matched = key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
+        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateExternalTable().FileName);
+    return matched && (key.empty() || key.EndsWith('/'));
 }
 
 template <typename TSettings>
@@ -581,13 +583,19 @@ void TCommandImportFileBase::Config(TConfig& config) {
 
     const TImportFileSettings defaults;
     config.Opts->AddLongOption("batch-bytes",
-            "Use portions of this size in bytes to parse and upload file data."
-            " Remember that in worse case memory consumption will be: \n"
-            "    batch-bytes * (threads * 2 + max-in-flight)")
+            "Target input size per batch in bytes. Parsed values and pending requests can use more memory.")
         .DefaultValue(HumanReadableSize(defaults.BytesPerRequest_, SF_BYTES)).StoreResult(&BytesPerRequest);
-    config.Opts->AddLongOption("max-in-flight",
-        "Maximum number of in-flight requests; increase to load big files faster (more memory needed)")
-        .DefaultValue(defaults.MaxInFlightRequests_).StoreResult(&MaxInFlightRequests);
+    auto& maxInFlight = config.Opts->AddLongOption("max-in-flight",
+            "Maximum number of concurrent requests. Lower this to reduce memory usage.")
+        .StoreResult(&MaxInFlightRequests);
+    if (InputFormat == EDataFormat::Csv || InputFormat == EDataFormat::Tsv) {
+        // Keep fewer protobuf batches in memory when parsing outpaces the server.
+        MaxInFlightRequests = 50;
+        maxInFlight.ManualDefaultValueDescription(TStringBuilder()
+            << MaxInFlightRequests << " for tvalue, " << defaults.MaxInFlightRequests_ << " for Apache Arrow");
+    } else {
+        maxInFlight.DefaultValue(defaults.MaxInFlightRequests_);
+    }
     config.Opts->AddLongOption("threads",
         "Maximum number of threads; number of available processors if not specified")
         .DefaultValue(defaults.Threads_).StoreResult(&Threads);
@@ -699,7 +707,7 @@ void TCommandImportFromCsv::Config(TConfig& config) {
             "String with column names that replaces header")
         .RequiredArgument("STR").StoreResult(&HeaderRow);
     config.Opts->AddLongOption("newline-delimited",
-            "No newline characters inside records, enables some import optimizations (see docs)")
+            "Use the optimized protobuf importer for input with no newlines inside records")
         .StoreTrue(&NewlineDelimited);
     TStringStream description;
     description << "Format that data will be serialized to before sending to YDB. Available options: ";
@@ -708,6 +716,7 @@ void TCommandImportFromCsv::Config(TConfig& config) {
         << "\n    " << "A default YDB protobuf format";
     description << "\n  " << colors.BoldColor() << "arrow" << colors.OldColor()
         << "\n    " << "Apache Arrow format";
+    description << "\nWith --newline-delimited, the importer always uses tvalue.";
     description << "\nDefault: " << colors.CyanColor() << "\"" << "tvalue" << "\"" << colors.OldColor() << ".";
     config.Opts->AddLongOption("send-format", description.Str())
         .RequiredArgument("STRING").StoreResult(&SendFormat)
@@ -719,6 +728,15 @@ void TCommandImportFromCsv::Config(TConfig& config) {
     config.Opts->AddLongOption("null-value", "Value that would be interpreted as NULL, no NULL value by default")
             .RequiredArgument("STRING").StoreResult(&NullValue);
     // TODO: quoting/quote_char
+}
+
+void TCommandImportFromCsv::Parse(TConfig& config) {
+    TCommandImportFileBase::Parse(config);
+    // UpsertCsvByBlocks always sends TValue batches, including when reading from stdin.
+    const bool sendsArrow = !NewlineDelimited && SendFormat == ESendFormat::ApacheArrow;
+    if (sendsArrow && !config.ParseResult->Has("max-in-flight")) {
+        MaxInFlightRequests = TImportFileSettings().MaxInFlightRequests_;
+    }
 }
 
 int TCommandImportFromCsv::Run(TConfig& config) {

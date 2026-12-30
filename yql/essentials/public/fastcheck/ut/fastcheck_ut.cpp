@@ -1,4 +1,5 @@
 #include <yql/essentials/public/fastcheck/fastcheck.h>
+#include <yql/essentials/public/abi_impl/test_langver.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 using namespace NYql;
@@ -7,7 +8,7 @@ using namespace NYql::NFastCheck;
 Y_UNIT_TEST_SUITE(TFastCheckTests) {
 Y_UNIT_TEST(ParsePureYqlGood) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = false;
     options.ParseOnly = true;
     TIssues errors;
@@ -17,7 +18,7 @@ Y_UNIT_TEST(ParsePureYqlGood) {
 
 Y_UNIT_TEST(ParsePureYqlBad) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = false;
     options.ParseOnly = true;
     TIssues errors;
@@ -27,7 +28,7 @@ Y_UNIT_TEST(ParsePureYqlBad) {
 
 Y_UNIT_TEST(ParsePureSqlGood) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = true;
     TIssues errors;
@@ -37,7 +38,7 @@ Y_UNIT_TEST(ParsePureSqlGood) {
 
 Y_UNIT_TEST(ParsePureSqlBad) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = true;
     TIssues errors;
@@ -47,7 +48,7 @@ Y_UNIT_TEST(ParsePureSqlBad) {
 
 Y_UNIT_TEST(CompilePureYqlBad) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = false;
     options.ParseOnly = false;
     TIssues errors;
@@ -57,7 +58,7 @@ Y_UNIT_TEST(CompilePureYqlBad) {
 
 Y_UNIT_TEST(CompileTableSqlGood) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = false;
     options.ClusterMapping["plato"] = YtProviderName;
@@ -68,7 +69,7 @@ Y_UNIT_TEST(CompileTableSqlGood) {
 
 Y_UNIT_TEST(CompileTableSqlBad) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = false;
     TIssues errors;
@@ -78,7 +79,7 @@ Y_UNIT_TEST(CompileTableSqlBad) {
 
 Y_UNIT_TEST(CompileLibrary) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.IsLibrary = true;
     TIssues errors;
@@ -88,7 +89,7 @@ Y_UNIT_TEST(CompileLibrary) {
 
 Y_UNIT_TEST(CompileSqlWithLibsGood) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = false;
     options.SqlLibs["foo.sql"] = "$x = 1; export $x;";
@@ -99,7 +100,7 @@ Y_UNIT_TEST(CompileSqlWithLibsGood) {
 
 Y_UNIT_TEST(ParseSqlWithBadLib) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = true;
     options.SqlLibs["foo.sql"] = "$x = 1; zexport $x;";
@@ -110,7 +111,7 @@ Y_UNIT_TEST(ParseSqlWithBadLib) {
 
 Y_UNIT_TEST(CompileSqlWithUnresolvedLib) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = false;
     options.SqlLibs["foo.sql"] = "$x = 1; export $x;";
@@ -121,7 +122,7 @@ Y_UNIT_TEST(CompileSqlWithUnresolvedLib) {
 
 Y_UNIT_TEST(ParseSqlWithUnresolvedLib) {
     TOptions options;
-    options.LangVer = GetMaxReleasedLangVersion();
+    options.LangVer = TestLangVersion;
     options.IsSql = true;
     options.ParseOnly = true;
     options.SqlLibs["foo.sql"] = "$x = 1; export $x;";

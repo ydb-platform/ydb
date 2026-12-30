@@ -120,7 +120,7 @@ public:
 
     template <class TColumnPredicate>
     TConclusion<std::optional<TResolvedPath>> ResolvePath(const TJsonPathBuf jsonPath, const TColumnPredicate& isColumnAvailable) const {
-        auto parsed = ParseJsonPath(jsonPath);
+        auto parsed = ParseJsonPathAsSubcolumn(jsonPath);
         if (parsed.IsFail()) {
             return TConclusionStatus::Fail(parsed.GetErrorMessage());
         }
@@ -335,7 +335,7 @@ inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
 
 inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
     const TDictStats& columnsStats, const TDictStats& othersStats, const TJsonPathBuf path) {
-    auto parsed = ParseJsonPath(path);
+    auto parsed = ParseJsonPathAsSubcolumn(path);
     if (parsed.IsFail()) {
         return TConclusionStatus::Fail(parsed.GetErrorMessage());
     }

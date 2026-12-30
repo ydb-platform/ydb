@@ -49,6 +49,11 @@ namespace {
             ythrow yexception() << "handle construction failed";
         }
     };
+
+    void AssertBundledLayout(const IEventHandle* handle, const IEventBase* payload) {
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(handle) + sizeof(IEventHandle),
+            reinterpret_cast<uintptr_t>(payload));
+    }
 }
 
 Y_UNIT_TEST_SUITE(EventBundle) {
@@ -70,7 +75,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
             DEFINE_SIMPLE_NONLOCAL_EVENT(TEvWire, "wire")
         };
         auto* payload = NewEvent<TEvWire>();
-        auto event = IEventHandle::CreateUnique(TActorId{}, TActorId{}, payload);
+        auto event = IEventHandle::MakeUnique(TActorId{}, TActorId{}, payload);
         UNIT_ASSERT_VALUES_EQUAL(event->Get<TEvWire>(), payload);
         auto detached = event->ReleaseBase();
         event.reset();
@@ -80,16 +85,29 @@ Y_UNIT_TEST_SUITE(EventBundle) {
     Y_UNIT_TEST(ExplicitLocalAllocationSurvivesRewrapping) {
         std::atomic<unsigned> destroyed = 0;
         IEventBase* payload = NewEvent<TEvTracked>(destroyed);
-        auto first = IEventHandle::CreateUnique(TActorId{}, TActorId{}, payload, 0, 37);
+        auto first = IEventHandle::MakeUnique(TActorId{}, TActorId{}, payload, 0, 37);
         UNIT_ASSERT_VALUES_EQUAL(first->GetBase(), payload);
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(payload));
-        auto second = IEventHandle::CreateUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
+        AssertBundledLayout(first.get(), payload);
+        auto second = IEventHandle::MakeUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
         UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
         std::thread consumer([&] { second.reset(); });
         first.reset();
         consumer.join();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    }
+
+    Y_UNIT_TEST(LegacyFactoriesPreserveBundledOwnership) {
+        std::atomic<unsigned> destroyed = 0;
+        auto* payload = NewEvent<TEvTracked>(destroyed);
+        std::unique_ptr<IEventHandle> first(IEventHandle::Create({}, {}, payload, 0, 37));
+        UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
+        AssertBundledLayout(first.get(), payload);
+        auto second = IEventHandle::CreateUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
+        first.reset();
+        UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
+        second.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }
 
@@ -104,19 +122,19 @@ Y_UNIT_TEST_SUITE(EventBundle) {
 
     Y_UNIT_TEST(HandleConstructionFailureReleasesOrdinaryPayload) {
         unsigned failed = 0;
-        UNIT_ASSERT_EXCEPTION(IEventHandle::CreateUnique(TActorId{}, TActorId{}, new TEvThrowing(failed, false)), yexception);
+        UNIT_ASSERT_EXCEPTION(IEventHandle::MakeUnique(TActorId{}, TActorId{}, new TEvThrowing(failed, false)), yexception);
         UNIT_ASSERT_VALUES_EQUAL(failed, 1);
     }
 
     Y_UNIT_TEST(HandleConstructionFailureReleasesReservedPayload) {
         unsigned destroyed = 0;
-        UNIT_ASSERT_EXCEPTION(IEventHandle::CreateUnique(TActorId{}, TActorId{}, NewEvent<TEvThrowing>(destroyed, false)), yexception);
+        UNIT_ASSERT_EXCEPTION(IEventHandle::MakeUnique(TActorId{}, TActorId{}, NewEvent<TEvThrowing>(destroyed, false)), yexception);
         UNIT_ASSERT_VALUES_EQUAL(destroyed, 1);
     }
 
     Y_UNIT_TEST(PlainNewHasNoReservedEnvelope) {
         std::atomic<unsigned> destroyed = 0;
-        auto event = IEventHandle::CreateUnique(TActorId{}, TActorId{}, new TEvTracked(destroyed));
+        auto event = IEventHandle::MakeUnique(TActorId{}, TActorId{}, new TEvTracked(destroyed));
         auto payload = event->ReleaseBase();
         event.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
@@ -127,9 +145,8 @@ Y_UNIT_TEST_SUITE(EventBundle) {
     Y_UNIT_TEST(UniqueOwnerTransfersPayloadToReservedHandle) {
         std::atomic<unsigned> destroyed = 0;
         auto event = MakeEventUnique<TEvTracked>(destroyed);
-        auto handle = IEventHandle::CreateUnique(TActorId{}, TActorId{}, event.release());
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(handle.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(handle->GetBase()));
+        auto handle = IEventHandle::MakeUnique(TActorId{}, TActorId{}, event.release());
+        AssertBundledLayout(handle.get(), handle->GetBase());
         handle.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }

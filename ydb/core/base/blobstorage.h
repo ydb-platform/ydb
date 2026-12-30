@@ -68,7 +68,7 @@ inline IEventHandle *CreateEventForBSProxy(TActorId sender, TActorId recipient, 
     std::unique_ptr<IEventBase> ptr(ev);
     const ui32 flags = NActors::IEventHandle::FlagTrackDelivery | NActors::IEventHandle::FlagForwardOnNondelivery;
     const TActorId nw = MakeBlobStorageNodeWardenID(sender.NodeId());
-    return IEventHandle::Create(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
+    return IEventHandle::New(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
 }
 
 inline IEventHandle *CreateEventForBSProxy(TActorId sender, ui32 groupId, IEventBase *ev, ui64 cookie, NWilson::TTraceId traceId = {}) {
@@ -768,6 +768,9 @@ struct TEvBlobStorage {
         // Capture time and pool on first receipt by the logical bridge. Restarts keep both on the original event.
         TMonotonic BridgeProxyStartTime;
         std::shared_ptr<const TBridgeProxyPoolCounters> BridgeProxyPoolCounters;
+        // When the bridge stops waiting for failing piles to leave data quorum. The first error held sets it, and restarts
+        // keep it on the original event, so the total wait is limited.
+        std::optional<TMonotonic> BridgeFailoverWaitDeadline;
 
         // Admission hint deciding whether the write this request performs -- the put itself, or the
         // restore a MustRestoreFirst read triggers -- is still accepted when the group is low on
@@ -1124,6 +1127,9 @@ struct TEvBlobStorage {
         bool CollectDebugInfo = false; // collect query debug info and return in response
         bool ReportDetailedPartMap = false;
         bool PhantomCheck = false;
+        // Valid only with PhantomCheck. A VDisk from this set (a bit for each order number) can still apply a delayed write, so
+        // the absence of a part on it proves nothing.
+        ui64 PhantomCheckUnfencedDisks = 0;
         // Replication requests complete physical parts (explicit part IDs, zero shift and size).
         // Exclude this group order number in ForceGroupGeneration. Unavailable parts return ERROR.
         std::optional<ui32> ReplicationTarget;
@@ -1161,9 +1167,11 @@ struct TEvBlobStorage {
             , CollectDebugInfo(origin.CollectDebugInfo)
             , ReportDetailedPartMap(origin.ReportDetailedPartMap)
             , PhantomCheck(origin.PhantomCheck)
+            , PhantomCheckUnfencedDisks(origin.PhantomCheckUnfencedDisks)
             , ReplicationTarget(origin.ReplicationTarget)
             , ReplicationQueues(origin.ReplicationQueues)
             , Decommission(origin.Decommission)
+            , DoNotReportIndexRestoreGetMissingBlobs(origin.DoNotReportIndexRestoreGetMissingBlobs)
             , ReaderTabletData(origin.ReaderTabletData)
             , ForceBlockTabletData(origin.ForceBlockTabletData)
         {
@@ -2316,6 +2324,7 @@ struct TEvBlobStorage {
         bool IsMonitored = true;
 
         bool IgnoreBlock = false;
+        bool RequirePromotionQuorum = false; // Mirror3dc repair also needs the next configuration's acknowledgements
 
         bool Decommission = false;
         ui64 DecommissionTabletId = 0; // bind cleanup to the depot that issued it
@@ -2338,6 +2347,7 @@ struct TEvBlobStorage {
             , IsMultiCollectAllowed(origin.IsMultiCollectAllowed)
             , IsMonitored(origin.IsMonitored)
             , IgnoreBlock(origin.IgnoreBlock)
+            , RequirePromotionQuorum(origin.RequirePromotionQuorum)
             , Decommission(origin.Decommission)
             , DecommissionTabletId(origin.DecommissionTabletId)
             , WriteSource(origin.WriteSource)
@@ -2703,6 +2713,9 @@ struct TEvBlobStorage {
 
             // Masks of subgroup positions holding each part, populated for a placement scan.
             TStackVec<ui16, TBlobStorageGroupType::MaxTotalParts> PartDisks{};
+            // The placement scan has found all the parts in their places, so there is nothing to restore. It isn't set when
+            // this is not known, which is always the case for groups without VDisks and for mirror-3-dc not in normal state.
+            bool Complete = false;
 
             TString ToString() const {
                 TStringStream str;

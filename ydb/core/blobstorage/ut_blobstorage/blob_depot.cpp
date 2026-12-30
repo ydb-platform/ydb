@@ -72,8 +72,8 @@ void RebootBlobDepotTablet(TEnvironmentSetup& env, ui64 blobDepotTabletId) {
     const TActorId sender = runtime.AllocateEdgeActor(1);
 
     auto* poison = new NActors::TEvents::TEvPoison();
-    auto* nested = IEventHandle::Create(TActorId(), sender, poison);
-    runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvForward>(blobDepotTabletId, nested)),
+    auto* nested = IEventHandle::New(TActorId(), sender, poison);
+    runtime.Send(IEventHandle::New(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvForward>(blobDepotTabletId, nested)),
         sender.NodeId());
 
     {
@@ -83,7 +83,7 @@ void RebootBlobDepotTablet(TEnvironmentSetup& env, ui64 blobDepotTabletId) {
     }
 
     env.Sim(TDuration::Seconds(5));
-    runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(blobDepotTabletId, TActorId())), sender.NodeId());
+    runtime.Send(IEventHandle::New(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(blobDepotTabletId, TActorId())), sender.NodeId());
     env.Sim(TDuration::MilliSeconds(100));
     runtime.DestroyActor(sender);
 }
@@ -158,7 +158,7 @@ void CheckRangeWaitsForFinalResolve(bool reverse, bool finalError) {
                     final->Record.ClearResolvedKeys();
                 }
                 agent = ev->Recipient;
-                lastPage = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, final.release(), ev->Flags, ev->Cookie);
+                lastPage = IEventHandle::MakeUnique(ev->Recipient, ev->Sender, final.release(), ev->Flags, ev->Cookie);
                 lastPageNodeId = nodeId;
                 record.SetStatus(NKikimrProto::OVERRUN);
                 record.MutableResolvedKeys()->DeleteSubrange(1, 1);
@@ -325,6 +325,21 @@ void CheckReadFailure(EReadFailure failure) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BlobDepot) {
+    Y_UNIT_TEST(HiveStartsWithFakeConfigDispatcher) {
+        TEnvironmentSetup env({.NodeCount = 1, .SetupHive = true, .UseFakeConfigDispatcher = true});
+        const auto hive = env.Runtime->GetDomainsInfo()->GetHive();
+        const auto expectHiveReady = [&] {
+            const auto edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+            env.Runtime->SendToPipe(hive, edge, NActors::NewEvent<TEvHive::TEvRequestHiveInfo>(), 0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+            UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvHive::TEvResponseHiveInfo>(edge, true, env.Now() + TDuration::Seconds(10)));
+        };
+
+        expectHiveReady();
+        env.RebootTablet(hive);
+        expectHiveReady();
+    }
+
     Y_UNIT_TEST_TWIN(GetDeadline, holdResolve) {
         CheckReadFailure<TEvBlobStorage::TEvGet, TEvBlobStorage::TEvGetResult>(
             holdResolve ? EReadFailure::HeldResolve : EReadFailure::HeldRead);
@@ -1594,6 +1609,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
                 cursor ? std::optional<ui64>(0) : std::nullopt,
                 cursor ? std::optional(std::tuple<ui64, ui8>{}) : std::nullopt, cursor, true, true);
+            request->IncludePartPlacement = true; // the syncer sets it for any target, and there are no parts to report here
             return send(std::move(request), fence, std::type_identity<TEvBlobStorage::TEvAssimilateResult>{});
         };
         auto first = scan(std::nullopt, generation);
@@ -1615,6 +1631,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Blobs.size() + next->Get()->Blobs.size(), 1025);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Blobs.back().Id, id);
         UNIT_ASSERT(next->Get()->Blobs.back().HasData);
+        UNIT_ASSERT(!next->Get()->Blobs.back().Complete); // so the syncer checks the blob with an index query
         UNIT_ASSERT(next->Get()->Blobs.back().Keep);
         UNIT_ASSERT(scan(id, generation)->Get()->Blobs.empty());
 
@@ -1909,7 +1926,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             tablet = ready->Get()->ActorId;
         };
         auto run = [&](T::EAction action) {
-            runtime.Send(IEventHandle::Create(tablet, owner,
+            runtime.Send(IEventHandle::New(tablet, owner,
                 T::MakeRequest(action, owner, keyIndexInDescriptor, groupIndexesInDescriptor)), owner.NodeId());
             UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvents::TEvWakeup>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
         };
@@ -1943,7 +1960,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             }
             return true;
         };
-        runtime.Send(IEventHandle::Create(tablet, owner, NActors::NewEvent<NFake::TEvCompact>(T::TableId, true)), owner.NodeId());
+        runtime.Send(IEventHandle::New(tablet, owner, NActors::NewEvent<NFake::TEvCompact>(T::TableId, true)), owner.NodeId());
         UNIT_ASSERT(env.WaitForEdgeActorEvent<NFake::TEvCompacted>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
         WaitForS3Condition(env, [&] { return hotData && hotDescriptor && !coldData.empty(); });
         runtime.FilterFunction = {};
@@ -1960,7 +1977,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         }
 
         // The second node has never cached pages from this tablet.
-        runtime.Send(IEventHandle::Create(bootstrapper, owner, new TEvents::TEvPoisonPill), owner.NodeId());
+        runtime.Send(IEventHandle::New(bootstrapper, owner, new TEvents::TEvPoisonPill), owner.NodeId());
         WaitForS3Condition(env, [&] { return !runtime.GetActor(tablet); });
         runtime.DestroyActor(owner);
         boot(2);
@@ -2213,7 +2230,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         const auto second = runtime.AllocateEdgeActor(node);
         const auto getRouter = [&] { return runtime.GetNode(node)->ActorSystem->LookupLocalService(service); };
         auto acquire = [&](TActorId sender, ui32 generation, const TString& bucket) {
-            runtime.Send(IEventHandle::Create(warden, sender, NActors::NewEvent<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>(
+            runtime.Send(IEventHandle::New(warden, sender, NActors::NewEvent<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>(
                 tablet, generation, MakeS3Settings(bucket))), node);
             auto reply = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenBlobDepotS3RouterReady>(sender, false,
                 runtime.GetClock() + TDuration::Seconds(2));
@@ -2222,7 +2239,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             return reply->Get()->Router;
         };
         auto release = [&](TActorId sender, ui32 generation) {
-            runtime.Send(IEventHandle::Create(warden, sender, NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(
+            runtime.Send(IEventHandle::New(warden, sender, NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(
                 tablet, generation)), node);
         };
 
@@ -2245,7 +2262,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         runtime.FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(getRouter(), current);
         auto request = Aws::S3::Model::PutObjectRequest().WithBucket(destination).WithKey("new-key");
-        runtime.Send(IEventHandle::Create(service, second, new TEvPutObjectRequest(request, "value")), node);
+        runtime.Send(IEventHandle::New(service, second, new TEvPutObjectRequest(request, "value")), node);
         const auto result = env.WaitForEdgeActorEvent<TEvPutObjectResponse>(second, false, runtime.GetClock() + TDuration::Seconds(10));
         UNIT_ASSERT(result && result->Get()->IsSuccess());
         auto* storage = Singleton<TFakeExternalStorage>();
@@ -2274,7 +2291,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                         auto incoming = request->Reverse();
                         incoming->Endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
                         auto reply = incoming->CreateResponseOK("proxy.test:3128", "text/plain");
-                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                        runtime.Send(IEventHandle::New(ev->Sender, ev->Recipient,
                             NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(request, reply->Reverse(request))), node);
                     }
                     return false;
@@ -2296,7 +2313,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                 auto req = Aws::S3::Model::PutObjectRequest().WithBucket(bucket).WithKey("probe");
                 auto ctx = std::make_shared<TS3PutContext>(TActivationContext::Monotonic() + TDuration::Seconds(1),
                     TS3PutContext::ESource::Agent);
-                TActivationContext::Send(IEventHandle::Create(router(), edge, new TEvPutObjectRequest(req, TString(data), std::move(ctx))));
+                TActivationContext::Send(IEventHandle::New(router(), edge, new TEvPutObjectRequest(req, TString(data), std::move(ctx))));
             });
             auto reply = env.WaitForEdgeActorEvent<TEvPutObjectResponse>(edge, false, runtime.GetClock() + TDuration::Seconds(2));
             UNIT_ASSERT(reply);
@@ -2353,7 +2370,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         }
         UNIT_ASSERT(node);
         const auto oldOwner = runtime.AllocateEdgeActor(node);
-        runtime.Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), oldOwner,
+        runtime.Send(IEventHandle::New(MakeBlobStorageNodeWardenID(node), oldOwner,
             NActors::NewEvent<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>(tablet, 0, oldSettings)), node);
         const auto oldRoute = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenBlobDepotS3RouterReady>(oldOwner, false,
             runtime.GetClock() + TDuration::Seconds(2));
@@ -3233,7 +3250,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         if (restartTablet) {
             RebootBlobDepotTablet(env, tablet);
         } else {
-            runtime.Send(IEventHandle::Create(pipe, writer, new TEvents::TEvPoisonPill), writer.NodeId());
+            runtime.Send(IEventHandle::New(pipe, writer, new TEvents::TEvPoisonPill), writer.NodeId());
         }
         WaitForS3Condition(env, [&] { return firstDeleteCompleted; });
 
@@ -3450,7 +3467,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                         auto result = get.MakeErrorResponse(NKikimrProto::DEADLINE, "source timeout",
                             TGroupId::FromValue(GroupIDFromBlobStorageProxyID(ev->Recipient)));
                         runtime.Schedule(get.Deadline - runtime.GetClock() - TDuration::MilliSeconds(1),
-                            IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nullptr, nodeId);
+                            IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nullptr, nodeId);
                     }
                     return false;
                 }
@@ -3645,7 +3662,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                 error.SetResponseCode(requestTimeout ? Aws::Http::HttpResponseCode::REQUEST_TIMEOUT : Aws::Http::HttpResponseCode::FORBIDDEN);
                 const auto& key = ev->Get<TEvPutObjectRequest>()->GetRequest().GetKey();
                 auto* reply = new TEvPutObjectResponse(TString(key.data(), key.size()), Aws::S3::S3Error(std::move(error)));
-                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply, 0, ev->Cookie), node);
+                env.Runtime->Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(), reply, 0, ev->Cookie), node);
                 return false;
             }
             cleanup |= type == TEvHeadObjectRequest::EventType || type == TEvDeleteObjectRequest::EventType ||
@@ -3991,7 +4008,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
                 outstanding.emplace(objects[i].GetKey());
             }
             partial = true;
-            runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), new TEvDeleteObjectsResponse(result)), node);
+            runtime.Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(), new TEvDeleteObjectsResponse(result)), node);
             return false;
         };
         CollectS3GroupThrough(env, edge, group, id(6));
@@ -4588,7 +4605,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             }
             failed = true;
             const TActorId recipient = ev->GetRecipientRewrite();
-            env.Runtime->Send(IEventHandle::Create(recipient, ev->Sender, new TEvents::TEvUndelivered(
+            env.Runtime->Send(IEventHandle::New(recipient, ev->Sender, new TEvents::TEvUndelivered(
                 NWrappers::NExternalStorage::EvGetObjectRequest, TEvents::TEvUndelivered::ReasonActorUnknown)),
                 recipient.NodeId());
             return false;

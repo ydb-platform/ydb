@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: ydb
-Version: 3.38.1
+Version: 3.40.1
 Summary: YDB Python SDK
 Home-page: http://github.com/ydb-platform/ydb-python-sdk
 Author: Yandex LLC
@@ -25,7 +25,7 @@ Requires-Dist: aiohttp<4
 Provides-Extra: yc
 Requires-Dist: yandexcloud; extra == "yc"
 Provides-Extra: opentelemetry
-Requires-Dist: opentelemetry-api>=1.0.0; extra == "opentelemetry"
+Requires-Dist: opentelemetry-api>=1.12.0; extra == "opentelemetry"
 Dynamic: author
 Dynamic: author-email
 Dynamic: classifier

@@ -11,17 +11,12 @@ namespace {
 
 static const NLogging::TLogger Logger("Test");
 
-class TFairThrottlerIpcTest
-    : public ::testing::TestWithParam<std::tuple<bool, bool>>
-{ };
-
-TEST_P(TFairThrottlerIpcTest, ShareBuckets)
+TEST(TFairThrottlerIpcTest, ShareBuckets)
 {
     std::string path = (GetOutputPath() / ToString(TGuid::Create())).GetPath();
 
-    auto [useShmemA, useShmemB] = GetParam();
-    auto a = CreateFairThrottlerFileIpc(path, useShmemA, Logger);
-    auto b = CreateFairThrottlerFileIpc(path, useShmemB, Logger);
+    auto a = CreateFairThrottlerFileIpc(path, Logger);
+    auto b = CreateFairThrottlerFileIpc(path, Logger);
 
     ASSERT_TRUE(a->TryLock());
     ASSERT_FALSE(b->TryLock());
@@ -37,7 +32,7 @@ TEST_P(TFairThrottlerIpcTest, ShareBuckets)
     auto b1 = b->ListBuckets()[0];
     for (int i = 0; i < 100; i++) {
         b0->GetState()->Limit.store(i);
-        EXPECT_EQ(b0->GetState()->Limit.load(), i);
+        EXPECT_EQ(b1->GetState()->Limit.load(), i);
     }
 
     b0.Reset();
@@ -45,15 +40,6 @@ TEST_P(TFairThrottlerIpcTest, ShareBuckets)
     ASSERT_EQ(0u, a->ListBuckets().size());
     ASSERT_EQ(0u, b->ListBuckets().size());
 }
-
-INSTANTIATE_TEST_SUITE_P(
-    TFairThrottlerIpcTest,
-    TFairThrottlerIpcTest,
-    ::testing::Values(
-        std::tuple(false, false),
-        std::tuple(false,  true),
-        std::tuple( true, false),
-        std::tuple( true,  true)));
 
 ////////////////////////////////////////////////////////////////////////////////
 

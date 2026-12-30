@@ -7,6 +7,7 @@
 
 #include <util/string/builder.h>
 #include <util/generic/set.h>
+#include <util/generic/yexception.h>
 
 namespace NYT {
 
@@ -20,6 +21,12 @@ TAttemptLimitedRetryPolicy::TAttemptLimitedRetryPolicy(ui32 attemptLimit, const 
 void TAttemptLimitedRetryPolicy::NotifyNewAttempt()
 {
     ++Attempt_;
+}
+
+void TAttemptLimitedRetryPolicy::DiscountLastAttempt()
+{
+    Y_ENSURE(Attempt_ > 0, "Cannot discount an attempt when the attempt count is zero");
+    --Attempt_;
 }
 
 TMaybe<TDuration> TAttemptLimitedRetryPolicy::OnGenericError(const std::exception& e)
@@ -69,6 +76,11 @@ public:
             ythrow TRequestRetriesTimeout() << "retry timeout exceeded (timeout: " << Timeout_ << ")";
         }
         RetryPolicy_->NotifyNewAttempt();
+    }
+
+    void DiscountLastAttempt() override
+    {
+        RetryPolicy_->DiscountLastAttempt();
     }
 
     TMaybe<TDuration> OnGenericError(const std::exception& e) override

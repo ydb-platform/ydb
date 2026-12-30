@@ -1,0 +1,1 @@
+Improved CSV and TSV import performance for string and numeric columns. To reduce memory usage, CSV and TSV imports using protobuf, including `--newline-delimited`, now default to 50 concurrent requests instead of 100. You can override this limit with `--max-in-flight`.

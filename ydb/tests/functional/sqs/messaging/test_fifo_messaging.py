@@ -229,22 +229,6 @@ class SqsFifoMessagingTest(KikimrSqsTestBase):
         }
         assert_that(self._get_counter_value(counters, delete_counter_labels, 0), equal_to(1))
 
-        if self._is_topic_migration_stage():
-            return
-
-        # break a queue and check failure
-        self._break_queue(self._username, self.queue_name, True)
-
-        handle_2 = self.read_result[0]['ReceiptHandle']
-
-        def call_delete():
-            self._sqs_api.delete_message(self.queue_url, handle_2)
-
-        assert_that(
-            call_delete,
-            raises(RuntimeError, pattern='InternalFailure')
-        )
-
     @pytest.mark.parametrize(**TABLES_FORMAT_PARAMS)
     def test_write_read_delete_many_groups(self, tables_format):
         self._init_with_params(tables_format=tables_format)

@@ -1047,6 +1047,40 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT_VALUES_EQUAL(params.MaxPartitionCount, Max<ui64>(50'000, maxShardsInPath));
     }
 
+    Y_UNIT_TEST_FLAG(ShouldChooseRowTopicPartitioningByPathShardLimit, exceedsLimit) {
+        // given
+        const ui64 tablePartitionCount = 8;
+        const ui64 keyRangeTopicShards = 5;
+        const ui64 maxShardsInPath = exceedsLimit ? keyRangeTopicShards - 1 : keyRangeTopicShards;
+        auto stream = GlobalReplicationStream(true, true);
+        stream.MutableStreamDescription()->ClearResolvedTimestampsIntervalMs();
+        TFeatureFlags featureFlags;
+        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+
+        // when
+        const auto params = NCdc::MakeCdcPqPartParams(stream, tablePartitionCount, maxShardsInPath, featureFlags);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(params.KeyRangeAutoPartitioning, !exceedsLimit);
+        UNIT_ASSERT_VALUES_EQUAL(params.ReplicationAutoPartitioning, exceedsLimit);
+        UNIT_ASSERT_VALUES_EQUAL(params.TotalGroupCount, exceedsLimit ? maxShardsInPath : tablePartitionCount);
+        UNIT_ASSERT_LE(params.ShardsToCreate(), maxShardsInPath);
+    }
+
+    Y_UNIT_TEST(ShouldPartitionTopicByKeyWhenGlobalKeyRangeTopicExceedsPathShardLimit) {
+        // given
+        const auto stream = GlobalReplicationStream(true, true);
+        TFeatureFlags featureFlags;
+        featureFlags.SetEnableCdcKeyRangePartitioning(true);
+
+        // when
+        const auto params = NCdc::MakeCdcPqPartParams(stream, 8, 4, featureFlags);
+
+        // then
+        UNIT_ASSERT(params.KeyRangeAutoPartitioning);
+        UNIT_ASSERT_VALUES_EQUAL(params.TotalGroupCount, 8);
+    }
+
     Y_UNIT_TEST(ShouldPartitionTopicByHashWhenKeyRangeFlagDisabledAndStreamSendsResolvedHeartbeats) {
         // given
         const ui64 maxShardsInPath = TSchemeLimits{}.MaxShardsInPath;
@@ -2767,7 +2801,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenResolvedTimestampsDisabled) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenResolvedTimestampsDisabled) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
@@ -2784,8 +2818,43 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+        });
+    }
+
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenRowKeyRangeTopicExceedsPathShardLimit) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 8
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TSchemeLimits limits;
+        limits.MaxShardsInPath = 4;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        auto stream = GlobalReplicationStream(true, true);
+        stream.MutableStreamDescription()->ClearResolvedTimestampsIntervalMs();
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
             NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
+        const auto& group = topic.GetPathDescription().GetPersQueueGroup();
+        UNIT_ASSERT(!group.GetPQTabletConfig().GetSplitByPartitionKey());
+        UNIT_ASSERT_VALUES_EQUAL(group.GetTotalGroupCount(), 4);
     }
 
     Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationStreamHasSchemaChanges) {
@@ -3551,6 +3620,70 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
               Format: ECdcStreamFormatProto
             }
         )", {NKikimrScheme::StatusPreconditionFailed});
+    }
+
+    Y_UNIT_TEST(ReplicationConsumerCleanupOnFrozenSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const auto token = NACLib::TUserToken("replication@builtin", {}).SerializeAsString();
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription { Name: "Feed" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto describe = [&] {
+            return DescribePrivatePath(runtime, "/MyRoot/Table/Feed/streamImpl").GetPathDescription().GetPersQueueGroup();
+        };
+        auto topic = describe();
+        const auto alter = [&](const auto& config, NKikimrScheme::EStatus status) {
+            auto* request = AlterPQGroupRequest(++txId, "/MyRoot/Table/Feed", "");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            auto& group = *tx.MutableAlterPersQueueGroup();
+            group.SetPathId(topic.GetPathId());
+            group.SetPartitionPerTablet(topic.GetPartitionPerTablet());
+            group.MutableAllocate()->SetName(topic.GetName()); // Round-tripped by ALTER with FillAllocatePQ.
+            *group.MutablePQTabletConfig() = config;
+            group.MutablePQTabletConfig()->ClearPartitionKeySchema();
+            request->Record.SetUserToken(token);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, status);
+            if (status == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+
+        auto config = topic.GetPQTabletConfig();
+        config.AddConsumers()->SetName("application");
+        auto& consumer = *config.AddConsumers();
+        consumer.SetName("mirror");
+        consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        alter(config, NKikimrScheme::StatusAccepted);
+
+        runtime.GetAppData().FeatureFlags.SetEnableClientModifications(false);
+        config = describe().GetPQTabletConfig();
+        auto wrongConsumer = config;
+        wrongConsumer.MutableConsumers()->DeleteSubrange(0, 1);
+        alter(wrongConsumer, NKikimrScheme::StatusPreconditionFailed);
+
+        config.MutableConsumers()->RemoveLast();
+        auto mixed = config;
+        mixed.MutablePartitionConfig()->SetLifetimeSeconds(7200);
+        alter(mixed, NKikimrScheme::StatusPreconditionFailed);
+        alter(config, NKikimrScheme::StatusAccepted);
+        const auto result = describe().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(result.ConsumersSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetConsumers(0).GetName(), "application");
     }
 
     Y_UNIT_TEST(ClientModificationsAsyncReplicationFeed) {

@@ -496,12 +496,26 @@ bool IsEqWidthHistogramPointEstimateType(const TString& columnType) {
     return supported.contains(columnType);
 }
 
+double EstimateColumnEquality(const TOptimizerStatistics& left, const TString& leftName,
+                              const TOptimizerStatistics& right, const TString& rightName, bool negated) {
+    if (left.ColumnStatistics && right.ColumnStatistics) {
+        const auto lhs = EqualitySelectivityByDistinctCount(FindColumnStatistics(left, leftName));
+        const auto rhs = EqualitySelectivityByDistinctCount(FindColumnStatistics(right, rightName));
+        if (lhs && rhs) {
+            // With containment of the smaller domain, P(x = y) = 1 / max(NDV).
+            const double selectivity = std::min(lhs.GetRef(), rhs.GetRef());
+            return negated ? 1.0 - selectivity : selectivity;
+        }
+    }
+    return TWO_COLUMNS_DEFAULT_SELECTIVITY;
+}
+
 double TPredicateSelectivityComputer::ComputeInequalitySelectivity(
     const TExprBase& left,
     const TExprBase& right,
     EInequalityPredicateType predicate
 ) {
-    if (IsAttribute(right) && IsConstantExprWithParams(left.Ptr())) {
+    if (IsAttribute(right) && Builder.IsConstantWithParams(left)) {
         return ComputeInequalitySelectivity(right, left, GetOppositePredicateType(predicate));
     }
 
@@ -512,9 +526,9 @@ double TPredicateSelectivityComputer::ComputeInequalitySelectivity(
         }
 
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
-        else if (IsConstantExprWithParams(right.Ptr())) {
+        else if (Builder.IsConstantWithParams(right)) {
             TString attributeName = attribute.GetRef();
-            if (!IsConstantExpr(right.Ptr())) {
+            if (!Builder.IsConstant(right)) {
                 return DefaultInequalitySelectivity(Stats, attributeName);
             }
 
@@ -541,7 +555,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
     const TExprBase& left,
     const TExprBase& right
 ) {
-    if (IsAttribute(right) && IsConstantExprWithParams(left.Ptr())) {
+    if (IsAttribute(right) && Builder.IsConstantWithParams(left)) {
         return ComputeEqualitySelectivity(right, left);
     }
 
@@ -552,7 +566,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
         }
 
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
-        else if (IsConstantExprWithParams(right.Ptr())) {
+        else if (Builder.IsConstantWithParams(right)) {
             TString attributeName = attribute.GetRef();
             if (!Stats || !Stats->ColumnStatistics) {
                 return DefaultEqualitySelectivity(Stats, attributeName);
@@ -563,7 +577,7 @@ double TPredicateSelectivityComputer::ComputeEqualitySelectivity(
             const bool distinctPreserved = PreservesDistinctValues(left);
             // A Decimal sketch holds the column's own values, which only an exact widening cast keeps
             const bool sketchApplies = distinctPreserved || !columnStats.Type.StartsWith("Decimal");
-            if (IsConstantExpr(right.Ptr())) {
+            if (Builder.IsConstant(right)) {
                 if (columnStats.CountMinSketch && Stats->Nrows && sketchApplies) {
                     TMaybe<ui32> estimation = EstimateEqualityPredicateBySketch(right, columnStats.Type, columnStats.CountMinSketch);
                     if (estimation.Defined()) {
@@ -597,8 +611,8 @@ double TPredicateSelectivityComputer::ComputeComparisonSelectivity(
         }
         // In case the right side is a constant that can be extracted, compute the selectivity using statistics
         // Currently, we just return 0.5 for LIKE str% and 0.1 for LIKE %str% string predicates
-        else if (IsConstantExprWithParams(right.Ptr())) {
-            if (containString && IsConstantExpr(right.Ptr())) { 
+        else if (Builder.IsConstantWithParams(right)) {
+            if (containString && Builder.IsConstant(right)) {
                 return 0.1;
             }
             return 0.5;
@@ -764,17 +778,11 @@ double TPredicateSelectivityComputer::ComputeLeafSelectivity(const TTreeNode& le
         }
 
         case EPredicateKind::TwoColumns: {
-            // x = y keeps the rows whose values agree, 1 / max(NDV) under containment of the smaller domain
             const auto left = leaf.Left ? IsAttribute(leaf.Left.GetRef()) : Nothing();
             const auto right = leaf.Right ? IsAttribute(leaf.Right.GetRef()) : Nothing();
-            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats && Stats->ColumnStatistics
+            if (leaf.Sign == EInequalityPredicateType::Equal && left && right && Stats
                     && PreservesDistinctValues(leaf.Left.GetRef()) && PreservesDistinctValues(leaf.Right.GetRef())) {
-                const auto leftDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, left.GetRef()));
-                const auto rightDistinct = EqualitySelectivityByDistinctCount(FindColumnStatistics(*Stats, right.GetRef()));
-                if (leftDistinct && rightDistinct) {
-                    const double selectivity = std::min(leftDistinct.GetRef(), rightDistinct.GetRef());
-                    return leaf.UnderNot ? 1.0 - selectivity : selectivity;
-                }
+                return EstimateColumnEquality(*Stats, left.GetRef(), *Stats, right.GetRef(), leaf.UnderNot);
             }
             return TWO_COLUMNS_DEFAULT_SELECTIVITY;
         }

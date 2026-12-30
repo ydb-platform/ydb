@@ -113,6 +113,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
         return bindings;
     });
     REGISTER_SETTING(*this, OptShuffleElimination);
+    REGISTER_SETTING(*this, OptOrderedIndexLookupStream);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
     REGISTER_SETTING(*this, WindowFunctionsV2);
@@ -241,6 +242,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptCBOConstsMapJoinRightSidePow);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputMult);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputPow);
+    REGISTER_SETTING(*this, OptCBOConstsMapJoinMaxRightBytes);
 
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSideMult);
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSidePow);

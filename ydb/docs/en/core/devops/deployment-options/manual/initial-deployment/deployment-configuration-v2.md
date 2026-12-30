@@ -179,19 +179,19 @@ After running this command, the source file `/tmp/config.yaml` is no longer used
 
 * Manually
 
-  Start the {{ ydb-short-name }} storage service on each static cluster node:
+  Start the {{ ydb-short-name }} storage service on each static cluster node with [`ydbd server`](../../../../reference/ydbd/server.md):
 
   ```bash
   sudo su - ydb
   cd /opt/ydb
   export LD_LIBRARY_PATH=/opt/ydb/lib
-  /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --yaml-config  /opt/ydb/cfg/config.yaml \
+  /opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp --config-dir /opt/ydb/cfg \
       --grpcs-port 2135 --ic-port 19001 --mon-port 8765 --mon-cert /opt/ydb/certs/web.pem --node static
   ```
 
 * Using systemd
 
-  Create the systemd configuration file `/etc/systemd/system/ydbd-storage.service` on each server that will host a static cluster node, using the template below. You can also [download the template from the repository](https://github.com/ydb-platform/ydb/blob/main/ydb/deploy/systemd_services/ydbd-storage.service).
+  Create the systemd configuration file `/etc/systemd/system/ydbd-storage.service` on each server that will host a static cluster node, using the template below. You can also [download the template from the repository](https://github.com/ydb-platform/ydb/blob/main/ydb/deploy/systemd_services/ydbd-storage.service). For V2, use `--config-dir /opt/ydb/cfg` instead of `--yaml-config /opt/ydb/cfg/config.yaml` in `ExecStart`.
 
   ```ini
   [Unit]
@@ -213,7 +213,7 @@ After running this command, the source file `/tmp/config.yaml` is no longer used
   SyslogLevel=err
   Environment=LD_LIBRARY_PATH=/opt/ydb/lib
   ExecStart=/opt/ydb/bin/ydbd server --log-level 3 --syslog --tcp \
-      --yaml-config  /opt/ydb/cfg/config.yaml \
+      --config-dir /opt/ydb/cfg \
       --grpcs-port 2135 --ic-port 19001 --mon-port 8765 \
       --mon-cert /opt/ydb/certs/web.pem --node static
   LimitNOFILE=65536
@@ -248,7 +248,7 @@ You will need the Certificate Authority (CA) certificate file `ca.crt` for clust
 
 On one of the storage servers in the cluster, run the commands:
 
-Initialize the cluster using the obtained token
+Initialize the cluster with [`ydb admin cluster bootstrap`](../../../../reference/ydb-cli/commands/cluster-bootstrap.md):
 
 ```bash
 export LD_LIBRARY_PATH=/opt/ydb/lib

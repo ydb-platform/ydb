@@ -23,6 +23,7 @@ public:
 
 private:
     TVector<NYql::TExprNode::TPtr> BuildPhysicalStageGraph(int rootIdx);
+    NYql::TExprNode::TPtr BuildRowReadStage(int rootIdx, const TStage& stage, bool singlePartition);
     TVector<NYql::TExprNode::TPtr> OptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> MaterializeRows(int rootIdx, const TStage& stage, const NYql::TExprNode::TPtr& producer);
     NYql::TExprNode::TPtr BindMaterializedResult(int rootIdx, NYql::TExprNode::TPtr result, std::optional<TStageOutput> output = std::nullopt);
@@ -47,7 +48,7 @@ private:
     NYql::TExprNode::TPtr TypeAnnotateProgram(NYql::TExprNode::TPtr input, const TVector<const NYql::TTypeAnnotationNode*>& argsType);
     void TypeAnnotate(NYql::TExprNode::TPtr& input);
     NYql::TKqpPhyQuerySettings GetPhysicalQuerySettings() const;
-    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(size_t rootIdx) const;
+    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(bool withEffects, const TVector<NYql::TExprNode::TPtr>& stages) const;
     NYql::TExprNode::TPtr GetFinalStage(const NYql::TExprNode::TPtr& stage) const;
     NYql::TExprNode::TPtr GatherStage(const NYql::TExprNode::TPtr& stage, ui32 outputIndex, const TString& guid = {}) const;
     bool NeedFinalNarrowing(int rootIdx);

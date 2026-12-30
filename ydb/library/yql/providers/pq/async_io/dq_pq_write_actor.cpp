@@ -324,7 +324,8 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
         TString GetSlowCheckpointDiagnostics(const ui64 sentSeqNo, const ui64 confirmedSeqNo) const {
             Y_VALIDATE(SelfId && SlowCheckpointMonitoringStarted, "Slow checkpoint monitoring is not started");
-            TActivationContext::Schedule(SLOW_CHECKPOINT_DURATION, new IEventHandle(SelfId, SelfId, new TEvents::TEvWakeup()));
+            TActivationContext::Schedule(
+                SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
 
             if (!PendingCheckpoint) {
                 return "";
@@ -368,7 +369,8 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
 
             if (!SlowCheckpointMonitoringStarted) {
                 SlowCheckpointMonitoringStarted = true;
-                TActivationContext::Schedule(SLOW_CHECKPOINT_DURATION, new IEventHandle(SelfId, SelfId, new TEvents::TEvWakeup()));
+                TActivationContext::Schedule(
+                    SLOW_CHECKPOINT_DURATION, IEventHandle::Create(SelfId, SelfId, NActors::NewEvent<TEvents::TEvWakeup>()));
             }
 
             Metrics.InFlyCheckpoints->Inc();
@@ -556,7 +558,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
                 const auto* actorSystem = TActivationContext::ActorSystem();
                 client.ListPublications(settings).Subscribe([actorSystem, selfId = SelfId, startedAt = PublicationCreationStartTime](
                                                                 const NYdb::NTopic::TAsyncListPublicationsResult& result) {
-                    actorSystem->Send(selfId, new TEvPrivate::TEvDeferredPublicationsListed(result.GetValue(), startedAt));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvDeferredPublicationsListed>(result.GetValue(), startedAt));
                 });
                 return;
             }
@@ -620,7 +622,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             client.Publish(NYdb::NTopic::TDeferredPublication(publicationIntId))
                 .Subscribe([actorSystem, selfId = SelfId, startedAt = InflightPublicationCommit->StartTime](
                                const NYdb::NTopic::TAsyncPublishResult& result) {
-                    actorSystem->Send(selfId, new TEvPrivate::TEvDeferredPublicationCommitted(result.GetValue(), startedAt));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvDeferredPublicationCommitted>(result.GetValue(), startedAt));
                 });
         }
 
@@ -643,7 +645,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             if (!StalePublications.empty()) {
                 client.CancelPublication(NYdb::NTopic::TDeferredPublication(StalePublications.back()))
                     .Subscribe([actorSystem, selfId = SelfId, startedAt](const NYdb::NTopic::TAsyncCancelPublicationResult& result) {
-                        actorSystem->Send(selfId, new TEvPrivate::TEvDeferredPublicationCanceled(result.GetValue(), startedAt));
+                        actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvDeferredPublicationCanceled>(result.GetValue(), startedAt));
                     });
                 return;
             }
@@ -653,7 +655,7 @@ class TDqPqWriteActor final: public NActors::TActorWithExceptionHandler<TActor<T
             const auto publicationExtId = TStringBuilder() << WriterIdentity << ":" << CurrentExecutionGeneration << ":" << PublicationSeqNo++;
             client.BeginPublication(publicationExtId, settings)
                 .Subscribe([actorSystem, selfId = SelfId, startedAt](const NYdb::NTopic::TAsyncBeginPublicationResult& result) {
-                    actorSystem->Send(selfId, new TEvPrivate::TEvDeferredPublicationCreated(result.GetValue(), startedAt));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvDeferredPublicationCreated>(result.GetValue(), startedAt));
                 });
         }
 
@@ -1125,7 +1127,7 @@ private:
         SINK_LOG_T("Subscribe on next event");
         const auto* actorSystem = TActivationContext::ActorSystem();
         WriteSession->WaitEvent().Subscribe([actorSystem, selfId = SelfId()](const auto&) {
-            actorSystem->Send(selfId, new TEvPrivate::TEvPqEventsReady());
+            actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvPqEventsReady>());
         });
     }
 

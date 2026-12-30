@@ -7,9 +7,24 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/scope.h>
 
+#include <cmath>
+
 namespace NKikimr {
 
 Y_UNIT_TEST_SUITE(PersistentBufferWriteLoad) {
+    Y_UNIT_TEST(SpeedDeviationHandlesLargeAndFractionalDifferences) {
+        auto report = MakeIntrusive<TEvLoad::TLoadReport>();
+        constexpr ui64 MiB = 1024 * 1024;
+        // The first sample differs from the mean by 3 GiB/s. Its square exceeds INT64_MAX.
+        report->RwSpeedBps = {128 * MiB, 4224 * MiB, 4224 * MiB, 4224 * MiB};
+        const double deviation = report->GetSpeedDeviation();
+        UNIT_ASSERT(std::isfinite(deviation));
+        UNIT_ASSERT_DOUBLES_EQUAL(deviation / MiB, 1024 * std::sqrt(3.0), 1e-9);
+
+        report->RwSpeedBps = {1, 2};
+        UNIT_ASSERT_DOUBLES_EQUAL(report->GetSpeedDeviation(), 0.5, 1e-12);
+    }
+
     Y_UNIT_TEST(FinishedPageContainsWriteStatistics) {
         using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
         TTestActorSystem runtime{1};

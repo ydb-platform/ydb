@@ -173,10 +173,11 @@ struct TEvLoad {
             if (RwSpeedBps.size() <= 1) {
                 return 0;
             }
-            i64 avg = (i64)GetAverageSpeed();
+            const double avg = GetAverageSpeed();
             double sd = 0;
             for (const ui64& speed : RwSpeedBps) {
-                sd += ((i64)speed - avg) * ((i64)speed - avg);
+                const double delta = static_cast<double>(speed) - avg;
+                sd += delta * delta;
             }
             sd /= RwSpeedBps.size();
             return std::sqrt(sd);

@@ -3,7 +3,7 @@
 
 #include <ydb/library/yql/dq/runtime/streaming/dq_compute_actor_watermarks.h>
 #include <ydb/library/yql/dq/runtime/streaming/dq_watermark_generator_tracker.h>
-#include <ydb/library/yql/dq/actors/spilling/spilling_counters.h>
+#include <ydb/library/yql/dq/actors/spilling/counters/spilling_counters.h>
 #include <ydb/library/yql/dq/comp_nodes/dq_watermark_generator.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_multihopping.h>
 
@@ -687,6 +687,7 @@ public:
                         .DatumValidationMode = RuntimeSettings->DatumValidation.Get(),
                         .MaxStoredBytes = memoryLimits.ChannelBufferSize,
                         .ChannelQuotaManager = memoryLimits.ChannelQuotaManager,
+                        .EnableArrowQuotedAllocator = memoryLimits.EnableArrowQuotedAllocator,
                     };
 
                     IDqInputChannel::TPtr inputChannel;
@@ -863,6 +864,7 @@ public:
                         .DatumValidationMode = RuntimeSettings->DatumValidation.Get(),
                         .MaxStoredBytes = memoryLimits.ChannelBufferSize,
                         .ChannelQuotaManager = memoryLimits.ChannelQuotaManager,
+                        .EnableArrowQuotedAllocator = memoryLimits.EnableArrowQuotedAllocator,
                         .MaxChunkBytes = memoryLimits.OutputChunkMaxSize,
                         .ChunkSizeLimit = memoryLimits.ChunkSizeLimit,
                         .ChannelStorage = outputChannelDesc.GetInMemory() ? nullptr

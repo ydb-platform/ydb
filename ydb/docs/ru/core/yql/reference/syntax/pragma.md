@@ -78,6 +78,8 @@ PRAGMA RelativePathPrefix = "folder";
 SELECT * FROM test;
 ```
 
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Тип значения | По умолчанию |
@@ -85,6 +87,12 @@ SELECT * FROM test;
 | Флаг | false |
 
 `EACH` использует [TablePathPrefix](#table-path-prefix) для каждого элемента списка.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -181,19 +189,14 @@ StrictJoinKeyTypes является [scoped](#pragmascope) настройкой.
 
 {% endif %}
 
-### AnsiInForEmptyOrNullableItemsCollections
+### AnsiInForEmptyOrNullableItemsCollections {#ansiinforemptyornullableitemscollections}
 
-| Тип значения | По умолчанию |
-| --- | --- |
-| Флаг | false |
+Прагма включает [семантику ANSI для `IN`](expressions.md#in-null) при сравнении с `NULL` и обработке пустого набора. В Query Service эта семантика действует по умолчанию. Чтобы явно включить её, укажите `PRAGMA AnsiInForEmptyOrNullableItemsCollections;`. Чтобы явно выбрать прежнее поведение, укажите `PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;`.
 
-Наличие этой прагмы приводит поведение оператора `IN` в соответствие со стандартом в случае наличия `NULL` в левой или правой части оператора `IN`. Также изменено поведение `IN` в случае, когда справа был Tuple с элементами разных типов. Примеры:
+Прагма также влияет на сравнение с кортежем, элементы которого имеют разные типы. Примеры различий с прежним режимом:
 
-`1 IN (2, 3, NULL) = NULL (было Just(False))`
-`NULL IN () = Just(False) (было NULL)`
-`(1, null) IN ((2, 2), (3, 3)) = Just(False) (было NULL)`
-
-Подробнее про поведение `IN` при наличии `NULL`ов в операндах можно почитать [здесь](expressions.md#in). Явным образом выбрать старое поведение можно указав прагму `DisableAnsiInForEmptyOrNullableItemsCollections`. Если никакой прагмы не задано, то выдается предупреждение и работает старый вариант.
+- `NULL IN ()` возвращает `FALSE`; в прежнем режиме результатом был `NULL`.
+- `(1, NULL) IN ((2, 2), (3, 3))` возвращает `FALSE`; в прежнем режиме результатом был `NULL`.
 
 ### AnsiRankForNullableKeys
 
@@ -281,6 +284,31 @@ UnicodeLiterals является [scoped](#pragmascope) настройкой.
 
 При включенном режиме для строковых литералов без суффиксов вида "foo"/'bar'/@@multiline@@ будет генерироваться предупреждение. Его можно подавить, если явно выбрать суффикс `s` для типа `String`, либо `u` для типа `Utf8`.
 WarnUntypedStringLiterals является [scoped](#pragmascope) настройкой.
+
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Тип значения | По умолчанию | Статическая /<br/>динамическая |
+| --- | --- | --- |
+| Строка, одно из `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` | Статическая |
+
+Позволяет поменять уровень логирования вычислений (например, для UDF) во время выполнения запроса или на этапе декларации сигнатуры UDF.
+
+{% endif %}
+
+### SimplePg
+
+`SimplePg`/`DisableSimplePg`
+
+| Тип значения | По умолчанию |
+| --- | --- |
+| Флаг | false |
+
+При включенном режиме в глобальное пространство функций импортируются все функции из модуля [SimplePg](../udf/list/simple_pg.md).
+При выключенном режиме для вызова этих функций требуется префикс `SimplePg::`.
+
+`SimplePg` является [scoped](#pragmascope) настройкой.
 
 ### AllowDotInAlias
 
@@ -486,7 +514,7 @@ SELECT $foo;
 | ------- | ---------------------- |
 | on | Cтоимостный оптимизатор выключен для текущего запроса |
 | off | Cтоимостный оптимизатор выключен для текущего запроса |
-| auto | Cтоимостный оптимизатор работает в соотвествии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
+| auto | Cтоимостный оптимизатор работает в соответствии с текущем уровнем [CostBasedOptimizationLevel](#costbasedoptimizationlevel) |
 
 ### `ydb.CostBasedOptimizationLevel` {#costbasedoptimizationlevel}
 
@@ -561,5 +589,14 @@ SELECT $foo;
 | Флаг | false |
 
 Получение диагностической информации от YQL в виде дополнительного результата запроса.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Отключение дедубликации вычисления выражений, которые могут приводить к ошибкам (`Ensure`/`Unwrap` или вызов UDF).
+Это может привести к замедлению запроса ценой увеличения точности позиции, которая будет привязана к runtime ошибке.
+
+{% endif %}
 
 {% endif %}

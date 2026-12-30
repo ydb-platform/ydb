@@ -3,7 +3,7 @@
 #include "worker.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/transfer/transfer_writer.h>
+#include <ydb/core/tx/replication/common/transfer_writer_stats.h>
 #include <ydb/core/tx/replication/ydb_proxy/topic_message.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/actor.h>
@@ -38,7 +38,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
             {"worker", Worker});
 
         Y_ABORT_UNLESS(!ReadSession);
-        Send(YdbProxy, new TEvYdbProxy::TEvCreateTopicReaderRequest(Settings));
+        Send(*YdbProxy, new TEvYdbProxy::TEvCreateTopicReaderRequest(Settings));
     }
 
     void Handle(TEvYdbProxy::TEvCreateTopicReaderResponse::TPtr& ev) {
@@ -78,7 +78,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         TResponseDataTracker req{GetElapsedTicksAsSeconds(), Now() - ReadQueue.front().ReadStartTime, ev};
         if (AppData()->FeatureFlags.GetTransferInternalDataDecompression()) {
             DecompressQueue.emplace_back(std::move(req));
-            Send(SelfId(), new TEvents::TEvWakeup(DecompressWakeupTag));
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressWakeupTag));
         } else {
             ResponseQueue.emplace_back(std::move(req));
             ProcessData();
@@ -112,7 +112,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         }
         ResponseQueue.emplace_back(std::move(requestData));
         DecompressQueue.pop_front();
-        Send(SelfId(), new TEvents::TEvWakeup(DecompressionDoneWakeupTag));
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressionDoneWakeupTag));
     }
 
     void DecompressMessage(TTopicMessage& message) {
@@ -224,7 +224,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
 
-        if (!YdbProxy || !ReadSessionId) {
+        if (!*YdbProxy || !ReadSessionId) {
             return Leave(TEvWorker::TEvGone::UNAVAILABLE);
         }
 
@@ -248,11 +248,14 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
 
         CommittedOffset = offset;
         CommitInFlight = CommittedOffset;
-        Send(YdbProxy, CreateCommitOffsetRequest().release());
+        Send(*YdbProxy, CreateCommitOffsetRequest().release());
     }
 
     void Handle(TEvYdbProxy::TEvCommitOffsetResponse::TPtr& ev) {
         if (!ev->Get()->Result.IsSuccess()) {
+            if (LeaveOnAuthenticationFailure(ev->Get()->Result.GetStatus())) {
+                return;
+            }
             YDB_LOG_WARN("Handle",
                 {"ev", ev->Get()->ToString()});
             return Leave(TEvWorker::TEvGone::UNAVAILABLE);
@@ -285,7 +288,34 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         return std::make_unique<TEvYdbProxy::TEvCommitOffsetRequest>(topicName, partitionId, consumerName, CommittedOffset, std::move(settings));
     }
 
+    bool LeaveOnAuthenticationFailure(NYdb::EStatus status) {
+        const auto failure = ClassifyAuthFailure(status, Settings.AuthFailurePolicy_);
+        if (failure == EAuthFailure::None) {
+            return false;
+        }
+
+        // Remote issues are untrusted and may contain credentials. Preserve
+        // the typed SDK cause, without logging or forwarding their text.
+        YDB_LOG_WARN("Source authentication failed",
+            {"status", status});
+        if (Settings.ReportStats_) {
+            SendError();
+        }
+
+        const TString issue = TStringBuilder() << "Source authentication failed (" << status << ")";
+        if (failure == EAuthFailure::Stop) {
+            Leave(TEvWorker::TEvGone::AUTH_ERROR, issue);
+        } else {
+            Leave(TEvWorker::TEvGone::UNAVAILABLE, issue);
+        }
+        return true;
+    }
+
     void Handle(TEvYdbProxy::TEvTopicReaderGone::TPtr& ev) {
+        if (LeaveOnAuthenticationFailure(ev->Get()->Result.GetStatus())) {
+            return;
+        }
+
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
         if (Settings.ReportStats_) {
@@ -361,11 +391,12 @@ public:
         return NKikimrServices::TActivity::REPLICATION_REMOTE_TOPIC_READER;
     }
 
-    explicit TRemoteTopicReader(const TActorId& ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
+    explicit TRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
         : TActor(&TThis::StateWork)
-        , YdbProxy(ydbProxy)
+        , YdbProxy(std::move(ydbProxy))
         , Settings(opts)
     {
+        Y_ABORT_UNLESS(YdbProxy);
         const auto& base = Settings.GetBase();
         Y_ABORT_UNLESS(base.Topics_.size() == 1);
         Y_ABORT_UNLESS(base.Topics_.at(0).PartitionIds_.size() == 1);
@@ -403,7 +434,7 @@ private:
     };
 
 
-    const TActorId YdbProxy;
+    const std::shared_ptr<const TActorId> YdbProxy;
     const TEvYdbProxy::TTopicReaderSettings Settings;
     mutable TMaybe<TString> LogPrefix;
 
@@ -427,8 +458,8 @@ private:
 
 }; // TRemoteTopicReader
 
-IActor* CreateRemoteTopicReader(const TActorId& ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts) {
-    return new TRemoteTopicReader(ydbProxy, opts);
+IActor* CreateRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts) {
+    return new TRemoteTopicReader(std::move(ydbProxy), opts);
 }
 
 } //NKikimr::NReplication::NService

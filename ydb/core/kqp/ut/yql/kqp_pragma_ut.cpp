@@ -1,6 +1,9 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
+
+#include <type_traits>
 
 namespace NKikimr {
 namespace NKqp {
@@ -9,6 +12,41 @@ using namespace NYdb;
 using namespace NYdb::NTable;
 
 Y_UNIT_TEST_SUITE(KqpPragma) {
+    Y_UNIT_TEST_TWIN(RboFallbackIssueFiltering, SdkIssues) {
+        using TIssue = std::conditional_t<SdkIssues, NYdb::NIssue::TIssue, NYql::TIssue>;
+        using TIssues = std::conditional_t<SdkIssues, NYdb::NIssue::TIssues, NYql::TIssues>;
+        using TSeverity = decltype(TIssue().GetSeverity());
+
+        TIssue fallback("Compilation with the new RBO failed: unsupported query");
+        fallback.SetCode(NYql::DEFAULT_ERROR, static_cast<TSeverity>(NYql::TSeverityIds::S_INFO));
+        UNIT_ASSERT(IssuesWithoutRboFallback(TIssues{fallback}).Empty());
+
+        TIssue wrapper("Execution");
+        wrapper.SetCode(NYql::TIssuesIds::CORE_EXEC, static_cast<TSeverity>(NYql::TSeverityIds::S_INFO));
+        wrapper.AddSubIssue(MakeIntrusive<TIssue>(fallback));
+        UNIT_ASSERT(IssuesWithoutRboFallback(TIssues{wrapper}).Empty());
+        UNIT_ASSERT_VALUES_EQUAL(wrapper.GetSubIssues().size(), 1);
+
+        TIssue warning("An unrelated warning");
+        warning.SetCode(1108, static_cast<TSeverity>(NYql::TSeverityIds::S_WARNING));
+        wrapper.AddSubIssue(MakeIntrusive<TIssue>(warning));
+        TIssue expected;
+        expected.CopyWithoutSubIssues(wrapper);
+        expected.AddSubIssue(MakeIntrusive<TIssue>(warning));
+        UNIT_ASSERT_VALUES_EQUAL(IssuesWithoutRboFallback(TIssues{wrapper}).ToString(), TIssues{expected}.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(wrapper.GetSubIssues().size(), 2);
+
+        // Matching text at warning/error severity is not a fallback notification.
+        for (const auto severity : {NYql::TSeverityIds::S_WARNING, NYql::TSeverityIds::S_ERROR}) {
+            fallback.SetCode(NYql::DEFAULT_ERROR, static_cast<TSeverity>(severity));
+            UNIT_ASSERT_VALUES_EQUAL(IssuesWithoutRboFallback(TIssues{fallback}).ToString(), TIssues{fallback}.ToString());
+        }
+
+        TIssue info("An unrelated informational diagnostic");
+        info.SetCode(NYql::DEFAULT_ERROR, static_cast<TSeverity>(NYql::TSeverityIds::S_INFO));
+        UNIT_ASSERT_VALUES_EQUAL(IssuesWithoutRboFallback(TIssues{info}).ToString(), TIssues{info}.ToString());
+    }
+
     Y_UNIT_TEST(Auth) {
         TKikimrRunner kikimr;
         auto db = kikimr.GetTableClient();
@@ -43,9 +81,9 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
         UNIT_ASSERT(HasIssue(result.GetIssues(), NYql::TIssuesIds::CORE_TYPE_ANN));
     }
 
-    Y_UNIT_TEST(WindowFunctionsV2Override) {
+    Y_UNIT_TEST_TWIN(WindowFunctionsV2Override, NewRbo) {
         for (const bool serviceDefault : {false, true}) {
-            NKikimrConfig::TAppConfig appConfig;
+            auto appConfig = RowTablePlanConfig(NewRbo);
             appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(serviceDefault);
 
             TKikimrRunner kikimr(appConfig);
@@ -58,16 +96,23 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
                     query << "PRAGMA ydb.WindowFunctionsV2 = \""
                           << (*pragmaValue ? "true" : "false") << "\";\n";
                 }
-                query << "SELECT Key, Text,\n"
-                      << "    row_number() OVER (PARTITION BY Text ORDER BY Key) AS rn\n"
-                      << "FROM `/Root/EightShard`\n"
-                      << "WHERE Text = 'Value2';\n";
+                if (NewRbo) {
+                    // Ordered windows use WideSort in both modes. A full partition SUM changes plans.
+                    query << "SELECT Key, SUM(Data) OVER (PARTITION BY Text) AS total FROM `/Root/EightShard`;";
+                } else {
+                    query << "SELECT Key, Text,\n"
+                          << "    row_number() OVER (PARTITION BY Text ORDER BY Key) AS rn\n"
+                          << "FROM `/Root/EightShard`\n"
+                          << "WHERE Text = 'Value2';\n";
+                }
 
                 auto result = session.ExplainDataQuery(query).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                 const TString ast{result.GetAst()};
-                const bool hasV2 = ast.Contains("WideSort") && ast.Contains("Chopper");
-                const bool hasV1 = ast.Contains("SqueezeToDict");
+                const bool hasV2 = NewRbo
+                    ? ast.Contains("DqPhyHashCombine") && ast.Contains("BlockHashJoinCore")
+                    : ast.Contains("WideSort") && ast.Contains("Chopper");
+                const bool hasV1 = NewRbo ? ast.Contains("WideChopper") && ast.Contains("Fold1") : ast.Contains("SqueezeToDict");
                 UNIT_ASSERT_C(hasV2 != hasV1, ast);
                 return hasV2;
             };
@@ -83,7 +128,7 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
             NKikimrConfig::TAppConfig appConfig;
             auto* tableServiceConfig = appConfig.MutableTableServiceConfig();
             tableServiceConfig->SetEnableNewRBO(true);
-            tableServiceConfig->SetEnableFallbackToYqlOptimizer(false);
+            DisableRowTableDmlFallbacks(*tableServiceConfig);
             if (!serviceDefault) {
                 tableServiceConfig->SetEnableNewRBOPhysicalStagePeephole(false);
             }
@@ -123,6 +168,8 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        // Exercise NewRBO's peephole setting on row tables in both variants.
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto scheme = session.ExecuteSchemeQuery(R"(
@@ -198,7 +245,7 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
         )"), TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync();
 
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
-        UNIT_ASSERT_C(result.GetIssues().Empty(), result.GetIssues().ToString());
+        UNIT_ASSERT_C(IssuesWithoutRboFallback(result.GetIssues()).Empty(), result.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(MatchRecognizeWithTimeOrderRecoverer) {

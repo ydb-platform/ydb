@@ -13,4 +13,6 @@ SRCS(
     mt_param.cpp
 )
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

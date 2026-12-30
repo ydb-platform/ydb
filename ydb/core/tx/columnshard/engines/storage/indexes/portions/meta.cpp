@@ -1,8 +1,12 @@
 #include "meta.h"
 
+#include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/json_value_path.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
+#include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
+#include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -21,9 +25,17 @@ TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> TIndexByC
                 {"columnId", i},
                 {"indexName", GetIndexName()},
                 {"indexId", GetIndexId()});
-            // Possible situation during a merge operation when a column is added to the table in the new schema
-            // indexData can't be empty in this case, because merger saves it, so set it to 0 (skip all values)
-            TString indexData(1, '\0');
+            // The column was added to the table after these rows were written (compaction of old portions).
+            const auto fill = indexInfo.GetColumnExternalDefaultValueVerified(i);
+            if (fill) {
+                auto constChunks = ISnapshotSchema::BuildAbsentColumnPortionChunks(indexInfo, i, fill, recordsCount);
+                if (constChunks.IsFail()) {
+                    return TConclusionStatus::Fail(constChunks.GetErrorMessage());
+                }
+                columnReaders.emplace_back(constChunks.DetachResult(), indexInfo.GetColumnLoaderVerified(i));
+                continue;
+            }
+            const TString indexData = DoBuildAbsentColumnIndexData(i, indexInfo);
             return std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>(
                 { std::make_shared<NChunks::TPortionIndexChunk>(TChunkAddress(GetIndexId(), 0), recordsCount, indexData.size(), indexData) });
         }
@@ -33,9 +45,39 @@ TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> TIndexByC
     return DoBuildIndexImpl(reader, recordsCount);
 }
 
-bool TIndexByColumns::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& /*proto*/) {
+TConclusionStatus TIndexByColumns::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& /*proto*/) {
     Serializer = NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer();
-    return true;
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TIndexByColumns::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (ColumnIds.size() != 1) {
+        return TConclusionStatus::Fail("Index must reference exactly one column");
+    }
+    const auto* column = schema.GetColumns().GetById(*ColumnIds.begin());
+    if (!column) {
+        return TConclusionStatus::Fail(TStringBuilder() << "Unknown index column id: " << *ColumnIds.begin());
+    }
+    if (!DataExtractor) {
+        return TConclusionStatus::Fail("Index data extractor is missing");
+    }
+    if (DataExtractor.HasSubColumn()) {
+        if (column->GetType().GetTypeId() != NScheme::NTypeIds::JsonDocument) {
+            return TConclusionStatus::Fail("Sub-column indexes require a JsonDocument column");
+        }
+        const auto& accessor = column->GetAccessorConstructor();
+        if (!accessor || accessor.GetClassName() != NArrow::NAccessor::TGlobalConst::SubColumnsDataAccessorName) {
+            return TConclusionStatus::Fail("Sub-column index on '" + column->GetName() + "' requires sub_columns accessor");
+        }
+        const auto extractorProto = DataExtractor.SerializeToProto();
+        const auto& path = extractorProto.GetSubColumn().GetSubColumnName();
+        if (auto status = NArrow::NAccessor::NSubColumns::ValidateSubcolumnPath(NArrow::NAccessor::NSubColumns::ToJsonPath(path));
+            status.IsFail()) {
+            YDB_LOG_ERROR("", {"key", path}, {"error", status.GetErrorMessage()});
+            return TConclusionStatus::Fail("Invalid sub_column_name: " + status.GetErrorMessage());
+        }
+    }
+    return TConclusionStatus::Success();
 }
 
 TIndexByColumns::TIndexByColumns(const ui32 indexId, const TString& indexName, const ui32 columnId, const TString& storageId,

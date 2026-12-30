@@ -7,6 +7,7 @@
 
 #include <yql/essentials/core/arrow_kernels/request/request.h>
 #include <yql/essentials/types/binary_json/read.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -37,12 +38,16 @@ TConclusion<bool> TGetJsonPath::DoExecute(
     const std::vector<TColumnChainInfo>& input, const std::vector<TColumnChainInfo>& output, TAccessorsCollection& resources) const {
     auto description = BuildDescription(input, resources);
     if (description.IsFail()) {
-        return description;
+        return description.GetError();
+    }
+    if (!description.GetResult()) {
+        return false;
     }
     if (output.size() != 1) {
         return TConclusionStatus::Fail("incorrect output count (1 expected) for json path extraction");
     }
-    auto accJson = description->GetInputAccessor();
+    const auto& parsedDescription = *description.GetResult();
+    auto accJson = parsedDescription.GetInputAccessor();
     if (!accJson) {
         return TConclusionStatus::Fail("incorrect accessor for first json path argument (" + ::ToString(input.front().GetColumnId()) + ")");
     }
@@ -52,7 +57,7 @@ TConclusion<bool> TGetJsonPath::DoExecute(
             if (arr->GetType() != IChunkedArray::EType::SubColumnsArray && arr->GetType() != IChunkedArray::EType::SubColumnsPartialArray) {
                 return std::optional<bool>(false);
             }
-            builder.AddChunk(ExtractArray(arr, description->GetJsonPath()));
+            builder.AddChunk(ExtractArray(arr, parsedDescription.GetJsonPath()));
             return std::optional<bool>();
         });
     if (applied && !*applied) {
@@ -69,13 +74,13 @@ std::shared_ptr<IChunkedArray> TGetJsonPath::ExtractArray(
     if (jsonAcc->GetType() == IChunkedArray::EType::SubColumnsArray) {
         auto accJsonArray = std::static_pointer_cast<NAccessor::TSubColumnsArray>(jsonAcc);
         auto accessorResult = accJsonArray->GetPathAccessor(path, jsonAcc->GetRecordsCount());
-        YDB_LOG_VERIFY(accessorResult.IsSuccess());
+        YDB_LOG_VERIFY_OR_THROW(accessorResult.IsSuccess());
         accessor = accessorResult.DetachResult();
     } else {
-        YDB_LOG_VERIFY(jsonAcc->GetType() == IChunkedArray::EType::SubColumnsPartialArray);
+        YDB_LOG_VERIFY_OR_THROW(jsonAcc->GetType() == IChunkedArray::EType::SubColumnsPartialArray);
         auto accJsonArray = std::static_pointer_cast<NAccessor::TSubColumnsPartialArray>(jsonAcc);
         auto accessorResult = accJsonArray->GetPathAccessor(path, jsonAcc->GetRecordsCount());
-        YDB_LOG_VERIFY(accessorResult.IsSuccess());
+        YDB_LOG_VERIFY_OR_THROW(accessorResult.IsSuccess());
         accessor = accessorResult.DetachResult();
     }
 

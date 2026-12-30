@@ -237,6 +237,8 @@ namespace NKikimr {
         }
     };
 
+    NKikimrBlobStorage::TConfigRequest RedactConfigRequest(NKikimrBlobStorage::TConfigRequest request);
+
     struct TEvBlobStorage::TEvControllerConfigRequest : TEventPB<TEvBlobStorage::TEvControllerConfigRequest,
         NKikimrBlobStorage::TEvControllerConfigRequest, TEvBlobStorage::EvControllerConfigRequest>
     {
@@ -244,6 +246,7 @@ namespace NKikimr {
         bool GroupLayoutSanitizer = false;
         std::optional<NBsController::THostRecordMap> EnforceHostRecords;
         TEvControllerConfigRequest() = default;
+        TString ToString() const override;
     };
 
     struct TEvBlobStorage::TEvControllerConfigResponse : TEventPB<TEvBlobStorage::TEvControllerConfigResponse,
@@ -666,6 +669,27 @@ namespace NKikimr {
         : TEventPB<TEvInterpilePutResult, NKikimrBlobStorage::TEvInterpilePutResult, TEvBlobStorage::EvInterpilePutResult>
     {
         TEvInterpilePutResult() = default;
+    };
+
+    struct TEvInterpileAssimilate
+        : TEventPB<TEvInterpileAssimilate, NKikimrBlobStorage::TEvInterpileAssimilate, TEvBlobStorage::EvInterpileAssimilate>
+    {
+        TEvInterpileAssimilate() = default;
+        TEvInterpileAssimilate(const TBlobStorageGroupInfo& info, std::optional<ui64> skipBlocksUpTo,
+            std::optional<std::tuple<ui64, ui8>> skipBarriersUpTo, std::optional<TLogoBlobID> skipBlobsUpTo,
+            bool ignoreDecommitState, bool reverse);
+
+        std::unique_ptr<TEvBlobStorage::TEvAssimilate> MakeRequest() const;
+    };
+
+    struct TEvInterpileAssimilateResult
+        : TEventPB<TEvInterpileAssimilateResult, NKikimrBlobStorage::TEvInterpileAssimilateResult, TEvBlobStorage::EvInterpileAssimilateResult>
+    {
+        TEvInterpileAssimilateResult() = default;
+        TEvInterpileAssimilateResult(const TEvBlobStorage::TEvAssimilateResult& result, bool reverse);
+
+        // reverse has to be the same as in the request
+        std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> MakeResult(bool reverse) const;
     };
 
     struct TEvNodeWardenListLocalDDisks

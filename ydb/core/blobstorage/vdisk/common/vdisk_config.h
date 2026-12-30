@@ -122,8 +122,9 @@ namespace NKikimr {
         ui32 HeapAllocatorMaxSstInBytes;
         // Latched at VDisk start: the feature flag is set and orderNumber < N. A running VDisk does not re-read either.
         bool UseHeapAllocator = false;
+        bool UseFreshLogoBlobBTree = false;
         ui32 HugeBlobsFreeChunkReservation;
-        ui32 MinHugeBlobInBytes;
+        ui32 MinHugeBlobInBytes; // cluster setting for this device type
         ui32 MilestoneHugeBlobInBytes;
         ui32 HugeBlobOverhead;
         ui32 HugeBlobStepsBetweenPowersOf2;
@@ -291,6 +292,9 @@ namespace NKikimr {
         TControlWrapper EnableFreshSyncDataThrottling;
         TControlWrapper EnableChecksumReadValidationOnVDisk;
         TControlWrapper EnableChecksumWriteValidationOnVDisk;
+        // Build and check PDisk data sectors in VDisk actors (TFormatContext) instead of the PDisk threads.
+        // Read per request, so either value is safe at any moment.
+        TControlWrapper EnableVDiskSectorPreparation;
 
         ///////////// CHUNK Keeper //////////////////
         TControlWrapper EnableChunkKeeper;
@@ -299,6 +303,15 @@ namespace NKikimr {
         NKikimrConfig::TFeatureFlags FeatureFlags;
 
         TVDiskConfig(const TBaseInfo &baseInfo);
+
+        bool ShouldCheckGroupConfig(const TBlobStorageGroupInfo& info, const TFeatureFlags& flags) const {
+            return !BaseInfo.DonorMode && info.GetTopology().IsMirror3dc3x3()
+                && flags.GetEnableVDiskGroupConfigPersistence();
+        }
+
+        bool ShouldPersistGroupConfig(const TBlobStorageGroupInfo& info, const TFeatureFlags& flags) const {
+            return !BaseInfo.ReadOnly && ShouldCheckGroupConfig(info, flags);
+        }
         void Merge(const NKikimrBlobStorage::TVDiskConfig &update);
     private:
         // setup default borders for huge blobs depending on device type

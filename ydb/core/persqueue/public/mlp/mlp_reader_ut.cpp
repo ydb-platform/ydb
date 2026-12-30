@@ -43,11 +43,107 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         CreateReaderActor(runtime, {
             .DatabasePath = "/Root",
             .TopicName = "/Root/topic1",
-            .Consumer = "mlp-consumer"
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(1),
         });
 
         auto response = GetReadResponse(runtime);
         UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 0);
+        UNIT_ASSERT_GT_C(response->WaitDuration, TDuration::Zero(), LabeledOutput(response->WaitDuration));
+    }
+
+    Y_UNIT_TEST(WaitDurationUntilMessageUnlocked) {
+        auto setup = CreateSetup();
+
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer");
+        setup->Write("/Root/topic1", "msg-1", 0);
+
+        auto& runtime = setup->GetRuntime();
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(5),
+            .ProcessingTimeout = TDuration::Seconds(2),
+            .MaxNumberOfMessage = 1,
+        });
+        UNIT_ASSERT_VALUES_EQUAL(GetReadResponse(runtime)->Messages.size(), 1);
+
+        // The only message is locked, so the second read waits in the consumer until the lock expires.
+        const TInstant startTime = TInstant::Now();
+        CreateReaderActor(runtime, {
+            .DatabasePath = "/Root",
+            .TopicName = "/Root/topic1",
+            .Consumer = "mlp-consumer",
+            .WaitTime = TDuration::Seconds(5),
+            .ProcessingTimeout = TDuration::Seconds(30),
+            .MaxNumberOfMessage = 1,
+        });
+
+        auto response = GetReadResponse(runtime, TDuration::Seconds(10));
+        const TInstant endTime = TInstant::Now();
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "msg-1");
+        UNIT_ASSERT_GT_C(response->WaitDuration, TDuration::Zero(), LabeledOutput(response->WaitDuration));
+        const TDuration waitDurationMajor = endTime - startTime;
+        UNIT_ASSERT_LE_C(response->WaitDuration, waitDurationMajor, LabeledOutput(response->WaitDuration, waitDurationMajor));
+    }
+
+    void TestLoadAwareBalancing(bool enableAfterReports) {
+        auto setup = CreateSetup();
+        auto& runtime = setup->GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(!enableAfterReports);
+
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 2);
+
+        auto read = [&]() {
+            CreateReaderActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .WaitTime = TDuration::Seconds(0),
+                .ProcessingTimeout = TDuration::Minutes(10),
+                .MaxNumberOfMessage = 1,
+            });
+            return GetReadResponse(runtime, TDuration::Seconds(10));
+        };
+
+        // The only message of partition 0 is locked. The partition still takes part in balancing,
+        // since the message is not committed, but there is nothing to read from it.
+        setup->Write("/Root/topic1", "locked", 0);
+        for (size_t i = 0; ; ++i) {
+            UNIT_ASSERT_C(i < 50, "Failed to lock the message");
+            if (read()->Messages.size() == 1) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(200));
+        }
+
+        WriteMany(setup, "/Root/topic1", 1, 100, 50);
+        // Wait until both partitions report their load.
+        Sleep(TDuration::Seconds(4));
+        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(true);
+
+        // Round-robin would send half of the requests to partition 0.
+        size_t empty = 0;
+        for (size_t i = 0; i < 20; ++i) {
+            auto response = read();
+            if (response->Messages.empty()) {
+                ++empty;
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageId.PartitionId, 1);
+            }
+        }
+        // Every tenth request may check the partition without ready messages.
+        UNIT_ASSERT_LE_C(empty, 2, empty);
+    }
+
+    Y_UNIT_TEST(LoadAwareBalancingPrefersPartitionWithReadyMessages) {
+        TestLoadAwareBalancing(false);
+    }
+
+    Y_UNIT_TEST(LoadAwareBalancingIsEnabledOnTheFly) {
+        TestLoadAwareBalancing(true);
     }
 
     Y_UNIT_TEST(TopicWithData) {
@@ -78,6 +174,7 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         UNIT_ASSERT(response->Messages[0].ApproximateFirstReceiveTimestamp.has_value());
         UNIT_ASSERT_GE_C(response->Messages[0].ApproximateFirstReceiveTimestamp->MilliSeconds(), now,
             "ApproximateFirstReceiveTimestamp=" << response->Messages[0].ApproximateFirstReceiveTimestamp->MilliSeconds() << " now=" << now);
+        UNIT_ASSERT_VALUES_EQUAL_C(response->WaitDuration, TDuration::Zero(), LabeledOutput(response->WaitDuration));
     }
 
     Y_UNIT_TEST(CompressedMessage) {
@@ -285,48 +382,6 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
             UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageId.Offset, 2);
             UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "message_body_3");
         }
-    }
-
-    Y_UNIT_TEST(SkipMessageGroups) {
-        auto setup = CreateSetup();
-        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 1, true);
-
-        auto& runtime = setup->GetRuntime();
-        CreateWriterActor(runtime, {
-            .DatabasePath = "/Root",
-            .TopicName = "/Root/topic1",
-            .Messages = {
-                {
-                    .Index = 0,
-                    .MessageBody = "message_a",
-                    .MessageGroupId = "group_a",
-                },
-                {
-                    .Index = 1,
-                    .MessageBody = "message_b",
-                    .MessageGroupId = "group_b",
-                },
-            }
-        });
-        {
-            auto response = GetWriteResponse(runtime);
-            UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 2);
-        }
-
-        CreateReaderActor(runtime, {
-            .DatabasePath = "/Root",
-            .TopicName = "/Root/topic1",
-            .Consumer = "mlp-consumer",
-            .WaitTime = TDuration::Seconds(1),
-            .ProcessingTimeout = TDuration::Seconds(30),
-            .MaxNumberOfMessage = 10,
-            .SkipMessageGroups = { "group_a" },
-        });
-
-        auto response = GetReadResponse(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].Data, "message_b");
-        UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageGroupId, "group_b");
     }
 
     Y_UNIT_TEST(ReceiveAttemptIdReplay) {

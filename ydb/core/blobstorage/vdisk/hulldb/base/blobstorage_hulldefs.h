@@ -14,6 +14,8 @@
 #include <util/ysaveload.h>
 #include <array>
 
+#include <optional>
+
 // FIXME: only for TIngressCache (put it to vdisk/common)
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/protos/blobstorage_vdisk_internal.pb.h>
@@ -125,11 +127,14 @@ namespace NKikimr {
         TVDiskContextPtr VCtx;
         const TIntrusivePtr<TVDiskConfig> VCfg;
         const TIntrusivePtr<TIngressCache> IngressCache;
+        // Only used to initialize the barrier view before local log replay.
+        const TIntrusivePtr<TBlobStorageGroupInfo> InitialGroupInfo;
         const ui32 ChunkSize;
         // Granularity PDisk appends in; the SST writer pads to it (see TFreshOutputGeometry).
         const ui32 AppendBlockSize;
         const ui32 CompWorthReadSize;
         const bool FreshCompaction;
+        bool WaitForMetadataOnStartup = false;
         const bool GCOnlySynced;
         const bool AllowKeepFlags;
         const bool BarrierValidation;
@@ -141,19 +146,27 @@ namespace NKikimr {
         // Reserve chunks for compacting Fresh before accepting the writes that fill it
         // (EnableVDiskFreshSpaceProjection). See TFreshData and TFreshAdmissionGate.
         const bool FreshChunkReservation;
-        // Max<ui32>() generation block alone lets us drop all data of the tablet, see IsCompleteTabletDeletionBlock
-        const bool CollectByCompleteDeletionBlock;
+        // EnableCollectByCompleteDeletionBlock permits discarding barriers covered by a permanent block.
+        const bool DropBarriersOnTabletDeletion;
 
         ui32 HullCompLevel0MaxSstsAtOnce;
         ui32 HullCompSortedPartsNum;
 
+        // Production FullBatch has a VDisk-wide cadence. It must not be
+        // retriggered by every newly created SST with an uninitialized ratio.
+        std::optional<TInstant> StorageRatioFullBatchNextCalculationTime;
+
         NMonGroup::TCompactionStrategyGroup CompactionStrategyGroup;
+        NMonGroup::TStorageRatioGroup StorageRatioGroup;
+        NMonGroup::TStorageRatioAlgorithmGroup StorageRatioPerSstGroup;
+        NMonGroup::TStorageRatioAlgorithmGroup StorageRatioBatchGroup;
         NMonGroup::TLsmHullGroup LsmHullGroup;
         std::array<NMonGroup::TLsmCompactionRankGroup, ui32(EHullDbType::Max)> LsmCompactionRankGroups;
         NMonGroup::TLsmHullSpaceGroup LsmHullSpaceGroup;
 
         THullCtx(
                 TVDiskContextPtr vctx,
+                TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
                 const TIntrusivePtr<TVDiskConfig> vcfg,
                 ui32 chunkSize,
                 ui32 compWorthReadSize,
@@ -170,7 +183,7 @@ namespace NKikimr {
                 ui32 hullCompSortedPartsNum,
                 bool freshChunkReservation = false,
                 ui32 appendBlockSize = 4096,
-                bool collectByCompleteDeletionBlock = false
+                bool dropBarriersOnTabletDeletion = false
         );
 
         void UpdateSpaceCounters(const NHullComp::TSstRatio& prev, const NHullComp::TSstRatio& current);

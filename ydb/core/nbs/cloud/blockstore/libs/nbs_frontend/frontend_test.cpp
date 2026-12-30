@@ -61,7 +61,8 @@ private:
     void HandleMount(TEvPartitionSession::TEvMount::TPtr& ev)
     {
         auto* request = ev->Get();
-        request->Result.SetValue(State->Mount(request->ClientId));
+        request->Result.SetValue(
+            State->Mount(request->ClientId, request->MountSeqNumber));
     }
 
     void HandleUnmount(TEvPartitionSession::TEvUnmount::TPtr& ev)
@@ -158,7 +159,8 @@ NKikimrBlockStore::TVolumeConfig MakeTestVolumeConfig(
     config.SetDiskId(TestDiskId);
     config.SetBlockSize(blockSize);
     config.AddPartitions()->SetBlockCount(blocksCount);
-    config.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+    config.SetStorageMediaKind(
+        NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
     config.SetVersion(42);
     config.SetProjectId("project");
     config.SetFolderId("folder");

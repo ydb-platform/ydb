@@ -37,8 +37,8 @@ namespace {
             if (!TlsActivationContext || !common->MetricsAggregatorId) {
                 return;
             }
-            TActivationContext::Send(new IEventHandle(common->MetricsAggregatorId, TActorId(),
-                new TEvent(std::forward<TArgs>(args)...)));
+            TActivationContext::Send(IEventHandle::New(common->MetricsAggregatorId, TActorId(),
+                NActors::NewEvent<TEvent>(std::forward<TArgs>(args)...)));
         }
 
         TStringBuf FormatSubscriberActivityName(ui32 activityIndex) {
@@ -147,9 +147,7 @@ namespace {
         TString MetricPeerLabel;
         TString MetricsAggregationLabel;
         TString MetricsAggregationPeer;
-        ui32 ConnectedValue = 0;
-        ui32 RdmaRetryWatchdogPendingValue = 0;
-        i64 ClockSkewValue = 0;
+        NInterconnectMetricsAggregator::TPeerState PeerState;
         bool MetricsAggregationRegistered = false;
 
     public:
@@ -169,6 +167,7 @@ namespace {
 
         ~TInterconnectCounters() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -193,11 +192,11 @@ namespace {
 
         void SetClockSkewMicrosec(i64 value) override {
             if (UseMetricsAggregation) {
-                if (ClockSkewValue != value) {
-                    ClockSkewValue = value;
+                if (PeerState.ClockSkew != value) {
+                    PeerState.ClockSkew = value;
                     if (MetricsAggregationRegistered) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common,
-                            MetricsAggregationLabel, MetricsAggregationPeer, ClockSkewValue);
+                            MetricsAggregationLabel, MetricsAggregationPeer, PeerState.ClockSkew);
                     }
                 }
                 return;
@@ -213,13 +212,14 @@ namespace {
             ++*HandshakeFails;
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation) {
-                if (ConnectedValue != value) {
-                    ConnectedValue = value;
+                if (PeerState.Connected != value) {
+                    PeerState.Connected = value;
                     if (MetricsAggregationRegistered) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common,
-                            MetricsAggregationLabel, MetricsAggregationPeer, ConnectedValue);
+                            MetricsAggregationLabel, MetricsAggregationPeer, PeerState.Connected);
                     }
                 }
                 return;
@@ -229,11 +229,11 @@ namespace {
 
         void SetRdmaRetryWatchdogPending(ui32 value) override {
             if (UseMetricsAggregation) {
-                if (RdmaRetryWatchdogPendingValue != value) {
-                    RdmaRetryWatchdogPendingValue = value;
+                if (PeerState.RdmaRetryWatchdogPending != value) {
+                    PeerState.RdmaRetryWatchdogPending = value;
                     if (MetricsAggregationRegistered) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                            Common, MetricsAggregationLabel, MetricsAggregationPeer, RdmaRetryWatchdogPendingValue);
+                            Common, MetricsAggregationLabel, MetricsAggregationPeer, PeerState.RdmaRetryWatchdogPending);
                     }
                 }
                 return;
@@ -511,6 +511,29 @@ namespace {
             MetricsAggregationRegistered = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion) {
+                return;
+            }
+            if (ConnectedPeersVersion != EInterconnectSessionVersion::None) {
+                --*GetConnectedPeersCounter(ConnectedPeersVersion);
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                ++*GetConnectedPeersCounter(version);
+            }
+            ConnectedPeersVersion = version;
+        }
+
+        NMonitoring::TDynamicCounters::TCounterPtr& GetConnectedPeersCounter(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& counter = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1 : ConnectedPeersV2;
+            if (!counter) {
+                counter = Counters->GetSubgroup("sessionVersion", TString(ToStringBuf(version)))->GetCounter("ConnectedPeers");
+            }
+            return counter;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation || MetricPeerLabel.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -523,17 +546,17 @@ namespace {
             MetricsAggregationLabel = MetricPeerLabel;
             MetricsAggregationPeer = *HumanFriendlyPeerHostName;
             MetricsAggregationRegistered = true;
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(Common, MetricsAggregationLabel, MetricsAggregationPeer);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common, MetricsAggregationLabel, MetricsAggregationPeer, ConnectedValue);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common, MetricsAggregationLabel, MetricsAggregationPeer, ClockSkewValue);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                Common, MetricsAggregationLabel, MetricsAggregationPeer, RdmaRetryWatchdogPendingValue);
+            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(
+                Common, MetricsAggregationLabel, MetricsAggregationPeer, PeerState);
         }
 
     private:
         NMonitoring::TDynamicCounters::TCounterPtr SessionDeaths;
         NMonitoring::TDynamicCounters::TCounterPtr HandshakeFails;
         NMonitoring::TDynamicCounters::TCounterPtr Connected;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV1;
+        NMonitoring::TDynamicCounters::TCounterPtr ConnectedPeersV2;
+        EInterconnectSessionVersion ConnectedPeersVersion = EInterconnectSessionVersion::None;
         NMonitoring::TDynamicCounters::TCounterPtr RdmaRetryWatchdogPending;
         NMonitoring::TDynamicCounters::TCounterPtr Disconnections;
         NMonitoring::TDynamicCounters::TCounterPtr InflightDataAmount;
@@ -661,6 +684,7 @@ namespace {
 
         ~TInterconnectMetrics() override {
             UnregisterMetricsAggregation();
+            UpdateConnectedPeers(EInterconnectSessionVersion::None);
         }
 
         void AddInflightDataAmount(ui64 value) override {
@@ -685,11 +709,11 @@ namespace {
 
         void SetClockSkewMicrosec(i64 value) override {
             if (UseMetricsAggregation_) {
-                if (ClockSkewValue_ != value) {
-                    ClockSkewValue_ = value;
+                if (PeerState_.ClockSkew != value) {
+                    PeerState_.ClockSkew = value;
                     if (MetricsAggregationRegistered_) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common,
-                            MetricsAggregationLabel_, MetricsAggregationPeer_, ClockSkewValue_);
+                            MetricsAggregationLabel_, MetricsAggregationPeer_, PeerState_.ClockSkew);
                     }
                 }
                 return;
@@ -705,13 +729,14 @@ namespace {
             HandshakeFails_->Inc();
         }
 
-        void SetConnected(ui32 value) override {
+        void SetConnected(ui32 value, EInterconnectSessionVersion version) override {
+            UpdateConnectedPeers(value ? version : EInterconnectSessionVersion::None);
             if (UseMetricsAggregation_) {
-                if (ConnectedValue_ != value) {
-                    ConnectedValue_ = value;
+                if (PeerState_.Connected != value) {
+                    PeerState_.Connected = value;
                     if (MetricsAggregationRegistered_) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common,
-                            MetricsAggregationLabel_, MetricsAggregationPeer_, ConnectedValue_);
+                            MetricsAggregationLabel_, MetricsAggregationPeer_, PeerState_.Connected);
                     }
                 }
                 return;
@@ -721,11 +746,11 @@ namespace {
 
         void SetRdmaRetryWatchdogPending(ui32 value) override {
             if (UseMetricsAggregation_) {
-                if (RdmaRetryWatchdogPendingValue_ != value) {
-                    RdmaRetryWatchdogPendingValue_ = value;
+                if (PeerState_.RdmaRetryWatchdogPending != value) {
+                    PeerState_.RdmaRetryWatchdogPending = value;
                     if (MetricsAggregationRegistered_) {
                         SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                            Common, MetricsAggregationLabel_, MetricsAggregationPeer_, RdmaRetryWatchdogPendingValue_);
+                            Common, MetricsAggregationLabel_, MetricsAggregationPeer_, PeerState_.RdmaRetryWatchdogPending);
                     }
                 }
                 return;
@@ -1036,6 +1061,32 @@ namespace {
             MetricsAggregationRegistered_ = false;
         }
 
+        // Node-wide number of connected peers per session version; each proxy contributes at most one.
+        void UpdateConnectedPeers(EInterconnectSessionVersion version) {
+            if (version == ConnectedPeersVersion_) {
+                return;
+            }
+            if (ConnectedPeersVersion_ != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(ConnectedPeersVersion_)->Dec();
+            }
+            if (version != EInterconnectSessionVersion::None) {
+                GetConnectedPeersGauge(version)->Inc();
+            }
+            ConnectedPeersVersion_ = version;
+        }
+
+        NMonitoring::IIntGauge* GetConnectedPeersGauge(EInterconnectSessionVersion version) {
+            Y_ABORT_UNLESS(version != EInterconnectSessionVersion::None);
+            auto& gauge = version == EInterconnectSessionVersion::V1 ? ConnectedPeersV1_ : ConnectedPeersV2_;
+            if (!gauge) {
+                gauge = Metrics_->IntGauge(NMonitoring::MakeLabels({
+                    {"sensor", "interconnect.connected_peers"},
+                    {"session_version", TString(ToStringBuf(version))},
+                }));
+            }
+            return gauge;
+        }
+
         void RebindMetricsAggregation() {
             if (!UseMetricsAggregation_ || MetricPeerLabel_.empty() || !HumanFriendlyPeerHostName) {
                 return;
@@ -1048,13 +1099,8 @@ namespace {
             MetricsAggregationLabel_ = MetricPeerLabel_;
             MetricsAggregationPeer_ = *HumanFriendlyPeerHostName;
             MetricsAggregationRegistered_ = true;
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(Common, MetricsAggregationLabel_, MetricsAggregationPeer_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common,
-                MetricsAggregationLabel_, MetricsAggregationPeer_, ConnectedValue_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common,
-                MetricsAggregationLabel_, MetricsAggregationPeer_, ClockSkewValue_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                Common, MetricsAggregationLabel_, MetricsAggregationPeer_, RdmaRetryWatchdogPendingValue_);
+            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(
+                Common, MetricsAggregationLabel_, MetricsAggregationPeer_, PeerState_);
         }
 
     private:
@@ -1072,9 +1118,7 @@ namespace {
         TString MetricPeerLabel_;
         TString MetricsAggregationLabel_;
         TString MetricsAggregationPeer_;
-        ui32 ConnectedValue_ = 0;
-        ui32 RdmaRetryWatchdogPendingValue_ = 0;
-        i64 ClockSkewValue_ = 0;
+        NInterconnectMetricsAggregator::TPeerState PeerState_;
         bool MetricsAggregationRegistered_ = false;
 
         NMonitoring::IRate* Traffic_ = nullptr;
@@ -1083,6 +1127,9 @@ namespace {
         NMonitoring::IRate* ScopeErrors_ = nullptr;
         NMonitoring::IRate* Disconnections_ = nullptr;
         NMonitoring::IIntGauge* Connected_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV1_ = nullptr;
+        NMonitoring::IIntGauge* ConnectedPeersV2_ = nullptr;
+        EInterconnectSessionVersion ConnectedPeersVersion_ = EInterconnectSessionVersion::None;
         NMonitoring::IIntGauge* RdmaRetryWatchdogPending_ = nullptr;
 
         NMonitoring::IRate* SessionDeaths_;

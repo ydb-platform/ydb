@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/library/actors/core/actorsystem.h>
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/executor_pool_basic.h>
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
@@ -17,8 +18,11 @@
 
 #include <library/cpp/logger/backend.h>
 
+#include <util/generic/maybe.h>
+#include <util/generic/yexception.h>
 #include <util/string/cast.h>
 #include <util/system/env.h>
+#include <util/system/event.h>
 #include <util/system/sanitizers.h>
 
 #include "tls/tls.h"
@@ -26,12 +30,15 @@
 using namespace NActors;
 
 class TNode {
+    TMaybe<TTempFile> CaFile;
     THolder<TActorSystem> ActorSystem;
-    TString CaPath;
     TInterconnectProxyCommon::TPtr Common;
 
 public:
     using TLogBackendFactory = std::function<TAutoPtr<TLogBackend>()>;
+    // Location of every node in the nameserver table; the node's own entry also gives Common->LocalDataCenter,
+    // the way the production startup code derives it from the static node table.
+    using TLocationProvider = std::function<TNodeLocation(ui32)>;
 
     static constexpr ui32 DefaultInflight() { return 512 * 1024; }
     TNode(ui32 nodeId, ui32 numNodes, const THashMap<ui32, ui16>& nodeToPort, const TString& address,
@@ -45,7 +52,8 @@ public:
           bool withRdma = true,
           std::function<void(ui32, TInterconnectSettings&)> settingsCustomizer = {},
           TLogBackendFactory logBackendFactory = {},
-          TVector<ui32> interconnectSessionPoolIds = {0}) {
+          TVector<ui32> interconnectSessionPoolIds = {0},
+          TLocationProvider locationProvider = {}) {
         TActorSystemSetup setup;
         setup.NodeId = nodeId;
         setup.ExecutorsCount = 2;
@@ -59,6 +67,12 @@ public:
 
         Common = MakeIntrusive<TInterconnectProxyCommon>();
         auto& common = Common;
+        // Start() returns before the listener actor has bound its socket.
+        // A one-shot send during this window can fail the initial handshake.
+        TManualEvent listenerReady;
+        common->InitWhiteboard = [listenerReady](ui16, TActorSystem*) mutable {
+            listenerReady.Signal();
+        };
         common->NameserviceId = GetNameserviceActorId();
         common->MonCounters = counters->GetSubgroup("nodeId", ToString(nodeId));
         common->ChannelsConfig = channelsSettings;
@@ -74,6 +88,9 @@ public:
         common->Settings.TCPSocketBufferSize = 2048 * 1024;
         common->Settings.SocketSendOptimization = sendOpt;
         common->OutgoingHandshakeInflightLimit = 3;
+        if (locationProvider) {
+            common->LocalDataCenter = locationProvider(nodeId).GetDataCenter();
+        }
         if (settingsCustomizer) {
             settingsCustomizer(nodeId, common->Settings);
         }
@@ -110,8 +127,8 @@ public:
         if (withTls) {
             common->Settings.Certificate = NInterconnect::GetCertificateForTest();
             common->Settings.PrivateKey = NInterconnect::GetPrivateKeyForTest();
-            CaPath = NInterconnect::GetTempCaPathForTest();
-            common->Settings.CaFilePath = CaPath;
+            CaFile = NInterconnect::MakeTempCaFileForTest();
+            common->Settings.CaFilePath = CaFile->Name();
             common->Settings.EncryptionMode = EEncryptionMode::REQUIRED;
         }
 
@@ -172,7 +189,11 @@ public:
         // register nameserver table
         auto names = MakeIntrusive<TTableNameserverSetup>();
         for (ui32 i = 1; i <= numNodes; ++i) {
-            names->StaticNodeTable[i] = TTableNameserverSetup::TNodeInfo(address, address, nodeToPort.at(i));
+            TTableNameserverSetup::TNodeInfo info(address, address, nodeToPort.at(i));
+            if (locationProvider) {
+                info.Location = locationProvider(i);
+            }
+            names->StaticNodeTable[i] = info;
         }
         setup.LocalServices.emplace_back(
             NDnsResolver::MakeDnsResolverActorId(),
@@ -199,6 +220,10 @@ public:
         auto sp = MakeHolder<TActorSystemSetup>(std::move(setup));
         ActorSystem.Reset(new TActorSystem(sp, nullptr, loggerSettings));
         ActorSystem->Start();
+        if (!listenerReady.WaitT(TDuration::Seconds(10))) {
+            Stop();
+            ythrow yexception() << "Interconnect listener did not start on node " << nodeId;
+        }
         // The v2 io_uring engine (shared, off-actor, with its own reaper threads) was created above and
         // published in Common; the interconnect proxy binds it to the actor system on start and it is
         // stopped via the actor system's DeferPreStop hook.
@@ -206,7 +231,6 @@ public:
 
     ~TNode() {
         Stop();
-        unlink(CaPath.c_str());
     }
 
     void Stop() {

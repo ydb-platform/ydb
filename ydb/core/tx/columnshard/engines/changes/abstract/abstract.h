@@ -43,20 +43,33 @@ class TVersionedIndex;
 
 class TPortionEvictionFeatures {
 private:
-    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, CurrentScheme);
-    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, TargetScheme);
+    YDB_READONLY(ui64, PortionSchemaVersion, 0);   // stored in the portion
+    // the portion's resolved schema, its blobs are read with it (newer than the stored version after a schema collapse)
+    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, ReadScheme);
+    YDB_READONLY_DEF(std::shared_ptr<ISnapshotSchema>, TargetScheme);   // the rewrite writes with it
     std::optional<TString> TargetTierName;
     const TString CurrentTierName;
     std::optional<NActualizer::TRWAddress> RWAddress;
+    // MoveData rewrites blobs even when tier and schema stay the same.
+    bool ForcedMove = false;
 
 public:
-    TPortionEvictionFeatures(const std::shared_ptr<ISnapshotSchema>& currentScheme, const std::shared_ptr<ISnapshotSchema>& targetScheme,
-        const TString& currentTierName)
-        : CurrentScheme(currentScheme)
+    TPortionEvictionFeatures(const ui64 portionSchemaVersion, const std::shared_ptr<ISnapshotSchema>& readScheme,
+        const std::shared_ptr<ISnapshotSchema>& targetScheme, const TString& currentTierName)
+        : PortionSchemaVersion(portionSchemaVersion)
+        , ReadScheme(readScheme)
         , TargetScheme(targetScheme)
         , CurrentTierName(currentTierName)
     {
         YDB_LOG_VERIFY(CurrentTierName);
+    }
+
+    bool GetForcedMove() const noexcept {
+        return ForcedMove;
+    }
+
+    void SetForcedMove() noexcept {
+        ForcedMove = true;
     }
 
     const TString& GetTargetTierName() const {
@@ -64,9 +77,9 @@ public:
         return *TargetTierName;
     }
 
-    void SetTargetTierName(const TString& value) {
+    void SetTargetTierName(TString value) {
         YDB_LOG_VERIFY(!TargetTierName);
-        TargetTierName = value;
+        TargetTierName = std::move(value);
     }
 
     void OnSkipPortionWithProcessMemory(const NColumnShard::TEngineLogsCounters& counters, const TDuration dWait) const {
@@ -88,8 +101,8 @@ public:
     NActualizer::TRWAddress GetRWAddress() {
         if (!RWAddress) {
             YDB_LOG_VERIFY(TargetTierName);
-            RWAddress = NActualizer::TRWAddress(CurrentScheme->GetIndexInfo().GetUsedStorageIds(CurrentTierName),
-                TargetScheme->GetIndexInfo().GetUsedStorageIds(*TargetTierName));
+            RWAddress = NActualizer::TRWAddress(
+                ReadScheme->GetIndexInfo().GetUsedStorageIds(CurrentTierName), TargetScheme->GetIndexInfo().GetUsedStorageIds(*TargetTierName));
         }
         return *RWAddress;
     }
@@ -101,7 +114,10 @@ public:
         if (CurrentTierName != TargetTierName) {
             return true;
         }
-        if (CurrentScheme->GetVersion() != TargetScheme->GetVersion()) {
+        if (PortionSchemaVersion != TargetScheme->GetVersion()) {
+            return true;
+        }
+        if (ForcedMove) {
             return true;
         }
         YDB_LOG_VERIFY(false);
@@ -187,13 +203,10 @@ class TConstructionContext: TNonCopyable {
 public:
     const TVersionedIndex& SchemaVersions;
     const NColumnShard::TIndexationCounters Counters;
-    const NOlap::TSnapshot LastCommittedTx;
 
-    TConstructionContext(
-        const TVersionedIndex& schemaVersions, const NColumnShard::TIndexationCounters& counters, const NOlap::TSnapshot& lastCommittedTx)
+    TConstructionContext(const TVersionedIndex& schemaVersions, const NColumnShard::TIndexationCounters& counters)
         : SchemaVersions(schemaVersions)
         , Counters(counters)
-        , LastCommittedTx(lastCommittedTx)
     {
     }
 
@@ -380,6 +393,10 @@ public:
 
     bool IsAborted() const {
         return StateGuard.GetStage() == NChanges::EStage::Aborted;
+    }
+
+    virtual bool ShouldCancel(const TColumnEngineForLogs& /*engine*/) const {
+        return false;
     }
 
     void StartEmergency();

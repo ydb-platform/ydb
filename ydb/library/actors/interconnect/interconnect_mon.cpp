@@ -30,14 +30,14 @@ namespace NInterconnect {
             {}
 
             void Bootstrap(const TActorContext& ctx) {
-                Become(&TThis::StateFunc, ctx, TDuration::Seconds(5), new TEvents::TEvWakeup);
-                Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes);
+                Become(&TThis::StateFunc, ctx, TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>());
+                Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
 
             void Handle(TEvInterconnect::TEvNodesInfo::TPtr ev, const TActorContext& ctx) {
                 TActorSystem* const as = ctx.ActorSystem();
                 for (const auto& node : ev->Get()->Nodes) {
-                    Send(as->InterconnectProxy(node.NodeId), new TInterconnectProxyTCP::TEvQueryStats, IEventHandle::FlagTrackDelivery);
+                    Send(as->InterconnectProxy(node.NodeId), NActors::NewEvent<TInterconnectProxyTCP::TEvQueryStats>(), IEventHandle::FlagTrackDelivery);
                     ++PendingReplies;
                 }
                 GenerateResultWhenReady(ctx);
@@ -70,9 +70,9 @@ namespace NInterconnect {
             void GenerateResultWhenReady(const TActorContext& ctx) {
                 if (!PendingReplies) {
                     if (Json) {
-                        ctx.Send(Sender, new NMon::TEvHttpInfoRes(GenerateJson(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+                        ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GenerateJson(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
                     } else {
-                        ctx.Send(Sender, new NMon::TEvHttpInfoRes(GenerateHtml()));
+                        ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GenerateHtml()));
                     }
                     Die(ctx);
                 }
@@ -94,18 +94,50 @@ namespace NInterconnect {
                 return res;
             }
 
+            static void OutputSessionVersion(IOutputStream& str, EInterconnectSessionVersion version) {
+                switch (version) {
+                    case EInterconnectSessionVersion::None:
+                        break;
+                    case EInterconnectSessionVersion::V1:
+                        str << "<span class='label label-default' title='Interconnect v1'>v1</span>";
+                        break;
+                    case EInterconnectSessionVersion::V2:
+                        str << "<span class='label label-success' title='Interconnect v2 (io_uring)'>v2</span>";
+                        break;
+                }
+            }
+
             TString GenerateHtml() {
                 TStringStream str;
                 HTML(str) {
+                    ui32 connectedV1 = 0;
+                    ui32 connectedV2 = 0;
+                    ui32 notConnected = 0;
+                    for (const auto& [nodeId, info] : Stats) {
+                        if (!info.Connected) {
+                            ++notConnected;
+                        } else if (info.SessionVersion == EInterconnectSessionVersion::V2) {
+                            ++connectedV2;
+                        } else {
+                            ++connectedV1;
+                        }
+                    }
+                    str << "<p>Connected peers: <strong>" << connectedV1 + connectedV2 << "</strong> (";
+                    OutputSessionVersion(str, EInterconnectSessionVersion::V1);
+                    str << " " << connectedV1 << ", ";
+                    OutputSessionVersion(str, EInterconnectSessionVersion::V2);
+                    str << " " << connectedV2 << "), not connected: " << notConnected << "</p>";
                     TABLE_CLASS("table-sortable table") {
                         TABLEHEAD() {
                             TABLER() {
                                 TABLEH() { str << "Peer node id"; }
                                 TABLEH() { str << "State"; }
+                                TABLEH() { str << "Session"; }
                                 TABLEH() { str << "Ping"; }
                                 TABLEH() { str << "Clock skew"; }
                                 TABLEH() { str << "Scope id"; }
                                 TABLEH() { str << "Encryption"; }
+                                TABLEH() { str << "Compression"; }
                                 TABLEH() { str << "LastSessionDieTime"; }
                                 TABLEH() { str << "TotalOutputQueueSize"; }
                                 TABLEH() { str << "Connected"; }
@@ -122,6 +154,7 @@ namespace NInterconnect {
                                 TABLER() {
                                     TABLED() { str << "<a href='" << kv.second.Path << "'>" << kv.first << "</a>"; }
                                     TABLED() { str << kv.second.State; }
+                                    TABLED() { OutputSessionVersion(str, kv.second.SessionVersion); }
                                     TABLED() {
                                         if (kv.second.Ping != TDuration::Zero()) {
                                             str << kv.second.Ping;
@@ -139,6 +172,7 @@ namespace NInterconnect {
                                         const char *color = kv.second.Encryption != "none" ? "green" : "red";
                                         str << "<font color='" << color << "'>" << kv.second.Encryption << "</font>";
                                     }
+                                    TABLED() { str << kv.second.Compression; }
                                     TABLED() {
                                         if (kv.second.LastSessionDieTime != TInstant::Zero()) {
                                             str << kv.second.LastSessionDieTime;
@@ -175,6 +209,7 @@ namespace NInterconnect {
 
                     auto id = [](const auto& x) { return x; };
                     auto toString = [](const auto& x) { return x.ToString(); };
+                    auto versionToString = [](EInterconnectSessionVersion x) { return TString(ToStringBuf(x)); };
 
 #define JSON(NAME, FUN) item[#NAME] = FUN(info.NAME);
                     JSON(Path, id)
@@ -192,6 +227,8 @@ namespace NInterconnect {
                     JSON(Ping, toString)
                     JSON(ClockSkew, id)
                     JSON(Encryption, id)
+                    JSON(Compression, id)
+                    JSON(SessionVersion, versionToString)
 #undef JSON
 
                     json[ToString(nodeId)] = item;
@@ -223,7 +260,7 @@ namespace NInterconnect {
             const auto& params = ev->Get()->Request.GetParams();
             int certinfo = 0;
             if (TryFromString(params.Get("certinfo"), certinfo) && certinfo) {
-                ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(GetCertInfoJson(), ev->Get()->SubRequestId,
+                ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GetCertInfoJson(), ev->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Custom));
             } else {
                 const bool json = params.Has("fmt") && params.Get("fmt") == "json";

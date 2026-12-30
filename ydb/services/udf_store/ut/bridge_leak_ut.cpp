@@ -113,7 +113,7 @@ private:
 //! explicitly and teardown outside a bind is reproducible.
 struct TDetachedMiniKqlEnv {
     std::shared_ptr<TScopedAlloc> Alloc;
-    TMemoryUsageInfo MemInfo;
+    TMemoryUsageHolder MemInfo;
     std::optional<THolderFactory> HolderFactory;
     std::optional<TDefaultValueBuilder> ValueBuilder;
 

@@ -1,6 +1,7 @@
 #include "kqp_opt_join_cost_based.h"
-#include "kqp_opt_join_condition_completion.h"
-#include "kqp_opt_dphyp_solver.h"
+#include "kqp_opt_join_tree_builder.h"
+#include "kqp_opt_property_solver.h"
+#include "properties/distribution.h"
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_cbo_latency_predictor.h"
 
@@ -12,6 +13,7 @@
 #include <yql/essentials/utils/log/log.h>
 
 #include <chrono>
+#include <optional>
 
 namespace NKikimr::NKqp {
 
@@ -30,7 +32,7 @@ bool KqpCollectJoinRelationsWithStats(
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     TKqpStatsStore& kqpStats,
     const TCoEquiJoin& equiJoin,
-    const TProviderCollectFunction& collector
+    const TJoinRelationFactory& makeRelation
 ) {
     if (equiJoin.ArgCount() < 3) {
         return false;
@@ -53,7 +55,9 @@ bool KqpCollectJoinRelationsWithStats(
         }
 
         TStringBuf label = scope.Cast<TCoAtom>();
-        collector(rels, label, joinArg.Ptr(), stats);
+        auto rel = makeRelation(label, joinArg.Ptr(), *stats);
+        rel->InputType = joinArg.Ref().GetTypeAnn();
+        rels.push_back(std::move(rel));
     }
     return true;
 }
@@ -145,6 +149,8 @@ TExprBase BuildPostJoinFilter(const TExprBase& input, const TJoinOptimizerNode& 
     auto predicate = conditions.size() == 1 ? conditions.front() : ctx.NewCallable(input.Pos(), "And", std::move(conditions));
     predicate = ctx.NewCallable(input.Pos(), "Coalesce", {predicate,
         ctx.NewCallable(input.Pos(), "Bool", {ctx.NewAtom(input.Pos(), "false")})});
+    // Pushing this filter back into ON would change the key used to select an ANY row.
+    predicate = ctx.WrapByCallableIf(join.LeftAny || join.RightAny, "NoPush", std::move(predicate));
     auto body = ctx.NewCallable(input.Pos(), "OptionalIf", {std::move(predicate), row});
     return TExprBase(ctx.NewCallable(input.Pos(), "FlatMap", {input.Ptr(),
         ctx.NewLambda(input.Pos(), ctx.NewArguments(input.Pos(), {row}), std::move(body))}));
@@ -187,11 +193,10 @@ TExprBase BuildTree(
         childInputs.push_back(tree);
         childInputs.emplace_back(ctx.NewList(equiJoin.Pos(), {}));
         auto child = Build<TCoEquiJoin>(ctx, equiJoin.Pos()).Add(childInputs).Done();
-        auto stats = std::make_shared<TOptimizerStatistics>(join->Stats);
-        stats->CBOFired = true;
-        kqpStats.SetStats(child.Raw(), stats);
+        join->StatsBeforeFilter->CBOFired = true;
+        kqpStats.SetStats(child.Raw(), join->StatsBeforeFilter);
         auto filtered = BuildPostJoinFilter(child, *join, ctx);
-        kqpStats.SetStats(filtered.Raw(), stats);
+        kqpStats.SetStats(filtered.Raw(), std::make_shared<TOptimizerStatistics>(join->Stats));
         TExprNode::TListType labels;
         for (const auto& label : subtreeLabels) {
             labels.push_back(ctx.NewAtom(equiJoin.Pos(), label));
@@ -319,9 +324,8 @@ TExprBase RearrangeEquiJoinTree(
     if (!filter) {
         return rebuilt;
     }
-    auto stats = std::make_shared<TOptimizerStatistics>(reorderResult->Stats);
-    stats->CBOFired = true;
-    kqpStats.SetStats(rebuilt.Raw(), stats);
+    reorderResult->StatsBeforeFilter->CBOFired = true;
+    kqpStats.SetStats(rebuilt.Raw(), reorderResult->StatsBeforeFilter);
     auto result = BuildPostJoinFilter(rebuilt, *reorderResult, ctx);
     const auto renames = LoadJoinRenameMap(settings.Ref());
     if (!renames.empty()) {
@@ -382,16 +386,18 @@ public:
         const TOptimizerHints& hints = {},
         TCBOOptimizerStats* stats = nullptr
     ) override {
-        auto relsCount = joinTree->Labels().size();
+        const auto relsCount = joinTree->Labels().size();
+        // With shuffle elimination disabled, keep one plan per set. When
+        // enabled, compare partitions during search up to the cutoff. Above
+        // it, keep one plan per set and optimize shuffles on the winner.
+        const bool trackDistribution = EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff;
 
-        if (EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff) {
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverShuffleElimination<TNodeSet64>>(joinTree, false, hints, stats);
-        } else if (relsCount <= 64) { // The algorithm is more efficient.
-            return JoinSearchImpl<TNodeSet64, TDPHypSolverClassic<TNodeSet64>>(joinTree, EnableShuffleElimination, hints, stats);
-        } else if (64 < relsCount && relsCount <= 128) {
-            return JoinSearchImpl<TNodeSet128, TDPHypSolverClassic<TNodeSet128>>(joinTree, EnableShuffleElimination, hints, stats);
-        } else if (128 < relsCount && relsCount <= 192) {
-            return JoinSearchImpl<TNodeSet192, TDPHypSolverClassic<TNodeSet192>>(joinTree, EnableShuffleElimination, hints, stats);
+        if (relsCount <= 64) {
+            return JoinSearchImpl<TNodeSet64>(joinTree, trackDistribution, hints, stats);
+        } else if (relsCount <= 128) {
+            return JoinSearchImpl<TNodeSet128>(joinTree, trackDistribution, hints, stats);
+        } else if (relsCount <= 192) {
+            return JoinSearchImpl<TNodeSet192>(joinTree, trackDistribution, hints, stats);
         }
 
         ComputeStatistics(joinTree, this->Pctx);
@@ -407,36 +413,25 @@ private:
     using TNodeSet128 = std::bitset<128>;
     using TNodeSet192 = std::bitset<192>;
 
-    template <typename TNodeSet, typename TDpHypImpl>
-    auto GetDPHypImpl(TJoinHypergraph<TNodeSet>& hypergraph) {
-        if (EnableShuffleElimination) {
-            TOrderingStatesAssigner<TNodeSet> assigner(hypergraph, TableAliases);
-            assigner.Assign(*OrderingsFSM);
-        }
-
-        auto hardTimeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
-        if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverClassic<TNodeSet>>) {
-            return TDPHypSolverClassic<TNodeSet>(hypergraph, this->Pctx, hardTimeout);
-        } else if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverShuffleElimination<TNodeSet>>) {
-            return TDPHypSolverShuffleElimination<TNodeSet>(hypergraph, this->Pctx, *OrderingsFSM, hardTimeout);
-        } else {
-            static_assert(false, "No such DPHyp implementation");
-        }
-    }
-
-    template <typename TNodeSet, typename TDPHypImpl>
+    template <typename TNodeSet>
     std::shared_ptr<TJoinOptimizerNode> JoinSearchImpl(
         const std::shared_ptr<TJoinOptimizerNode>& joinTree,
-        bool postEnumerationShuffleElimination /* we eliminate shuffles during enum algo only in case of TDPHypSolverShuffleElimination */,
-        const TOptimizerHints& hints = {},
-        TCBOOptimizerStats* stats = nullptr
+        bool trackDistribution,
+        const TOptimizerHints& hints,
+        TCBOOptimizerStats* stats
     ) {
-        TJoinHypergraph<TNodeSet> hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
-        TDPHypImpl solver = GetDPHypImpl<TNodeSet, TDPHypImpl>(hypergraph);
-        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << solver.Type();
+        auto hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
+        std::optional<TDistributionProperty> distribution;
+        if (EnableShuffleElimination) {
+            TOrderingStatesAssigner<TNodeSet>(hypergraph, TableAliases).Assign(*OrderingsFSM);
+            distribution.emplace(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides);
+        }
+        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
 
-        // Use fast ML model to predict approximately how long it would take to run full CBO
-        // on this query and find the optimal plan
+        // The model predicts search time. CBOTimeout can skip enumeration
+        // up front. CBOHardTimeout limits the search once it starts. In
+        // either case we fall back to the original join order since DPHyp
+        // may have no complete plan yet.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
         ui64 approxMillisToOptimize = static_cast<ui64>(std::ceil(approxNanosToOptimize / 1'000'000.0));
         ui64 timeBudgetNanos = OptimizerSettings_.CBOTimeout /* Millis */ * 1'000'000ULL;
@@ -471,7 +466,13 @@ private:
 
         std::shared_ptr<TJoinOptimizerNodeInternal> bestJoinOrder;
         try {
-            bestJoinOrder = solver.Solve(hints);
+            const auto timeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
+            // Select the property pack once per query. With an empty pack
+            // the compiler can discard the rule and state loops.
+            auto search = [&](auto... properties) {
+                return TPropertyJoinSolver(hypergraph, Pctx, timeout, properties...).Solve(hints);
+            };
+            bestJoinOrder = trackDistribution ? search(*distribution) : search();
         } catch (const std::exception& e) {
             YQL_CLOG(WARN, CoreDq) << "CBO hard timeout exceeded, falling back to default join order: " << e.what();
             ExprCtx.AddWarning(YqlIssue(
@@ -483,97 +484,12 @@ private:
             ComputeStatistics(joinTree, this->Pctx);
             return joinTree;
         }
-        if (postEnumerationShuffleElimination) {
-            Y_ENSURE(OrderingsFSM != nullptr);
-
-            EliminateShuffles(hypergraph, bestJoinOrder, *OrderingsFSM);
-        }
-
-        auto resTree = ConvertFromInternal(bestJoinOrder, EnableShuffleElimination, OrderingsFSM? &OrderingsFSM->FDStorage: nullptr);
-
-        AddMissingConditions(hypergraph, resTree);
+        const auto* deferred = distribution && !trackDistribution ? &*distribution : nullptr;
+        auto result = MaterializeJoinTree(hypergraph, bestJoinOrder, deferred);
         if (stats) {
             ++stats->TreesOptimized;
         }
-        return resTree;
-    }
-
-    // If enumeration algorithm doesn't support shuffle elimination (dphyp classic for ex.) - we do post eliminate with this function.
-    template <typename TNodeSet>
-    void EliminateShuffles(
-        TJoinHypergraph<TNodeSet>& graph,
-        const std::shared_ptr<IBaseOptimizerNode>& node,
-        TOrderingsStateMachine& fsm
-    ) {
-        if (node->Kind != EOptimizerNodeKind::JoinNodeType) {
-            return;
-        }
-
-        auto joinNode = std::static_pointer_cast<TJoinOptimizerNodeInternal>(node);
-
-        auto& left = joinNode->LeftArg;
-        EliminateShuffles(graph, left, fsm);
-        auto& right = joinNode->RightArg;
-        EliminateShuffles(graph, right, fsm);
-
-        TNodeSet lhsNodes = graph.GetNodesByRelNames(joinNode->LeftArg->Labels());
-        TNodeSet rhsNodes = graph.GetNodesByRelNames(joinNode->RightArg->Labels());
-        auto edge = graph.FindEdgeBetween(lhsNodes, rhsNodes);
-        Y_ASSERT(edge != nullptr);
-
-        std::int64_t leftJoinKeysOrderingIdx = edge->LeftJoinKeysShuffleOrderingIdx;
-        std::int64_t rightJoinKeysOrderingIdx = edge->RightJoinKeysShuffleOrderingIdx;
-
-        joinNode->Stats.LogicalOrderings = fsm.CreateState();
-        switch (joinNode->JoinAlgo) {
-            case EJoinAlgoType::GraceJoin:
-            case EJoinAlgoType::ReverseBlockJoin:
-            {
-                /* look at dphyp shuffle elimination EmitCsgCmp function. it has the same logic. */
-
-                bool lhsShuffled =
-                    left->Stats.LogicalOrderings.HasState() &&
-                    left->Stats.LogicalOrderings.ContainsShuffle(leftJoinKeysOrderingIdx) &&
-                    left->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount() == static_cast<std::int64_t>(edge->LeftJoinKeys.size());
-
-                bool rhsShuffled =
-                    right->Stats.LogicalOrderings.HasState() &&
-                    right->Stats.LogicalOrderings.ContainsShuffle(rightJoinKeysOrderingIdx) &&
-                    right->Stats.LogicalOrderings.GetShuffleHashFuncArgsCount() == static_cast<std::int64_t>(edge->RightJoinKeys.size());
-
-                if (lhsShuffled && rhsShuffled /* we don't support not shuffling two inputs in the execution, so we must shuffle at least one*/) {
-                    if (left->Stats.ByteSize < right->Stats.ByteSize) {
-                        lhsShuffled = false;
-                    } else {
-                        rhsShuffled = false;
-                    }
-                }
-
-                joinNode->ShuffleLeftSideByOrderingIdx = lhsShuffled
-                    ? TJoinOptimizerNodeInternal::DontShuffle : leftJoinKeysOrderingIdx;
-                joinNode->ShuffleRightSideByOrderingIdx = rhsShuffled
-                    ? TJoinOptimizerNodeInternal::DontShuffle : rightJoinKeysOrderingIdx;
-
-                joinNode->Stats.LogicalOrderings.SetOrdering(leftJoinKeysOrderingIdx);
-
-                break;
-            }
-            case EJoinAlgoType::MapJoin:
-            case EJoinAlgoType::LookupJoin: {
-                joinNode->Stats.LogicalOrderings = left->Stats.LogicalOrderings;
-                break;
-            }
-            case EJoinAlgoType::LookupJoinReverse: {
-                joinNode->Stats.LogicalOrderings = right->Stats.LogicalOrderings;
-                break;
-            }
-            default:
-                Y_UNUSED(joinNode->JoinAlgo);
-        }
-
-        joinNode->Stats.LogicalOrderings.InduceNewOrderings(
-            left->Stats.LogicalOrderings.GetFDs() | right->Stats.LogicalOrderings.GetFDs() | edge->FDs
-        );
+        return result;
     }
 
 private:
@@ -623,6 +539,7 @@ void CollectInterestingOrderingsFromJoinTree(
         TString label = scope.Cast<TCoAtom>().StringValue();
         TOptimizerStatistics dummy;
         rels.emplace_back(std::make_shared<TRelOptimizerNode>(label, std::move(dummy)));
+        rels.back()->InputType = input.List().Ref().GetTypeAnn();
     }
 
     auto joinTuple = equiJoin.Arg(equiJoin.ArgCount() - 2).Cast<TCoEquiJoinTuple>();
@@ -663,7 +580,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     const TOptimizerHints& hints,
     bool enableShuffleElimination,
     TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels,
@@ -677,7 +594,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
         kqpStats,
         optLevel,
         opt,
-        providerCollect,
+        makeRelation,
         dummyEquiJoinCounter,
         hints,
         enableShuffleElimination,
@@ -693,7 +610,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     TKqpStatsStore& kqpStats,
     ui32 optLevel,
     IOptimizerNew& opt,
-    const TProviderCollectFunction& providerCollect,
+    const TJoinRelationFactory& makeRelation,
     int& equiJoinCounter,
     const TOptimizerHints& hints,
     bool /* enableShuffleElimination */,
@@ -732,7 +649,7 @@ TExprBase KqpOptimizeEquiJoinWithCosts(
     // The arguments of the EquiJoin are 1..n-2, n-2 is the  join tree
     // of the EquiJoin and n-1 argument are the parameters to EquiJoin
 
-    if (!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, providerCollect)){
+    if (!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, makeRelation)) {
         ctx.AddWarning(
             YqlIssue(ctx.GetPosition(equiJoin.Pos()), TIssuesIds::CBO_MISSING_TABLE_STATS,
             "Cost Based Optimizer could not be applied to this query: couldn't load statistics"

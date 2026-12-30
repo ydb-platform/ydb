@@ -2,6 +2,7 @@
 #include "tables_manager.h"
 
 #include "engines/column_engine_logs.h"
+#include "engines/db_wrapper.h"
 #include "engines/index_portions_by_last_key.h"
 #include "engines/metadata_accessor.h"
 #include "engines/reader/simple_reader/iterator/sys_view/abstract/schema.h"
@@ -119,14 +120,6 @@ std::optional<NOlap::TSnapshot> TTablesManager::GetCopyVersionOptional(const TSc
 
 std::vector<NOlap::TSnapshot> TTablesManager::GetReadOnlyTablesSnapshots() const {
     return std::vector<NOlap::TSnapshot>(ReadOnlyTablesSnapshots.begin(), ReadOnlyTablesSnapshots.end());
-}
-
-NOlap::TSnapshot TTablesManager::ResolveReadSnapshot(
-    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& requestSnapshot) const {
-    if (const auto copyVersion = GetCopyVersionOptional(schemeShardLocalPathId)) {
-        return *copyVersion;
-    }
-    return requestSnapshot;
 }
 
 void TTablesManager::RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version) {
@@ -420,7 +413,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
                 {"version", versionView.GetVersion()});
             if (!PrimaryIndex) {
                 PrimaryIndex = std::make_unique<NOlap::TColumnEngineForLogs>(TabletId, SchemaObjectsCache.GetObjectPtrVerified(),
-                    DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, preset->Id, versionView, PortionsStats);
+                    DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, preset->Id, versionView, DataStats);
             } else {
                 PrimaryIndex->RegisterSchemaVersion(version, preset->Id, versionView);
             }
@@ -442,6 +435,20 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     TMemoryProfileGuard g("TTablesManager/InitFromDB::Other");
     for (auto&& i : Tables) {
         PrimaryIndex->RegisterTableToLoad(i.first);
+    }
+
+    using TTruncates = Schema::TableTruncateMarkers;
+    auto truncates = db.Table<TTruncates>().Select();
+    if (!truncates.IsReady()) {
+        return false;
+    }
+    while (!truncates.EndOfSet()) {
+        const auto pathId = TInternalPathId::FromRawValue(truncates.GetValue<TTruncates::InternalPathId>());
+        auto& granule = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(pathId);
+        granule.AddTruncate({ truncates.GetValue<TTruncates::PlanStep>(), truncates.GetValue<TTruncates::TxId>() });
+        if (!truncates.Next()) {
+            return false;
+        }
     }
     return true;
 }
@@ -486,8 +493,8 @@ bool TTablesManager::IsReadyForStartWrite(const TInternalPathId pathId, const bo
     return HasPrimaryIndex() && HasTable(pathId, withDeleted);
 }
 
-bool TTablesManager::IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const {
-    return HasPrimaryIndex() && HasTable(pathId, false, minReadSnapshot);
+bool TTablesManager::IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const {
+    return HasPrimaryIndex() && HasTable(pathId, false, snapshot);
 }
 
 bool TTablesManager::HasPreset(const ui32 presetId) const {
@@ -600,7 +607,7 @@ void TTablesManager::AddSchemaVersion(
     if (!PrimaryIndex) {
         PrimaryIndex = std::make_unique<NOlap::TColumnEngineForLogs>(TabletId, SchemaObjectsCache.GetObjectPtrVerified(),
             DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, presetId,
-            NOlap::IColumnEngine::TSchemaVersionView(versionInfo), PortionsStats);
+            NOlap::IColumnEngine::TSchemaVersionView(versionInfo), DataStats);
         NOlap::TIndexPortionsByLastKey::Create(
             db.GetDatabase(), PrimaryIndex->GetVersionedIndex().GetLastSchema()->GetIndexInfo().GetPrimaryKeyColumns());
         for (auto&& i : Tables) {
@@ -661,11 +668,11 @@ void TTablesManager::AddTableVersion(const TInternalPathId pathId, const NOlap::
 
 TTablesManager::TTablesManager(const std::shared_ptr<NOlap::IStoragesManager>& storagesManager,
     const std::shared_ptr<NOlap::NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
-    const std::shared_ptr<TPortionIndexStats>& portionsStats, const ui64 tabletId)
+    const std::shared_ptr<TShardDataStats>& dataStats, const ui64 tabletId)
     : StoragesManager(storagesManager)
     , DataAccessorsManager(dataAccessorsManager)
     , LoadTimeCounters(std::make_unique<TTableLoadTimeCounters>())
-    , PortionsStats(portionsStats)
+    , DataStats(dataStats)
     , TabletId(tabletId)
     , GenerateInternalPathId(AppData()->ColumnShardConfig.GetGenerateInternalPathId() ||
                              NYDBTest::TControllers::GetColumnShardController()->IsForcedGenerateInternalPathId())
@@ -819,12 +826,33 @@ void TTablesManager::CopyTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapsh
     }
 }
 
-void TTablesManager::TruncateTablePropose(const TSchemeShardLocalPathId) {
-    // TODO: implement ColumnShard truncate preparation.
+void TTablesManager::TruncateTableOnExecute(
+    NTable::TDatabase& database, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId) {
+    const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
+    YDB_LOG_ENSURE(pathId && HasTable(*pathId), {"pathId", schemeShardLocalPathId});
+    YDB_LOG_ENSURE(!GetTable(*pathId).IsReadOnly(schemeShardLocalPathId), {"pathId", schemeShardLocalPathId});
+
+    MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(*pathId).AddTruncate(version);
+    NIceDb::TNiceDb db(database);
+    Schema::SaveTableTruncateMarker(db, *pathId, version);
+    DataStats->TruncateTableOnExecute(*pathId);
+    NOlap::TDbWrapper wrapper(database, nullptr);
+    DataStats->PersistEssentials(wrapper);
 }
 
-void TTablesManager::TruncateTableProgress(NIceDb::TNiceDb&, const NOlap::TSnapshot&, const TSchemeShardLocalPathId) {
-    // TODO: implement ColumnShard truncate at the planned snapshot.
+void TTablesManager::TruncateTableOnComplete(
+    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& version, const TTabletCountersHandle& counters) {
+    const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
+    YDB_LOG_ENSURE(pathId, {"pathId", schemeShardLocalPathId});
+    auto& engine = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
+    const auto& index = engine.GetGranuleVerified(*pathId).GetPortionsIndex();
+    index.ForEachActivePortion([&](const auto& portion) {
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        // Writes currently publish portions in Complete. FlatExecutor calls Complete in Execute order, so later writes haven't published yet.
+        YDB_LOG_ENSURE(appearance <= version,
+            {"pathId", *pathId}, {"portionId", portion->GetPortionId()}, {"appearance", appearance}, {"truncate", version});
+        engine.DeactivatePortionOnComplete(portion, version, &counters);
+    });
 }
 
 std::vector<TTablesManager::TSchemasChain> TTablesManager::ExtractSchemasToClean() const {

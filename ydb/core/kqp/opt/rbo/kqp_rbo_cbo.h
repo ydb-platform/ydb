@@ -56,20 +56,45 @@ struct TRBORelOptimizerNode : public TRelOptimizerNode {
 };
 
 struct TRBOProviderContext : public TKqpProviderContext {
-    TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage)
-        : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin)
+    TRBOProviderContext(const TKqpOptimizeContext& kqpCtx, const int optLevel, bool useBlockHashJoin, const TColumnLineage& lineage,
+                        TRBOContext& rboCtx)
+        : TKqpProviderContext(kqpCtx, optLevel, useBlockHashJoin, kqpCtx.Config)
         , Lineage(lineage)
+        , ExprCtx(rboCtx.ExprCtx)
+        , TypeCtx(&rboCtx.TypeCtx)
+        , UdfDeterminism(rboCtx.UdfDeterminism)
     {}
 
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         NKqp::EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
 
+    // With cost-based lookup join, a lookup join costs the lookups of its left rows in the 
+    //  target IsJoinApplicable chose, instead of the right side
+    virtual TOptimizerStatistics ComputeJoinStats(
+        const TOptimizerStatistics& leftStats,
+        const TOptimizerStatistics& rightStats,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
+        EJoinAlgoType joinAlgo,
+        EJoinKind joinKind,
+        TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
+
     const TColumnLineage& Lineage;
+    // Resolves the names of the columns to check the types of the join keys
+    TExprContext& ExprCtx;
+    // Column statistics for the lookup costs, if any; the lookup join chooser builds the points of prefixes with it
+    NYql::TTypeAnnotationContext* TypeCtx;
+    NYql::TUdfDeterminism& UdfDeterminism;
+
+private:
+    // The cost per left row of the target IsJoinApplicable chose, by the right join keys and the join kind. The solver
+    // computes the stats of a join right after checking it is applicable, and the target does not depend on the left side.
+    THashMap<TString, double> LookupCostPerLeftRow;
 };
 }

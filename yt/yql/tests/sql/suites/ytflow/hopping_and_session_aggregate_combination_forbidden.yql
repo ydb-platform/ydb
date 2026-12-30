@@ -1,0 +1,15 @@
+use plato;
+
+pragma Engine = "ytflow";
+
+insert into Output
+select
+    key,
+    SessionStart() as session_start,
+    count(*) as count_values,
+    0ul as count_if_values
+from Input
+group by
+    key,
+    HOP(Datetime::FromSeconds(Unwrap(ts)), "PT5S", "PT5S", "PT10S"),
+    SessionWindow(Unwrap(cast(Datetime::FromSeconds(Unwrap(ts)) as Timestamp)), Interval("PT5S"));

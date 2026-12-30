@@ -6,6 +6,7 @@
 #include <ydb/library/yaml_config/util.h>
 
 #include <library/cpp/json/json_writer.h>
+#include <util/generic/algorithm.h>
 
 namespace NKqpRun {
 
@@ -17,42 +18,30 @@ void InitializeManagedConfig(NActors::TTestActorRuntime& runtime, const NKikimrC
     const auto [fetched, fetchError] =
         runtime.GrabEdgeEventsRethrow<TEvConsole::TEvGetAllConfigsResponse, TEvConsole::TEvGenericError>(handle, timeout);
     Y_ENSURE(fetched && !fetchError, "Cannot fetch managed configuration from Console");
-    const auto& response = fetched->Record.GetResponse();
-    Y_ENSURE(response.config_size() == response.identity_size(), "Invalid managed configuration response");
+    const auto* mainIdentity = FindIfPtr(fetched->Record.GetResponse().identity(), [](const auto& identity) {
+        return identity.has_cluster();
+    });
+    Y_ENSURE(mainIdentity, "Console returned no main configuration identity");
 
-    for (int i = 0; i < response.identity_size(); ++i) {
-        const auto& identity = response.identity(i);
-        if (identity.has_database()) {
-            continue;
-        }
+    NJson::TJsonValue document(NJson::JSON_MAP);
+    document["metadata"]["kind"] = "MainConfig";
+    document["metadata"]["cluster"] = mainIdentity->cluster();
+    document["metadata"]["version"] = mainIdentity->version();
+    NProtobufJson::Proto2Json(startup, document["config"], NKikimr::NYamlConfig::GetProto2JsonConfig());
+    document["config"]["yaml_config_enabled"] = true;
 
-        if (!response.config(i).empty()) {
-            return;
-        }
-
-        NJson::TJsonValue document(NJson::JSON_MAP);
-        document["metadata"]["kind"] = "MainConfig";
-        document["metadata"]["cluster"] = identity.cluster();
-        document["metadata"]["version"] = identity.version();
-        NProtobufJson::Proto2Json(startup, document["config"], NKikimr::NYamlConfig::GetProto2JsonConfig());
-        document["config"]["yaml_config_enabled"] = true;
-
-        for (const auto* label : { "host", "node_id", "tenant" }) {
-            document["allowed_labels"][label]["type"] = "string";
-        }
-
-        document["selector_config"] = NJson::TJsonValue(NJson::JSON_ARRAY);
-        auto request = MakeHolder<TEvConsole::TEvReplaceYamlConfigRequest>();
-        request->Record.MutableRequest()->set_config(NJson::WriteJson(document, /* formatOutput */ true));
-        runtime.SendToPipe(NKikimr::MakeConsoleID(), edge, request.Release());
-        handle.Reset();
-        const auto [replaced, replaceError] =
-            runtime.GrabEdgeEventsRethrow<TEvConsole::TEvReplaceYamlConfigResponse, TEvConsole::TEvGenericError>(handle, timeout);
-        Y_ENSURE(replaced && !replaceError, "Cannot initialize managed YAML from kqprun startup settings");
-        return;
+    for (const auto* label : { "host", "node_id", "tenant" }) {
+        document["allowed_labels"][label]["type"] = "string";
     }
 
-    ythrow yexception() << "Console returned no main configuration identity";
+    document["selector_config"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+    auto request = MakeHolder<TEvConsole::TEvReplaceYamlConfigRequest>();
+    request->Record.MutableRequest()->set_config(NJson::WriteJson(document, /* formatOutput */ true));
+    runtime.SendToPipe(NKikimr::MakeConsoleID(), edge, request.Release());
+    handle.Reset();
+    const auto [replaced, replaceError] =
+        runtime.GrabEdgeEventsRethrow<TEvConsole::TEvReplaceYamlConfigResponse, TEvConsole::TEvGenericError>(handle, timeout);
+    Y_ENSURE(replaced && !replaceError, "Cannot replace managed YAML from kqprun startup settings");
 }
 
 }   // namespace NKqpRun

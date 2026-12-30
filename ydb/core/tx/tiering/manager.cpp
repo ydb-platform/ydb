@@ -113,7 +113,7 @@ private:
             {"event", "retry_watch_objects"},
             {"object", tier.GetConfigPath()},
             {"delay", *retryDelay});
-        ActorContext().Schedule(*retryDelay, std::make_unique<IEventHandle>(SelfId(), TiersFetcher, new NTiers::TEvWatchSchemeObject(std::vector<TString>({ tier.GetConfigPath() }))));
+        ActorContext().Schedule(*retryDelay, IEventHandle::CreateUnique(SelfId(), TiersFetcher, NActors::NewEvent<NTiers::TEvWatchSchemeObject>(std::vector<TString>({ tier.GetConfigPath() }))));
     }
 
     // Secrets of the tier cannot be resolved right now (scheme shard / scheme cache unavailable, secret not created yet).
@@ -173,7 +173,7 @@ private:
         const auto tier = state->PendingConfig;
         future.Subscribe([actorSystem = ActorContext().ActorSystem(), selfId, tierIdCopy, seqNo, tier](
                              const NThreading::TFuture<NKqp::TEvDescribeSecretsResponse::TDescription>& result) {
-            actorSystem->Send(selfId, new TEvPrivate::TEvSchemaSecretsResolved(tierIdCopy, seqNo, tier, result.GetValue()));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvPrivate::TEvSchemaSecretsResolved>(tierIdCopy, seqNo, tier, result.GetValue()));
         });
     }
 
@@ -222,7 +222,7 @@ private:
     }
 
     void Handle(NActors::TEvents::TEvPoison::TPtr& /*ev*/) {
-        Send(GetExternalDataActorId(), new NMetadata::NProvider::TEvUnsubscribeExternal(SecretsFetcher));
+        Send(GetExternalDataActorId(), NActors::NewEvent<NMetadata::NProvider::TEvUnsubscribeExternal>(SecretsFetcher));
         PassAway();
     }
 
@@ -379,7 +379,7 @@ public:
         YDB_LOG_INFO("",
             {"event", "start_subscribing_metadata"});
         TiersFetcher = Register(new TSchemeObjectWatcher(SelfId()));
-        Send(GetExternalDataActorId(), new NMetadata::NProvider::TEvSubscribeExternal(SecretsFetcher));
+        Send(GetExternalDataActorId(), NActors::NewEvent<NMetadata::NProvider::TEvSubscribeExternal>(SecretsFetcher));
         Become(&TThis::StateMain);
     }
 
@@ -538,7 +538,7 @@ void TTiersManager::ActivateTiers(const THashSet<NTiers::TExternalStorageId>& us
             const auto& actorContext = NActors::TActivationContext::AsActorContext();
             YDB_LOG_VERIFY(&actorContext,
                 {"error", "no_actor_context"});
-            actorContext.Send(Actor->SelfId(), new NTiers::TEvWatchSchemeObject({ tierId.GetConfigPath() }));
+            actorContext.Send(Actor->SelfId(), NActors::NewEvent<NTiers::TEvWatchSchemeObject>(std::vector<TString>{ tierId.GetConfigPath() }));
         }
     }
     OnConfigsUpdated(false);

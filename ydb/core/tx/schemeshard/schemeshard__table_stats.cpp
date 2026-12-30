@@ -241,6 +241,8 @@ TPartitionStats TTxStoreTableStats::PrepareStats(const T& rec,
     newStats.LocksBroken = tableStats.GetLocksBroken();
 
     newStats.SetCurrentRawCpuUsage(tabletMetrics.GetCPU(), now);
+    newStats.SetSplitCpuUsage(
+        tableStats.HasCPUWithKeys() ? std::make_optional(tableStats.GetCPUWithKeys()) : std::nullopt);
     newStats.Memory = tabletMetrics.GetMemory();
     newStats.Network = tabletMetrics.GetNetwork();
     newStats.Storage = tabletMetrics.GetStorage();
@@ -388,10 +390,6 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
         table = Self->Tables.at(pathId);
         table->UpdateShardStatsForFollower(followerId, shardIdx, newStats);
 
-        if (Self->IsDatabaseFreezeBlocking(pathId)) {
-            return true;
-        }
-
         // NOTE: For split-by-size and merge-by-load cases it is sufficient
         //       to use EvPeriodicTableStats messages only from the leader
         //       as the trigger point. Using EvPeriodicTableStats messages from
@@ -416,7 +414,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
 
         TString splitReason;
 
-        if (!(table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetCurrentRawCpuUsage(), mainTableForIndex, splitReason))) {
+        if (!(table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason))) {
             YDB_LOG_DEBUG_CTX(ctx, "Do not want to split tablet by the CPU load from the follower",
                 {"tabletId", datashardId},
                 {"followerId", followerId},
@@ -606,11 +604,6 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
         }
     }
 
-    // Keep statistics and quota accounting current while automatic partitioning is paused.
-    if (Self->IsDatabaseFreezeBlocking(pathId)) {
-        return true;
-    }
-
     const TTableIndexInfo* index = Self->Indexes.Value(pathElement->ParentPathId, nullptr).Get();
     const TTableInfo* mainTableForIndex = (index ? Self->GetMainTableForIndex(pathId) : nullptr);
 
@@ -751,7 +744,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
             {"maxPartitions", table->GetMaxPartitionsCount()},
         );
         return true;
-    } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetCurrentRawCpuUsage(), mainTableForIndex, splitReason)) {
+    } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {
         YDB_LOG_NOTICE_CTX(ctx, "Want to split tablet by load",
             {"datashard", datashardId},
             {"reason", splitReason},
@@ -940,7 +933,7 @@ public:
 private:
     void Handle(TEvDataShard::TEvPeriodicTableStats::TPtr& ev, const TActorContext& ctx) {
         ev->Get();
-        ctx.Send(SelfActorId, new TEvPrivate::TEvPeriodicTableStatsParsed(std::move(ev)));
+        ctx.Send(SelfActorId, NActors::NewEvent<TEvPrivate::TEvPeriodicTableStatsParsed>(std::move(ev)));
     }
 
     const TActorId SelfActorId;
@@ -1048,7 +1041,7 @@ void TSchemeShard::ScheduleTableStatsBatch(const TActorContext& ctx) {
             {"tableStatsQueueSize", TableStatsQueue.Size()},
         );
 
-        ctx.Schedule(delay, new TEvPrivate::TEvPersistTableStats());
+        ctx.Schedule(delay, NActors::NewEvent<TEvPrivate::TEvPersistTableStats>());
         TableStatsBatchScheduled = true;
     }
 }
@@ -1278,7 +1271,7 @@ void TSchemeShard::ScheduleSplitMergeRevisit(const TActorContext& ctx) {
         return;
     }
     SplitMergeRevisitScheduled = true;
-    ctx.Send(SelfId(), new TEvPrivate::TEvRevisitSplitMerge());
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRevisitSplitMerge>());
 }
 
 class TTxRevisitSplitMerge: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
@@ -1338,12 +1331,6 @@ public:
             TTableInfo::TPtr table = *tablePtr;
             if (table->GetTableSplitMergeState().DeferredShards.empty()) {
                 table->MutableTableSplitMergeState().QueuedForRevisit = false;
-                continue;
-            }
-
-            if (Self->IsDatabaseFreezeBlocking(pathId)) {
-                // Preserve the candidate for thaw without blocking other databases.
-                Self->SplitMergeRevisitQueue.push_back(pathId);
                 continue;
             }
 

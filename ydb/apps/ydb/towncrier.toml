@@ -1,0 +1,18 @@
+[tool.towncrier]
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+title_format = "## {version} ##"
+template = "changelog.d/template.md"
+ignore = []
+
+[[tool.towncrier.type]]
+directory = "feature"
+name = "Features"
+
+[[tool.towncrier.type]]
+directory = "improvement"
+name = "Improvements"
+
+[[tool.towncrier.type]]
+directory = "bugfix"
+name = "Bug fixes"

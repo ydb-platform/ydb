@@ -5,6 +5,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/simple/helpers.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/stats/query_stats.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -25,6 +26,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/library/table_creator/acl.h>
 #include <ydb/library/table_creator/table_creator.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 #include <ydb/public/api/protos/ydb_operation.pb.h>
@@ -219,19 +221,23 @@ protected:
         return std::nullopt;
     }
 
-    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result) {
+    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result, NKikimrKqp::TQueryPhysicalGraph& physicalGraph) {
         const auto graph = ParseCompressedColumn("graph", result);
         if (!graph) {
             return false;
         }
 
-        NKikimrKqp::TQueryPhysicalGraph physicalGraph;
         if (!physicalGraph.ParseFromString(*graph)) {
             Finish(Ydb::StatusIds::INTERNAL_ERROR, "Query physical graph is corrupted");
             return std::nullopt;
         }
 
         return physicalGraph.GetZeroCheckpointSaved() || physicalGraph.GetPreparedQuery().GetPhysicalQuery().GetDisableCheckpoints();
+    }
+
+    std::optional<bool> ParseStateSaved(NYdb::TResultSetParser& result) {
+        NKikimrKqp::TQueryPhysicalGraph graph;
+        return ParseStateSaved(result, graph);
     }
 
     std::optional<std::vector<Ydb::Query::ResultSetMeta>> ParseResultSetMetas(NYdb::TResultSetParser& result) {
@@ -364,10 +370,7 @@ public:
 
 private:
     static NACLib::TDiffACL GetTableACL(const bool enableSecureScriptExecutions) {
-        NACLib::TDiffACL acl;
-        acl.ClearAccess();
-        acl.SetInterruptInheritance(enableSecureScriptExecutions);
-        return acl;
+        return NTableCreator::MakeTableUseACL(enableSecureScriptExecutions, AppData()->AdministrationAllowedSIDs);
     }
 
     static IActor* GetScriptExecutionsCreator(const bool enableSecureScriptExecutions) {
@@ -630,6 +633,8 @@ private:
         std::optional<TString> graphCompressionMethod;
         std::optional<TString> graphCompressed;
         if (PhysicalGraph) {
+            // TODO(#60562): Persist the initial graph as-is after rollout and the rollback window.
+            EncodeLegacyInternalSinks(*PhysicalGraph);
             std::tie(graphCompressionMethod, graphCompressed) = Compressor.Compress(PhysicalGraph->SerializeAsString());
         }
 
@@ -736,14 +741,14 @@ private:
     const NKikimrKqp::TScriptExecutionOperationMeta Meta;
     const TDuration MaxRunTime;
     const NKikimrKqp::TScriptExecutionRetryState RetryState;
-    const std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;
+    std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;
     const std::shared_ptr<NYql::NPq::NProto::StreamingDisposition> StreamingDisposition;
     const TString StreamingQueryPath;
     const TString StreamingQueryOperationId;
     const TCompressor Compressor;
 };
 
-class TCreateScriptExecutionActor final: public TActorBootstrapped<TCreateScriptExecutionActor>, IActorExceptionHandler {
+class TCreateScriptExecutionActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TCreateScriptExecutionActor>> {
 public:
     TCreateScriptExecutionActor(TEvKqp::TEvScriptRequest::TPtr&& ev, NKikimrConfig::TQueryServiceConfig queryServiceConfig,
         TIntrusivePtr<TKqpCounters> counters, const TDuration maxRunTime, const TDuration leaseDuration)
@@ -776,6 +781,15 @@ public:
             }
         }
 
+        std::optional<bool> disablePgCompatibility;
+        if (ev.QueryPhysicalGraph) {
+            disablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility();
+            if (*disablePgCompatibility && !CanRunSavedGraphWithoutPg(*ev.QueryPhysicalGraph)) {
+                SendFailResponse(Ydb::StatusIds::UNSUPPORTED, "PostgreSQL compatibility is disabled for the saved plan");
+                return;
+            }
+        }
+
         auto meta = GetOperationMeta();
 
         // Start request.
@@ -794,6 +808,7 @@ public:
                 .Counters = Counters,
                 .SaveQueryPhysicalGraph = ev.SaveQueryPhysicalGraph,
                 .PhysicalGraph = ev.QueryPhysicalGraph,
+                .DisablePgCompatibility = disablePgCompatibility,
                 .DisableDefaultTimeout = ev.DisableDefaultTimeout,
                 .CheckpointId = ev.CheckpointId,
                 .StreamingQueryPath = ev.StreamingQueryPath,
@@ -1715,6 +1730,7 @@ private:
             std::nullopt,   // queryPlan
             std::nullopt,   // queryAst
             event.LeaseGeneration, /* cancelledByUser */ false);
+        ScriptFinalizeRequest->Description.RunnerLost = !event.OperationStatus.Defined();
 
         CheckAliveFlags = IEventHandle::FlagTrackDelivery;
         if (RunScriptActorId.NodeId() != SelfId().NodeId()) {
@@ -3001,8 +3017,8 @@ private:
         if (operationStatus && !finalizationStatus) {
             // Script execution operation was finished, and there is not finalization stage or finalization finished
 
-            if (!HasRetryPolicy) {
-                // No retries is planned for script execution => considered as finalized
+            if (!HasRetryPolicy || (RunnerCancellationAccepted.has_value() && !ev->Get()->WaitRetry)) {
+                // After a runner response, a finished execution without a retry lease needs no further cancellation.
                 return ReplyAlreadyStopped();
             }
 
@@ -3108,6 +3124,7 @@ private:
             return;
         }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         NYql::TIssues issues;
         NYql::IssuesFromMessage(ev->Get()->Record.GetIssues(), issues);
@@ -3138,6 +3155,13 @@ private:
                 return ReplyNotFound();
             }
 
+            if (HasRetryPolicy) {
+                // The runner may have accepted cancellation after sending a retryable finalization request.
+                // Verify the persisted operation state before acknowledging cancellation to the caller.
+                RunnerCancellationAccepted = RunnerCancellationAccepted.value_or(false) || !alreadyFinished;
+                return ScheduleRetryOrReply(status, NYql::TIssues{}, /* immediate */ true);
+            }
+
             if (alreadyFinished) {
                 return ReplyAlreadyStopped();
             }
@@ -3150,16 +3174,18 @@ private:
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
+            return;
+        }
+
         const auto reason = ev->Get()->Reason;
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed",
             {"logPrefix", LogPrefix()},
             {"reason", reason},
             {"runScriptActor", ev->Sender});
 
-        if (ev->Cookie != CancellationCookie || !RunScriptActor) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(Ydb::StatusIds::UNAVAILABLE,
             TStringBuilder() << "Failed to deliver cancel request to destination (delivery problem, reason: " << reason << ")",
@@ -3168,14 +3194,16 @@ private:
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         const auto nodeId = ev->Get()->NodeId;
+        if (ev->Cookie != CancellationCookie || !SubscribedOnSession || nodeId != *SubscribedOnSession || !RunScriptActor) {
+            return;
+        }
+
         YDB_LOG_WARN("[ScriptExecutions] Delivery failed to RunScriptActor, node disconnected",
             {"logPrefix", LogPrefix()},
             {"nodeId", nodeId});
 
-        if (!RunScriptActor || nodeId != RunScriptActor.NodeId()) {
-            return;
-        }
         RunScriptActor = {};
+        ResetSessionSubscribe();
 
         ScheduleRetryOrReply(
             Ydb::StatusIds::UNAVAILABLE, "Failed to deliver cancel request to destination (node disconnected)", /* immediate */ false);
@@ -3256,7 +3284,7 @@ private:
                 delay = TDuration::Zero();
             }
 
-            YDB_LOG_WARN("[ScriptExecutions] Scheduling cancel retry",
+            YDB_LOG(status == Ydb::StatusIds::SUCCESS && issues.Empty() ? PRI_DEBUG : PRI_WARN, "[ScriptExecutions] Scheduling cancel retry",
                 {"logPrefix", LogPrefix()},
                 {"error", issues.ToOneLineString()},
                 {"delay", *delay});
@@ -3266,6 +3294,9 @@ private:
             return;
         }
 
+        if (status == Ydb::StatusIds::SUCCESS) {
+            return Reply(Ydb::StatusIds::ABORTED, AddRootIssue("Script execution cancellation retry limit exceeded", issues));
+        }
         Reply(status, issues);
     }
 
@@ -3282,6 +3313,9 @@ private:
     }
 
     void ReplyAlreadyStopped() {
+        if (RunnerCancellationAccepted.value_or(false)) {
+            return Reply(Ydb::StatusIds::SUCCESS);
+        }
         YDB_LOG_WARN("[ScriptExecutions] Script execution operation is already finished",
             {"logPrefix", LogPrefix()});
         return Reply(Request->Get()->Settings.FailOnAlreadyStopped ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::SUCCESS,
@@ -3318,6 +3352,7 @@ private:
     TActorId RunScriptActor;
     bool EntryExists = true;
     bool HasRetryPolicy = false;
+    std::optional<bool> RunnerCancellationAccepted;
     ui64 CancellationCookie = 0;
     TMaybe<ui32> SubscribedOnSession;
     TRetryPolicy::IRetryState::TPtr RetryState;
@@ -3627,6 +3662,10 @@ private:
             return;
         }
 
+        if (ResultSetIndex < 0) {
+            return Finish(Ydb::StatusIds::BAD_REQUEST, "Result set index is invalid");
+        }
+
         const auto operationStatus = result.ColumnParser("operation_status").GetOptionalInt32();
 
         if (operationStatus) {
@@ -3662,8 +3701,7 @@ private:
 
         if (!serializedMetas) {
             if (!operationStatus) {
-                Finish(Ydb::StatusIds::BAD_REQUEST, "Result is not ready");
-                return;
+                return FinishResultSetNotReady("Result is not ready");
             }
 
             const auto operationStatusCode = static_cast<Ydb::StatusIds::StatusCode>(*operationStatus);
@@ -3684,8 +3722,10 @@ private:
 
         const NJson::TJsonValue* metaValue = nullptr;
         if (!value.GetValuePointer(ResultSetIndex, &metaValue)) {
-            Finish(Ydb::StatusIds::BAD_REQUEST, "Result set index is invalid");
-            return;
+            if (!operationStatus) {
+                return FinishResultSetNotReady("Result set index is invalid");
+            }
+            return Finish(Ydb::StatusIds::BAD_REQUEST, "Result set index is invalid");
         }
         Y_ENSURE(metaValue, "Result set index is invalid");
 
@@ -3694,8 +3734,7 @@ private:
 
         if (!operationStatus) {
             if (!meta.enabled_runtime_results()) {
-                Finish(Ydb::StatusIds::BAD_REQUEST, "Results are not ready");
-                return;
+                return FinishResultSetNotReady("Results are not ready");
             }
             HasMoreResults = !meta.finished();
             NumberOfSavedRows = meta.number_rows();
@@ -3827,8 +3866,15 @@ private:
                 {"hasMoreResults", HasMoreResults});
             Send(Owner, new TEvFetchScriptResultsResponse(status, std::move(ResultSet), HasMoreResults, std::move(issues)));
         } else {
-            Send(Owner, new TEvFetchScriptResultsResponse(status, std::nullopt, true, std::move(issues)));
+            auto response = std::make_unique<TEvFetchScriptResultsResponse>(status, std::nullopt, /* hasMoreResults */ true, std::move(issues));
+            response->ResultSetNotReady = ResultSetNotReady;
+            Send(Owner, std::move(response));
         }
+    }
+
+    void FinishResultSetNotReady(const TString& message) {
+        ResultSetNotReady = true;
+        Finish(Ydb::StatusIds::BAD_REQUEST, message);
     }
 
     void CancelFetchQuery() {
@@ -3848,6 +3894,7 @@ private:
     i64 AdditionalRowSize = 0;
     Ydb::ResultSet ResultSet;
     bool HasMoreResults = false;
+    bool ResultSetNotReady = false;
 };
 
 // Save information about query effects like S3 writes in order to commit / rollback after operation finish, saved after query compilation in DataExecuter
@@ -4091,10 +4138,11 @@ protected:
 
 class TSaveScriptFinalStatusActor final: public TScriptFinalizationActorBase<TSaveScriptFinalStatusActor, TEvSaveScriptFinalStatusResponse> {
 public:
-    explicit TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request)
+    TSaveScriptFinalStatusActor(TEvScriptFinalizeRequest::TDescription request, std::optional<TString> checkedCheckpointGraphId)
         : TScriptFinalizationActorBase(
               __func__, { .Database = request.Database, .ExecutionId = request.ExecutionId, .LeaseGeneration = request.LeaseGeneration })
         , Request(std::move(request))
+        , CheckedCheckpointGraphId(std::move(checkedCheckpointGraphId))
         , Response(std::make_unique<TEvSaveScriptFinalStatusResponse>())
     {
     }
@@ -4117,6 +4165,7 @@ private:
                 script_secret_names,
                 retry_state,
                 start_ts,
+                lease_generation,
                 graph_compressed,
                 graph_compression_method
             FROM `.metadata/script_executions`
@@ -4142,6 +4191,7 @@ private:
             return;
         }
 
+        std::optional<std::pair<TString, TString>> repairedGraph;
         {   // Execution info
             NYdb::TResultSetParser result(ResultSets[0]);
             if (!result.TryNextRow()) {
@@ -4213,14 +4263,35 @@ private:
             LeaseDuration = NProtoInterop::CastFromProto(meta.GetLeaseDuration());
 
             if (meta.GetSaveQueryPhysicalGraph()) {
-                const auto stateSaved = ParseStateSaved(result);
+                NKikimrKqp::TQueryPhysicalGraph physicalGraph;
+                const auto stateSaved = ParseStateSaved(result, physicalGraph);
                 if (!stateSaved) {
                     return;
                 }
+
                 if (!*stateSaved) {
-                    DisableRetries(result.ColumnParser("graph_compressed").GetOptionalString()
-                                       ? "Zero checkpoint is not saved while checkpointing is enabled"
-                                       : "Query physical graph is not saved");
+                    if (!result.ColumnParser("graph_compressed").GetOptionalString()) {
+                        DisableRetries("Query physical graph is not saved");
+                    } else if (Request.RunnerLost && !meta.GetStreamingQueryPath().empty() && !meta.GetCheckpointId().empty() &&
+                               TRetryPolicyItem::FromProto(Request.OperationStatus, RetryState)) {
+                        if (!CheckedCheckpointGraphId) {
+                            Response->CheckpointGraphIdToCheck = meta.GetCheckpointId();
+                        } else if (*CheckedCheckpointGraphId == meta.GetCheckpointId()) {
+                            const auto graphGeneration = result.ColumnParser("lease_generation").GetOptionalInt64();
+                            if (graphGeneration && *graphGeneration != LeaseGeneration) {
+                                Finish(Ydb::StatusIds::PRECONDITION_FAILED, "Saved graph belongs to a different lease generation");
+                                return;
+                            }
+
+                            physicalGraph.SetZeroCheckpointSaved(true);
+                            const TCompressor compressor(result.ColumnParser("graph_compression_method").GetOptionalUtf8().value_or(""));
+                            repairedGraph = compressor.Compress(physicalGraph.SerializeAsString());
+                        } else {
+                            DisableRetries("No recoverable checkpoint for the lost runner's lease generation");
+                        }
+                    } else {
+                        DisableRetries("Zero checkpoint is not saved while checkpointing is enabled");
+                    }
                 }
             }
 
@@ -4245,11 +4316,32 @@ private:
         }
 
         Response->ApplicateScriptExternalEffectRequired = Response->ApplicateScriptExternalEffectRequired || HasExternalEffect();
-        FinishScriptExecution();
+
+        if (Response->CheckpointGraphIdToCheck) {
+            CommitTransaction();
+            return;
+        }
+
+        FinishScriptExecution(repairedGraph);
     }
 
-    void FinishScriptExecution() {
-        auto sql = TStringBuilder() << R"(
+    void FinishScriptExecution(const std::optional<std::pair<TString, TString>>& repairedGraph) {
+        using namespace fmt::literals;
+
+        auto params = CreateParams();
+        TStringBuilder sql;
+
+        if (repairedGraph) {
+            const auto& [compressionMethod, graph] = *repairedGraph;
+            sql << R"(
+                DECLARE $graph_compressed AS String;
+                DECLARE $graph_compression_method AS Text;
+            )";
+            params.AddParam("$graph_compressed").String(graph).Build();
+            params.AddParam("$graph_compression_method").Utf8(compressionMethod).Build();
+        }
+
+        sql << fmt::format(R"(
             -- TSaveScriptFinalStatusActor::FinishScriptExecution
             DECLARE $database AS Text;
             DECLARE $execution_id AS Text;
@@ -4279,7 +4371,7 @@ private:
                 customer_supplied_id,
                 script_sinks,
                 script_secret_names,
-                retry_state
+                retry_state{graph_columns}
             ) VALUES (
                 $database, $execution_id, $operation_status, $execution_status,
                 IF($applicate_script_external_effect_required, $finalization_status, NULL),
@@ -4288,9 +4380,10 @@ private:
                 IF($applicate_script_external_effect_required, $customer_supplied_id, NULL),
                 IF($applicate_script_external_effect_required, $script_sinks, NULL),
                 IF($applicate_script_external_effect_required, $script_secret_names, NULL),
-                $retry_state
+                $retry_state{graph_values}
             );
-        )";
+        )", "graph_columns"_a = repairedGraph ? ", graph_compressed, graph_compression_method, streaming_disposition" : "",
+            "graph_values"_a = repairedGraph ? ", $graph_compressed, $graph_compression_method, NULL" : "");
 
         if (Request.CancelledByUser) {
             DisableRetries("Query was cancelled by user", /* error */ false);
@@ -4343,7 +4436,6 @@ private:
             {"leaseState", leaseState},
             {"operationTtl", TDuration::MicroSeconds(operationTtl)});
 
-        auto params = CreateParams();
         // clang-format off
         params
             .AddParam("$operation_status")
@@ -4421,6 +4513,7 @@ private:
     }
 
     TEvScriptFinalizeRequest::TDescription Request;
+    const std::optional<TString> CheckedCheckpointGraphId;
     std::unique_ptr<TEvSaveScriptFinalStatusResponse> Response;
     TDuration OperationTtl;
     TDuration LeaseDuration;
@@ -5009,6 +5102,8 @@ private:
               AND operation_status IS NULL;
         )", "streaming_disposition"_a = streamingDispositionUpdate);
 
+        // TODO(#60562): Persist graph updates as-is after rollout and the rollback window.
+        EncodeLegacyInternalSinks(PhysicalGraph);
         const auto& [graphCompressionMethod, graphCompressed] = Compressor.Compress(PhysicalGraph.SerializeAsString());
 
         auto params = CreateParams();
@@ -5032,7 +5127,7 @@ private:
         Send(Owner, new TEvSaveScriptPhysicalGraphResponse(status, std::move(issues)));
     }
 
-    const NKikimrKqp::TQueryPhysicalGraph PhysicalGraph;
+    NKikimrKqp::TQueryPhysicalGraph PhysicalGraph;
     const TCompressor Compressor;
 };
 
@@ -5177,8 +5272,9 @@ IActor* CreateSaveScriptExternalEffectActor(const TActorId& replyActorId, TStrin
         replyActorId, std::move(database), std::move(executionId), std::move(info), leaseGeneration);
 }
 
-IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, TEvScriptFinalizeRequest::TPtr&& ev) {
-    return TSaveScriptFinalStatusActor::MakeRetry(finalizationActorId, std::move(ev->Get()->Description));
+IActor* CreateSaveScriptFinalStatusActor(const TActorId& finalizationActorId, const TEvScriptFinalizeRequest::TDescription& request,
+    std::optional<TString> checkedCheckpointGraphId) {
+    return TSaveScriptFinalStatusActor::MakeRetry(finalizationActorId, request, std::move(checkedCheckpointGraphId));
 }
 
 IActor* CreateScriptFinalizationFinisherActor(const TActorId& finalizationActorId, TString database, TString executionId,

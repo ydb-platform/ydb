@@ -1,0 +1,13 @@
+SELECT
+    LEAD(index, 3) OVER (
+        ORDER BY
+            index
+    ) AS next_value
+FROM (
+    SELECT
+        *
+    FROM
+        Input
+    ASSUME ORDER BY
+        index
+);

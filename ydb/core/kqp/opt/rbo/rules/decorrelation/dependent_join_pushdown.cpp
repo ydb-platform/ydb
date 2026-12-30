@@ -53,6 +53,34 @@ TOrderedIUs<> MissingDomainColumns(const TUnorderedIUs& dependencies, const TUno
     return result;
 }
 
+// A binding replaces the captured value in every consumer, including nested
+// subqueries. Keep its original type even when the inner column is wider.
+const TTypeAnnotationNode* GetDomainBindingType(const TTypeAnnotationNode* source, const TTypeAnnotationNode* target, TExprContext& ctx) {
+    if (IsSameAnnotation(*source, *target)) {
+        return target;
+    }
+
+    const auto& from = RemoveOptionality(*source);
+    const auto& to = RemoveOptionality(*target);
+    if (from.GetKind() != ETypeAnnotationKind::Data || to.GetKind() != ETypeAnnotationKind::Data) {
+        return nullptr;
+    }
+
+    // An out-of-range integer cannot equal any value of the captured type.
+    // For other conversions only accept a lossless cast of the present values.
+    const auto cast = CastResult<true>(&from, &to);
+    const bool checkedIntegerCast = cast == NUdf::ECastOptions::MayFail &&
+        IsDataTypeIntegral(from.Cast<TDataExprType>()->GetSlot()) && IsDataTypeIntegral(to.Cast<TDataExprType>()->GetSlot());
+    if (cast != NUdf::ECastOptions::Complete && !checkedIntegerCast) {
+        return nullptr;
+    }
+
+    if (!target->IsOptionalOrNull() && (source->IsOptionalOrNull() || checkedIntegerCast)) {
+        return ctx.MakeType<TOptionalExprType>(target);
+    }
+    return target;
+}
+
 bool NeedsNullSafeEncoding(const TIntrusivePtr<IOperator>& leftInput, TInfoUnitId leftKey,
                            const TIntrusivePtr<IOperator>& rightInput, TInfoUnitId rightKey, TExprContext& ctx) {
     // Only ok if the keys are domain keys, which always carry the same values.
@@ -73,17 +101,17 @@ bool NeedsNullSafeEncoding(const TIntrusivePtr<IOperator>& leftInput, TInfoUnitI
     return true;
 }
 
-// Only Replicate ports share an operator, each port under its own IDs. Adds a
-// port reading the operator in `slot`; `columns` maps the slot's IDs to the port's.
+// Add a Replicate output for the operator in `slot`. Each consumer has its own IDs.
+// `columns` maps the slot's IDs to those of the new output.
 TIntrusivePtr<IOperator> ShareInput(TIntrusivePtr<IOperator>& slot, TPositionHandle pos, TPlanProps& props, TSubstitutions& columns) {
     if (slot->Kind != EOperator::Replicate) {
         auto hub = TReplicate::Create(std::move(slot), pos, props.InfoUnitRegistry);
         slot = hub->AddOutput();
     }
-    auto& port = CastOperator<TOpReplicate>(*slot);
-    auto copy = port.GetReplicate().AddOutput();
-    for (const auto source : port.GetReplicate().GetInput()->GetOutputIUs()) {
-        columns.Add(port.IsPrimary() ? source : port.GetRebindings().At(source), copy->GetRebindings().At(source));
+    auto& replicateOutput = CastOperator<TOpReplicate>(*slot);
+    auto copy = replicateOutput.GetReplicate().AddOutput();
+    for (const auto source : replicateOutput.GetReplicate().GetInput()->GetOutputIUs()) {
+        columns.Add(replicateOutput.IsPrimary() ? source : replicateOutput.GetRebindings().At(source), copy->GetRebindings().At(source));
     }
     return copy;
 }
@@ -109,11 +137,10 @@ TSortIUs SubstituteSortKeys(const TSortIUs& keys, const TSubstitutions& substitu
     return result;
 }
 
-// A copy of the port's producer for this consumer only: the top operator with
-// fresh definitions, reading the producer's inputs through new ports.
-// `outputs` maps the port's columns to the copy's.
-TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& port, TSubstitutions& outputs, TPlanProps& props) {
-    auto& producer = port.GetReplicate().GetInput();
+// Copy the producer for this consumer with fresh definitions and new Replicate
+// outputs for its inputs. `outputs` maps the original column IDs to the copy's.
+TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& replicateOutput, TSubstitutions& outputs, TPlanProps& props) {
+    auto& producer = replicateOutput.GetReplicate().GetInput();
     const auto pos = producer->Pos;
     // Producer columns -> copy columns: shared inputs first, then definitions.
     TSubstitutions copied;
@@ -130,7 +157,7 @@ TIntrusivePtr<IOperator> CopyForConsumer(TOpReplicate& port, TSubstitutions& out
     }
 
     for (const auto source : producer->GetOutputIUs()) {
-        outputs.Add(port.IsPrimary() ? source : port.GetRebindings().At(source), Substitute(source, copied));
+        outputs.Add(replicateOutput.IsPrimary() ? source : replicateOutput.GetRebindings().At(source), Substitute(source, copied));
     }
     return copy;
 }
@@ -153,7 +180,7 @@ TIntrusivePtr<IOperator> RestoreEmptyGroupCounts(const TIntrusivePtr<TOpDependen
         const auto column = dependentJoin->GetDomainColumn(iu);
         joinKeys.Add(leftRenames.At(column), column);
     }
-    joinKeys = MakeNullSafeJoinKeys(leftInput, rightInput, joinKeys, pos, ctx, props);
+    joinKeys = MakeNullSafeJoinKeys(leftInput, rightInput, joinKeys, ctx.ExprCtx);
 
     TSubstitutions renamedCounts;
     for (const auto iu : countResults) {
@@ -178,13 +205,13 @@ TIntrusivePtr<IOperator> RestoreEmptyGroupCounts(const TIntrusivePtr<TOpDependen
 }
 
 // The keys of the sort that orders the rows a limit takes, under the limit's IDs. Maps, filters and
-// Replicate ports keep the order and the sort keys; a port exposes them under its own IDs.
+// Each Replicate output preserves ordering and exposes the sort keys under its own IDs.
 TSortIUs FindLimitOrdering(const TIntrusivePtr<IOperator>& input) {
-    TVector<TOpReplicate*> ports;
+    TVector<TOpReplicate*> replicateOutputs;
     auto* op = input.Get();
     while (op->Kind == EOperator::Map || op->Kind == EOperator::Filter || op->Kind == EOperator::Replicate) {
         if (op->Kind == EOperator::Replicate && !CastOperator<TOpReplicate>(*op).IsPrimary()) {
-            ports.push_back(&CastOperator<TOpReplicate>(*op));
+            replicateOutputs.push_back(&CastOperator<TOpReplicate>(*op));
         }
         op = op->GetChild(0).Get();
     }
@@ -193,7 +220,7 @@ TSortIUs FindLimitOrdering(const TIntrusivePtr<IOperator>& input) {
     }
 
     auto keys = CastOperator<TOpSort>(*op).GetSortElements();
-    for (auto it = ports.rbegin(); it != ports.rend(); ++it) {
+    for (auto it = replicateOutputs.rbegin(); it != replicateOutputs.rend(); ++it) {
         keys = SubstituteSortKeys(keys, (*it)->GetRebindings());
     }
     return keys;
@@ -239,43 +266,12 @@ bool IsNullableIU(const TIntrusivePtr<IOperator>& input, TInfoUnitId iu, TExprCo
     return !columnType || columnType->IsOptionalOrNull();
 }
 
-TJoinIUs MakeNullSafeJoinKeys(TIntrusivePtr<IOperator>& leftInput, TIntrusivePtr<IOperator>& rightInput,
-                              const TJoinIUs& joinKeys, TPositionHandle pos, TRBOContext& ctx,
-                              TPlanProps& props) {
+TJoinIUs MakeNullSafeJoinKeys(const TIntrusivePtr<IOperator>& leftInput, const TIntrusivePtr<IOperator>& rightInput,
+                              const TJoinIUs& joinKeys, TExprContext& ctx) {
     TJoinIUs result;
-    const bool nativeEqualNulls =
-        ctx.KqpCtx.Config->GetUseBlockHashJoin() && ctx.KqpCtx.Config->GetEnableBlockHashJoinEqualNulls();
-
-    TMapIUs leftElements;
-    TMapIUs rightElements;
-
-    auto encode = [&](TInfoUnitId iu, TMapIUs& elements) {
-        auto encodedIU = props.InfoUnitRegistry.AddGenerated("null_safe_key");
-        // Emulates null == null.
-        elements.Add(encodedIU, MakeUnaryCallable("StablePickle", MakeColumnAccess(iu, pos, &ctx.ExprCtx, &props)));
-        return encodedIU;
-    };
-
     for (const auto& [leftKey, rightKey, equalNulls] : joinKeys.Items()) {
-        if (!NeedsNullSafeEncoding(leftInput, leftKey, rightInput, rightKey, ctx.ExprCtx)) {
-            result.Add({leftKey, rightKey, equalNulls});
-            continue;
-        }
-
-        if (nativeEqualNulls) {
-            result.Add({leftKey, rightKey, /*equalNulls=*/true});
-        } else {
-            result.Add(encode(leftKey, leftElements), encode(rightKey, rightElements));
-        }
+        result.Add({leftKey, rightKey, equalNulls || NeedsNullSafeEncoding(leftInput, leftKey, rightInput, rightKey, ctx)});
     }
-
-    if (!leftElements.Keys().Empty()) {
-        leftInput = MakeIntrusive<TOpMap>(leftInput, pos, leftElements);
-    }
-    if (!rightElements.Keys().Empty()) {
-        rightInput = MakeIntrusive<TOpMap>(rightInput, pos, rightElements);
-    }
-
     return result;
 }
 
@@ -369,7 +365,7 @@ TIntrusivePtr<IOperator> TEliminateDependentJoinDomainRule::SimpleMatchAndApply(
     auto addDependencies = CastOperator<TOpAddDependencies>(filter->GetInput());
     auto correlatedInput = addDependencies->GetInput();
     const auto& captures = addDependencies->GetDependencies();
-    if (!captures.MappedIUs().IsSubsetOf(dependentJoin->Dependencies)) {
+    if (!correlatedInput->Type || !captures.MappedIUs().IsSubsetOf(dependentJoin->Dependencies)) {
         return input;
     }
     if (HasFreeCorrelation(correlatedInput, dependentJoin->Dependencies)) {
@@ -404,44 +400,71 @@ TIntrusivePtr<IOperator> TEliminateDependentJoinDomainRule::SimpleMatchAndApply(
 
     // Consumers read each bound parameter from its capture instead of the domain.
     TSubstitutions boundColumns;
-    for (const auto& [iu, capture] : captures.Items()) {
-        if (!bindings.contains(iu)) {
-            return input;
-        }
-        if (innerIUs.Contains(iu) || boundColumns.Keys().Contains(dependentJoin->GetDomainColumn(capture.Outer))) {
-            return input;
-        }
-        boundColumns.Add(dependentJoin->GetDomainColumn(capture.Outer), iu);
-    }
-
-    // Here we want to put them into map.
     TMapIUs bindingElements;
-    for (const auto iu : captures.Keys()) {
-        const auto& source = bindings.at(iu);
-        bindingElements.Add(iu, MakeColumnAccess(source, filter->Pos, &ctx.ExprCtx, &props));
+    TVector<std::pair<TInfoUnitId, TExpression>> requiredBindings;
+    const auto pos = filter->Pos;
+    auto column = [&](TInfoUnitId id) { return MakeColumnAccess(id, pos, &ctx.ExprCtx, &props); };
+    for (const auto& [iu, capture] : captures.Items()) {
+        const auto domainColumn = dependentJoin->GetDomainColumn(capture.Outer);
+        const auto it = bindings.find(iu);
+        if (it == bindings.end() || innerIUs.Contains(iu) || boundColumns.Keys().Contains(domainColumn)) {
+            return input;
+        }
+        const auto source = it->second;
+        const auto* sourceType = correlatedInput->GetIUType(source, ctx.ExprCtx);
+        const auto* bindingType = sourceType ? GetDomainBindingType(sourceType, capture.Type, ctx.ExprCtx) : nullptr;
+        if (!bindingType) {
+            return input;
+        }
+        boundColumns.Add(domainColumn, iu);
 
-        // Special case for optional column.
-        if (IsNullableIU(correlatedInput, source, ctx.ExprCtx)) {
-            restConjuncts.push_back(MakeUnaryCallable("Exists", MakeColumnAccess(source, filter->Pos, &ctx.ExprCtx, &props)));
+        auto value = column(source);
+        if (!IsSameAnnotation(*sourceType, *bindingType)) {
+            auto cast = ctx.ExprCtx.NewCallable(pos, "StrictCast", {value.GetExpressionBody(), ExpandType(pos, *bindingType, ctx.ExprCtx)});
+            value = TExpression(std::move(cast), &ctx.ExprCtx, &props);
+        }
+
+        // The removed equality rejects NULL inputs and failed casts.
+        if (bindingType->IsOptionalOrNull() && !capture.Type->IsOptionalOrNull()) {
+            requiredBindings.emplace_back(iu, std::move(value));
+            continue;
+        }
+        bindingElements.Add(iu, std::move(value));
+        if (bindingType->IsOptionalOrNull()) {
+            restConjuncts.push_back(MakeUnaryCallable("Exists", column(iu)));
         }
     }
 
-    TIntrusivePtr<IOperator> newBody = MakeIntrusive<TOpMap>(correlatedInput, filter->Pos, bindingElements);
-    // Keep rest conj in filter, if all domain columns binded into eq prdicates, we can eliminate a filter.
-    if (!restConjuncts.empty()) {
-        newBody = MakeIntrusive<TOpFilter>(newBody, filter->Pos, MakeConjunction(restConjuncts, props.PgSyntax));
+    auto remainingDependencies = MissingDomainColumns(dependentJoin->Dependencies, captures.MappedIUs());
+    auto domain = dependentJoin->GetDomain();
+    if (!remainingDependencies.Items().empty() &&
+        (domain->Kind != EOperator::Aggregate || !CastOperator<TOpAggregate>(domain)->GetAggregationTraits().Keys().Empty())) {
+        return input;
     }
 
-    // If nothing remaining we can return map/filter.
-    auto remainingDependencies = MissingDomainColumns(dependentJoin->Dependencies, captures.MappedIUs());
+    // Allocate temporary columns only after all bindings have passed validation.
+    // Filter the converted values before unwrapping required captures.
+    TMapIUs requiredElements;
+    TVector<TExpression> requiredChecks;
+    for (auto& [iu, value] : requiredBindings) {
+        const auto key = props.InfoUnitRegistry.AddGenerated("domain_key");
+        bindingElements.Add(key, std::move(value));
+        requiredChecks.push_back(MakeUnaryCallable("Exists", column(key)));
+        requiredElements.Add(iu, MakeUnaryCallable("Unwrap", column(key)));
+    }
+
+    TIntrusivePtr<IOperator> newBody = MakeIntrusive<TOpMap>(correlatedInput, pos, std::move(bindingElements));
+    if (!requiredChecks.empty()) {
+        newBody = MakeIntrusive<TOpFilter>(newBody, pos, MakeConjunction(requiredChecks, props.PgSyntax));
+        newBody = MakeIntrusive<TOpMap>(newBody, pos, std::move(requiredElements));
+    }
+    if (!restConjuncts.empty()) {
+        newBody = MakeIntrusive<TOpFilter>(newBody, pos, MakeConjunction(restConjuncts, props.PgSyntax));
+    }
+
     if (remainingDependencies.Items().empty()) {
         RebindConsumers(*dependentJoin, boundColumns, props.Subplans);
         return newBody;
-    }
-
-    auto domain = dependentJoin->GetDomain();
-    if (domain->Kind != EOperator::Aggregate || !CastOperator<TOpAggregate>(domain)->GetAggregationTraits().Keys().Empty()) {
-        return input;
     }
 
     // Reduce domain.
@@ -612,12 +635,12 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughJoinRule::SimpleMatchAndApply(
 
     const auto joinKind = GetValidJoinKind(join->JoinKind);
     const bool innerLike = joinKind == "Inner" || joinKind == "Cross";
-    const bool leftPreserving = innerLike || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly";
+    const bool leftPreserving = innerLike || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly" || joinKind == "LeftMark";
 
     // Here we want to push the dependent join on the side where we have a free variables.
     if (leftCorrelated && !rightCorrelated && leftPreserving) {
         auto newLeft = PushInto(dependentJoin, join->GetLeftInput());
-        return MakeIntrusive<TOpJoin>(newLeft, join->GetRightInput(), join->Pos, join->JoinKind, join->JoinKeys, join->JoinFilters);
+        return join->WithInputs(newLeft, join->GetRightInput(), join->JoinKeys);
     }
 
     // Inner or cross.
@@ -640,24 +663,25 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughJoinRule::SimpleMatchAndApply(
     for (const auto iu : dependencies) {
         domainKeys.Add(CastOperator<TOpDependentJoin>(newLeft)->GetDomainColumn(iu), CastOperator<TOpDependentJoin>(newRight)->GetDomainColumn(iu));
     }
-    domainKeys = MakeNullSafeJoinKeys(newLeft, newRight, domainKeys, join->Pos, ctx, props);
+    domainKeys = MakeNullSafeJoinKeys(newLeft, newRight, domainKeys, ctx.ExprCtx);
 
     auto joinKeys = join->JoinKeys;
     for (const auto& key : domainKeys.Items()) {
         joinKeys.Add(key);
     }
 
+    // A mark join groups by the domain keys too: a left row reads the right rows of its domain value.
+    auto newJoin = join->WithInputs(newLeft, newRight, joinKeys);
     // rewrite cross to inner because it has a join keys based on domain.
-    const TString newJoinKind = joinKind == "Cross" ? "Inner" : joinKind;
-
-    return MakeIntrusive<TOpJoin>(newLeft, newRight, join->Pos, newJoinKind, joinKeys, join->JoinFilters);
+    newJoin->JoinKind = joinKind == "Cross" ? "Inner" : joinKind;
+    return newJoin;
 }
 
 bool TPushDependentJoinThroughReplicateRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
     return IsDependentJoinOver(input, EOperator::Replicate);
 }
 
-// Only Replicate ports share an operator. Push through a port as through any
+// Only Replicate outputs share an operator. Push through an output as through any
 // shared operator: this consumer gets its own copy of the producer.
 TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx,
                                                                                     TPlanProps& props) {
@@ -667,19 +691,19 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndA
         return input;
     }
 
-    auto port = CastOperator<TOpReplicate>(body);
+    auto replicateOutput = CastOperator<TOpReplicate>(body);
     if (TOpReplicate::TryCollapse(body, ctx.ExprCtx, props)) {
         return PushInto(dependentJoin, body);
     }
-    const auto& producer = *port->GetReplicate().GetInput();
+    const auto& producer = *replicateOutput->GetReplicate().GetInput();
     // CopyWithInputs does not clone subplan call bindings and their captures.
     // Full subtree copying can handle them; this shallow-copy path cannot.
-    if (!producer.GetSubplanIUs(props.Subplans).Empty() || !CanDuplicateOperator(producer)) {
+    if (!producer.GetSubplanIUs(props.Subplans).Empty() || !CanDuplicateOperator(producer, ctx.UdfDeterminism)) {
         return input;
     }
 
     TSubstitutions outputs;
-    auto copy = CopyForConsumer(*port, outputs, props);
+    auto copy = CopyForConsumer(*replicateOutput, outputs, props);
     RebindConsumers(*dependentJoin, outputs, props.Subplans);
     return PushInto(dependentJoin, copy);
 }
@@ -758,12 +782,12 @@ TSubplanDomain MakeSubplanDomain(TIntrusivePtr<IOperator>& caller, const TUnorde
         "Correlation parameters must be produced by the caller");
     auto hub = TReplicate::Create(std::move(caller), pos, props.InfoUnitRegistry);
     caller = hub->AddOutput();
-    auto port = hub->AddOutput();
+    auto replicateOutput = hub->AddOutput();
     TPairedIUs keys;
     for (const auto id : parameters) {
-        keys.Add(id, *port->GetRebindings().Find(id));
+        keys.Add(id, *replicateOutput->GetRebindings().Find(id));
     }
-    auto domain = MakeDomainProjection(port, keys.Right(), pos);
+    auto domain = MakeDomainProjection(replicateOutput, keys.Right(), pos);
     return {std::move(domain), std::move(keys)};
 }
 

@@ -135,6 +135,10 @@ bool TTransferTranslation::TransferSettingsEntry(std::map<TString, TNodePtr>& ou
                 return false;
             }
         }
+    } else if (!create && keyName == "initial_token_secret_path") {
+        if (!ValidateAlterInitialTokenSecretPath(ctx.Context(), valuePos, ESecretSettingOwner::Transfer, key.Name, value, out)) {
+            return false;
+        }
     }
     if (!out.emplace(keyName, value).second) {
         ctx.Context().Error(keyPos) << "Duplicate transfer setting: " << key.Name;

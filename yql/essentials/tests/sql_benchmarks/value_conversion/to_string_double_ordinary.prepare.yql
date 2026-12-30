@@ -1,0 +1,5 @@
+SELECT
+    Unwrap(CAST('123456789.125625' AS Double)) AS operand
+FROM
+    Input
+;

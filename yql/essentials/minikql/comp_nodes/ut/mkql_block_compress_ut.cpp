@@ -16,16 +16,12 @@ TRuntimeNode CompressByBitmap(TSetup<false>& setup, TRuntimeNode fuzzedWideStrea
 template <typename... TExpected, typename... TInputs>
 void RunCompressTest(const std::tuple<TVector<TExpected>...>& expected,
                      const std::tuple<TInputs...>& input, ui32 bitmapIndex) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [bitmapIndex](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return CompressByBitmap(setup, fuzzedWideStream, bitmapIndex);
-            },
-            /*unordered=*/false,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        expected,
+        [bitmapIndex](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return CompressByBitmap(setup, fuzzedWideStream, bitmapIndex);
+        },
+        input);
 }
 
 } // namespace

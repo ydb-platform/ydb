@@ -1,6 +1,7 @@
 #include "proto2json.h"
 
 #include "json_output_create.h"
+#include "json_writer_output.h"
 #include "proto2json_printer.h"
 
 #include <library/cpp/json/json_reader.h>
@@ -48,9 +49,12 @@ namespace NProtobufJson {
 
     TString Proto2Json(const ::NProtoBuf::Message& proto,
                        const TProto2JsonConfig& config) {
-        TString res;
-        Proto2Json(proto, res, config);
-        return res;
+        TStdStringOutputStream out;
+        {
+            TJsonWriterOutput writer(out, config);
+            Proto2Json(proto, writer, config);
+        }
+        return std::move(out).ToTString();
     }
 
 }

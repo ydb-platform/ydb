@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 
 namespace NKikimr::NKqp {
@@ -13,16 +14,6 @@ bool IsSuitableToExpandDistinctAggregation(const TIntrusivePtr<IOperator>& input
 
     const auto aggTraitsList = CastOperator<TOpAggregate>(input)->GetAggregationTraits().Items() | std::views::values;
     return std::any_of(aggTraitsList.begin(), aggTraitsList.end(), [](const TOpAggregationTraits& aggTraits) { return aggTraits.Distinct; });
-}
-
-std::pair<TString, TString> GetAggFunctions(const TString& aggFunc) {
-    if (aggFunc == "min" || aggFunc == "max" || aggFunc == "sum" || aggFunc == "avg" || aggFunc == "variance_1_1" || aggFunc == "some") {
-        return std::make_pair(aggFunc, aggFunc);
-    }
-    if (aggFunc == "count") {
-        return std::make_pair("count", "sum");
-    }
-    Y_ENSURE(false, "Aggregation function is not supported for splitting.");
 }
 
 TIntrusivePtr<IOperator> ExpandSingleDistinct(const TIntrusivePtr<TOpAggregate>& aggregate) {
@@ -195,19 +186,19 @@ TIntrusivePtr<IOperator> ExpandMultiDistinct(const TIntrusivePtr<TOpAggregate>& 
     }
 
     // The input is consumed once per partial aggregation, each through its own
-    // Replicate port. Non-primary ports expose fresh IDs.
+    // Replicate output. Non-primary outputs expose fresh IDs.
     const auto hub = TReplicate::Create(aggregate->GetInput(), pos, registry);
     TVector<TIntrusivePtr<IOperator>> unionAllInputs;
     const auto addPartialResult = [&](const TUnorderedIUs& outputs, bool isDistinct) {
-        const auto port = hub->AddOutput();
-        const auto* rebindings = port->IsPrimary() ? nullptr : &port->GetRebindings();
+        const auto replicateOutput = hub->AddOutput();
+        const auto* rebindings = replicateOutput->IsPrimary() ? nullptr : &replicateOutput->GetRebindings();
         const auto rebind = [&](TInfoUnitId id) { return rebindings ? *rebindings->Find(id) : id; };
         TOrderedIUs<> keyColumns;
         for (const auto key : aggregate->GetKeyColumns().Items()) {
             keyColumns.Append(rebind(key));
         }
 
-        TIntrusivePtr<IOperator> partialResult = port;
+        TIntrusivePtr<IOperator> partialResult = replicateOutput;
         if (isDistinct) {
             // Aggregation column + keys.
             TOrderedIUs<> distColumns = keyColumns;
@@ -220,7 +211,7 @@ TIntrusivePtr<IOperator> ExpandMultiDistinct(const TIntrusivePtr<TOpAggregate>& 
         for (const auto output : outputs) {
             const auto& aggTraits = aggTraitsList.At(output);
             const auto partialColName = registry.AddGenerated("distinct_partial");
-            partialAggregationTraitsList.Add(partialColName, TOpAggregationTraits{rebind(aggTraits.Input), GetAggFunctions(aggTraits.AggFunction).first});
+            partialAggregationTraitsList.Add(partialColName, TOpAggregationTraits{rebind(aggTraits.Input), SplitAggregationFunction(aggTraits.AggFunction).first});
             partialColumns.Add(output, partialColName);
         }
         partialResult = MakeIntrusive<TOpAggregate>(partialResult, partialAggregationTraitsList, keyColumns, EOpPhase::Intermediate,
@@ -244,7 +235,7 @@ TIntrusivePtr<IOperator> ExpandMultiDistinct(const TIntrusivePtr<TOpAggregate>& 
     for (const auto output : aggTraitsList.Keys()) {
         const auto& aggTraits = aggTraitsList.At(output);
         const bool isDistinct = aggTraits.Distinct;
-        const auto aggFunctions = GetAggFunctions(aggTraits.AggFunction);
+        const auto aggFunctions = SplitAggregationFunction(aggTraits.AggFunction);
         const auto intermediateColName = intermediates.At(output);
         const auto finalAggTraits = TOpAggregationTraits{
             intermediateColName, aggFunctions.second, false,

@@ -28,6 +28,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ui64 opId = Ev->Get()->Record.GetOperationCookie();
@@ -39,12 +40,6 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         if (Self->State == TShardState::Ready) {
-            // SchemeShard must stabilize topology before installing a database
-            // fence. TEvSplitAck has no rejection status, so fail closed on a
-            // protocol violation instead of acknowledging a split we did not do.
-            Y_ENSURE(!Self->IsDatabaseFrozen(),
-                "Cannot start split/merge while database is frozen"
-                << ": tabletId# " << Self->TabletID() << " opId# " << opId);
             Self->SrcAckSplitTo.insert(Ev->Sender);
             Self->SrcSplitOpId = opId;
             Self->SrcSplitDescription = std::make_shared<NKikimrTxDataShard::TSplitMergeDescription>(Ev->Get()->Record.GetSplitDescription());
@@ -136,12 +131,45 @@ void TDataShard::CheckSplitCanStart(const TActorContext& ctx) {
 
 
 class TDataShard::TTxStartSplit : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+private:
+    bool ReadCommitState(NIceDb::TNiceDb& db) {
+        using TResults = Schema::CommitResults;
+        using TLocks = Schema::CommitIdToLockIds;
+        auto results = db.Table<TResults>().Select();
+        auto locks = db.Table<TLocks>().Select();
+        if (!results.IsReady() || !locks.IsReady()) {
+            return false;
+        }
+        while (!results.EndOfSet()) {
+            auto& entry = Self->SrcCommitResultsToTransfer.emplace_back();
+            entry.SetCommitId(results.GetValue<TResults::CommitId>());
+            entry.SetOwnerNodeId(results.GetValue<TResults::OwnerNodeId>());
+            *entry.MutableResult() = results.GetValue<TResults::Result>();
+            Y_ENSURE(entry.GetResult().GetOrigin() == results.GetValue<TResults::OriginalShardId>());
+            if (!results.Next()) {
+                return false;
+            }
+        }
+        while (!locks.EndOfSet()) {
+            auto& entry = Self->SrcCommitLockLinksToTransfer.emplace_back();
+            entry.SetCommitId(locks.GetValue<TLocks::CommitId>());
+            entry.SetLockId(locks.GetValue<TLocks::LockId>());
+            entry.SetOwnerNodeId(locks.GetValue<TLocks::OwnerNodeId>());
+            entry.SetCleanupRequested(locks.GetValueOrDefault<TLocks::CleanupRequested>());
+            if (!locks.Next()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 public:
     explicit TTxStartSplit(TDataShard* ds)
         : NTabletFlatExecutor::TTransactionBase<TDataShard>(ds)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_START_SPLIT; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::SplitSrcWaitForNoTxInFlight &&
@@ -161,12 +189,11 @@ public:
         for (const auto& [_, table] : Self->GetUserTables()) {
             hasCdcStreams |= !table->CdcStreams.empty();
         }
-        if (hasCdcStreams) {
-            // The source may keep publishing persisted CDC records after the
-            // snapshot is captured. A later source timecast update must not
-            // expose a write that the destination can still read past.
-            // Drain the future-write window before capturing the snapshot and
-            // transfer a persistent read floor, not just the write edge.
+        // The source may publish CDC after the split, and any destination may
+        // replay a successful IMMEDIATE commit. All destinations must be able to
+        // read those writes even if their own timecast is behind.
+        const bool ensureWriteVisibility = hasCdcStreams || !Self->CommitOwners.empty();
+        if (ensureWriteVisibility) {
             if (Self->MediatorStateWaiting) {
                 return true;
             }
@@ -181,16 +208,25 @@ public:
         }
 
         Self->SplitStarted = true;
+        const bool lockTransferEnabled = AppData(ctx)->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
 
         // We need to remove all locks that we won't be transferring to dst shards first,
         // making sure their uncommitted changes are not borrowed by new shards.
         if (!Self->SysLocksTable().GetLocks().empty()) {
-            const bool lockTransferEnabled = AppData(ctx)
-                ->FeatureFlags.GetEnableDataShardLocksTransferOnSplit();
             auto lockTransferPredicate = [lockTransferEnabled](const TLockInfo& lock) {
-                return lockTransferEnabled
-                    && !lock.IsBroken()
-                    && lock.IsPersistent() && lock.GetReadTables().empty();
+                if (!lockTransferEnabled || lock.IsBroken() || (!lock.IsPersistent() && !lock.IsTrackingOnly())) {
+                    return false;
+                }
+                if (lock.IsTrackingOnly()) {
+                    return true;
+                }
+                if (!lock.GetReadTables().empty()) {
+                    return false;
+                }
+                // WSN mode is uniform across the transaction. Current or
+                // ancestor WSN state identifies an ordinary transferable lock.
+                return !lock.GetWriteSeqNumStates().empty()
+                    || !lock.GetAncestorLocks().empty();
             };
 
             auto countBefore = Self->SysLocksTable().GetLocks().size();
@@ -235,36 +271,64 @@ public:
                 srcLockInfo.SetCounter(lock.GetRawCounter());
                 srcLockInfo.SetCreateTimestamp(lock.GetCreationTime().MicroSeconds());
                 srcLockInfo.SetFlags(ui64(lock.GetFlags()));
-
                 auto writeSeqNumStateToProto = [](const TWriteSeqNumState& state, auto* proto) {
                     proto->SetWriterIndex(state.WriterIndex);
                     proto->SetWriteSeqNum(state.WriteSeqNum);
+                    if (state.GcWriteSeqNum) {
+                        proto->SetGcWriteSeqNum(*state.GcWriteSeqNum);
+                    }
                     if (!state.SerializedResult.empty()) {
                         proto->SetSerializedResult(state.SerializedResult);
                     }
+                    for (const auto& branch : state.Branches) {
+                        auto* item = proto->AddBranches();
+                        for (ui64 shard : branch.ShardsPath) {
+                            item->AddShardsPath(shard);
+                        }
+                        item->SetWriteSeqNum(branch.WriteSeqNum);
+                        item->SetSerializedResult(branch.SerializedResult);
+                    }
                 };
 
-                for (const auto& [_, state] : lock.GetWriteSeqNumStates()) {
-                    if (state.WriteSeqNum == 0) {
-                        continue;
-                    }
-                    writeSeqNumStateToProto(state, srcLockInfo.AddWriteSeqNumStates());
-                }
-
-                // Forward grandparent ancestor locks (multi-hop split/merge)
-                for (const auto& [tabletId, ancestorLock] : lock.GetAncestorLocks()) {
+                Y_ENSURE(Self->TableInfos.size() == 1);
+                const auto& sourceRange = Self->TableInfos.begin()->second->Range;
+                auto addAncestor = [&](const TAncestorLock& ancestor) {
                     auto& proto = *srcLockInfo.AddAncestorLocks();
-                    proto.SetTabletId(tabletId);
-                    proto.SetGeneration(ancestorLock.Generation);
-                    proto.SetCounter(ancestorLock.Counter);
-                    proto.SetCreateTimestamp(ancestorLock.CreationTime.MicroSeconds());
-                    proto.SetFlags(ui64(ancestorLock.Flags));
-                    for (const auto& [_, state] : ancestorLock.WriteSeqNumStates) {
-                        if (state.WriteSeqNum == 0) {
-                            continue;
-                        }
+                    proto.SetTabletId(ancestor.TabletId);
+                    proto.SetCreatedOn(ancestor.CreatedOn);
+                    proto.SetGeneration(ancestor.Generation);
+                    proto.SetCounter(ancestor.Counter);
+                    proto.SetCreateTimestamp(ancestor.CreationTime.MicroSeconds());
+                    proto.SetFlags(ui64(ancestor.Flags));
+                    if (ancestor.CreatedOnRange) {
+                        ancestor.CreatedOnRange->Serialize(*proto.MutableCreatedOnRange());
+                    } else {
+                        Y_ENSURE(ancestor.CreatedOn == Self->TabletID());
+                        sourceRange.Serialize(*proto.MutableCreatedOnRange());
+                    }
+                    for (const auto& [_, state] : ancestor.WriteSeqNumStates) {
                         writeSeqNumStateToProto(state, proto.AddWriteSeqNumStates());
                     }
+                };
+
+                // Only WSN-bearing local state becomes a new ancestor. Existing
+                // ancestors and lifetime trackers do not create a current copy.
+                if (!lock.GetWriteSeqNumStates().empty()) {
+                    TAncestorLock current;
+                    current.TabletId = current.CreatedOn = Self->TabletID();
+                    current.Generation = lock.GetGeneration();
+                    current.Counter = lock.GetRawCounter();
+                    current.CreationTime = lock.GetCreationTime();
+                    current.Flags = lock.GetFlags();
+                    current.WriteSeqNumStates = lock.GetWriteSeqNumStates();
+                    for (auto& [_, state] : current.WriteSeqNumStates) {
+                        Y_ENSURE(state.Branches.empty());
+                        state.Branches.push_back({{Self->TabletID()}, state.WriteSeqNum, state.SerializedResult});
+                    }
+                    addAncestor(current);
+                }
+                for (const auto& [_, ancestor] : lock.GetAncestorLocks()) {
+                    addAncestor(ancestor);
                 }
 
                 for (const auto& pathId : lock.GetWriteTables()) {
@@ -321,6 +385,14 @@ public:
         // Just ignore if for now but we should only persist readsets for known TxId's
         VERIFY_TABLE_IS_EMPTY(InReadSets, false);
 
+        // A page fault may have left partial results from an earlier Execute.
+        Self->SrcCommitResultsToTransfer.clear();
+        Self->SrcCommitLockLinksToTransfer.clear();
+        // Commit results can outlive all physical locks.
+        if (lockTransferEnabled && !ReadCommitState(db)) {
+            return false;
+        }
+
         TVector<ui32> tablesToSnapshot(Self->SysTablesToTransferAtSplit,
             Self->SysTablesToTransferAtSplit + Y_ARRAY_SIZE(Self->SysTablesToTransferAtSplit));
 
@@ -331,7 +403,7 @@ public:
             }
         }
 
-        if (hasCdcStreams) {
+        if (ensureWriteVisibility) {
             // All page-faulting work is finished. Persist the floor in the same
             // transaction that captures it, so a retry cannot lose the update.
             // Preserve visibility of the transferred writes without closing the
@@ -387,6 +459,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_SNASHOT_COMPLETE; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         ui64 opId = Self->SrcSplitOpId;
@@ -396,9 +469,13 @@ public:
 
         Y_ENSURE(Self->State == TShardState::SplitSrcMakeSnapshot, "Datashard in unexpected state " << DatashardStateName(Self->State));
 
-        txc.Env.ClearSnapshot(*SnapContext);
-
         NIceDb::TNiceDb db(txc.DB);
+        ui64 uploadGeneration = 0;
+        if (!Self->SysGetUi64(db, Schema::Sys_IndexBuildUploadGeneration, uploadGeneration)) {
+            return false;
+        }
+
+        txc.Env.ClearSnapshot(*SnapContext);
 
         ui64 sourceOffsetsBytes = 0;
         for (const auto& kv : Self->ReplicatedTables) {
@@ -417,6 +494,11 @@ public:
             TAutoPtr<NKikimrTxDataShard::TEvSplitTransferSnapshot> snapshot = new NKikimrTxDataShard::TEvSplitTransferSnapshot;
             snapshot->SetSrcTabletId(Self->TabletID());
             snapshot->SetOperationCookie(opId);
+            if (uploadGeneration) {
+                auto* fence = snapshot->MutableIndexBuildUploadFence();
+                fence->SetSchemeShardId(Self->GetCurrentSchemeShardId());
+                fence->SetGeneration(uploadGeneration);
+            }
 
             // Fill user table scheme
             Y_ENSURE(Self->TableInfos.size() == 1, "Support for more than 1 user table in a datashard is not implemented here");
@@ -533,10 +615,61 @@ public:
                 if (sourceOffsetsBytes > 0) {
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
                 }
+                if (tableInfo.IsReplicated() && !Self->LockChangeRecords.empty()) {
+                    snapshot->SetTransferLockChangeRecords(true);
+                }
 
-                // Attach qualifying persistent write-only locks as ancestor locks for dst
-                for (const auto& ancestorLock : Self->SrcLocksToTransfer) {
-                    *snapshot->AddLocks() = ancestorLock;
+                // Every descendant can report the original participant's outcome.
+                snapshot->MutableCommitResults()->Assign(Self->SrcCommitResultsToTransfer.begin(), Self->SrcCommitResultsToTransfer.end());
+                snapshot->MutableCommitLockLinks()->Assign(
+                    Self->SrcCommitLockLinksToTransfer.begin(), Self->SrcCommitLockLinksToTransfer.end());
+
+                // Logical copies follow CreatedOnRange. Every other destination
+                // retains only the transaction's lifetime and borrowed references.
+                const TSerializedTableRange destinationRange(dstRangeDescr.GetKeyRangeBegin(),
+                    dstRangeDescr.GetKeyRangeEnd(), true, false);
+                THashSet<ui64> logicalIds;
+                for (const auto& sourceLock : Self->SrcLocksToTransfer) {
+                    auto filtered = sourceLock;
+                    filtered.ClearAncestorLocks();
+                    for (const auto& ancestor : sourceLock.GetAncestorLocks()) {
+                        const TSerializedTableRange createdRange(ancestor.GetCreatedOnRange());
+                        const auto sourceIntersection = Intersect(tableInfo.KeyColumnTypes,
+                            tableInfo.GetTableRange(), createdRange.ToTableRange());
+                        if (!Intersect(tableInfo.KeyColumnTypes, sourceIntersection,
+                                destinationRange.ToTableRange()).IsEmptyRange(tableInfo.KeyColumnTypes)) {
+                            *filtered.AddAncestorLocks() = ancestor;
+                        }
+                    }
+                    // The range filter above selects the logical copies this
+                    // source must supply here, even when they have no row deltas.
+                    if (filtered.AncestorLocksSize()) {
+                        logicalIds.insert(sourceLock.GetLockId());
+                    } else {
+                        // No logical copy is required in this destination's
+                        // range. Borrowed parts may still reference the id
+                        // outside its slices, so keep a lifetime tracker. Clear
+                        // tables, conflicts and other logical-lock metadata
+                        // belonging to the source before constructing it.
+                        filtered.Clear();
+                        filtered.SetLockId(sourceLock.GetLockId());
+                        filtered.SetLockNodeId(sourceLock.GetLockNodeId());
+                        filtered.SetFlags(ui64(ELockFlags::TrackingOnly));
+                    }
+                    *snapshot->AddLocks() = std::move(filtered);
+                }
+                for (auto& lock : *snapshot->MutableLocks()) {
+                    // Each edge A -> B means A's commit must break B. Keep edges
+                    // whose targets remain logical copies in this destination.
+                    // A target reduced to a tracker has no local rows to protect.
+                    // Tracker origins already lost their edges through Clear().
+                    auto conflicts = lock.GetConflicts();
+                    lock.ClearConflicts();
+                    for (ui64 conflictId : conflicts) {
+                        if (logicalIds.contains(conflictId)) {
+                            lock.AddConflicts(conflictId);
+                        }
+                    }
                 }
 
                 // Persist snapshot data so that it can be sent if this datashard restarts
@@ -577,6 +710,8 @@ public:
     }
 
     void Complete(const TActorContext &ctx) override {
+        Self->SrcCommitResultsToTransfer.clear();
+        Self->SrcCommitLockLinksToTransfer.clear();
         YDB_LOG_DEBUG_CTX(ctx, "Sending snapshots from src for split",
             {"tabletId", Self->TabletID()},
             {"opId", Self->SrcSplitOpId});
@@ -609,6 +744,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_TRANSFER_SNAPSHOT_ACK; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         NIceDb::TNiceDb db(txc.DB);
@@ -626,6 +762,7 @@ public:
             AllDstAcksReceived = true;
             Self->State = TShardState::SplitSrcWaitForPartitioningChanged;
             Self->PersistSys(db, Schema::Sys_State, Self->State);
+            Self->SrcSplitDstTabletIdByLockChangeRecord.clear();
         }
 
         // Remove the row for acked snapshot
@@ -666,6 +803,7 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SPLIT_PARTITIONING_CHANGED; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         Y_ENSURE(!Self->ChangesQueue && Self->ChangeSenderActivator.AllAcked());
@@ -749,4 +887,3 @@ NTabletFlatExecutor::ITransaction* TDataShard::CreateTxSplitPartitioningChanged(
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

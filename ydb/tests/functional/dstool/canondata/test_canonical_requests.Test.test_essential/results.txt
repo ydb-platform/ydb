@@ -34,6 +34,7 @@ dstool
 │  ├─ add                               Add groups to the pool
 │  ├─ check                             Check groups
 │  ├─ decommit                          Decommit physical group
+│  ├─ recommission                      Restore fully decommitted groups
 │  ├─ show
 │  │  ├─ blob-info                      Get blob information from group
 │  │  ├─ storage-efficiency             Estimate storage efficiency of VDisks 
@@ -41,13 +42,16 @@ dstool
 │  │  └─ usage-by-tablets               Estimate groups usage by tablets
 │  ├─ state                             Change or query group state
 │  ├─ take-snapshot                     Take snapshot of groups metadata
+│  ├─ update-s3                         Update S3 credentials or routing for a 
+│  │                                    virtual group or backup pile
 │  ├─ resize                            Change group size in units
 │  ├─ list                              List groups
 │  └─ virtual
 │     ├─ create                         Create virtual group backed by BlobDepot
 │     ├─ cancel                         Cancel virtual group 
 │     │                                 creation/decommission
-│     └─ reconfigure                    Create virtual group backed by BlobDepot
+│     └─ reconfigure                    Reconfigure a virtual group backed by 
+│                                       BlobDepot
 ├─ pool
 │  ├─ list                              List pools
 │  ├─ set                               Set storage pool settings that are not 
@@ -131,8 +135,17 @@ Server access options:
   --grpc-port PORT                    GRPC port to use for procedure invocation
   --mon-port PORT                     HTTP monitoring port for viewer JSON 
                                       access
-  --token-file PATH                   Path to token file
+  {-k|--token} TOKEN                  Security token (prefer --token-file)
+  {-f|--token-file} PATH              Path to token file
   --iam-token-file PATH               Path to IAM token file
+  --user NAME                         Login name (default YDB_USER)
+  --password-file PATH                Password file (overrides YDB_PASSWORD)
+  --no-password                       Use an empty password without prompting
+  --profile NAME                      Look for a token in ~/.ydb/NAME/token
+  --client-cert-file PATH             TLS client certificate (PEM or PKCS#12)
+  --client-cert-key-file PATH         Separate PEM private key
+  --client-cert-key-password-file PATH
+                                      Password file for the TLS private key
   --ca-file PATH                      File containing PEM encoded root 
                                       certificates for SSL/TLS connections. If 
                                       this parameter is empty, the default roots

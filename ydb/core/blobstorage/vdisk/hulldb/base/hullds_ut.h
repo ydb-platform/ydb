@@ -4,33 +4,40 @@
 #include "blobstorage_hulldefs.h"
 #include "hullds_settings.h"
 
+#include <util/generic/yexception.h>
+
 namespace NKikimr {
 
     class TTestContexts {
     public:
-        TTestContexts(ui32 chunkSize = 135249920, ui64 compWorthReadSize = (2ul << 20ul),
-                TDuration ratioCalcBudget = TDuration::Seconds(1))
+        TTestContexts(
+                ui32 chunkSize = 135249920,
+                ui64 compWorthReadSize = (2ul << 20ul),
+                bool allowKeepFlags = true,
+                TDuration storageRatioCalcPeriod = TDuration::Minutes(5),
+                TDuration storageRatioMaxCalcDuration = TDuration::Seconds(1))
             : ChunkSize(chunkSize)
             , CompWorthReadSize(compWorthReadSize)
-            , GroupInfo(TBlobStorageGroupType::Erasure4Plus2Block, 2, 4)
+            , GroupInfo(MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::Erasure4Plus2Block, 2u, 4u))
             , VCfg(TVDiskConfig::TBaseInfo::SampleForTests())
-            , VCtx(new TVDiskContext(TActorId(), GroupInfo.PickTopology(), new ::NMonitoring::TDynamicCounters(),
+            , VCtx(new TVDiskContext(TActorId(), GroupInfo->PickTopology(), new ::NMonitoring::TDynamicCounters(),
                         TVDiskID(), nullptr, NPDisk::DEVICE_TYPE_UNKNOWN))
             , HullCtx(
                     new THullCtx(
                         VCtx,
+                        GroupInfo,
                         MakeIntrusive<TVDiskConfig>(VCfg),
                         ChunkSize,
                         CompWorthReadSize,
                         true,
                         true,
-                        true,
+                        allowKeepFlags,
                         true,
                         1,      // HullSstSizeInChunksFresh
                         1,      // HullSstSizeInChunksLevel
                         0.5,
-                        TDuration::Minutes(5),
-                        ratioCalcBudget,
+                        storageRatioCalcPeriod,
+                        storageRatioMaxCalcDuration,
                         8u,
                         8u))
             , LevelIndexSettings(
@@ -56,10 +63,21 @@ namespace NKikimr {
             return LevelIndexSettings;
         }
 
+        template <class TLevelIndex>
+        i64 RetireFresh(TLevelIndex& index) const {
+            Y_ENSURE(index.NeedsFreshCompaction(0, true), "Expected a Fresh segment to compact");
+            auto segment = index.FindFreshSegmentForCompaction();
+            const auto bytes = VCtx->FreshIndex.GetCounter();
+            const i64 beforeRetirement = bytes->Val();
+            index.FreshCompactionSstCreated(std::move(segment));
+            index.FreshCompactionFinished();
+            return bytes->Val() - beforeRetirement;
+        }
+
     private:
         const ui32 ChunkSize;
         const ui64 CompWorthReadSize;
-        TBlobStorageGroupInfo GroupInfo;
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         TVDiskConfig VCfg;
         TVDiskContextPtr VCtx;
         THullCtxPtr HullCtx;
@@ -145,15 +163,6 @@ namespace NKikimr {
             return Sprintf("%d", *It);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            merger->Add(*It);
-        }
-
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            heap.Add(this);
-        }
     };
 
 } // NKikimr

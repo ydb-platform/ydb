@@ -18,6 +18,8 @@
 
 #include <util/string/vector.h>
 
+#include <utility>
+
 
 namespace NKikimr::NKqp {
 
@@ -86,15 +88,20 @@ public:
     };
 
     TKqpPlanner(TKqpPlanner::TArgs&& args);
-    bool SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown = false);
+    std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> SendStartKqpTasksRequest(
+        ui32 requestId, const TActorId& target, bool isShutdown = false);
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
     bool CompletedCA(ui64 taskId, TActorId computeActor);
     void TaskNotStarted(ui64 taskId);
+    void RequestNotStarted(ui64 requestId);
     TProgressStat::TEntry CalculateConsumptionUpdate();
     void ShiftConsumption();
     void Submit();
+    void BeginShutdown() {
+        ShuttingDown = true;
+    }
     ui32 GetCurrentRetryDelay(ui32 requestId);
     void Unsubscribe();
 
@@ -113,11 +120,13 @@ public:
 private:
 
     const IKqpGateway::TKqpSnapshot& GetSnapshot() const;
-    std::unique_ptr<IEventHandle> ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize);
+    std::unique_ptr<IEventHandle> ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+        NYql::NDqProto::TDqTask* taskDesc = nullptr, NScheduler::TSchedulableMemory* initialMemory = nullptr);
     void PrepareToProcess();
     TString GetEstimationsInfo() const;
 
-    NYql::NDqProto::TDqTask* SerializeTaskForExecution(const TTask& task);
+    void ConfigureTaskChannels(NYql::NDqProto::TDqTask& task) const;
+    NYql::NDqProto::TDqTask* PrepareTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram = nullptr);
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> SerializeRequest(const TRequestData& requestData);
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
 
@@ -160,6 +169,7 @@ private:
     std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;
     std::shared_ptr<NKikimr::NKqp::NComputeActor::IKqpNodeComputeActorFactory> CaFactory_;
     std::shared_ptr<IQueryQuotaManager> QueryQuotaManager;
+    NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
     TVector<TProgressStat> LastStats;
     const NKikimrConfig::TTableServiceConfig::EBlockTrackingMode BlockTrackingMode;
     const TMaybe<ui8> ArrayBufferMinFillPercentage;
@@ -169,6 +179,7 @@ private:
     const bool EnableWatermarks;
     IKqpStreamingQueryController* const StreamingQuery;
     bool ReadyStateSent = false;
+    bool ShuttingDown = false;
 public:
     static bool UseMockEmptyPlanner;  // for tests: if true then use TKqpMockEmptyPlanner that leads to the error
     THashMap<ui32, TActorId> ResultChannels;

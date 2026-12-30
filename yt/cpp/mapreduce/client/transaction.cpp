@@ -188,7 +188,7 @@ TYPath Snapshot(
     const TTransactionId& transactionId,
     const TYPath& path)
 {
-    auto lockId = NDetail::RequestWithRetry<TLockId>(
+    auto lockResult = NDetail::RequestWithRetry<TRawLockResult>(
         clientRetryPolicy->CreatePolicyForGenericRequest(),
         [&rawClient, &transactionId, &path] (TMutationId& mutationId) {
             return rawClient->Lock(
@@ -198,12 +198,16 @@ TYPath Snapshot(
                 ELockMode::LM_SNAPSHOT);
         });
 
+    if (lockResult.NodeId) {
+        return "#" + GetGuidAsString(lockResult.NodeId);
+    }
+
     auto lockedNodeId = NDetail::RequestWithRetry<TNode>(
         clientRetryPolicy->CreatePolicyForGenericRequest(),
-        [&rawClient, &transactionId, &lockId] (TMutationId /*mutationId*/) {
+        [&rawClient, &transactionId, &lockResult] (TMutationId /*mutationId*/) {
             return rawClient->Get(
                 transactionId,
-                ::TStringBuilder() << '#' << GetGuidAsString(lockId) << "/@node_id");
+                ::TStringBuilder() << '#' << GetGuidAsString(lockResult.LockId) << "/@node_id");
         });
     return "#" + lockedNodeId.AsString();
 }

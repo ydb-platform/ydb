@@ -12,12 +12,6 @@ As opposed to the [`tools restore` command](../tools-restore.md), the `import s3
 
 If you need to load additional data into existing tables from S3, you can copy the S3 contents to the file system (for example, using [S3cmd](https://s3tools.org/s3cmd)) and use the [`tools restore`](../tools-restore.md) command.
 
-{% note warning %}
-
-The `tools restore` command loads data only into [row tables](../../../../concepts/datamodel/table.md#row-oriented-tables). To append data to existing [column tables](../../../../concepts/datamodel/table.md#column-oriented-tables), use [external data sources](../../../../concepts/datamodel/external_data_source.md). For more information, see [{#T}](../../../../concepts/query_execution/federated_query/import_and_export.md#import).
-
-{% endnote %}
-
 ## Command line parameters {#pars}
 
 `[options]`: Command parameters:
@@ -55,9 +49,9 @@ Some features may not be available using the alternate syntax (like encryption a
 | --- | --- |
 | `--description STRING` | A text description of the operation saved in the operation history. |
 | `--retries NUM` | The number of import retries to be made by the server. The default value is 10. |
-| `--skip-checksum-validation` | Skip the validating imported objects' [checksums](../file-structure.md#checksums) step. |
 | `--no-acl` | Do not import ACLs and object owners. With this option, created objects get an empty ACL. The owner assigned automatically during import [depends on the current settings](#ownership-logic). |
 | `--index-population-mode STRING` | Index population mode during import.<br/>Allowed values:<br/><ul><li>`Build` — build indexes from scratch (default);</li><li>`Import` — load index table data (if the export was created with `--include-index-data`);</li><li>`Auto` — try to load index table data, and build indexes if the data is absent.</li></ul> |
+| `--skip-checksum-validation` | Skip validation of {% if feature_flags.enable_backup_table_checksum == true %}[table checksums](../file-structure.md#backup-table-checksums) and {% endif %}[file checksums](../file-structure.md#file-checksums) for individual objects. When importing from a common prefix, YDB verifies the checksums of [`SchemaMapping/mapping.json`](../file-structure.md#schema-mapping) and `SchemaMapping/metadata.json` if the root `metadata.json` contains `"checksum": "sha256"`. |
 | `--encryption-key-file PATH` | File path containing the encryption key (only for encrypted exports). The file is binary and must contain exactly the number of bytes matching the key length for the chosen encryption algorithm (16 bytes for `AES-128-GCM`, 32 bytes for `AES-256-GCM` and `ChaCha20-Poly1305`). The key can also be provided using the `YDB_ENCRYPTION_KEY` environment variable, in hexadecimal string representation. |
 | `--list` | List objects in an existing export. |
 | `--format STRING` | Result format.<br/>Possible values:<br/><ul><li>`pretty`: Human-readable format (default).</li><li>`proto-json-base64`: [Protocol Buffers](https://en.wikipedia.org/wiki/Protocol_Buffers) in [JSON](https://en.wikipedia.org/wiki/JSON) format, binary strings are [Base64](https://en.wikipedia.org/wiki/Base64)-encoded.</li></ul> |

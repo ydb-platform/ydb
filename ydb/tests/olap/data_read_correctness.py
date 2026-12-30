@@ -122,6 +122,8 @@ class TestDataReadPerformanceNoIntersections(object):
         config = KikimrConfigGenerator(
             column_shard_config={
                 "compaction_enabled": False,
+                # 10k sequential single-row bulk upserts each wait for a buffer flush and exceed the test timeout.
+                "writing_buffer_duration_ms": 0,
             }
         )
         cls.cluster = KiKiMR(config)

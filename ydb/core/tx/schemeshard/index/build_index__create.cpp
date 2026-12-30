@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
@@ -69,9 +70,6 @@ public:
         }
 
         auto subDomainPathId = domainPath.GetPathIdForDomain();
-        if (Self->IsDatabaseFreezeBlocking(subDomainPathId) && !IsImportContinuation(request, subDomainPathId)) {
-            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for index builds");
-        }
         auto subDomainInfo = domainPath.DomainInfo();
         const bool quotaAcquired = subDomainInfo->TryConsumeSchemeQuota(ctx.Now());
 
@@ -142,6 +140,9 @@ public:
                 buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
                 if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
+                }
+                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {
                 const auto checks = indexPath.Check();
@@ -286,6 +287,13 @@ public:
                 }
             }
         } else if (settings.has_column_build_operation()) {
+            // The DataShard receiver can be deployed before SchemeShard sends generated builds.
+            for (const auto& column : settings.column_build_operation().column()) {
+                if (column.has_default_from_expression() || column.HasGeneratedProgram()) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is not supported");
+                }
+            }
+
             bool allFromSequence = settings.column_build_operation().column_size() > 0;
             for (int i = 0; i < settings.column_build_operation().column_size(); i++) {
                 if (settings.column_build_operation().column(i).default_from_sequence().empty()) {
@@ -368,7 +376,7 @@ public:
             }
         }
 
-        buildInfo->ScanSettings.CopyFrom(settings.GetScanSettings());
+        buildInfo->ScanSettings = Self->ResolveIndexBuildScanSettings(settings.GetScanSettings(), buildInfo->IsBuildColumns());
         if (settings.max_shards_in_flight() > 0) {
             buildInfo->MaxInProgressShards = settings.max_shards_in_flight();
         } else if (Self->MaxBuildIndexShardsInFlight > DefaultMaxShardsInFlight) {
@@ -410,35 +418,6 @@ public:
     void DoComplete(const TActorContext&) override {}
 
 private:
-    bool IsImportContinuation(const NKikimrIndexBuilder::TEvCreateRequest& request, const TPathId& domainId) const {
-        if (!request.GetInternal() || !request.GetSettings().has_index()) {
-            return false;
-        }
-        const auto freeze = Self->DatabaseFreezeStates.find(domainId);
-        if (freeze == Self->DatabaseFreezeStates.end() || freeze->second.GetParticipantsFixed()) {
-            return false;
-        }
-        const auto importTx = Self->TxIdToImport.find(TTxId(request.GetTxId()));
-        if (importTx == Self->TxIdToImport.end()) {
-            return false;
-        }
-        const auto [importId, itemIdx] = importTx->second;
-        const auto import = Self->Imports.find(importId);
-        if (import == Self->Imports.end() || import->second->DomainPathId != domainId
-            || import->second->IsFinished() || itemIdx >= import->second->Items.size())
-        {
-            return false;
-        }
-        const auto& item = import->second->Items[itemIdx];
-        if (item.State != TImportInfo::EState::BuildIndexes || item.SubState != TImportInfo::TItem::ESubState::Proposed) {
-            return false;
-        }
-        // Freeze already waits for this import. Let its pending index build
-        // finish before fixing the participants, including the new index shards.
-        const auto tablePath = TPath::Resolve(request.GetSettings().source_path(), Self);
-        return tablePath.IsResolved() && tablePath.Base()->PathId == item.DstPathId;
-    }
-
     bool Prepare(TIndexBuildInfo& buildInfo, const NKikimrIndexBuilder::TIndexBuildSettings& settings,
                  TTableInfo::TPtr tableInfo, TString& explain) {
         Y_ASSERT(settings.has_index());
@@ -471,10 +450,6 @@ private:
                 == Ydb::Table::TableIndex::TypeCase::kGlobalHnswIndex;
             if (isHnsw && !Self->EnableHnswIndex) {
                 explain = "HNSW index support is disabled (EnableHnswIndex)";
-                return false;
-            }
-            if (isHnsw) {
-                explain = "HNSW index implementation is not available yet (SQL support)";
                 return false;
             }
             const auto& requestedSettings = isHnsw

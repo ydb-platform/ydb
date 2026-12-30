@@ -3,6 +3,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/persqueue/public/nameresolver/nameresolver.h>
+#include <ydb/core/util/backoff.h>
 
 #include <library/cpp/containers/absl/flat_hash_map.h>
 #include <library/cpp/containers/absl/flat_hash_set.h>
@@ -10,12 +11,18 @@
 #include <util/string/join.h>
 
 #include <optional>
+#include <utility>
 
 namespace NKikimr::NPQ::NDescriber {
 
 namespace {
 
 using namespace NSchemeCache;
+
+// About 300 ms of waiting in total (plus jitter), shared by all requests of one describer.
+constexpr size_t MaxLookupErrorRetries = 5;
+constexpr TDuration InitialLookupErrorRetryDelay = TDuration::MilliSeconds(25);
+constexpr TDuration MaxLookupErrorRetryDelay = TDuration::MilliSeconds(200);
 
 bool HasAccess(const TDescribeSettings& settings, TIntrusivePtr<TSecurityObject> securityObject) {
     if (!settings.UserToken) {
@@ -109,6 +116,7 @@ public:
         auto& result = ev->Get()->Request;
 
         absl::flat_hash_set<TString> unknownPaths;
+        bool hasRetriableLookupError = false;
 
         for (size_t i = 0; i < result->ResultSet.size(); ++i) {
             const auto& entry = result->ResultSet[i];
@@ -157,6 +165,14 @@ public:
                     if (entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindCdcStream) {
                         LOG_D("Path is CDC",
                             {"realPath", realPath});
+
+                        if (!entry.ListNodeEntry || entry.ListNodeEntry->Children.size() != 1) {
+                            SetTopicResults(originals, TTopicInfo{
+                                .Status = EStatus::NotFound,
+                                .CdcStream = true
+                            });
+                            break;
+                        }
 
                         // Copy before mutating PathToOriginalPaths (rehash must not invalidate originals).
                         TVector<TString> originalsCopy = originals;
@@ -222,9 +238,17 @@ public:
                     }
                     break;
                 }
+                case TSchemeCacheNavigate::EStatus::LookupError:
+                    if (LookupErrorBackoff.HasMore()) {
+                        unknownPaths.insert(realPath);
+                        hasRetriableLookupError = true;
+                        break;
+                    }
+                    [[fallthrough]];
                 default: {
                     LOG_D("Path unknown error",
-                        {"realPath", realPath});
+                        {"realPath", realPath},
+                        {"status", entry.Status});
                     SetTopicResults(originals, TTopicInfo{
                         .Status = EStatus::UnknownError,
                         .RealPath = realPath
@@ -237,6 +261,18 @@ public:
         if (!unknownPaths.empty()) {
             RetryWithSyncVersion = true;
             UsedSyncVersion = true;
+            if (hasRetriableLookupError) {
+                // SchemeBoard fails a sync immediately while its replicas are reconnecting,
+                // so a retry without a pause would most likely get the same error.
+                const TDuration delay = LookupErrorBackoff.Next();
+                LOG_D("Retry after lookup error",
+                    {"attempt", LookupErrorBackoff.GetIteration()},
+                    {"delayMs", delay.MilliSeconds()},
+                    {"paths", JoinRange(", ", unknownPaths.begin(), unknownPaths.end())});
+                DelayedPaths = std::move(unknownPaths);
+                Schedule(delay, new TEvents::TEvWakeup());
+                return;
+            }
             return DoRequest(unknownPaths);
         }
 
@@ -252,9 +288,14 @@ public:
         PassAway();
     }
 
+    void HandleWakeup() {
+        DoRequest(std::exchange(DelayedPaths, {}));
+    }
+
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            sFunc(TEvents::TEvWakeup, HandleWakeup);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -262,7 +303,8 @@ public:
 private:
     const TVector<TString>& OriginalsFor(const TString& realPath) const {
         auto it = PathToOriginalPaths.find(realPath);
-        AFL_ENSURE(it != PathToOriginalPaths.end())("realPath", realPath);
+        YDB_LOG_ENSURE(it != PathToOriginalPaths.end(),
+            {"realPath", realPath});
         return it->second;
     }
 
@@ -342,6 +384,12 @@ private:
 
     bool RetryWithSyncVersion = false;
     bool UsedSyncVersion = false;
+    TBackoff LookupErrorBackoff = TBackoff(
+        MaxLookupErrorRetries,
+        InitialLookupErrorRetryDelay,
+        MaxLookupErrorRetryDelay);
+    // Paths to request again when the lookup error backoff expires.
+    absl::flat_hash_set<TString> DelayedPaths;
     TString RequestDatabaseName;
     absl::flat_hash_set<TString> RequestedDatabases;
     absl::flat_hash_set<TString> RequestedCdcDatabases;

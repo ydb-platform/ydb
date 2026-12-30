@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 import logging
 import json
+from contextlib import closing
 
 from ydb import Driver, DriverConfig, SessionPool, TableClient, TableDescription, Column, OptionalType, PrimitiveType
 from ydb.topic import TopicClient, TopicAlterConsumer
 from ydb.issues import Unauthorized, SchemeError
 from ydb.draft import DynamicConfigClient
 from ydb.query import QuerySessionPool
+from ydb.public.api.protos.draft.ydb_bridge_pb2 import SetBackupCredentialsRequest
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+from ydb.tests.library.clients.kikimr_bridge_client import BridgeClient
 from ydb.tests.library.harness.util import LogLevels
 
 import http_helpers
@@ -52,7 +56,7 @@ CLUSTER_CONFIG = dict(
     },
     enable_audit_log=True,
     extra_feature_flags=['enable_column_statistics'],
-    extra_grpc_services=['distributed_storage'],
+    extra_grpc_services=['distributed_storage', 'bridge'],
     audit_log_config={
         'file_backend': {
             'format': 'json',
@@ -374,6 +378,25 @@ def test_execute_minikql(ydb_cluster):
 
 def test_dstool_evict_vdisk_grpc(ydb_cluster):
     return capture_dstool_evict_vdisk_audit(ydb_cluster, TOKEN)
+
+
+def test_backup_credentials_audit(ydb_cluster):
+    node = ydb_cluster.nodes[1]
+    request = SetBackupCredentialsRequest(
+        pile_name='archive', access_key='audit-test-access', secret_key='audit-test-secret')
+    capture = CanonicalCaptureAuditFileOutput(ydb_cluster.config.audit_file_path, components=['grpc-proxy'])
+    with closing(BridgeClient(node.host, node.grpc_port)) as client:
+        client.set_auth_token(TOKEN)
+        client.set_database(DATABASE)
+        with capture:
+            response = client.invoke(request, 'SetBackupCredentials')
+    # This cluster has no bridge configuration.
+    assert response.operation.status == StatusIds.PRECONDITION_FAILED
+    records = (json.loads(line) for line in capture.captured.splitlines())
+    completed = [r for r in records if r['operation'] == 'SetBackupCredentialsRequest' and 'end_time' in r]
+    assert [r.get('pile_name') for r in completed] == [request.pile_name]
+    assert request.access_key not in capture.captured
+    assert request.secret_key not in capture.captured
 
 
 def test_dstool_add_group_http(ydb_cluster):

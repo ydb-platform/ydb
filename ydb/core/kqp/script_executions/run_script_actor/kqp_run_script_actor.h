@@ -29,6 +29,8 @@ namespace NKikimr::NKqp {
 
 class TKqpCounters;
 
+bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph);
+
 struct TKqpRunScriptActorSettings {
     TString Database;
     TString ExecutionId;
@@ -41,6 +43,7 @@ struct TKqpRunScriptActorSettings {
     TIntrusivePtr<TKqpCounters> Counters;
     bool SaveQueryPhysicalGraph = false;
     std::optional<NKikimrKqp::TQueryPhysicalGraph> PhysicalGraph;
+    std::optional<bool> DisablePgCompatibility;
     bool DisableDefaultTimeout = false;
     TString CheckpointId;
     TString StreamingQueryPath;

@@ -137,9 +137,6 @@ struct TSchemeShard::TTxDeleteTabletReply : public TSchemeShard::TRwTxBase {
             case ETabletType::TestShard:
                 Self->TabletCounters->Simple()[COUNTER_TEST_SHARD_COUNT].Sub(1);
                 break;
-            case ETabletType::CdcAggregator:
-                Self->TabletCounters->Simple()[COUNTER_CDC_AGGREGATOR_COUNT].Sub(1);
-                break;
             default:
                 Y_FAIL_S("Unknown TabletType"
                          << ", ShardIdx " << ShardIdx
@@ -182,7 +179,7 @@ struct TSchemeShard::TTxDeleteTabletReply : public TSchemeShard::TRwTxBase {
             auto itSubscribers = Self->ShardDeletionSubscribers.find(ShardIdx);
             if (itSubscribers != Self->ShardDeletionSubscribers.end()) {
                 for (const auto& subscriber : itSubscribers->second) {
-                    ctx.Send(subscriber, new TEvPrivate::TEvNotifyShardDeleted(ShardIdx));
+                    ctx.Send(subscriber, NActors::NewEvent<TEvPrivate::TEvNotifyShardDeleted>(ShardIdx));
                 }
                 Self->ShardDeletionSubscribers.erase(itSubscribers);
             }
@@ -228,7 +225,7 @@ void TSchemeShard::Handle(TEvPrivate::TEvSubscribeToShardDeletion::TPtr& ev, con
     }
 
     // This is for tests, so it's kinda ok to reply from handler
-    ctx.Send(ev->Sender, new TEvPrivate::TEvNotifyShardDeleted(shardIdx));
+    ctx.Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvNotifyShardDeleted>(shardIdx));
 }
 
 }}

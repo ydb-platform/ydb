@@ -108,11 +108,13 @@ arrow::Datum GenerateArray(TTypeInfoHelper& typeInfoHelper, TType* type, TVector
 }
 
 template <typename T, typename U, typename V>
-void TestCoalesceKernel(T left, U right, V expected) {
-    TBlockHelper().TestKernelFuzzied(left, right, expected,
-                                     [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
-                                         return setup.PgmBuilder->BlockCoalesce(left, right);
-                                     });
+void TestCoalesceKernel(const T& left, const U& right, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode left, TRuntimeNode right) {
+            return setup.PgmBuilder->BlockCoalesce(left, right);
+        },
+        left, right);
 }
 
 enum class ERightOperandType {

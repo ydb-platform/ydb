@@ -16,6 +16,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/dq/actors/dq.h>
 #include <ydb/library/yql/dq/runtime/dq_arrow_helpers.h>
@@ -27,6 +28,7 @@
 #include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <yql/essentials/providers/common/structured_token/yql_token_builder.h>
 #include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/public/udf/udf_type_printer.h>
 #include <yql/essentials/utils/yql_panic.h>
@@ -53,20 +55,6 @@ NYql::TIssues IssuesFromProtoMessage(const TProto& message) {
     return issues;
 }
 
-void Backtick(IOutputStream& os, const std::string_view s) {
-    os << '`';
-    for (auto c : s) {
-        switch (c) {
-            case '`':
-            case '\\':
-                os << '\\';
-                [[fallthrough]];
-            default:
-                os << c;
-        }
-    }
-    os << '`';
-}
 }   // namespace
 
 namespace NYql::NDq {
@@ -215,8 +203,9 @@ public:
         , IsMultiMatches(args.IsMultiMatches)
         , SelectBody(MakeSelect())
         , SelectWithKeys(MakeSelectWithKeys())
+        , StatsLevel(args.StatsLevel)
     {
-        switch (args.StatsLevel) {
+        switch (StatsLevel) {
             // Shift priorities by one level (minimum level is Basic)
 #define TRANSLATE(DQ, PROTO)                        \
     case TCollectStatsLevel::DQ:                    \
@@ -228,8 +217,10 @@ public:
             TRANSLATE(Profile, FULL);   // TRACE logging will remap to `STATS_MODE_PROFILE` (see below)
 #undef TRANSLATE
         }
-        if (auto token = LookupSource.GetToken(); !token.empty()) {
-            Token.emplace(token);
+        if (auto it = args.SecureParams.find("kqp:kikimr-lookup:token"); it != args.SecureParams.end()) {
+            auto parser = NYql::CreateStructuredTokenParser(it->second);
+            Y_ENSURE(parser.HasTransientToken());
+            Token.emplace(parser.GetTransientToken());
         }
         InitMonCounters(args.TaskCounters);
         auto guard = Guard(*Alloc);
@@ -262,6 +253,11 @@ private:
         CpuTime = component->GetCounter("CpuUs", true);
         InFlight = component->GetCounter("InFlight");
         ActiveSessions = component->GetCounter("Sessions");
+        ErrorsGroup = component;
+        if (StatsLevel != TCollectStatsLevel::Profile) {
+            // We don't need detailed by-query/by-task error statistics
+            ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "")->GetSubgroup("tx_id", "");
+        }
     }
 
 public:
@@ -405,13 +401,18 @@ private:   // events
     }
 
     void SendRetryOrError(TLookupState::TPtr state, Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
-        if (IsRetryableError(status) && state->Backoff.HasMore()) {
+        auto isRetry = IsRetryableError(status) && state->Backoff.HasMore();
+        if (ErrorsGroup) {
+            // assumed to be rare, not performance-critical
+            ErrorsGroup->GetSubgroup("Status", ToString(status))->GetCounter((isRetry ? "Retries" : "Errors"), true)->Inc();
+        }
+        if (isRetry) {
             auto delay = state->Backoff.Next();
             YDB_LOG_WARN("Retrievable error",
                     COMMON_LOG,
                     {"issues", issues.ToOneLineString()},
                     {"delay", delay});
-            Schedule(delay, new TEvLookupRetry(std::move(state)));
+            Schedule(delay, NActors::NewEvent<TEvLookupRetry>(std::move(state)));
             return;
         }
         auto removed = InflightRequests.erase(state);
@@ -445,7 +446,7 @@ private:   // events
         YDB_LOG_ERROR("Fatal error",
                 COMMON_LOG,
                 {"issues", issues.ToOneLineString()});
-        Send(ParentId, new IDqComputeActorAsyncInput::TEvAsyncInputError(
+        Send(ParentId, NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
                            -1, std::move(issues), YdbStatusToDqStatus(status, EStatusCompatibilityLevel::WithUnauthorized)));
     }
 
@@ -523,7 +524,7 @@ private:
                             {"actorId", selfId});
                 return;
             }
-            actorSystem->Send(selfId, new TEvQueryExecuteQueryResponsePart(std::move(response), std::move(state)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQueryExecuteQueryResponsePart>(std::move(response), std::move(state)));
         });
     }
 
@@ -589,7 +590,7 @@ private:
                             {"actorId", selfId});
                 return;
             }
-            actorSystem->Send(selfId, new TEvQuerySessionState(std::move(response), std::move(session)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQuerySessionState>(std::move(response), std::move(session)));
         });
     }
 
@@ -688,7 +689,7 @@ private:
         auto selfId = SelfId();
         auto result = NRpcService::DoLocalRpc<TRpcRequest>(std::move(request), LookupSource.GetDatabase(), Token, actorSystem);
         result.Subscribe([actorSystem, selfId, state = std::move(state)](const NThreading::TFuture<TResponse>& future) mutable {
-            actorSystem->Send(selfId, new TEvQueryCreateSessionResponse(future, std::move(state)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQueryCreateSessionResponse>(future, std::move(state)));
         });
     }
 
@@ -856,7 +857,7 @@ private:
         }
         YDB_LOG_TRACE("AnswerTime",
                     {"duration", (TInstant::Now() - state->SentTime)});
-        auto* ev = new IDqAsyncLookupSource::TEvLookupResult(std::move(state->Request), state->ResultRows, state->FullscanLimit);
+        auto* ev = NActors::NewEvent<IDqAsyncLookupSource::TEvLookupResult>(std::move(state->Request), state->ResultRows, state->FullscanLimit);
         if (auto& session = state->SessionState) {
             if (session->SessionId) {
                 YDB_LOG_TRACE("Return session to pool",
@@ -869,7 +870,7 @@ private:
             session.reset();
         }
         state.reset();
-        TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(ParentId, SelfId(), ev));
+        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
     }
 
 private:
@@ -906,12 +907,10 @@ private:
         out << "SELECT";
         char sep = ' ';
         for (ui32 i = 0; i != SelectResultType->GetMembersCount(); ++i) {
-            out << sep;
-            Backtick(out.Out, SelectResultType->GetMemberName(i));
+            out << sep << QuoteYqlIdentifier(SelectResultType->GetMemberName(i));
             sep = ',';
         }
-        out << "\n  FROM ";
-        Backtick(out.Out, LookupSource.GetPath());
+        out << "\n  FROM " << QuoteYqlIdentifier(LookupSource.GetPath());
         return std::move(out);
     }
 
@@ -945,8 +944,7 @@ private:
         }
         sep = ' ';
         for (ui32 c = 0; c != columnsCount; ++c) {
-            out << sep;
-            Backtick(out.Out, KeyType->GetMemberName(c));
+            out << sep << QuoteYqlIdentifier(KeyType->GetMemberName(c));
             sep = ',';
         }
         if (columnsCount != 1) {
@@ -1048,6 +1046,7 @@ private:
     NYql::NUdf::ITypeInfoHelper::TPtr TypeInfoHelper = new NKikimr::NMiniKQL::TTypeInfoHelper();
     const TString SelectBody;
     const TString SelectWithKeys;
+    const TCollectStatsLevel StatsLevel;
     TVector<TSessionState::TPtr> Sessions;
     TSet<TLookupState::TPtr> InflightRequests;
     ui64 InflightCreateSession = 0;
@@ -1063,6 +1062,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr CpuTime;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr ActiveSessions;
+    ::NMonitoring::TDynamicCounterPtr ErrorsGroup;
     static constexpr size_t MaxSupportedFullscanRequest = 20000;
 };   // namespace NYql::NDq
 

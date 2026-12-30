@@ -1,0 +1,1 @@
+DECLARE $id AS Int64; DELETE FROM t WHERE id = $id;

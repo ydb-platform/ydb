@@ -2219,6 +2219,248 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
         UNIT_ASSERT_VALUES_EQUAL(tenantWCC, tenantWCCAfterRestart);
     }
 
+    // YDBBUGS-1691, producer side: DoUpdateTenant used to set SubdomainVersion
+    // on TEvUpdateTenantSchemeShard only when the tenant link was behind, so a
+    // private-shard announce (hive, sysview processor, statistics aggregator,
+    // graph shard, backup or wasm compile controller) could leave without any
+    // version. A tenant whose reported version is ahead of the parent's - the
+    // state this test emulates - made every announce versionless. Each announce
+    // must carry the parent's current version instead.
+    //
+    // The WasmCompileController migration is the vehicle: the only shard type
+    // with an actively running migration (enabled by the feature flag on
+    // restart), so the announce is reachable in a test.
+    Y_UNIT_TEST_FLAG(PrivateShardAnnounceSkewedVersion, AlterDatabaseCreateHiveFirst) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAlterDatabaseCreateHiveFirst(AlterDatabaseCreateHiveFirst));
+        ui64 txId = 100;
+
+        TestCreateExtSubDomain(runtime, ++txId,  "/MyRoot",
+            R"(Name: "USER_0")"
+        );
+
+        TestAlterExtSubDomain(runtime, ++txId,  "/MyRoot",
+            R"(
+                Name: "USER_0"
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+                ExternalSchemeShard: true
+                StoragePools {
+                    Name: "/dc-1/users/tenant-1:hdd"
+                    Kind: "hdd"
+                }
+            )"
+        );
+        env.TestWaitNotification(runtime, {txId, txId - 1});
+
+        ui64 tenantSchemeShard = 0;
+        ui64 tenantWCC = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::IsExternalSubDomain("USER_0"),
+                            NLs::ExtractTenantSchemeshard(&tenantSchemeShard),
+                            NLs::ExtractTenantWasmCompileController(&tenantWCC)});
+        UNIT_ASSERT_VALUES_EQUAL(tenantWCC, 0u);
+
+        const auto extractVersion = [](ui64* out) {
+            return [out](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                *out = record.GetPathDescription().GetDomainDescription().GetProcessingParams().GetVersion();
+            };
+        };
+
+        // Emulate a tenant whose reported subdomain version is ahead of the
+        // parent's: the state where the parent believed the tenant caught up.
+        ui64 versionlessAnnounces = 0;
+        const ui64 absentWccId = Max<ui64>(); // what a sync reports while the id is unknown
+        const ui64 skewedVersion = ui64(1) << 40;
+
+        runtime.SetEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvSchemeShard::EvSyncTenantSchemeShard) {
+                auto& record = ev->Get<TEvSchemeShard::TEvSyncTenantSchemeShard>()->Record;
+                if (record.GetTenantWasmCompileController() == absentWccId) {
+                    record.SetSubdomainVersion(skewedVersion);
+                }
+                return false;
+            }
+            if (ev->GetTypeRewrite() == TEvSchemeShard::EvUpdateTenantSchemeShard) {
+                auto& record = ev->Get<TEvSchemeShard::TEvUpdateTenantSchemeShard>()->Record;
+                const bool hasPrivateShard = record.HasTenantHive()
+                    || record.HasTenantSysViewProcessor()
+                    || record.HasTenantStatisticsAggregator()
+                    || record.HasTenantGraphShard()
+                    || record.HasTenantBackupController()
+                    || record.HasTenantWasmCompileController();
+                if (hasPrivateShard && record.GetSubdomainVersion() == 0) {
+                    ++versionlessAnnounces;
+                    return true; // drop: a parent that omits the version is broken
+                }
+            }
+            return false;
+        });
+
+        // The flag is read from AppData when the tablet starts, so turning it on
+        // only takes effect on the restart, same as on a real cluster.
+        runtime.GetAppData().FeatureFlags.SetEnableWasmCompileController(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        env.SimulateSleep(runtime, TDuration::Seconds(30));
+
+        ui64 versionGSS = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::ExtractTenantWasmCompileController(&tenantWCC),
+                            extractVersion(&versionGSS)});
+        UNIT_ASSERT(tenantWCC != 0 && tenantWCC != (ui64)-1);
+
+        UNIT_ASSERT_VALUES_EQUAL_C(versionlessAnnounces, 0,
+            "private-shard announce without SubdomainVersion (YDBBUGS-1691)");
+
+        // The announce carried the parent's current version: the tenant adopted
+        // it and kept its storage pools (the skewed announce carries no pools
+        // payload).
+        ui64 tenantWCCOnTSS = 0;
+        ui64 versionAfter = 0;
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::ExtractTenantWasmCompileController(&tenantWCCOnTSS),
+                            NLs::StoragePoolsEqual({"/dc-1/users/tenant-1:hdd"}),
+                            extractVersion(&versionAfter)});
+
+        UNIT_ASSERT_VALUES_EQUAL(tenantWCC, tenantWCCOnTSS);
+        UNIT_ASSERT_VALUES_EQUAL(versionAfter, versionGSS);
+    }
+
+    // YDBBUGS-1691, receiver side: a legacy parent announces a private shard
+    // with a version the receiver cannot trust - the old sender produced
+    // announces with the field absent, and a receiver must also tolerate an
+    // explicitly stale version below its own. A tenant at a positive local
+    // version must register the announced shard without aborting, without
+    // lowering its version and without losing its storage pools, and the state
+    // must survive a restart.
+    Y_UNIT_TEST_FLAG(PrivateShardAnnounceLegacy, AlterDatabaseCreateHiveFirst) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableAlterDatabaseCreateHiveFirst(AlterDatabaseCreateHiveFirst));
+        ui64 txId = 100;
+
+        TestCreateExtSubDomain(runtime, ++txId,  "/MyRoot",
+            R"(Name: "USER_0")"
+        );
+
+        TestAlterExtSubDomain(runtime, ++txId,  "/MyRoot",
+            R"(
+                Name: "USER_0"
+                PlanResolution: 50
+                Coordinators: 1
+                Mediators: 1
+                TimeCastBucketsPerMediator: 2
+                ExternalSchemeShard: true
+                StoragePools {
+                    Name: "/dc-1/users/tenant-1:hdd"
+                    Kind: "hdd"
+                }
+            )"
+        );
+        env.TestWaitNotification(runtime, {txId, txId - 1});
+
+        ui64 tenantSchemeShard = 0;
+        ui64 tenantWCC = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::IsExternalSubDomain("USER_0"),
+                            NLs::ExtractTenantSchemeshard(&tenantSchemeShard),
+                            NLs::ExtractTenantWasmCompileController(&tenantWCC)});
+        UNIT_ASSERT_VALUES_EQUAL(tenantWCC, 0u);
+
+        const auto extractVersion = [](ui64* out) {
+            return [out](const NKikimrScheme::TEvDescribeSchemeResult& record) {
+                *out = record.GetPathDescription().GetDomainDescription().GetProcessingParams().GetVersion();
+            };
+        };
+
+        ui64 versionBefore = 0;
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            extractVersion(&versionBefore)});
+        UNIT_ASSERT(versionBefore > 1);
+
+        // The first announce arrives with the field absent - the shape the old
+        // sender produced; the rest with a positive version below the tenant's
+        // local one. A receiver must register the shard in both cases without
+        // aborting and without lowering its version.
+        ui64 announces = 0;
+        const ui64 staleVersion = versionBefore - 1;
+
+        runtime.SetEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvSchemeShard::EvUpdateTenantSchemeShard) {
+                auto& record = ev->Get<TEvSchemeShard::TEvUpdateTenantSchemeShard>()->Record;
+                const bool hasPrivateShard = record.HasTenantHive()
+                    || record.HasTenantSysViewProcessor()
+                    || record.HasTenantStatisticsAggregator()
+                    || record.HasTenantGraphShard()
+                    || record.HasTenantBackupController()
+                    || record.HasTenantWasmCompileController();
+                if (hasPrivateShard) {
+                    if (++announces == 1) {
+                        record.ClearSubdomainVersion();
+                    } else {
+                        record.SetSubdomainVersion(staleVersion);
+                    }
+                }
+            }
+            return false;
+        });
+
+        runtime.GetAppData().FeatureFlags.SetEnableWasmCompileController(true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        env.SimulateSleep(runtime, TDuration::Seconds(30));
+
+        ui64 versionGSS = 0;
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::ExtractTenantWasmCompileController(&tenantWCC),
+                            extractVersion(&versionGSS)});
+        UNIT_ASSERT(tenantWCC != 0 && tenantWCC != (ui64)-1);
+
+        // Live tenant state before any reboot: the announces must have
+        // registered the shards without aborting, the local version must not
+        // have decreased, and the pools must survive - PersistStoragePools
+        // only upserts rows, so a post-restart check alone can hide a wiped
+        // live state.
+        ui64 tenantWCCOnTSS = 0;
+        ui64 versionLive = 0;
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::ExtractTenantWasmCompileController(&tenantWCCOnTSS),
+                            NLs::StoragePoolsEqual({"/dc-1/users/tenant-1:hdd"}),
+                            extractVersion(&versionLive)});
+
+        UNIT_ASSERT_VALUES_EQUAL(tenantWCC, tenantWCCOnTSS);
+        UNIT_ASSERT_C(versionLive >= versionBefore,
+                      "legacy announce lowered the tenant subdomain version"
+                          << ": before " << versionBefore << ", live " << versionLive);
+
+        // The tenant caught up only partially while emulated: its last mid-
+        // processing sync reported the not-yet-registered shards, so the
+        // parent's pending versioned update lands after the next sync - the
+        // restart provides one.
+        RebootTablet(runtime, tenantSchemeShard, runtime.AllocateEdgeActor());
+        env.SimulateSleep(runtime, TDuration::Seconds(30));
+
+        ui64 tenantWCCAfterRestart = 0;
+        ui64 versionAfterRestart = 0;
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"),
+                           {NLs::PathExist,
+                            NLs::ExtractTenantWasmCompileController(&tenantWCCAfterRestart),
+                            NLs::StoragePoolsEqual({"/dc-1/users/tenant-1:hdd"}),
+                            extractVersion(&versionAfterRestart)});
+
+        UNIT_ASSERT_VALUES_EQUAL(tenantWCC, tenantWCCAfterRestart);
+        UNIT_ASSERT_VALUES_EQUAL(versionAfterRestart, versionGSS);
+    }
+
     Y_UNIT_TEST_FLAG(SchemeQuotas, AlterDatabaseCreateHiveFirst) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAlterDatabaseCreateHiveFirst(AlterDatabaseCreateHiveFirst));
@@ -2387,6 +2629,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
                 .EnableAlterDatabase(true)
         );
         ui64 txId = 100;
+        NSchemeShard::TSchemeLimits defaultLimits;
+        defaultLimits.MaxTiers = 5;
+        SetSchemeshardSchemaLimits(runtime, defaultLimits);
 
         TestCreateExtSubDomain(runtime, ++txId,  "/MyRoot",
             R"(Name: "USER_0")"
@@ -2419,13 +2664,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             NLs::PathsInsideDomain(0)
         });
 
-        NSchemeShard::TSchemeLimits defaultLimits;
         NSchemeShard::TSchemeLimits directlySetLimits;
+        directlySetLimits.MaxTiers = defaultLimits.MaxTiers;
         directlySetLimits.MaxShards = 10;
         directlySetLimits.MaxShardsInPath = 10;
         directlySetLimits.MaxPaths = 10;
         directlySetLimits.MaxChildrenInDir = 10;
         NSchemeShard::TSchemeLimits alteredLimits;
+        alteredLimits.MaxTiers = defaultLimits.MaxTiers;
         alteredLimits.MaxShards = 7;
         alteredLimits.MaxShardsInPath = 3;
         alteredLimits.MaxPaths = 5;
@@ -2454,6 +2700,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             });
         }
 
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "USER_0" SchemeLimits { MaxTiers: 4 MaxPaths: 9 }
+        )", {{NKikimrScheme::StatusInvalidParameter, "MaxTiers cannot be changed"}});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/USER_0"), {
+            NLs::SchemeLimits(defaultLimits.AsProto()),
+        });
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/USER_0"), {
+            NLs::SchemeLimits(directlySetLimits.AsProto()),
+        });
+
         TWaitForFirstEvent<TEvSchemeShard::TEvUpdateTenantSchemeShard> syncWaiter(runtime, [](const TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev) {
             return ev.Get()->Get()->Record.HasSchemeLimits();
         });
@@ -2463,12 +2719,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
             Sprintf(R"(
                 Name: "USER_0"
                 SchemeLimits {
+                    MaxTiers: %lu
                     MaxShards: %lu
                     MaxShardsInPath: %lu
                     MaxPaths: %lu
                     MaxChildrenInDir: %lu
                 }
-            )", alteredLimits.MaxShards, alteredLimits.MaxShardsInPath, alteredLimits.MaxPaths, alteredLimits.MaxChildrenInDir
+            )", alteredLimits.MaxTiers, alteredLimits.MaxShards, alteredLimits.MaxShardsInPath, alteredLimits.MaxPaths, alteredLimits.MaxChildrenInDir
         ));
         env.TestWaitNotification(runtime, txId);
 

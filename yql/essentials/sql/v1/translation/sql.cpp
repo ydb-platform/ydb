@@ -207,6 +207,8 @@ bool NeedUseForAllStatements(const TRule_sql_stmt_core::AltCase& subquery) {
         case TRule_sql_stmt_core::kAltSqlStmtCore72: // drop symlink
         case TRule_sql_stmt_core::kAltSqlStmtCore73: // kill session
         case TRule_sql_stmt_core::kAltSqlStmtCore74: // checksum table
+        case TRule_sql_stmt_core::kAltSqlStmtCore75: // create module
+        case TRule_sql_stmt_core::kAltSqlStmtCore76: // drop module
             return false;
         case TRule_sql_stmt_core::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
@@ -307,7 +309,7 @@ TVector<NYql::TAstParseResult> SqlToAstStatements(
 
     google::protobuf::Message* astProto(SqlAST(parsers, queryText, queryName, collector, settings.AnsiLexer, settings.Arena));
     if (astProto) {
-        auto ast = static_cast<const TSQLv1ParserAST&>(*astProto);
+        const auto& ast = static_cast<const TSQLv1ParserAST&>(*astProto);
         const auto& query = ast.GetRule_sql_query();
         if (query.Alt_case() == NSQLv1Generated::TRule_sql_query::kAltSqlQuery1) {
             SqlASTToAstStatementsImpl(

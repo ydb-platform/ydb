@@ -76,7 +76,7 @@ public:
             actors.push_back(actorId);
         }
         for (const TActorId& actor : actors) {
-            ctx.Send(actor, new TEvents::TEvBootstrap);
+            ctx.Send(actor, NActors::NewEvent<TEvents::TEvBootstrap>());
         }
         Become(&TBasicTest::StateFunc);
     }

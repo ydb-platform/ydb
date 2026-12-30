@@ -19,9 +19,11 @@ SRCS(
     locks_ut.cpp
     scan_cleanup_ut.cpp
     optimizer_ut.cpp
+    options_ut.cpp
     peephole_ut.cpp
     sys_view_ut.cpp
     tiering_ut.cpp
+    column_defaults_ut.cpp
 )
 
 GENERATE_ENUM_SERIALIZATION(tiering_test_enums.h)
@@ -47,10 +49,12 @@ END()
 
 RECURSE_FOR_TESTS(
     indexes
+    nullable_pk
     types
     operations
     statistics
     storage
     reading
     pushdown
+    event_log
 )

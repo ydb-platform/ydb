@@ -40,8 +40,11 @@ namespace NKikimr {
             const TActorId &parentId,
             const TActorId &skeletonId,
             TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
-            THullDsSnap &&fullSnap,
+            const THullCtxPtr& hullCtx,
+            TLogoBlobsSnapshot&& logoBlobsSnap,
+            NBarriers::TMemViewSnap barriersMemViewSnap,
             ui64 confirmedLsn,
-            ui64 maxInFly);
+            ui64 maxInFly,
+            bool lostData);
 
 } // NKikimr

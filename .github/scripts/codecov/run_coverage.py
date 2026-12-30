@@ -723,6 +723,20 @@ def collect_diagnostics(directory: Path, build_root: Path, output: Path, log: Pa
     bundle.finish({**metadata, "evidence": details, "llvm_versions": versions})
 
 
+def build_error(line: str) -> str | None:
+    # Never interpolate arbitrary tool output or command lines into an Actions annotation.
+    if "No space left on device" in line:
+        return "No space left on device"
+    if "error:" in line:
+        line = ANSI.sub("", line)
+        if "ld.lld: error:" in line:
+            return "Linker error: undefined symbol" if "ld.lld: error: undefined symbol:" in line else "Linker error"
+        location = re.search(r"(?:^|/)([a-zA-Z0-9_.+-]+:[0-9]+:[0-9]+): (?:fatal )?error:", line)
+        if location:
+            return f"Compiler error at {location[1]}"
+    return None
+
+
 def run_attempt(command: list[str], log: Path, redactor: Redactor) -> tuple[int, bool, dict]:
     tail = deque()
     details = evidence("")
@@ -745,6 +759,8 @@ def run_attempt(command: list[str], log: Path, redactor: Redactor) -> tuple[int,
         for line in proc.stdout:
             merge_evidence(details, evidence(line))
             line = redactor(line)
+            if "build_error" not in details and (error := build_error(line)):
+                details["build_error"] = error
             print(line, end="", flush=True)
             data = line.encode("utf-8")
             if len(data) > LOG_LIMIT:
@@ -869,6 +885,17 @@ def main() -> int:
                 print(redactor(f"  [{label}] {failure['path']}: {failure['name']}"), flush=True)
             return 0
         if not retry:
+            if not cancelled:
+                if details.get("build_error"):
+                    problem = details["build_error"]
+                elif details["bad_profiles"]:
+                    problem = "LLVM rejected a corrupt coverage profile"
+                elif test_failure and not assertion_only:
+                    problem = "Test failures prevented a complete coverage measurement"
+                else:
+                    problem = "No complete coverage result"
+                print(f"::error title=Coverage failed ({args.suite})::{problem} (ya exit {rc}). "
+                      f"See Run suite and coverage diagnostics for attempt {number}.", flush=True)
             return rc or 1
         if corrupt_retry:
             corruption_retries += 1

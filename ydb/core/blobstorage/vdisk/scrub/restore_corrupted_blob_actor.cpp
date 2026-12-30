@@ -21,6 +21,7 @@ namespace NKikimr {
         bool AllQueriesDone = false;
         ui32 ReadsPending = 0;
         ui32 WritesPending = 0;
+        std::vector<ui32> WritesPendingPerItem;
         std::optional<THullDsSnap> Snap;
 
         enum {
@@ -33,20 +34,23 @@ namespace NKikimr {
             TEvRestoreCorruptedBlobResult::TItem *Item;
             NMatrix::TVectorType Parts;
             TLogoBlobID HugeBlobId;
+            bool IsRangeRetry = false;
 
             TReadCmd(TDiskPart location, TEvRestoreCorruptedBlobResult::TItem *item, NMatrix::TVectorType parts,
-                    TLogoBlobID hugeBlobId)
+                    TLogoBlobID hugeBlobId, bool isRangeRetry = false)
                 : Location(location)
                 , Item(item)
                 , Parts(parts)
                 , HugeBlobId(hugeBlobId)
+                , IsRangeRetry(isRangeRetry)
             {}
         };
 
-        std::vector<TReadCmd> ReadQ;
+        // PDisk cookies point to these commands, and range retries may append commands while reads are in flight.
+        std::deque<TReadCmd> ReadQ;
 
         struct TDataExtractorMerger {
-            std::vector<TReadCmd>& ReadQ;
+            std::deque<TReadCmd>& ReadQ;
             const TBlobStorageGroupType GType;
             TEvRestoreCorruptedBlobResult::TItem *Item = nullptr;
 
@@ -59,13 +63,13 @@ namespace NKikimr {
             void AddFromSegment(const TMemRecLogoBlob& memRec, const TDiskPart *outbound, const TKeyLogoBlob& key,
                     ui64 /*circaLsn*/, const void* /*sst*/) {
                 const NMatrix::TVectorType local = memRec.GetLocalParts(GType);
-                if ((local & Item->Needed).Empty()) {
-                    return; // no useful parts here
+                if (local.Empty()) {
+                    return;
                 }
                 // Metadata-only parts have no payload to read from PDisk.
                 for (ui32 i = local.FirstPosition(); i != local.GetSize(); i = local.NextPosition(i)) {
                     const TLogoBlobID partId(key.LogoBlobID(), i + 1);
-                    if (Item->Needed.Get(i) && !GType.PartSize(partId)) {
+                    if (!GType.PartSize(partId)) {
                         Item->SetPartData(partId, TRope());
                     }
                 }
@@ -73,17 +77,15 @@ namespace NKikimr {
                 memRec.GetDiskData(&extr, outbound);
                 switch (extr.BlobType) {
                     case TBlobType::DiskBlob:
-                    case TBlobType::HugeBlob:
                         ReadQ.emplace_back(extr.SwearOne(), Item, local, TLogoBlobID());
                         break;
 
+                    case TBlobType::HugeBlob:
                     case TBlobType::ManyHugeBlobs:
                         for (ui32 i = local.FirstPosition(); i != local.GetSize(); i = local.NextPosition(i), ++extr.Begin) {
-                            if (Item->Needed.Get(i)) {
-                                const TLogoBlobID partId(key.LogoBlobID(), i + 1);
-                                ReadQ.emplace_back(*extr.Begin, Item, NMatrix::TVectorType::MakeOneHot(i,
-                                    local.GetSize()), partId);
-                            }
+                            const TLogoBlobID partId(key.LogoBlobID(), i + 1);
+                            ReadQ.emplace_back(*extr.Begin, Item, NMatrix::TVectorType::MakeOneHot(i,
+                                local.GetSize()), partId);
                         }
                         break;
 
@@ -97,9 +99,7 @@ namespace NKikimr {
                     const NMatrix::TVectorType local = memRec.GetLocalParts(GType);
                     TDiskBlob blob(data, local, GType, key.LogoBlobID());
                     for (auto it = blob.begin(); it != blob.end(); ++it) {
-                        if (Item->Needed.Get(it.GetPartId() - 1)) {
-                            Item->SetPartData(TLogoBlobID(key.LogoBlobID(), it.GetPartId()), it.GetPart());
-                        }
+                        Item->SetPartData(TLogoBlobID(key.LogoBlobID(), it.GetPartId()), it.GetPart());
                     }
                 } else {
                     // process possible on-disk huge blob stored in fresh segment
@@ -129,6 +129,51 @@ namespace NKikimr {
             for (auto& item : items) {
                 Items.push_back(std::move(item));
             }
+            WritesPendingPerItem.resize(Items.size());
+        }
+
+        template<typename T>
+        void VisitPartRanges(const TReadCmd& cmd, T&& callback) {
+            const auto& item = *cmd.Item;
+            ui32 dataSize = 0;
+            for (ui8 partIdx : cmd.Parts) {
+                dataSize += Info->Type.PartSize(TLogoBlobID(item.BlobId, partIdx + 1));
+            }
+            ui32 offset = 0;
+            TDiskBlob::DeriveBlobHeaderMode(dataSize, cmd.Location.Size, &offset);
+            for (ui8 partIdx : cmd.Parts) {
+                const TLogoBlobID partId(item.BlobId, partIdx + 1);
+                const ui32 partSize = Info->Type.PartSize(partId);
+                callback(partId, partSize, offset);
+                offset += partSize;
+            }
+        }
+
+        void IssueRead(TReadCmd& cmd) {
+            YDB_LOG_DEBUG(VDISKP(LogPrefix, "sending read to PDisk"),
+                {"marker", "VDS18"},
+                {"selfId", SelfId()},
+                {"location", cmd.Location},
+                {"blobId", cmd.Item->BlobId},
+                {"parts", cmd.Parts});
+            auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+                cmd.Location.ChunkIdx, cmd.Location.Offset, cmd.Location.Size, NPriRead::HullLow, &cmd);
+            msg->BlobId = cmd.HugeBlobId;
+            Send(PDiskCtx->PDiskId, msg.release());
+            ++ReadsPending;
+        }
+
+        void RetryReadParts(TReadCmd& cmd) {
+            const auto available = cmd.Item->GetAvailableParts();
+            VisitPartRanges(cmd, [&](const TLogoBlobID& partId, ui32 partSize, ui32 offset) {
+                const ui32 partIdx = partId.PartId() - 1;
+                if (partSize && !available.Get(partIdx)) {
+                    const TDiskPart location(cmd.Location.ChunkIdx, cmd.Location.Offset + offset, partSize);
+                    ReadQ.emplace_back(location, cmd.Item, NMatrix::TVectorType::MakeOneHot(partIdx, cmd.Parts.GetSize()),
+                        TLogoBlobID(), true);
+                    IssueRead(ReadQ.back());
+                }
+            });
         }
 
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -139,8 +184,8 @@ namespace NKikimr {
             YDB_LOG_DEBUG(VDISKP(LogPrefix, "bootstrapping TRestoreCorruptedBlobActor"),
                 {"marker", "VDS09"},
                 {"selfId", SelfId()});
-            Send(SkeletonId, new TEvTakeHullSnapshot(false));
-            Become(&TThis::StateFunc, Deadline, new TEvents::TEvWakeup);
+            Send(SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
+            Become(&TThis::StateFunc, Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvTakeHullSnapshotResult::TPtr ev) {
@@ -151,19 +196,16 @@ namespace NKikimr {
             TLevelIndexSnapshot::TForwardIterator iter(Snap->HullCtx, &Snap->LogoBlobsSnap);
             TDataExtractorMerger merger{ReadQ, Info->Type};
             for (auto& item : Items) {
-                iter.Seek(item.BlobId);
-                if (iter.Valid() && iter.GetCurKey() == item.BlobId) { // item found, process through merger to extract data parts
-                    merger.Begin(&item);
-                    iter.PutToMerger(&merger);
-                } else { // item not found in local metabase -- report error for this one
+                merger.Begin(&item);
+                if (!iter.PutExactToMerger(item.BlobId, &merger)) {
                     item.Status = NKikimrProto::ERROR;
                 }
             }
 
-            // filter out the read queue -- remove items that are already available or not needed
+            // filter out commands with no new parts and known-corrupted huge parts; inline records may have healthy siblings
             auto remove = [](const TReadCmd& item) {
-                const NMatrix::TVectorType missing = item.Item->Needed - item.Item->GetAvailableParts();
-                return (missing & item.Parts).Empty() || item.Location.Includes(item.Item->CorruptedPart);
+                return item.Item->GetAvailableParts().IsSupersetOf(item.Parts)
+                    || (item.HugeBlobId && item.Location.Includes(item.Item->CorruptedPart));
             };
             ReadQ.erase(std::remove_if(ReadQ.begin(), ReadQ.end(), remove), ReadQ.end());
 
@@ -172,17 +214,7 @@ namespace NKikimr {
                 IssueQuery();
             } else { // some data to read, generate reads
                 for (auto& cmd : ReadQ) {
-                    YDB_LOG_DEBUG(VDISKP(LogPrefix, "sending read to PDisk"),
-                        {"marker", "VDS18"},
-                        {"selfId", SelfId()},
-                        {"location", cmd.Location},
-                        {"blobId", cmd.Item->BlobId},
-                        {"parts", cmd.Parts});
-                    auto msg = std::make_unique<NPDisk::TEvChunkRead>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
-                        cmd.Location.ChunkIdx, cmd.Location.Offset, cmd.Location.Size, NPriRead::HullLow, &cmd);
-                    msg->BlobId = cmd.HugeBlobId;
-                    Send(PDiskCtx->PDiskId, msg.release());
-                    ++ReadsPending;
+                    IssueRead(cmd);
                 }
             }
         }
@@ -193,20 +225,33 @@ namespace NKikimr {
 
             auto *msg = ev->Get();
             TReadCmd *cmd = static_cast<TReadCmd*>(msg->Cookie);
-            if (msg->Status == NKikimrProto::OK && msg->Data.IsReadable()) {
-                auto& item = *cmd->Item;
-                TRope rope(msg->Data.ToString());
-                TDiskBlob blob(&rope, cmd->Parts, Info->Type, item.BlobId);
-                for (auto it = blob.begin(); it != blob.end(); ++it) {
-                    if (item.Needed.Get(it.GetPartId() - 1)) {
+            auto& item = *cmd->Item;
+            if (msg->Status == NKikimrProto::OK) {
+                if (msg->Data.IsReadable()) {
+                    TRope rope(msg->Data.ToString());
+                    TDiskBlob blob(&rope, cmd->Parts, Info->Type, item.BlobId);
+                    for (auto it = blob.begin(); it != blob.end(); ++it) {
                         item.SetPartData(TLogoBlobID(item.BlobId, it.GetPartId()), it.GetPart());
                     }
+                } else if (!cmd->HugeBlobId) {
+                    VisitPartRanges(*cmd, [&](const TLogoBlobID& partId, ui32 partSize, ui32 offset) {
+                        if (partSize && msg->Data.IsReadable(offset, partSize)) {
+                            item.SetPartData(partId, TRope(msg->Data.Substr(offset, partSize)));
+                        }
+                    });
                 }
                 const NMatrix::TVectorType& avail = item.GetAvailableParts();
-                if (avail.IsSupersetOf(item.Needed)) {
+                if (item.Status == NKikimrProto::UNKNOWN && avail.IsSupersetOf(item.Needed)) {
                     item.Status = NKikimrProto::OK; // item has been fully read from local sources
+                    if (WriteRestoredParts && (cmd->IsRangeRetry || !msg->Data.IsReadable())) {
+                        IssueWrite(item, cmd->Item - Items.data());
+                    }
                 }
-            } else {
+            }
+            if (msg->Status == NKikimrProto::CORRUPTED && !cmd->HugeBlobId && !cmd->IsRangeRetry) {
+                RetryReadParts(*cmd);
+            }
+            if (msg->Status != NKikimrProto::OK || !msg->Data.IsReadable()) {
                 YDB_LOG_WARN(VDISKP(LogPrefix, "failed to read data from PDisk"),
                     {"marker", "VDS26"},
                     {"selfId", SelfId()},
@@ -232,7 +277,7 @@ namespace NKikimr {
                 const auto& item = Items[i];
                 if (item.Status == NKikimrProto::UNKNOWN) {
                     if (!ev) {
-                        ev.reset(new TEvRecoverBlob);
+                        ev.reset(NActors::NewEvent<TEvRecoverBlob>());
                         ev->Deadline = Deadline;
                     }
                     ev->Items.emplace_back(item.BlobId, TStackVec<TRope, 8>(item.Parts), item.PartsMask, item.Needed, TDiskPart(), i);
@@ -268,6 +313,8 @@ namespace NKikimr {
                 Y_VERIFY_S(myItem.Status == NKikimrProto::UNKNOWN, VCtx->VDiskLogPrefix);
                 myItem.Parts = std::move(item.Parts);
                 myItem.PartsMask = item.PartsMask;
+                myItem.Keep |= item.Keep;
+                myItem.DoNotKeep |= item.DoNotKeep;
                 if (item.Status != NKikimrProto::NODATA) { // we keep trying to fetch NODATA's till deadline
                     myItem.Status = item.Status;
                     if (myItem.Status == NKikimrProto::OK && WriteRestoredParts) {
@@ -283,7 +330,7 @@ namespace NKikimr {
             }
             for (const auto& item : Items) {
                 if (item.Status == NKikimrProto::UNKNOWN) {
-                    return Schedule(TDuration::Seconds(5), new TEvIssueQuery);
+                    return Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvIssueQuery>());
                 }
             }
             IssueQuery();
@@ -301,6 +348,7 @@ namespace NKikimr {
                 ev->RewriteBlob = true;
                 Send(SkeletonId, ev.release());
                 ++WritesPending;
+                ++WritesPendingPerItem[index];
             }
         }
 
@@ -312,6 +360,8 @@ namespace NKikimr {
             Y_VERIFY_S(WritesPending, VCtx->VDiskLogPrefix);
             --WritesPending;
             const auto& record = ev->Get()->Record;
+            Y_VERIFY_S(WritesPendingPerItem[record.GetCookie()], VCtx->VDiskLogPrefix);
+            --WritesPendingPerItem[record.GetCookie()];
             auto& item = Items[record.GetCookie()];
             switch (record.GetStatus()) {
                 case NKikimrProto::RACE:
@@ -354,11 +404,11 @@ namespace NKikimr {
                     }
                 }
                 if (!nonrestoredItems.empty()) {
-                    Send(SkeletonId, new TEvNonrestoredCorruptedBlobNotify(std::move(nonrestoredItems)));
+                    Send(SkeletonId, NActors::NewEvent<TEvNonrestoredCorruptedBlobNotify>(std::move(nonrestoredItems)));
                 }
             }
 
-            Send(Sender, new TEvRestoreCorruptedBlobResult(std::move(Items)), 0, Cookie);
+            Send(Sender, NActors::NewEvent<TEvRestoreCorruptedBlobResult>(std::move(Items)), 0, Cookie);
             TActorBootstrapped::PassAway();
         }
 
@@ -368,8 +418,12 @@ namespace NKikimr {
         }
 
         void ReduceStatus(NKikimrProto::EReplyStatus status) {
-            for (auto& item : Items) {
-                item.Status = item.Status != NKikimrProto::UNKNOWN ? item.Status : status;
+            for (size_t i = 0; i < Items.size(); ++i) {
+                auto& item = Items[i];
+                // an item is not restored until all its parts are written, and an overloaded VDisk may postpone the writes
+                if (item.Status == NKikimrProto::UNKNOWN || (item.Status == NKikimrProto::OK && WritesPendingPerItem[i])) {
+                    item.Status = status;
+                }
             }
         }
 

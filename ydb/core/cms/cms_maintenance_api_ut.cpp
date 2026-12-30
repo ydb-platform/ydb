@@ -8,6 +8,8 @@
 #include <util/generic/algorithm.h>
 #include <util/random/fast.h>
 
+#include <set>
+
 namespace NKikimr::NCmsTest {
 
 using namespace Ydb::Maintenance;
@@ -427,6 +429,30 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         }
     }
 
+    Y_UNIT_TEST(MissingUserSidRejectsTaskBeforeHiveActions) {
+        TCmsTestEnv env(8);
+        auto observer = env.AddObserver([](auto&& ev) {
+            UNIT_ASSERT_C(ev->Type != TEvHive::EvDrainNode, "Unexpected drain without a user SID");
+            UNIT_ASSERT_C(ev->Type != TEvHive::EvSetDown, "Unexpected cordon without a user SID");
+        });
+
+        const auto nodeId = env.GetNodeId(1);
+        for (const auto& action : {MakeDrainAction(nodeId), MakeCordonAction(nodeId)}) {
+            auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
+            auto* req = ev->Record.MutableRequest();
+            req->mutable_task_options()->set_task_uid("no-user");
+            req->mutable_task_options()->set_availability_mode(AVAILABILITY_MODE_STRONG);
+            *req->add_action_groups() = MakeActionGroup(action);
+
+            env.SendToCms(ev.release());
+            auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetIssues(0).message(), "Missing user in request");
+            env.CheckMaintenanceTaskGet("no-user", Ydb::StatusIds::BAD_REQUEST);
+        }
+    }
+
     Y_UNIT_TEST(TestDrainAction) {
         TCmsTestEnv env(8);
 
@@ -472,7 +498,7 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
                     if (Alive) {
                         Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
                     } else {
-                        Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvTabletPipe::TEvClientDestroyed(0, {}, {}), 0, ev->Cookie), 0);
+                        Runtime.Send(IEventHandle::New(ev->Sender, Runtime.GetSender(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(0, NActors::TActorId{}, NActors::TActorId{}), 0, ev->Cookie), 0);
                     }
                 }
             }
@@ -496,6 +522,67 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         env.CheckMaintenanceTaskDrop("task-1", Ydb::StatusIds::UNAVAILABLE);
         hive.Alive = true;
         env.CheckMaintenanceTaskDrop("task-1", Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(TestCordonActionFailed) {
+        TCmsTestEnv env(8);
+
+        auto observer = env.AddObserver([&](auto&& ev) {
+            if (ev->Type == TEvHive::EvSetDown) {
+                auto reply = std::make_unique<TEvHive::TEvSetDownReply>();
+                reply->Record.SetStatus(NKikimrProto::ERROR);
+                env.Send(new IEventHandle(ev->Sender, env.GetSender(), reply.release(), 0, ev->Cookie), 0);
+            }
+        });
+
+        env.CheckMaintenanceTaskCreate("task-1", Ydb::StatusIds::GENERIC_ERROR,
+            MakeActionGroup(
+                MakeCordonAction(env.GetNodeId(1))
+            )
+        );
+
+        // A failed cordon must not create the task in CMS
+        env.SimulateSleep(TDuration::Seconds(1));
+        env.CheckMaintenanceTaskGet("task-1", Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(DropUndoesHiveActionsOfPendingActions) {
+        TCmsTestEnv env(8);
+
+        std::set<ui32> drainedNodes;
+        std::set<ui32> upNodes;
+        auto observer = env.AddObserver([&](auto&& ev) {
+            if (ev->Type == TEvHive::EvDrainNode) {
+                drainedNodes.insert(ev->template Get<TEvHive::TEvDrainNode>()->Record.GetNodeID());
+                env.Send(new IEventHandle(ev->Sender, env.GetSender(), new TEvHive::TEvDrainNodeAck(), 0, ev->Cookie), 0);
+            }
+            if (ev->Type == TEvHive::EvSetDown) {
+                const auto& record = ev->template Get<TEvHive::TEvSetDown>()->Record;
+                UNIT_ASSERT(!record.GetDown());
+                upNodes.insert(record.GetNodeId());
+                env.Send(new IEventHandle(ev->Sender, env.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
+            }
+        });
+
+        auto createResult = env.CheckMaintenanceTaskCreate("task-1", Ydb::StatusIds::SUCCESS,
+            Ydb::Maintenance::AVAILABILITY_MODE_FORCE,
+            /* maxInflightActions = */ 1u,
+            MakeActionGroup(MakeDrainAction(env.GetNodeId(1))),
+            MakeActionGroup(MakeDrainAction(env.GetNodeId(2)))
+        );
+
+        // max_inflight_actions does not limit Hive: both nodes are drained, but only one action is granted
+        UNIT_ASSERT(drainedNodes == (std::set<ui32>{env.GetNodeId(1), env.GetNodeId(2)}));
+        std::multiset<Ydb::Maintenance::ActionState::ActionStatus> statuses;
+        for (const auto& group : createResult.action_group_states()) {
+            statuses.insert(group.action_states(0).status());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(statuses.count(ActionState::ACTION_STATUS_PERFORMED), 1);
+        UNIT_ASSERT_VALUES_EQUAL(statuses.count(ActionState::ACTION_STATUS_PENDING), 1);
+
+        env.CheckMaintenanceTaskDrop("task-1", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(upNodes.size(), 2);
+        UNIT_ASSERT(upNodes == drainedNodes);
     }
 
     Y_UNIT_TEST(MaxInflightActionsBlocksRefresh) {

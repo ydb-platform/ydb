@@ -47,6 +47,7 @@ public:
                     SideEffects.Send(Self->SelfId(), new TEvHive::TEvInitiateDeleteStorage(tablet->Id));
                 } else {
                     tablet->ConfirmedStorageVersion = tablet->TabletStorageInfo->Version;
+                    tablet->UnconfirmedForcedGroupTargets.clear();
                     if (tablet->ChannelProfileNewGroup.any()) {
                         tablet->State = ETabletState::GroupAssignment;
                     } else {
@@ -64,6 +65,10 @@ public:
                     } else if (tablet->IsBootingSuppressed()) {
                         // Use best effort to kill currently running tablet
                         SideEffects.Register(CreateTabletKiller(TabletId, /* nodeId */ 0, tablet->KnownGeneration));
+                        // Externally booted tablets might not be sending restart notifications, so the best way to do it is here
+                        // just like we do in TTxReassignGroups for Async requests.
+                        // BlockStorage result at least tells us that the older tablet can't write anymore and should be restarted shortly (unless it's stopped).
+                        tablet->NotifyOnRestart("external restart", SideEffects);
                     } else {
                         Self->Execute(Self->CreateForceRestartTablet(tablet->GetFullTabletId()));
                     }
@@ -131,6 +136,10 @@ public:
                 }
                 for (ui32 channel : affectedChannels) {
                     tablet->ChannelProfileNewGroup.set(channel);
+                    if (auto target = tablet->UnconfirmedForcedGroupTargets.extract(channel)) {
+                        // A newer pending request for this channel takes precedence on replay.
+                        tablet->ForcedGroupTargets.insert(std::move(target));
+                    }
                     db.Table<Schema::TabletChannel>().Key(tablet->Id, channel).Update(
                         NIceDb::TUpdate<Schema::TabletChannel::NeedNewGroup>(true));
                     tablet->AcquireAllocationUnit(channel);

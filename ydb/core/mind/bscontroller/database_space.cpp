@@ -127,7 +127,8 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::SendDatabaseSpaceState(TNodeId nodeId, TDatabaseSpaceTracker::TScope scope) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>(scope, DatabaseSpace.IsExhausted(scope));
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>(scope, DatabaseSpace.IsExhausted(scope),
+            DatabaseSpace.GetSeparateErrors());
         YDB_LOG_DEBUG("SendDatabaseSpaceState",
             {"marker", "BSCDS02"},
             {"nodeId", nodeId},
@@ -155,7 +156,7 @@ namespace NKikimr::NBsController {
                     Color = Color ? Max(*Color, *color) : *color;
                 }
                 for (const TBlobStorageController::TVSlotInfo *slot : group.VDisksInGroup) {
-                    if (!StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
+                    if (group.CountsTowardsGroupSpace(*slot) && !StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
                         Complete = false;
                         break;
                     }
@@ -195,6 +196,15 @@ namespace NKikimr::NBsController {
                 }
                 const TGroupId partId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
                 const TGroupInfo *part = partId == group.ID ? &group : finder(partId);
+                if (part && part->IsBackupPileMember()) {
+                    if (part->GroupMetrics && part->GroupMetrics->GetGroupParameters().HasSpaceColor()) {
+                        const auto color = part->GroupMetrics->GetGroupParameters().GetSpaceColor();
+                        res.Color = res.Color ? Max(*res.Color, color) : color;
+                    } else {
+                        res.Complete = false;
+                    }
+                    return;
+                }
                 if (!part || part->VDisksInGroup.empty()) {
                     res.Complete = false;
                     return;
@@ -212,7 +222,7 @@ namespace NKikimr::NBsController {
 
     void TBlobStorageController::UpdateDatabaseSpacePool(const TBoxStoragePoolId& poolId, const TStoragePoolInfo& pool) {
         std::optional<TDatabaseSpaceTracker::TScope> scope;
-        if (pool.SchemeshardId && pool.PathItemId) {
+        if (!pool.BackupPileName && pool.SchemeshardId && pool.PathItemId) {
             scope.emplace(*pool.SchemeshardId, *pool.PathItemId);
         }
         DatabaseSpace.SetPool(poolId, scope);
@@ -229,6 +239,18 @@ namespace NKikimr::NBsController {
         for (const auto& [poolId, pool] : Pools) {
             Recalculate(poolId);
             ChangedPools.insert(poolId);
+        }
+    }
+
+    void TDatabaseSpaceTracker::SetSeparateErrors(bool enabled) {
+        if (SeparateErrors == enabled) {
+            return;
+        }
+        SeparateErrors = enabled;
+        for (const auto& [scope, nodes] : Subscribers) {
+            if (IsExhausted(scope)) {
+                ChangedScopes.insert(scope);
+            }
         }
     }
 

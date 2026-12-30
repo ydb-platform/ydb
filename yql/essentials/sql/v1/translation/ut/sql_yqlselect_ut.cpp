@@ -9,6 +9,8 @@ using namespace NSQLTranslationV1;
 
 namespace {
 
+constexpr char YqlSelectCall[] = "(YqlSelect ";
+
 struct TWithoutSyntaxCase {
     TStringBuf Query;
     bool AnsiLexer = false;
@@ -21,22 +23,65 @@ constexpr std::array WithoutSyntaxCases = {
     TWithoutSyntaxCase{.Query = "FROM plato.Input SELECT * WITHOUT a;"},
 };
 
+struct TJoinUsingErrorCase {
+    TStringBuf Query;
+    TStringBuf Error;
+};
+
+constexpr std::array JoinUsingErrorCases = {
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (0)) AS l(key) CROSS JOIN (VALUES (0)) AS r(key) USING (key);",
+        .Error = "Cross join should not have ON or USING expression"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) USING (key);",
+        .Error = "<main>:1:46: Error: At least one correlation name is required in join"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        .Error = "<main>:1:24: Error: JOIN: missing correlation name for source"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) AS lhs(key) JOIN (VALUES (1)) USING (key);",
+        .Error = "<main>:1:54: Error: JOIN: missing correlation name for source"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) AS `l.h.s`(key) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        .Error = "<main>:1:31: Error: Invalid label: l.h.s, unable to use name with dot symbol"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) AS src(key) JOIN (VALUES (1)) AS src(key) USING (key);",
+        .Error = "<main>:1:61: Error: Self joins are not supporting ON syntax"},
+    TJoinUsingErrorCase{
+        .Query = "WITH x AS (SELECT 1 AS k) SELECT k FROM x JOIN x USING (k);",
+        .Error = "<main>:1:48: Error: Self joins are not supporting ON syntax"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (1)) AS x(key) JOIN (VALUES (1)) AS y(key) ON x.key = y.key "
+                 "JOIN (VALUES (1)) AS z(key) USING (key);",
+        .Error = "<main>:1:111: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+    TJoinUsingErrorCase{
+        .Query = "SELECT * FROM (VALUES (0)) AS l(key) JOIN (VALUES (0)) AS r(key) USING (key) "
+                 "JOIN (VALUES (0)) AS e(key) USING (key);",
+        .Error = "<main>:1:66: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+};
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(YqlSelect) {
 
 Y_UNIT_TEST(LangVer) {
     NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::MakeLangVersion(2025, 5);
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
+    const TString query = R"sql(
         PRAGMA YqlSelect = 'force';
         SELECT 1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(
-        Err2Str(res),
-        "YqlSelect is not available before language version 2026.03");
+    )sql";
+    NYql::EnumerateLangVersions([&](NYql::TLangVersion version) {
+        settings.LangVer = version;
+        const auto res = SqlToYqlWithSettings(query, settings);
+        if (version == NYql::GetMaxLangVersion()) {
+            UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        } else {
+            UNIT_ASSERT_C(!res.IsOk(), version);
+            UNIT_ASSERT_STRING_CONTAINS(
+                Err2Str(res),
+                "YqlSelect is not available before language version 2027.01");
+        }
+    });
 }
 
 Y_UNIT_TEST(AutoTopLevel) {
@@ -103,9 +148,9 @@ Y_UNIT_TEST(AutoFallbackPreservesMode) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {{TString("YqlSelect"), 0}};
+    TWordCountHive stat = {{TString(YqlSelectCall), 0}};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(AutoFallbackForDistinctWindowAggregation) {
@@ -142,9 +187,9 @@ Y_UNIT_TEST(AutoFallbackPreservesHints) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Aggregate", "compact"};
+    TWordCountHive stat = {YqlSelectCall, "Aggregate", "compact"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
     UNIT_ASSERT_VALUES_EQUAL(stat["Aggregate"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["compact"], 1);
 }
@@ -164,9 +209,9 @@ Y_UNIT_TEST(WindowUnsupportedExpressions) {
         const auto res = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-        TWordCountHive stat = {"YqlSelect", "CalcOverWindow", "CalcOverSessionWindow"};
+        TWordCountHive stat = {YqlSelectCall, "CalcOverWindow", "CalcOverSessionWindow"};
         VerifyProgram(res, stat);
-        UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+        UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
         UNIT_ASSERT_GT(stat["CalcOverWindow"] + stat["CalcOverSessionWindow"], 0);
 
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
@@ -187,9 +232,10 @@ Y_UNIT_TEST(Minimal) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {{TString("YqlSelect"), 0}};
+    TWordCountHive stat = {YqlSelectCall, "(YqlSelectWriteOptions "};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat["(YqlSelectWriteOptions "], 1);
 }
 
 Y_UNIT_TEST(Expr) {
@@ -203,12 +249,12 @@ Y_UNIT_TEST(Expr) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("+MayWarn"), 0},
         {TString("*MayWarn"), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["+MayWarn"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["*MayWarn"], 1);
 }
@@ -223,9 +269,9 @@ Y_UNIT_TEST(ResultColumnLabel) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {{TString("YqlSelect"), 0}};
+    TWordCountHive stat = {{TString(YqlSelectCall), 0}};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(Asterisk) {
@@ -239,11 +285,11 @@ Y_UNIT_TEST(Asterisk) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("YqlStar"), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlStar"], 1);
 }
 
@@ -323,11 +369,11 @@ Y_UNIT_TEST(FromAnonValues) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("YqlValuesList"), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlValuesList"], 1);
 }
 
@@ -342,12 +388,12 @@ Y_UNIT_TEST(FromValues) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("YqlValuesList"), 0},
         {TString("YqlColumnRef"), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlValuesList"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 1);
 }
@@ -363,11 +409,11 @@ Y_UNIT_TEST(FromTableWithImmediateCluster) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("Read!"), 0},
     };
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('((Right! yql_read0) '"Input" '()))");
 }
@@ -395,9 +441,9 @@ Y_UNIT_TEST(FromPrimaryTableView) {
     )sql", settings);
     UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
 
-    TWordCountHive counts = {"YqlSelect", "Read!"};
+    TWordCountHive counts = {YqlSelectCall, "Read!"};
     TString program = VerifyProgram(result, counts);
-    UNIT_ASSERT_VALUES_EQUAL(counts["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(counts[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(counts["Read!"], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"((Key '('table (String '"Input")) '('primary_view)))");
 }
@@ -569,11 +615,11 @@ Y_UNIT_TEST(FromQuotedTableWithImmediateCluster) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("Read!"), 0},
     };
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('((Right! yql_read0) '"/Root/Yql/Select" '()))");
 }
@@ -590,10 +636,10 @@ Y_UNIT_TEST(FromQuotedTableWithImmediateClusterWithTablePrefixPath) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!"};
+    TWordCountHive stat = {YqlSelectCall, "Read!"};
 
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"((Key '('table (String '"/Root/Yql/Select"))) (Void) '()))");
 }
@@ -611,9 +657,9 @@ Y_UNIT_TEST(FromNamedNodeWithQuotedTableWithImmediateClusterWithTablePrefixPath)
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!"};
+    TWordCountHive stat = {YqlSelectCall, "Read!"};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"((Key '('table (String '"/Root/Yql/Select"))) (Void) '()))");
 }
@@ -633,9 +679,9 @@ Y_UNIT_TEST(FromTmpTableWithImmediateClusterWithTablePrefixPath) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "TempTable"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "TempTable"};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + (1 + 1));
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + (1 + 1));
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["TempTable"], 2);
     UNIT_ASSERT_STRING_CONTAINS(program, R"(TempTable '"tmp")");
@@ -653,9 +699,9 @@ Y_UNIT_TEST(FromTmpTableWithImmediateCluster) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "TempTable"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "TempTable"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + (1 + 1));
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + (1 + 1));
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["TempTable"], 2);
 }
@@ -671,11 +717,11 @@ Y_UNIT_TEST(Where) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
         {TString("YqlWhere"), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlWhere"], 1);
 }
 
@@ -690,10 +736,10 @@ Y_UNIT_TEST(FromSubquery) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
 }
 
 Y_UNIT_TEST(FlattenColumns) {
@@ -705,9 +751,9 @@ Y_UNIT_TEST(FlattenColumns) {
     const auto result = SqlToYqlWithSettings(query, settings);
     UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
 
-    TWordCountHive stat = {"YqlSelect", "YqlFlattenColumns", "FlattenStructs", "OrderedFlatMap"};
+    TWordCountHive stat = {YqlSelectCall, "YqlFlattenColumns", "FlattenStructs", "OrderedFlatMap"};
     VerifyProgram(result, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlFlattenColumns"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["FlattenStructs"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["OrderedFlatMap"], 0);
@@ -727,9 +773,9 @@ Y_UNIT_TEST(FlattenByModes) {
         const auto result = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(result.IsOk(), query << Endl << Err2Str(result));
 
-        TWordCountHive stat = {"YqlSelect", "YqlFlattenBy", "FlattenByColumns", "flatten_by", "OrderedFlatMap"};
+        TWordCountHive stat = {YqlSelectCall, "YqlFlattenBy", "FlattenByColumns", "flatten_by", "OrderedFlatMap"};
         VerifyProgram(result, stat);
-        UNIT_ASSERT_VALUES_EQUAL_C(stat["YqlSelect"], 1, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(stat[YqlSelectCall], 1, query);
         UNIT_ASSERT_VALUES_EQUAL_C(stat["YqlFlattenBy"], 1, query);
         UNIT_ASSERT_VALUES_EQUAL_C(stat["FlattenByColumns"], 1, query);
         UNIT_ASSERT_VALUES_EQUAL_C(stat["flatten_by"], 1, query);
@@ -747,6 +793,106 @@ Y_UNIT_TEST(Join2) {
         SELECT id FROM xx JOIN yy ON xx.id = yy.id;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+}
+
+Y_UNIT_TEST(JoinUsing) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+
+    const auto result = SqlToYqlWithSettings(R"sql(
+        USE plato;
+        $column = 'subkey';
+        SELECT lhs.key, rhs.subkey FROM lhs JOIN rhs USING (key, $column);
+    )sql", settings);
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    TWordCountHive statistics = {"YqlSelect", "using", "YqlWhere", "YqlColumnRef", "EvaluateAtom"};
+    VerifyProgram(result, statistics);
+    UNIT_ASSERT_GT(statistics["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["using"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["YqlWhere"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["YqlColumnRef"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(statistics["EvaluateAtom"], 1);
+}
+
+Y_UNIT_TEST(JoinUsingInvalidSources) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+
+    for (const auto& testCase : JoinUsingErrorCases) {
+        const auto result = SqlToYqlWithSettings(TString(testCase.Query), settings);
+        UNIT_ASSERT_C(!result.IsOk(), testCase.Query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), testCase.Error);
+    }
+}
+
+Y_UNIT_TEST(JoinUsingUnsupportedKinds) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+    for (const TStringBuf kind : {"LEFT SEMI", "RIGHT SEMI", "LEFT ONLY", "RIGHT ONLY", "EXCLUSION"}) {
+        const TString query = TStringBuilder() << "SELECT COUNT(*) FROM plato.lhs AS l " << kind
+                                               << " JOIN plato.rhs AS r USING (key);";
+        const auto result = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!result.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), "YqlSelect unsupported");
+    }
+}
+
+Y_UNIT_TEST(JoinUsingHintFallback) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    const std::array cases = {
+        std::pair{"merge", "forceSortedMerge"},
+        std::pair{"streamlookup", "forceStreamLookup"},
+        std::pair{"map", "MapJoin"},
+        std::pair{"grace", "GraceJoin"},
+        std::pair{"star", "force_star"},
+        std::pair{"compact", "compact"},
+    };
+    for (const auto& [hint, option] : cases) {
+        const TString query = TStringBuilder() << "SELECT l.key FROM plato.lhs AS l JOIN /*+ " << hint
+                                               << "() */ plato.rhs AS r USING (key);";
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+        const auto forced = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!forced.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), "JOIN USING with join hints");
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Auto;
+        const auto automatic = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(automatic.IsOk(), query << Endl << Err2Str(automatic));
+        TWordCountHive statistics = {"YqlSelect", "EquiJoin", option};
+        VerifyProgram(automatic, statistics);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["YqlSelect"], 0, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["EquiJoin"], 1, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics[option], 1, query);
+    }
+}
+
+Y_UNIT_TEST(JoinUsingProjectionFallback) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
+    const std::array cases = {
+        std::pair{"*", "JOIN USING with star projections"},
+        std::pair{"l.*, r.*", "JOIN USING with star projections"},
+        std::pair{"* WITHOUT l.value", "JOIN USING with WITHOUT"},
+    };
+    for (const auto& [projection, error] : cases) {
+        const TString query = TStringBuilder() << "SELECT " << projection
+                                               << " FROM plato.lhs AS l JOIN plato.rhs AS r USING (key);";
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+        const auto forced = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(!forced.IsOk(), query);
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(forced), error);
+        settings.YqlSelect = NSQLTranslation::EYqlSelect::Auto;
+        const auto automatic = SqlToYqlWithSettings(query, settings);
+        UNIT_ASSERT_C(automatic.IsOk(), query << Endl << Err2Str(automatic));
+        TWordCountHive statistics = {"YqlSelect", "EquiJoin"};
+        VerifyProgram(automatic, statistics);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["YqlSelect"], 0, query);
+        UNIT_ASSERT_VALUES_EQUAL_C(statistics["EquiJoin"], 1, query);
+    }
 }
 
 Y_UNIT_TEST(QualifiedAsteriskJoin) {
@@ -833,10 +979,16 @@ Y_UNIT_TEST(ImplicitCrossJoin2) {
         SELECT id FROM plato.xx, plato.yy;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'inner", "'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'inner"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 0);
 }
 
 Y_UNIT_TEST(ImplicitCrossJoin3) {
     NSQLTranslation::TTranslationSettings settings;
+    settings.Flags.insert("YqlSelectEmitCrossJoin");
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
 
     NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
@@ -845,6 +997,10 @@ Y_UNIT_TEST(ImplicitCrossJoin3) {
         SELECT id FROM plato.xx, plato.yy, plato.zz;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 2);
 }
 
 Y_UNIT_TEST(ImplicitCrossJoinAndExplicitJoin) {
@@ -901,6 +1057,8 @@ Y_UNIT_TEST(ImplicitCrossJoinColumnNameRename) {
 
 Y_UNIT_TEST(ExplicitCrossJoin) {
     NSQLTranslation::TTranslationSettings settings;
+    settings.StrictConfigValidation = true;
+    settings.Flags.insert("YqlSelectEmitCrossJoin");
     settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
 
     NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
@@ -908,6 +1066,10 @@ Y_UNIT_TEST(ExplicitCrossJoin) {
         SELECT id FROM plato.xx CROSS JOIN plato.yy;
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+
+    TWordCountHive stat = {"'cross"};
+    VerifyProgram(res, stat);
+    UNIT_ASSERT_VALUES_EQUAL(stat["'cross"], 1);
 }
 
 Y_UNIT_TEST(LeftRightOuterJoin) {
@@ -1001,10 +1163,10 @@ Y_UNIT_TEST(ExistsSubqueryWhere) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        {TString("YqlSelect"), 0},
+        {TString(YqlSelectCall), 0},
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 4);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 4);
 }
 
 Y_UNIT_TEST(GroupByCountImplicit) {
@@ -1017,9 +1179,9 @@ Y_UNIT_TEST(GroupByCountImplicit) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
 }
@@ -1034,9 +1196,9 @@ Y_UNIT_TEST(GroupByCount) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 2 + 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
@@ -1052,9 +1214,9 @@ Y_UNIT_TEST(GroupByCountAll) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 1 + 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
@@ -1071,9 +1233,9 @@ Y_UNIT_TEST(GroupByMinOrMax) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2 * 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2 * 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 2 * 3);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 2 * 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 2 * (1 + 1));
@@ -1089,9 +1251,9 @@ Y_UNIT_TEST(GroupBySum) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 3);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
@@ -1107,9 +1269,9 @@ Y_UNIT_TEST(GroupByAvg) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef", "YqlGroup", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef", "YqlGroup", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlColumnRef"], 3);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
@@ -1126,9 +1288,9 @@ Y_UNIT_TEST(GroupByExplicitWithHaving) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlGroup", "YqlWhere", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlGroup", "YqlWhere", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlWhere"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 2 * (1 + 1));
@@ -1144,9 +1306,9 @@ Y_UNIT_TEST(GroupByImplicitWithHaving) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlGroup", "YqlWhere", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlGroup", "YqlWhere", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 0);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlWhere"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 2 * (1 + 1));
@@ -1162,9 +1324,9 @@ Y_UNIT_TEST(GroupByDistinctArgument) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlGroup", "YqlWhere", "YqlAgg"};
+    TWordCountHive stat = {YqlSelectCall, "YqlGroup", "YqlWhere", "YqlAgg"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlGroup"], 0);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 1 + 1);
 }
@@ -1179,9 +1341,9 @@ Y_UNIT_TEST(AutoGroupByCompactHint) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Aggregate", "group_by_compact"};
+    TWordCountHive stat = {YqlSelectCall, "Aggregate", "group_by_compact"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Aggregate"], 0);
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 1);
 }
@@ -1196,9 +1358,9 @@ Y_UNIT_TEST(GroupByCompact) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "group_by_compact"};
+    TWordCountHive stat = {YqlSelectCall, "group_by_compact"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 1);
 }
 
@@ -1213,9 +1375,9 @@ Y_UNIT_TEST(GroupByCompactPragma) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "group_by_compact"};
+    TWordCountHive stat = {YqlSelectCall, "group_by_compact"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 1);
 }
 
@@ -1230,23 +1392,10 @@ Y_UNIT_TEST(GroupByDisableCompactPragma) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "group_by_compact"};
+    TWordCountHive stat = {YqlSelectCall, "group_by_compact"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["group_by_compact"], 0);
-}
-
-Y_UNIT_TEST(GroupByExprAliasUnsupported) {
-    NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::NFeature::YqlSelect.MinLangVer;
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
-        PRAGMA YqlSelect = 'force';
-        SELECT a1 FROM plato.x GROUP BY a + 1 AS a1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "YqlSelect unsupported: GROUP BY aliases");
 }
 
 Y_UNIT_TEST(GroupByExprUnnamed) {
@@ -1270,6 +1419,7 @@ Y_UNIT_TEST(GroupByExprAllowUnnamed) {
         PRAGMA YqlSelect = 'force';
         PRAGMA YqlSelectAllowUnnamedGroupByExpr;
         SELECT a + 1 FROM plato.x GROUP BY a + 1;
+        SELECT c FROM plato.x GROUP BY (a AS c, b + 1);
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 }
@@ -1590,9 +1740,9 @@ Y_UNIT_TEST(NamedNodeSubqueryScalar) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSubLink"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSubLink"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3 + 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3 + 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSubLink"], 2);
 }
 
@@ -1608,9 +1758,9 @@ Y_UNIT_TEST(NamedNodeSubqueryIn) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSubLink"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSubLink"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3 + 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3 + 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSubLink"], 2);
 }
 
@@ -1642,9 +1792,9 @@ Y_UNIT_TEST(NamedNodeSubquerySource) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSubLink"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSubLink"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3 + 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3 + 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSubLink"], 0);
 }
 
@@ -1678,9 +1828,9 @@ Y_UNIT_TEST(LegacySourceBindTriggersFallbackInAutoMode) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 TString VerifyYqlColumnRefs(
@@ -1694,9 +1844,9 @@ TString VerifyYqlColumnRefs(
     NYql::TAstParseResult res = SqlToYqlWithSettings(query, settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlColumnRef ", "YqlColumnRefOrType"};
+    TWordCountHive stat = {YqlSelectCall, "YqlColumnRef ", "YqlColumnRefOrType"};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_GT_C(stat["YqlSelect"], 0, program);
+    UNIT_ASSERT_GT_C(stat[YqlSelectCall], 0, program);
     UNIT_ASSERT_VALUES_EQUAL_C(stat["YqlColumnRef "], expectedColumnRefs, program);
     UNIT_ASSERT_VALUES_EQUAL_C(stat["YqlColumnRefOrType"], expectedColumnRefOrTypeRefs, program);
     return program;
@@ -1759,9 +1909,9 @@ Y_UNIT_TEST(SubqueryParameterCallFallbackWithDefaultCluster) {
       )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(EmptySubqueryCallFallbackWithDefaultCluster) {
@@ -1780,9 +1930,9 @@ Y_UNIT_TEST(EmptySubqueryCallFallbackWithDefaultCluster) {
       )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(EmptyCallOverSubqueryWithOptionalArgumentsTriggersFallback) {
@@ -1801,9 +1951,9 @@ Y_UNIT_TEST(EmptyCallOverSubqueryWithOptionalArgumentsTriggersFallback) {
       )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(NamedNodeSubqueryReuse) {
@@ -1819,9 +1969,9 @@ Y_UNIT_TEST(NamedNodeSubqueryReuse) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3 + 1);
 }
 
 Y_UNIT_TEST(SelectOpUnion) {
@@ -1836,9 +1986,9 @@ Y_UNIT_TEST(SelectOpUnion) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
 }
 
 Y_UNIT_TEST(SelectOpExcept) {
@@ -1853,9 +2003,9 @@ Y_UNIT_TEST(SelectOpExcept) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
 }
 
 Y_UNIT_TEST(SelectOpIntersect) {
@@ -1870,9 +2020,9 @@ Y_UNIT_TEST(SelectOpIntersect) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
 }
 
 Y_UNIT_TEST(SelectOpUnionSubquery) {
@@ -1885,9 +2035,9 @@ Y_UNIT_TEST(SelectOpUnionSubquery) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSetItem"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSetItem"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSetItem"], 3);
 }
 
@@ -1925,9 +2075,9 @@ Y_UNIT_TEST(TopLevelHintIsNotAvailable) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(TopLevelHintBadArgumentWarning) {
@@ -1951,9 +2101,9 @@ Y_UNIT_TEST(TopLevelHintShadow) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Hint yqlselect will not be used");
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(TopLevelHintStatements) {
@@ -1967,9 +2117,9 @@ Y_UNIT_TEST(TopLevelHintStatements) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0 + 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0 + 1 + 1);
 }
 
 Y_UNIT_TEST(TopLevelHintBeatsPragmaDisable) {
@@ -1984,9 +2134,9 @@ Y_UNIT_TEST(TopLevelHintBeatsPragmaDisable) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0 + 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0 + 1 + 1);
 }
 
 Y_UNIT_TEST(TopLevelHintBeatsPragmaAuto) {
@@ -2001,9 +2151,9 @@ Y_UNIT_TEST(TopLevelHintBeatsPragmaAuto) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0 + 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0 + 1 + 1);
 
     res = SqlToYqlWithSettings(R"sql(
         PRAGMA YqlSelect = 'auto';
@@ -2024,9 +2174,9 @@ Y_UNIT_TEST(TopLevelHintStrangeOnUnionFirstDefining) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSetItem"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSetItem"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSetItem"], 2);
 }
 
@@ -2043,9 +2193,9 @@ Y_UNIT_TEST(TopLevelHintStrangeOnUnionSecondIgnored) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Hint yqlselect will not be used");
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(TopLevelHintStrangeOnUnionFirstInParensDefining) {
@@ -2059,9 +2209,9 @@ Y_UNIT_TEST(TopLevelHintStrangeOnUnionFirstInParensDefining) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlSetItem"};
+    TWordCountHive stat = {YqlSelectCall, "YqlSetItem"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlSetItem"], 2);
 }
 
@@ -2078,9 +2228,9 @@ Y_UNIT_TEST(TopLevelHintStrangeOnUnionSecondInParensIgnored) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
     UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Hint yqlselect will not be used");
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(QuotedAtoms) {
@@ -2096,9 +2246,9 @@ Y_UNIT_TEST(QuotedAtoms) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('"a b")");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('"c d")");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('"e f")");
@@ -2114,9 +2264,9 @@ Y_UNIT_TEST(PriorityFieldOverNothing) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(PriorityFlagOverField) {
@@ -2130,9 +2280,9 @@ Y_UNIT_TEST(PriorityFlagOverField) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(PriorityPragmaOverField) {
@@ -2146,9 +2296,9 @@ Y_UNIT_TEST(PriorityPragmaOverField) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 Y_UNIT_TEST(WindowSmoke) {
@@ -2171,9 +2321,9 @@ Y_UNIT_TEST(WindowSmoke) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "YqlWindow", "YqlAggWin"};
+    TWordCountHive stat = {YqlSelectCall, "YqlWindow", "YqlAggWin"};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 2);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlWindow"], 2);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAggWin"], 2);
 }
@@ -2188,9 +2338,9 @@ Y_UNIT_TEST(WindowFrameRowsUnboundedPreceding) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'up))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'f))"); // 'c for pg
@@ -2206,9 +2356,9 @@ Y_UNIT_TEST(WindowFrameRangeUnboundedPreceding) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'range))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'up))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'c))");
@@ -2224,9 +2374,9 @@ Y_UNIT_TEST(WindowFrameGroupsUnboundedPreceding) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'groups))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'up))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'f))"); // 'c for pg
@@ -2242,9 +2392,9 @@ Y_UNIT_TEST(WindowFrameRows1Preceding) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'p))");
@@ -2261,9 +2411,9 @@ Y_UNIT_TEST(WindowFrameRowsBetweenUnboundedPrecedingAndUnboundedFollowing) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'up))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'uf))");
@@ -2279,9 +2429,9 @@ Y_UNIT_TEST(WindowFrameRowsBetweenUnboundedPrecedingAndCurrentRow) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'up))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'f))"); // 'c for pg
@@ -2297,9 +2447,9 @@ Y_UNIT_TEST(WindowFrameRowsBetween1PrecedingAnd1Following) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
@@ -2317,9 +2467,9 @@ Y_UNIT_TEST(WindowFrameRowsBetween2PrecedingAnd1Preceding) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr (Int32 '"2"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
@@ -2337,9 +2487,9 @@ Y_UNIT_TEST(WindowFrameRowsBetweenCurrentRowAnd2Following) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr (Int32 '"2"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'p))"); // 'c for pg
@@ -2356,9 +2506,9 @@ Y_UNIT_TEST(WindowFrameRowsBetweenCurrentRowAndCurrentRow) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'rows))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from 'p))"); // 'c for pg
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to 'f))");   // 'c for pg
@@ -2374,9 +2524,9 @@ Y_UNIT_TEST(WindowFrameRangeBetween1PrecedingAnd1Following) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'range))");
@@ -2394,9 +2544,9 @@ Y_UNIT_TEST(WindowFrameRangeBetweenIntervalPrecedingAndFollowing) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr )");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr )");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'range))");
@@ -2414,9 +2564,9 @@ Y_UNIT_TEST(WindowFrameGroupsBetween1PrecedingAnd1Following) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     TString program = VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('from_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('to_value (EvaluateExpr (Int32 '"1"))))");
     UNIT_ASSERT_STRING_CONTAINS(program, R"('('type 'groups))");
@@ -2467,9 +2617,9 @@ Y_UNIT_TEST(AnsiCurrentRow) {
         NYql::TAstParseResult res = SqlToYqlWithSettings(query, settings);
         UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-        TWordCountHive stat = {"YqlSelect"};
+        TWordCountHive stat = {YqlSelectCall};
         TString program = VerifyProgram(res, stat);
-        UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 4);
+        UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 4);
         UNIT_ASSERT_STRING_CONTAINS(program, "'('type '" + a + ")");
         UNIT_ASSERT_STRING_CONTAINS(program, "'('from '" + b + ")");
         UNIT_ASSERT_STRING_CONTAINS(program, "'('to '" + c + ")");
@@ -2490,10 +2640,10 @@ Y_UNIT_TEST(AggregationFactoryIsCallable) {
         SELECT ListAggregate([1, 2], $factory);
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
-    TWordCountHive stat = {"YqlAgg", "YqlSelect"};
+    TWordCountHive stat = {"YqlAgg", YqlSelectCall};
     VerifyProgram(res, stat);
     UNIT_ASSERT_VALUES_EQUAL(stat["YqlAgg"], 0);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
 }
 
 Y_UNIT_TEST(CumeDistPreservesAnsiCurrentRow) {
@@ -2565,9 +2715,9 @@ Y_UNIT_TEST(PragmaUnsupportedAuto) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 0);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 0);
 }
 
 } // Y_UNIT_TEST_SUITE(YqlSelect)
@@ -2588,9 +2738,9 @@ Y_UNIT_TEST(FromAsTableImmediate) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "ToList", "AsList", "AsStruct"};
+    TWordCountHive stat = {YqlSelectCall, "ToList", "AsList", "AsStruct"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["ToList"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["AsList"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["AsStruct"], 3);
@@ -2612,9 +2762,9 @@ Y_UNIT_TEST(FromAsTableNamedNode) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "ToList", "AsList", "AsStruct"};
+    TWordCountHive stat = {YqlSelectCall, "ToList", "AsList", "AsStruct"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["ToList"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["AsList"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["AsStruct"], 3);
@@ -2663,9 +2813,9 @@ Y_UNIT_TEST(FromConcatKnownImplicitCluster) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "MrTableConcat", "Read!", "Key"};
+    TWordCountHive stat = {YqlSelectCall, "MrTableConcat", "Read!", "Key"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["MrTableConcat"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Key"], 1 + 3);
@@ -2681,9 +2831,9 @@ Y_UNIT_TEST(FromConcatKnownExplicitCluster) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "MrTableConcat", "Read!", "Key"};
+    TWordCountHive stat = {YqlSelectCall, "MrTableConcat", "Read!", "Key"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["MrTableConcat"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Key"], 1 + 3);
@@ -2706,7 +2856,7 @@ Y_UNIT_TEST(FromEach) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     TWordCountHive stat = {
-        "YqlSelect",
+        YqlSelectCall,
         "MrTableEach",
         "Read!",
         "Key",
@@ -2714,7 +2864,7 @@ Y_UNIT_TEST(FromEach) {
         "warnnonexisting",
     };
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["MrTableEach"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Key"], 1 + 1);
@@ -2829,9 +2979,9 @@ Y_UNIT_TEST(LinearVisibilityOK) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 3);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 3);
 }
 
 Y_UNIT_TEST(LinearVisibilityErr) {
@@ -3029,9 +3179,9 @@ Y_UNIT_TEST(SelectMinimal) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + 1);
 }
 
 Y_UNIT_TEST(SelectColumnOrder) {
@@ -3045,9 +3195,9 @@ Y_UNIT_TEST(SelectColumnOrder) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect"};
+    TWordCountHive stat = {YqlSelectCall};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + 1);
 }
 
 Y_UNIT_TEST(ValuesNoColumnOrder) {
@@ -3074,9 +3224,9 @@ Y_UNIT_TEST(ValuesColumnOrder) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Unordered"};
+    TWordCountHive stat = {YqlSelectCall, "Unordered"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Unordered"], 1);
 }
 
@@ -3091,9 +3241,9 @@ Y_UNIT_TEST(Read) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "Unordered"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "Unordered"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Unordered"], 1);
 }
@@ -3109,9 +3259,9 @@ Y_UNIT_TEST(ReadOrdered) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "Unordered"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "Unordered"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], 1 + 1);
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], 1 + 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Unordered"], 0);
 }
@@ -3140,9 +3290,9 @@ Y_UNIT_TEST(OnExample) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "Write!", "update_on"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "Write!", "update_on"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], (1 + 1) + (1 + 1));
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], (1 + 1) + (1 + 1));
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Write!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["update_on"], 1);
@@ -3173,9 +3323,9 @@ Y_UNIT_TEST(OnExample) {
     )sql", settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
-    TWordCountHive stat = {"YqlSelect", "Read!", "Write!", "delete_on", "limit"};
+    TWordCountHive stat = {YqlSelectCall, "Read!", "Write!", "delete_on", "limit"};
     VerifyProgram(res, stat);
-    UNIT_ASSERT_VALUES_EQUAL(stat["YqlSelect"], (1 + 1) + (1 + 1));
+    UNIT_ASSERT_VALUES_EQUAL(stat[YqlSelectCall], (1 + 1) + (1 + 1));
     UNIT_ASSERT_VALUES_EQUAL(stat["Read!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["Write!"], 1);
     UNIT_ASSERT_VALUES_EQUAL(stat["delete_on"], 1);

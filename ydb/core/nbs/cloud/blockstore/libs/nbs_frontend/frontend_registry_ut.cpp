@@ -148,7 +148,8 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         UNIT_ASSERT_VALUES_EQUAL(volume.GetPartitionsCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             static_cast<ui32>(volume.GetStorageMediaKind()),
-            static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD));
+            static_cast<ui32>(NNbs1CompatApi::NProto::
+                                  STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP));
         UNIT_ASSERT_VALUES_EQUAL(
             volume.GetConfigVersion(),
             expected.GetVersion());
@@ -382,6 +383,21 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
             first.GetSessionId());
     }
 
+    Y_UNIT_TEST(ShouldMountWithForceDisableEncryption)
+    {
+        TFrontendTestEnv env;
+        UNIT_ASSERT(!HasError(RegisterTestVolume(env, MakeTestVolumeConfig())));
+        env.Facade->Start();
+
+        auto request = MakeTestMountRequest();
+        request.SetForceDisableEncryption(true);
+        request.MutableEncryptionSpec()->SetMode(NCompatProto::NO_ENCRYPTION);
+
+        const auto response = Mount(env.Facade, request);
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, response.GetError().GetCode());
+    }
+
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParametersWithoutChangingSession)
     {
         TVector<NCompatProto::TMountVolumeRequest> invalid;
@@ -394,10 +410,11 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         invalid.back().SetVolumeAccessMode(
             NCompatProto::VOLUME_ACCESS_USER_READ_ONLY);
         invalid.push_back(MakeTestMountRequest());
+        invalid.back().SetVolumeAccessMode(
+            static_cast<NCompatProto::EVolumeAccessMode>(42));
+        invalid.push_back(MakeTestMountRequest());
         invalid.back().SetVolumeMountMode(
             static_cast<NCompatProto::EVolumeMountMode>(42));
-        invalid.push_back(MakeTestMountRequest());
-        invalid.back().SetMountSeqNumber(1);
         invalid.push_back(MakeTestMountRequest());
         invalid.back().SetFillSeqNumber(1);
         invalid.push_back(MakeTestMountRequest());
@@ -408,8 +425,8 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         invalid.back().SetThrottlingDisabled(true);
         invalid.push_back(MakeTestMountRequest());
         invalid.back().SetToken("token");
-        invalid.push_back(MakeTestMountRequest());
-        invalid.back().SetForceDisableEncryption(true);
+
+        const auto firstEncryptionCase = invalid.size();
         invalid.push_back(MakeTestMountRequest());
         invalid.back().MutableEncryptionSpec()->SetMode(
             NCompatProto::ENCRYPTION_AES_XTS);
@@ -421,6 +438,14 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         // Even an explicitly supplied empty key parameter is unsupported.
         invalid.push_back(MakeTestMountRequest());
         invalid.back().MutableEncryptionSpec()->SetKeyHash("");
+        const auto encryptionCasesEnd = invalid.size();
+
+        for (auto i = firstEncryptionCase; i < encryptionCasesEnd; ++i) {
+            auto request = invalid[i];
+            request.SetForceDisableEncryption(true);
+            invalid.push_back(std::move(request));
+        }
+
         for (const auto& request: invalid) {
             TFrontendTestEnv env;
             UNIT_ASSERT(
@@ -450,7 +475,7 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         TFrontendTestEnv env;
         auto request = MakeTestMountRequest();
         request.MutableHeaders()->ClearClientId();
-        request.SetMountSeqNumber(1);
+        request.SetFillSeqNumber(1);
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_REJECTED);
@@ -469,7 +494,7 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_NOT_IMPLEMENTED);
-        request.SetMountSeqNumber(0);
+        request.SetFillSeqNumber(0);
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_BS_MOUNT_CONFLICT);
@@ -484,6 +509,66 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
                 TestClientId,
                 first.GetSessionId(),
                 first.GetVolume().GetBlockSize(),
+                readCalls),
+            S_OK);
+    }
+
+    Y_UNIT_TEST(ShouldHandOverSessionByMountSeqNumber)
+    {
+        const TString otherClientId = "another-client";
+
+        ui32 readCalls = 0;
+        TFrontendTestEnv env;
+        UNIT_ASSERT(!HasError(
+            RegisterTestVolume(env, MakeTestVolumeConfig(), &readCalls)));
+        env.Facade->Start();
+
+        auto request = MakeTestMountRequest();
+        request.SetMountSeqNumber(2);
+        const auto first = Mount(env.Facade, request);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, first.GetError().GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            Mount(env.Facade, request).GetSessionId(),
+            first.GetSessionId());
+
+        auto other = request;
+        other.MutableHeaders()->SetClientId(otherClientId);
+        for (const ui64 mountSeqNumber: std::initializer_list<ui64>{0, 2}) {
+            other.SetMountSeqNumber(mountSeqNumber);
+            UNIT_ASSERT_VALUES_EQUAL(
+                Mount(env.Facade, other).GetError().GetCode(),
+                E_BS_MOUNT_CONFLICT);
+        }
+
+        other.SetMountSeqNumber(3);
+        const auto second = Mount(env.Facade, other);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, second.GetError().GetCode());
+        UNIT_ASSERT(second.GetSessionId() != first.GetSessionId());
+
+        // The preempted session can neither do I/O nor end the new session.
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadBlock(
+                env.Facade,
+                TestDiskId,
+                TestClientId,
+                first.GetSessionId(),
+                first.GetVolume().GetBlockSize(),
+                readCalls),
+            E_BS_INVALID_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(
+            Unmount(env.Facade, TestDiskId, TestClientId, first.GetSessionId())
+                .GetCode(),
+            E_BS_INVALID_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(
+            Mount(env.Facade, request).GetError().GetCode(),
+            E_BS_MOUNT_CONFLICT);
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadBlock(
+                env.Facade,
+                TestDiskId,
+                otherClientId,
+                second.GetSessionId(),
+                second.GetVolume().GetBlockSize(),
                 readCalls),
             S_OK);
     }

@@ -27,6 +27,8 @@ namespace NDetail::NRawClient {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TRawLockResult ParseLockResponse(const TNode& node);
+
 TOperationAttributes ParseOperationAttributes(const TNode& node);
 
 TJobAttributes ParseJobAttributes(const TNode& node);

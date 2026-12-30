@@ -7,10 +7,10 @@
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/core/util/pb.h>
 
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS
 
@@ -91,6 +91,11 @@ bool TConfigsManager::IsCurrentConfigSession(const TActorId& senderId, const TAc
     return false;
 }
 
+const TConfigsManager::TDistconfProposal* TConfigsManager::GetDistconfProposal(
+        const TActorId& senderId, const TActorId& pipeServerId) const {
+    return DistconfProposal && Self.ConfigClients[true] == std::tie(senderId, pipeServerId) ? &*DistconfProposal : nullptr;
+}
+
 template <typename TRequestEvent, typename TResponse>
 bool TConfigsManager::CheckSession(TEventHandle<TRequestEvent>& ev, std::unique_ptr<TResponse>& failEvent,
         typename TResponse::ProtoRecordType::EStatus status) {
@@ -116,13 +121,19 @@ void TConfigsManager::Handle(TEvBlobStorage::TEvControllerProposeConfigRequest::
     const auto& proposedConfigVersion = record.GetConfigVersion();
     ui64 currentConfigHash = NKikimr::NYaml::GetConfigHash(MainYamlConfig);
 
-    auto& [senderId, pipeServerId] = Self.ConfigClients[ev->Get()->Record.GetDistconf()];
+    auto& [senderId, pipeServerId] = Self.ConfigClients[record.GetDistconf()];
     if (pipeServerId != ev->Recipient) {
         NTabletPipe::CloseServer(Self.SelfId(), pipeServerId);
     }
 
     senderId = ev->Sender;
     pipeServerId = ev->Recipient;
+    if (record.GetDistconf()) {
+        DistconfProposal.reset();
+        if (record.HasConfigHash()) {
+            DistconfProposal = TDistconfProposal{YamlVersion, proposedConfigVersion, proposedConfigHash};
+        }
+    }
     auto response = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigResponse>();
     auto& responseRecord = response->Record;
 

@@ -39,11 +39,22 @@ namespace NActors {
             NActors::NMemory::TLabel<MemoryLabelSharedData>::Sub(privateHeader->AllocSize);
 
             auto* header = reinterpret_cast<THeader*>(raw + PrivateHeaderSize);
-            Y_DEBUG_ABORT_UNLESS(header->Owner == nullptr);
+            Y_DEBUG_ABORT_UNLESS(header->Owner.load(std::memory_order_relaxed) == nullptr);
             header->~THeader();
 
             y_deallocate(raw);
         }
+    }
+
+    size_t TSharedData::AllocationSize(const char* data) noexcept {
+        if (!data) {
+            return 0;
+        }
+        const auto* header = reinterpret_cast<const THeader*>(data - HeaderSize);
+        if (const auto* owner = header->Owner.load(std::memory_order_acquire)) {
+            return owner->GetAllocationSize(data);
+        }
+        return reinterpret_cast<const TPrivateHeader*>(data - OverheadSize)->AllocSize;
     }
 
 }

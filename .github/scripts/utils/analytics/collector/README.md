@@ -159,5 +159,5 @@ class YDBWrapper:
 ## Тесты
 
 ```bash
-python3 -m unittest discover -s .github/scripts/utils/tests/analytics/collector -p 'test_*.py'
+./ya make -t .github/scripts/utils/tests/analytics/collector
 ```

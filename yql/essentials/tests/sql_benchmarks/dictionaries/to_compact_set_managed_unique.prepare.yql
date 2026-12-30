@@ -1,0 +1,5 @@
+SELECT
+    AsList(EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmno', 8u))) || 'abcdefgh'), EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmn0', 8u))) || 'abcdefgh')) AS values
+FROM
+    Input
+;

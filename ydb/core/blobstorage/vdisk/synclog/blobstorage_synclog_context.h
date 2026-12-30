@@ -58,6 +58,7 @@ public:
     NMonGroup::TPhantomFlagStorageGroup PhantomFlagStorageGroup;
 
     const bool IsReadOnlyVDisk;
+    const bool PersistGroupConfig;
 
     TControlWrapper EnablePhantomFlagStorage;
     bool EnablePersistentPhantomFlagStorage;
@@ -80,7 +81,8 @@ public:
             const TControlWrapper& enablePhantomFlagStorage,
             bool enablePersistentPhantomFlagStorage,
             const TControlWrapper& phantomFlagStorageLimit,
-            const TControlWrapper& volatilePhantomFlagStorageBlobSizeLimit)
+            const TControlWrapper& volatilePhantomFlagStorageBlobSizeLimit,
+            bool persistGroupConfig = false)
         : VCtx(std::move(vctx))
         , LsnMngr(std::move(lsnMngr))
         , PDiskCtx(std::move(pdiskCtx))
@@ -95,8 +97,9 @@ public:
         , SyncLogFirstLsnToKeep(std::move(syncLogFirstLsnToKeep))
         , IFaceMonGroup(VCtx->VDiskCounters, "subsystem", "synclog")
         , CountersMonGroup(VCtx->VDiskCounters, "subsystem", "synclogcounters")
-        , PhantomFlagStorageGroup(VCtx->VDiskCounters, "subsystem", "phantomflagstorage")
+        , PhantomFlagStorageGroup(VCtx->VDiskCounters.Regular, "subsystem", "phantomflagstorage")
         , IsReadOnlyVDisk(isReadOnlyVDisk)
+        , PersistGroupConfig(persistGroupConfig)
         , EnablePhantomFlagStorage(enablePhantomFlagStorage)
         , EnablePersistentPhantomFlagStorage(enablePersistentPhantomFlagStorage)
         , PhantomFlagStorageLimit(phantomFlagStorageLimit)

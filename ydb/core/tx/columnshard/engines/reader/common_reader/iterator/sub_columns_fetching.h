@@ -67,6 +67,8 @@ private:
     // True after the data-range InitReading (header-only InitReading leaves this false).
     YDB_READONLY(bool, ReadingInitialized, false);
 
+    static ui32 GetHeaderPrefetchBytes();
+
 public:
     void SetOthersBlob(const TString& blob) {
         YDB_LOG_VERIFY(!!OthersReadData);
@@ -246,7 +248,7 @@ public:
                 }
             }
         } else {
-            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), 4096));
+            HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), GetHeaderPrefetchBytes()));
             reading->AddRange(*HeaderRange);
         }
     }
@@ -580,7 +582,7 @@ public:
             JsonPaths.emplace_back(NArrow::NAccessor::NSubColumns::ToJsonPath(subColumn));
         }
         for (const auto& jsonPath : JsonPaths) {
-            auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPath(jsonPath);
+            auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
             YDB_LOG_VERIFY(parsedPath.IsSuccess(),
                 {"path", jsonPath},
                 {"error", parsedPath.GetErrorMessage()});

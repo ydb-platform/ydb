@@ -6,9 +6,12 @@
 #include <ydb/library/actors/http/http_proxy.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
+#include <util/string/ascii.h>
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 #include <util/generic/yexception.h>
 #include <library/cpp/cgiparam/cgiparam.h>
+#include <library/cpp/string_utils/quote/quote.h>
 
 namespace NBridgeSkipper {
 
@@ -65,7 +68,7 @@ void Respond(NActors::TActorSystem* system, NActors::TActorId recipient, ui64 co
     }
     auto outgoing = request->CreateResponse(::ToString(response.Status), TString(StatusText(response.Status)), headers,
         request->Method == "HEAD" ? TString() : response.Body);
-    system->Send(new NActors::IEventHandle(recipient, {}, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(outgoing)), 0, cookie));
+    system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(std::move(outgoing)), 0, cookie));
 }
 
 TStringBuf HeaderValue(TStringBuf value) {
@@ -90,8 +93,7 @@ public:
         }
     }
 
-    std::optional<THttpResponse> Check(const NHttp::THttpIncomingRequest& request) const {
-        const NHttp::THeaders headers(request.Headers);
+    std::optional<THttpResponse> Check(const NHttp::THeaders& headers) const {
         if (headers.Headers.count("Host") != 1) {
             return Error(403, "HOST_NOT_ALLOWED");
         }
@@ -175,8 +177,8 @@ public:
             return;
         }
         Controller = *controller;
-        Send(Controller, new TEvSkipper::TEvCommand(std::move(Command)), NActors::IEventHandle::FlagTrackDelivery, 1);
-        Schedule(TDuration::Seconds(15), new NActors::TEvents::TEvWakeup());
+        Send(Controller, NActors::NewEvent<TEvSkipper::TEvCommand>(std::move(Command)), NActors::IEventHandle::FlagTrackDelivery, 1);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
 private:
@@ -228,14 +230,15 @@ public:
     }
 
     void Bootstrap() {
-        Send(Proxy, new NHttp::TEvHttpProxy::TEvRegisterHandler("/", SelfId()));
+        Send(Proxy, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/", SelfId()));
         Become(&TThis::StateWork);
     }
 
 private:
     void Handle(NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPtr& event) {
         const auto& request = event->Get()->Request;
-        if (const auto error = RequestPolicy.Check(*request)) {
+        const NHttp::THeaders headers(request->Headers);
+        if (const auto error = RequestPolicy.Check(headers)) {
             Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, *error);
             return;
         }
@@ -253,12 +256,12 @@ private:
         const auto snapshot = Snapshots->Read();
         Y_ENSURE(snapshot, "HTTP request before the seed snapshot");
         const auto response = RouteHttpRequest(request->Method, request->URL, *snapshot,
-            NActors::TActivationContext::Monotonic(), NActors::TActivationContext::Now());
+            NActors::TActivationContext::Monotonic(), NActors::TActivationContext::Now(), headers.Get("X-Skipper-Database-Revision"));
         Respond(NActors::TActivationContext::ActorSystem(), event->Sender, event->Cookie, request, response);
     }
 
     void Ready(TEvSkipper::TEvReady::TPtr& ev) {
-        Send(ev->Sender, new TEvSkipper::TEvReadyAck(), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvReadyAck>(), 0, ev->Cookie);
     }
 
     STRICT_STFUNC(StateWork,
@@ -299,7 +302,10 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
         error = Error(413, "BODY_TOO_LARGE");
         return {};
     }
-    if (contentType.Before(';') != "application/json") {
+    const auto mediaType = StripString(contentType.Before(';'), [](const char* pos) {
+        return *pos == ' ' || *pos == '\t';
+    });
+    if (!AsciiEqualsIgnoreCase(mediaType, "application/json")) {
         error = Error(400, "JSON_REQUIRED");
         return {};
     }
@@ -359,7 +365,10 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
         }
     } else if (path == "/api/operations") {
         command.Kind = ECommandKind::Execute;
-        allowed = {"request_id", "plan_id"};
+        allowed = {"request_id", "plan_id", "acknowledge_database_risk"};
+        if (json.Has("acknowledge_database_risk") && !json["acknowledge_database_risk"].GetBoolean(&command.AcknowledgeDatabaseRisk)) {
+            return {};
+        }
         if (!string("request_id", command.RequestId) || !string("plan_id", command.PlanId)) {
             return {};
         }
@@ -376,7 +385,7 @@ std::optional<TControllerCommand> ParseCommand(TStringBuf path, TStringBuf conte
     return command;
 }
 
-THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow) {
+THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkipperSnapshot& snapshot, TMonotonic now, TInstant wallNow, TStringBuf knownDatabaseRevision) {
     const bool head = method == "HEAD";
     if (method != "GET" && !head) {
         return Error(405, "METHOD_NOT_ALLOWED");
@@ -384,7 +393,7 @@ THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkip
     const auto path = target.Before('?');
     THttpResponse response;
     if (path == "/api/state") {
-        response.Body = RenderStateJson(snapshot, now, wallNow);
+        response.Body = RenderStateJson(snapshot, now, wallNow, knownDatabaseRevision);
     } else if (path == "/") {
         response.ContentType = "text/html; charset=utf-8";
         response.Body = RenderPage(snapshot, now, wallNow);
@@ -406,7 +415,7 @@ THttpResponse RouteHttpRequest(TStringBuf method, TStringBuf target, const TSkip
             }
         }
     } else if (path.StartsWith("/api/operations/") && snapshot.Diagnostics) {
-        const auto operation = snapshot.Diagnostics->ReadOperation(TString(path.SubStr(16)));
+        const auto operation = snapshot.Diagnostics->ReadOperation(UrlUnescapeRet(path.SubStr(16)));
         response = operation ? THttpResponse{200, "application/json; charset=utf-8", NJson::WriteJson(*operation, false, true)} : Error(404, "OPERATION_UNAVAILABLE");
     } else {
         response = Error(404, "NOT_FOUND");

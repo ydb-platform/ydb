@@ -1,0 +1,7 @@
+SELECT
+    index
+FROM
+    Input
+WHERE
+    Opaque(TRUE)
+;

@@ -4,11 +4,13 @@ PEERDIR(
     ydb/core/blobstorage/contracts
     ydb/library/actors/protos
     library/cpp/monlib/service/pages
+    library/cpp/time_provider
     ydb/core/base
     ydb/core/blobstorage/base
     ydb/core/blobstorage/vdisk/hulldb/base
     ydb/core/blobstorage/vdisk/protos
     ydb/core/protos
+    ydb/library/lockfree_bucket
 )
 
 SRCS(
@@ -33,6 +35,7 @@ SRCS(
     vdisk_context.h
     vdisk_costmodel.cpp
     vdisk_costmodel.h
+    vdisk_counter_groups.h
     vdisk_dbtype.h
     vdisk_defrag.h
     vdisk_events.cpp
@@ -63,6 +66,9 @@ SRCS(
     vdisk_pdisk_error.h
     vdisk_pdiskctx.h
     vdisk_private_events.h
+    vdisk_query_result.h
+    vdisk_sector_sealing.cpp
+    vdisk_sector_sealing.h
     vdisk_queues.h
     vdisk_recoverylogwriter.cpp
     vdisk_recoverylogwriter.h

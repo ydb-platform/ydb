@@ -451,8 +451,8 @@ namespace NKikimr {
 
     TActorId ResolveTablet(TTestActorRuntime &runtime, ui64 tabletId, ui32 nodeIndex, bool sysTablet) {
         auto sender = runtime.AllocateEdgeActor(nodeIndex);
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), sender,
-            new TEvTabletResolver::TEvForward(tabletId, nullptr)),
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
+            NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId, nullptr)),
             nodeIndex, true);
         auto ev = runtime.GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
         Y_ABORT_UNLESS(ev->Get()->Status == NKikimrProto::OK, "Failed to resolve tablet %" PRIu64, tabletId);
@@ -464,14 +464,17 @@ namespace NKikimr {
     }
 
     void ForwardToTablet(TTestActorRuntime &runtime, ui64 tabletId, const TActorId& sender, IEventBase *ev, ui32 nodeIndex, bool sysTablet) {
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), sender,
-            new TEvTabletResolver::TEvForward(tabletId, new IEventHandle(TActorId(), sender, ev), { },
-                sysTablet ? TEvTabletResolver::TEvForward::EActor::SysTablet : TEvTabletResolver::TEvForward::EActor::Tablet)), nodeIndex);
+        auto payload = IEventHandle::CreateUnique(TActorId(), sender, ev);
+        auto forward = NActors::MakeEventUnique<TEvTabletResolver::TEvForward>(tabletId, nullptr,
+            TEvTabletResolver::TEvForward::TResolveFlags{},
+            sysTablet ? TEvTabletResolver::TEvForward::EActor::SysTablet : TEvTabletResolver::TEvForward::EActor::Tablet);
+        forward->Ev.Reset(payload.release());
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, forward.release()), nodeIndex);
     }
 
     void InvalidateTabletResolverCache(TTestActorRuntime &runtime, ui64 tabletId, ui32 nodeIndex) {
-        runtime.Send(new IEventHandle(MakeTabletResolverID(), TActorId(),
-            new TEvTabletResolver::TEvTabletProblem(tabletId, TActorId())), nodeIndex);
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(),
+            NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())), nodeIndex);
     }
 
     void RebootTablet(TTestActorRuntime &runtime, ui64 tabletId, const TActorId& sender, ui32 nodeIndex, bool sysTablet) {
@@ -813,7 +816,7 @@ namespace NKikimr {
     }
 
     void WaitScheduledEvents(TTestActorRuntime &runtime, TDuration delay, const TActorId &sender, ui32 nodeIndex) {
-        runtime.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), delay, nodeIndex);
+        runtime.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), delay, nodeIndex);
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(handle);
     }

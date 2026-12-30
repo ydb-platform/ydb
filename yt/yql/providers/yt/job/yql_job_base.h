@@ -9,8 +9,6 @@
 
 #include <yt/cpp/mapreduce/interface/io.h>
 #include <yt/cpp/mapreduce/interface/operation.h>
-#include <yt/cpp/mapreduce/io/job_reader.h>
-#include <yt/cpp/mapreduce/io/job_writer.h>
 
 #include <util/generic/string.h>
 #include <util/generic/vector.h>

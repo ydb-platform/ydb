@@ -166,7 +166,7 @@ private:
     }
 
     static void OnRespond(TActorSystem* ass, const TActorId& selfId, const ::NYdb::NClickhouseInternal::TAsyncScanResult& result) {
-        ass->Send(new IEventHandle(selfId, TActorId(), new TEvPrivate::TEvScanResult(const_cast<::NYdb::NClickhouseInternal::TAsyncScanResult&>(result).ExtractValueSync())));
+        ass->Send(IEventHandle::Create(selfId, TActorId(), NActors::NewEvent<TEvPrivate::TEvScanResult>(const_cast<::NYdb::NClickhouseInternal::TAsyncScanResult&>(result).ExtractValueSync())));
     }
 
     void Handle(TEvPrivate::TEvScanResult::TPtr& result) {
@@ -193,7 +193,7 @@ private:
         RequestsDone = res.IsEos() || RangeFinished(LastReadKey, EndKey, KeyColumnTypes);
         SendRequest();
         if (notify)
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
     }
 
     void ProcessError(const ::NYdb::NClickhouseInternal::TScanResult& res) {
@@ -202,10 +202,10 @@ private:
             RequestsDone = true;
             while(!Blocks.empty())
                 Blocks.pop();
-            Send(ComputeActorId, new TEvAsyncInputError(InputIndex, ::NYdb::NAdapters::ToYqlIssues(res.GetIssues()), NYql::NDqProto::StatusIds::EXTERNAL_ERROR));
+            Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, ::NYdb::NAdapters::ToYqlIssues(res.GetIssues()), NYql::NDqProto::StatusIds::EXTERNAL_ERROR));
         } else {
             WakeUpTime = TMonotonic::Now() + Min(TDuration::Seconds(3), TDuration::MilliSeconds(0x30U * (1U << ++Retried)));
-            ActorSystem->Schedule(WakeUpTime, new IEventHandle(SelfId(), TActorId(), new TEvPrivate::TEvRetryTime));
+            ActorSystem->Schedule(WakeUpTime, IEventHandle::Create(SelfId(), TActorId(), NActors::NewEvent<TEvPrivate::TEvRetryTime>()));
         }
     }
 

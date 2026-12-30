@@ -23,11 +23,12 @@ void TKqlTransformContext::Reset() {
     ReplyTarget = {};
     QueryStats = {};
     PhysicalQuery = nullptr;
+    PlanJson.reset();
     ExplainTransformerInput = nullptr;
+    PlanJson.reset();
+    PreCboSnapshot.reset();
     DataQueryBlocks = Nothing();
     CacheOutput.Clear();
-    // TODO(anely-d): PlanJson.reset() — AddPlans requires an empty slot; this holds today only because the
-    // context is recreated for every compilation.
 }
 
 IGraphTransformer::TStatus TLogExprTransformer::operator()(const TExprNode::TPtr& input, TExprNode::TPtr& output,

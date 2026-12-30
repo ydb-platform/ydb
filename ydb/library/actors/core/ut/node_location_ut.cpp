@@ -27,6 +27,17 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TNodeLocationContract) {
+    Y_UNIT_TEST(DataCenterLabel) {
+        UNIT_ASSERT(!TNodeLocation().GetDataCenter());
+        auto pb = LegacyProto();
+        UNIT_ASSERT(TNodeLocation(pb).GetDataCenter() == "dc");
+        pb.SetDataCenter("");
+        UNIT_ASSERT(!TNodeLocation(pb).GetDataCenter());
+        pb.SetDataCenter("modern");
+        pb.SetBridgePileName("pile");
+        UNIT_ASSERT(TNodeLocation(pb).GetDataCenter() == "modern");
+    }
+
     Y_UNIT_TEST(ModernRoundTripAndHierarchy) {
         const TNodeLocation location("dc", "12", "34", "56");
         UNIT_ASSERT_VALUES_EQUAL(location.GetDataCenterId(), "dc");

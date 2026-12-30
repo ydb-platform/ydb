@@ -107,14 +107,16 @@ namespace NKikimr {
         str << "{Id# " << Id << " IssueKeepFlag# " << IssueKeepFlag << "}";
     }
 
-    THullCtx::THullCtx(TVDiskContextPtr vctx, const TIntrusivePtr<TVDiskConfig> vcfg, ui32 chunkSize, ui32 compWorthReadSize,
+    THullCtx::THullCtx(TVDiskContextPtr vctx, TIntrusivePtr<TBlobStorageGroupInfo> groupInfo,
+            const TIntrusivePtr<TVDiskConfig> vcfg, ui32 chunkSize, ui32 compWorthReadSize,
             bool freshCompaction, bool gcOnlySynced, bool allowKeepFlags, bool barrierValidation, ui32 hullSstSizeInChunksFresh,
             ui32 hullSstSizeInChunksLevel, double hullCompReadBatchEfficiencyThreshold, TDuration hullCompStorageRatioCalcPeriod,
             TDuration hullCompStorageRatioMaxCalcDuration, ui32 hullCompLevel0MaxSstsAtOnce, ui32 hullCompSortedPartsNum,
-            bool freshChunkReservation, ui32 appendBlockSize, bool collectByCompleteDeletionBlock)
+            bool freshChunkReservation, ui32 appendBlockSize, bool dropBarriersOnTabletDeletion)
         : VCtx(std::move(vctx))
         , VCfg(vcfg)
         , IngressCache(TIngressCache::Create(VCtx->Top, VCtx->ShortSelfVDisk))
+        , InitialGroupInfo(std::move(groupInfo))
         , ChunkSize(chunkSize)
         , AppendBlockSize(appendBlockSize)
         , CompWorthReadSize(compWorthReadSize)
@@ -128,17 +130,20 @@ namespace NKikimr {
         , HullCompStorageRatioCalcPeriod(hullCompStorageRatioCalcPeriod)
         , HullCompStorageRatioMaxCalcDuration(hullCompStorageRatioMaxCalcDuration)
         , FreshChunkReservation(freshChunkReservation)
-        , CollectByCompleteDeletionBlock(collectByCompleteDeletionBlock)
+        , DropBarriersOnTabletDeletion(dropBarriersOnTabletDeletion)
         , HullCompLevel0MaxSstsAtOnce(hullCompLevel0MaxSstsAtOnce)
         , HullCompSortedPartsNum(hullCompSortedPartsNum)
-        , CompactionStrategyGroup(VCtx->VDiskCounters, "subsystem", "compstrategy")
-        , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
+        , CompactionStrategyGroup(VCtx->VDiskCounters.Regular, "subsystem", "compstrategy")
+        , StorageRatioGroup(VCtx->VDiskCounters.Regular, "subsystem", "storageratio")
+        , StorageRatioPerSstGroup(StorageRatioGroup.GetGroup(), "algorithm", "per_sst")
+        , StorageRatioBatchGroup(StorageRatioGroup.GetGroup(), "algorithm", "batch")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
         , LsmCompactionRankGroups{{
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::LogoBlobs)},
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Blocks)},
             {LsmHullGroup.GetGroup(), "hull_db", EHullDbTypeToString(EHullDbType::Barriers)},
         }}
-        , LsmHullSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
+        , LsmHullSpaceGroup(VCtx->VDiskCounters.Regular, "subsystem", "outofspace")
     {}
 
 } // NKikimr

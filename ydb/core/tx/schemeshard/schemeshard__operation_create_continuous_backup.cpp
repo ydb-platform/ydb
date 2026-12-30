@@ -1,6 +1,7 @@
 #include "schemeshard__backup_collection_common.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_create_cdc_stream.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
@@ -51,6 +52,10 @@ TVector<ISubOperation::TPtr> CreateNewContinuousBackup(TOperationId opId, const 
     }
 
     if (!context.SS->CheckLocks(tablePath.Base()->PathId, tx, errStr)) {
+        return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
+    }
+
+    if (!NCdcStreamAtTable::CheckIndexBaseLock(tx, workingDirPath, context, errStr)) {
         return {CreateReject(opId, NKikimrScheme::StatusMultipleModifications, errStr)};
     }
 

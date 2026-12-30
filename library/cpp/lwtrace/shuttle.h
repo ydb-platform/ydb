@@ -111,10 +111,11 @@ namespace NLWTrace {
 
         // Shuttle was dropped from orbit
         TShuttlePtr Drop() {
+            auto ret = Detach(); // Detached from orbit on Drop
             UnlessDead([&] {
                 DoDrop();
             });
-            return Detach(); // Detached from orbit on Drop
+            return ret;
         }
 
         TShuttlePtr Detach() {
@@ -162,6 +163,12 @@ namespace NLWTrace {
         }
 
     protected:
+        void ResetSpan(ui64 spanId)
+        {
+            SpanId = spanId;
+            ParentSpanId = 0;
+        }
+
         virtual bool DoAddProbe(TProbe* probe, const TParams& params, ui64 timestamp) = 0;
         virtual void DoEndOfTrack() = 0;
         virtual void DoDrop() = 0;

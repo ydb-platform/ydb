@@ -20,7 +20,7 @@ class TPartitionSessionState final
 {
 public:
     // Builds the storage chain for validated partition metadata and a matching
-    // backend. Only SSD partitions are supported in MVP.
+    // backend. The frontend supports only Direct mirror3of5 disks.
     static TResultOrError<TIntrusivePtr<TPartitionSessionState>> Create(
         const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
         IStoragePtr storage,
@@ -36,8 +36,9 @@ public:
     // Prevents a stale unregister from removing a replacement registration.
     const TString& GetRegistrationId() const;
 
-    // Creates or reuses the writer session.
-    TResultOrError<TString> Mount(const TString& clientId);
+    // Creates or reuses the writer session. A greater mountSeqNumber replaces
+    // the active session.
+    TResultOrError<TString> Mount(const TString& clientId, ui64 mountSeqNumber);
 
     // Ends the matching session without cancelling already admitted I/O.
     NProto::TError Unmount(const TString& clientId, const TString& sessionId);
@@ -70,6 +71,7 @@ private:
     bool Stopped = false;
     TString ClientId;
     TString SessionId;
+    ui64 MountSeqNumber = 0;
     IDeviceHandlerPtr Handler;
 };
 

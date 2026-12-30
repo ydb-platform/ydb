@@ -1,7 +1,6 @@
 #pragma once
 
 #include "defs.h"
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 
 namespace NKikimr {
@@ -44,7 +43,6 @@ namespace NKikimr {
                 , MyFailDomainOrderNumber(Top->GetFailDomainOrderNumber(selfVDisk))
                 , IncludeMyFailDomain(includeMyFailDomain)
                 , SyncedDisks(Top.get())
-                , Erasure(Top->GType.GetErasure())
             {
             }
 
@@ -55,17 +53,8 @@ namespace NKikimr {
                 }
             }
 
-            bool HasQuorum() const {
-                const auto& checker = Top->GetQuorumChecker();
-                return checker.CheckQuorumForGroup(SyncedDisks);
-            }
-
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                        && info.GetTopology().GetTotalFailRealmsNum() == 3) {
-                    return TMirror3dcWriteQuorumChecker::CheckQuorumForFullSync(info, SyncedDisks);
-                }
-                return HasQuorum();
+                return info.CheckQuorumForGuid(SyncedDisks);
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {
@@ -94,9 +83,6 @@ namespace NKikimr {
             const bool IncludeMyFailDomain;
             TQuorumTrackerDebug Debug;
             TBlobStorageGroupInfo::TGroupVDisks SyncedDisks;
-
-        public:
-            const TBlobStorageGroupType::EErasureSpecies Erasure;
         };
 
     } // NSync

@@ -1,5 +1,8 @@
 LIBRARY()
 
+# Discard .debug_aranges to avoid DWARF32 relocation overflow
+INCLUDE(${ARCADIA_ROOT}/ydb/apps/ydbd/fix_large_binary_linkage.inc)
+
 SRCS(
     actor_helpers.cpp
     actor_helpers.h
@@ -35,9 +38,11 @@ PEERDIR(
     ydb/core/client
     ydb/core/client/metadata
     ydb/core/client/minikql_compile
+    ydb/core/client/scheme_cache_lib
     ydb/core/client/server
     ydb/core/cms/console
     ydb/core/driver_lib/run
+    ydb/core/driver_lib/udf_store/init
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/formats
@@ -53,6 +58,7 @@ PEERDIR(
     ydb/core/kqp
     ydb/core/kqp/federated_query
     ydb/core/kqp/proxy_service
+    ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/script_executions/finalization
     ydb/core/metering
     ydb/core/mind
@@ -75,7 +81,6 @@ PEERDIR(
     ydb/core/testlib/actors
     ydb/core/testlib/basics
     ydb/core/testlib/tablet_helpers
-    ydb/core/tx/cdc_aggregator/tablet
     ydb/core/tx/columnshard
     ydb/core/tx/conveyor/service
     ydb/core/tx/conveyor/usage
@@ -128,6 +133,7 @@ PEERDIR(
     ydb/services/replication
     ydb/services/scheme_secret
     ydb/services/tablet
+    ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
     ydb/services/ydb
     ydb/services/ymq

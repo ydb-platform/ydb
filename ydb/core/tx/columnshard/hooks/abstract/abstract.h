@@ -73,7 +73,9 @@ public:
         TTL,
         Cleanup,
         GC,
-        CleanupSchemas
+        CleanupSchemas,
+        PortionLoading,
+        MoveData
     };
     YDB_ACCESSOR(bool, InterruptionOnLockedTransactions, false);
 
@@ -401,6 +403,10 @@ public:
     }
 
     virtual void OnSwitchToWork(const ui64 tabletId) {
+        Y_UNUSED(tabletId);
+    }
+
+    virtual void OnPortionsBatchLoaded(const ui64 tabletId) {
         Y_UNUSED(tabletId);
     }
 

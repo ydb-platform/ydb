@@ -95,8 +95,11 @@ bool TReadPortionInfoWithBlobs::ExtractColumnChunks(
 
 std::optional<TWritePortionInfoWithBlobsResult> TReadPortionInfoWithBlobs::SyncPortion(TReadPortionInfoWithBlobs&& source,
     const ISnapshotSchema::TPtr& from, const ISnapshotSchema::TPtr& to, const TString& targetTier,
-    const std::shared_ptr<IStoragesManager>& storages, std::shared_ptr<NColumnShard::TSplitterCounters> counters) {
-    if (from->GetVersion() == to->GetVersion() && targetTier == source.GetPortionInfo().GetTierNameDef(IStoragesManager::DefaultStorageId)) {
+    const std::shared_ptr<IStoragesManager>& storages, std::shared_ptr<NColumnShard::TSplitterCounters> counters, bool forcedMove) {
+    // by the version stored in the portion: with schema collapsing `from` (the lookup of that version) may already be `to`
+    const bool hasTargetSchemaVersion = source.GetPortionInfo().GetSchemaVersionVerified() == to->GetVersion();
+    const bool sameTier = targetTier == source.GetPortionInfo().GetTierNameDef(IStoragesManager::DefaultStorageId);
+    if (!forcedMove && hasTargetSchemaVersion && sameTier) {
         YDB_LOG_WARN("",
             {"event", "we don't need sync portion"});
         return {};
@@ -115,12 +118,24 @@ std::optional<TWritePortionInfoWithBlobsResult> TReadPortionInfoWithBlobs::SyncP
     }
 
     THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> entityChunksNew;
+    // the columns of the target schema the source has, re-encoded if their features changed; a column added since gets
+    // no chunks (its default is applied on read), the chunks of a dropped column are left behind
     for (auto&& i : to->GetIndexInfo().GetColumnIds()) {
         auto it = columnChunks.find(i);
         std::vector<std::shared_ptr<IPortionDataChunk>> newChunks;
         if (it != columnChunks.end()) {
             newChunks = to->GetIndexInfo().ActualizeColumnData(it->second, from->GetIndexInfo(), i);
             YDB_LOG_VERIFY(entityChunksNew.emplace(i, std::move(newChunks)).second);
+        } else {
+            const auto fromFill = ISnapshotSchema::GetAbsentColumnFill(*from, *to, i);
+            const auto toFill = ISnapshotSchema::GetAbsentColumnFill(*to, *to, i);
+            if (!NArrow::ScalarIdenticalNullable(fromFill, toFill)) {
+                auto constructed = ISnapshotSchema::BuildAbsentColumnPortionChunks(
+                    to->GetIndexInfo(), i, fromFill, source.PortionInfo.GetPortionInfo().GetRecordsCount());
+                YDB_LOG_VERIFY(constructed.IsSuccess(),
+                    {"reason", constructed.GetErrorMessage()});
+                YDB_LOG_VERIFY(entityChunksNew.emplace(i, constructed.DetachResult()).second);
+            }
         }
     }
 
@@ -136,8 +151,7 @@ std::optional<TWritePortionInfoWithBlobsResult> TReadPortionInfoWithBlobs::SyncP
     for (auto&& [indexId, toIndex] : to->GetIndexInfo().GetIndexes()) {
         bool reused = false;
         if (fromIndexInfo.HasIndexId(indexId)) {
-            const bool canTryReuse =
-                sameSchema || fromIndexInfo.GetIndexVerified(indexId)->CheckModificationCompatibility(toIndex.GetObjectPtr()).Ok();
+            const bool canTryReuse = sameSchema || fromIndexInfo.GetIndexVerified(indexId)->CheckReuseCompatibility(toIndex.GetObjectPtr()).Ok();
             if (canTryReuse) {
                 auto existingChunks = source.GetEntityChunks(indexId);
                 if (!existingChunks.empty()) {

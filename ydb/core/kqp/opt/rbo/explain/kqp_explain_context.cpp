@@ -1,4 +1,5 @@
 #include "kqp_explain_context.h"
+#include "kqp_explain_format.h"
 
 #include <util/generic/hash_set.h>
 #include <util/generic/set.h>
@@ -7,7 +8,9 @@
 
 namespace NKikimr::NKqp {
 
-TExplainContext::TExplainContext() = default;
+TExplainContext::TExplainContext(bool enableCompilerOptimizations)
+    : EnableCompilerOptimizations(enableCompilerOptimizations)
+{}
 TExplainContext::~TExplainContext() = default;
 
 NEval::TSession& TExplainContext::Evaluation() noexcept {
@@ -55,8 +58,12 @@ TString TExplainContext::DescribeUnknownExpression(const NYql::TExprNode::TPtr& 
         if (!visited.insert(current).second) continue;
         --RemainingNodes_;
         if (current->IsCallable("Parameter") && current->ChildrenSize() == 2 && current->Head().IsAtom()) {
-            const auto input = current->Head().Content();
-            if (input.size() > 128 || (inputs.size() == MaxInputs && !inputs.contains(TString(input)))) {
+            if (current->Head().Content().size() > 128) {
+                truncated = true;
+                break;
+            }
+            const auto input = NExplain::FormatParameter(current->Head().Content());
+            if (input.size() > 128 || (inputs.size() == MaxInputs && !inputs.contains(input))) {
                 truncated = true;
                 break;
             }

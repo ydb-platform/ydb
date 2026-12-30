@@ -154,7 +154,8 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .NotUnderDeleting()
-                .IsTableIndex();
+                .IsTableIndex()
+                .NotUnderOperation();
 
             if (!context.IsAllowedPrivateTables) {
                 checks.IsCommonSensePath();
@@ -192,7 +193,10 @@ public:
         TTableIndexInfo::TPtr indexData = context.SS->Indexes.at(indexPath->PathId);
         TTableIndexInfo::TPtr newIndexData = indexData->CreateNextVersion();
         Y_ABORT_UNLESS(newIndexData);
-        newIndexData->State = tableIndexAlter.GetState();
+        // An index that lost its metadata stays Invalid
+        if (indexData->Type != NKikimrSchemeOp::EIndexTypeInvalid) {
+            newIndexData->State = tableIndexAlter.GetState();
+        }
 
         if (tableIndexAlter.HasVectorIndexKmeansTreeDescription()) {
             newIndexData->SpecializedIndexDescription = tableIndexAlter.GetVectorIndexKmeansTreeDescription();

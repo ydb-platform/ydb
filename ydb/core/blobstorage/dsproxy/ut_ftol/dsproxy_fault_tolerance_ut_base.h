@@ -46,7 +46,7 @@ public:
         const ui32 numDisks = Runtime.VDisks.size();
         for (ui64 mask = 0; mask < ((ui64)1 << numDisks); ++mask) {
             TBlobStorageGroupInfo::TGroupVDisks disks = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&Info->GetTopology(), mask);
-            bool fits = Info->GetQuorumChecker().CheckFailModelForGroup(disks);
+            bool fits = TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(disks);
             (fits ? FaultsFittingFailModel : FaultsExceedingFailModel).emplace(std::move(disks));
         }
     }
@@ -70,7 +70,7 @@ public:
 
     TAutoPtr<TEvBlobStorage::TEvPutResult> PutWithResult(const TLogoBlobID& id, const TString& buffer,
             TEvBlobStorage::TEvPut::ETactic tactic = TEvBlobStorage::TEvPut::TacticDefault) {
-        SendToBSProxy(GetActorContext(), Info->GroupID, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max(),
+        SendToBSProxy(GetActorContext(), Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max(),
                     NKikimrBlobStorage::TabletLog, tactic));
         auto resp = WaitForSpecificEvent<TEvBlobStorage::TEvPutResult>(&TFaultToleranceTestBase::ProcessUnexpectedEvent);
         CTEST << (TStringBuilder() << "PutResult: " << resp->Get()->ToString() << Endl);
@@ -159,7 +159,7 @@ public:
     }
 
     NKikimrProto::EReplyStatus GetBlob(const TLogoBlobID& id, bool mustRestoreFirst, TString *data, bool isRepl = false) {
-        auto query = std::make_unique<TEvBlobStorage::TEvGet>(id, 0U /*shift*/, 0U /*size*/, TInstant::Max(),
+        auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0U /*shift*/, 0U /*size*/, TInstant::Max(),
             NKikimrBlobStorage::FastRead, mustRestoreFirst, !data);
         query->PhantomCheck = isRepl;
         SendToBSProxy(GetActorContext(), Info->GroupID, query.release());

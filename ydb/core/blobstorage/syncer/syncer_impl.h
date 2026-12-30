@@ -1,6 +1,7 @@
 #pragma once
 
 #include "defs.h"
+#include "syncer.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/core/base/blobstorage.h>
@@ -9,6 +10,8 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h> // for TEvNodeConfigInvokeOnRootResult
+
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/hash_set.h>
 
@@ -19,11 +22,25 @@ namespace NKikimr::NGroupSyncer {
         const TGroupId SourceGroupId;
         const TGroupId TargetGroupId;
         std::shared_ptr<TSyncerDataStats> SyncerDataStats;
+        ::NMonitoring::TDynamicCounters::TCounterPtr PayloadBytesWritten;
+
+        // Counters of the stage being synced, shared by all the syncers of the node: the times are summed over the syncers,
+        // and the scans of the source and the target run at the same time.
+        struct TScanCounters {
+            ::NMonitoring::TDynamicCounters::TCounterPtr Pages; // including the empty one a scan ends with
+            ::NMonitoring::TDynamicCounters::TCounterPtr Items; // blocks, barriers and blobs, without duplicates from VDisks
+            ::NMonitoring::TDynamicCounters::TCounterPtr ReplyBytes; // as VDisks have sent them, duplicates included
+            ::NMonitoring::TDynamicCounters::TCounterPtr Microsec; // from sending a request (having got its quota) to the reply
+        };
+        std::array<TScanCounters, 2> ScanCounters; // indexed by toTargetGroup
+        ::NMonitoring::TDynamicCounters::TCounterPtr QuotaWaitMicrosec;
+
         TString LogId;
         NKikimrBridge::TGroupState::EStage Stage;
         bool Finished = false;
         ui32 Step = 0;
         std::deque<TLogoBlobID> RestoreQueue;
+        size_t UnverifiedTargetBlobs = 0;
         std::deque<TLogoBlobID> AbsenceQueue; // target blobs with keep flag, to be released if the synced piles lack them
         struct TSourceBlobFlags {
             bool Keep = false;
@@ -72,6 +89,7 @@ namespace NKikimr::NGroupSyncer {
         struct TQueryPayload {
             bool ToTargetGroup;
             std::shared_ptr<TAbsenceCheck> AbsenceCheck;
+            TMonotonic ScanStarted; // when the assimilate request was sent
         };
 
         const ui32 MaxQueriesInFlight = 16;
@@ -79,6 +97,7 @@ namespace NKikimr::NGroupSyncer {
         THashMap<ui64, TQueryPayload> Payloads;
         std::deque<std::tuple<std::unique_ptr<IEventHandle>, ui64>> QuotaQueue; // queries with in-flight slots waiting for quota
         bool WaitingForQuota = false; // the first query in QuotaQueue has its quota taken and waits for the time to come
+        TMonotonic QuotaWaitStarted;
         std::deque<std::tuple<std::unique_ptr<IEventHandle>, ui64>> PendingQueries; // handle and bytes to charge
         // The blobs read already go first, as a restart of the syncer loses them and reads for them are paid for. Reads don't
         // starve, because every put comes from a read that has finished.
@@ -100,7 +119,9 @@ namespace NKikimr::NGroupSyncer {
         void IssueQuery(TGroupId groupId, std::unique_ptr<IEventBase> ev, TQueryPayload queryPayload = {},
             ui64 quoterBytes = 0);
         void SendQuery(std::unique_ptr<IEventHandle> handle, ui64 quoterBytes);
+        void DispatchQuery(std::unique_ptr<IEventHandle> handle);
         void ProcessQuotaQueue();
+        void FinishQuotaWait();
         void Handle(TEvBlobStorage::TEvBlockResult::TPtr ev);
         void Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr ev);
         void Handle(TEvBlobStorage::TEvPutResult::TPtr ev);
@@ -117,6 +138,7 @@ namespace NKikimr::NGroupSyncer {
         void ProcessRestoreQueue();
         TSourceBlobFlags TakeSourceBlobFlags(const TLogoBlobID& id);
         bool ScansBlobs() const; // whether the current step merges blobs
+        bool ChecksTargetData() const; // whether the data of every source blob gets checked in the target
         void CountToCopy(const TLogoBlobID& id);
         void CountCopied(const TLogoBlobID& id);
 
@@ -144,6 +166,11 @@ namespace NKikimr::NGroupSyncer {
         std::optional<std::tuple<ui64, ui8>> LastMergedBarriers;
         std::optional<std::tuple<TLogoBlobID>> LastMergedBlobs;
 
+        // The next page of a side is requested before its items run out, otherwise the sides would take turns loading pages as
+        // soon as they differ. A page has about this many items, so a side holds about two pages at most.
+        static constexpr size_t MaxItemsToReadAhead = 10'000;
+
+        void ReadAhead();
         void IssueAssimilateRequest(bool toTargetGroup);
         void Handle(TEvBlobStorage::TEvAssimilateResult::TPtr ev);
     };

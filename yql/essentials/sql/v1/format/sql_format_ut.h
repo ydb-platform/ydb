@@ -1,6 +1,14 @@
 // NOLINTBEGIN(misc-definitions-in-headers)
 #pragma once
 
+Y_UNIT_TEST(KeywordSpellings) {
+    const auto keywords = NSQLFormat::GetKeywords();
+    UNIT_ASSERT(keywords.contains("SELECT"));
+    UNIT_ASSERT(keywords.contains("SKIP"));
+    UNIT_ASSERT(!keywords.contains("TSKIP"));
+    UNIT_ASSERT(!keywords.contains("ID_PLAIN"));
+}
+
 Y_UNIT_TEST(Syntax) {
     TCases cases = {
         {"--!syntax_v0\nselect 1", "--!syntax_v0\nselect 1"},
@@ -262,6 +270,17 @@ Y_UNIT_TEST(ShowCreateExternalTable) {
     setup.Run(cases);
 }
 
+Y_UNIT_TEST(ShowCreateStreamingQuery) {
+    TCases cases = {
+        {"show create streaming query my_query;", "SHOW CREATE STREAMING QUERY my_query;\n"},
+        {"use ydb;show create streaming query `/Root/MyFolder/MyQuery`;",
+         "USE ydb;\n\nSHOW CREATE STREAMING QUERY `/Root/MyFolder/MyQuery`;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
 Y_UNIT_TEST(Use) {
     TCases cases = {
         {"use user;", "USE user;\n"},
@@ -502,6 +521,30 @@ Y_UNIT_TEST(KillSession) {
         {"kill session `ydb://session/3?node_id=1&id=test`",
          "KILL SESSION `ydb://session/3?node_id=1&id=test`;\n"},
         {"KiLl SeSsIoN $session_id", "KILL SESSION $session_id;\n"},
+    };
+
+    TSetup setup;
+    setup.Run(cases);
+}
+
+Y_UNIT_TEST(ModuleOperations) {
+    TCases cases = {
+        {"create module `/Root/app/udfs/geo` from `module_storage`.`geo/v3/geo.tar` with(TYPE='wasm')",
+         "CREATE MODULE `/Root/app/udfs/geo` FROM `module_storage`.`geo/v3/geo.tar` WITH (TYPE = 'wasm');\n"},
+        {"create module geo from `/Root/app/geo_package` with(type='wasm')",
+         "CREATE MODULE geo FROM `/Root/app/geo_package` WITH (type = 'wasm');\n"},
+        {"create module mOdUlE from MoDuLe.moDule with(TyPe='wasm',mOdUlE='value')",
+         "CREATE MODULE mOdUlE FROM MoDuLe.moDule WITH (\n\tTyPe = 'wasm',\n\tmOdUlE = 'value'\n);\n"},
+        {"create module geo from mOdUlE with(TYPE='wasm')",
+         "CREATE MODULE geo FROM mOdUlE WITH (TYPE = 'wasm');\n"},
+        {"create module geo from List with(TYPE='wasm')",
+         "CREATE MODULE geo FROM List WITH (TYPE = 'wasm');\n"},
+        {"create module geo from List.file with(TYPE='wasm')",
+         "CREATE MODULE geo FROM List.file WITH (TYPE = 'wasm');\n"},
+        {"create module geo from storage.List with(TYPE='wasm')",
+         "CREATE MODULE geo FROM storage.List WITH (TYPE = 'wasm');\n"},
+        {"drop module mOdUlE", "DROP MODULE mOdUlE;\n"},
+        {"drop module `/Root/app/udfs/geo`", "DROP MODULE `/Root/app/udfs/geo`;\n"},
     };
 
     TSetup setup;
@@ -1966,6 +2009,47 @@ Y_UNIT_TEST(MatchRecognize) {
     };
     TSetup setup;
     setup.Run(cases);
+}
+
+Y_UNIT_TEST(MatchRecognizeSkipKeywordCase) {
+    const TString expected = TrimIndent(R"sql(
+        SELECT
+            *
+        FROM
+            plato.Input MATCH_RECOGNIZE (
+                AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (a)
+                DEFINE
+                    a AS TRUE
+            )
+        ;
+
+    )sql");
+    TCases cases;
+    for (const TString& keyword : {"skip", "sKiP", "SKIP"}) {
+        TString query = "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH {skip} TO NEXT ROW PATTERN (a) DEFINE a AS TRUE);";
+        SubstGlobal(query, "{skip}", keyword);
+        cases.emplace_back(query, expected);
+    }
+    cases.emplace_back(
+        "SELECT * FROM plato.Input MATCH_RECOGNIZE (AFTER MATCH SKIP TO aCtIoN PATTERN (aCtIoN fIrSt) DEFINE fIrSt AS TRUE);",
+        TrimIndent(R"sql(
+            SELECT
+                *
+            FROM
+                plato.Input MATCH_RECOGNIZE (
+                    AFTER MATCH SKIP TO aCtIoN
+                    PATTERN (aCtIoN fIrSt)
+                    DEFINE
+                        fIrSt AS TRUE
+                )
+            ;
+
+        )sql"));
+    for (bool ansiLexer : {false, true}) {
+        TSetup setup(ansiLexer);
+        setup.Run(cases);
+    }
 }
 
 Y_UNIT_TEST(CreateTableTrailingComma) {

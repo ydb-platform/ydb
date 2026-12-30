@@ -17,10 +17,10 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/log.h>
 
-#include <ydb/core/util/stlog.h>
 
 #include <util/generic/queue.h>
 #include <util/generic/hash_set.h>
+#include <util/string/cast.h>
 #include <util/string/split.h>
 #include <util/system/types.h>
 #include <util/system/mutex.h>
@@ -219,6 +219,7 @@ namespace NKikimr {
                             NJson::TJsonValue row(NJson::JSON_MAP);
                             row["tabletId"] = ToString(ti.TabletId);
                             row["generation"] = ToString(ti.Generation);
+                            row["directBlockGroupIndex"] = ToString(ui32(ti.DirectBlockGroupIndex));
                             const auto barrier = info->EraseBarriers.find({ti.TabletId, ti.DirectBlockGroupIndex});
                             row["barrier"] = barrier == info->EraseBarriers.end() ? TString("No barrier") : ToString(barrier->second);
                             row["fastErasesCount"] = ToString(ti.FastErasesCount);
@@ -236,7 +237,7 @@ namespace NKikimr {
                         inflight.Responses.empty() ? "404 Not Found" : "200 OK")
                         << "\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n"
                         << NJson::WriteJson(result, false);
-                    Send(inflight.Sender, new NMon::TEvHttpInfoRes(response.Str(), inflight.SubRequestId,
+                    Send(inflight.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response.Str(), inflight.SubRequestId,
                         NMon::TEvHttpInfoRes::Custom), 0, inflight.Cookie);
                     Inflight.erase(it);
                     return;
@@ -344,11 +345,11 @@ function renderTablets(panel, data) {
         panel.table = document.createElement('table');
         panel.table.className = 'table pb-mon-tablet-table';
         var header = panel.table.createTHead().insertRow();
-        ['TabletId', 'Generation', 'Barrier', 'Fast erases', 'Lsns count', 'Total space',
+        ['TabletId', 'Generation', 'DBG', 'Barrier', 'Fast erases', 'Lsns count', 'Total space',
             'First lsn', 'Uptime', 'Last lsn', 'Uptime'].forEach(function(label, index) {
             var th = document.createElement('th');
             th.textContent = label;
-            th.style.width = [18, 6, 9, 7, 7, 16, 10, 8, 10, 9][index] + '%';
+            th.style.width = [16, 6, 5, 9, 7, 7, 14, 10, 8, 10, 8][index] + '%';
             header.appendChild(th);
         });
         panel.rows = panel.table.createTBody();
@@ -365,12 +366,14 @@ function renderTablets(panel, data) {
     if (panel.pageLabel.textContent !== label) panel.pageLabel.textContent = label;
     data.tablets.forEach(function(tablet, index) {
         var row = panel.rows.rows[index] || panel.rows.insertRow();
-        ['tabletId', 'generation', 'barrier', 'fastErasesCount', 'lsnsCount', 'space',
+        ['tabletId', 'generation', 'directBlockGroupIndex', 'barrier', 'fastErasesCount', 'lsnsCount', 'space',
             'firstLsn', 'firstLsnUptime', 'lastLsn', 'lastLsnUptime'].forEach(function(key, column) {
             var cell = row.cells[column] || row.insertCell();
-            if (cell.textContent !== tablet[key]) {
-                cell.textContent = tablet[key];
-                cell.title = tablet[key];
+            var value = tablet[key];
+            if (value == null) value = '';
+            if (cell.textContent !== value) {
+                cell.textContent = value;
+                cell.title = value;
             }
         });
     });
@@ -461,8 +464,9 @@ function refresh() {
             if (requestedUrl !== summaryUrl()) { pending = true; return; }
             var doc = new DOMParser().parseFromString(html, 'text/html');
             var fresh = doc.getElementById('pb-mon-content');
+            var freshSettings = doc.getElementById('pb-mon-settings');
             var cur = document.getElementById('pb-mon-content');
-            if (!fresh || !cur) return;
+            if (!fresh || !freshSettings || !cur) return;
             // Keep existing buffer containers and their expanded lists attached to the live DOM.
             var existing = new Map();
             cur.querySelectorAll('.pb-mon-buffer').forEach(function(buffer) { existing.set(buffer.dataset.pb, buffer); });
@@ -476,8 +480,9 @@ function refresh() {
                     cur.appendChild(buffer);
                 }
             });
+            // A timed-out buffer remains listed in the response settings, even without a fresh summary.
             var selectedPBs = new Set();
-            document.querySelectorAll('.pb-mon-pb').forEach(function(c) { if (c.checked) selectedPBs.add(c.value); });
+            freshSettings.querySelectorAll('.pb-mon-pb:checked').forEach(function(c) { selectedPBs.add(c.value); });
             existing.forEach(function(buffer, pb) {
                 if (!selectedPBs.has(pb)) {
                     var panel = buffer.querySelector('.pb-mon-tablets');
@@ -595,6 +600,13 @@ reschedule();
                         str << "<br> Disk operations inflight: " << b->DiskOperationsInflight;
 
                         if (!b->OpStats.empty()) {
+                            const auto formatLatency = [](const NDDisk::TEvPersistentBufferInfo::TLatency& latency) {
+                                if (latency.IsLowerBound) {
+                                    // Preserve the cutoff for fractional open bucket boundaries.
+                                    return "&gt; " + FloatToString(latency.Milliseconds);
+                                }
+                                return Sprintf("%.3f", latency.Milliseconds);
+                            };
                             str << "<h3>Operation latency &amp; IOPS (last 15 sec)</h3>";
                             TABLE_CLASS ("table") {
                                 TABLEHEAD() {
@@ -616,9 +628,9 @@ reschedule();
                                             TABLED() {str << op.Name;}
                                             TABLED() {str << op.RequestsInFlight;}
                                             TABLED() {str << iops;}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP50Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyP99Ms);}
-                                            TABLED() {str << Sprintf("%.3f", op.LatencyMaxMs);}
+                                            TABLED() {str << formatLatency(op.LatencyP50);}
+                                            TABLED() {str << formatLatency(op.LatencyP99);}
+                                            TABLED() {str << formatLatency(op.LatencyMax);}
                                         }
                                     }
                                 }
@@ -643,7 +655,7 @@ reschedule();
                     }
                     str << "</div>";
                 }
-                Send(inflight.Sender, new NMon::TEvHttpInfoRes(str.Str(), inflight.SubRequestId), 0, inflight.Cookie);
+                Send(inflight.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), inflight.SubRequestId), 0, inflight.Cookie);
                 YDB_LOG_DEBUG("TPersistentBufferMonActor::Reply()",
                     {"marker", "BSDD39"},
                     {"responses", inflight.Responses.size()},
@@ -718,7 +730,7 @@ reschedule();
                     inflight.Requests.insert({reqCookie, r.PersistentBufferId});
                     inflight.CookieToService.insert({reqCookie, r.PersistentBufferId});
                     PBuffersInflight[reqCookie] = cookie;
-                    auto infoReq = std::make_unique<NDDisk::TEvGetPersistentBufferInfo>();
+                    auto infoReq = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
                     infoReq->DescribeFreeSpace = inflight.DescribeFreeSpace;
                     infoReq->DescribeTablets = inflight.TabletsOnly;
                     infoReq->TabletsLimit = inflight.TabletsPageSize;
@@ -734,7 +746,7 @@ reschedule();
                     Reply(cookie);
                     return;
                 }
-                Schedule(TDuration::MilliSeconds(5000), new TEvents::TEvWakeup(cookie));
+                Schedule(TDuration::MilliSeconds(5000), NActors::NewEvent<TEvents::TEvWakeup>(cookie));
             }
 
             void Handle(NMon::TEvHttpInfo::TPtr& ev) {
@@ -753,7 +765,7 @@ reschedule();
                         out << "Content-Type: text/plain\r\nConnection: close\r\n\r\n" << msg << "\r\n";
                     }
 
-                    Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
+                    Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
                         ev->Cookie);
                 };
                 // When the settings form is submitted (formPresent=1), an absent checkbox
@@ -844,7 +856,7 @@ reschedule();
                     .SelectedPBs = std::move(selectedPBs),
                 };
                 auto nwId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
-                Send(nwId, new TEvNodeWardenListLocalDDisks(), 0, cookie);
+                Send(nwId, NActors::NewEvent<TEvNodeWardenListLocalDDisks>(), 0, cookie);
                 YDB_LOG_DEBUG("TPersistentBufferMonActor::Handle(TEvHttpInfo)",
                     {"marker", "BSDD37"},
                     {"cookie", cookie});

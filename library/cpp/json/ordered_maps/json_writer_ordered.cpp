@@ -2,6 +2,7 @@
 
 #include <util/charset/utf8.h>
 #include <util/generic/algorithm.h>
+#include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/system/yassert.h>
 
@@ -124,15 +125,18 @@ namespace NJson::NOrderedJson {
     }
 
     TString WriteJson(const TJsonValue* value, bool formatOutput, bool sortkeys, bool validateUtf8) {
-        TStringStream ss;
-        WriteJson(&ss, value, formatOutput, sortkeys, validateUtf8);
-        return ss.Str();
+        TStdStringOutputStream out;
+        TJsonWriterConfig config;
+        config.FormatOutput = formatOutput;
+        config.SortKeys = sortkeys;
+        config.ValidateUtf8 = validateUtf8;
+        config.Unbuffered = true;
+        WriteJson(&out, value, config);
+        return std::move(out).ToTString();
     }
 
     TString WriteJson(const TJsonValue& value, bool formatOutput, bool sortkeys, bool validateUtf8) {
-        TStringStream ss;
-        WriteJson(&ss, &value, formatOutput, sortkeys, validateUtf8);
-        return ss.Str();
+        return WriteJson(&value, formatOutput, sortkeys, validateUtf8);
     }
 
     void WriteJson(IOutputStream* out, const TJsonValue* val, bool formatOutput, bool sortkeys, bool validateUtf8) {

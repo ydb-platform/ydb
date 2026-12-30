@@ -1,9 +1,12 @@
 #include "header.h"
 #include "meta.h"
 
+#include <ydb/core/formats/arrow/accessor/common/const.h>
 #include <ydb/core/formats/arrow/hash/calcer.h>
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/protos/index.pb.h>
 #include <ydb/core/tx/columnshard/engines/storage/chunks/data.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/program/program.h>
 #include <ydb/core/tx/schemeshard/olap/schema/schema.h>
 
@@ -11,6 +14,8 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <library/cpp/deprecated/atomic/atomic.h>
+
+#include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -206,28 +211,54 @@ std::optional<ui64> TIndexMeta::DoCalcCategory(const NArrow::NAccessor::NSubColu
     return result;
 }
 
-bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
-    YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
-    YDB_LOG_VERIFY(proto.HasBloomFilter());
+TConclusionStatus TIndexMeta::ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const {
+    if (auto status = TBase::ValidateForSchema(schema); status.IsFail()) {
+        return status;
+    }
+    const auto* column = schema.GetColumns().GetById(GetColumnId());
+    if (column->GetType().GetTypeId() != NScheme::NTypeIds::JsonDocument) {
+        return TConclusionStatus::Fail("Category Bloom index requires a JsonDocument column");
+    }
+    const auto& accessor = column->GetAccessorConstructor();
+    if (!accessor || accessor.GetClassName() != NArrow::NAccessor::TGlobalConst::SubColumnsDataAccessorName) {
+        return TConclusionStatus::Fail("Category Bloom index requires sub_columns accessor");
+    }
+    if (GetDataExtractor().GetClassName() != TDefaultDataExtractor::GetClassNameStatic()) {
+        return TConclusionStatus::Fail("Category Bloom index requires DEFAULT data extractor");
+    }
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+    if (auto status = TBase::DoDeserializeFromProto(proto); status.IsFail()) {
+        return status;
+    }
+    if (!proto.HasBloomFilter()) {
+        return TConclusionStatus::Fail("Missing BloomFilter section");
+    }
     auto& bFilter = proto.GetBloomFilter();
     {
         auto conclusion = TBase::DeserializeFromProtoImpl(bFilter);
         if (conclusion.IsFail()) {
             YDB_LOG_ERROR("",
                 {"indexParsing", conclusion.GetErrorMessage()});
-            return false;
+            return conclusion;
         }
     }
     FalsePositiveProbability =
         bFilter.HasFalsePositiveProbability() ? bFilter.GetFalsePositiveProbability() : NDefaults::FalsePositiveProbability;
-    for (auto&& i : bFilter.GetColumnIds()) {
-        AddColumnId(i);
+    if (!NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01)) {
+        return TConclusionStatus::Fail("false_positive_probability must be in interval [0.01, 1)");
     }
+    if (bFilter.ColumnIdsSize() != 1 || !bFilter.GetColumnIds(0)) {
+        return TConclusionStatus::Fail("Category Bloom index must reference exactly one nonzero column id");
+    }
+    AddColumnId(bFilter.GetColumnIds(0));
     if (!MutableDataExtractor().DeserializeFromProto(bFilter.GetDataExtractor())) {
-        return false;
+        return TConclusionStatus::Fail("Invalid category Bloom data extractor");
     }
     Initialize();
-    return true;
+    return TConclusionStatus::Success();
 }
 
 void TIndexMeta::DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const {

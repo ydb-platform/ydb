@@ -325,6 +325,37 @@ Y_UNIT_TEST_SUITE(TTransferTests) {
       });
     }
 
+    Y_UNIT_TEST(NoSchemaSync) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        ui64 txId = 100;
+
+        CreateTable(runtime, env, txId);
+
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", R"(
+            Name: "Transfer"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              TransferSpecific {
+                Target {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot/Table"
+                }
+              }
+              ConsistencySettings { Row {} }
+              SchemaSync { Enabled: true }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto desc = DescribePath(runtime, "/MyRoot/Transfer");
+        TestDescribeResult(desc, {NLs::PathExist});
+        UNIT_ASSERT(!desc.GetPathDescription().GetReplicationDescription().GetConfig().HasSchemaSync());
+    }
+
     Y_UNIT_TEST(ConsistencyLevel) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));

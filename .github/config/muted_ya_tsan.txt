@@ -40,10 +40,6 @@ ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery21
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery22
 ydb/core/kqp/federated_query/actors/pq_checkpoint_provider_integration/ut TPqCheckpointProviderIntegration.SourceRecoveryChecksEmptyTimestampRangeWithoutWaitingForData
 ydb/core/kqp/federated_query/actors/pq_checkpoint_provider_integration/ut unittest.sole chunk
-ydb/core/kqp/ut/channels Channels20Spilling.SpillAsyncLoadPreservesOrder1n
-ydb/core/kqp/ut/channels Channels20Spilling.SpillAsyncLoadPreservesOrder2n
-ydb/core/kqp/ut/channels Channels20Spilling.SpillThenEarlyFinishConfirm2n
-ydb/core/kqp/ut/channels Channels20Spilling.SpilledCheckpointAfterFinish2n
 ydb/core/kqp/ut/opt KqpNamedExpressions.NamedExpressionRandomUpsertRevert+UseDataQuery+EnableIndexStreamWrite
 ydb/core/kqp/ut/opt unittest.[*/*] chunk
 ydb/core/kqp/ut/query CS_WriteAffinity.CtasGeneratedDataWithPartitionBy+EnableCsWriteAffinity
@@ -848,7 +844,7 @@ ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeature
 ydb/tests/stress/result_set_format/tests py3test.sole chunk
 ydb/tests/stress/result_set_format/tests test_arrow_workload.py.TestResultSetArrowWorkload.test
 ydb/tests/stress/result_set_format/tests test_value_workload.py.TestResultSetValueWorkload.test
-ydb/tests/stress/s3_backups/tests py3test.sole chunk
+ydb/tests/stress/s3_backups/tests py3test.[test_workload.py] chunk
 ydb/tests/stress/s3_backups/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/simple_queue/tests py3test.sole chunk
 ydb/tests/stress/simple_queue/tests test_workload.py.TestYdbWorkload.test[heavy-column]

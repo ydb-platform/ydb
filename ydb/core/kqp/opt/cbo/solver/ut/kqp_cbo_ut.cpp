@@ -16,6 +16,15 @@ using TKqpOptimizerStatistics = NKikimr::NKqp::TOptimizerStatistics;
 using TKqpJoinAlgoType = NKikimr::NKqp::EJoinAlgoType;
 constexpr auto KqpBaseTable = NKikimr::NKqp::BaseTable;
 
+std::unique_ptr<IOptimizerNew> MakeTestOptimizer(IProviderContext& provider, NYql::TExprContext& ctx, bool shuffleElimination = true) {
+    return std::unique_ptr<IOptimizerNew>(
+        MakeNativeOptimizerNew(provider, {}, ctx, shuffleElimination, MakeSimpleShared<TOrderingsStateMachine>()));
+}
+
+std::shared_ptr<TRelOptimizerNode> MakeTestRelation(TStringBuf label, const NYql::TExprNode::TPtr&, const TKqpOptimizerStatistics& stats) {
+    return std::make_shared<TRelOptimizerNode>(TString(label), stats);
+}
+
 NYql::TExprNode::TPtr MakeLabel(NYql::TExprContext& ctx, const std::vector<TStringBuf>& vars) {
     TVector<NYql::TExprNodePtr> label; label.reserve(vars.size());
 
@@ -38,16 +47,14 @@ Y_UNIT_TEST(Empty) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;
 
-    TCBOSettings settings{};
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(pctx, settings, dummyCtx, false));
+    auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 }
 
 Y_UNIT_TEST(JoinSearch2Rels) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;
 
-    TCBOSettings settings{};
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(pctx, settings, dummyCtx, false));
+    auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 
     auto rel1 = std::make_shared<TRelOptimizerNode>(
         "a",
@@ -82,8 +89,7 @@ Y_UNIT_TEST(JoinSearch3Rels) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;
 
-    TCBOSettings settings{};
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(pctx, settings, dummyCtx, false));
+    auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 
     auto rel1 = std::make_shared<TRelOptimizerNode>("a",
         TKqpOptimizerStatistics(KqpBaseTable, 100000, 1, 0, 1000000));
@@ -131,8 +137,7 @@ Y_UNIT_TEST(JoinSearchYQL19363) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;
 
-    TCBOSettings settings{};
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(pctx, settings, dummyCtx, false));
+    auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 
     TString relName1 = "a,b.c";
     TString colName1 = "a.x";
@@ -208,22 +213,22 @@ Y_UNIT_TEST(JoinSearchYQL19363) {
 
 struct TMockProviderContextYT24403 : public TBaseProviderContext {
     bool IsJoinApplicable(
+        const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>&,
-        const std::shared_ptr<IBaseOptimizerNode>&,
-        const TVector<TJoinColumn>&,
-        const TVector<TJoinColumn>&,
+        const TJoinKeyList&,
+        const TJoinKeyList&,
         TKqpJoinAlgoType joinAlgo,
         EJoinKind
     ) override {
-        CalledIsJoinApplicable.insert(joinAlgo);
+        CalledIsJoinApplicable.emplace(joinAlgo, left->Labels().front());
         return true;
     }
 
     TKqpOptimizerStatistics ComputeJoinStats(
         const TKqpOptimizerStatistics& leftStats,
         const TKqpOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         TKqpJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint
@@ -232,17 +237,11 @@ struct TMockProviderContextYT24403 : public TBaseProviderContext {
         return TBaseProviderContext::ComputeJoinStats(leftStats, rightStats, leftJoinKeys, rightJoinKeys, joinAlgo, joinKind, maybeHint);
     }
 
-    THashSet<TKqpJoinAlgoType> CalledIsJoinApplicable;
+    THashSet<std::pair<TKqpJoinAlgoType, TString>> CalledIsJoinApplicable;
     mutable THashSet<TKqpJoinAlgoType> CalledComputeJoinStats;
 };
 
 Y_UNIT_TEST(JoinSearchYT24403) {
-    TMockProviderContextYT24403 pctx;
-    NYql::TExprContext dummyCtx;
-
-    TCBOSettings settings{};
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(pctx, settings, dummyCtx, false));
-
     const TString relName1 = "a";
     const TString relName2 = "b";
     const TString colName1 = "x";
@@ -267,21 +266,68 @@ Y_UNIT_TEST(JoinSearchYT24403) {
         false
     );
 
-    auto res = optimizer->JoinSearch(op);
-
-    for (auto joinAlgo : NKikimr::NKqp::AllJoinAlgos) {
-        UNIT_ASSERT(pctx.CalledIsJoinApplicable.count(joinAlgo) > 0);
-        UNIT_ASSERT(pctx.CalledComputeJoinStats.count(joinAlgo) > 0);
+    // Both modes must offer every algorithm in both legal orientations.
+    for (bool shuffleElimination : {false, true}) {
+        TMockProviderContextYT24403 pctx;
+        NYql::TExprContext ctx;
+        auto optimizer = MakeTestOptimizer(pctx, ctx, shuffleElimination);
+        auto res = optimizer->JoinSearch(op);
+        UNIT_ASSERT(res != op);
+        for (auto algo : AllJoinAlgos) {
+            UNIT_ASSERT(pctx.CalledIsJoinApplicable.contains(std::pair{algo, relName1}));
+            UNIT_ASSERT(pctx.CalledIsJoinApplicable.contains(std::pair{algo, relName2}));
+            UNIT_ASSERT(pctx.CalledComputeJoinStats.contains(algo));
+        }
     }
+}
+
+Y_UNIT_TEST(ShuffleEliminationBothSides) {
+    TBaseProviderContext provider;
+    NYql::TExprContext ctx;
+    const TVector<TJoinColumn> leftKeys{TJoinColumn("a", "key")};
+    const TVector<TJoinColumn> rightKeys{TJoinColumn("b", "key")};
+    TFDStorage storage;
+    const auto lhs = storage.AddInterestingOrdering(leftKeys, TOrdering::EShuffle);
+    const auto rhs = storage.AddInterestingOrdering(rightKeys, TOrdering::EShuffle);
+    auto fsm = MakeSimpleShared<TOrderingsStateMachine>(std::move(storage), TOrdering::EShuffle);
+
+    const auto cost = [&](TCBOSettings settings, bool reversedInput = false) {
+        auto left = std::make_shared<TRelOptimizerNode>("a", TKqpOptimizerStatistics(KqpBaseTable, 100, 1, 800));
+        auto right = std::make_shared<TRelOptimizerNode>("b", TKqpOptimizerStatistics(KqpBaseTable, 10, 1, 80));
+        left->Stats.LogicalOrderings = fsm->CreateState(lhs);
+        right->Stats.LogicalOrderings = fsm->CreateState(rhs);
+        auto input = reversedInput
+            ? std::make_shared<TJoinOptimizerNode>(right, left, rightKeys, leftKeys, InnerJoin, TKqpJoinAlgoType::Undefined, false, false)
+            : std::make_shared<TJoinOptimizerNode>(left, right, leftKeys, rightKeys, EJoinKind::LeftJoin, TKqpJoinAlgoType::Undefined, false, false);
+        std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(provider, settings, ctx, true, fsm));
+        auto join = optimizer->JoinSearch(input, TOptimizerHints::Parse("JoinType(a b Shuffle)"));
+        UNIT_ASSERT_VALUES_EQUAL(join->JoinAlgo, TKqpJoinAlgoType::GraceJoin);
+        UNIT_ASSERT(join->ShuffleLeftSideBy.empty());
+        UNIT_ASSERT_VALUES_EQUAL(join->ShuffleRightSideBy.empty(), settings.ShuffleEliminationBothSides);
+        UNIT_ASSERT_VALUES_EQUAL(join->LeftJoinKeys.front().RelName, "a");
+        UNIT_ASSERT(join->Stats.LogicalOrderings.ContainsShuffle(lhs));
+        return join->Stats.Cost;
+    };
+
+    // The base provider charges one unit per shuffled row.
+    const double oneShuffle = cost({});
+    TCBOSettings settings{.ShuffleEliminationBothSides = true};
+    UNIT_ASSERT_DOUBLES_EQUAL(cost(settings), oneShuffle - 10, 1e-9);
+    // Costing swaps (b, a) to (a, b). Without an equivalence FD the output must still retain a's ordering.
+    cost(settings, /*reversedInput=*/true);
+
+    // Above the cutoff the same rule applies after join enumeration.
+    settings.ShuffleEliminationJoinNumCutoff = 1;
+    cost(settings);
+    cost(settings, /*reversedInput=*/true);
+    settings.ShuffleEliminationBothSides = false;
+    cost(settings);
 }
 
 Y_UNIT_TEST(ReverseBlockJoinHint) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;
-    auto orderings = MakeSimpleShared<TOrderingsStateMachine>();
-    std::unique_ptr<IOptimizerNew> optimizer = std::unique_ptr<IOptimizerNew>(
-        MakeNativeOptimizerNew(pctx, TCBOSettings{}, dummyCtx, true, orderings)
-    );
+    auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 
     auto left = std::make_shared<TRelOptimizerNode>(
         "left",
@@ -439,20 +485,19 @@ Y_UNIT_TEST(RelCollector) {
 
     TKqpStatsStore kqpStats;
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 
     kqpStats.SetStats(tables[1].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 
     kqpStats.SetStats(tables[0].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
     kqpStats.SetStats(tables[2].Ptr()->Child(0), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 1, 1, 1));
 
-    TVector<TString> labels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto label, auto, auto) { labels.emplace_back(label); }) == true);
-    UNIT_ASSERT(labels.size() == 3);
-    UNIT_ASSERT_STRINGS_EQUAL(labels[0], "orders");
-    UNIT_ASSERT_STRINGS_EQUAL(labels[1], "customer");
-    UNIT_ASSERT_STRINGS_EQUAL(labels[2], "nation");
+    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
+    UNIT_ASSERT_VALUES_EQUAL(rels.size(), 3);
+    UNIT_ASSERT_STRINGS_EQUAL(rels[0]->Label, "orders");
+    UNIT_ASSERT_STRINGS_EQUAL(rels[1]->Label, "customer");
+    UNIT_ASSERT_STRINGS_EQUAL(rels[2]->Label, "nation");
 }
 
 Y_UNIT_TEST(RelCollectorBrokenEquiJoin) {
@@ -467,10 +512,12 @@ Y_UNIT_TEST(RelCollectorBrokenEquiJoin) {
 
     TKqpStatsStore kqpStats;
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
-    UNIT_ASSERT(KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, [&](auto, auto, auto, auto) {}) == false);
+    UNIT_ASSERT(!KqpCollectJoinRelationsWithStats(rels, kqpStats, equiJoin, MakeTestRelation));
 }
 
-void _KqpOptimizeEquiJoinWithCosts(const std::function<IOptimizerNew*()>& optFactory, NYql::TExprContext& ctx) {
+Y_UNIT_TEST(KqpOptimizeEquiJoinWithCostsNative) {
+    NYql::TExprContext ctx;
+    TBaseProviderContext pctx;
     NYql::TTypeAnnotationContext typeCtx;
     TKqpStatsStore kqpStats;
     auto pos = ctx.AppendPosition({});
@@ -501,13 +548,8 @@ void _KqpOptimizeEquiJoinWithCosts(const std::function<IOptimizerNew*()>& optFac
         .Add(joinArgs)
         .Done();
 
-    auto opt = std::unique_ptr<IOptimizerNew>(optFactory());
-    std::function<void(TVector<std::shared_ptr<TRelOptimizerNode>>&, TStringBuf, const NYql::TExprNode::TPtr, const std::shared_ptr<TKqpOptimizerStatistics>&)> providerCollect = [](auto& rels, auto label, auto node, auto stats) {
-        Y_UNUSED(node);
-        auto rel = std::make_shared<TRelOptimizerNode>(TString(label), *stats);
-        rels.push_back(rel);
-    };
-    auto res = KqpOptimizeEquiJoinWithCosts(equiJoin, ctx, typeCtx, kqpStats, 2, *opt, providerCollect);
+    auto opt = MakeTestOptimizer(pctx, ctx);
+    auto res = KqpOptimizeEquiJoinWithCosts(equiJoin, ctx, typeCtx, kqpStats, 2, *opt, MakeTestRelation);
     UNIT_ASSERT(equiJoin.Ptr() != res.Ptr());
     UNIT_ASSERT(equiJoin.Ptr()->ChildrenSize() == res.Ptr()->ChildrenSize());
     UNIT_ASSERT(equiJoin.Maybe<TCoEquiJoin>());
@@ -520,14 +562,56 @@ void _KqpOptimizeEquiJoinWithCosts(const std::function<IOptimizerNew*()>& optFac
     UNIT_ASSERT_STRINGS_EQUAL(expected, resStr);
 }
 
-Y_UNIT_TEST(KqpOptimizeEquiJoinWithCostsNative) {
+Y_UNIT_TEST(TransitiveClosureAcrossTypeConversion) {
     NYql::TExprContext ctx;
-    TBaseProviderContext pctx;
-    std::function<IOptimizerNew*()> optFactory = [&]() {
-        TCBOSettings settings{};
-        return MakeNativeOptimizerNew(pctx, settings, ctx, false);
+    NYql::TTypeAnnotationContext types;
+    TKqpStatsStore stats;
+    const auto pos = ctx.AppendPosition({});
+    const NYql::TTypeAnnotationNode* int64Type = ctx.MakeType<NYql::TDataExprType>(NYql::NUdf::EDataSlot::Int64);
+    const auto* doubleType = ctx.MakeType<NYql::TDataExprType>(NYql::NUdf::EDataSlot::Double);
+    const auto* optionalInt64 = ctx.MakeType<NYql::TOptionalExprType>(int64Type);
+
+    TVector<TExprBase> args;
+    for (TStringBuf label : {"A", "B", "C"}) {
+        TVector<const NYql::TItemExprType*> fields = {
+            ctx.MakeType<NYql::TItemExprType>("k", label == "B" ? doubleType : int64Type),
+            ctx.MakeType<NYql::TItemExprType>("id", label == "B" ? optionalInt64 : int64Type),
+        };
+        auto input = ctx.NewList(pos, {});
+        input->SetTypeAnn(ctx.MakeType<NYql::TListExprType>(ctx.MakeType<NYql::TStructExprType>(fields)));
+        stats.SetStats(input.Get(), std::make_shared<TKqpOptimizerStatistics>(KqpBaseTable, 100, 2, 1000));
+        args.emplace_back(ctx.NewList(pos, {input, ctx.NewAtom(pos, label)}));
+    }
+    auto join = [&](NYql::TExprNode::TPtr left, TStringBuf lhs, TStringBuf rhs) {
+        return ctx.NewList(pos, {ctx.NewAtom(pos, "Inner"), left, ctx.NewAtom(pos, rhs),
+            MakeLabel(ctx, {lhs, "k", lhs, "id"}), MakeLabel(ctx, {rhs, "k", rhs, "id"}), ctx.NewList(pos, {})});
     };
-    _KqpOptimizeEquiJoinWithCosts(optFactory, ctx);
+    args.emplace_back(join(join(ctx.NewAtom(pos, "A"), "A", "B"), "B", "C"));
+    args.emplace_back(ctx.NewList(pos, {}));
+
+    TBaseProviderContext provider;
+    auto optimizer = MakeTestOptimizer(provider, ctx);
+    auto result = KqpOptimizeEquiJoinWithCosts(Build<TCoEquiJoin>(ctx, pos).Add(args).Done(), ctx, types, stats, 4, *optimizer,
+        MakeTestRelation, TOptimizerHints::Parse("JoinOrder((A C) B)")).Cast<TCoEquiJoin>();
+
+    const auto root = result.Arg(3).Cast<TCoEquiJoinTuple>();
+    const auto ac = root.LeftScope().Cast<TCoEquiJoinTuple>();
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Item(0).Value(), "A");
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Item(0).Value(), "C");
+    UNIT_ASSERT_VALUES_EQUAL(ac.LeftKeys().Item(1).Value(), "id");
+    UNIT_ASSERT_VALUES_EQUAL(ac.RightKeys().Item(1).Value(), "id");
+    // Both original comparisons with B.k still apply after joining A to C.
+    THashSet<TString> kRelations;
+    for (size_t i = 0; i < root.LeftKeys().Size(); i += 2) {
+        if (root.LeftKeys().Item(i + 1).Value() == "k") {
+            UNIT_ASSERT_VALUES_EQUAL(root.RightKeys().Item(i).Value(), "B");
+            UNIT_ASSERT_VALUES_EQUAL(root.RightKeys().Item(i + 1).Value(), "k");
+            kRelations.insert(root.LeftKeys().Item(i).StringValue());
+        }
+    }
+    UNIT_ASSERT(kRelations.contains("A") && kRelations.contains("C"));
 }
 
 Y_UNIT_TEST(EquiJoinRebuildKeepsResidualAtItsJoin) {
@@ -559,11 +643,9 @@ Y_UNIT_TEST(EquiJoinRebuildKeepsResidualAtItsJoin) {
         inputs.emplace_back(tree);
         inputs.emplace_back(ctx.NewList(pos, {}));
         auto original = Build<TCoEquiJoin>(ctx, pos).Add(inputs).Done();
-        std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(pctx, {}, ctx, false));
+        auto optimizer = MakeTestOptimizer(pctx, ctx);
         auto result = KqpOptimizeEquiJoinWithCosts(original, ctx, types, stats, 4, *optimizer,
-            [](auto& rels, auto label, auto, auto statistics) {
-                rels.push_back(std::make_shared<TRelOptimizerNode>(TString(label), *statistics));
-            }, TOptimizerHints::Parse(nested ? "JoinOrder(F ((A C) B))" : "JoinOrder((A C) B)"));
+            MakeTestRelation, TOptimizerHints::Parse(nested ? "JoinOrder(F ((A C) B))" : "JoinOrder((A C) B)"));
         if (nested) {
             auto outer = result.Cast<TCoEquiJoin>();
             UNIT_ASSERT_VALUES_EQUAL(outer.ArgCount(), 4);

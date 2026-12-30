@@ -7,7 +7,9 @@
 
 #include "kqp_tasks_graph.h"
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
+#include <ydb/core/kqp/query_plan/query_plan.h>
 
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
@@ -93,8 +95,28 @@ struct THistoryStats {
     std::vector<std::pair<ui64, T>> History;
     ui32 HistorySampleCount = 0;
     void Append(T value);
-    void AppendHistory();
+    void AppendHistory(ui64 nowMs);
     void Pack();
+};
+
+struct TQueryMemoryStats {
+    struct TUsage {
+        ui64 Task = 0;
+        ui64 Extra = 0;
+        ui64 Channel = 0;
+        ui64 Arrow = 0;
+
+        ui64 Total() const {
+            return Task + Extra + Channel + Arrow;
+        }
+    };
+
+    // A replacement manager can start on the same node before the old one's last report arrives.
+    THashMap<NActors::TActorId, TUsage> ByManager;
+    THistoryStats<TUsage> Usage;
+
+    void Update(const NActors::TActorId& manager, const NYql::NDqProto::TDqQueryMemory& memory, ui64 nowMs);
+    void Export(ui64 baseTimeMs, NYql::NDqProto::TDqExecutionStats& stats);
 };
 
 struct TExternalStats : public TTimeMultiSeriesStats {
@@ -285,6 +307,7 @@ struct TStageExecutionStats {
     std::vector<TStageExecutionStats*> InputStages;
     std::vector<TStageExecutionStats*> OutputStages;
     std::unordered_map<ui32, NYql::NDqProto::TDqComputeActorStats> ComputeActors;
+    std::optional<NColumnShard::TScanStats> CsScanStats;
 
     TStageExecutionStats() {
         MemoryUsage.Scale = 1_MB;
@@ -347,6 +370,9 @@ struct TNodeExecutionStats {
 
     THistoryStats<TGlobalMemoryUsage> GlobalMemoryUsage;
 
+    TNodeExecutionStats() {
+        MemoryUsage.Scale = 1_MB;
+    }
     void Resize(ui32 taskCount);
     void SetHistorySampleCount(ui32 historySampleCount);
     void UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage);
@@ -432,13 +458,14 @@ private:
     std::unordered_map<ui32, std::map<ui32, ui32>> ShardsCountByNode;
     std::unordered_map<ui32, bool> UseLlvmByStageId;
     THashMap<ui32, TNodeExecutionStats> NodeStats;
+    TQueryMemoryStats QueryMemory;
     std::unordered_map<ui32, TIngressExternalPartitionStat> ExternalPartitionStats; // FIXME: several ingresses
     ui64 BaseTimeMs = 0;
     std::unordered_map<ui32, TDuration> LongestTaskDurations;
     void ExportAggAsyncStats(TAsyncStats& data, NYql::NDqProto::TDqAsyncStatsAggr& stats);
     void ExportAggAsyncBufferStats(TAsyncBufferStats& data, NYql::NDqProto::TDqAsyncBufferStatsAggr& stats);
 public:
-    THashMap<NYql::NDq::TStageId, TStageExecutionStats> StageStats;
+    THashMap<ui64, TStageExecutionStats> StageStats;
     const Ydb::Table::QueryStatsCollection::Mode StatsMode;
     const TKqpTasksGraph* const TasksGraph = nullptr;
     NYql::NDqProto::TDqExecutionStats* const Result;
@@ -525,7 +552,9 @@ public:
     void UpdateStorageTables(const NYql::NDqProto::TDqTaskStats& taskStats, NKikimrQueryStats::TTxStats* txStats);
     void UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
-    void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
+    void UpdateNodeStats(const NActors::TActorId& manager, const NYql::NDqProto::TEvNodeState& state);
+    void AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta);
+    TColumnResolverFactory GetColumnResolverFactory() const;
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);
     void FillStageDurationUs(NYql::NDqProto::TDqStageStats& stats);
     ui64 EstimateCollectMem();

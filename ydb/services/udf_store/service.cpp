@@ -1,10 +1,12 @@
 #include "cpu_spec.h"
+#include "native_host_config.h"
 #include "service.h"
 
 #include "metadata_subscription/fetcher.h"
 #include "metadata_subscription/storage_paths.h"
 #include "wasm/manifest.h"
 #include "wasm/module_catalog.h"
+#include "wasm/native_host.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
@@ -23,6 +25,32 @@
 namespace NKikimr::NUdfStore {
 
 namespace {
+
+// Native UDFs without host exports still use the MiniKQL plugin ABI.
+bool IsNativeHost(TStringBuf manifest) {
+    NJson::TJsonValue root;
+    return !manifest.empty() && NJson::ReadJsonTree(manifest, &root, false) && root.Has("host_exports");
+}
+
+bool MatchesNativeUpload(const TPendingUdf& pending, const TUdfModule* current) {
+    return current && current->GetType() == EUdfType::NATIVE_UNSAFE && current->GetUid() == pending.Uid && current->GetMd5() == pending.Md5 &&
+           current->GetSize() == pending.ExpectedSize && current->GetManifest() == pending.Manifest;
+}
+
+// Both the module and its linked WASM libraries are versioned independently.
+bool MatchesWasmLoad(const TPendingUdf& pending, const TSnapshot& snapshot) {
+    const auto* current = snapshot.GetUdfByName(pending.Name);
+    if (!current || current->GetType() != EUdfType::WASM || current->GetUid() != pending.Uid || current->GetManifest() != pending.Manifest) {
+        return false;
+    }
+    for (const auto& [name, uid] : pending.LibraryUids) {
+        const auto* library = snapshot.GetLibraryByName(name);
+        if (!library || library->GetUid() != uid) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool ManifestLooksValid(TStringBuf manifest) {
     if (manifest.empty()) {
@@ -45,21 +73,28 @@ TUdfStoreService::TUdfStoreService(
     , EnableUnsafeNativeUdfFlag(config.GetEnableUnsafeNativeUdf())
     , UnsafeNativeUdfDir(config.GetUnsafeNativeUdfDir())
     , EnableWasmUdfFlag(config.GetEnableWasmUdf())
+    , EnableWasmNativeHostImportsFlag(AreWasmNativeHostImportsEnabled(config))
     , CompileCapacity(Max<ui32>(1, config.GetWasmCompileMaxPerDinode()))
     , WasmCpuSpecOverride(config.GetWasmCpuSpecOverride())
     , LocalCpuSpec(DetectLocalCpuSpec(WasmCpuSpecOverride))
 {
 }
 
-bool TUdfStoreService::IsNamePending(const TString& name, EUdfType type) const {
-    auto pred = [&](const TPendingUdf& pending) {
-        return pending.Name == name;
-    };
-    if (type == EUdfType::WASM) {
-        return std::any_of(PendingWasmCompile.begin(), PendingWasmCompile.end(), pred) ||
-               std::any_of(PendingWasmLoad.begin(), PendingWasmLoad.end(), pred);
+bool TUdfStoreService::IsPending(const TUdfModule& udf) const {
+    if (udf.GetType() == EUdfType::WASM) {
+        // A ready replacement can queue behind a loader for the old UID.
+        const auto sameUpload = [&](const TPendingUdf& pending) {
+            return pending.Name == udf.GetName() && pending.Uid == udf.GetUid();
+        };
+        return std::any_of(PendingWasmCompile.begin(), PendingWasmCompile.end(), sameUpload) ||
+               std::any_of(PendingWasmLoad.begin(), PendingWasmLoad.end(), [&](const TPendingUdf& pending) {
+                   return sameUpload(pending) && CurrentSnapshot && MatchesWasmLoad(pending, *CurrentSnapshot);
+               });
     }
-    return std::any_of(PendingNativeUdfs.begin(), PendingNativeUdfs.end(), pred);
+    // Serialize native loads by name. A stale completion queues the current upload.
+    return std::any_of(PendingNativeUdfs.begin(), PendingNativeUdfs.end(), [&](const TPendingUdf& pending) {
+        return pending.Name == udf.GetName();
+    });
 }
 
 bool TUdfStoreService::IsLibraryPending(const TString& name) const {
@@ -86,6 +121,10 @@ bool TUdfStoreService::AreLibraryDependenciesReady(TStringBuf manifest, const TS
     }
     try {
         const auto parsed = NWasm::ParseManifest(manifest);
+        // This path also runs when the controller announces a cached artifact.
+        if (!EnableWasmNativeHostImportsFlag && !parsed.RequiredNativeModules.empty()) {
+            return false;
+        }
         for (const auto& libraryName : parsed.RequiredLibraries) {
             const auto* library = snap->GetLibraryByName(libraryName);
             const auto ready = LocallyReadyLibraries.find(libraryName);
@@ -125,20 +164,26 @@ void TUdfStoreService::EnqueueNativeUdfIfNeeded(const TUdfModule& udf) {
             {"name", name});
         return;
     }
-    // The name becomes a path under UnsafeNativeUdfDir once the body arrives.
-    if (!IsSafeUdfFileName(name)) {
-        YDB_LOG_ERROR("TUdfStoreService: UDF is not usable as a file name, skipping fetch",
-            {"name", name});
+    if (LoadedUdfs.contains(name) || IsPending(udf)) {
         return;
     }
-    if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::NATIVE_UNSAFE)) {
+    const bool host = IsNativeHost(udf.GetManifest());
+    // Never pass a disabled provider to the legacy MiniKQL loader, even on a requeue.
+    if (host && !EnableWasmNativeHostImportsFlag) {
+        return;
+    }
+    if (host ? !NWasm::IsValidNativeModuleName(name) : !IsSafeUdfFileName(name)) {
+        YDB_LOG_ERROR("TUdfStoreService: invalid native UDF name, skipping fetch",
+            {"name", name});
         return;
     }
     PendingNativeUdfs.push_back(TPendingUdf{
         .Name = name,
+        .Uid = udf.GetUid(),
         .Md5 = udf.GetMd5(),
         .ExpectedSize = udf.GetSize(),
         .Type = EUdfType::NATIVE_UNSAFE,
+        .Manifest = udf.GetManifest(),
     });
 }
 
@@ -146,7 +191,7 @@ void TUdfStoreService::EnqueueWasmCompileIfNeeded(const TUdfModule& udf, const T
     if (!AreLibraryDependenciesReady(udf.GetManifest(), snapshot)) {
         return;
     }
-    if (IsNamePending(udf.GetName(), EUdfType::WASM)) {
+    if (IsPending(udf)) {
         return;
     }
     // This node does not decide to compile anything on its own: it reports the
@@ -157,7 +202,7 @@ void TUdfStoreService::EnqueueWasmCompileIfNeeded(const TUdfModule& udf, const T
 
 void TUdfStoreService::EnqueueWasmLoadIfNeeded(const TUdfModule& udf, const TSnapshot* snapshot) {
     const TString& name = udf.GetName();
-    if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::WASM)) {
+    if (LoadedUdfs.contains(name) || IsPending(udf)) {
         return;
     }
     // Same snapshot the refresh is applying: CurrentSnapshot is still the previous
@@ -249,8 +294,9 @@ void TUdfStoreService::UnloadWasmUdfsDependingOnLibrary(const TString& libraryNa
             continue;
         }
         LoadedUdfs.erase(name);
+        // The current snapshot still describes the old library. A ready
+        // notification will enqueue the module against the new dependency.
         UnloadWasmUdf(name);
-        EnqueueWasmLoadIfNeeded(udf);
     }
 }
 
@@ -264,7 +310,7 @@ void TUdfStoreService::Bootstrap() {
     ArtifactChunksTablePath = GetArtifactChunksTablePath(LocalCpuSpec);
 
     Become(&TUdfStoreService::StateMain);
-    Register(new TUdfStoreInitializer(SelfId(), KvStorageMedia));
+    Register(new TUdfStoreInitializer(SelfId(), EnableUnsafeNativeUdfFlag, KvStorageMedia));
 }
 
 void TUdfStoreService::EnsureArtifactTable() {
@@ -357,8 +403,8 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 {"type", udf.GetType()},
                 {"size", udf.GetSize()});
         } else if (existing->GetUid() != udf.GetUid() || existing->GetMd5() != udf.GetMd5() || existing->GetSize() != udf.GetSize() ||
-                   existing->GetVersion() != udf.GetVersion() ||
-                   (udf.GetType() == EUdfType::WASM && existing->GetManifest() != udf.GetManifest()))
+                   existing->GetVersion() != udf.GetVersion() || existing->GetType() != udf.GetType() ||
+                   existing->GetManifest() != udf.GetManifest())
         {
             YDB_LOG_INFO("TUdfStoreService: UDF changed",
                 {"name", name},
@@ -368,8 +414,10 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 {"newSize", udf.GetSize()});
             LoadedUdfs.erase(name);
             FetchRetryCounts.erase(name);
-            if (udf.GetType() == EUdfType::WASM) {
+            if (existing->GetType() == EUdfType::WASM) {
                 UnloadWasmUdf(name);
+            } else if (IsNativeHost(existing->GetManifest())) {
+                NWasm::GetWasmModuleCatalog().UnregisterNative(name);
             }
         }
         switch (udf.GetType()) {
@@ -421,6 +469,8 @@ void TUdfStoreService::Handle(NMetadata::NProvider::TEvRefreshSubscriberData::TP
                 FetchRetryCounts.erase(name);
                 if (udf.GetType() == EUdfType::WASM) {
                     UnloadWasmUdf(name);
+                } else if (IsNativeHost(udf.GetManifest())) {
+                    NWasm::GetWasmModuleCatalog().UnregisterNative(name);
                 } else if (!UnsafeNativeUdfDir.empty() && IsSafeUdfFileName(name)) {
                     const TFsPath path = TFsPath(UnsafeNativeUdfDir) / name;
                     if (NFs::Exists(path.GetPath())) {
@@ -456,11 +506,22 @@ void TUdfStoreService::UnloadWasmUdf(const TString& name) {
     if (auto* dynamicRegistry = NKqp::AsDynamicFunctionRegistry(FunctionRegistry.Get())) {
         dynamicRegistry->RemoveModuleIfOwned(name, TStringBuilder() << "wasm:" << name);
     }
-    LoadedUdfs.erase(name);
     NWasm::GetWasmModuleCatalog().Unregister(name);
 }
 
 void TUdfStoreService::FetchNextNativeBody() {
+    // Metadata can change while a different library is being downloaded.
+    while (!PendingNativeUdfs.empty() && CurrentSnapshot) {
+        const auto& pending = PendingNativeUdfs.front();
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (MatchesNativeUpload(pending, current)) {
+            break;
+        }
+        PendingNativeUdfs.pop_front();
+        if (current && current->GetType() == EUdfType::NATIVE_UNSAFE) {
+            EnqueueNativeUdfIfNeeded(*current);
+        }
+    }
     if (PendingNativeUdfs.empty()) {
         NativeFetchInProgress = false;
         return;
@@ -469,8 +530,8 @@ void TUdfStoreService::FetchNextNativeBody() {
     NativeFetchInProgress = true;
     const auto& pending = PendingNativeUdfs.front();
 
-    Register(
-        new TKvBodyReadActor(SelfId(), pending.Name, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry, pending.ExpectedSize));
+    Register(new TKvBodyReadActor(SelfId(), pending.Name, pending.Uid, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry,
+        pending.ExpectedSize, IsNativeHost(pending.Manifest) ? pending.Manifest : TString{}));
 }
 
 void TUdfStoreService::FetchNextLibraryCompile() {
@@ -495,11 +556,18 @@ void TUdfStoreService::FetchNextWasmCompile() {
     WasmCompileInProgress = true;
     const auto& pending = PendingWasmCompile.front();
 
-    Register(new TWasmCompileActor(SelfId(), pending.Name, pending.Manifest, LocalCpuSpec, ModulesTablePath, ModuleChunksTablePath,
+    Register(new TWasmCompileActor(SelfId(), pending.Name, pending.Uid, pending.Manifest, LocalCpuSpec, ModulesTablePath, ModuleChunksTablePath,
         ArtifactTablePath, ArtifactChunksTablePath, pending.LibraryUids));
 }
 
 void TUdfStoreService::FetchNextWasmLoad() {
+    // A queued version can be superseded before the active loader finishes.
+    while (!PendingWasmLoad.empty() && CurrentSnapshot) {
+        if (MatchesWasmLoad(PendingWasmLoad.front(), *CurrentSnapshot)) {
+            break;
+        }
+        PendingWasmLoad.pop_front();
+    }
     if (PendingWasmLoad.empty()) {
         WasmLoadInProgress = false;
         return;
@@ -574,7 +642,13 @@ void TUdfStoreService::Handle(TEvWasmCompileResponse::TPtr& ev) {
             {"name", name},
             {"errorMessage", ev->Get()->ErrorMessage});
     } else if (ev->Get()->Success) {
-        PendingWasmLoad.push_back(std::move(pending));
+        // The controller can assign builds that this node never requested.
+        // Apply the same local policy as for a ready artifact, and still
+        // acknowledge the build even if the module cannot be loaded here.
+        const auto* udf = CurrentSnapshot ? CurrentSnapshot->GetUdfByName(name) : nullptr;
+        if (udf && udf->GetUid() == pending.Uid && udf->GetType() == EUdfType::WASM) {
+            EnqueueWasmLoadIfNeeded(*udf);
+        }
         YDB_LOG_INFO("TUdfStoreService: WASM UDF compiled for cpu_spec",
             {"name", name},
             {"localCpuSpec", LocalCpuSpec});
@@ -626,7 +700,30 @@ void TUdfStoreService::Handle(TEvReadBodyResponse::TPtr& ev) {
         WasmLoadInProgress = false;
     }
 
+    if (fromWasm && CurrentSnapshot && !MatchesWasmLoad(pending, *CurrentSnapshot)) {
+        // The loader may have registered the previous version after a refresh.
+        // Only one WASM loader runs at a time, so it is safe to unregister it
+        // before starting the next one.
+        UnloadWasmUdf(pending.Name);
+        FetchNextWasmLoad();
+        return;
+    }
+    if (fromNative && CurrentSnapshot) {
+        // A delete or replacement may have overtaken the KV read. Only the
+        // service actor can publish a provider, after checking the snapshot.
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (!MatchesNativeUpload(pending, current)) {
+            if (current && current->GetType() == EUdfType::NATIVE_UNSAFE) {
+                EnqueueNativeUdfIfNeeded(*current);
+            }
+            FetchNextNativeBody();
+            return;
+        }
+    }
     if (ev->Get()->Success) {
+        if (fromNative && ev->Get()->NativeHost) {
+            NWasm::GetWasmModuleCatalog().RegisterNative(std::move(ev->Get()->NativeHost));
+        }
         LoadedUdfs.insert(pending.Name);
         FetchRetryCounts.erase(pending.Name);
         if (pending.Type == EUdfType::WASM) {

@@ -30,7 +30,7 @@ public:
     }
 
     void Bootstrap() {
-        this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, false,
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportSchemeUploadResult>(ExportId, ItemIdx, false,
             GetExportDisabledMessage<TSettings>()
         ));
         this->PassAway();
@@ -55,7 +55,7 @@ public:
     }
 
     void Bootstrap() {
-        this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, false,
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportUploadMetadataResult>(ExportId, false,
             GetExportDisabledMessage<TSettings>()
         ));
         this->PassAway();
@@ -68,10 +68,11 @@ private:
 
 template <typename TSettings>
 IActor* CreateSchemeUploader(TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const TSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 ) {
-    Y_UNUSED(sourcePathId, settings, databaseRoot, metadata, enablePermissions, enableChecksums, iv);
+    Y_UNUSED(sourcePathId, sourcePathType, settings, databaseRoot, metadata, enablePermissions, enableChecksums, iv);
     return new TSchemeUploaderFallback<TSettings>(schemeShard, exportId, itemIdx);
 }
 
@@ -89,7 +90,7 @@ public:
 
 private:
     void Fail() {
-        Send(SchemeShard, new TEvPrivate::TEvExportCompletionUploadResult(
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportCompletionUploadResult>(
             ExportId, ItemIdx, false, GetExportDisabledMessage<Ydb::Export::ExportToS3Settings>()));
         PassAway();
     }
@@ -106,16 +107,39 @@ private:
     const ui32 ItemIdx;
 };
 
+template <typename TSettings>
 IActor* CreateExportCompletionUploader(
     TActorId schemeShard,
     ui64 exportId,
     ui32 itemIdx,
-    const Ydb::Export::ExportToS3Settings& settings,
-    const TString& destinationPrefix)
+    const TSettings& settings,
+    const TString& destinationPrefix,
+    const TString& checksumJson,
+    bool enableChecksums,
+    const TMaybe<NBackup::TEncryptionIV>& iv)
 {
-    Y_UNUSED(settings, destinationPrefix);
+    Y_UNUSED(settings, destinationPrefix, checksumJson, enableChecksums, iv);
     return new TExportCompletionUploaderFallback(schemeShard, exportId, itemIdx);
 }
+
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToS3Settings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
+template IActor* CreateExportCompletionUploader(
+    TActorId,
+    ui64,
+    ui32,
+    const Ydb::Export::ExportToFsSettings&,
+    const TString&,
+    const TString&,
+    bool,
+    const TMaybe<NBackup::TEncryptionIV>&);
 
 template <typename TSettings>
 NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui64 exportId,
@@ -128,12 +152,14 @@ NActors::IActor* CreateExportMetadataUploader(NActors::TActorId schemeShard, ui6
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToS3Settings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const Ydb::Export::ExportToS3Settings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );
 
 template IActor* CreateSchemeUploader<Ydb::Export::ExportToFsSettings>(
     TActorId schemeShard, ui64 exportId, ui32 itemIdx, TPathId sourcePathId,
+    NKikimrSchemeOp::EPathType sourcePathType,
     const Ydb::Export::ExportToFsSettings& settings, const TString& databaseRoot, NBackup::TMetadata metadata,
     bool enablePermissions, bool enableChecksums, const TMaybe<NBackup::TEncryptionIV>& iv
 );

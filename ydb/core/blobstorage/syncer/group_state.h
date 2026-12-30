@@ -10,33 +10,21 @@
 #include <array>
 #include <optional>
 
+namespace NKikimrBlobStorage {
+    class TEvVStatusResult;
+}
+
 namespace NKikimr::NGroupSyncer {
 
 using TFailRealmStates = std::array<EMirror3dcFailRealmState, 3>;
-
-using TExcludedRealms = std::array<bool, 3>;
-
-inline std::optional<TMirror3dcGroupConfiguration> NextDataCenterTransition(
-        const TMirror3dcGroupConfiguration& current, const TExcludedRealms& excluded) {
-    // Return available realms first when the target swaps two data centers.
-    for (bool takeDown : {false, true}) {
-        for (ui32 realm = 0; realm < excluded.size(); ++realm) {
-            if (excluded[realm] == takeDown && IsDown(current.Realms[realm]) != takeDown) {
-                if (auto next = ChangeMirror3dcRealmAvailability(current, realm, takeDown)) {
-                    return next;
-                }
-            }
-        }
-    }
-    return std::nullopt;
-}
 
 struct TGroupReplicationInfo {
     ui32 Generation = 0;
     std::shared_ptr<TBlobStorageGroupInfo::TTopology> Topology;
     TFailRealmStates States;
     std::optional<EMirror3dcGroupState> GroupState;
-    std::optional<TExcludedRealms> TargetExcluded;
+    // A policy step needs a fresh durability quorum. Recovery steps also run repair first.
+    std::optional<TMirror3dcGroupConfiguration> PolicyStep;
     struct TVDisk {
         TVDiskID Id;
         TActorId ActorId;
@@ -72,6 +60,12 @@ struct TEvGroupState {
     // Acknowledge the proposal cookie after processing. A committed generation arrives in TEvUpdate.
     struct TEvProposalResult : TEventLocal<TEvProposalResult, EvProposalResult> {};
 };
+
+bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected);
+
+// Leaving remains readable. A Recovering realm contributes to the target
+// write quorum only when active SoloRecovery requires copies in both realms.
+bool IsTransitionVoter(EMirror3dcGroupState target, EMirror3dcFailRealmState role);
 
 IActor* CreateGroupStateActor(const TActorId& ownerId);
 

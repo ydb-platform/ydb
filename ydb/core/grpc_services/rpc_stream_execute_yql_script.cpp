@@ -119,11 +119,11 @@ public:
         auto as = TActivationContext::ActorSystem();
 
         RequestPtr()->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvents::TEvWakeup(EStreamRpcWakeupTag::ClientLostTag));
+            as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EStreamRpcWakeupTag::ClientLostTag));
         });
 
         RequestPtr()->SetStreamingNotify([selfId, as](size_t left) {
-            as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
+            as->Send(selfId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         });
 
         Proceed(ctx);
@@ -176,7 +176,7 @@ private:
             .SetUseCancelAfter(false)
             .SetSyntax(req->syntax());
 
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>(
             NKikimrKqp::QUERY_ACTION_EXECUTE,
             NKikimrKqp::QUERY_TYPE_SQL_SCRIPT_STREAMING,
             SelfId(),
@@ -192,7 +192,7 @@ private:
             settings
         );
 
-        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release(), 0, 0, Request_->GetWilsonTraceId())) {
+        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.release(), 0, 0, Request_->GetWilsonTraceId())) {
             return ReplyFinishStream("Couldn't send request to KqpProxy");
         }
     }
@@ -306,8 +306,7 @@ private:
                 return SendDataQueryResultPart(ctx);
             } else {
                 // Send ack to gateway request handler actor
-                auto resp = MakeHolder<NKqp::TEvKqp::TEvDataQueryStreamPartAck>();
-                ctx.Send(GatewayRequestHandlerActorId_, resp.Release());
+                ctx.Send(GatewayRequestHandlerActorId_, NActors::NewEvent<NKqp::TEvKqp::TEvDataQueryStreamPartAck>());
                 DataQueryStreamContext.Reset();
                 return;
             }
@@ -375,7 +374,7 @@ private:
             {"selfId", this->SelfId()},
             {"timeout", timeout});
 
-        auto *ev = new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup(EStreamRpcWakeupTag::ClientTimeoutTag));
+        auto *ev = IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(EStreamRpcWakeupTag::ClientTimeoutTag));
         ClientTimeoutTimerCookieHolder_.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, timeout, ev, 0, ClientTimeoutTimerCookieHolder_.Get());
     }

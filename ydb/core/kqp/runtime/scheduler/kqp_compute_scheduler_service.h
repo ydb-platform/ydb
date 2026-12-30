@@ -4,7 +4,10 @@
 #include "tree/static.h"
 
 #include <ydb/core/base/events.h>
-#include <ydb/core/kqp/counters/kqp_counters.h>
+#include <library/cpp/monlib/dynamic_counters/counters.h>
+
+#include <util/system/mutex.h>
+#include <util/system/rwlock.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 
 namespace NKikimr::NKqp::NScheduler {
@@ -13,7 +16,7 @@ class TCpuGuaranteeError : public yexception {};
 
 class TComputeScheduler : public std::enable_shared_from_this<TComputeScheduler> {
 public:
-    TComputeScheduler(const TIntrusivePtr<TKqpCounters>& counters, const TOptions& options);
+    TComputeScheduler(const NMonitoring::TDynamicCounterPtr& counters, const TOptions& options);
 
     void ToggleEnabled(bool enable) {
         Enabled = enable;
@@ -46,11 +49,15 @@ public:
     // so the database and the pool are created if needed. An empty pool means the default one.
     NHdrf::NDynamic::TPoolPtr GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
 
-    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId);
+    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+        const NHdrf::TQueryId& queryId);
+    std::pair<NHdrf::NDynamic::TQueryPtr, TSchedulableMemoryPtr> AddOrUpdateQuery(
+        const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+        const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand);
     NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     bool RemoveQuery(const NHdrf::TQueryId& queryId, bool isForceRemove = false);
 
-    void UpdateFairShare();
+    NHdrf::NSnapshot::TRootPtr UpdateFairShare();
 
     // Returns per-leaf-pool CpuFairShare / TotalCpu, normalized to [0..1].
     THashMap<NHdrf::TFullPoolId, double> GetLeafPoolFairShares() const;
@@ -68,12 +75,14 @@ private:
     std::atomic<bool> Enabled;
     const bool MemoryEnabled;
 
-    TRWMutex Mutex;
-    TMutex UpdateMutex; // serializes snapshot accounting and publication
+    TMutex UpdateMutex; // serializes snapshot accounting and publication; acquire before Mutex
+
     struct TQueryState {
         ui64 AddQueryCount;
         NHdrf::NDynamic::TQueryPtr Query;
     };
+
+    TRWMutex Mutex;
     NHdrf::NDynamic::TRootPtr Root;                 // protected by Mutex
     THashMap<NHdrf::TQueryId, TQueryState> Queries; // protected by Mutex
 
@@ -82,7 +91,7 @@ private:
     THashMap<NHdrf::TFullPoolId, NHdrf::NDynamic::TQueryPtr> ReadQueries; // protected by Mutex
 
     const TDelayParams DelayParams;
-    TIntrusivePtr<TKqpCounters> KqpCounters;
+    NMonitoring::TDynamicCounterPtr KqpCounters;
 
     struct {
         NMonitoring::TDynamicCounters::TCounterPtr UpdateFairShare;
@@ -133,6 +142,7 @@ struct TEvAddQuery : public TEventLocal<TEvAddQuery, TEvents::EvAddQuery> {
     TString DatabaseId;
     TString PoolId;
     NHdrf::TQueryId QueryId;
+    ui64 InitialMemoryDemand = 0;
 };
 
 struct TEvRemoveQuery : public TEventLocal<TEvRemoveQuery, TEvents::EvRemoveQuery> {
@@ -142,6 +152,8 @@ struct TEvRemoveQuery : public TEventLocal<TEvRemoveQuery, TEvents::EvRemoveQuer
 
 struct TEvQueryResponse : public TEventLocal<TEvQueryResponse, TEvents::EvQueryResponse> {
     NHdrf::NDynamic::TQueryPtr Query;
+    // Holds InitialMemoryDemand on Query->MemoryDemand until the caller hands off to task allocation or cancels.
+    TSchedulableMemoryPtr InitialMemory;
 };
 
 } // namespace NKikimr::NKqp::NScheduler
@@ -154,5 +166,4 @@ namespace NKikimr::NKqp {
     NScheduler::TComputeSchedulerPtr CreateKqpComputeScheduler(
         const NMonitoring::TDynamicCounterPtr& counters,
         const NKikimrConfig::TAppConfig& appConfig);
-    IActor* CreateKqpComputeSchedulerService(TDuration updateFairSharePeriod);
 }

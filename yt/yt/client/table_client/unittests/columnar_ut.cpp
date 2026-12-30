@@ -1,14 +1,343 @@
 #include <yt/yt/client/table_client/columnar.h>
+#include <yt/yt/client/table_client/columnar_data_weight.h>
 #include <yt/yt/client/table_client/logical_type.h>
+#include <yt/yt/client/table_client/row_batch.h>
 
 #include <yt/yt/client/table_client/unittests/helpers/helpers.h>
 
 #include <yt/yt/core/test_framework/framework.h>
 
 #include <array>
+#include <bit>
+#include <cmath>
 
 namespace NYT::NTableClient {
 namespace {
+
+////////////////////////////////////////////////////////////////////////////////
+
+void CheckColumnarDataWeights(const IUnversionedColumnarRowBatch::TColumn& column)
+{
+    ValidateColumnForWrite(column, column.ValueCount);
+    for (int rowCount = 0; rowCount <= column.ValueCount; ++rowCount) {
+        std::vector<i64> weights(rowCount, 7);
+        i64 maxWeight;
+        AccumulateColumnarDataWeights(column, TMutableRange(weights), &maxWeight);
+        i64 expectedMaxWeight = 0;
+        for (int rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
+            auto weight = GetDataWeight(ReadColumnarValue(column, rowIndex));
+            EXPECT_EQ(7 + weight, weights[rowIndex]);
+            expectedMaxWeight = std::max(expectedMaxWeight, weight);
+        }
+        EXPECT_EQ(expectedMaxWeight, maxWeight);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TReadColumnarValueTest, DenseAndDictionaryOffsets)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui64, 4> values{0, 17, 23, 42};
+    TColumn dense{
+        .Id = 5,
+        .StartIndex = 1,
+        .ValueCount = 3,
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::Uint64),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 64,
+            .Data = TRef(values.data(), sizeof(values)),
+        },
+    };
+    EXPECT_EQ(ReadColumnarValue(dense, 0).Data.Uint64, 17u);
+    EXPECT_EQ(ReadColumnarValue(dense, 2, EValueType::Uint64).Data.Uint64, 42u);
+
+    std::array<ui32, 4> indexes{0, 2, 0, 1};
+    TColumn dictionary{
+        .Id = 7,
+        .StartIndex = 1,
+        .ValueCount = 3,
+        .Type = dense.Type,
+        .Dictionary = IUnversionedColumnarRowBatch::TDictionaryEncoding{
+            .ZeroMeansNull = true,
+            .ValueColumn = &dense,
+        },
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 32,
+            .Data = TRef(indexes.data(), sizeof(indexes)),
+        },
+    };
+    EXPECT_EQ(ReadColumnarValue(dictionary, 0).Data.Uint64, 23u);
+    EXPECT_EQ(ReadColumnarValue(dictionary, 0).Id, 7);
+    EXPECT_EQ(ReadColumnarValue(dictionary, 1).Type, EValueType::Null);
+    EXPECT_EQ(ReadColumnarValue(dictionary, 2, EValueType::Uint64).Data.Uint64, 17u);
+    CheckColumnarDataWeights(dense);
+    CheckColumnarDataWeights(dictionary);
+    dictionary.Rle = IUnversionedColumnarRowBatch::TRleEncoding{.ValueColumn = &dense};
+    EXPECT_THROW_WITH_SUBSTRING(ReadColumnarValue(dictionary, 0), "RLE columns");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+template <class TValue>
+void CheckIntegerEncodings()
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    const std::array<TValue, 4> values{0, 2, 4, 6};
+    TColumn column{
+        .StartIndex = 1,
+        .ValueCount = 3,
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::Int64),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = sizeof(TValue) * 8,
+            .BaseValue = 10,
+            .ZigZagEncoded = true,
+            .Data = TRef(values.data(), sizeof(values)),
+        },
+    };
+    ValidateColumnForWrite(column, 3);
+    EXPECT_EQ(6, ReadColumnarValue(column, /*index*/ 0).Data.Int64);
+    EXPECT_EQ(8, ReadColumnarValue(column, /*index*/ 2).Data.Int64);
+    CheckColumnarDataWeights(column);
+
+    column.Type = SimpleLogicalType(ESimpleLogicalValueType::Uint64);
+    column.Values->ZigZagEncoded = false;
+    EXPECT_EQ(12u, ReadColumnarValue(column, /*index*/ 0).Data.Uint64);
+    EXPECT_EQ(16u, ReadColumnarValue(column, /*index*/ 2).Data.Uint64);
+    CheckColumnarDataWeights(column);
+}
+
+TEST(TReadColumnarValueTest, IntegerEncodings)
+{
+    CheckIntegerEncodings<ui8>();
+    CheckIntegerEncodings<ui16>();
+    CheckIntegerEncodings<ui32>();
+    CheckIntegerEncodings<ui64>();
+}
+
+TEST(TReadColumnarValueTest, FloatValues)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    const std::array<float, 5> values{
+        99.0f,
+        -0.0f,
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(),
+        1.25f,
+    };
+    TColumn column{
+        .StartIndex = 1,
+        .ValueCount = 4,
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::Float),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 32,
+            .Data = TRef(values.data(), sizeof(values)),
+        },
+    };
+    ValidateColumnForWrite(column, 4);
+    EXPECT_TRUE(std::signbit(ReadColumnarValue(column, 0).Data.Double));
+    EXPECT_TRUE(std::isinf(ReadColumnarValue(column, 1).Data.Double));
+    EXPECT_TRUE(std::isnan(ReadColumnarValue(column, 2).Data.Double));
+    EXPECT_EQ(1.25, ReadColumnarValue(column, /*index*/ 3).Data.Double);
+    CheckColumnarDataWeights(column);
+    column.Values->BitWidth = 16;
+    EXPECT_THROW_WITH_SUBSTRING(ValidateColumnForWrite(column, 4), "bit width");
+}
+
+TEST(TReadColumnarValueTest, DoubleBitPatterns)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    const std::array values{
+        std::bit_cast<ui64>(-0.0),
+        std::bit_cast<ui64>(std::numeric_limits<double>::infinity()),
+        std::bit_cast<ui64>(std::numeric_limits<double>::quiet_NaN()),
+    };
+    TColumn column{
+        .StartIndex = 0,
+        .ValueCount = std::ssize(values),
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::Double),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 64,
+            .Data = TRef(values.data(), sizeof(values)),
+        },
+    };
+    for (int index = 0; index < std::ssize(values); ++index) {
+        auto value = ReadColumnarValue(column, index);
+        EXPECT_EQ(values[index], std::bit_cast<ui64>(value.Data.Double));
+    }
+}
+
+TEST(TReadColumnarValueTest, EncodedStringOffsetsAndDictionaryNulls)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui32, 3> offsets{1, 0, 3};
+    std::string data = "abbb";
+    TColumn values{
+        .StartIndex = 0,
+        .ValueCount = 3,
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::String),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 32,
+            .Data = TRef(offsets.data(), sizeof(offsets)),
+        },
+        .Strings = IUnversionedColumnarRowBatch::TStringBuffer{
+            .AvgLength = 2,
+            .Data = TRef::FromString(data),
+        },
+    };
+    std::array<ui8, 3> indexes{2, 0, 1};
+    ui8 nullBitmap = 2;
+    TColumn dictionary{
+        .Id = 7,
+        .StartIndex = 0,
+        .ValueCount = 3,
+        .Type = values.Type,
+        .NullBitmap = IUnversionedColumnarRowBatch::TBitmap{TRef::FromPod(nullBitmap)},
+        .Dictionary = IUnversionedColumnarRowBatch::TDictionaryEncoding{
+            .ValueColumn = &values,
+        },
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 8,
+            .Data = TRef(indexes.data(), sizeof(indexes)),
+        },
+    };
+    ValidateColumnForWrite(dictionary, 3);
+    CheckColumnarDataWeights(values);
+    EXPECT_EQ("", ReadColumnarValue(dictionary, 0).AsStringBuf());
+    EXPECT_EQ(EValueType::Null, ReadColumnarValue(dictionary, 1).Type);
+    EXPECT_EQ("bbb", ReadColumnarValue(dictionary, 2).AsStringBuf());
+    CheckColumnarDataWeights(dictionary);
+    dictionary.Dictionary->ZeroMeansNull = true;
+    nullBitmap = 7;
+    EXPECT_EQ("bbb", ReadColumnarValue(dictionary, 0).AsStringBuf());
+    EXPECT_EQ("a", ReadColumnarValue(dictionary, 2).AsStringBuf());
+    CheckColumnarDataWeights(dictionary);
+    indexes[0] = 9;
+    EXPECT_THROW_WITH_SUBSTRING(ReadColumnarValue(dictionary, 0), "dictionary index is out of range");
+    values.Dictionary = dictionary.Dictionary;
+    EXPECT_THROW_WITH_SUBSTRING(ReadColumnarValue(dictionary, /*index*/ 0), "Nested dictionary");
+    EXPECT_THROW_WITH_SUBSTRING(ValidateColumnForWrite(dictionary, 3), "Nested dictionary");
+}
+
+TEST(TColumnarDataWeightTest, BitmapBoundaries)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui64, 70> storage{};
+    std::array<ui64, 2> nulls{ui64{1} << 63, 2};
+    for (auto type : {
+        ESimpleLogicalValueType::Boolean,
+        ESimpleLogicalValueType::Int64,
+        ESimpleLogicalValueType::Double,
+    })
+    {
+        for (int startIndex : {0, 63, 64, 65}) {
+            TColumn column{
+                .StartIndex = startIndex,
+                .ValueCount = 4,
+                .Type = SimpleLogicalType(type),
+                .NullBitmap = IUnversionedColumnarRowBatch::TBitmap{
+                    TRef(nulls.data(), sizeof(nulls)),
+                },
+                .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+                    .BitWidth = type == ESimpleLogicalValueType::Boolean ? 1 : 64,
+                    .Data = TRef(storage.data(), sizeof(storage)),
+                },
+            };
+            CheckColumnarDataWeights(column);
+            column.NullBitmap.reset();
+            CheckColumnarDataWeights(column);
+            column.Values.reset();
+            CheckColumnarDataWeights(column);
+        }
+    }
+}
+
+TEST(TColumnarDataWeightTest, DictionaryWidthsAndUnusedOffsets)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui32, 4> offsets{0, 1, 3, 2};
+    std::string data = "abc";
+    for (auto type : {ESimpleLogicalValueType::String, ESimpleLogicalValueType::Any}) {
+        TColumn values{
+            .StartIndex = 1,
+            .ValueCount = 3,
+            .Type = SimpleLogicalType(type),
+            .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+                .BitWidth = 32,
+                .Data = TRef(offsets.data(), sizeof(offsets)),
+            },
+            .Strings = IUnversionedColumnarRowBatch::TStringBuffer{.Data = TRef::FromString(data)},
+        };
+        auto checkWidth = [&] <class TIndex> () {
+            std::array<TIndex, 4> storage{0, 1, 2, 0};
+            TColumn dictionary{
+                .StartIndex = 1,
+                .ValueCount = 3,
+                .Type = values.Type,
+                .Dictionary = IUnversionedColumnarRowBatch::TDictionaryEncoding{
+                    .ZeroMeansNull = true,
+                    .ValueColumn = &values,
+                },
+                .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+                    .BitWidth = sizeof(TIndex) * 8,
+                    .Data = TRef(storage.data(), sizeof(storage)),
+                },
+            };
+            CheckColumnarDataWeights(dictionary);
+            values.Values.reset();
+            CheckColumnarDataWeights(dictionary);
+            values.Values = IUnversionedColumnarRowBatch::TValueBuffer{
+                .BitWidth = 32,
+                .Data = TRef(offsets.data(), sizeof(offsets)),
+            };
+        };
+        checkWidth.operator()<ui8>();
+        checkWidth.operator()<ui16>();
+        checkWidth.operator()<ui32>();
+        checkWidth.operator()<ui64>();
+    }
+}
+
+TEST(TColumnarDataWeightTest, InvalidReferencedOffsetsAndIndexes)
+{
+    using TColumn = IUnversionedColumnarRowBatch::TColumn;
+    std::array<ui32, 2> offsets{1, 0};
+    std::string data = "a";
+    TColumn values{
+        .StartIndex = 0,
+        .ValueCount = 2,
+        .Type = SimpleLogicalType(ESimpleLogicalValueType::String),
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 32,
+            .Data = TRef(offsets.data(), sizeof(offsets)),
+        },
+        .Strings = IUnversionedColumnarRowBatch::TStringBuffer{.Data = TRef::FromString(data)},
+    };
+    ui64 index = 1;
+    TColumn dictionary{
+        .StartIndex = 0,
+        .ValueCount = 1,
+        .Type = values.Type,
+        .Dictionary = IUnversionedColumnarRowBatch::TDictionaryEncoding{.ValueColumn = &values},
+        .Values = IUnversionedColumnarRowBatch::TValueBuffer{
+            .BitWidth = 64,
+            .Data = TRef::FromPod(index),
+        },
+    };
+    std::array<i64, 1> weights{};
+    i64 maxWeight;
+    EXPECT_THROW_WITH_SUBSTRING(
+        AccumulateColumnarDataWeights(dictionary, TMutableRange(weights), &maxWeight),
+        "Invalid columnar string offsets");
+    ui8 nullBitmap = 2;
+    values.NullBitmap = IUnversionedColumnarRowBatch::TBitmap{TRef::FromPod(nullBitmap)};
+    CheckColumnarDataWeights(dictionary);
+    values.NullBitmap.reset();
+    index = std::numeric_limits<ui64>::max();
+    EXPECT_THROW_WITH_SUBSTRING(
+        AccumulateColumnarDataWeights(dictionary, TMutableRange(weights), &maxWeight),
+        "dictionary index is out of range");
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 

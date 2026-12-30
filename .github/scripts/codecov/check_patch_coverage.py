@@ -83,7 +83,7 @@ class PatchPolicy:
 def load_patch_policy(path: Path, flag: str) -> PatchPolicy:
     """Read the trusted Codecov YAML's JSON form, never a second threshold.
 
-    The workflow uses Ruby's safe YAML loader (already used by helper CI) so
+    The workflow uses Ruby's safe YAML loader to pass config as JSON, so
     this offline checker needs no additional Python packages. Missing, auto or
     ambiguous patch targets are errors, not a fallback to a hardcoded value.
     """
@@ -235,9 +235,9 @@ class UploadReceipt:
 
 
 def load_upload_receipt(path: Path, head: str, flag: str, run_id: int) -> UploadReceipt:
-    """Bind the local report to the successful suite job, not a merged API view.
+    """Bind the local report to the suite attempt, not a merged API view.
 
-    The trusted artifact records the upload identity and preserved LCOV digest.
+    The trusted artifact records the intended upload identity and preserved LCOV digest.
     Successful suites can retain their previous-attempt artifact when GitHub
     reruns only failed jobs. Codecov processing is deliberately not consulted.
     """
@@ -248,7 +248,7 @@ def load_upload_receipt(path: Path, head: str, flag: str, run_id: int) -> Upload
             raise CoverageError("upload receipt exceeds the safety limit")
         receipt = json.loads(raw)
     except (OSError, ValueError) as exc:
-        raise CoverageError("could not read the trusted upload receipt") from exc
+        raise CoverageError("could not read the pinned LCOV receipt; check the component coverage job") from exc
     if not isinstance(receipt, dict) or type(receipt.get("version")) is not int or receipt["version"] != 2:
         raise CoverageError("unsupported upload receipt")
     if receipt.get("head_sha") != head or receipt.get("flag") != flag or receipt.get("run_id") != str(run_id):
@@ -286,7 +286,7 @@ def load_lcov(path: Path, receipt: UploadReceipt, flag: str) -> dict:
             raise CoverageError("LCOV report does not match the upload receipt digest")
         text = raw.decode("utf-8")
     except (OSError, UnicodeError) as exc:
-        raise CoverageError("could not read the exact uploaded LCOV report") from exc
+        raise CoverageError("could not read the pinned LCOV report") from exc
 
     def number(value: str) -> int:
         if not re.fullmatch(r"[0-9]+", value):
@@ -418,13 +418,35 @@ class Totals:
 
     def description(self, flag: str, threshold: Decimal) -> str:
         if not self.lines:
-            return f"{flag}: not applicable (no changed lines measured in the uploaded LCOV)"
+            return f"{flag}: not applicable (no changed lines measured in the pinned LCOV)"
         percent = Decimal(100 * self.hits) / self.lines
         verdict = "PASS" if self.passes(threshold) else "FAIL"
         return (
             f"{flag}: {verdict}, patch coverage {percent:.5f}% (target {threshold}%), "
             f"{self.hits}/{self.lines} covered; {self.misses} missed, {self.partials} partial"
         )
+
+    def check_result(self, policy: PatchPolicy) -> dict:
+        if not self.lines:
+            return {"conclusion": "neutral", "description": "patch n/a (no measured lines)"}
+
+        def compact(value: str) -> str:
+            return value.rstrip("0").rstrip(".") if "." in value else value
+
+        passed = self.passes(policy.minimum)
+        # Floor the display only: rounding up can show the target on a red
+        # status, or 100% on a patch that still has uncovered lines.
+        measured = 100 * self.hits // self.lines
+        limit = f"target {compact(format(policy.target, 'f'))}%"
+        if policy.tolerance:
+            limit += f", min {compact(format(policy.minimum, 'f'))}%"
+        if passed and measured < policy.minimum:
+            # A fractional configured minimum may not fit the whole-percent display.
+            limit += "; patch rounded down"
+        return {
+            "conclusion": "success" if passed else "failure",
+            "description": f"patch {measured}% ({limit})",
+        }
 
 
 def check(args: argparse.Namespace) -> int:
@@ -440,10 +462,10 @@ def check(args: argparse.Namespace) -> int:
     description = totals.description(args.flag, policy.minimum)
     print(description)
     print(policy.description())
-    print(f"Measured HEAD {args.head_sha}; original PR base {args.base_sha}; upload {receipt.name}")
-    print(f"Exact uploaded LCOV SHA-256: {receipt.report_sha256}")
+    print(f"Measured HEAD {args.head_sha}; original PR base {args.base_sha}; report {receipt.name}")
+    print(f"Pinned LCOV SHA-256: {receipt.report_sha256}")
     if absent:
-        print("Files absent from the exact uploaded LCOV (not counted as covered):")
+        print("Files absent from the pinned LCOV (not counted as covered):")
         for path in absent:
             print(json.dumps(path))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -452,14 +474,30 @@ def check(args: argparse.Namespace) -> int:
             output.write(f"### Patch coverage: {args.flag}\n\n{description}\n\n")
             output.write(policy.description() + "\n\n")
             output.write(f"Base `{args.base_sha}` → HEAD `{args.head_sha}`.\n\n")
-            output.write(f"Upload `{receipt.name}`; LCOV SHA-256 `{receipt.report_sha256}`.\n\n")
-            output.write("Uses the exact uploaded LCOV and Codecov's branch/partial semantics for the original PR diff; partial lines are not hits.\n\n")
+            output.write(f"Report `{receipt.name}`; LCOV SHA-256 `{receipt.report_sha256}`.\n\n")
+            output.write("Uses the pinned LCOV and Codecov's branch/partial semantics for the original PR diff; partial lines are not hits.\n\n")
             output.write("Calculated offline; Codecov processing and main baseline availability do not affect this verdict.\n\n")
             if absent:
                 output.write("Files absent from that LCOV (excluded from the denominator, not assumed covered):\n\n")
                 for path in absent:
                     output.write(f"- {json.dumps(path).replace('<', '&lt;').replace('>', '&gt;')}\n")
                 output.write("\n")
+    if args.check_result:
+        # A low score is a valid measurement. The commit status gets the
+        # failing conclusion; the job that produced the result succeeds.
+        # Also report the full component total from the same verified file,
+        # independent of whether any measured lines intersected the patch.
+        report_lines = sum(len(report["coverage"]) for report in reports.values())
+        report_hits = sum(line["coverage"] == "H" for report in reports.values() for line in report["coverage"])
+        try:
+            result = {
+                **totals.check_result(policy), "upload_name": receipt.name,
+                "report_totals": {"lines": report_lines, "hits": report_hits},
+            }
+            args.check_result.write_text(json.dumps(result) + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise CoverageError("could not write the patch check result") from exc
+        return 0
     return 0 if totals.passes(policy.minimum) else 1
 
 
@@ -470,15 +508,16 @@ def main(argv: list[str] | None = None) -> int:
     collect_parser.add_argument("--base-sha", type=sha, required=True)
     collect_parser.add_argument("--head-sha", type=sha, required=True)
     collect_parser.add_argument("--output", type=Path, required=True)
-    check_parser = subparsers.add_parser("check", help="check one flag offline using the exact uploaded LCOV")
+    check_parser = subparsers.add_parser("check", help="check one flag offline using the pinned LCOV")
     check_parser.add_argument("--base-sha", type=sha, required=True)
     check_parser.add_argument("--head-sha", type=sha, required=True)
     check_parser.add_argument("--flag", choices=sorted(SUITES), required=True)
-    check_parser.add_argument("--upload-receipt", type=Path, required=True, help="trusted artifact recording this suite job's exact upload")
-    check_parser.add_argument("--coverage-report", type=Path, required=True, help="exact uploaded LCOV bound to the receipt digest")
+    check_parser.add_argument("--upload-receipt", type=Path, required=True, help="trusted artifact recording this suite job's pinned report")
+    check_parser.add_argument("--coverage-report", type=Path, required=True, help="pinned LCOV bound to the receipt digest")
     check_parser.add_argument("--run-id", type=positive, required=True, help="expected workflow run ID")
     check_parser.add_argument("--changed-lines-file", type=Path, required=True)
     check_parser.add_argument("--policy-file", type=Path, required=True, help="trusted .github/codecov.yml converted to JSON")
+    check_parser.add_argument("--check-result", type=Path, help="write a coverage verdict as JSON instead of failing below target")
     args = parser.parse_args(argv)
     try:
         if args.command == "collect":

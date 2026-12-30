@@ -37,6 +37,7 @@ YT_DEFINE_ERROR_ENUM(
     ((InvalidObjectType)                         (1006))
     ((RequestInvolvesSequoia)                    (1007))
     ((RequestInvolvesCypress)                    (1008))
+    // COMPAT(h0pless): Keep the error code for older clients.
     ((BeginCopyDeprecated)                       (1009))
     ((PrerequisitePathDifferFromExecutionPaths)  (1010))
 );
@@ -233,6 +234,7 @@ DEFINE_ENUM(EObjectType,
     ((Table)                                        (401))
     ((Journal)                                      (423))
     ((Orchid)                                       (412))
+    ((Plugin)                                       (438))
     ((Link)                                         (417))
     ((Document)                                     (421))
     ((ReplicatedTable)                              (425))

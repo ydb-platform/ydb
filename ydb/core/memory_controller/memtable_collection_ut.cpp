@@ -1,45 +1,31 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include "memtable_collection.h"
 
+#include <array>
+#include <barrier>
+#include <thread>
+
 namespace NKikimr::NMemory {
-
-namespace {
-
-class TMemoryConsumer : public IMemoryConsumer {
-public:
-    ui64 GetConsumption() const {
-        return Consumption;
-    }
-
-    void SetReport(TConsumerReport report) override {
-        Consumption = report.Used;
-    }
-
-private:
-    std::atomic<ui64> Consumption = 0;
-};
-
-}
 
 Y_UNIT_TEST_SUITE(TMemTableMemoryConsumersCollection) {
 
 #define VERIFY_TOTAL(expected) \
 do { \
-    UNIT_ASSERT_VALUES_EQUAL(collection->GetTotalConsumption(), expected); \
+    const auto report = collection->GetReport(); \
     UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Consumer/MemTable/Total")->Val(), i64(expected)); \
-    UNIT_ASSERT_VALUES_EQUAL(collectionConsumer->GetConsumption(), expected); \
+    UNIT_ASSERT_VALUES_EQUAL(report.Used, expected); \
+    UNIT_ASSERT_VALUES_EQUAL(report.Demand, expected); \
+    UNIT_ASSERT_VALUES_EQUAL(report.Reclaimable, expected); \
 } while (false)
 
 #define VERIFY_COMPACTING(expected) \
 do { \
-    UNIT_ASSERT_VALUES_EQUAL(collection->GetTotalCompacting(), expected); \
     UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Consumer/MemTable/Compacting")->Val(), i64(expected)); \
 } while (false)
 
 Y_UNIT_TEST(Empty) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     VERIFY_TOTAL(0);
     VERIFY_COMPACTING(0);
@@ -51,12 +37,11 @@ Y_UNIT_TEST(Empty) {
 }
 
 Y_UNIT_TEST(Destruction) {
+    auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
     std::weak_ptr<TMemTableMemoryConsumersCollection> wCollection;
 
     {
-        auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-        auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-        auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+        auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
         wCollection = collection;
 
         auto consumer = collection->Register(TActorId{1, 10}, 100);
@@ -67,12 +52,12 @@ Y_UNIT_TEST(Destruction) {
     }
 
     UNIT_ASSERT(!wCollection.lock());
+    UNIT_ASSERT_VALUES_EQUAL(counters->GetCounter("Consumer/MemTable/Total")->Val(), 0);
 }
 
 Y_UNIT_TEST(Register) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     { // non-compacting consumer
         auto consumer = collection->Register(TActorId{1, 10}, 100);
@@ -149,8 +134,7 @@ Y_UNIT_TEST(Register) {
 
 Y_UNIT_TEST(Unregister) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     { // double unregister
         auto consumer = collection->Register(TActorId{1, 10}, 100);
@@ -218,10 +202,87 @@ Y_UNIT_TEST(Unregister) {
     }
 }
 
+Y_UNIT_TEST(DetachedConsumerReports) {
+    auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
+    const TActorId owner{ 1, 10 };
+    const ui32 table = 100;
+
+    auto detached = collection->Register(owner, table);
+    detached->SetConsumption(1000);
+    VERIFY_TOTAL(1000);
+
+    collection->Unregister(owner, table);
+    detached->SetConsumption(2000);
+    VERIFY_TOTAL(0);
+
+    auto active = collection->Register(owner, table);
+    active->SetConsumption(100);
+    detached->SetConsumption(3000);
+    VERIFY_TOTAL(100);
+    counters->GetCounter("Consumer/MemTable/Total")->Reset();
+    VERIFY_TOTAL(100);
+
+    UNIT_ASSERT(collection->SelectForCompaction(100).empty());
+    const auto selected = collection->SelectForCompaction(99);
+    UNIT_ASSERT_VALUES_EQUAL(selected.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(selected.front().first, active);
+    UNIT_ASSERT_VALUES_EQUAL(selected.front().second, 100);
+    VERIFY_COMPACTING(100);
+}
+
+Y_UNIT_TEST(ConcurrentMemTableReports) {
+    constexpr size_t ReporterCount = 8;
+    constexpr size_t Rounds = 256;
+    auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
+    const auto gauge = counters->GetCounter("Consumer/MemTable/Total");
+
+    struct TSnapshot {
+        TConsumerReport Report;
+        i64 Gauge;
+    };
+
+    std::array<TSnapshot, Rounds> snapshots{};
+    size_t snapshotIndex = 0;
+    std::barrier settled(ReporterCount, [&]() noexcept {
+        snapshots[snapshotIndex++] = {
+            .Report = collection->GetReport(),
+            .Gauge = gauge->Val(),
+        };
+    });
+
+    std::array<TIntrusivePtr<TMemTableMemoryConsumer>, ReporterCount> consumers;
+    for (size_t i = 0; i < ReporterCount; ++i) {
+        consumers[i] = collection->Register(TActorId{ 1, 0, 10 + i, 0 }, 100);
+    }
+    std::array<std::thread, ReporterCount> reporters;
+    for (size_t i = 0; i < ReporterCount; ++i) {
+        reporters[i] = std::thread([&, i] {
+            for (size_t round = 0; round < Rounds; ++round) {
+                consumers[i]->SetConsumption((i + 1) * (round % 2 ? 512 : 4096));
+                settled.arrive_and_wait();
+            }
+        });
+    }
+    for (auto& reporter : reporters) {
+        reporter.join();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(snapshotIndex, Rounds);
+    for (size_t round = 0; round < Rounds; ++round) {
+        const ui64 expected = ReporterCount * (ReporterCount + 1) / 2 * (round % 2 ? 512 : 4096);
+        const auto& snapshot = snapshots[round];
+        UNIT_ASSERT_VALUES_EQUAL_C(snapshot.Gauge, i64(expected), round);
+        UNIT_ASSERT_VALUES_EQUAL_C(snapshot.Report.Used, expected, round);
+        UNIT_ASSERT_VALUES_EQUAL_C(snapshot.Report.Demand, expected, round);
+        UNIT_ASSERT_VALUES_EQUAL_C(snapshot.Report.Reclaimable, expected, round);
+    }
+}
+
 Y_UNIT_TEST(SetConsumption) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     { // non-compacting updates
         auto consumer = collection->Register(TActorId{1, 10}, 100);
@@ -270,8 +331,7 @@ Y_UNIT_TEST(SetConsumption) {
 
 Y_UNIT_TEST(CompactionComplete) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     {
         auto consumer = collection->Register(TActorId{1, 10}, 100);
@@ -292,8 +352,7 @@ Y_UNIT_TEST(CompactionComplete) {
 
 Y_UNIT_TEST(SelectForCompaction) {
     auto counters = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-    auto collectionConsumer = MakeIntrusive<TMemoryConsumer>();
-    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters, collectionConsumer);
+    auto collection = std::make_shared<TMemTableMemoryConsumersCollection>(counters);
 
     TVector<TIntrusivePtr<TMemTableMemoryConsumer>> consumers;
     for (size_t i = 0; i < 3; i++) {

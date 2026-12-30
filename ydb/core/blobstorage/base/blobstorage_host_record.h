@@ -55,14 +55,8 @@ namespace NBsController {
             }
         }
 
-        const TNodeLocation& GetLocation(TNodeId nodeId) const {
-            if (auto it = NodeIdToHostId.find(nodeId); it != NodeIdToHostId.end()) {
-                if (auto hostIt = HostIdToRecord.find(it->second); hostIt != HostIdToRecord.end()) {
-                    return hostIt->second.Location;
-                }
-            }
-            Y_ABORT();
-        }
+        const TNodeLocation* FindLocation(TNodeId nodeId) const;
+        const TNodeLocation& GetLocation(TNodeId nodeId) const;
 
         TMaybe<TNodeId> ResolveNodeId(const THostId& hostId) const {
             if (const auto it = HostIdToRecord.find(hostId); it != HostIdToRecord.end()) {

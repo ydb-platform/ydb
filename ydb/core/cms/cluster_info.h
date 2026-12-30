@@ -365,6 +365,8 @@ public:
         }
     }
 
+    bool HasCompleteVDiskState() const;
+
     void MigrateOldInfo(const TLockableItem &old) override;
 
     ui32 NodeId = 0;
@@ -376,6 +378,8 @@ public:
     TSet<ui64> Tablets;
     TSet<TPDiskID> PDisks;
     TSet<TVDiskID> VDisks;
+    TSet<TVDiskID> DonorVDisks;
+    std::optional<TSet<TVDiskID>> WhiteboardVDisks;
     bool HasTenantInfo = false;
     TString Tenant;
     TString PreviousTenant;
@@ -576,6 +580,9 @@ public:
                 break;
             case Locked:
                 return "Locked";
+                break;
+            case Disabled:
+                return "Disabled";
                 break;
             case Restart:
                 return "Restart";
@@ -955,6 +962,30 @@ public:
         return BSGroups;
     }
 
+    void SetHasDDiskPools(bool value) {
+        HasDDiskPools = value;
+    }
+
+    std::optional<bool> GetHasDDiskPools() const {
+        return HasDDiskPools;
+    }
+
+    void SetSupportsStaticGroupDonorReporting(bool value) {
+        SupportsStaticGroupDonorReporting = value;
+    }
+
+    bool GetSupportsStaticGroupDonorReporting() const {
+        return SupportsStaticGroupDonorReporting;
+    }
+
+    void AddDDiskSlot(const NKikimrBlobStorage::TVSlotId& slot) {
+        DDiskSlots.push_back(slot);
+    }
+
+    const auto& GetDDiskSlots() const {
+        return DDiskSlots;
+    }
+
     void SetDDiskPoolName(ui32 nodeId, ui32 pdiskId, ui32 slotId, const TString& name) {
         DDiskPoolNames[nodeId][(ui64(pdiskId) << 32) | slotId] = name;
     }
@@ -995,6 +1026,7 @@ public:
     void UpdatePDiskState(const TPDiskID &id, const NKikimrWhiteboard::TPDiskStateInfo &info);
     void AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info);
     void UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard::TVDiskStateInfo &info);
+    void AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info);
     void AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info);
     void AddNodeTenants(ui32 nodeId, const NKikimrTenantPool::TTenantPoolStatus &info);
 
@@ -1141,6 +1173,9 @@ private:
     TBSGroups BSGroups;
     THashMap<ui32, THashMap<ui64, NKikimrWhiteboard::TDDiskStateInfo>> DDiskStateInfo;
     THashMap<ui32, THashMap<ui64, TString>> DDiskPoolNames;
+    TVector<NKikimrBlobStorage::TVSlotId> DDiskSlots;
+    std::optional<bool> HasDDiskPools;
+    bool SupportsStaticGroupDonorReporting = false;
     TInstant Timestamp;
     ui64 RollbackPoint = 0;
     bool HasTenantsInfo = false;

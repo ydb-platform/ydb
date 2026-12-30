@@ -218,11 +218,6 @@ public:
         const TExternalizeNodeOptions& options),
         (override));
 
-    MOCK_METHOD(TFuture<void>, InternalizeNode, (
-        const NYPath::TYPath& path,
-        const TInternalizeNodeOptions& options),
-        (override));
-
     MOCK_METHOD(TFuture<bool>, NodeExists, (
         const NYPath::TYPath& path,
         const TNodeExistsOptions& options),
@@ -271,6 +266,10 @@ public:
 
     MOCK_METHOD(TFuture<TCellIdToConsistentStateMap>, GetMasterConsistentState, (
         const TGetMasterConsistentStateOptions& options),
+        (override));
+
+    MOCK_METHOD(TFuture<TSequoiaSnapshotCutoff>, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
         (override));
 
     MOCK_METHOD(TFuture<void>, ExitReadOnly, (

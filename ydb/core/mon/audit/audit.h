@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/audit/audit_log.h>
 #include <ydb/core/protos/config.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
@@ -7,12 +8,15 @@
 #include <ydb/library/actors/http/http_proxy.h>
 
 #include <util/generic/string.h>
+#include <library/cpp/monlib/service/mon_service_http_request.h>
 
 namespace NMonitoring::NAudit {
 
+TString ExtractAuditBody(const NHttp::THttpRequest& request);
 TString ExtractRemoteAddress(const NHttp::THttpIncomingRequest* request);
+TString ExtractRemoteAddress(const IMonHttpRequest& request);
 
-using TAuditParts = TVector<std::pair<TString, TString>>;
+using TAuditParts = NKikimr::NAudit::TAuditLogFields;
 
 enum ERequestStatus {
     Success,

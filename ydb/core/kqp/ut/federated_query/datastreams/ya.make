@@ -15,6 +15,7 @@ ENDIF()
 SRCS(
     common.cpp
     datastreams_history_replay_ut.cpp
+    datastreams_json_parsing_ut.cpp
     datastreams_checkpoints_ut.cpp
     datastreams_queries_restart_ut.cpp
     datastreams_table_mode_ut.cpp
@@ -23,6 +24,7 @@ SRCS(
     streaming_aggregation_ut.cpp
     streaming_ddl_ut.cpp
     streaming_deferrd_commit_write_ut.cpp
+    streaming_lookup_ut.cpp
     streaming_operation_continuation_ut.cpp
     streaming_sys_view_ut.cpp
 )

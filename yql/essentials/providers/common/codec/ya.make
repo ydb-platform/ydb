@@ -11,6 +11,7 @@ SRCS(
 )
 
 PEERDIR(
+    yql/essentials/providers/common/codec/type_flags
     yql/essentials/minikql/computation
     yql/essentials/parser/pg_wrapper/interface
     yql/essentials/providers/common/mkql
@@ -21,12 +22,11 @@ PEERDIR(
     library/cpp/enumbitset
 )
 
-GENERATE_ENUM_SERIALIZATION(yql_codec_type_flags.h)
-
 END()
 
 RECURSE(
     arrow
+    type_flags
     yt_arrow_converter_interface
 )
 

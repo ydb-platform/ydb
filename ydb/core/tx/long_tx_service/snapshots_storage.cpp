@@ -2,6 +2,7 @@
 
 #include "public/snapshot_registry.h"
 
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/time_provider/time_provider.h>
 #include <util/stream/str.h>
@@ -36,15 +37,19 @@ void RenderSnapshotLine(
         const NActors::TActorId& sessionActorId,
         const TVector<NKikimr::TTableId>& tableIds,
         const TRowVersion& border,
-        const ui64 nowMs) {
+        const ui64 nowMs,
+        const TStringBuf sessionId = {}) {
     str << "    ";
     if (source) {
         str << source << " ";
     }
     str << "Snapshot [Step " << snapshot.Step << ", TxId " << snapshot.TxId << "]"
         << " Age " << SnapshotAgeSeconds(nowMs, snapshot) << "s"
-        << " SessionActorId " << sessionActorId
-        << RegistryInputMarker(border, snapshot);
+        << " SessionActorId " << sessionActorId;
+    if (!sessionId.empty()) {
+        str << " SessionId " << EncodeHtmlPcdata(sessionId);
+    }
+    str << RegistryInputMarker(border, snapshot);
     RenderTableIds(str, tableIds);
     str << Endl;
 }
@@ -122,7 +127,7 @@ TLocalSnapshotsStorage::TView TLocalSnapshotsStorage::ViewPromotedUpToStep(ui64 
 }
 
 void TRemoteSnapshotsStorage::Init(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& nodeIdToCollectionTime) {
-    AFL_ENSURE(NodeIdToState.empty());
+    YDB_LOG_ENSURE(NodeIdToState.empty());
     // Seed collection times from the peer first, so freshness (GetOldestCollectionTime) is meaningful
     // right after prefill instead of collapsing to Zero (which disables age-based cleanup).
     for (const auto& [nodeId, collectionTime] : nodeIdToCollectionTime) {
@@ -280,7 +285,7 @@ TString RenderSnapshotsMonPage(
             size_t localCount = 0;
             for (const auto& snapshotInfo : localSnapshots.ViewPromotedUpToStep(localCutoffStep)) {
                 ++localCount;
-                RenderSnapshotLine(str, "", snapshotInfo.Snapshot, snapshotInfo.SessionActorId, snapshotInfo.TableIds, border, nowMs);
+                RenderSnapshotLine(str, "", snapshotInfo.Snapshot, snapshotInfo.SessionActorId, snapshotInfo.TableIds, border, nowMs, snapshotInfo.SessionId);
             }
             str << "Total: " << localCount << Endl;
         }
@@ -302,7 +307,7 @@ TString RenderSnapshotsMonPage(
             for (const auto& snapshotInfo : localSnapshots.ViewPromotedUpToStep(localCutoffStep)) {
                 if (snapshotInfo.Snapshot < border) {
                     ++registryInputCount;
-                    RenderSnapshotLine(str, "[local]", snapshotInfo.Snapshot, snapshotInfo.SessionActorId, snapshotInfo.TableIds, border, nowMs);
+                    RenderSnapshotLine(str, "[local]", snapshotInfo.Snapshot, snapshotInfo.SessionActorId, snapshotInfo.TableIds, border, nowMs, snapshotInfo.SessionId);
                 }
             }
             for (const auto& snapshotInfo : remoteSnapshots.View()) {

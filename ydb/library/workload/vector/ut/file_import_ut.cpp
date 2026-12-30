@@ -153,3 +153,39 @@ Y_UNIT_TEST_SUITE(VectorWorkloadFileImport) {
         }
     }
 }
+
+Y_UNIT_TEST_SUITE(VectorWorkloadGeneratedImport) {
+    Y_UNIT_TEST(ResumesRandomVectorsWithSameSeed) {
+        TTempDir directory;
+        const auto checkpoint = TFsPath(directory.Name()) / "state.json";
+        TVectorWorkloadParams params;
+        params.BulkSize = 1;
+        params.TableOpts.Name = "vectors";
+        using TArrow = IBulkDataGenerator::TDataPortion::TArrow;
+
+        auto generateLastVector = [&](bool resume) {
+            TWorkloadVectorGenerateDataInitializer initializer(params);
+            NLastGetopt::TOpts opts;
+            initializer.ConfigureOpts(opts);
+            params.ConfigureOpts(opts, TWorkloadParams::ECommandType::Import, 0);
+            const char* argv[] = {"generator", "--rows", "2", "--seed", "42", "--vector-type", "float",
+                "--vector-dimension", "3", "--state", checkpoint.GetPath().c_str()};
+            NLastGetopt::TOptsParseResultException parsed(&opts, resume ? Y_ARRAY_SIZE(argv) : Y_ARRAY_SIZE(argv) - 2, argv);
+            const auto generators = initializer.GetBulkInitialData();
+            UNIT_ASSERT_VALUES_EQUAL(generators.size(), 1);
+            auto& generator = *generators.front();
+            if (!resume) {
+                UNIT_ASSERT_VALUES_EQUAL(generator.GenerateDataPortion().size(), 1);
+            }
+            const auto last = generator.GenerateDataPortion();
+            UNIT_ASSERT_VALUES_EQUAL(last.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(last.front()->GetSize(), 1);
+            UNIT_ASSERT(generator.GenerateDataPortion().empty());
+            return std::get<TArrow>(last.front()->MutableData()).Data;
+        };
+
+        const auto expected = generateLastVector(false);
+        TGeneratorStateProcessor(checkpoint, true).FinishPortion("vectors", 0, 1);
+        UNIT_ASSERT_VALUES_EQUAL(generateLastVector(true), expected);
+    }
+}

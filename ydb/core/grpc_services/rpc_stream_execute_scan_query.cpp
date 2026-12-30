@@ -9,7 +9,6 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <ydb/core/kqp/common/events/stream.h>
-#include <ydb/core/kqp/query_plan/query_plan.h>
 
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/protos/ydb_table_impl.pb.h>
@@ -196,11 +195,11 @@ public:
         auto as = TActivationContext::ActorSystem();
 
         Request_->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvents::TEvWakeup(EWakeupTag::ClientLostTag));
+            as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::ClientLostTag));
         });
 
         Request_->SetStreamingNotify([selfId, as](size_t left) {
-            as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
+            as->Send(selfId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         });
 
         Proceed(ctx);
@@ -236,7 +235,7 @@ private:
             : NKikimrKqp::QUERY_ACTION_EXPLAIN;
 
         auto text = req->query().yql_text();
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>(
             action,
             NKikimrKqp::QUERY_TYPE_SQL_SCAN,
             SelfId(),
@@ -253,7 +252,7 @@ private:
 
         ev->Record.MutableRequest()->SetCollectDiagnostics(NeedCollectDiagnostics(*req));
 
-        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release(), 0, 0, Request_->GetWilsonTraceId())) {
+        if (!ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.release(), 0, 0, Request_->GetWilsonTraceId())) {
             NYql::TIssues issues;
             issues.AddIssue(MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, "Internal error"));
             ReplyFinishStream(Ydb::StatusIds::INTERNAL_ERROR, issues);
@@ -320,10 +319,10 @@ private:
 
             if (reportStats) {
                 if (kqpResponse.HasQueryStats()) {
-
-                    record.MutableResponse()->SetQueryPlan(reportPlan
-                        ? SerializeAnalyzePlan(kqpResponse.GetQueryStats(), false)
-                        : "");
+                    // The session actor serializes the plan using the optimizer that compiled the query.
+                    if (!reportPlan) {
+                        record.MutableResponse()->ClearQueryPlan();
+                    }
 
                     FillQueryStats(*response.mutable_result()->mutable_query_stats(), kqpResponse);
                 } else if (reportPlan) {
@@ -410,7 +409,7 @@ private:
             {"selfId", this->SelfId()},
             {"timeout", timeout});
 
-        auto *ev = new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup(EWakeupTag::TimeoutTag));
+        auto *ev = IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::TimeoutTag));
         TimeoutTimerCookieHolder_.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, timeout, ev, 0, TimeoutTimerCookieHolder_.Get());
     }

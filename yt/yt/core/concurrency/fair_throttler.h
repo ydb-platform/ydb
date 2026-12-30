@@ -22,9 +22,6 @@ struct TFairThrottlerConfig
 
     std::optional<std::string> IpcPath;
 
-    // COMPAT(babenko)
-    bool UseShmem;
-
     REGISTER_YSON_STRUCT(TFairThrottlerConfig);
 
     static void Register(TRegistrar registrar);
@@ -91,7 +88,8 @@ DEFINE_REFCOUNTED_TYPE(IFairThrottler)
 IFairThrottlerPtr CreateFairThrottler(
     TFairThrottlerConfigPtr config,
     NLogging::TLogger logger,
-    NProfiling::TProfiler profiler);
+    NProfiling::TProfiler profiler,
+    IInvokerPtr updateInvoker = nullptr);
 
 ////////////////////////////////////////////////////////////////////////////////
 

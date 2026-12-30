@@ -2,10 +2,15 @@
 
 #include "defs.h"
 #include "hulldb_compstrat_defs.h"
+#include "hulldb_compstrat_ratio_batch.h"
+#include "hulldb_compstrat_ratio_iterators.h"
+#include "hulldb_compstrat_ratio_stat.h"
 #include "hulldb_compstrat_yield.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all_snap.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullmergeits.h>
 #include <util/digest/numeric.h>
+
+#include <functional>
 
 namespace NKikimr {
     namespace NHullComp {
@@ -28,24 +33,60 @@ namespace NKikimr {
 
             TStrategyStorageRatio(TIntrusivePtr<THullCtx> hullCtx,
                                   const TLevelIndexSnapshot &levelSnap,
-                                  TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> &&barriersEssence,
+                                  NBarriers::TMemViewSnap barriersMemViewSnap,
                                   bool allowGarbageCollection,
                                   TCompactionYield* yield = nullptr)
                 : HullCtx(std::move(hullCtx))
                 , LevelSnap(levelSnap)
-                , BarriersEssence(std::move(barriersEssence))
+                , BarriersMemViewSnap(std::move(barriersMemViewSnap))
                 , AllowGarbageCollection(allowGarbageCollection)
                 , Yield(yield)
             {}
 
 
             void Work() {
+                Work(TStorageRatioIteratorFactory<TKey, TMemRec>{});
+            }
+
+            template <class TIteratorFactory>
+            void Work(const TIteratorFactory& iterators) {
+                const bool optimizationEnabled = HullCtx->VCfg->FeatureFlags
+                    .GetEnableHullCompStorageRatioOptimization();
                 TInstant startTime(TAppData::TimeProvider->Now());
+                const auto monotonicStart = TActivationContext::Monotonic();
+                const TDuration suspendedBefore = Yield ? Yield->GetSuspendedTime() : TDuration::Zero();
                 TStat stat;
-                UpdateStorageRatioForDb(startTime, stat);
+                bool fullBatchScheduled = false;
+                if (optimizationEnabled) {
+                    if (TFullBatch::IsCalculationDue(*HullCtx, startTime)) {
+                        fullBatchScheduled = true;
+                        BarriersEssence = iterators.TakeBarriersEssence(HullCtx, BarriersMemViewSnap);
+                        UpdateStorageRatioForDbFullBatch(startTime, stat, iterators);
+                    }
+                } else {
+                    HullCtx->StorageRatioFullBatchNextCalculationTime.reset();
+                    BarriersEssence = iterators.TakeBarriersEssence(HullCtx, BarriersMemViewSnap);
+                    UpdateStorageRatioForDb(startTime, stat, iterators);
+                }
+
                 TInstant finishTime(TAppData::TimeProvider->Now());
+                if (fullBatchScheduled) {
+                    TFullBatch::ScheduleNextCalculation(*HullCtx, finishTime);
+                }
+
+                // Report the time this pass actually ran, not the time the
+                // coroutine spent suspended between turns.
+                const TDuration wall = TActivationContext::Monotonic() - monotonicStart;
+                const TDuration suspended = Yield ? Yield->GetSuspendedTime() - suspendedBefore : TDuration::Zero();
+                const TDuration elapsed = wall > suspended ? wall - suspended : TDuration::Zero();
+                stat.AccountMetrics(*HullCtx, optimizationEnabled, elapsed);
                 if (HullCtx->VCtx->ActorSystem) {
-                    YDB_LOG_DEBUG_CTX_COMP(*HullCtx->VCtx->ActorSystem, NKikimrServices::BS_HULLCOMP, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "%s: StorageRatio: timeSpent# %s stat# %s", PDiskSignatureForHullDbKey<TKey>().ToString().data(), (finishTime - startTime).ToString().data(), stat.ToString().data()));
+                    YDB_LOG_DEBUG_CTX_COMP(*HullCtx->VCtx->ActorSystem, NKikimrServices::BS_HULLCOMP,
+                            VDISKP(HullCtx->VCtx->VDiskLogPrefix,
+                                "%s: StorageRatio: timeSpent# %s suspended# %s stat# %s",
+                                PDiskSignatureForHullDbKey<TKey>().ToString().data(),
+                                elapsed.ToString().data(), suspended.ToString().data(),
+                                stat.ToString().data()));
                 }
 
                 BarriersEssence.Reset();
@@ -54,22 +95,13 @@ namespace NKikimr {
         private:
             TIntrusivePtr<THullCtx> HullCtx;
             const TLevelIndexSnapshot &LevelSnap;
+            NBarriers::TMemViewSnap BarriersMemViewSnap;
             TIntrusivePtr<TBarriersSnapshot::TBarriersEssence> BarriersEssence;
             const bool AllowGarbageCollection;
             TCompactionYield* const Yield;
 
-            struct TStat {
-                ui32 SstsChecked = 0;
-                bool BreakedActualRatio = false;
-                bool BreakedTimeout = false;
-
-                TString ToString() const {
-                    auto bool2str = [] (bool v) { return v ? "true" : "false"; };
-                    return Sprintf("{SstsChecked# %" PRIu32 " BreakedActualRatio# %s "
-                                   "BreakedTimeout# %s}", SstsChecked, bool2str(BreakedActualRatio),
-                                   bool2str(BreakedTimeout));
-                }
-            };
+            using TStat = TStorageRatioStat;
+            using TFullBatch = TStorageRatioFullBatch<TKey, TMemRec>;
 
             struct TTimeSst {
                 TInstant NextCalculationTime;
@@ -145,7 +177,8 @@ namespace NKikimr {
                 Sort(vec.begin(), vec.end());
             }
 
-            void UpdateStorageRatioForDb(TInstant startTime, TStat &stat) {
+            template <class TIteratorFactory>
+            void UpdateStorageRatioForDb(TInstant startTime, TStat &stat, const TIteratorFactory& iterators) {
                 const auto calcStart = TActivationContext::Monotonic();
                 const TDuration suspendedBefore = Yield ? Yield->GetSuspendedTime() : TDuration::Zero();
                 const TDuration &calcPeriod = HullCtx->HullCompStorageRatioCalcPeriod;
@@ -160,7 +193,7 @@ namespace NKikimr {
                 for (const auto &x : vec) {
                     CheckCompactionYield(Yield);
                     if (startTime >= x.NextCalculationTime) {
-                        TSstRatioPtr newRatio = CalculateSstRatio(x.LevelSstPtr.SstPtr, startTime);
+                        TSstRatioPtr newRatio = CalculateSstRatio(x.LevelSstPtr.SstPtr, startTime, iterators);
                         x.LevelSstPtr.SstPtr->StorageRatio.Set(newRatio, newRatio->Time);
                         stat.SstsChecked++;
                     } else {
@@ -177,38 +210,59 @@ namespace NKikimr {
                         break;
                     }
                 }
-
-                BarriersEssence.Reset();
             }
 
-            TSstRatioPtr CalculateSstRatio(TLevelSegmentPtr sst, TInstant now) {
+            template <class TIteratorFactory>
+            void UpdateStorageRatioForDbFullBatch(TInstant startTime, TStat& stat, const TIteratorFactory& iterators) {
+                TFullBatch batch(
+                    HullCtx,
+                    LevelSnap,
+                    *BarriersEssence,
+                    AllowGarbageCollection,
+                    Yield);
+                batch.Calculate(
+                    startTime,
+                    stat,
+                    [this, startTime, &iterators](const TLevelSegmentPtr& sst) {
+                        return CalculateSstRatio(sst, startTime, iterators);
+                    },
+                    iterators);
+            }
+
+            template <class TIteratorFactory>
+            TSstRatioPtr CalculateSstRatio(TLevelSegmentPtr sst, TInstant now, const TIteratorFactory& iterators) {
+                return iterators.WithSstIterators(HullCtx, LevelSnap, sst, [this, now](auto& subsIt, auto& dbIt) {
+                    return this->CalculateSstRatio(now, subsIt, dbIt);
+                });
+            }
+
+            template <class TSubsIterator, class TDbIterator>
+            TSstRatioPtr CalculateSstRatio(TInstant now, TSubsIterator& subsIt, TDbIterator& dbIt) {
                 TSstRatioPtr r = MakeIntrusive<TSstRatio>(now);
                 TSstRatio *ratio = r.Get();
+                ratio->InlinableHugeDataKeep = 0;
 
-                // the subset we processing
-                TMemIterator subsIt(sst.Get());
                 subsIt.SeekToFirst();
-                // for the whole level index
-                TLevelIt dbIt(HullCtx, &LevelSnap);
 
-                auto newItem = [this] (const TMemIterator &subsIt, const TIndexRecordMerger &subsMerger) {
-                    Y_UNUSED(subsIt);
-                    Y_UNUSED(subsMerger);
-                    CheckCompactionYield(Yield);
+                struct TSstRecordMerger : TIndexRecordMerger {
+                    using TIndexRecordMerger::TIndexRecordMerger;
+                    TDiskDataExtractor DiskData;
+
+                    void AddFromSegment(const TMemRec& memRec, const TDiskPart* outbound, const TKey& key,
+                            ui64 circaLsn, const void* segment) {
+                        TIndexRecordMerger::AddFromSegment(memRec, outbound, key, circaLsn, segment);
+                        memRec.GetDiskData(&DiskData, outbound);
+                    }
                 };
 
-                auto doMerge = [this, ratio] (const TMemIterator &subsIt,
-                                              const TLevelIt &dbIt,
-                                              const TIndexRecordMerger &subsMerger,
-                                              const TIndexRecordMerger &dbMerger) {
-                    Y_UNUSED(subsIt);
-                    Y_UNUSED(subsMerger);
-                    TDiskDataExtractor extr;
-                    subsIt.GetDiskData(&extr);
+                using TDbRecordMerger = TStorageRatioDbMerger<TKey, TMemRec>;
+                auto doMerge = [this, ratio](const TKey& key, const TSstRecordMerger& subsMerger,
+                        const TDbRecordMerger& dbMerger) {
+                    CheckCompactionYield(Yield);
                     // calculate item's parameters
                     const ui64 indexItemByteSize = sizeof(TKey) + sizeof(TMemRec);
-                    const ui64 inplacedDataSize = extr.GetInplacedDataSize();
-                    const ui64 hugeDataSize = extr.GetHugeDataSize();
+                    const ui64 inplacedDataSize = subsMerger.DiskData.GetInplacedDataSize();
+                    const ui64 hugeDataSize = subsMerger.DiskData.GetHugeDataSize();
                     // update ratio
                     ratio->IndexItemsTotal++;
                     ratio->IndexBytesTotal += indexItemByteSize;
@@ -216,7 +270,7 @@ namespace NKikimr {
                     ratio->HugeDataTotal += hugeDataSize;
                     // calculate keep status
                     bool allowKeepFlags = HullCtx->AllowKeepFlags;
-                    NGc::TKeepStatus keep = BarriersEssence->Keep(dbIt.GetCurKey(), dbMerger.GetMemRec(),
+                    NGc::TKeepStatus keep = BarriersEssence->Keep(key, dbMerger.GetMemRec(),
                         {subsMerger.GetNumKeepFlags(), subsMerger.GetNumDoNotKeepFlags(), dbMerger.GetNumKeepFlags(),
                         dbMerger.GetNumDoNotKeepFlags()}, allowKeepFlags, AllowGarbageCollection);
                     if (keep.KeepIndex) {
@@ -228,10 +282,11 @@ namespace NKikimr {
                         // calculate data overhead
                         ratio->InplacedDataKeep += inplacedDataSize;
                         ratio->HugeDataKeep += hugeDataSize;
+                        *ratio->InlinableHugeDataKeep += dbMerger.GetInlinableHugeDataKeep(inplacedDataSize, hugeDataSize);
                     }
                 };
 
-                auto crash = [ratio, this] (const TMemIterator &subsIt, const TLevelIt &dbIt) {
+                auto crash = [ratio, this] (const TSubsIterator &subsIt, const TDbIterator &dbIt) {
                     TStringStream str;
                     str << MergeIteratorWithWholeDbDefaultCrashReport(HullCtx->VCtx->VDiskLogPrefix,
                                                                       subsIt, dbIt);
@@ -239,8 +294,8 @@ namespace NKikimr {
                     return str.Str();
                 };
 
-                MergeIteratorWithWholeDb<TMemIterator, TLevelIt, TIndexRecordMerger>(
-                            HullCtx->VCtx->Top->GType, subsIt, dbIt, newItem, doMerge, crash);
+                MergeIteratorWithWholeDb<TDbRecordMerger, TSstRecordMerger>(
+                            HullCtx->VCtx->Top->GType, subsIt, dbIt, doMerge, crash);
                 return r;
             }
         };

@@ -152,8 +152,8 @@ private:
     const NKikimrConfig::TCompositeConveyorConfig InitialConfig;
 
     void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest::TPtr& ev, const NActors::TActorContext& ctx) {
-        ctx.Send(Sink, new NActors::TEvents::TEvWakeup(ev->Get()->ConfigItemKinds.front()));
-        ctx.Send(ev->Sender, new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse());
+        ctx.Send(Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>(ev->Get()->ConfigItemKinds.front()));
+        ctx.Send(ev->Sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse>());
 
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         notification->Record.SetSubscriptionId(InitialSubscriptionId);

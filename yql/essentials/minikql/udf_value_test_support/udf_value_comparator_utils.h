@@ -3,9 +3,13 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <yql/essentials/minikql/udf_value_test_support/dynumber.h>
+#include <yql/essentials/minikql/udf_value_test_support/pg_int.h>
+#include <yql/essentials/minikql/udf_value_test_support/singular_null.h>
 #include <yql/essentials/minikql/udf_value_test_support/singular_void.h>
 #include <yql/essentials/minikql/udf_value_test_support/stream_view.h>
 #include <yql/essentials/minikql/udf_value_test_support/struct_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/struct_variant_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/tagged.h>
 #include <yql/essentials/minikql/udf_value_test_support/test_types_equal_to.h>
 #include <yql/essentials/minikql/udf_value_test_support/test_types_hash.h>
 #include <yql/essentials/minikql/udf_value_test_support/test_types_string_converter.h>
@@ -27,6 +31,7 @@
 #include <util/system/unaligned_mem.h>
 #include <util/system/yassert.h>
 
+#include <array>
 #include <expected>
 #include <string_view>
 #include <tuple>
@@ -57,7 +62,13 @@ template <typename T>
 struct TUnboxedValueConverter<T> {
     template <CComparatorUtilsUdfValue THolder>
     static T Convert(const THolder& value) {
-        return value.template Get<T>();
+        if constexpr (std::is_same_v<T, bool>) {
+            const auto byte = value.template Get<ui8>();
+            Y_ENSURE(byte <= 1, "Invalid Bool byte: " << static_cast<ui32>(byte));
+            return byte != 0;
+        } else {
+            return value.template Get<T>();
+        }
     }
 };
 
@@ -82,6 +93,31 @@ struct TUnboxedValueConverter<NTest::TUtf8> {
     template <CComparatorUtilsUdfValue THolder>
     static NTest::TUtf8 Convert(const THolder& value) {
         return NTest::TUtf8(TUnboxedValueConverter<TStringBuf>::Convert(value));
+    }
+};
+
+template <>
+struct TUnboxedValueConverter<NTest::TSingularNull> {
+    template <CComparatorUtilsUdfValue THolder>
+    static NTest::TSingularNull Convert(const THolder& value) {
+        Y_ENSURE(!value, "Expected Null");
+        return {};
+    }
+};
+
+template <>
+struct TUnboxedValueConverter<NTest::TPgInt> {
+    template <CComparatorUtilsUdfValue THolder>
+    static NTest::TPgInt Convert(const THolder& value) {
+        return value ? NTest::TPgInt(value.template Get<i32>()) : NTest::TPgInt{};
+    }
+};
+
+template <typename T, NTest::ETag Tag>
+struct TUnboxedValueConverter<NTest::TTagged<T, Tag>> {
+    template <CComparatorUtilsUdfValue THolder>
+    static NTest::TTagged<TConvertedValueType<T>, Tag> Convert(const THolder& value) {
+        return NTest::TTagged<TConvertedValueType<T>, Tag>(TUnboxedValueConverter<T>::Convert(value));
     }
 };
 
@@ -177,6 +213,27 @@ struct TConvertedStructMember<NTest::TStructMember<Name, T>> {
 };
 
 template <typename... TMembers>
+struct TUnboxedValueConverter<NTest::TStructVariant<TMembers...>> {
+    using TResult = NTest::TStructVariant<typename TConvertedStructMember<TMembers>::TType...>;
+
+    template <CComparatorUtilsUdfValue THolder>
+    static TResult Convert(const THolder& value) {
+        const ui32 index = value.GetVariantIndex();
+        Y_ENSURE(index < sizeof...(TMembers), "Variant index out of range: " << index);
+        static constexpr std::array Converters{&ConvertMember<TMembers, THolder>...};
+        const size_t member = NTest::TStructType<TMembers...>::SortedIndexMapping[index];
+        return Converters[member](value);
+    }
+
+private:
+    template <typename TMember, CComparatorUtilsUdfValue THolder>
+    static TResult ConvertMember(const THolder& value) {
+        using TConvertedMember = typename TConvertedStructMember<TMember>::TType;
+        return TResult(TConvertedMember{TUnboxedValueConverter<typename TMember::TValueType>::Convert(value.GetVariantItem())});
+    }
+};
+
+template <typename... TMembers>
 struct TUnboxedValueConverter<NTest::TStructType<TMembers...>> {
     template <CComparatorUtilsUdfValue THolder>
     static NTest::TStructType<typename TConvertedStructMember<TMembers>::TType...> Convert(const THolder& value) {
@@ -209,14 +266,9 @@ struct TUnboxedValueConverter<TGUID> {
     }
 };
 
+// Converting the result to text would normalize distinct DyNumber encodings.
 template <>
-struct TUnboxedValueConverter<NTest::TTestDyNumber> {
-    template <CComparatorUtilsUdfValue THolder>
-    static NTest::TTestDyNumber Convert(const THolder& value) {
-        const auto decoded = NKikimr::NDyNumber::DyNumberToString(value.AsStringRef());
-        Y_ENSURE(decoded, "Invalid DyNumber bytes");
-        return NTest::TTestDyNumber(*decoded);
-    }
+struct TUnboxedValueConverter<NTest::TTestDyNumber>: TUnboxedValueConverter<TString> {
 };
 
 template <typename TExpected, typename TConverted>

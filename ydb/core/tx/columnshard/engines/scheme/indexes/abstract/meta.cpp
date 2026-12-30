@@ -1,4 +1,3 @@
-#include "fetcher.h"
 #include "meta.h"
 
 #include <ydb/core/tx/columnshard/engines/portions/index_chunk.h>
@@ -8,18 +7,18 @@
 
 namespace NKikimr::NOlap::NIndexes {
 
-bool IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+TConclusionStatus IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
     if (!proto.GetId()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect id - 0"});
-        return false;
+        return TConclusionStatus::Fail("Index id cannot be zero");
     }
     if (!proto.GetName()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect name - empty string"});
-        return false;
+        return TConclusionStatus::Fail("Index name cannot be empty");
     }
     IndexId = proto.GetId();
     IndexName = proto.GetName();
@@ -44,11 +43,6 @@ NJson::TJsonValue IIndexMeta::SerializeDataToJson(const TString& iChunk, const T
     NJson::TJsonValue result = NJson::JSON_MAP;
     result.InsertValue("data", DoSerializeDataToJson(iChunk, indexInfo));
     return result;
-}
-
-std::shared_ptr<NReader::NCommon::IKernelFetchLogic> IIndexMeta::DoBuildFetchTask(const THashSet<NRequest::TOriginalDataAddress>& dataAddresses,
-    const std::shared_ptr<IIndexMeta>& selfPtr, const std::shared_ptr<IStoragesManager>& storagesManager) const {
-    return std::make_shared<TIndexFetcherLogic>(dataAddresses, selfPtr, storagesManager);
 }
 
 std::optional<ui64> IIndexMeta::CalcCategory(const NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName& subColumnName) const {

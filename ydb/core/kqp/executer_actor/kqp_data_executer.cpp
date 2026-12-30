@@ -3,6 +3,7 @@
 #include "kqp_planner.h"
 #include "kqp_streaming_helper.h"
 #include "kqp_tasks_validate.h"
+#include "vector_execution/kqp_vector_executer.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -18,6 +19,8 @@
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
 #include <ydb/core/kqp/predictor/kqp_predictor.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
@@ -31,6 +34,10 @@
 #include <ydb/library/yql/dq/tasks/dq_connection_builder.h>
 
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#include <util/generic/scope.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
@@ -208,7 +215,6 @@ public:
 
         FillLocksFromExtraData();
         TxManager->SetHasSnapshot(GetSnapshot().IsValid());
-
         if (!BufferActorId || (ReadOnlyTx && Request.LocksOp != ELocksOp::Rollback)) {
             Become(&TKqpDataExecuter::FinalizeState);
             MakeResponseAndPassAway();
@@ -224,7 +230,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
             event->ExecuterActorId = SelfId();
             event->TxId = TxId;
             Send<ESendingType::Tail>(
@@ -244,7 +250,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
             event->ExecuterActorId = SelfId();
             Send<ESendingType::Tail>(
                 BufferActorId,
@@ -263,7 +269,7 @@ public:
                 {"bufferActorId", BufferActorId},
                 {"traceId", TraceId()});
 
-            auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
+            auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
             event->ExecuterActorId = SelfId();
             Send<ESendingType::Tail>(
                 BufferActorId,
@@ -289,8 +295,10 @@ public:
 
                 IgnoreFunc(TEvDqCompute::TEvState);
                 IgnoreFunc(TEvDqCompute::TEvNodeState);
+                IgnoreFunc(TEvKqp::TEvSendCsScanStats);
                 IgnoreFunc(TEvDqCompute::TEvChannelData);
                 IgnoreFunc(TEvDqCompute::TEvResumeExecution);
+                IgnoreFunc(TEvents::TEvWakeup);
                 IgnoreFunc(TEvKqpExecuter::TEvStreamDataAck);
                 IgnoreFunc(TEvInterconnect::TEvNodeDisconnected);
                 IgnoreFunc(TEvKqpNode::TEvStartKqpTasksResponse);
@@ -405,6 +413,7 @@ public:
                 hFunc(TEvStreamingQueryPrepared, HandleResolve);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
+                IgnoreFunc(TEvents::TEvWakeup);
                 default:
                     UnexpectedEvent("WaitResolveState", ev->GetTypeRewrite());
             }
@@ -424,7 +433,9 @@ private:
 
     TString CurrentStateFuncName() const override {
         const auto& func = CurrentStateFunc();
-        if (func == &TThis::ExecuteState) {
+        if (func == &TThis::VectorExecuteState) {
+            return "VectorExecuteState";
+        } else if (func == &TThis::ExecuteState) {
             return "ExecuteState";
         } else if (func == &TThis::WaitSnapshotState) {
             return "WaitSnapshotState";
@@ -446,15 +457,17 @@ private:
                 hFunc(TEvents::TEvUndelivered, HandleUndelivered);
                 hFunc(TEvPrivate::TEvRetry, HandleRetry);
                 hFunc(TEvInterconnect::TEvNodeDisconnected, HandleDisconnected);
-                hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleStartKqpTasksResponse);
+                hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleExecute);
                 hFunc(TEvDqCompute::TEvState, HandleComputeState);
                 hFunc(TEvDqCompute::TEvNodeState, HandleNodeState);
+                hFunc(TEvKqp::TEvSendCsScanStats, HandleCsScanStats);
                 hFunc(TEvDqCompute::TEvChannelData, HandleChannelData);
                 hFunc(TEvDqCompute::TEvResumeExecution, HandleResultData); // from Fast Channels
                 hFunc(TEvKqpExecuter::TEvStreamDataAck, HandleStreamAck);
                 hFunc(TEvKqp::TEvAbortExecution, HandleExecute);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
                 hFunc(NActors::NMon::TEvHttpInfo, HandleHttpInfo);
+                IgnoreFunc(TEvents::TEvWakeup);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
                 default:
                     if (StreamingQuery && StreamingQuery->IsOwnEvent(*ev)) {
@@ -473,6 +486,14 @@ private:
             }
         }
         ReportEventElapsedTime();
+    }
+
+    void HandleExecute(TEvKqpNode::TEvStartKqpTasksResponse::TPtr& ev) {
+        HandleStartKqpTasksResponse(ev);
+        if (CurrentStateFunc() == &TThis::WaitShutdownState) {
+            // A failed start can both initiate shutdown and report which tasks started.
+            HandleShutdown(ev);
+        }
     }
 
     void HandleExecute(TEvKqp::TEvAbortExecution::TPtr& ev) {
@@ -525,10 +546,15 @@ private:
     }
 
     void HandleResolve(TEvDescribeSecretsResponse::TPtr& ev) {
-        YQL_ENSURE(ev->Get()->Description.Status == Ydb::StatusIds::SUCCESS, "failed to get secrets snapshot with issues: " << ev->Get()->Description.Issues.ToOneLineString());
+        const auto& description = ev->Get()->Description;
+        if (description.Status != Ydb::StatusIds::SUCCESS) {
+            TBase::ReplyErrorAndDie(description.Status, description.Issues);
+            return;
+        }
 
+        YQL_ENSURE(description.SecretValues.size() == SecretNames.size());
         for (size_t i = 0; i < SecretNames.size(); ++i) {
-            TasksGraph.GetMeta().SecureParams.emplace(SecretNames[i], ev->Get()->Description.SecretValues[i]);
+            TasksGraph.GetMeta().SecureParams.emplace(SecretNames[i], description.SecretValues[i]);
         }
 
         SecretSnapshotRequired = false;
@@ -590,7 +616,7 @@ private:
         const auto& requestContext = GetUserRequestContext();
         CreateStreamingQueryController();
 
-        auto scriptExternalEffect = std::make_unique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
+        auto scriptExternalEffect = NActors::MakeEventUnique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
         for (const auto& transaction : Request.Transactions) {
             for (const auto& secretName : transaction.Body->GetSecretNames()) {
                 SecretSnapshotRequired = true;
@@ -652,6 +678,39 @@ private:
 
     void Execute() {
         LWTRACK(KqpDataExecuterStartExecute, ResponseEv->Orbit, TxId);
+
+        const auto& pool = GetUserRequestContext()->PoolId;
+        if (Request.Transactions.size() == 1 && Request.Transactions.front().Body->GetVectorExecution()
+                && (pool.empty() || pool == NResourcePool::DEFAULT_POOL_ID)) {
+            if (Query) {
+                VectorScheduling.emplace(NScheduler::TSchedulableOptions{.Query = Query, .IsSchedulable = true});
+                VectorScheduling->RegisterForResume(SelfId());
+            }
+            Become(&TThis::VectorExecuteState);
+            RunVectorWork(&TThis::PrepareVectorExecution);
+        } else {
+            ExecuteDq();
+        }
+    }
+
+    void PrepareVectorExecution() {
+        VectorExecution = TKqpVectorExecution::Prepare(Request, TasksGraph, GetUserRequestContext(), bool(BufferActorId));
+        if (VectorExecution) {
+            // Keep the same snapshot decision as the generic vector transform,
+            // whose inner reads discover the affected posting shards at runtime.
+            TasksGraph.GetMeta().UnknownAffectedShardCount = true;
+            ImmediateTx = GetSnapshot().IsValid();
+            OnShardsResolve();
+            return;
+        }
+        StopVectorScheduling();
+        ExecuteDq();
+    }
+
+    void ExecuteDq() {
+        if (Request.Transactions.size() == 1 && Request.Transactions.front().Body->GetVectorExecution()) {
+            Counters->Counters->VectorSpecializedFallback->Inc();
+        }
 
         // TODO: move graph restoration outside of executer
         if (StreamingQuery && Request.QueryPhysicalGraph) {
@@ -831,13 +890,14 @@ private:
             YQL_ENSURE(preparedQuery);
             NKikimrKqp::TQueryPhysicalGraph physicalGraph;
             *physicalGraph.MutablePreparedQuery() = *preparedQuery;
+            physicalGraph.SetCompiledWithPgCompatibilityDisabled(Request.CompiledWithPgCompatibilityDisabled);
             TasksGraph.PersistTasksGraphInfo(physicalGraph);
             Request.QueryPhysicalGraph = std::make_shared<NKikimrKqp::TQueryPhysicalGraph>(std::move(physicalGraph));
         }
 
         const auto runScriptActorId = GetUserRequestContext()->RunScriptActorId;
         Y_ENSURE(runScriptActorId);
-        this->Send(runScriptActorId, new TEvSaveScriptPhysicalGraphRequest(*Request.QueryPhysicalGraph));
+        this->Send(runScriptActorId, NActors::NewEvent<TEvSaveScriptPhysicalGraphRequest>(*Request.QueryPhysicalGraph));
         Become(&TKqpDataExecuter::WaitResolveState);
     }
 
@@ -917,7 +977,8 @@ private:
                     .PeerActorType = "TLongTxService",
                 });
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database, TableIdsForSnapshot),
+            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
                 0, 0, ExecuterStateSpan.GetTraceId());
 
             YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
@@ -941,9 +1002,12 @@ private:
                 hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
+                IgnoreFunc(TEvents::TEvWakeup);
                 default:
                     UnexpectedEvent("WaitSnapshotState", ev->GetTypeRewrite());
             }
+        } catch (const TMemoryLimitExceededException&) {
+            RuntimeError(Ydb::StatusIds::PRECONDITION_FAILED, NYql::TIssues({NYql::TIssue(BuildMemoryLimitExceptionMessage())}));
         } catch (const yexception& e) {
             InternalError(e.what());
         }
@@ -984,11 +1048,140 @@ private:
         ContinueExecute();
     }
 
+    using TVectorWork = void (TThis::*)();
+
+    void RunVectorWork(TVectorWork work) {
+        // Preparation can lead straight to Start if the transaction already has
+        // a snapshot. Nested work then shares the current CPU reservation.
+        if (!VectorScheduling || VectorScheduling->IsExecuting()) {
+            (this->*work)();
+            return;
+        }
+        if (auto delay = VectorScheduling->TryStartExecution(TMonotonic::Now())) {
+            PendingVectorWork = work;
+            Schedule(*delay, NScheduler::TSchedulableTask::GetResumeEvent().release());
+            return;
+        }
+        Y_DEFER {
+            if (VectorScheduling) {
+                VectorScheduling->StopExecution();
+            }
+        };
+        (this->*work)();
+    }
+
+    void StopVectorScheduling() {
+        PendingVectorWork = nullptr;
+        if (VectorScheduling && (VectorScheduling->IsExecuting() || VectorScheduling->IsThrottled())) {
+            VectorScheduling->StopExecution();
+        }
+        VectorScheduling.reset();
+    }
+
+    void StartVectorExecution() {
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterRunTasks,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Vector search",
+                .Phase = "VectorSearch",
+                .Component = "VectorExecution",
+            }, NWilson::EFlags::AUTO_END);
+        if (auto failure = VectorExecution->Start(SelfId(), *AsyncIoFactory, GetSnapshot(),
+                Request.QuerySpanId, ExecuterStateSpan.GetTraceId(), Query)) {
+            ExecuterStateSpan.EndError(*failure);
+            VectorExecution.reset();
+            StopVectorScheduling();
+            ExecuteDq();
+            return;
+        }
+        ResponseEv->InitTxResult(Request.Transactions.front().Body);
+        Counters->Counters->VectorSpecializedStarted->Inc();
+        Become(&TKqpDataExecuter::VectorExecuteState);
+        ScheduleVectorStats();
+        PollVectorExecution();
+    }
+
+    STATEFN(VectorExecuteState) {
+        try {
+            switch (ev->GetTypeRewrite()) {
+                hFunc(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived, HandleVectorInput);
+                hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, HandleVectorError);
+                hFunc(TEvents::TEvWakeup, HandleVectorWakeup);
+                hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
+                hFunc(TEvKqpBuffer::TEvError, Handle);
+                IgnoreFunc(TEvKqpExecuter::TEvStreamDataAck);
+                default:
+                    UnexpectedEvent("VectorExecuteState", ev->GetTypeRewrite());
+            }
+        } catch (const TMemoryLimitExceededException&) {
+            RuntimeError(Ydb::StatusIds::PRECONDITION_FAILED, NYql::TIssues({NYql::TIssue("Vector execution memory limit exceeded")}));
+        } catch (const yexception& e) {
+            InternalError(e.what());
+        }
+        ReportEventElapsedTime();
+    }
+
+    void HandleVectorInput(IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived::TPtr&) {
+        if (!PendingVectorWork) {
+            RunVectorWork(&TThis::PollVectorExecution);
+        }
+    }
+
+    void HandleVectorError(IDqComputeActorAsyncInput::TEvAsyncInputError::TPtr& ev) {
+        RuntimeError(NYql::NDq::DqStatusToYdbStatus(ev->Get()->FatalCode), ev->Get()->Issues);
+    }
+
+    void ScheduleVectorStats() {
+        if (StatsReportingSettings.CollectCurrentQueryStats) {
+            Schedule(GetUserRequestContext()->CurrentQueryStatsInterval, new TEvents::TEvWakeup());
+        }
+    }
+
+    void HandleVectorWakeup(TEvents::TEvWakeup::TPtr& ev) {
+        if (NScheduler::TSchedulableTask::IsResumeEvent(ev)) {
+            if (auto work = std::exchange(PendingVectorWork, nullptr)) {
+                VectorScheduling->NotifyResumed(ev->Sender != SelfId());
+                RunVectorWork(work);
+            }
+            return;
+        }
+        auto report = Stats->TakeCurrentStats();
+        VectorExecution->FillCurrentStats(report.Stats);
+        Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(std::move(report)));
+        ScheduleVectorStats();
+    }
+
+    void PollVectorExecution() {
+        NYql::NDq::TDqSerializedBatch result;
+        if (!VectorExecution->Poll(result)) {
+            return;
+        }
+        Stats->ResultRows += result.RowCount();
+        Stats->ResultBytes += result.Size();
+        auto& txResult = ResponseEv->TxResults.front();
+        if (TasksGraph.GetMeta().StreamResult && txResult.IsStream && txResult.QueryResultIndex.Defined()
+                && !Request.IsTrailingResultsAllowed()) {
+            TVector<NYql::NDq::TDqSerializedBatch> batches;
+            batches.emplace_back(std::move(result));
+            SendStreamData(txResult, std::move(batches), Max<ui32>(), 1, true);
+        } else {
+            ResponseEv->TakeResult(0, std::move(result));
+            txResult.HasTrailingResult = TasksGraph.GetMeta().StreamResult && txResult.IsStream
+                && txResult.QueryResultIndex.Defined();
+        }
+        Counters->Counters->VectorSpecializedCompleted->Inc();
+        Finalize();
+    }
+
     using TDatashardTxs = THashMap<ui64, NKikimrTxDataShard::TKqpTransaction*>;
     using TEvWriteTxs = THashMap<ui64, NKikimrDataEvents::TEvWrite*>;
     using TTopicTabletTxs = NTopic::TTopicOperationTransactions;
 
     void ContinueExecute() {
+        if (VectorExecution) {
+            Become(&TThis::VectorExecuteState);
+            RunVectorWork(&TThis::StartVectorExecution);
+            return;
+        }
         OnEmptyResult();
 
         StartStreamingQueryActors();
@@ -1069,6 +1262,7 @@ private:
 
     void Shutdown() override {
         if (Planner) {
+            Planner->BeginShutdown();
             if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
                 YDB_LOG_INFO("Shutdown immediately - nothing to wait",
                     {"marker", "KQPDATA"},
@@ -1095,6 +1289,13 @@ private:
     }
 
     void PassAway() override {
+        // Stop same-mailbox reads before the base releases transaction holders
+        // and the cached descriptor referenced by the specialized coordinator.
+        StopVectorScheduling();
+        if (VectorExecution) {
+            VectorExecution->FinishStats(*Stats);
+        }
+        VectorExecution.reset();
         auto totalTime = TInstant::Now() - StartTime;
         Counters->Counters->DataTxTotalTimeHistogram->Collect(totalTime.MilliSeconds());
 
@@ -1102,10 +1303,10 @@ private:
         Counters->TxProxyMon->TxTotalTimeHgram->Collect(totalTime.MilliSeconds());
         Counters->TxProxyMon->TxExecuteTimeHgram->Collect(totalTime.MilliSeconds());
 
-        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(0));
+        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         if (GetUseFollowers()) {
-            Send(MakePipePerNodeCacheID(true), new TEvPipeCache::TEvUnlink(0));
+            Send(MakePipePerNodeCacheID(true), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
 
         TBase::PassAway();
@@ -1115,9 +1316,14 @@ private:
         switch(ev->GetTypeRewrite()) {
             hFunc(TEvDqCompute::TEvState, HandleShutdown);
             hFunc(TEvDqCompute::TEvNodeState, HandleShutdown);
+            IgnoreFunc(TEvKqp::TEvSendCsScanStats);
+            hFunc(TEvKqpNode::TEvStartKqpTasksResponse, HandleShutdown);
+            hFunc(TEvents::TEvUndelivered, HandleShutdown);
+            hFunc(TEvPrivate::TEvRetry, HandleShutdown);
             hFunc(TEvInterconnect::TEvNodeDisconnected, HandleShutdown);
             hFunc(TEvents::TEvPoison, HandleShutdown);
             hFunc(TEvDq::TEvAbortExecution, HandleShutdown);
+            IgnoreFunc(TEvents::TEvWakeup);
             default:
                 YDB_LOG_ERROR("Unexpected event while waiting for shutdown",
                     {"marker", "KQPDATA"},
@@ -1130,15 +1336,54 @@ private:
     }
 
     void HandleShutdown(TEvDqCompute::TEvState::TPtr& ev) {
-        HandleComputeStats(ev);
-
-        if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-            PassAway();
+        if (HandleComputeStats(ev) && Planner->GetPendingComputeActors().contains(ev->Sender)) {
+            AbortLateComputeActor(ev->Sender);
         }
+        TryFinishShutdown();
     }
 
     void HandleShutdown(TEvDqCompute::TEvNodeState::TPtr&) {
+        TryFinishShutdown();
+    }
+
+    void HandleShutdown(TEvKqpNode::TEvStartKqpTasksResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetTxId() != TxId) {
+            return;
+        }
+
+        for (const auto& task : record.GetStartedTasks()) {
+            const auto computeActor = ActorIdFromProto(task.GetActorId());
+            if (Planner->AcknowledgeCA(task.GetTaskId(), computeActor, nullptr)) {
+                AbortLateComputeActor(computeActor);
+            }
+        }
+        for (const auto& task : record.GetNotStartedTasks()) {
+            Planner->TaskNotStarted(task.GetTaskId());
+        }
+        TryFinishShutdown();
+    }
+
+    void HandleShutdown(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvKqpNode::TEvStartKqpTasksRequest::EventType) {
+            Planner->RequestNotStarted(ev->Cookie);
+            TryFinishShutdown();
+        }
+    }
+
+    void HandleShutdown(TEvPrivate::TEvRetry::TPtr& ev) {
+        Planner->RequestNotStarted(ev->Get()->RequestId);
+        TryFinishShutdown();
+    }
+
+    void AbortLateComputeActor(const TActorId& computeActor) {
+        const auto status = ResponseEv->Record.GetResponse().GetStatus();
+        Send(computeActor, new TEvKqp::TEvAbortExecution(YdbStatusToDqStatus(status), "Terminate execution"));
+    }
+
+    void TryFinishShutdown() {
         if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
+            FillLocksFromExtraData();
             PassAway();
         }
     }
@@ -1166,10 +1411,7 @@ private:
             }
         }
 
-        if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-            FillLocksFromExtraData();
-            PassAway();
-        }
+        TryFinishShutdown();
     }
 
     void HandleShutdown(TEvents::TEvPoison::TPtr& ev) {
@@ -1246,24 +1488,25 @@ private:
                 const auto& stageInfo = TasksGraph.GetStageInfo(task.StageId);
                 THashMap<ui64, TShardMeta> shardMetas;
                 for (const auto& shardInfo : info.GetShardPartitioningInfo()) {
-                    // Each meta carries the id of the table its partitioning was
-                    // resolved against (e.g. the lookup table), which is not
-                    // necessarily the producing stage's table meta: a stage with a
-                    // table sink has the sink table's id in its meta.
+                    // A lookup may resolve a different table from the stage's sink.
+                    // Keep the table id supplied by the actor that resolved these borders.
                     shardMetas.emplace(shardInfo.GetShardId(), ToShardMeta(shardInfo));
                 }
                 for (const auto& lock : info.GetLocks()) {
-                    ShardIdToTableInfo->Add(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
+                    const bool isOlap = stageInfo.Meta.TableKind == ETableKind::Olap;
+                    ShardIdToTableInfo->Add(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath);
 
                     // Partitioning metadata is shipped by the input actor for the
                     // shards it sent EvLocks to; other shards (e.g. locked by plain
                     // reads) are registered without it.
                     if (const auto* meta = shardMetas.FindPtr(lock.GetDataShard())) {
                         YDB_LOG_ENSURE(Request.IsolationLevel == NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
-                        TxManager->AddShard(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath, *meta);
+                        // Older producers omit the table id from partitioning metadata.
+                        const auto& pathId = meta->PathId ? meta->PathId : stageInfo.Meta.TableId.PathId;
+                        TxManager->AddShard(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath, pathId, *meta);
                         TxManager->AddAction(lock.GetDataShard(), IKqpTransactionManager::EAction::PESSIMISTIC_LOCK | IKqpTransactionManager::EAction::READ, Request.QuerySpanId);
                     } else {
-                        TxManager->AddShard(lock.GetDataShard(), stageInfo.Meta.TableKind == ETableKind::Olap, stageInfo.Meta.TablePath);
+                        TxManager->AddShard(lock.GetDataShard(), isOlap, stageInfo.Meta.TablePath);
                         TxManager->AddAction(lock.GetDataShard(), IKqpTransactionManager::EAction::READ);
                     }
                     TxManager->AddLock(lock.GetDataShard(), lock, Request.QuerySpanId, deferredVictimSpanId);
@@ -1374,6 +1617,9 @@ private:
     const bool ReadOnlyTx;
     bool ImmediateTx = false;
 
+    std::unique_ptr<TKqpVectorExecution> VectorExecution;
+    std::optional<NScheduler::TSchedulableBase> VectorScheduling;
+    TVectorWork PendingVectorWork = nullptr;
     TInstant FirstPrepareReply;
     TInstant LastPrepareReply;
 

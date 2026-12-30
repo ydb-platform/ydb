@@ -39,6 +39,7 @@ namespace NKikimr::NBsController {
 
         ESpaceColor BlockColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN; // GREEN means disabled
         ESpaceColor UnblockColor = NKikimrBlobStorage::TPDiskSpaceColor::GREEN; // GREEN means the same as BlockColor
+        bool SeparateErrors = false;
         std::map<TBoxStoragePoolId, TPool> Pools;
         THashMap<TGroupId, TGroup> Groups;
         std::map<TScope, std::set<TBoxStoragePoolId>> ScopePools;
@@ -75,6 +76,7 @@ namespace NKikimr::NBsController {
 
         static bool IsValidThresholds(ESpaceColor block, ESpaceColor unblock);
         void SetThresholds(ESpaceColor block, ESpaceColor unblock);
+        void SetSeparateErrors(bool enabled);
 
         void SetPool(TBoxStoragePoolId poolId, std::optional<TScope> scope);
         void RemovePool(TBoxStoragePoolId poolId);
@@ -90,7 +92,7 @@ namespace NKikimr::NBsController {
         void SetGroup(TGroupId groupId, TBoxStoragePoolId poolId, std::optional<ESpaceColor> color, bool complete = true);
         void RemoveGroup(TGroupId groupId);
 
-        // forget everything except thresholds and subscriptions
+        // forget everything except settings and subscriptions
         void ResetState();
 
         bool IsExhausted(TScope scope) const;
@@ -107,6 +109,7 @@ namespace NKikimr::NBsController {
 
         ESpaceColor GetBlockColor() const { return BlockColor; }
         ESpaceColor GetUnblockColor() const { return UnblockColor; }
+        bool GetSeparateErrors() const { return SeparateErrors; }
         ESpaceColor GetEffectiveUnblockColor() const;
         const std::map<TScope, std::set<TBoxStoragePoolId>>& GetScopePools() const { return ScopePools; }
         const std::map<TScope, std::set<TNodeId>>& GetSubscribers() const { return Subscribers; }

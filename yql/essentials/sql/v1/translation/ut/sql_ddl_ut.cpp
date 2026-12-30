@@ -2,7 +2,157 @@
 
 #include <yql/essentials/sql/v1/translation/sql.h>
 
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+
 using namespace NSQLTranslationV1;
+
+Y_UNIT_TEST_SUITE(ModuleDDL) {
+Y_UNIT_TEST(CreateFromExternalDataSource) {
+    const auto res = SqlToYql(R"sql(
+        USE plato;
+        PRAGMA TablePathPrefix = "/Root/app";
+        CREATE MODULE `/Root/app/udfs/geo` FROM `module_storage`.`geo/v3/geo.tar`
+        WITH (TYPE = "wasm");
+    )sql", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "createObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "MODULE");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/udfs/geo");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"type" '"wasm")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"data_source" '"/Root/app/module_storage")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"object_key" '"geo/v3/geo.tar")#");
+    UNIT_ASSERT(!program.Contains("source_table"));
+}
+
+Y_UNIT_TEST(CreateFromTable) {
+    const auto res = SqlToYqlWithAnsiLexer(R"sql(
+        USE plato;
+        PRAGMA TablePathPrefix = '/Root/app';
+        CREATE MODULE geo FROM "geo.package" WITH (TyPe = 'wasm',);
+    )sql", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "createObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/geo");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"type" '"wasm")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"source_table" '"/Root/app/geo.package")#");
+    UNIT_ASSERT(!program.Contains("data_source"));
+    UNIT_ASSERT(!program.Contains("object_key"));
+}
+
+Y_UNIT_TEST(ForwardSettingsForTypeAnnotation) {
+    const auto res = SqlToYql(R"sql(
+        USE plato;
+        CREATE MODULE geo FROM `list` WITH (Extra = 'value', TYPE = 'other');
+    )sql", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"source_table" '"list")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"extra" '"value")#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"type" '"other")#");
+}
+
+Y_UNIT_TEST(Drop) {
+    const auto res = SqlToYql("USE plato; DROP MODULE `/Root/app/udfs/geo`;", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    const auto program = GetPrettyPrint(res);
+    UNIT_ASSERT_STRING_CONTAINS(program, "dropObject");
+    UNIT_ASSERT_STRING_CONTAINS(program, "MODULE");
+    UNIT_ASSERT_STRING_CONTAINS(program, "/Root/app/udfs/geo");
+    UNIT_ASSERT(!program.Contains("features"));
+}
+
+Y_UNIT_TEST(InvalidCreate) {
+    for (const auto* query : {
+             "CREATE MODULE m FROM packages",
+             "CREATE MODULE m WITH (TYPE = 'wasm')",
+             "CREATE MODULE m WITH (TYPE = 'wasm') FROM packages",
+             "CREATE MODULE m FROM (SELECT * FROM packages) WITH (TYPE = 'wasm')",
+             "CREATE MODULE m FROM storage.folder.file WITH (TYPE = 'wasm')",
+             "CREATE MODULE m FROM packages WITH ()",
+             "CREATE MODULE m FROM packages WITH (TYPE = 42)"}) {
+        const auto res = SqlToYql(TString("USE plato; ") + query, 10, TString(NYql::KikimrProviderName));
+        UNIT_ASSERT_C(!res.IsOk(), query);
+    }
+}
+
+Y_UNIT_TEST(SourceIdentifiers) {
+    for (bool ansi : {false, true}) {
+        const TString empty = ansi ? "\"\"" : "``";
+        const auto check = [&](const TString& source, const TString& expected) {
+            const TString sql = TStringBuilder() << "USE plato; PRAGMA TablePathPrefix = '/Root/app'; CREATE MODULE m FROM "
+                                                 << source << " WITH (TYPE = 'wasm');";
+            const auto res = SqlToYqlWithMode(sql, NSQLTranslation::ESqlMode::QUERY, 10, TString(NYql::KikimrProviderName), EDebugOutput::None, ansi);
+            UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+            UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(res), expected);
+        };
+        check(empty, R"#('"source_table" '"/Root/app")#");
+        check(empty + ".file", R"#('"data_source" '"/Root/app")#");
+        check("storage." + empty, R"#('"object_key" '"")#");
+        check("List", R"#('"source_table" '"/Root/app/List")#");
+        check("List.file", R"#('"data_source" '"/Root/app/List")#");
+        check("storage.List", R"#('"object_key" '"List")#");
+    }
+}
+
+Y_UNIT_TEST(StopsOnIdentifierError) {
+    for (bool ansi : {false, true}) {
+        const auto* expected = ansi ? "Expected double quoted identifier, got string literal" : "String literal can not be used here";
+        for (const auto* clause : {
+                 "'packages' WITH ('type' = 'wasm')",
+                 "'storage'.'geo.tar' WITH (TYPE = 'wasm')",
+                 "storage.'geo.tar' WITH ('type' = 'wasm')",
+                 "packages WITH ('a' = 'x', 'b' = 'y')"}) {
+            const TString sql = TStringBuilder() << "USE plato; CREATE MODULE m FROM " << clause << ";";
+            const auto res = SqlToYqlWithMode(sql, NSQLTranslation::ESqlMode::QUERY, 10, TString(NYql::KikimrProviderName), EDebugOutput::None, ansi);
+            UNIT_ASSERT_C(!res.IsOk(), sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(res.Issues.Size(), 1, sql << " " << Err2Str(res));
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), expected);
+            const auto firstInvalidIdentifierColumn = sql.find('\'') + 1;
+            UNIT_ASSERT_VALUES_EQUAL_C(res.Issues.begin()->Position.Column, firstInvalidIdentifierColumn, sql);
+        }
+    }
+}
+
+Y_UNIT_TEST(DuplicateSettings) {
+    const auto res = SqlToYql("USE plato; CREATE MODULE m FROM t WITH (TYPE = 'wasm', type = 'other');", 10, TString(NYql::KikimrProviderName));
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate CREATE MODULE setting");
+}
+
+Y_UNIT_TEST(SourceOnlyInFrom) {
+    for (const auto* source : {"t", "storage.file"}) {
+        for (const auto* key : {"SOURCE_TABLE", "data_source", "Object_Key"}) {
+            const TString sql = TStringBuilder() << "USE plato; CREATE MODULE m FROM " << source << " WITH (TYPE = 'wasm', " << key << " = 'other');";
+            const auto res = SqlToYql(sql, 10, TString(NYql::KikimrProviderName));
+            UNIT_ASSERT_C(!res.IsOk(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Module source must be specified in FROM");
+        }
+    }
+}
+
+Y_UNIT_TEST(ModuleRemainsAnIdentifier) {
+    const auto res = SqlToYql("USE plato; SELECT module AS module FROM module;");
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+}
+
+Y_UNIT_TEST(RequiresKikimrProvider) {
+    for (const auto* sql : {
+             "USE plato; CREATE MODULE m FROM t WITH (TYPE = 'wasm');",
+             "CREATE MODULE plato.m FROM storage.file WITH (TYPE = 'wasm');",
+             "USE plato; DROP MODULE m;",
+             "DROP MODULE plato.m;"}) {
+        const auto supported = SqlToYql(sql, 10, TString(NYql::KikimrProviderName));
+        UNIT_ASSERT_C(supported.IsOk(), sql << " " << Err2Str(supported));
+        for (const auto provider : {NYql::YdbProviderName, NYql::YtProviderName}) {
+            const auto res = SqlToYql(sql, 10, TString(provider));
+            UNIT_ASSERT_C(!res.IsOk(), provider << " " << sql);
+            UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "supported only for YDB");
+        }
+    }
+}
+} // Y_UNIT_TEST_SUITE(ModuleDDL)
 
 Y_UNIT_TEST_SUITE(Symlink) {
 Y_UNIT_TEST(CreateSymlinkDoesntWorkOnOldLangVersion) {
@@ -1744,6 +1894,14 @@ Y_UNIT_TEST(TableReferencesAndOptionCase) {
 
 Y_UNIT_TEST(InvalidOptions) {
     for (const auto& [options, error] : TVector<std::pair<TString, TString>>{
+             {"PUBLISH_TO_CHANGEFEEDS = true", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = false", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = 'a,b'", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = (('a'), ('b'))", "parenthesized list"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a', 1)", "string literal"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('')", "nonempty"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a', 'a')", "Duplicate changefeed name"},
+             {"PUBLISH_TO_CHANGEFEEDS = ('a'), publish_to_changefeeds = ('b')", "Duplicate CHECKSUM TABLE setting"},
              {"UNKNOWN = 'Sha256'", "Unknown CHECKSUM TABLE setting"},
              {"ALGORITHM = 'Sha256', algorithm = 'CityHash64'", "Duplicate CHECKSUM TABLE setting"},
              {"ALGORITHM = 1", "CHECKSUM TABLE ALGORITHM value should be a string literal"},
@@ -1752,10 +1910,27 @@ Y_UNIT_TEST(InvalidOptions) {
         UNIT_ASSERT(!result.IsOk());
         UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), error);
     }
-    for (const TString options : {"ALGORITHM = $algorithm", "ALGORITHM = 'Sha' || '256'"}) {
+    for (const TString options :
+         {"PUBLISH_TO_CHANGEFEEDS = ()", "PUBLISH_TO_CHANGEFEEDS = (a, b)", "ALGORITHM = $algorithm", "ALGORITHM = 'Sha' || '256'"}) {
         const auto result = SqlToYql("$algorithm = 'Sha256'; CHECKSUM TABLE plato.Input WITH (" + options + ");");
         UNIT_ASSERT(!result.IsOk());
     }
+}
+
+Y_UNIT_TEST(PublishOptionIsAnExecutionHint) {
+    const auto publish = SqlToYql("CHECKSUM TABLE plato.Input WITH (PUBLISH_TO_CHANGEFEEDS = ('audit,EU', 'Orders-v1'));", 10, "kikimr");
+    UNIT_ASSERT_C(publish.IsOk(), Err2Str(publish));
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "publishtochangefeeds");
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "audit,EU");
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(publish), "Orders-v1");
+
+    const auto withAlgorithm = SqlToYql("CHECKSUM TABLE plato.Input WITH (PUBLISH_TO_CHANGEFEEDS = ('a'), ALGORITHM = 'Sha256');", 10, "kikimr");
+    UNIT_ASSERT_C(withAlgorithm.IsOk(), Err2Str(withAlgorithm));
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(withAlgorithm), "Sha256");
+
+    const auto local = SqlToYql("CHECKSUM TABLE plato.Input;", 10, "kikimr");
+    UNIT_ASSERT_C(local.IsOk(), Err2Str(local));
+    UNIT_ASSERT(!GetPrettyPrint(local).Contains("publishtochangefeeds"));
 }
 
 Y_UNIT_TEST(ChecksumRemainsAnIdentifier) {

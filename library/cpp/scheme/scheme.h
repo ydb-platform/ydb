@@ -405,6 +405,9 @@ namespace NSc {
         // very specific methods useful in very specific corner cases
 
         static TValue From(const ::google::protobuf::Message&, bool mapAsDict = false);
+        // A non-empty pool is shared by the whole result, including retained children.
+        // An empty pool preserves the allocation strategy of the overload above.
+        static TValue From(const ::google::protobuf::Message&, bool mapAsDict, TPoolPtr pool);
 
         void To(::google::protobuf::Message&, const TProtoOpts& opts = {}) const;
 
@@ -437,8 +440,8 @@ namespace NSc {
 
         static inline TScCore* NewCore(TPoolPtr&);
 
-        static TValue FromField(const ::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*);
-        static TValue FromRepeatedField(const ::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*, int index);
+        static TValue FromField(const ::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*, TPoolPtr& pool);
+        static TValue FromRepeatedField(const ::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*, int index, TPoolPtr& pool);
 
         void ValueToField(const TValue& value, ::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*, const TProtoOpts& opts) const;
         void ToField(::google::protobuf::Message&, const ::google::protobuf::FieldDescriptor*, const TProtoOpts& opts) const;

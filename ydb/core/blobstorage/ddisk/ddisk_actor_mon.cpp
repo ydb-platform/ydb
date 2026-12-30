@@ -2,7 +2,6 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/mon/mon.h>
-#include <ydb/core/util/stlog.h>
 
 #include <ydb/library/pdisk_io/device_type.h>
 
@@ -328,7 +327,7 @@ void TDDiskActor::Handle(NMon::TEvHttpInfo::TPtr ev) {
     }
 
     Send(ev->Sender,
-        new NMon::TEvHttpInfoRes(str.Str(), ev->Get()->SubRequestId),
+        NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), ev->Get()->SubRequestId),
         0, ev->Cookie);
 }
 

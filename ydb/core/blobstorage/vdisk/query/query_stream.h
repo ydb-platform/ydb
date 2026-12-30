@@ -283,9 +283,9 @@ namespace NKikimr {
             Become(&TLevelIndexStreamActor::StateFunc);
 
             // record all snapped data into the processor and release snapshot
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->LogoBlobsSnap);
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->BlocksSnap);
-            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, FullSnap->BarriersSnap);
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->LogoBlobsSnap));
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->BlocksSnap));
+            TraverseDbWithoutMerge(FullSnap->HullCtx, &Processor, std::move(FullSnap->BarriersSnap));
             FullSnap.reset();
 
             SkeletonId = parentId;
@@ -310,21 +310,21 @@ namespace NKikimr {
                 comp << Processor.ReadIntoString(BlockSize);
                 comp.Finish();
             }
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(s.Str()), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(s.Str()), 0, ev->Cookie);
             Deadline = ctx.Now() + LifetimeAfterQuery;
         }
 
         void HandleWakeup(const TActorContext& ctx) {
             const TInstant now = ctx.Now();
             if (now < Deadline) {
-                ctx.Schedule(Deadline - now, new TEvents::TEvWakeup);
+                ctx.Schedule(Deadline - now, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 Die(ctx);
             }
         }
 
         void Die(const TActorContext& ctx) override {
-            ctx.Send(SkeletonId, new TEvBlobStorage::TEvMonStreamActorDeathNote(std::move(StreamId)));
+            ctx.Send(SkeletonId, NActors::NewEvent<TEvBlobStorage::TEvMonStreamActorDeathNote>(std::move(StreamId)));
             TActorBootstrapped<TLevelIndexStreamActor>::Die(ctx);
         }
     };

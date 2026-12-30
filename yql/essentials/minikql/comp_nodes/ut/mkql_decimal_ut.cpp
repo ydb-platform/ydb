@@ -404,8 +404,9 @@ void RunComparisonCasesBlocks(
         expected.emplace_back(description, result);
     }
 
-    TBlockHelper().TestKernelFuzzied(
-        left, right, expected,
+    TBlockHelper().TestBlockOperation(
+        {.Iterations = 1},
+        expected,
         [callable](TSetup<false>& setup, TRuntimeNode describedLeft, TRuntimeNode right) {
             auto& builder = *setup.PgmBuilder;
             const auto left = builder.BlockNth(describedLeft, 1U);
@@ -417,7 +418,7 @@ void RunComparisonCasesBlocks(
                 builder.BlockFunc(callable, resultType, {left, right}),
             });
         },
-        /*iterations=*/1);
+        left, right);
 }
 
 } // namespace
@@ -1984,6 +1985,28 @@ Y_UNIT_TEST(TestDecimalComparisonBlocks) {
         {"1.23 >= 1.2300", {123}, {12300}, true},
     };
     RunComparisonCasesBlocks("GreaterOrEqual", greaterOrEqualCases);
+}
+
+Y_UNIT_TEST(TestDecimalComparisonNullableOffsets) {
+    using TOptionalLeft = TMaybe<NTest::TDecimalLiteral<3, 2>>;
+    using TOptionalRight = TMaybe<NTest::TDecimalLiteral<5, 4>>;
+    const TVector<TOptionalLeft> leftArray{Nothing(), TOptionalLeft{123}};
+    const TOptionalLeft leftScalar{123};
+    const TVector<TOptionalRight> rightArray{Nothing(), TOptionalRight{12300}};
+    const TOptionalRight rightScalar{12300};
+    const TVector<TMaybe<bool>> expected{Nothing(), true};
+
+    const auto run = [](TSetup<false>& setup, TRuntimeNode leftNode, TRuntimeNode rightNode) {
+        auto& builder = *setup.PgmBuilder;
+        const auto shape = GetResultShape({leftNode.GetStaticType(), rightNode.GetStaticType()});
+        const auto resultType = builder.NewBlockType(
+            builder.NewOptionalType(builder.NewDataType(NUdf::TDataType<bool>::Id)), shape);
+        return builder.BlockFunc("Equals", resultType, {leftNode, rightNode});
+    };
+
+    TBlockHelper().TestBlockOperation(expected, run, leftArray, rightScalar);
+    TBlockHelper().TestBlockOperation(expected, run, leftScalar, rightArray);
+    TBlockHelper().TestBlockOperation(expected, run, leftArray, rightArray);
 }
 
 Y_UNIT_TEST_LLVM(TestComparesWithIntegral) {

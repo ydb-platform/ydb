@@ -21,11 +21,11 @@
 #include <library/cpp/json/json_writer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/tablet_move_data.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/public/lib/base/msgbus.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/protos/counters_keyvalue.pb.h>
-#include <ydb/core/util/stlog.h>
 #include <util/string/escape.h>
 
 namespace NKikimr {
@@ -36,7 +36,7 @@ constexpr ui64 CollectorErrorMaxBackoffMs = 5000;
 constexpr ui64 CollectorMaxErrors = 20;
 constexpr ui64 PeriodicRefreshMs = 15000;
 
-class TKeyValueFlat : public TActor<TKeyValueFlat>, public NTabletFlatExecutor::TTabletExecutedFlat {
+class TKeyValueFlat : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TKeyValueFlat>>, public NTabletFlatExecutor::TTabletExecutedFlat {
 protected:
     struct TTxInit : public NTabletFlatExecutor::ITransaction {
         TActorId KeyValueActorId;
@@ -771,7 +771,7 @@ protected:
                 YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE, "TEvAdvanceMoveDataResult::SUCCESS",
                     {"keyValue", TabletID()});
                 // now proceed with basic executor
-                Executor()->StartMoveDataVacuumFromOwner();
+                Executor()->StartMoveDataVacuumFromOwner(State.GetMoveDataGroups());
                 break;
 
             case TEvKeyValue::TEvAdvanceMoveDataResult::EResult::ERROR:
@@ -797,7 +797,7 @@ public:
     }
 
     TKeyValueFlat(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
     {
         State.SetupTabletCounters(MakeTabletCounters());
@@ -955,20 +955,10 @@ public:
     }
 
     bool ValidateMoveDataGroups(const TSet<ui32>& moveDataGroups, const TActorId& sender) const {
-        ui32 channelId = 0;
-        for (const auto& channel : Info()->Channels) {
-            if (moveDataGroups.contains(channel.LatestEntry()->GroupID)) {
-                TString errorReason = TStringBuilder()
-                    << "Group " << channel.LatestEntry()->GroupID
-                    << " is in latest history entry in channel " << channelId
-                    << " for tablet " << TabletID();
-                Send(sender, new TEvTablet::TEvMoveDataResponse(
-                    TabletID(),
-                    NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch,
-                    errorReason));
-                return false;
-            }
-            ++channelId;
+        if (auto error = NKikimr::ValidateMoveDataGroups(*Info(), moveDataGroups)) {
+            Send(sender, new TEvTablet::TEvMoveDataResponse(
+                TabletID(), NKikimrTabletBase::TEvMoveDataResponse::ErrorGroupIdMismatch, *error));
+            return false;
         }
         return true;
     }

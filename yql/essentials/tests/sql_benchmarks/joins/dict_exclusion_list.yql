@@ -1,0 +1,5 @@
+SELECT
+    YQL::JoinDict(lhs, rhs, AsAtom('Exclusion')) AS value
+FROM
+    Input
+;

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    library/cpp/containers/stack_vector
     ydb/core/kqp/expr_nodes
     ydb/core/kqp/opt/cbo
     ydb/library/yql/dq/common
@@ -12,6 +13,7 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/dq_integration
     yql/essentials/core/expr_nodes_gen
+    yql/essentials/public/decimal
 )
 
 SRCS(

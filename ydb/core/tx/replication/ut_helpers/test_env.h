@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
@@ -13,12 +14,15 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/threading/future/async.h>
 
+#include <util/generic/scope.h>
+
 namespace NKikimr::NReplication::NTestHelpers {
 
 class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
 public:
     TFeatureFlags() {
         FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
     }
 };
 
@@ -156,8 +160,9 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads)
-        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads,
+            const NKikimrPQ::TPQConfig& pqConfig = MakePqConfig())
+        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, pqConfig)
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
@@ -212,12 +217,22 @@ public:
             UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
 
             const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-            Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
-                new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
+            Server.GetRuntime()->Send(IEventHandle::New(MakeTicketParserID(), Sender,
+                NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
         }
     }
 
     ~TEnv() {
+        auto& runtime = GetRuntime();
+        // gRPC shutdown progresses in wall time. Pace simulated timers while
+        // waiting for accepted RPCs, rather than fast-forwarding through them.
+        const bool wasFastSimulatedTime = !runtime.IsRealThreads() && runtime.SetFastSimulatedTime(false);
+        Y_DEFER {
+            if (wasFastSimulatedTime) {
+                runtime.SetFastSimulatedTime(true);
+            }
+        };
+
         RunCall([&] {
             Server.ShutdownGRpc();
         });
@@ -236,8 +251,8 @@ public:
         UNIT_ASSERT(desc.GetPathDescription().HasDomainDescription());
         UNIT_ASSERT(desc.GetPathDescription().GetDomainDescription().HasSecurityState());
         const auto& secState = desc.GetPathDescription().GetDomainDescription().GetSecurityState();
-        Server.GetRuntime()->Send(new IEventHandle(MakeTicketParserID(), Sender,
-            new TEvTicketParser::TEvUpdateLoginSecurityState(secState)));
+        Server.GetRuntime()->Send(IEventHandle::New(MakeTicketParserID(), Sender,
+            NActors::NewEvent<TEvTicketParser::TEvUpdateLoginSecurityState>(secState)));
 
         UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, newPassword), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(LoginStatus(db, user, oldPassword), Ydb::StatusIds::UNAUTHORIZED);
@@ -313,8 +328,13 @@ public:
         return Client.MkDir(std::forward<Args>(args)...);
     }
 
+    template <typename... Args>
+    auto RmDir(Args&&... args) {
+        return Client.RmDir(std::forward<Args>(args)...);
+    }
+
     void SendAsync(const TActorId& recipient, IEventBase* ev) {
-        Server.GetRuntime()->Send(new IEventHandle(recipient, Sender, ev));
+        Server.GetRuntime()->Send(IEventHandle::New(recipient, Sender, ev));
     }
 
     void SendAsync(const TActorId& recipient, THolder<IEventBase> ev) {
@@ -349,6 +369,22 @@ public:
     template <typename TEvResponse>
     auto Send(ui64 tabletId, THolder<IEventBase> ev) {
         return Send<TEvResponse>(tabletId, ev.Release());
+    }
+
+    // a pipe connects only after the tablet signals active
+    void WaitTabletActive(ui64 tabletId, ui64 minGeneration = 0) {
+        auto& runtime = *Server.GetRuntime();
+        for (int i = 0; i < 300; ++i) {
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto pipe = runtime.Register(NTabletPipe::CreateClient(edge, tabletId));
+            const auto ev = runtime.GrabEdgeEvent<TEvTabletPipe::TEvClientConnected>(edge);
+            runtime.Send(new IEventHandle(pipe, edge, new TEvents::TEvPoisonPill()));
+            if (ev->Get()->Status == NKikimrProto::OK && ev->Get()->Generation >= minGeneration) {
+                return;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("tablet " << tabletId << " did not become active");
     }
 
     auto& GetRuntime() {

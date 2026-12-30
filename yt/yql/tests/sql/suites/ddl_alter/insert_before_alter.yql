@@ -1,0 +1,5 @@
+/* custom error: table content after another table modifications in the same transaction */
+USE plato;
+
+INSERT INTO Input SELECT 'plus'u AS xyz;
+ALTER TABLE Input ADD COLUMN extra Float;

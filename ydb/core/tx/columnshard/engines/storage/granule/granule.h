@@ -14,8 +14,11 @@
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
 #include <ydb/core/tx/columnshard/engines/portions/written.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/index/index.h>
+#include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
+
+#include <set>
 
 namespace NKikimr::NOlap {
 
@@ -24,124 +27,26 @@ class TPortionsLoadContext;
 }
 
 class TGranulesStorage;
-class TGranulesStat;
 class TColumnChunkLoadContext;
 class TVersionedIndex;
-
-class TDataClassSummary: public NColumnShard::TBaseGranuleDataClassSummary {
-private:
-    friend class TGranuleMeta;
-
-public:
-    void AddPortion(const TPortionInfo& info) {
-        ColumnPortionsSize += info.GetColumnBlobBytes();
-        TotalPortionsSize += info.GetTotalBlobBytes();
-        MetadataMemoryPortionsSize += info.GetMetadataMemorySize();
-        RecordsCount += info.GetRecordsCount();
-        ++PortionsCount;
-    }
-
-    void RemovePortion(const TPortionInfo& info) {
-        MetadataMemoryPortionsSize -= info.GetMetadataMemorySize();
-        Y_ABORT_UNLESS(MetadataMemoryPortionsSize >= 0);
-        ColumnPortionsSize -= info.GetColumnBlobBytes();
-        Y_ABORT_UNLESS(ColumnPortionsSize >= 0);
-        TotalPortionsSize -= info.GetTotalBlobBytes();
-        Y_ABORT_UNLESS(TotalPortionsSize >= 0);
-        RecordsCount -= info.GetRecordsCount();
-        Y_ABORT_UNLESS(RecordsCount >= 0);
-        --PortionsCount;
-        Y_ABORT_UNLESS(PortionsCount >= 0);
-    }
-};
-
-class TGranuleAdditiveSummary {
-private:
-    TDataClassSummary Inserted;
-    TDataClassSummary Compacted;
-    friend class TGranuleMeta;
-
-public:
-    const TDataClassSummary& GetInserted() const {
-        return Inserted;
-    }
-
-    const TDataClassSummary& GetCompacted() const {
-        return Compacted;
-    }
-
-    ui64 GetMetadataMemoryPortionsSize() const {
-        return Inserted.GetMetadataMemoryPortionsSize() + Compacted.GetMetadataMemoryPortionsSize();
-    }
-
-    ui64 GetGranuleSize() const {
-        return Inserted.GetTotalPortionsSize() + Compacted.GetTotalPortionsSize();
-    }
-
-    ui64 GetActivePortionsCount() const {
-        return Inserted.GetPortionsCount() + Compacted.GetPortionsCount();
-    }
-
-    class TEditGuard: TNonCopyable {
-    private:
-        const NColumnShard::TGranuleDataCounters& Counters;
-        TGranuleAdditiveSummary& Owner;
-
-    public:
-        TEditGuard(const NColumnShard::TGranuleDataCounters& counters, TGranuleAdditiveSummary& owner)
-            : Counters(counters)
-            , Owner(owner)
-        {
-        }
-
-        ~TEditGuard() {
-            Counters.OnPortionsDataRefresh(Owner.GetInserted(), Owner.GetCompacted());
-        }
-
-        void AddPortion(const TPortionInfo& info) {
-            if (info.GetPortionType() == EPortionType::Written) {
-                Owner.Inserted.AddPortion(info);
-            } else {
-                Owner.Compacted.AddPortion(info);
-            }
-        }
-
-        void RemovePortion(const TPortionInfo& info) {
-            if (info.GetPortionType() == EPortionType::Written) {
-                Owner.Inserted.RemovePortion(info);
-            } else {
-                Owner.Compacted.RemovePortion(info);
-            }
-        }
-    };
-
-    TEditGuard StartEdit(const NColumnShard::TGranuleDataCounters& counters) {
-        return TEditGuard(counters, *this);
-    }
-
-    TString DebugString() const {
-        return TStringBuilder() << "inserted:(" << Inserted.DebugString() << ");other:(" << Compacted.DebugString() << "); ";
-    }
-};
+class TColumnEngineForLogs;
 
 class TGranuleMeta: TNonCopyable {
 private:
-    TMonotonic ModificationLastTime = TMonotonic::Now();
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
+    std::set<TSnapshot> Truncates;
+    // LocalDB metadata is erased, but the portion stays in memory until Complete.
+    THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
     THashMap<ui64, std::shared_ptr<TWrittenPortionInfo>> InsertedPortionsById;
-    THashMap<TInsertWriteId, std::shared_ptr<TPortionDataAccessor>> InsertedAccessors;
     std::unique_ptr<PortionIntervalTree::TPortionIntervalTree> IntervalTree;
-    mutable std::optional<TGranuleAdditiveSummary> AdditiveSummaryCache;
-
-    void RebuildAdditiveMetrics() const;
 
     mutable bool AllowInsertionFlag = false;
     const TInternalPathId PathId;
+    const ui32 FirstPKColumnId;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
     const NColumnShard::TGranuleDataCounters Counters;
-    NColumnShard::TEngineLogsCounters::TPortionsInfoGuard PortionInfoGuard;
-    std::shared_ptr<TGranulesStat> Stats;
+    std::shared_ptr<NColumnShard::TShardDataStats> DataStats;
     std::shared_ptr<IStoragesManager> StoragesManager;
     std::shared_ptr<NStorageOptimizer::IOptimizerPlanner> OptimizerPlanner;
     std::shared_ptr<NDataAccessorControl::IMetadataMemoryManager> MetadataMemoryManager;
@@ -151,9 +56,10 @@ private:
     NGranule::NPortionsIndex::TPortionsIndex PortionsIndex;
     TLoadedKeyRanges LoadedKeyRanges = TLoadedKeyRanges::BuildNothing();
 
-    void OnBeforeChangePortion(const std::shared_ptr<TPortionInfo> portionBefore);
-    void OnAfterChangePortion(const std::shared_ptr<TPortionInfo> portionAfter, const bool onLoad = false);
-    void OnAdditiveSummaryChange() const;
+    void OnAddCommittedPortion(const std::shared_ptr<TPortionInfo>& portion, const bool onLoad);
+    void OnRemoveCommittedPortion(const std::shared_ptr<TPortionInfo>& portion, const bool publishCounters = true);
+    void AddInsertedPortion(const std::shared_ptr<TWrittenPortionInfo>& portion, const bool onLoad);
+    std::shared_ptr<TWrittenPortionInfo> ExtractInsertedPortion(const TInsertWriteId insertWriteId);
 
     TConclusion<std::shared_ptr<TPortionInfo>> GetInnerPortion(const TPortionInfo::TConstPtr& portion) const {
         if (!portion) {
@@ -170,8 +76,6 @@ private:
         return it->second;
     }
 
-    bool DataAccessorConstructed = false;
-
 public:
     std::vector<TCSMetadataRequest> CollectMetadataRequests() {
         return ActualizationIndex->CollectMetadataRequests(Portions);
@@ -181,8 +85,15 @@ public:
         return *OptimizerPlanner;
     }
 
-    std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, const TVersionedIndex& vIndex);
-    bool TestingLoad(IDbWrapper& db, const TVersionedIndex& versionedIndex);
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& requestSnapshot) {
+        OptimizerPlanner->StartForcedCompaction(operationId, requestSnapshot);
+    }
+
+    void FinishForcedCompaction() {
+        OptimizerPlanner->FinishForcedCompaction();
+    }
+
+    std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
 
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& GetDataAccessorsManager() const {
         return DataAccessorsManager;
@@ -194,15 +105,16 @@ public:
     }
 
     template <class TModifier>
-    void ModifyPortionOnExecute(
-        IDbWrapper& wrapper, const TPortionDataAccessor& portion, const TModifier& modifier, const ui32 firstPKColumnId) const {
+    void ModifyPortionOnExecute(IDbWrapper& wrapper, const TPortionDataAccessor& portion, const TModifier& modifier) const {
         const auto innerPortion = GetInnerPortion(portion.GetPortionInfoPtr()).DetachResult();
         YDB_LOG_VERIFY((ui64)innerPortion.get() == (ui64)&portion.GetPortionInfo());
         auto copy = innerPortion->MakeCopy();
         modifier(*copy);
+        DataStats->RemovePortionOnExecute(*innerPortion);
+        DataStats->AddPortionOnExecute(*copy);
         if (!HasAppData() || AppDataVerified().ColumnShardConfig.GetColumnChunksV0Usage()) {
             auto accessorCopy = portion.SwitchPortionInfo(std::move(copy));
-            accessorCopy.SaveToDatabase(wrapper, firstPKColumnId, false);
+            accessorCopy.SaveToDatabase(wrapper, FirstPKColumnId, false);
         } else {
             wrapper.WritePortion(portion.GetBlobIds(), *copy);
         }
@@ -212,13 +124,12 @@ public:
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
         const auto innerPortion = GetInnerPortion(portion).DetachResult();
         YDB_LOG_VERIFY((ui64)innerPortion.get() == (ui64)portion.get());
-        OnBeforeChangePortion(innerPortion);
+        OnRemoveCommittedPortion(innerPortion, /*publishCounters=*/false);
         modifier(innerPortion);
-        OnAfterChangePortion(innerPortion);
+        OnAddCommittedPortion(innerPortion, /*onLoad=*/false);
     }
 
-    void InsertPortionOnExecute(
-        NTabletFlatExecutor::TTransactionContext& txc, const std::shared_ptr<TPortionDataAccessor>& portion, const ui64 firstPKColumnId) const;
+    void InsertPortionOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const std::shared_ptr<TPortionDataAccessor>& portion) const;
     void InsertPortionOnComplete(const std::shared_ptr<TPortionDataAccessor>& portion, IColumnEngine& engine);
 
     void CommitPortionOnExecute(
@@ -230,25 +141,22 @@ public:
         auto it = InsertedPortions.find(insertWriteId);
         YDB_LOG_VERIFY(it != InsertedPortions.end());
         YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
-        // it is better to set remove snapshot before the commit snapshot
-        // because otherwise concurrent readers may see the portion as just committed while
-        // the commit snapshot is already set, but the remove snapshot is not set yet.
-        // this problem should be addressed properly by a synchronized (or atomic) access
-        // to this part of the portion info state https://github.com/ydb-platform/ydb/issues/27205.
-        // until then, this workaround is better than nothing.
-        it->second->SetRemoveSnapshot(ssRemove);
-        it->second->SetCommitSnapshot(ssRemove);
+        it->second->Abort(ssRemove);
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
+        DataStats->CommitInsertedPortionOnExecute(*it->second);
     }
 
     void AbortPortionOnComplete(const TInsertWriteId insertWriteId, IColumnEngine& engine) {
         CommitPortionOnComplete(insertWriteId, engine);
     }
 
-    void CommitImmediateOnExecute(NTabletFlatExecutor::TTransactionContext& txc, const TSnapshot& snapshot, const TPortionDataAccessor& portion,
-        const ui64 firstPKColumnId) const;
-    void CommitImmediateOnComplete(const std::shared_ptr<TPortionInfo> portion, IColumnEngine& engine);
+    void CommitImmediateOnExecute(
+        NTabletFlatExecutor::TTransactionContext& txc, const TSnapshot& snapshot, const TPortionDataAccessor& portion) const;
+
+    // a committed portion: the output of compaction, TTL or eviction, or one received by data sharing
+    void AppendPortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion) const;
+    void ErasePortionOnExecute(IDbWrapper& db, const TPortionDataAccessor& portion);
 
     std::vector<NStorageOptimizer::TTaskDescription> GetOptimizerTasksDescription() const {
         return OptimizerPlanner->GetTasksDescription();
@@ -262,6 +170,10 @@ public:
     void RefreshScheme() {
         NActualizer::TAddExternalContext context(HasAppData() ? AppDataVerified().TimeProvider->Now() : TInstant::Now(), Portions);
         ActualizationIndex->RefreshScheme(context);
+    }
+
+    bool IsSchemeActualizationFinished() const {
+        return ActualizationIndex->IsSchemeActualizationFinished();
     }
 
     void ReturnToIndexes(const THashSet<ui64>& portionIds) {
@@ -320,15 +232,6 @@ public:
         return result;
     }
 
-    void OnAfterPortionsLoad() {
-        for (auto&& i : Portions) {
-            OnAfterChangePortion(i.second, true);
-        }
-        if (ActualizationIndex->IsStarted()) {
-            RefreshScheme();
-        }
-    }
-
     void PrefetchPortionsMetadata() {
         if (!MetadataMemoryManager->NeedPrefetch() || Portions.empty()) {
             return;
@@ -341,17 +244,8 @@ public:
         DataAccessorsManager->AskData(request);
     }
 
-    void AddLoadedPortionsToOptimizer() {
-        std::vector<std::shared_ptr<TPortionInfo>> portions;
-        for (auto&& [_, portion] : Portions) {
-            if (!portion->HasRemoveSnapshot()) {
-                portions.emplace_back(portion);
-            }
-        }
-        OptimizerPlanner->AddLoadedPortions(portions);
-    }
-
-    const TGranuleAdditiveSummary& GetAdditiveSummary() const;
+    const NColumnShard::TDataStatsByStorage& GetDataStats() const;
+    void PublishTableCounters() const;
 
     NStorageOptimizer::TOptimizationPriority GetCompactionPriority() const {
         return OptimizerPlanner->GetUsefulMetric();
@@ -364,7 +258,7 @@ public:
     }
 
     bool IsErasable() const {
-        return Portions.empty() && InsertedPortions.empty() && LoadedKeyRanges.CoversAll();
+        return Portions.empty() && InsertedPortions.empty() && Truncates.empty() && LoadedKeyRanges.CoversAll();
     }
 
     void OnCompactionStarted();
@@ -378,12 +272,42 @@ public:
     TString DebugString() const {
         return TStringBuilder() << "(granule:" << GetPathId() << ";"
                                 << "path_id:" << GetPathId() << ";"
-                                << "size:" << GetAdditiveSummary().GetGranuleSize() << ";"
+                                << "size:" << (GetDataStats().GetWritten() + GetDataStats().GetCompacted()).GetBlobBytes() << ";"
                                 << "portions_count:" << Portions.size() << ";"
                                 << ")";
     }
 
+    bool LoadsChunksAtStart() const {
+        return MetadataMemoryManager->LoadsChunksAtStart();
+    }
+
+    void AddTruncate(const TSnapshot& snapshot) {
+        YDB_LOG_ENSURE(snapshot.Valid());
+        YDB_LOG_ENSURE(Truncates.emplace(snapshot).second);
+    }
+
+    void EraseTruncate(const TSnapshot& snapshot) {
+        YDB_LOG_ENSURE(Truncates.erase(snapshot));
+    }
+
+    const std::set<TSnapshot>& GetTruncates() const {
+        return Truncates;
+    }
+
+    std::optional<TSnapshot> GetLastTruncate() const {
+        if (Truncates.empty()) {
+            return std::nullopt;
+        }
+        return *Truncates.rbegin();
+    }
+
     void UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion);
+    void RegisterActivePortions(const std::vector<TPortionInfo::TPtr>& activePortions, bool onLoad);
+    // One batch of deferred loading, in the order of the index; returns the committed portions it added
+    std::vector<std::shared_ptr<TPortionInfo>> AddPortionsLoadedInBatch(
+        const std::vector<std::shared_ptr<TPortionInfo>>& portions, TLoadedKeyRanges&& loadedKeyRanges);
+    // the portions without a remove snapshot
+    std::vector<std::shared_ptr<TPortionInfo>> GetActivePortions() const;
 
     const THashMap<ui64, std::shared_ptr<TPortionInfo>>& GetPortions() const {
         return Portions;
@@ -430,6 +354,9 @@ public:
 
     void SetLoadedKeyRanges(TLoadedKeyRanges&& loadedKeyRanges) {
         LoadedKeyRanges = std::move(loadedKeyRanges);
+        if (LoadedKeyRanges.CoversAll()) {
+            PublishTableCounters();
+        }
     }
 
     const TPortionInfo& GetPortionVerified(const ui64 portion) const {
@@ -468,7 +395,14 @@ public:
         return it != InsertedPortionsById.end() ? it->second : nullptr;
     }
 
-    bool ErasePortion(const ui64 portion);
+    TPortionInfo::TConstPtr GetPortionForAccessorLoad(const ui64 portion) const {
+        if (ErasingPortions.contains(portion)) {
+            return nullptr;
+        }
+        return GetPortionOptional(portion, false);
+    }
+
+    bool ErasePortionOnComplete(const ui64 portion);
 
     explicit TGranuleMeta(const TInternalPathId pathId, const TGranulesStorage& owner, const NColumnShard::TGranuleDataCounters& counters,
         const TVersionedIndex& versionedIndex);

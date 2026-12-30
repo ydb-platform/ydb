@@ -112,9 +112,9 @@ NActors::IEventHandle* MakeFilterRequestHandle(const NActors::TActorId& recipien
     auto dummyBatch = MakePKBatch({ 0 });
     NArrow::TSimpleRow dummyRow(dummyBatch, 0);
     auto abortionFlag = std::make_shared<TAtomicCounter>(0);
-    auto* ev = new TEvRequestFilter(
+    auto* ev = NActors::NewEvent<TEvRequestFilter>(
         dummyRow, dummyRow, portionId, recordsCount, TSnapshot(1, 1), subscriber, std::shared_ptr<const TAtomicCounter>(abortionFlag));
-    return new NActors::IEventHandle(recipient, sender, ev);
+    return NActors::IEventHandle::Create(recipient, sender, ev);
 }
 
 using TGlobalColumnAddr = NOlap::NGeneralCache::TGlobalColumnAddress;
@@ -776,6 +776,12 @@ Y_UNIT_TEST_SUITE(TDuplicateManagerActorTests) {
         auto actorId = SetupDuplicateManager(runtime, TSnapshot(100, 1), portions, dam, cdm, tabletActorId, setup);
         NActors::TActorId edgeActor = runtime.AllocateEdgeActor();
 
+        const auto counters = setup.Context->GetCommonContext()->GetCounters().GetDuplicateFilteringCounters();
+        const auto hits = counters->GetDeriviative("DuplicateFiltering/Request/CacheHits");
+        const auto misses = counters->GetDeriviative("DuplicateFiltering/Request/CacheMisses");
+        const auto hitsBefore = hits->Val();
+        const auto missesBefore = misses->Val();
+
         auto sub1 = std::make_shared<TTestFilterSubscriber>();
         auto sub2 = std::make_shared<TTestFilterSubscriber>();
 
@@ -785,6 +791,8 @@ Y_UNIT_TEST_SUITE(TDuplicateManagerActorTests) {
             return sub1->FilterReady || sub1->Failed;
         };
         runtime.DispatchEvents(opt1, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), hitsBefore);
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), missesBefore + 1);
 
         runtime.Send(MakeFilterRequestHandle(actorId, edgeActor, 2, 3, sub2));
         NActors::TDispatchOptions opt2;
@@ -792,6 +800,9 @@ Y_UNIT_TEST_SUITE(TDuplicateManagerActorTests) {
             return sub2->FilterReady || sub2->Failed;
         };
         runtime.DispatchEvents(opt2, TDuration::Seconds(5));
+        // The first merge also built P2's filter; the second request consumes it without a new miss.
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), hitsBefore + 1);
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), missesBefore + 1);
 
         UNIT_ASSERT_C(sub1->FilterReady && !sub1->Failed, sub1->FailureReason);
         UNIT_ASSERT_C(sub2->FilterReady && !sub2->Failed, sub2->FailureReason);

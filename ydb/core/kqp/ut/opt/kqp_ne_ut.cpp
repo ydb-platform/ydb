@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -12,6 +13,10 @@ using namespace NYdb::NTable;
 
 class TItemsLimitsExtractor : public NJson::IScanCallback {
 public:
+    explicit TItemsLimitsExtractor(bool newRbo)
+        : LimitField(newRbo ? "Limit" : "ReadLimit")
+    {}
+
     THashMap<TString, TString> LimitsPerTable;
     THashSet<TString> ReadsOverTable;
 
@@ -22,9 +27,9 @@ public:
             ReadsOverTable.emplace(value["Path"].GetStringSafe());
         }
 
-        if (value.IsMap() && value.Has("ReadLimit") && value.Has("Path")) {
+        if (value.IsMap() && value.Has(LimitField) && value.Has("Path")) {
             TString path = value["Path"].GetStringSafe();
-            LimitsPerTable[path] = value["ReadLimit"].GetStringSafe();
+            LimitsPerTable[path] = value[LimitField].GetStringSafe();
         }
 
         return true;
@@ -42,9 +47,13 @@ public:
 
     TItemsLimitsExtractor& HasLimit(TString table, TString limit) {
         HasRead(table);
+        UNIT_ASSERT_C(LimitsPerTable.contains(table), "Missing read limit on " << table);
         UNIT_ASSERT_VALUES_EQUAL(LimitsPerTable.at(table), limit);
         return *this;
     }
+
+private:
+    TString LimitField;
 };
 
 Y_UNIT_TEST_SUITE(KqpNewEngine) {
@@ -2140,10 +2149,22 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_C(ret.IsSuccess(), ret.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ItemsLimit) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ItemsLimit, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
+
+        // Keep more rows in one shard than the largest LIMIT + OFFSET in the test.
+        auto fill = session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/KeyValue` (Key) VALUES
+                (1ul), (2ul), (3ul), (4ul), (5ul), (6ul), (7ul), (8ul), (9ul), (10ul);
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
 
         enum EType {
             None, Literal, Parameter, Expression, /* QueryResult */
@@ -2190,17 +2211,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                     auto node = FindPlanNodeByKv(plan, "Node Type", "TableFullScan");
                     UNIT_ASSERT(node.IsDefined());
 
-                    TStringBuilder readLimitValue;
-                    if (takeType == EType::Literal && skipType == EType::None) {
-                        readLimitValue << limitValue;
-                    } else if (takeType == EType::Literal && skipType == EType::Literal) {
-                        readLimitValue << limitValue + offsetValue;
-                    } else {
-                        readLimitValue << "%kqp%tx_result_binding_0_0";
+                    const ui64 count = limitValue + (takeType == EType::Expression);
+                    const ui64 offset = skipType == EType::None ? 0 : offsetValue + (skipType == EType::Expression);
+                    if (takeType == EType::Literal && (skipType == EType::None || skipType == EType::Literal)) {
+                        auto readLimit = FindPlanNodeByKv(node, NewRbo ? "Limit" : "ReadLimit", ToString(count + offset));
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    } else if (!NewRbo) {
+                        auto readLimit = FindPlanNodeByKv(node, "ReadLimit", "%kqp%tx_result_binding_0_0");
+                        UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
                     }
 
-                    auto readLimit = FindPlanNodeByKv(node, "ReadLimit", readLimitValue);
-                    UNIT_ASSERT_C(readLimit.IsDefined(), result.GetPlan());
+                    // New RBO can pass a parameter directly. Check the effective bound in both optimizers.
+                    auto params = db.GetParamsBuilder()
+                        .AddParam("$limit").Uint64(limitValue).Build()
+                        .AddParam("$offset").Uint64(offsetValue).Build()
+                        .Build();
+                    auto data = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                        TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+                    UNIT_ASSERT_C(data.IsSuccess(), query << ": " << data.GetIssues().ToString());
+                    UNIT_ASSERT_VALUES_EQUAL_C(data.GetResultSet(0).RowsCount(), count, query);
+                    AssertTableReads(data, "/Root/KeyValue", count + offset);
                 }
             }
         }
@@ -2434,8 +2464,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST(ReadRangeWithParams) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ReadRangeWithParams, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -2448,7 +2478,9 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
-        auto range = FindPlanNodeByKv(plan, "ReadRange", "[\"Key [$min_key, $max_key]\"]");
+        auto range = NewRbo
+            ? FindPlanNodeByKv(plan, "ReadRanges", R"(["[{Key: $min_key}, {Key: $max_key}]"])")
+            : FindPlanNodeByKv(plan, "ReadRange", R"(["Key [$min_key, $max_key]"])");
         UNIT_ASSERT(range.IsDefined());
     }
 
@@ -3206,7 +3238,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                 (SELECT 101 AS id) AS xx
             LEFT JOIN
                 (SELECT * FROM `/Root/Join2` AS a1 FULL JOIN (SELECT 101 AS id) AS yy ON (a1.Key1 = yy.id)) AS yy
-            ON (xx.id = Coalesce(yy.id));
+            ON (xx.id = Coalesce(yy.id))
+            ORDER BY Key2;
         )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
@@ -3349,24 +3382,48 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL("/Root/Logs", stats.query_phases()[0].table_access()[0].name());
     }
 
-    Y_UNIT_TEST(ReadDifferentColumns) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ReadDifferentColumns, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
-        auto result = session.ExplainDataQuery(R"(
+        const TString query = R"(
             --!syntax_v1
 
             SELECT Fk21 FROM Join1 WHERE Value = "Value1";
             SELECT Fk22 FROM Join1 WHERE Value = "Value2";
-        )").ExtractValueSync();
+        )";
+        auto result = session.ExplainDataQuery(query).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(result.GetPlan(), &plan, true);
-        auto reads = plan["tables"][0]["reads"].GetArraySafe();
-        UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(reads[0]["columns"].GetArraySafe().size(), 3);
+        const auto& table = plan["tables"][0];
+        UNIT_ASSERT_VALUES_EQUAL(table["name"].GetStringSafe(), "/Root/Join1");
+        const auto& reads = table["reads"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(reads.size(), NewRbo ? 2 : 1);
+        // Legacy RBO shares one projection. New RBO reads each projection independently.
+        THashSet<TString> columns;
+        for (const auto& read : reads) {
+            const auto& projection = read["columns"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(projection.size(), NewRbo ? 2 : 3);
+            THashSet<TString> names;
+            for (const auto& column : projection) {
+                names.insert(column.GetStringSafe());
+                columns.insert(column.GetStringSafe());
+            }
+            UNIT_ASSERT(names.contains("Value"));
+        }
+        UNIT_ASSERT(columns.contains("Fk21"));
+        UNIT_ASSERT(columns.contains("Fk22"));
+
+        auto rows = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+        AssertSuccessResult(rows);
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSets().size(), 2);
+        CompareYsonUnordered("[[[101u]];[[102u]];[[101u]]]", FormatResultSetYson(rows.GetResultSet(0)));
+        CompareYsonUnordered(R"([[["One"]];[["Two"]]])", FormatResultSetYson(rows.GetResultSet(1)));
+        AssertTableReads(rows, "/Root/Join1", NewRbo ? 18 : 9);
     }
 
     Y_UNIT_TEST(ReadDifferentColumnsPk) {
@@ -3393,8 +3450,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT(readTypes.contains("Lookup"));
     }
 
-    Y_UNIT_TEST(DependentSelect) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(DependentSelect, NewRbo) {
+        auto kikimr = DefaultKikimrRunner({}, RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -3413,13 +3470,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         CompareYson(R"([[[101u];["One"];[1];["Value1"]]])", FormatResultSetYson(result.GetResultSet(0)));
 
-        AssertTableStats(result, "/Root/EightShard", {
-            .ExpectedReads = 1,
-        });
-
-        AssertTableStats(result, "/Root/Join1", {
-            .ExpectedReads = 1,
-        });
+        AssertTableReads(result, "/Root/EightShard", 1);
+        AssertTableReads(result, "/Root/Join1", 1);
     }
 
     Y_UNIT_TEST(ScalarMultiUsage) {
@@ -3656,8 +3708,8 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST_TWIN(StreamLookupForDataQuery, StreamLookupJoin) {
-        TKikimrSettings settings;
+    Y_UNIT_TEST_QUAD(StreamLookupForDataQuery, StreamLookupJoin, NewRbo) {
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookupJoin);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
@@ -3691,30 +3743,27 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
-            auto streamLookup = FindPlanNodeByKv(plan, "Node Type", "TableLookup");
-            UNIT_ASSERT(streamLookup.IsDefined());
+            // New RBO can stream the two KeyValue keys into a semi-join against EightShard.
+            // Legacy RBO and both materialized plans start with all 29 EightShard keys.
+            const bool forwardLookup = NewRbo && StreamLookupJoin;
+            const auto lookup = FindPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Name",
+                forwardLookup ? "TableLookupJoin" : "TableLookup");
+            UNIT_ASSERT_C(lookup.IsDefined(), result.GetQueryPlan());
+            UNIT_ASSERT_STRING_CONTAINS(lookup["Table"].GetStringSafe(), forwardLookup ? "EightShard" : "KeyValue");
 
-            auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
+            AssertTableReads(result, "/Root/EightShard", forwardLookup ? 2 : 29);
+            AssertTableReads(result, "/Root/KeyValue", 2);
 
+            const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
             if (StreamLookupJoin) {
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 2);
-
-                for (const auto& tableStat : stats.query_phases(0).table_access()) {
-                    if (tableStat.name() == "/Root/EightShard") {
-                        UNIT_ASSERT_VALUES_EQUAL(tableStat.reads().rows(), 29);
-                    } else {
-                        UNIT_ASSERT_VALUES_EQUAL(tableStat.name(), "/Root/KeyValue");
-                        UNIT_ASSERT_VALUES_EQUAL(tableStat.reads().rows(), 2);
-                    }
-                }
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access(0).name(), "/Root/EightShard");
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/KeyValue");
-                UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).reads().rows(), 2);
             }
         }
 
@@ -3741,11 +3790,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
 
             NJson::TJsonValue plan;
             NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
-            auto streamLookup = FindPlanNodeByKv(plan, "Node Type", "TableRangeScan");
-            UNIT_ASSERT(streamLookup.IsDefined());
+            // The simplified plan keeps the scan separate from the filter and limit.
+            const auto scan = FindPlanNodeByKv(plan.GetMapSafe().at("SimplifiedPlan"), "Node Type", "TableRangeScan");
+            UNIT_ASSERT_C(scan.IsDefined(), result.GetQueryPlan());
 
-            auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
+            const auto& stats = TProtoAccessor::GetProto(*result.GetStats());
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 0);
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access().size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).name(), "/Root/KeyValue");
             UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access(0).reads().rows(), 2);
@@ -4000,8 +4051,9 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         AssertTableReads(result, "/Root/SecondaryKeys/Index/indexImplTable", 0);
     }
 
-    Y_UNIT_TEST(IndexAutochooserTopSort) {
-        TKikimrSettings settings;
+    Y_UNIT_TEST_TWIN(IndexAutochooserTopSort, NewRbo) {
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalIndexAsSchemeObject(true);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetQueryClient();
         auto session = db.GetSession().GetValueSync().GetSession();
@@ -4013,6 +4065,7 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                     a Utf8,
                     b Utf8,
                     c Utf8,
+                    INDEX idx_bloom LOCAL USING bloom_filter ON (id),
                     INDEX idx_my_table_table_a_b GLOBAL ON (a,b),
                     INDEX idx_my_table_table_a_c GLOBAL ON (a,c),
                     PRIMARY KEY (id)
@@ -4033,7 +4086,7 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             Cerr << explainResult.GetStats()->GetPlan() << Endl;
             Cerr << explainResult.GetStats()->GetAst() << Endl;
 
-            TItemsLimitsExtractor extractor;
+            TItemsLimitsExtractor extractor(NewRbo);
             NJson::TJsonValue plan;
             UNIT_ASSERT(NJson::ReadJsonTree(*explainResult.GetStats()->GetPlan(), &plan));
             plan.Scan(extractor);
@@ -4200,13 +4253,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             Cerr << rs.GetQueryStats().GetPlan() << Endl;
             Cerr << rs.GetQueryStats().GetAst() << Endl;
 
-            TItemsLimitsExtractor extractor;
+            TItemsLimitsExtractor extractor(NewRbo);
             NJson::TJsonValue plan;
             UNIT_ASSERT(NJson::ReadJsonTree(*rs.GetQueryStats().GetPlan(), &plan));
             plan.Scan(extractor);
 
             UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
-            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_с/indexImplTable"));
+            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_c/indexImplTable"));
         }
 
         {
@@ -4217,10 +4270,10 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             )");
 
             UNIT_ASSERT(!extractor.ReadsOverTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
-            UNIT_ASSERT(!extractor.ReadsOverTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
+            UNIT_ASSERT(!extractor.ReadsOverTable.contains("/Root/my_table/idx_my_table_table_a_c/indexImplTable"));
 
             UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
-            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_с/indexImplTable"));
+            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_c/indexImplTable"));
         }
 
         {
@@ -4230,12 +4283,16 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             )");
 
             UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_b/indexImplTable"));
-            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_с/indexImplTable"));
+            UNIT_ASSERT(!extractor.LimitsPerTable.contains("/Root/my_table/idx_my_table_table_a_c/indexImplTable"));
         }
     }
 
-    Y_UNIT_TEST_TWIN(IndexAutochooserAndLimitPushdown, AutoSelectIndex) {
+    Y_UNIT_TEST_QUAD(IndexAutochooserAndLimitPushdown, AutoSelectIndex, NewRbo) {
         TKikimrSettings settings;
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
         TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
@@ -4255,8 +4312,13 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         }
 
-        NYdb::NTable::TExecDataQuerySettings querySettings;
-        querySettings.CollectQueryStats(ECollectQueryStatsMode::Full);
+        // The index orders the eleven matches by b, in the opposite order to the primary key.
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO `/Root/my_table` (id, a, b) VALUES
+                (1, "123", "k"), (2, "123", "j"), (3, "123", "i"), (4, "123", "h"),
+                (5, "123", "g"), (6, "123", "f"), (7, "123", "e"), (8, "123", "d"),
+                (9, "123", "c"), (10, "123", "b"), (11, "123", "a"), (12, "111", "a");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         TString query = Sprintf(R"(
             SELECT * FROM `/Root/my_table` %s
@@ -4268,15 +4330,26 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         auto explainResult = session.ExplainDataQuery(query).GetValueSync();
 
         UNIT_ASSERT_VALUES_EQUAL_C(explainResult.GetStatus(), EStatus::SUCCESS, explainResult.GetIssues().ToString());
-        Cerr << explainResult.GetPlan() << Endl;
-        Cerr << explainResult.GetAst() << Endl;
+        UNIT_ASSERT_C(explainResult.GetAst().contains("'\"ItemsLimit\""), explainResult.GetAst());
 
-        TItemsLimitsExtractor extractor;
         NJson::TJsonValue plan;
         UNIT_ASSERT(NJson::ReadJsonTree(explainResult.GetPlan(), &plan));
-        plan.Scan(extractor);
+        const TString indexTable = "/Root/my_table/idx_my_table_table_a_b/indexImplTable";
+        const auto read = FindPlanNodeByKv(plan, "Path", indexTable);
+        UNIT_ASSERT_C(read.IsDefined(), explainResult.GetPlan());
+        UNIT_ASSERT_VALUES_EQUAL_C(read[NewRbo ? "Limit" : "ReadLimit"].GetStringSafe(), "10", explainResult.GetPlan());
 
-        UNIT_ASSERT_VALUES_EQUAL(extractor.LimitsPerTable["/Root/my_table/idx_my_table_table_a_b/indexImplTable"], "10");
+        auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync();
+        AssertSuccessResult(result);
+        AssertTableReads(result, indexTable, 10);
+        AssertTableReads(result, "/Root/my_table", 10);
+        TResultSetParser rows(result.GetResultSet(0));
+        for (ui64 id = 11; id > 1; --id) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetOptionalUint64().value(), id);
+        }
+        UNIT_ASSERT(!rows.TryNextRow());
     }
 
     Y_UNIT_TEST(AutoChooseIndex) {
@@ -4603,8 +4676,11 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(SequentialReadsPragma, Enabled) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_QUAD(SequentialReadsPragma, Enabled, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        TKikimrRunner kikimr(settings);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 

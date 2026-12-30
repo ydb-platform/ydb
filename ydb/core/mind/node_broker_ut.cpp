@@ -975,8 +975,8 @@ void AsyncResolveNode(TTestActorRuntime &runtime,
     if (responseTime != TDuration::Max()) {
         deadline = runtime.GetCurrentMonotonicTime() + responseTime;
     }
-    TAutoPtr<TEvInterconnect::TEvResolveNode> event = new TEvInterconnect::TEvResolveNode(nodeId, deadline);
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
+    TAutoPtr<TEvInterconnect::TEvResolveNode> event = NActors::NewEvent<TEvInterconnect::TEvResolveNode>(nodeId, deadline);
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), sender, event.Release()));
 }
 
 void CheckAsyncResolveNode(TTestActorRuntime &runtime, ui32 nodeId, const TString &addr)
@@ -1027,7 +1027,7 @@ void CheckNoPendingCacheMissesLeft(TTestActorRuntime &runtime, ui32 nodeIndex)
 }
 
 THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntime &runtime, TActorId sender) {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
@@ -1038,8 +1038,8 @@ THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntim
 
 THolder<TEvInterconnect::TEvNodesInfo> GetNameserverNodesListEv(TTestActorRuntime &runtime, TActorId sender,
                                                                 bool onlyAliveNodes) {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
-        new TEvInterconnect::TEvListNodes(false, onlyAliveNodes)));
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), sender,
+        NActors::NewEvent<TEvInterconnect::TEvListNodes>(false, onlyAliveNodes)));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handle);
@@ -1070,8 +1070,8 @@ THashSet<ui32> GetNameserverDynamicNodeIds(TTestActorRuntime &runtime, TActorId 
 void SubscribeToStaticNodeChanges(TTestActorRuntime &runtime, TActorId subscriber,
                                   bool onlyAliveDynamicNodes)
 {
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), subscriber,
-        new TEvInterconnect::TEvListNodes(/* subscribeToStaticNodeChanges */ true,
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), subscriber,
+        NActors::NewEvent<TEvInterconnect::TEvListNodes>(/* subscribeToStaticNodeChanges */ true,
                                           onlyAliveDynamicNodes)));
 }
 
@@ -1103,8 +1103,8 @@ void SetNameserverStaticNodes(TTestActorRuntime &runtime, TActorId sender,
         node->SetHost(Sprintf("static%u.local", nodeId));
         node->SetPort(19000 + nodeId);
     }
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender,
-        new TEvNodeWardenStorageConfig(config, /* selfManagementEnabled */ true, nullptr)));
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), sender,
+        NActors::NewEvent<TEvNodeWardenStorageConfig>(config, /* selfManagementEnabled */ true, nullptr)));
 }
 
 void GetNameserverNodesList(TTestActorRuntime &runtime,
@@ -1185,8 +1185,8 @@ void CheckGetNode(TTestActorRuntime &runtime,
                   ui32 nodeId,
                   bool exists)
 {
-    TAutoPtr<TEvInterconnect::TEvGetNode> event = new TEvInterconnect::TEvGetNode(nodeId);
-    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
+    TAutoPtr<TEvInterconnect::TEvGetNode> event = NActors::NewEvent<TEvInterconnect::TEvGetNode>(nodeId);
+    runtime.Send(IEventHandle::New(GetNameserviceActorId(), sender, event.Release()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvInterconnect::TEvNodeInfo>(handle);
@@ -1453,7 +1453,7 @@ struct TBridgeNodeBrokerSetup {
         Runtime.SetObserverFunc([this](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvNodeWardenQueryStorageConfig::EventType &&
                     !ev->Get<TEvNodeWardenQueryStorageConfig>()->Subscribe) {
-                Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvNodeWardenStorageConfig(StorageConfig,
+                Runtime.Send(IEventHandle::New(ev->Sender, ev->Recipient, NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig,
                     false, BridgeInfo)), 0, true);
                 return TTestActorRuntime::EEventAction::DROP;
             }
@@ -1478,15 +1478,15 @@ struct TBridgeNodeBrokerSetup {
         return reply->Record;
     }
 
-    // register the node and check the pile name stored for it; returns its id
+    // register the node and check the pile name returned to it
     ui32 CheckRegistration(const TString& host, const std::optional<TString>& pileName,
-            const std::optional<TString>& storedPileName) {
+            const std::optional<TString>& expectedPileName) {
         const auto record = Register(host, pileName);
         UNIT_ASSERT_EQUAL_C(record.GetStatus().GetCode(), TStatus::OK, record.ShortDebugString());
         const auto& location = record.GetNode().GetLocation();
-        UNIT_ASSERT_VALUES_EQUAL_C(location.HasBridgePileName(), storedPileName.has_value(), record.ShortDebugString());
-        if (storedPileName) {
-            UNIT_ASSERT_VALUES_EQUAL_C(location.GetBridgePileName(), *storedPileName, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(location.HasBridgePileName(), expectedPileName.has_value(), record.ShortDebugString());
+        if (expectedPileName) {
+            UNIT_ASSERT_VALUES_EQUAL_C(location.GetBridgePileName(), *expectedPileName, record.ShortDebugString());
         }
         return record.GetNode().GetNodeId();
     }
@@ -3075,16 +3075,28 @@ Y_UNIT_TEST_SUITE(TNodeBrokerTest) {
         Setup(runtime, 3);
         TBridgeNodeBrokerSetup bridge(runtime, {"pile_1", "pile_2"});
 
-        UNIT_ASSERT_EQUAL(bridge.Register("host1", std::nullopt).GetStatus().GetCode(), TStatus::OK);
+        const ui32 node1 = bridge.CheckRegistration("host1", std::nullopt, "pile_1");
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
+        UNIT_ASSERT_EQUAL(bridge.Register("host1", "").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_1").GetStatus().GetCode(), TStatus::OK);
-        UNIT_ASSERT_EQUAL(bridge.Register("host1", std::nullopt).GetStatus().GetCode(), TStatus::OK);
+        UNIT_ASSERT_VALUES_EQUAL(bridge.CheckRegistration("host1", std::nullopt, "pile_1"), node1);
+        UNIT_ASSERT(!bridge.ResolvePileName(node1));
         UNIT_ASSERT_EQUAL(bridge.Register("host1", "pile_2").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
 
         // node that has got its pile name explicitly can't change it, nor lose it, as its pile is not the implicit one
-        UNIT_ASSERT_EQUAL(bridge.Register("host2", "pile_2").GetStatus().GetCode(), TStatus::OK);
+        const ui32 node2 = bridge.CheckRegistration("host2", "pile_2", "pile_2");
         UNIT_ASSERT_EQUAL(bridge.Register("host2", "pile_1").GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+        UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
+
+        // After expiry the same endpoint registers as a new node in the implicit pile.
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        WaitForEpochUpdate(runtime, bridge.Sender);
+        UNIT_ASSERT_UNEQUAL(bridge.CheckRegistration("host2", std::nullopt, "pile_1"), node2);
+
+        // Omission becomes invalid once the cluster loses its implicit pile.
+        bridge.BridgeInfo->ImplicitPile = nullptr;
         UNIT_ASSERT_EQUAL(bridge.Register("host2", std::nullopt).GetStatus().GetCode(), TStatus::WRONG_REQUEST);
     }
 

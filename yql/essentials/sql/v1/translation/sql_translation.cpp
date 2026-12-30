@@ -11,10 +11,14 @@
 #include "antlr_token.h"
 #include "secret_settings.h"
 
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+
 #include <yql/essentials/sql/settings/partitioning.h>
 #include <yql/essentials/core/langver/feature.gen.h>
+#include <yql/essentials/core/spark_meta/functions.h>
 #include <yql/essentials/utils/yql_paths.h>
 
+#include <util/generic/map.h>
 #include <util/generic/scope.h>
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
@@ -79,6 +83,15 @@ namespace NSQLTranslationV1 {
 
 using namespace NSQLv1Generated;
 
+TPosition GetPos(const TToken& token) {
+    return TPosition(token.GetColumn(), token.GetLine());
+}
+
+TString Id(const TRule_identifier& node, TTranslation& ctx) {
+    // identifier: ID_PLAIN | ID_QUOTED;
+    return ctx.Identifier(node.GetToken1());
+}
+
 TIdentifier GetKeywordId(TTranslation& ctx, const TRule_keyword& node) {
     // keyword:
     //    keyword_compat
@@ -89,6 +102,8 @@ TIdentifier GetKeywordId(TTranslation& ctx, const TRule_keyword& node) {
     //  | keyword_in_uncompat
     //  | keyword_window_uncompat
     //  | keyword_hint_uncompat
+    //  | keyword_pattern_uncompat
+    //  | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_keyword::kAltKeyword1:
@@ -107,6 +122,10 @@ TIdentifier GetKeywordId(TTranslation& ctx, const TRule_keyword& node) {
             return GetIdentifier(ctx, node.GetAlt_keyword7().GetRule_keyword_window_uncompat1());
         case TRule_keyword::kAltKeyword8:
             return GetIdentifier(ctx, node.GetAlt_keyword8().GetRule_keyword_hint_uncompat1());
+        case TRule_keyword::kAltKeyword9:
+            return GetIdentifier(ctx, node.GetAlt_keyword9().GetRule_keyword_pattern_uncompat1());
+        case TRule_keyword::kAltKeyword10:
+            return GetIdentifier(ctx, node.GetAlt_keyword10().GetRule_keyword_skip_uncompat1());
         case TRule_keyword::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -168,6 +187,8 @@ TString Id(const TRule_id_schema& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //   | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_schema::kAltIdSchema1:
@@ -184,6 +205,10 @@ TString Id(const TRule_id_schema& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_schema6().GetRule_keyword_window_uncompat1());
         case TRule_id_schema::kAltIdSchema7:
             return GetKeyword(ctx, node.GetAlt_id_schema7().GetRule_keyword_hint_uncompat1());
+        case TRule_id_schema::kAltIdSchema8:
+            return GetKeyword(ctx, node.GetAlt_id_schema8().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_schema::kAltIdSchema9:
+            return GetKeyword(ctx, node.GetAlt_id_schema9().GetRule_keyword_skip_uncompat1());
         case TRule_id_schema::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -217,6 +242,8 @@ TString Id(const TRule_id_table& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //   | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_table::kAltIdTable1:
@@ -233,6 +260,10 @@ TString Id(const TRule_id_table& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_table6().GetRule_keyword_window_uncompat1());
         case TRule_id_table::kAltIdTable7:
             return GetKeyword(ctx, node.GetAlt_id_table7().GetRule_keyword_hint_uncompat1());
+        case TRule_id_table::kAltIdTable8:
+            return GetKeyword(ctx, node.GetAlt_id_table8().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_table::kAltIdTable9:
+            return GetKeyword(ctx, node.GetAlt_id_table9().GetRule_keyword_skip_uncompat1());
         case TRule_id_table::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -272,6 +303,8 @@ TString Id(const TRule_id_expr& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //   | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_expr::kAltIdExpr1:
@@ -286,6 +319,10 @@ TString Id(const TRule_id_expr& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_expr5().GetRule_keyword_window_uncompat1());
         case TRule_id_expr::kAltIdExpr6:
             return GetKeyword(ctx, node.GetAlt_id_expr6().GetRule_keyword_hint_uncompat1());
+        case TRule_id_expr::kAltIdExpr7:
+            return GetKeyword(ctx, node.GetAlt_id_expr7().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_expr::kAltIdExpr8:
+            return GetKeyword(ctx, node.GetAlt_id_expr8().GetRule_keyword_skip_uncompat1());
         case TRule_id_expr::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -311,6 +348,8 @@ TString Id(const TRule_id_expr_in& node, TTranslation& ctx) {
     //  //  | keyword_in_uncompat
     //   | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_expr_in::kAltIdExprIn1:
@@ -323,6 +362,10 @@ TString Id(const TRule_id_expr_in& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_expr_in4().GetRule_keyword_window_uncompat1());
         case TRule_id_expr_in::kAltIdExprIn5:
             return GetKeyword(ctx, node.GetAlt_id_expr_in5().GetRule_keyword_hint_uncompat1());
+        case TRule_id_expr_in::kAltIdExprIn6:
+            return GetKeyword(ctx, node.GetAlt_id_expr_in6().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_expr_in::kAltIdExprIn7:
+            return GetKeyword(ctx, node.GetAlt_id_expr_in7().GetRule_keyword_skip_uncompat1());
         case TRule_id_expr_in::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -339,6 +382,8 @@ TString Id(const TRule_id_window& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //  //  | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_window::kAltIdWindow1:
@@ -357,6 +402,10 @@ TString Id(const TRule_id_window& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_window7().GetRule_keyword_in_uncompat1());
         case TRule_id_window::kAltIdWindow8:
             return GetKeyword(ctx, node.GetAlt_id_window8().GetRule_keyword_hint_uncompat1());
+        case TRule_id_window::kAltIdWindow9:
+            return GetKeyword(ctx, node.GetAlt_id_window9().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_window::kAltIdWindow10:
+            return GetKeyword(ctx, node.GetAlt_id_window10().GetRule_keyword_skip_uncompat1());
         case TRule_id_window::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -373,6 +422,8 @@ TString Id(const TRule_id_without& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //   | keyword_window_uncompat
     //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_without::kAltIdWithout1:
@@ -389,6 +440,10 @@ TString Id(const TRule_id_without& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_without6().GetRule_keyword_window_uncompat1());
         case TRule_id_without::kAltIdWithout7:
             return GetKeyword(ctx, node.GetAlt_id_without7().GetRule_keyword_hint_uncompat1());
+        case TRule_id_without::kAltIdWithout8:
+            return GetKeyword(ctx, node.GetAlt_id_without8().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_without::kAltIdWithout9:
+            return GetKeyword(ctx, node.GetAlt_id_without9().GetRule_keyword_skip_uncompat1());
         case TRule_id_without::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
@@ -405,6 +460,8 @@ TString Id(const TRule_id_hint& node, TTranslation& ctx) {
     //   | keyword_in_uncompat
     //   | keyword_window_uncompat
     //  //  | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
     //;
     switch (node.Alt_case()) {
         case TRule_id_hint::kAltIdHint1:
@@ -423,7 +480,91 @@ TString Id(const TRule_id_hint& node, TTranslation& ctx) {
             return GetKeyword(ctx, node.GetAlt_id_hint7().GetRule_keyword_in_uncompat1());
         case TRule_id_hint::kAltIdHint8:
             return GetKeyword(ctx, node.GetAlt_id_hint8().GetRule_keyword_window_uncompat1());
+        case TRule_id_hint::kAltIdHint9:
+            return GetKeyword(ctx, node.GetAlt_id_hint9().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_hint::kAltIdHint10:
+            return GetKeyword(ctx, node.GetAlt_id_hint10().GetRule_keyword_skip_uncompat1());
         case TRule_id_hint::ALT_NOT_SET:
+            YQL_ENSURE(false, "Unreachable");
+    }
+}
+
+TString Id(const TRule_id_pattern& node, TTranslation& ctx) {
+    // id_pattern:
+    //     identifier
+    //   | keyword_compat
+    //   | keyword_expr_uncompat
+    //   | keyword_table_uncompat
+    //   | keyword_select_uncompat
+    //   | keyword_alter_uncompat
+    //   | keyword_in_uncompat
+    //   | keyword_window_uncompat
+    //   | keyword_hint_uncompat
+    //  //  | keyword_pattern_uncompat
+    //   | keyword_skip_uncompat
+    //;
+    switch (node.Alt_case()) {
+        case TRule_id_pattern::kAltIdPattern1:
+            return Id(node.GetAlt_id_pattern1().GetRule_identifier1(), ctx);
+        case TRule_id_pattern::kAltIdPattern2:
+            return GetKeyword(ctx, node.GetAlt_id_pattern2().GetRule_keyword_compat1());
+        case TRule_id_pattern::kAltIdPattern3:
+            return GetKeyword(ctx, node.GetAlt_id_pattern3().GetRule_keyword_expr_uncompat1());
+        case TRule_id_pattern::kAltIdPattern4:
+            return GetKeyword(ctx, node.GetAlt_id_pattern4().GetRule_keyword_table_uncompat1());
+        case TRule_id_pattern::kAltIdPattern5:
+            return GetKeyword(ctx, node.GetAlt_id_pattern5().GetRule_keyword_select_uncompat1());
+        case TRule_id_pattern::kAltIdPattern6:
+            return GetKeyword(ctx, node.GetAlt_id_pattern6().GetRule_keyword_alter_uncompat1());
+        case TRule_id_pattern::kAltIdPattern7:
+            return GetKeyword(ctx, node.GetAlt_id_pattern7().GetRule_keyword_in_uncompat1());
+        case TRule_id_pattern::kAltIdPattern8:
+            return GetKeyword(ctx, node.GetAlt_id_pattern8().GetRule_keyword_window_uncompat1());
+        case TRule_id_pattern::kAltIdPattern9:
+            return GetKeyword(ctx, node.GetAlt_id_pattern9().GetRule_keyword_hint_uncompat1());
+        case TRule_id_pattern::kAltIdPattern10:
+            return GetKeyword(ctx, node.GetAlt_id_pattern10().GetRule_keyword_skip_uncompat1());
+        case TRule_id_pattern::ALT_NOT_SET:
+            YQL_ENSURE(false, "Unreachable");
+    }
+}
+
+TString Id(const TRule_id_skip& node, TTranslation& ctx) {
+    // id_skip:
+    //     identifier
+    //   | keyword_compat
+    //   | keyword_expr_uncompat
+    //   | keyword_table_uncompat
+    //   | keyword_select_uncompat
+    //   | keyword_alter_uncompat
+    //   | keyword_in_uncompat
+    //   | keyword_window_uncompat
+    //   | keyword_hint_uncompat
+    //   | keyword_pattern_uncompat
+    //  //  | keyword_skip_uncompat
+    //;
+    switch (node.Alt_case()) {
+        case TRule_id_skip::kAltIdSkip1:
+            return Id(node.GetAlt_id_skip1().GetRule_identifier1(), ctx);
+        case TRule_id_skip::kAltIdSkip2:
+            return GetKeyword(ctx, node.GetAlt_id_skip2().GetRule_keyword_compat1());
+        case TRule_id_skip::kAltIdSkip3:
+            return GetKeyword(ctx, node.GetAlt_id_skip3().GetRule_keyword_expr_uncompat1());
+        case TRule_id_skip::kAltIdSkip4:
+            return GetKeyword(ctx, node.GetAlt_id_skip4().GetRule_keyword_table_uncompat1());
+        case TRule_id_skip::kAltIdSkip5:
+            return GetKeyword(ctx, node.GetAlt_id_skip5().GetRule_keyword_select_uncompat1());
+        case TRule_id_skip::kAltIdSkip6:
+            return GetKeyword(ctx, node.GetAlt_id_skip6().GetRule_keyword_alter_uncompat1());
+        case TRule_id_skip::kAltIdSkip7:
+            return GetKeyword(ctx, node.GetAlt_id_skip7().GetRule_keyword_in_uncompat1());
+        case TRule_id_skip::kAltIdSkip8:
+            return GetKeyword(ctx, node.GetAlt_id_skip8().GetRule_keyword_window_uncompat1());
+        case TRule_id_skip::kAltIdSkip9:
+            return GetKeyword(ctx, node.GetAlt_id_skip9().GetRule_keyword_hint_uncompat1());
+        case TRule_id_skip::kAltIdSkip10:
+            return GetKeyword(ctx, node.GetAlt_id_skip10().GetRule_keyword_pattern_uncompat1());
+        case TRule_id_skip::ALT_NOT_SET:
             YQL_ENSURE(false, "Unreachable");
     }
 }
@@ -1068,7 +1209,7 @@ TNodeResult TSqlTranslation::NamedExpr(
 
     if (nameTree) {
         exprNode = Wrap(SafeClone(TNodePtr(*exprNode)));
-        (*exprNode)->SetLabel(Id(*nameTree, *this));
+        (*exprNode)->SetLabel(Id(*nameTree, *this), Ctx_.Position(*nameTree));
     }
 
     return exprNode;
@@ -1550,6 +1691,39 @@ bool TSqlTranslation::TableRefImpl(const TRule_table_ref& node, TTableRef& resul
     return true;
 }
 
+namespace {
+
+TNodePtr BuildSparkFunctions(TPosition pos) {
+    TMap<TString, const NYql::NSpark::TFunction*> functions;
+    NYql::NSpark::EnumerateFunctions([&](const TString& name, const NYql::NSpark::TFunction&) {
+        functions.emplace(name, NYql::NSpark::FindYqlFunction(name));
+    });
+    const auto number = [pos](ui32 value) -> TNodePtr {
+        return new TCallNodeImpl(pos, "Uint32", {BuildQuotedAtom(pos, ToString(value))});
+    };
+    TVector<TNodePtr> rows;
+    for (const auto& [name, info] : functions) {
+        TVector<TNodePtr> args;
+        for (const auto& arg : info->ArgNames) {
+            args.push_back(BuildLiteralRawString(pos, arg));
+        }
+        TVector<TNodePtr> fields;
+        auto add = [&](const TString& label, TNodePtr value) {
+            value->SetLabel(label);
+            fields.push_back(std::move(value));
+        };
+        add("name", BuildLiteralRawString(pos, name));
+        add("is_aggregate", BuildLiteralBool(pos, info->IsAggregate));
+        add("min_args", number(info->MinArgs));
+        add("max_args", info->MaxArgs == Max<ui32>() ? BuildLiteralNull(pos) : number(info->MaxArgs));
+        add("arg_names", new TCallNodeImpl(pos, args.empty() ? "EmptyList" : "AsList", args));
+        rows.push_back(BuildStructure(pos, fields));
+    }
+    return new TCallNodeImpl(pos, "AsList", rows);
+}
+
+} // namespace
+
 TMaybe<TSourcePtr> TSqlTranslation::AsTableImpl(const TRule_table_ref& node) {
     const auto& block = node.GetBlock3();
 
@@ -1562,6 +1736,17 @@ TMaybe<TSourcePtr> TSqlTranslation::AsTableImpl(const TRule_table_ref& node) {
             Ctx_.Error(pos) << issue->GetMessage();
             Ctx_.IncrementMonCounter("sql_errors", "NormalizeTableFunctionError");
             return nullptr;
+        }
+
+        if (func == "sparkfunctions") {
+            if (!Ctx_.EnsureAvailable(pos, NYql::NFeature::SparkTranslator)) {
+                return TMaybe<TSourcePtr>(nullptr);
+            }
+            if (node.HasBlock1() || alt.HasBlock3()) {
+                Ctx_.Error(pos) << "SparkFunctions() accepts no cluster or arguments";
+                return TMaybe<TSourcePtr>(nullptr);
+            }
+            return BuildNodeSource(pos, BuildSparkFunctions(pos), /*wrapToList=*/false, Ctx_.EmitTableSource);
         }
 
         if (func == "astable") {
@@ -3766,7 +3951,17 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
         return {};
     }
 
-    TNodePtr nodeExpr = nullptr;
+    const auto buildNamedNode = [&](TNonNull<TNodePtr> node) -> TNodeResult {
+        if (TNodePtr source = GetYqlSource(node)) {
+            // ToTableExpression moves ORDER BY above the projection.
+            if (HasUnprojectedOrderByColumn(source)) {
+                return UnsupportedYqlSelect(Ctx_, "ORDER BY column outside the projection of a named subquery without LIMIT");
+            }
+            return TNonNull(ToTableExpression(std::move(source)));
+        }
+        return node;
+    };
+
     switch (rule.GetBlock3().Alt_case()) {
         case TRule_named_nodes_stmt::TBlock3::kAlt1: {
             const auto& alt = rule.GetBlock3().GetAlt1().GetRule_expr1();
@@ -3775,16 +3970,7 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
                     TSqlExpression expr(*this);
                     expr.SetYqlSelectProduced(true);
 
-                    TNodeResult node = expr.Build(alt);
-                    if (!node) {
-                        return std::unexpected(node.error());
-                    }
-
-                    if (TNodePtr source = GetYqlSource(*node)) {
-                        node = TNonNull(ToTableExpression(std::move(source)));
-                    }
-
-                    return node;
+                    return expr.Build(alt).and_then(buildNamedNode);
                 },
                 [&]() -> TNodePtr {
                     TSqlExpression expr(*this);
@@ -3803,12 +3989,7 @@ TNodePtr TSqlTranslation::NamedNode(const TRule_named_nodes_stmt& rule, TVector<
             const auto& alt = rule.GetBlock3().GetAlt2().GetRule_select_unparenthesized_stmt1();
             return YqlSelectOrLegacy(
                 [&]() -> TNodeResult {
-                    TNodeResult node = BuildYqlSelectSubExpr(*this, alt);
-                    if (!node) {
-                        return std::unexpected(node.error());
-                    }
-
-                    return TNonNull(ToTableExpression(GetYqlSource(*node)));
+                    return BuildYqlSelectSubExpr(*this, alt).and_then(buildNamedNode);
                 },
                 [&]() -> TNodePtr {
                     TSqlSelect select(*this);
@@ -4076,6 +4257,7 @@ TSQLStatus TSqlTranslation::FrameBound(const TRule_window_frame_bound& rule, TFr
             auto block = rule.GetAlt_window_frame_bound2().GetBlock1();
             switch (block.Alt_case()) {
                 case TRule_window_frame_bound_TAlt2_TBlock1::kAlt1: {
+                    TColumnRefScope scope(Ctx_, EColumnRefState::Deny);
                     TSqlExpression boundExpr(*this);
                     auto result = boundExpr.Build(block.GetAlt1().GetRule_expr1());
                     if (!result) {
@@ -5212,7 +5394,7 @@ TNodePtr TSqlTranslation::YqlSelectOrLegacy(
         }
     }
 
-    if (mode == EYqlSelect::Disable) {
+    if (mode == EYqlSelect::Disable || Ctx_.DisableYqlSelectForTests) {
         return legacy();
     }
 

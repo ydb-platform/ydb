@@ -6,7 +6,6 @@
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/persqueue/common/blob_refcounter.h>
-#include <ydb/core/persqueue/common/heartbeat.h>
 #include <ydb/core/persqueue/common/key.h>
 #include <ydb/core/persqueue/common/write_stats.h>
 #include <ydb/core/persqueue/common/partitioning_keys_manager.h>
@@ -254,7 +253,11 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
-        EvEmitHeartbeat,
+        EvUnused,
+        EvApplyReplicationConfig,
+        EvReadBalancerChanged,
+        EvYmqQuotaRequest,
+        EvYmqQuotaResponse,
         EvEnd,
     };
 
@@ -352,7 +355,7 @@ struct TEvPQ {
         bool IsDirectWrite;
         std::optional<ui64> InitialSeqNo;
         EWriteExternalDeduplicationStatus ExternalDeduplicationStatus;
-        bool FromMirrorer = false;
+        TActorId MirrorerActor;
     };
 
     struct TEvReadTimeout : public TEventLocal<TEvReadTimeout, EvReadTimeout> {
@@ -531,17 +534,6 @@ struct TEvPQ {
     };
 
 
-    struct TEvUpdateWriteTimestamp : public TEventLocal<TEvUpdateWriteTimestamp, EvUpdateWriteTimestamp> {
-        TEvUpdateWriteTimestamp(const ui64 cookie, const ui64 writeTimestamp)
-        : Cookie(cookie)
-        , WriteTimestamp(writeTimestamp)
-        {}
-
-        ui64 Cookie;
-        ui64 WriteTimestamp;
-    };
-
-
     struct TEvPartitionOffsets : public TEventLocal<TEvPartitionOffsets, EvPartitionOffsets> {
         TEvPartitionOffsets(const TActorId& sender, const TString& clientId)
         : Sender(sender)
@@ -611,17 +603,19 @@ struct TEvPQ {
     };
 
     struct TEvError : public TEventLocal<TEvError, EvError> {
-        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false)
+        TEvError(const NPersQueue::NErrorCode::EErrorCode errorCode, const TString& error, ui64 cookie, bool internal = false, bool closeSession = false)
         : ErrorCode(errorCode)
         , Error(error)
         , Cookie(cookie)
         , IsInternal(internal)
+        , CloseSession(closeSession)
         {}
 
         NPersQueue::NErrorCode::EErrorCode ErrorCode;
         TString Error;
         ui64 Cookie;
         bool IsInternal = false;
+        bool CloseSession = false;
     };
 
     struct TEvBlobRequest : public TEventLocal<TEvBlobRequest, EvBlobRequest> {
@@ -660,8 +654,10 @@ struct TEvPQ {
         void Check() const
         {
             //error or empty response(all from cache) or not empty response at all
-            AFL_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()))
-                ("Cookie", Cookie)("Error code", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode))("blobs count", Blobs.size());
+            YDB_LOG_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()),
+                {"cookie", Cookie},
+                {"errorCode", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode)},
+                {"blobsCount", Blobs.size()});
         }
 
     private:
@@ -723,7 +719,6 @@ struct TEvPQ {
 
         NPersQueue::TTopicConverterPtr TopicConverter;
         NKikimrPQ::TPQTabletConfig Config;
-        TVector<TString> ConsumersToResendOffsets;
     };
 
     struct TEvPartitionConfigChanged : public TEventLocal<TEvPartitionConfigChanged, EvPartitionConfigChanged> {
@@ -900,16 +895,6 @@ struct TEvPQ {
         const ui64 Cookie;
         TVector<TDeregisterBody> Deregistrations;
         TVector<TRegisterBody> Registrations;
-    };
-
-    struct TEvEmitHeartbeat : TEventLocal<TEvEmitHeartbeat, EvEmitHeartbeat> {
-        TEvEmitHeartbeat(ui64 cookie, NPQ::THeartbeat&& heartbeat)
-            : Cookie(cookie)
-            , Heartbeat(std::move(heartbeat))
-        {}
-
-        const ui64 Cookie;
-        NPQ::THeartbeat Heartbeat;
     };
 
     struct TEvUpdateCounters : public TEventLocal<TEvUpdateCounters, EvUpdateCounters> {
@@ -1138,12 +1123,19 @@ struct TEvPQ {
         TEvSubDomainStatus() {
         }
 
-        explicit TEvSubDomainStatus(bool subDomainOutOfSpace)
+        explicit TEvSubDomainStatus(bool diskQuotaExceeded, bool storageSpaceExhausted = false, bool spaceStatusKnown = true)
         {
-            Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+            Record.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+            Record.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+            if (!spaceStatusKnown) {
+                Record.SetSpaceStatusKnown(false);
+            }
         }
 
-        bool SubDomainOutOfSpace() const { return Record.GetSubDomainOutOfSpace(); }
+        explicit TEvSubDomainStatus(const NKikimrPQ::TEvSubDomainStatus& status)
+        {
+            Record.CopyFrom(status);
+        }
     };
 
     struct TEvStatsWakeup : public TEventLocal<TEvStatsWakeup, EvStatsWakeup> {
@@ -1393,6 +1385,13 @@ struct TEvPQ {
     struct TEvReplicationData : public TEventLocal<TEvReplicationData, EvReplicationData> {
         THashMap<TString, ui64> OffsetsByConsumers;
         TMaybe<ui64> MirroredOffset;
+        TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    };
+
+    struct TEvApplyReplicationConfig : public TEventPB<TEvApplyReplicationConfig, NKikimrPQ::TEvApplyReplicationConfig, EvApplyReplicationConfig> {
+    };
+
+    struct TEvReadBalancerChanged : public TEventLocal<TEvReadBalancerChanged, EvReadBalancerChanged> {
     };
 
     struct TEvPersistDone : public TEventLocal<TEvPersistDone, EvPersistDone> {
@@ -1497,12 +1496,13 @@ struct TEvPQ {
     struct TEvMLPGetPartitionRequest : TEventPB<TEvMLPGetPartitionRequest, NKikimrPQ::TEvMLPGetPartitionRequest, EvMLPGetPartitionRequest> {
         TEvMLPGetPartitionRequest() = default;
 
-        TEvMLPGetPartitionRequest(const TString& topic, const TString& consumer, const TString& receiveAttemptId = {}) {
+        TEvMLPGetPartitionRequest(const TString& topic, const TString& consumer, const TString& receiveAttemptId = {}, ui32 maxNumberOfMessages = 1) {
             Record.SetTopic(topic);
             Record.SetConsumer(consumer);
             if (!receiveAttemptId.empty()) {
                 Record.SetReceiveAttemptId(receiveAttemptId);
             }
+            Record.SetMaxNumberOfMessages(maxNumberOfMessages);
         }
 
         const TString& GetTopic() const {
@@ -1515,6 +1515,10 @@ struct TEvPQ {
 
         const TString& GetReceiveAttemptId() const {
             return Record.GetReceiveAttemptId();
+        }
+
+        ui32 GetMaxNumberOfMessages() const {
+            return Record.GetMaxNumberOfMessages();
         }
     };
 
@@ -1582,16 +1586,13 @@ struct TEvPQ {
     struct TEvMLPReadRequest : TEventPB<TEvMLPReadRequest, NKikimrPQ::TEvMLPReadRequest, EvMLPReadRequest> {
         TEvMLPReadRequest() = default;
 
-        TEvMLPReadRequest(const TString& topic, const TString& consumer, ui32 partitionId, TInstant waitDeadline, TDuration processingTimeout, ui32 maxNumberOfMessages, const std::vector<TString>& skipMessageGroups, const TString& receiveAttemptId = {}) {
+        TEvMLPReadRequest(const TString& topic, const TString& consumer, ui32 partitionId, TInstant waitDeadline, TDuration processingTimeout, ui32 maxNumberOfMessages, const TString& receiveAttemptId = {}) {
             Record.SetTopic(topic);
             Record.SetConsumer(consumer);
             Record.SetPartitionId(partitionId);
             Record.SetWaitDeadlineMilliseconds(waitDeadline.MilliSeconds());
             Record.SetProcessingTimeoutMilliseconds(processingTimeout.MilliSeconds());
             Record.SetMaxNumberOfMessages(maxNumberOfMessages);
-            for (auto& messageGroup : skipMessageGroups) {
-                Record.AddSkipMessageGroup(messageGroup);
-            }
             if (receiveAttemptId) {
                 Record.SetReceiveAttemptId(receiveAttemptId);
             }
@@ -2035,6 +2036,25 @@ struct TEvPQ {
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
     };
+
+    struct TEvYmqQuotaRequest : TEventPB<TEvYmqQuotaRequest, NKikimrPQ::TEvYmqQuotaRequest, EvYmqQuotaRequest> {
+        TEvYmqQuotaRequest() = default;
+
+        TEvYmqQuotaRequest(NKikimrPQ::EYmqQuotaResource resource, ui64 rate, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetRate(rate);
+            Record.SetAmount(amount);
+        }
+    };
+
+    struct TEvYmqQuotaResponse : TEventPB<TEvYmqQuotaResponse, NKikimrPQ::TEvYmqQuotaResponse, EvYmqQuotaResponse> {
+        TEvYmqQuotaResponse() = default;
+
+        TEvYmqQuotaResponse(NKikimrPQ::EYmqQuotaResource resource, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetAmount(amount);
+        }
+    };
 };
 
 struct TEvWriteSessionsQuoter {
@@ -2044,6 +2064,7 @@ struct TEvWriteSessionsQuoter {
         EvQuotaAcquired,
         EvRemove,
         EvQuotaDeclined,
+        EvCancel,
         EvEnd,
     };
 
@@ -2090,6 +2111,10 @@ struct TEvWriteSessionsQuoter {
 
     struct TEvQuotaDeclined : TEventLocal<TEvQuotaDeclined, EvQuotaDeclined> {
         TEvQuotaDeclined() = default;
+    };
+
+    struct TEvCancel : TEventLocal<TEvCancel, EvCancel> {
+        TEvCancel() = default;
     };
 
     struct TEvRemove : TEventLocal<TEvRemove, EvRemove> {

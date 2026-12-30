@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/retro_tracing/collector/retro_collector.h>
 
 #include <util/generic/ymath.h>
@@ -91,6 +90,12 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         ui64 IncarnationGuid = 0;
         TMonotonic ExpirationTimestamp = TMonotonic::Max();
         TMonotonic StatusIssueTimestamp = TMonotonic::Zero(); // zero means no message in flight
+        ui32 StatusIssueMismatches = 0; // the number of recovery epoch mismatches received before sending the message
+        ui32 ConfirmedMismatches = 0; // the same for the latest request whose reply has confirmed this incarnation
+
+        bool IsConfirmed(ui32 numMismatches) const { // there is nothing to confirm in an empty record
+            return ExpirationTimestamp == TMonotonic::Max() || ConfirmedMismatches == numMismatches;
+        }
     };
     std::vector<TIncarnationRecord> IncarnationRecords;
 
@@ -149,6 +154,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         // Send to VDisks.
+        auto cookie = PutImpl.History.AddAllWaiting(TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
         for (auto& ev : events) {
             if (LWPROBE_ENABLED(DSProxyVPutSent) || Orbit.HasShuttles()) {
                 auto vDiskId = std::visit([](const auto& item) { return VDiskIDFromVDiskID(item->Record.GetVDiskID()); }, ev);
@@ -166,13 +172,12 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                     accelerate
                 );
             }
-            std::visit([&](auto& ev) { SendToQueue(std::move(ev), 0, TimeStatsEnabled); }, ev);
+            std::visit([&](auto& ev) { SendToQueue(std::move(ev), cookie++, TimeStatsEnabled); }, ev);
             ++RequestsSent;
             if (AccelerateRequestsSent == 0) {
                 RequestsPendingBeforeAcceleration++;
             }
         }
-        PutImpl.History.AddAllWaiting();
 
         return false;
     }
@@ -187,7 +192,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         TryToScheduleNextAcceleration();
     }
 
-    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid) {
+    // The timestamp is the moment when the request was sent, as its reply may be delayed for longer than VDiskCooldownTimeout.
+    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid, ui32 confirmedMismatches) {
         timestamp += VDiskCooldownTimeoutOnProxy;
 
         Y_ABORT_UNLESS(orderNumber < IncarnationRecords.size());
@@ -198,10 +204,12 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         } else if (record.IncarnationGuid != incarnationGuid) {
             PutImpl.InvalidatePartStates(orderNumber);
             ++*Mon->NodeMon->IncarnationChanges;
+            record.ConfirmedMismatches = 0;
         }
 
         record.IncarnationGuid = incarnationGuid;
         record.ExpirationTimestamp = Max(timestamp, record.ExpirationTimestamp);
+        record.ConfirmedMismatches = Max(confirmedMismatches, record.ConfirmedMismatches);
     }
 
     void UpdateExpiredVDiskSet() {
@@ -209,7 +217,8 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
 
         TBlobStorageGroupInfo::TGroupVDisks expired(&Info->GetTopology());
         for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
-            if (IncarnationRecords[i].ExpirationTimestamp < now) {
+            const auto& record = IncarnationRecords[i];
+            if (record.ExpirationTimestamp < now || !record.IsConfirmed(NumRecoveryEpochMismatches)) {
                 expired |= {&Info->GetTopology(), Info->GetVDiskId(i)};
             }
         }
@@ -223,7 +232,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         const TMonotonic now = TActivationContext::Monotonic();
         for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
             auto& record = IncarnationRecords[i];
-            if (now + TDuration::Seconds(5) < record.ExpirationTimestamp) {
+            if (now + TDuration::Seconds(5) < record.ExpirationTimestamp && record.IsConfirmed(NumRecoveryEpochMismatches)) {
                 continue; // not expired yet
             }
             if (record.StatusIssueTimestamp != TMonotonic()) {
@@ -235,6 +244,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), i);
             ++StatusMsgsSent;
             record.StatusIssueTimestamp = now;
+            record.StatusIssueMismatches = NumRecoveryEpochMismatches;
 
             ++*Mon->NodeMon->PutStatusQueries;
         }
@@ -259,7 +269,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         Y_ABORT_UNLESS(issue != TMonotonic());
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid(), incarnationRecord.StatusIssueMismatches);
         } else if (record.GetStatus() != NKikimrProto::OK) { // we can't obtain status from the vdisk; assume it has not been written
             IncarnationRecords[orderNumber] = {};
             PutImpl.InvalidatePartStates(orderNumber);
@@ -270,6 +280,11 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     }
 
     void Handle(TEvBlobStorage::TEvVPutResult::TPtr &ev) {
+        const auto* request = PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie);
+        if (!request) {
+            ErrorReason = "Unexpected TEvVPutResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         DSP_LOG_LOG_S(ev->Get()->Record.GetStatus() == NKikimrProto::OK ? NLog::PRI_DEBUG : NLog::PRI_INFO,
             "BPP01", "received " << ev->Get()->ToString() << " from# " << VDiskIDFromVDiskID(ev->Get()->Record.GetVDiskID()));
 
@@ -302,8 +317,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            // TODO: correct timestamp
-            HandleIncarnation(TActivationContext::Monotonic(), vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid(), request->NumRecoveryEpochMismatches);
         }
 
         LWTRACK(DSProxyVDiskRequestDuration, Orbit, TEvBlobStorage::EvVPut, blobId.BlobSize(), blobId.TabletID(),
@@ -330,7 +344,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             PutImpl.PrepareOneReply(status, blobIdx, LogCtx, std::move(error), putResults);
             ReplyAndDieWithLastResponse(putResults);
         } else {
-            PutImpl.ProcessResponse(*ev->Get());
+            PutImpl.ProcessValidatedResponse(*ev->Get());
             if (Action()) {
                 return;
             }
@@ -340,6 +354,11 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     }
 
     void Handle(TEvBlobStorage::TEvVMultiPutResult::TPtr &ev) {
+        const auto* request = PutImpl.ValidateResponse(ev->Get()->Record, ev->Cookie);
+        if (!request) {
+            ErrorReason = "Unexpected TEvVMultiPutResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         ProcessReplyFromQueue(ev->Get());
         ResponsesReceived++;
         if (!AccelerateRequestsSent) {
@@ -361,8 +380,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            // TODO: correct timestamp
-            HandleIncarnation(TActivationContext::Monotonic(), vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid(), request->NumRecoveryEpochMismatches);
         }
 
         auto prio = NLog::PRI_DEBUG;
@@ -429,7 +447,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             return;
         }
 
-        PutImpl.ProcessResponse(*ev->Get());
+        PutImpl.ProcessValidatedResponse(*ev->Get());
         if (Action()) {
             return;
         }
@@ -451,7 +469,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                 LWTRACK(DSProxyScheduleAccelerate, Orbit,  nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Put");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Put");
-                    Schedule(nextAcceleration - now, new TEvAccelerate(causeIdx));
+                    Schedule(nextAcceleration - now, NActors::NewEvent<TEvAccelerate>(causeIdx));
                     IsAccelerateScheduled = true;
                 } else {
                     Accelerate();
@@ -505,6 +523,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             Done = true;
             return true;
         }
+        SendLatencyReport();
         return false;
     }
 
@@ -566,8 +585,9 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartPut;
-        auto ev = std::make_unique<TEvBlobStorage::TEvBunchOfEvents>();
-        for (auto& item : PutImpl.Blobs) {
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvBunchOfEvents>();
+        for (size_t blobIdx = 0; blobIdx < PutImpl.Blobs.size(); ++blobIdx) {
+            auto& item = PutImpl.Blobs[blobIdx];
             if (item.Replied) {
                 continue;
             }
@@ -578,10 +598,10 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             // set the flag
             Y_DEBUG_ABORT_UNLESS(item.AlreadyEncrypted || Info->GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE);
 
-            ev->Bunch.emplace_back(new IEventHandle(
+            ev->Bunch.emplace_back(IEventHandle::New(
                 TActorId() /*recipient*/,
                 item.Recipient,
-                put = new TEvBlobStorage::TEvPut({
+                put = NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = item.BlobId,
                     .Buffer = std::move(item.Buffer),
                     .Deadline = item.Deadline,
@@ -594,6 +614,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                     .AlreadyEncrypted = item.AlreadyEncrypted,
                     .ReduceInterpileTraffic = false /* this could not reach proxy */,
                     .IsZeroEntry = item.IsZeroEntry,
+                    .ExternalRelevanceWatcher = std::move(item.ExternalRelevanceWatcher),
                 }),
                 0 /*flags*/,
                 item.Cookie,
@@ -601,6 +622,9 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                 item.Span.GetTraceId()
             ));
             put->RestartCounter = counter;
+            put->ExtraBlockChecks = item.ExtraBlockChecks;
+            put->WrittenBeyondBarrier = PutImpl.WrittenBeyondBarrier[blobIdx];
+            put->IsProxySubrequest = item.IsProxySubrequest;
             put->ExecutionRelay = std::move(item.ExecutionRelay);
         }
         return ev;
@@ -618,7 +642,7 @@ public:
     TBlobStorageGroupPutRequest(TBlobStorageGroupPutParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Common.Event, Mon,
-                params.EnableRequestMod3x3ForMinLatency, params.Common.Source,
+                params.Mirror3dcPutOptions, params.Common.Source,
                 params.Common.Cookie, Span.GetTraceId(), params.AccelerationParams,
                 params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
@@ -646,12 +670,13 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     TBlobStorageGroupPutRequest(TBlobStorageGroupMultiPutParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Events, Mon, params.HandleClass, params.Tactic,
-                params.EnableRequestMod3x3ForMinLatency, params.AccelerationParams,
+                params.Mirror3dcPutOptions, params.AccelerationParams,
                 params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
         , IsManyPuts(true)
@@ -683,6 +708,7 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     void ReportBytes(i64 bytes) {
@@ -925,7 +951,7 @@ public:
     void ResumeBootstrap() {
         const bool done = ReduceInterpileTraffic ? EncryptQuantum() : EncodeQuantum();
         if (!done) {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
         } else if (ReduceInterpileTraffic) {
             InterpileBootstrap();
         } else {
@@ -988,7 +1014,7 @@ public:
         }
 
         if (deadline != TInstant::Max()) {
-            Schedule(std::min(now + DsMaximumDelayBetweenPutWakeups, deadline), new TKikimrEvents::TEvWakeup);
+            Schedule(std::min(now + DsMaximumDelayBetweenPutWakeups, deadline), NActors::NewEvent<TKikimrEvents::TEvWakeup>());
         }
     }
 

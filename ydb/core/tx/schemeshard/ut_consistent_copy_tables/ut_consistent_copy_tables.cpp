@@ -2,9 +2,13 @@
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
+#include <ydb/core/tx/tx.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 
@@ -1122,6 +1126,68 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         UNIT_ASSERT_C(diff && diff->HasDefaultFromExpression(), describe.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(diff->GetDefaultFromExpression().GetExprText(), "a - b");
         UNIT_ASSERT(!diff->GetDefaultFromExpression().GetStored());
+    }
+
+    void StartBackupCopy(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId) {
+        TestCreateTable(runtime, txId - 1, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 4
+        )");
+        env.TestWaitNotification(runtime, txId - 1);
+        TestCreateTable(runtime, txId, "/MyRoot", R"(
+            Name: "BackupTable"
+            CopyFromTable: "/MyRoot/Table"
+            IsBackup: true
+        )");
+    }
+
+    ui64 CompletedReplies(TTestBasicRuntime& runtime, const TString& txName) {
+        return GetTabletTxCompleted(runtime, TTestTxConfig::SchemeShard, "SchemeShard/" + txName);
+    }
+
+    Y_UNIT_TEST(BackupPreparedBatchFullAndTail) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().SchemeShardConfig.SetBackupPreparedBatchSize(3);
+        constexpr ui64 txId = 102;
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTxId() == txId &&
+                record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        StartBackupCopy(runtime, env, txId);
+        runtime.WaitFor("four source and four destination replies", [&] { return prepared.size() == 8; });
+
+        const auto before = CompletedReplies(runtime, "TxDataShardProposeResult");
+        TBlockEvents<NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
+        prepared.Stop().Unblock();
+        runtime.WaitFor("pending partial batch", [&] { return !flush.empty(); });
+        env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardProposeResult") - before, 2u);
+        UNIT_ASSERT(plan.empty());
+
+        flush.Stop().Unblock();
+        runtime.WaitFor("all participants prepared", [&] { return !plan.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardProposeResult") - before, 3u);
+        plan.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/BackupTable", true), {NLs::IsBackupTable(true)});
+    }
+
+    Y_UNIT_TEST(BackupPreparedBatchSurvivesSchemeShardReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().SchemeShardConfig.SetBackupPreparedBatchSize(16);
+        TBlockEvents<NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        StartBackupCopy(runtime, env, 102);
+        runtime.WaitFor("uncommitted PREPARED replies", [&] { return !flush.empty(); });
+        flush.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, 102);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/BackupTable", true), {NLs::IsBackupTable(true)});
     }
 
     Y_UNIT_TEST(CannotCopyBackupTable) {

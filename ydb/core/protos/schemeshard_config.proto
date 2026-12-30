@@ -60,4 +60,8 @@ message TSchemeShardConfig {
     // bound transaction size and latency impact on the source shards.
     optional uint32 BuildColumnsMaxBatchRows = 15 [default = 1000];
     optional uint64 BuildColumnsMaxBatchBytes = 16 [default = 1048576];
+
+    // Max PREPARED replies per transaction for backup table copies and drops.
+    // 0 or 1 disables batching. Values above 256 are capped.
+    optional uint32 BackupPreparedBatchSize = 17 [default = 0];
 }

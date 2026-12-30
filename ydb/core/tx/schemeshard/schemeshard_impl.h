@@ -312,6 +312,16 @@ public:
     TDbRefMap<TTableInfo::TPtr> Tables{"Tables", this, DbRefMaps};
     THashMap<TPathId, TTableInfo::TPtr> TTLEnabledTables;
 
+    // A single partial batch per tablet, flushed on a suboperation change.
+    TOperationId PendingBackupReplyOp = InvalidOperationId;
+    TVector<TEvDataShard::TEvProposeTransactionResult::TPtr> PendingBackupPrepared;
+    bool BackupReplyFlushScheduled = false;
+
+    template <EventBasePtr TEvPtr>
+    bool TryBatchBackupReply(TOperationId id, TEvPtr& ev, TVector<TEvPtr>& replies, ui32 limit, const TActorContext& ctx);
+    void FlushBackupReplies(const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvFlushBackupReplies::TPtr&, const TActorContext& ctx);
+
     // Batch processing for conditional erase responses
     TVector<TEvDataShard::TEvConditionalEraseRowsResponse::TPtr> PendingCondEraseResponses;
     TInstant PendingCondEraseResponsesStartTime;

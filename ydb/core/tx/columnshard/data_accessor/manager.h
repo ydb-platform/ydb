@@ -97,6 +97,13 @@ private:
     }
 
     virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
+        for (const auto& record : accessor->GetRecordsVerified()) {
+            const auto data =
+                std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
+            if (data && !data->GetPathNames()) {
+                return;
+            }
+        }
         THashMap<NGeneralCache::TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>> add;
         THashSet<NGeneralCache::TGlobalPortionAddress> remove;
         NGeneralCache::TGlobalPortionAddress address(GetTabletActorId(), accessor->GetPortionInfo().GetAddress());
@@ -114,10 +121,10 @@ private:
     }
 
 public:
-    TActorAccessorsManager(const NActors::TActorId& tabletActorId)
+    explicit TActorAccessorsManager(const NActors::TActorId& tabletActorId)
         : TBase(tabletActorId)
     {
-        YDB_LOG_VERIFY(!!tabletActorId);
+        YDB_LOG_ENSURE(!!tabletActorId);
     }
 };
 

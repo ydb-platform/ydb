@@ -1,12 +1,16 @@
 #include "db_wrapper.h"
 #include "defs.h"
+#include "global_dictionary.h"
 #include "index_portions_by_last_key.h"
 
+#include "portions/constructor_accessor.h"
 #include "portions/constructor_portion.h"
 
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/sharding/sharding.h>
+
+#include <util/string/builder.h>
 
 namespace NKikimr::NOlap {
 namespace {
@@ -55,6 +59,96 @@ std::pair<std::unique_ptr<NOlap::TPortionInfoConstructor>, NKikimrTxColumnShard:
 }
 
 }   // namespace
+
+TConclusion<bool> TDbWrapper::PrepareAccessorData(const std::vector<TPortionAccessorConstructor*>& portions,
+    const NKikimrConfig::TColumnShardConfig& config, const NGlobalDictionary::TDictionaryIds& dictionaryIds) {
+    YDB_LOG_ENSURE(!Database.HasChanges());
+
+    struct TDictionaryBinding {
+        TChunkMeta* Target;
+        ui64 DictionaryId;
+        std::vector<ui64> EntityIds;
+    };
+
+    std::vector<TDictionaryBinding> bindings;
+    NGlobalDictionary::TDb dictionaryDb(Database);
+    for (auto* portion : portions) {
+        YDB_LOG_ENSURE(portion && !portion->Constructed);
+        for (auto& record : portion->Records) {
+            const auto& data = record.GetMeta().GetAdditionalAccessorData();
+            if (!data) {
+                continue;
+            }
+            if (auto dictionary = data->GetDictionaryRequest()) {
+                const ui64 schemaVersion = portion->GetPortionConstructor().GetSchemaVersionVerified();
+                const auto* columns = dictionaryIds.FindPtr(schemaVersion);
+                const auto* dictionaryId = columns ? columns->FindPtr(record.GetColumnId()) : nullptr;
+                if (!dictionaryId || !*dictionaryId) {
+                    Database.RollbackChanges();
+                    return TConclusionStatus::Fail(TStringBuilder() << "Missing global dictionary for schema version " << schemaVersion
+                                                                    << ", column " << record.GetColumnId());
+                }
+                const NGlobalDictionary::TDictionaryAddress address{ portion->GetPortionConstructor().GetPathId(), record.GetColumnId(),
+                    *dictionaryId };
+                std::vector<ui64> entityIds;
+                const auto registered = dictionaryDb.RegisterValues(address, dictionary->Values, config, entityIds);
+                if (registered.IsFail()) {
+                    Database.RollbackChanges();
+                    return registered;
+                }
+                if (!*registered) {
+                    return false;
+                }
+                bindings.push_back({ &record.MutableMeta(), entityIds.empty() ? 0 : address.DictionaryId, std::move(entityIds) });
+            }
+        }
+    }
+    for (const auto& binding : bindings) {
+        binding.Target->SetAdditionalAccessorData(
+            binding.Target->GetAdditionalAccessorData()->BindDictionary(binding.DictionaryId, binding.EntityIds));
+    }
+    return true;
+}
+
+bool TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDataAccessor>& accessor) {
+    using TSubColumnsData = NArrow::NAccessor::TSubColumnsAccessorData;
+    NGlobalDictionary::TDb dictionaryDb(Database);
+    bool ready = true;
+    for (const auto& record : accessor->GetRecordsVerified()) {
+        const auto data = std::dynamic_pointer_cast<TSubColumnsData>(record.GetMeta().GetAdditionalAccessorData());
+        if (!data || data->GetPathNames()) {
+            continue;
+        }
+        const auto& proto = data->GetProto();
+        const NGlobalDictionary::TDictionaryAddress address{ accessor->GetPortionInfo().GetPathId(), record.GetColumnId(),
+            proto.GetDictionaryId() };
+        std::vector<ui64> ids;
+        ids.reserve(proto.GetKeySubColumns().size() + proto.GetOtherSubColumns().size());
+        for (const auto& column : proto.GetKeySubColumns()) {
+            ids.emplace_back(column.GetGlobalPathId());
+        }
+        for (const auto& column : proto.GetOtherSubColumns()) {
+            ids.emplace_back(column.GetGlobalPathId());
+        }
+        TSubColumnsData::TPathNames names;
+        if (!ids.empty()) {
+            std::vector<std::optional<TString>> values;
+            if (!dictionaryDb.LoadValues(address, ids, values)) {
+                ready = false;
+                continue;
+            }
+            names.KeyPaths.reserve(proto.GetKeySubColumns().size());
+            names.OtherPaths.reserve(proto.GetOtherSubColumns().size());
+            for (size_t i = 0; i < ids.size(); ++i) {
+                YDB_LOG_ENSURE(values[i], { "entityId", ids[i] }, { "dictionaryId", address.DictionaryId });
+                auto& paths = i < static_cast<size_t>(proto.GetKeySubColumns().size()) ? names.KeyPaths : names.OtherPaths;
+                paths.emplace_back(std::move(*values[i]));
+            }
+        }
+        data->FillPathNames(std::move(names));
+    }
+    return ready;
+}
 
 void TDbWrapper::WriteColumn(
     const TPortionDataAccessor& acc, const NOlap::TPortionInfo& portion, const TColumnRecord& row, const ui32 firstPKColumnId) {

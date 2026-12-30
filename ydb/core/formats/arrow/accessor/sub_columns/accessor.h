@@ -100,6 +100,8 @@ public:
     }
 
     TString SerializeToString(const TChunkConstructionData& externalInfo) const;
+    TBlobWithAdditionalAccessorData SerializeToBlobAndMeta(
+        const TChunkConstructionData& externalInfo, const NSubColumns::TSettings& settings) const;
 
     TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColumns::TOthersData&& others, const std::shared_ptr<arrow::DataType>& type,
         const ui32 recordsCount, const NSubColumns::TSettings& settings);

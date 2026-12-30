@@ -38,6 +38,7 @@ private:
     YDB_ACCESSOR(std::optional<double>, DictionaryUniqueFraction, std::nullopt);
     YDB_ACCESSOR(std::optional<bool>, EnableNativeColumns, std::nullopt);
     YDB_ACCESSOR(std::optional<ui32>, DenseEncodingVersion, std::nullopt);
+    YDB_ACCESSOR(std::optional<ui32>, FormatVersion, std::nullopt);
     YDB_ACCESSOR_DEF(TDataAdapterContainer, DataExtractor);
 
 public:
@@ -105,6 +106,9 @@ public:
         if (DenseEncodingVersion) {
             result.InsertValue("dense_encoding_version", *DenseEncodingVersion);
         }
+        if (FormatVersion) {
+            result.InsertValue("format_version", *FormatVersion);
+        }
         result.InsertValue("data_extractor", DataExtractor->DebugJson());
         return result;
     }
@@ -169,6 +173,9 @@ public:
         if (DenseEncodingVersion) {
             result.SetDenseEncodingVersion(*DenseEncodingVersion);
         }
+        if (FormatVersion) {
+            result.SetFormatVersion(*FormatVersion);
+        }
         DataExtractor.SerializeToProto(*result.MutableDataExtractor());
     }
 
@@ -187,8 +194,12 @@ public:
         if (proto.HasDenseEncodingVersion()) {
             DenseEncodingVersion = proto.GetDenseEncodingVersion();
         }
+        FormatVersion = proto.HasFormatVersion() ? std::optional<ui32>(proto.GetFormatVersion()) : std::nullopt;
+        if (!IsFormatVersionSupported()) {
+            return false;
+        }
         if (!proto.HasDataExtractor()) {
-            YDB_LOG_VERIFY_OR_THROW(DataExtractor.Initialize(TJsonScanExtractor::GetClassNameStatic()));
+            YDB_LOG_ENSURE(DataExtractor.Initialize(TJsonScanExtractor::GetClassNameStatic()));
         } else if (!DataExtractor.DeserializeFromProto(proto.GetDataExtractor())) {
             return false;
         }
@@ -210,6 +221,10 @@ public:
     bool IsDenseEncodingVersionSupported() const {
         return GetDenseEncodingVersionResolved() <= GetMaxDenseEncodingVersion();
     }
+
+    ui32 GetFormatVersionResolved() const;
+
+    bool IsFormatVersionSupported() const;
 
     TEncodingParams GetEncodingParams() const {
         const ui32 version = GetDenseEncodingVersionResolved();

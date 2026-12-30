@@ -23,6 +23,9 @@ class TTxBlobsWritingFinished: public TExtendedTransactionBase {
     std::shared_ptr<NOlap::IBlobsWritingAction> BlobWriteCompletion;
     const TInstant StartTime = TInstant::Now();
     std::unique_ptr<TWriteBase> Write;
+    TString ErrorMessage;
+
+    bool PrepareAccessorData(TTransactionContext& txc);
 
 public:
     TTxBlobsWritingFinished(
@@ -92,6 +95,7 @@ public:
     }
 
     void Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx);
+    void Fail(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, const TString& errorMessage);
     virtual void Complete(const TActorContext& ctx) = 0;
 };
 

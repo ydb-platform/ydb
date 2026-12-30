@@ -102,7 +102,8 @@ class TFindEmptyHistoryIntervalsActor: public TActorBootstrapped<TFindEmptyHisto
         while (Position < end && (BatchPortionSchemas.empty() || memory < Max<ui64>(1, Config.GetScanMemoryLimitBytes()))) {
             auto& portion = Portions[Position++];
             memory += portion.AccessorMemory;
-            YDB_LOG_VERIFY(BatchPortionSchemas.emplace(TAddress(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId)), std::move(portion.Schema)).second);
+            YDB_LOG_ENSURE(BatchPortionSchemas.emplace(TAddress(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId)),
+                std::move(portion.Schema)).second);
         }
         THashSet<TAddress> addresses;
         addresses.reserve(BatchPortionSchemas.size());

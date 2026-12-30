@@ -13,6 +13,8 @@ namespace NKikimr::NOlap {
 
 class TPortionAccessorConstructor: public TPortionMetaBase {
 private:
+    friend class TDbWrapper;
+
     bool Constructed = false;
     std::unique_ptr<TPortionInfoConstructor> PortionInfo;
     std::vector<TIndexChunk> Indexes;

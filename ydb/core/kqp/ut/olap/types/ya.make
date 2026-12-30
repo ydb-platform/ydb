@@ -19,6 +19,7 @@ SRCS(
     dynumber_ut.cpp
     interval_ut.cpp
     json_ut.cpp
+    json_sub_columns_v2_ut.cpp
     uuid_ut.cpp
 )
 

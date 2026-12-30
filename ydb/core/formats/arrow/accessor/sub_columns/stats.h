@@ -23,7 +23,7 @@ class TDictStats {
 public:
     struct TResolvedPath {
         ui32 ColumnIndex;
-        EValueType ValueType;
+        std::optional<EValueType> ValueType;
         TString RemainingPath;
 
         bool operator==(const TResolvedPath&) const = default;
@@ -33,7 +33,13 @@ public:
         }
 
         friend IOutputStream& operator<<(IOutputStream& out, const TResolvedPath& pathInfo) {
-            return out << "{ " << pathInfo.ColumnIndex << ", " << static_cast<ui32>(pathInfo.ValueType) << ", " << pathInfo.RemainingPath << " }";
+            out << "{ " << pathInfo.ColumnIndex << ", ";
+            if (pathInfo.ValueType) {
+                out << static_cast<ui32>(*pathInfo.ValueType);
+            } else {
+                out << "unknown";
+            }
+            return out << ", " << pathInfo.RemainingPath << " }";
         }
     };
 
@@ -65,7 +71,7 @@ public:
     ui32 GetFilledValuesCount() const {
         ui32 result = 0;
         for (ui32 i = 0; i < (ui32)DataRecordsCount->length(); ++i) {
-            result += DataRecordsCount->Value(i);
+            result += GetColumnRecordsCount(i);
         }
         return result;
     }
@@ -115,7 +121,8 @@ public:
         if (matchedItemsCount < startPositions.size()) {
             remainingPath = "strict $" + TString(jsonPath.Source.data() + startPositions[matchedItemsCount], jsonPath.Source.size() - startPositions[matchedItemsCount]);
         }
-        return std::optional<TResolvedPath>(TResolvedPath{ *columnIndex, GetValueType(*columnIndex), std::move(remainingPath) });
+        return std::optional<TResolvedPath>(TResolvedPath{
+            *columnIndex, HasStats(*columnIndex) ? std::optional(GetValueType(*columnIndex)) : std::nullopt, std::move(remainingPath) });
     }
 
     template <class TColumnPredicate>
@@ -235,6 +242,7 @@ public:
 
     public:
         TBuilder();
+        void AddName(const TString& name);
         void Add(const TString& name, const ui32 recordsCount, const ui32 dataSize, const IChunkedArray::EType accessorType,
             const EValueType valueType);
         void Add(const std::string_view name, const ui32 recordsCount, const ui32 dataSize, const IChunkedArray::EType accessorType,
@@ -286,6 +294,7 @@ public:
         auto view = GetColumnName(index);
         return TString(view.data(), view.size());
     }
+    bool HasStats(ui32 index) const;
     ui32 GetColumnRecordsCount(const ui32 index) const;
     ui32 GetColumnSize(const ui32 index) const;
 

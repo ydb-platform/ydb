@@ -19,14 +19,14 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
     const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const {
     const auto& headerStats = Header.GetColumnStats();
     auto columnsResult = headerStats.ResolvePath(parsedPath, [this](const ui32 columnIndex) {
-        return PartialColumnsData.HasColumn(columnIndex);
+        return Header.IsSubColumnsV2() || PartialColumnsData.HasColumn(columnIndex);
     });
     if (columnsResult.IsFail()) {
         return TConclusionStatus::Fail(columnsResult.GetErrorMessage());
     }
     auto columnsPath = columnsResult.DetachResult();
     std::optional<NSubColumns::TDictStats::TResolvedPath> othersPath;
-    if (OthersData) {
+    if (Header.IsSubColumnsV2() || OthersData) {
         auto othersResult = Header.GetOtherStats().ResolvePath(parsedPath);
         if (othersResult.IsFail()) {
             return TConclusionStatus::Fail(othersResult.GetErrorMessage());
@@ -34,11 +34,18 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
         othersPath = othersResult.DetachResult();
     }
     if (othersPath && (!columnsPath || !NSubColumns::TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
+        YDB_LOG_ENSURE(OthersData);
+        const auto index = OthersData->GetStats().GetExactKeyIndexOptional(Header.GetOtherStats().GetColumnName(othersPath->ColumnIndex));
+        if (!index) {
+            return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+        }
+        othersPath->ColumnIndex = *index;
         return OthersData->GetPathAccessor(std::move(*othersPath), recordsCount);
     }
     if (columnsPath) {
+        YDB_LOG_ENSURE(PartialColumnsData.HasColumn(columnsPath->ColumnIndex) && columnsPath->ValueType);
         return std::make_shared<NSubColumns::TJsonPathAccessor>(PartialColumnsData.GetAccessorVerified(columnsPath->ColumnIndex),
-            std::move(columnsPath->RemainingPath), columnsPath->ValueType);
+            std::move(columnsPath->RemainingPath), *columnsPath->ValueType);
     }
     auto headerColumnsResult = Header.GetColumnStats().ResolvePath(parsedPath);
     if (headerColumnsResult.IsFail()) {
@@ -48,11 +55,16 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
     if (headerOthersResult.IsFail()) {
         return TConclusionStatus::Fail(headerOthersResult.GetErrorMessage());
     }
-    // A matching path must be loaded before accessor creation.
-    // Fetch planning and lookup use the same canonical path resolution.
-    YDB_LOG_VERIFY_OR_THROW(!headerColumnsResult.DetachResult());
-    YDB_LOG_VERIFY_OR_THROW(!headerOthersResult.DetachResult());
+    YDB_LOG_ENSURE(!headerColumnsResult.DetachResult());
+    YDB_LOG_ENSURE(!headerOthersResult.DetachResult());
     return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+}
+
+std::shared_ptr<TSubColumnsPartialArray> TSubColumnsPartialArray::WithHeader(const TSubColumnsHeader& header) const {
+    auto result = std::make_shared<TSubColumnsPartialArray>(
+        header, TPartialColumnsData(PartialColumnsData), std::optional(OthersData), GetDataType(), GetRecordsCount(), Settings);
+    result->StoreOthersString = StoreOthersString;
+    return result;
 }
 
 }   // namespace NKikimr::NArrow::NAccessor

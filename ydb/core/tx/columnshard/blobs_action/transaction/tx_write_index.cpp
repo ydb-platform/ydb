@@ -4,6 +4,7 @@
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/engines/changes/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/db_wrapper.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -13,6 +14,28 @@
 
 namespace NKikimr::NColumnShard {
 
+namespace {
+
+bool PrepareAccessorData(NTable::TDatabase& database, TEvPrivate::TEvWriteIndex& event, const NKikimrConfig::TColumnShardConfig& config,
+    const NOlap::NGlobalDictionary::TDictionaryIds& dictionaryIds) {
+    const auto& changes = event.IndexChanges;
+    std::vector<NOlap::TPortionAccessorConstructor*> portions;
+    for (ui32 i = 0; i < changes->GetWritePortionsCount(); ++i) {
+        if (changes->NeedWritePortion(i)) {
+            portions.emplace_back(&changes->GetWritePortionInfo(i)->GetPortionConstructor());
+        }
+    }
+    NOlap::TDbWrapper dbWrap(database, nullptr);
+    const auto prepared = dbWrap.PrepareAccessorData(portions, config, dictionaryIds);
+    if (prepared.IsFail()) {
+        event.SetPutStatus(NKikimrProto::ERROR);
+        event.ErrorMessage = prepared.GetErrorMessage();
+        return true;
+    }
+    return *prepared;
+}
+}   // namespace
+
 bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) {
     auto changes = Ev->Get()->IndexChanges;
     TMemoryProfileGuard mpg("TTxWriteIndex::Execute::" + changes->TypeString());
@@ -20,6 +43,10 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         {"tabletId", Self->TabletID()},
         {"externalTaskId", changes->GetTaskIdentifier()});
     Y_ABORT_UNLESS(Self->TablesManager.HasPrimaryIndex());
+    if (Ev->Get()->GetPutStatus() == NKikimrProto::OK && !changes->ShouldCancel(Self->MutableIndexAs<NOlap::TColumnEngineForLogs>()) &&
+        !PrepareAccessorData(txc.DB, *Ev->Get(), *Self->ColumnShardConfig, Self->TablesManager.GetDictionaryIds())) {
+        return false;
+    }
     txc.DB.NoMoreReadsForTx();
 
     YDB_LOG_DEBUG_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",

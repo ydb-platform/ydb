@@ -20,6 +20,8 @@
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <util/string/join.h>
 
+#include <limits>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
@@ -58,17 +60,17 @@ bool ParseSmallDiffOnly(const TString& versionInfoProto, NKikimrSchemeOp::TColum
     bool hasDiff = false;
     while (const ui32 tag = input.ReadTag()) {
         if (WireFormatLite::GetTagFieldNumber(tag) != TSchemaPreset::TSchemaPresetVersionInfo::kDiffFieldNumber) {
-            YDB_LOG_VERIFY(WireFormatLite::SkipField(&input, tag));
+            YDB_LOG_ENSURE(WireFormatLite::SkipField(&input, tag));
             continue;
         }
         ui32 size = 0;
-        YDB_LOG_VERIFY(input.ReadVarint32(&size));
+        YDB_LOG_ENSURE(input.ReadVarint32(&size));
         const auto limit = input.PushLimit(size);
-        YDB_LOG_VERIFY(diff.MergeFromCodedStream(&input));
+        YDB_LOG_ENSURE(diff.MergeFromCodedStream(&input));
         input.PopLimit(limit);
         hasDiff = true;
     }
-    YDB_LOG_VERIFY(input.ConsumedEntireMessage());
+    YDB_LOG_ENSURE(input.ConsumedEntireMessage());
     return hasDiff && CountChanges(diff) <= MaxSchemaDiffChanges;
 }
 
@@ -192,6 +194,9 @@ void TTablesManager::AddTableInfo(const TUnifiedPathId unifiedPathId, TTableInfo
 bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info, TTablesLoadDurations* durations) {
     TTablesLoadDurations ignoredDurations;
     TTablesLoadDurations& loadDurations = durations ? *durations : ignoredDurations;
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::LastDictionaryId, LastDictionaryId)) {
+        return false;
+    }
     {
         std::optional<ui64> tabletSchemeShardLocalPathIdValue;
         if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::OwnerPathId, tabletSchemeShardLocalPathIdValue)) {
@@ -386,6 +391,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
         // one message for all versions: parsing into it reuses its strings and columns instead of allocating them anew
         TSchemaPreset::TSchemaPresetVersionInfo info;
         NKikimrSchemeOp::TColumnTableSchemaDiff diff;
+        ui64 previousVersion = 0;
         TString lastVersionInfoProto;
         while (!rowset.EndOfSet()) {
             const ui32 id = rowset.GetValue<Schema::SchemaPresetVersionInfo::Id>();
@@ -398,7 +404,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
 
             const TString versionInfoProto = rowset.GetValue<Schema::SchemaPresetVersionInfo::InfoProto>();
             // a version after the first one is built from the previous one and its small diff, so its full schema is not needed
-            const bool diffOnly = PrimaryIndex && ParseSmallDiffOnly(versionInfoProto, diff);
+            const bool diffOnly = previousVersion && ParseSmallDiffOnly(versionInfoProto, diff);
             if (!diffOnly) {
                 YDB_LOG_VERIFY(info.ParseFromString(versionInfoProto));
                 YDB_LOG_VERIFY(info.HasSchema());
@@ -406,6 +412,8 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
             }
             const NOlap::IColumnEngine::TSchemaVersionView versionView =
                 diffOnly ? NOlap::IColumnEngine::TSchemaVersionView(diff) : NOlap::IColumnEngine::TSchemaVersionView(info);
+            LoadDictionaryIds(versionView, previousVersion);
+            previousVersion = versionView.GetVersion();
             YDB_LOG_INFO("",
                 {"event", "index_schema"},
                 {"presetId", id},
@@ -581,6 +589,73 @@ bool TTablesManager::RegisterSchemaPreset(const TSchemaPreset& schemaPreset, NIc
     return true;
 }
 
+const NOlap::NGlobalDictionary::TDictionaryIds& TTablesManager::GetDictionaryIds() const {
+    return DictionaryIds;
+}
+
+ui64 TTablesManager::AllocateDictionaryId(NIceDb::TNiceDb& db) {
+    YDB_LOG_ENSURE(LastDictionaryId < std::numeric_limits<ui64>::max());
+    Schema::SaveSpecialValue(db, Schema::EValueIds::LastDictionaryId, ++LastDictionaryId);
+    return LastDictionaryId;
+}
+
+void TTablesManager::PrepareDictionaryIds(const ui32 presetId, NKikimrSchemeOp::TColumnTableSchema& schema, NIceDb::TNiceDb& db) {
+    const auto* existing = DictionaryIds.FindPtr(schema.GetVersion());
+    const auto* previous = existing;
+    if (!previous) {
+        if (const auto* previousSchema = ActualSchemaForPreset.FindPtr(presetId)) {
+            previous = DictionaryIds.FindPtr(previousSchema->GetVersion());
+        }
+    }
+    THashMap<ui32, ui64> dictionaryIds;
+    for (auto& column : *schema.MutableColumns()) {
+        if (!column.GetDataAccessorConstructor().GetSubColumns().HasSettings()) {
+            continue;
+        }
+        auto& settings = *column.MutableDataAccessorConstructor()->MutableSubColumns()->MutableSettings();
+        settings.ClearDictionaryId();
+        if (settings.GetFormatVersion() != 2) {
+            continue;
+        }
+        const auto* previousId = previous ? previous->FindPtr(column.GetId()) : nullptr;
+        const ui64 dictionaryId = previousId ? *previousId : AllocateDictionaryId(db);
+        settings.SetDictionaryId(dictionaryId);
+        dictionaryIds.emplace(column.GetId(), dictionaryId);
+    }
+    if (existing) {
+        YDB_LOG_ENSURE(*existing == dictionaryIds);
+    } else {
+        DictionaryIds.emplace(schema.GetVersion(), std::move(dictionaryIds));
+    }
+}
+
+void TTablesManager::LoadDictionaryIds(const NOlap::IColumnEngine::TSchemaVersionView& schema, const ui64 previousVersion) {
+    THashMap<ui32, ui64> dictionaryIds;
+    if (!schema.HasSchema()) {
+        const auto* previous = DictionaryIds.FindPtr(previousVersion);
+        YDB_LOG_ENSURE(previous && schema.HasDiff());
+        dictionaryIds = *previous;
+        for (const auto columnId : schema.GetDiffVerified().GetDropColumns()) {
+            dictionaryIds.erase(columnId);
+        }
+    }
+    const auto& columns = schema.HasSchema() ? schema.GetSchemaVerified().GetColumns() : schema.GetDiffVerified().GetUpsertColumns();
+    for (const auto& column : columns) {
+        dictionaryIds.erase(column.GetId());
+        const auto& settings = column.GetDataAccessorConstructor().GetSubColumns().GetSettings();
+        if (settings.HasDictionaryId()) {
+            const ui64 dictionaryId = settings.GetDictionaryId();
+            YDB_LOG_ENSURE(column.GetId() && dictionaryId && dictionaryId <= LastDictionaryId && settings.GetFormatVersion() == 2);
+            dictionaryIds.emplace(column.GetId(), dictionaryId);
+        }
+    }
+    if (const auto* existing = DictionaryIds.FindPtr(schema.GetVersion())) {
+        YDB_LOG_ENSURE(*existing == dictionaryIds);
+    } else {
+        DictionaryIds.emplace(schema.GetVersion(), std::move(dictionaryIds));
+    }
+}
+
 void TTablesManager::AddSchemaVersion(
     const ui32 presetId, const NOlap::TSnapshot& version, const NKikimrSchemeOp::TColumnTableSchema& schema, NIceDb::TNiceDb& db) {
     Y_ABORT_UNLESS(SchemaPresetsIds.contains(presetId));
@@ -590,16 +665,18 @@ void TTablesManager::AddSchemaVersion(
     versionInfo.SetSinceStep(version.GetPlanStep());
     versionInfo.SetSinceTxId(version.GetTxId());
     *versionInfo.MutableSchema() = schema;
+    auto& localSchema = *versionInfo.MutableSchema();
+    PrepareDictionaryIds(presetId, localSchema, db);
 
     auto it = ActualSchemaForPreset.find(presetId);
     if (it == ActualSchemaForPreset.end()) {
-        ActualSchemaForPreset.emplace(presetId, schema);
+        ActualSchemaForPreset.emplace(presetId, localSchema);
     } else {
-        NKikimrSchemeOp::TColumnTableSchemaDiff diff = NOlap::TSchemaDiffView::MakeSchemasDiff(it->second, schema);
+        NKikimrSchemeOp::TColumnTableSchemaDiff diff = NOlap::TSchemaDiffView::MakeSchemasDiff(it->second, localSchema);
         if (CountChanges(diff) <= MaxSchemaDiffChanges) {
             *versionInfo.MutableDiff() = std::move(diff);
         }
-        it->second = schema;
+        it->second = localSchema;
     }
 
     versionInfo.MutableSchema()->SetEngine(NKikimrSchemeOp::COLUMN_ENGINE_REPLACING_TIMESERIES);

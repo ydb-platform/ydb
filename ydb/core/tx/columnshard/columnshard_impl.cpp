@@ -1561,80 +1561,13 @@ void TColumnShard::Handle(NOlap::NDataSharing::NEvents::TEvFinishedFromSource::T
     }
 };
 
-class TPortionConstructorV2 {
-private:
-    YDB_READONLY_DEF(NOlap::TPortionInfo::TConstPtr, PortionInfo);
-    std::optional<NOlap::TColumnChunkLoadContextV2> Records;
-    std::optional<std::vector<NOlap::TIndexChunkLoadContext>> Indexes;
-
-public:
-    TPortionConstructorV2(const NOlap::TPortionInfo::TConstPtr& portionInfo)
-        : PortionInfo(portionInfo)
-    {
-        YDB_LOG_VERIFY(PortionInfo);
-    }
-
-    void SetRecords(NOlap::TColumnChunkLoadContextV2&& records) {
-        YDB_LOG_VERIFY(!Records);
-        Records = std::move(records);
-    }
-
-    void SetIndexes(std::vector<NOlap::TIndexChunkLoadContext>&& indexes) {
-        YDB_LOG_VERIFY(!Indexes);
-        Indexes = std::move(indexes);
-    }
-
-    std::shared_ptr<NOlap::TPortionDataAccessor> BuildAccessor() {
-        YDB_LOG_VERIFY(PortionInfo);
-        YDB_LOG_VERIFY(Records,
-            {"portionId", PortionInfo->GetPortionId()},
-            {"pathId", PortionInfo->GetPathId()});
-        YDB_LOG_VERIFY(Indexes,
-            {"portionId", PortionInfo->GetPortionId()},
-            {"pathId", PortionInfo->GetPathId()});
-        return NOlap::TPortionAccessorConstructor::BuildForLoading(std::move(PortionInfo), Records->CreateBuildInfo(), std::move(*Indexes));
-    }
-};
-
-class TAccessorsParsingTask: public NConveyor::ITask {
-private:
-    std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback> FetchCallback;
-    std::vector<TPortionConstructorV2> Portions;
-
-    virtual void DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) override {
-        TMemoryProfileGuard mpg("TAccessorsParsingTask::Execute");
-        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> accessors;
-        accessors.reserve(Portions.size());
-        for (auto&& i : Portions) {
-            accessors.emplace_back(i.BuildAccessor());
-        }
-        FetchCallback->OnAccessorsFetched(std::move(accessors));
-    }
-
-    virtual void DoOnCannotExecute(const TString& reason) override {
-        YDB_LOG_VERIFY(false,
-            {"cannotParseMetadataReason", reason});
-    }
-
-public:
-    virtual TString GetTaskClassIdentifier() const override {
-        return "ASKED_METADATA_PARSER";
-    }
-
-    TAccessorsParsingTask(
-        const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& callback, std::vector<TPortionConstructorV2>&& portions)
-        : FetchCallback(callback)
-        , Portions(std::move(portions))
-    {
-    }
-};
-
 class TTxAskPortionChunks: public TTransactionBase<TColumnShard> {
 private:
     using TBase = TTransactionBase<TColumnShard>;
     std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback> FetchCallback;
     THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> PortionsByPath;
     TInstant StartTime;
+    std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> Accessors;
 
     bool Precharge(NIceDb::TNiceDb& db) const {
         // Request pages for the whole batch before decoding any portion metadata.
@@ -1676,7 +1609,9 @@ public:
         }
 
         // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
-        std::vector<TPortionConstructorV2> constructors;
+        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> accessors;
+        NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
+        bool ready = true;
         TBlobGroupSelector selector(Self->Info());
         YDB_LOG_CREATE_CONTEXT(
             {"event", "TTxAskPortionChunks::Execute"});
@@ -1694,43 +1629,44 @@ public:
                     {"size", c.second.GetPortionsCount()});
                 for (auto&& portion : c.second.GetPortions(*granule)) {
                     const ui64 p = portion->GetPortionId();
-                    auto& constructor = constructors.emplace_back(portion);
+                    std::optional<NOlap::TColumnChunkLoadContextV2> records;
+                    std::vector<NOlap::TIndexChunkLoadContext> indexes;
                     {
                         auto rowset = db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
                             return false;
                         }
-                        YDB_LOG_VERIFY(!rowset.EndOfSet(),
+                        YDB_LOG_ENSURE(!rowset.EndOfSet(),
                             {"pathId", i.first},
                             {"portionId", p},
                             {"debug", portion->DebugString(true)});
-                        NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
-                        constructor.SetRecords(std::move(info));
+                        records.emplace(rowset, selector);
                     }
-                    if (!portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
-                        constructor.SetIndexes({});
-                    } else {
+                    if (portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
                         auto rowset = db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
                             return false;
                         }
-                        std::vector<NOlap::TIndexChunkLoadContext> indexes;
                         while (!rowset.EndOfSet()) {
                             indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
                             if (!rowset.Next()) {
                                 return false;
                             }
                         }
-                        constructor.SetIndexes(std::move(indexes));
                     }
+                    auto accessor = NOlap::TPortionAccessorConstructor::BuildForLoading(portion, records->CreateBuildInfo(), std::move(indexes));
+                    ready &= dbWrapper.LoadAccessorData(accessor);
+                    accessors.emplace_back(std::move(accessor));
                 }
             }
         }
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump stage",
             {"stage", "finished"});
-        NConveyorComposite::TScanServiceOperator::SendTaskToExecute(
-            std::make_shared<TAccessorsParsingTask>(FetchCallback, std::move(constructors)), 0);
+        if (!ready) {
+            return false;
+        }
+        Accessors = std::move(accessors);
         TDuration transactionTime = TInstant::Now() - startTransactionTime;
         TDuration totalTime = TInstant::Now() - StartTime;
         LWPROBE(TxAskPortionChunks, Self->TabletID(), transactionTime, totalTime, PortionsByPath.size());
@@ -1738,6 +1674,7 @@ public:
     }
 
     void Complete(const TActorContext& /*ctx*/) override {
+        FetchCallback->OnAccessorsFetched(std::move(Accessors));
     }
 
     TTxType GetTxType() const override {

@@ -5,6 +5,7 @@
 #include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
+#include <ydb/core/tx/columnshard/engines/db_wrapper.h>
 #include <ydb/core/tx/columnshard/tracing/write_orbit.h>
 #include <ydb/core/tx/columnshard/transactions/locks/write.h>
 
@@ -33,7 +34,25 @@ TTxBlobsWritingFinished::TTxBlobsWritingFinished(
 {
 }
 
+bool TTxBlobsWritingFinished::PrepareAccessorData(TTransactionContext& txc) {
+    std::vector<NOlap::TPortionAccessorConstructor*> portions;
+    portions.reserve(PortionsToInsert.GetPortions().size());
+    for (auto&& portion : PortionsToInsert.GetPortions()) {
+        portions.emplace_back(portion.GetPortionInfoConstructor().get());
+    }
+    NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
+    const auto prepared = dbWrapper.PrepareAccessorData(portions, *Self->ColumnShardConfig, Self->TablesManager.GetDictionaryIds());
+    if (prepared.IsFail()) {
+        ErrorMessage = prepared.GetErrorMessage();
+        return true;
+    }
+    return *prepared;
+}
+
 bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorContext& ctx) {
+    if (!PrepareAccessorData(txc)) {
+        return false;
+    }
     const auto operationId = static_cast<TOperationWriteId>(PortionsToInsert.GetWriteResults().front().GetWriteMeta().GetWriteId());
     if (Self->GetOperationsManager().GetOperationVerified(operationId)->GetBehaviour() == EOperationBehaviour::NoTxWrite) {
         Write = std::make_unique<TNoTxWrite>(Self, std::move(PortionsToInsert), StartTime);
@@ -41,7 +60,11 @@ bool TTxBlobsWritingFinished::DoExecute(TTransactionContext& txc, const TActorCo
         Write = std::make_unique<TWriteWithLock>(Self, std::move(PortionsToInsert), StartTime);
     }
 
-    Write->Execute(txc, ctx);
+    if (ErrorMessage) {
+        Write->Fail(txc, ctx, ErrorMessage);
+    } else {
+        Write->Execute(txc, ctx);
+    }
     if (BlobWriteCompletion) {
         NOlap::TBlobManagerDb db(txc.DB);
         BlobWriteCompletion->OnExecuteTxAfterWrite(*Self, db, !Write->HasFailed());
@@ -118,6 +141,15 @@ void TWriteBase::Execute(NTabletFlatExecutor::TTransactionContext& txc, const TA
     NOlap::TDbWrapper db(txc.DB, nullptr);
     Self->MutableIndexAs<NOlap::TColumnEngineForLogs>().GetDataStats()->PersistEssentials(db);
     TransactionTime = TInstant::Now() - startTransactionTime;
+}
+
+void TWriteBase::Fail(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, const TString& errorMessage) {
+    txc.DB.NoMoreReadsForTx();
+    for (auto& write : PortionsToInsert.MutableWriteResults()) {
+        write.SetErrorMessage(errorMessage, true);
+    }
+    FailedWrite = std::make_unique<TTxBlobsWritingFailed>(Self, std::move(PortionsToInsert));
+    FailedWrite->DoExecute(txc, ctx);
 }
 
 TWriteOperation::TPtr TWriteBase::GetFirstWriteOperation() const {
@@ -211,6 +243,9 @@ void TWriteWithLock::DoExecute(NTabletFlatExecutor::TTransactionContext& txc, co
 
 void TWriteWithLock::Complete(const TActorContext& ctx) {
     ReleaseWriteBytesAndCount();
+    if (FailedWrite) {
+        return FailedWrite->DoComplete(ctx);
+    }
     InstallUncommittedPortions(*GetFirstWriteOperation());
     FinishWrites();
 

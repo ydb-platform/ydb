@@ -26,5 +26,6 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
+    common_reader/iterator/ut
     trivial_reader
 )

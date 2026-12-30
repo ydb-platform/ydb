@@ -1,5 +1,6 @@
 RECURSE_FOR_TESTS(
     changes/compaction/dictionary
+    global_dictionary/ut
     ut
     reader
     storage
@@ -12,6 +13,7 @@ SRCS(
     column_engine_logs.cpp
     column_engine.cpp
     db_wrapper.cpp
+    global_dictionary.cpp
     index_portions_by_last_key.cpp
     filter.cpp
     defs.cpp

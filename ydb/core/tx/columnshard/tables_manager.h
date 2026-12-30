@@ -5,6 +5,7 @@
 #include "blobs_action/abstract/storages_manager.h"
 #include "data_accessor/manager.h"
 #include "engines/column_engine.h"
+#include "engines/global_dictionary.h"
 #include "engines/metadata_accessor.h"
 
 #include <ydb/core/base/row_version.h>
@@ -388,6 +389,8 @@ private:
     THashMap<TSchemeShardLocalPathId, TInternalPathId> CopyingLocalToInternal;   // Paths that are being copied
     THashSet<ui32> SchemaPresetsIds;
     THashMap<ui32, NKikimrSchemeOp::TColumnTableSchema> ActualSchemaForPreset;
+    NOlap::NGlobalDictionary::TDictionaryIds DictionaryIds;
+    ui64 LastDictionaryId = 0;
     std::map<NOlap::TSnapshot, THashSet<TInternalPathId>> PathsToDrop;
     TSet<NOlap::TSnapshot> ReadOnlyTablesSnapshots;
     TTtlVersions Ttl;
@@ -404,6 +407,9 @@ private:
 
     void RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version);
     void RebuildReadOnlyTablesSnapshots();
+    ui64 AllocateDictionaryId(NIceDb::TNiceDb& db);
+    void PrepareDictionaryIds(ui32 presetId, NKikimrSchemeOp::TColumnTableSchema& schema, NIceDb::TNiceDb& db);
+    void LoadDictionaryIds(const NOlap::IColumnEngine::TSchemaVersionView& schema, ui64 previousVersion);
 
     friend class TTxInit;
 
@@ -620,6 +626,7 @@ public:
     void Init(NIceDb::TNiceDb& db, const TSchemeShardLocalPathId tabletSchemeShardLocalPathId, const TTabletStorageInfo* info);
     // adds the time of each step to durations, so that a caller can sum them over attempts
     bool InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info, TTablesLoadDurations* durations = nullptr);
+    const NOlap::NGlobalDictionary::TDictionaryIds& GetDictionaryIds() const;
 
     const TTableInfo& GetTable(const TInternalPathId pathId, const bool withDeleted = false) const;
 

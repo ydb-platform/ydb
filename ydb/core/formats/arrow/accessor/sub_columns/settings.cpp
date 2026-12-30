@@ -38,4 +38,13 @@ TSettings::TColumnsDistributor::EColumnType TSettings::TColumnsDistributor::Take
     return EColumnType::Other;
 }
 
+ui32 TSettings::GetFormatVersionResolved() const {
+    return FormatVersion.value_or(1);
+}
+
+bool TSettings::IsFormatVersionSupported() const {
+    const ui32 version = GetFormatVersionResolved();
+    return version == 1 || version == 2;
+}
+
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

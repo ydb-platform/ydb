@@ -19,7 +19,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
             THashMap<TAddress, TObject> objects;
             for (auto&& i : accessors) {
                 const TAddress address(OwnerActorId, i->GetPortionInfo().GetAddress());
-                YDB_LOG_VERIFY(RequestedAddresses.erase(address));
+                YDB_LOG_ENSURE(RequestedAddresses.erase(address));
                 objects.emplace(address, std::move(i));
             }
             Callback->OnReceiveData(OwnerActorId, std::move(objects), std::move(RequestedAddresses), {});
@@ -65,7 +65,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         public:
             void Add(const EConsumer consumer, const TAddress& addr) {
                 Data[addr.GetPathId()].UpsertConsumer(consumer).AddPortion(addr.GetPortionId());
-                YDB_LOG_VERIFY(Requested.emplace(addr).second);
+                YDB_LOG_ENSURE(Requested.emplace(addr).second);
             }
 
             THashMap<TInternalPathId, NDataAccessorControl::TPortionsByConsumer> ExtractRequest() {
@@ -151,8 +151,24 @@ TPortionsMetadataCachePolicy::EConsumer TPortionsMetadataCachePolicy::DefaultCon
 }
 
 size_t TPortionsMetadataCachePolicy::TSizeCalcer::operator()(const TObject& data) {
-    YDB_LOG_VERIFY(data);
-    return sizeof(TAddress) + data->GetMetadataSize();
+    YDB_LOG_ENSURE(data);
+    size_t size = sizeof(TAddress) + data->GetMetadataSize();
+    for (const auto& record : data->GetRecordsVerified()) {
+        const auto metadata =
+            std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
+        if (!metadata) {
+            continue;
+        }
+        YDB_LOG_ENSURE(metadata->GetPathNames());
+        size += sizeof(*metadata) + metadata->GetProto().ByteSizeLong();
+        for (const auto* paths : { &metadata->GetPathNames()->KeyPaths, &metadata->GetPathNames()->OtherPaths }) {
+            size += paths->capacity() * sizeof(TString);
+            for (const auto& path : *paths) {
+                size += path.capacity();
+            }
+        }
+    }
+    return size;
 }
 
 TString TPortionsMetadataCachePolicy::GetCacheName() {

@@ -631,7 +631,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
     void CheckValueByPath(const std::shared_ptr<IChunkedArray>& accessor, TStringBuf path, std::optional<TStringBuf> expected) {
         static const auto stats = BuildStats({ { R"("a")", NSubColumns::EValueType::BinaryJson } });
         auto pathInfo = ResolvePathVerified(stats, path);
-        NSubColumns::TJsonPathAccessor jsonPathAccessor(accessor, std::move(pathInfo.RemainingPath), pathInfo.ValueType);
+        NSubColumns::TJsonPathAccessor jsonPathAccessor(accessor, std::move(pathInfo.RemainingPath), pathInfo.ValueType.value());
 
         int callsCount = 0;
         jsonPathAccessor.VisitValues([&](const std::optional<TStringBuf>& value) {

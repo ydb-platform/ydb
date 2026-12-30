@@ -134,9 +134,11 @@ public:
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetPathAccessor(
         const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const;
 
+    std::shared_ptr<TSubColumnsPartialArray> WithHeader(const TSubColumnsHeader& header) const;
+
     bool NeedFetch(const std::string_view colName) const {
         auto pathResult = NSubColumns::ResolveBestPath(Header.GetColumnStats(), Header.GetOtherStats(), NSubColumns::ToJsonPath(colName));
-        YDB_LOG_VERIFY_OR_THROW(pathResult.IsSuccess(),
+        YDB_LOG_ENSURE(pathResult.IsSuccess(),
             {"column", colName},
             {"error", pathResult.GetErrorMessage()});
         const auto path = pathResult.DetachResult();

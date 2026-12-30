@@ -49,7 +49,7 @@ TColumnPortionResult TMergedBuilder::Finish(const TColumnMergeContext& cmContext
     }
     std::vector<TColumnPortionResult> portions;
     IColumnMerger::TPortionColumnChunkWriter<NArrow::NAccessor::TSubColumnsArray, NArrow::NAccessor::NSubColumns::TConstructor> pColumn(
-        NArrow::NAccessor::NSubColumns::TConstructor(), cmContext.GetColumnId());
+        NArrow::NAccessor::NSubColumns::TConstructor(Settings), cmContext.GetColumnId());
     YDB_LOG_VERIFY(Result.size());
     for (auto&& p : Result) {
         pColumn.AddChunk(p, cmContext);

@@ -2696,7 +2696,7 @@ Y_UNIT_TEST(TablePartitionPolicyIndexTable) {
     );
 }
 
-void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNativeColumns) {
+void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNativeColumns, std::optional<ui32> formatVersion = std::nullopt) {
     TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true, .AlterObjectEnabled = true, .EnableSparsedColumns = true, .EnableCsDefaultValues = true, .EnableOlapCompression = true, .EnableCsDictionaryEncoding = true});
 
     env.GetServer().GetRuntime()->SetLogPriority(NKikimrServices::KQP_EXECUTER, NActors::NLog::PRI_DEBUG);
@@ -2708,6 +2708,12 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
 
     const TString fractionStr = ToString(dictionaryUniqueFraction);
     const TString nativeColumnsStr = enableNativeColumns ? "true" : "false";
+    TString queryFormatVersion;
+    TString expectedFormatVersion;
+    if (formatVersion) {
+        queryFormatVersion = TStringBuilder() << ", `FORMAT_VERSION`=`" << *formatVersion << "`";
+        expectedFormatVersion = TStringBuilder() << ", `FORMAT_VERSION` = `" << *formatVersion << "`";
+    }
 
     const TString query = Sprintf(R"(
             CREATE TABLE `/Root/test_show_create` (
@@ -2720,14 +2726,14 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
             )
             PARTITION BY HASH(Col1)
             WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2);
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `FORCE_SIMD_PARSING`=`true`, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0.5`, `DICTIONARY_UNIQUE_FRACTION`=`%s`, `ENABLE_NATIVE_COLUMNS`=`%s`, `DENSE_ENCODING_VERSION`=`1`);
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `FORCE_SIMD_PARSING`=`true`, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0.5`, `DICTIONARY_UNIQUE_FRACTION`=`%s`, `ENABLE_NATIVE_COLUMNS`=`%s`, `DENSE_ENCODING_VERSION`=`1`%s);
             ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col3, `DEFAULT_VALUE`=`5`);
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col2 SET COMPRESSION (algorithm=zstd, level=4);
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col3 SET ENCODING (DICT);
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col4 SET ENCODING ();
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col4 SET COMPRESSION ();
             ALTER TABLE `/Root/test_show_create` ALTER COLUMN Col5 SET ENCODING (OFF);
-        )", fractionStr.c_str(), nativeColumnsStr.c_str());
+        )", fractionStr.c_str(), nativeColumnsStr.c_str(), queryFormatVersion.c_str());
 
     const TString expected = Sprintf(R"(
             CREATE TABLE `test_show_create` (
@@ -2744,8 +2750,8 @@ void CheckAlterColumnShowCreate(double dictionaryUniqueFraction, bool enableNati
                 AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 2
             );
 
-            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME` = `SUB_COLUMNS`, `SPARSED_DETECTOR_KFF` = `20`, `COLUMNS_LIMIT` = `1024`, `MEM_LIMIT_CHUNK` = `52428800`, `OTHERS_ALLOWED_FRACTION` = `0.5`, `DICTIONARY_UNIQUE_FRACTION` = `%s`, `ENABLE_NATIVE_COLUMNS` = `%s`, `DENSE_ENCODING_VERSION` = `1`, `DATA_EXTRACTOR_CLASS_NAME` = `JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY` = `false`, `FORCE_SIMD_PARSING` = `true`);
-        )", fractionStr.c_str(), nativeColumnsStr.c_str());
+            ALTER OBJECT `/Root/test_show_create` (TYPE TABLE) SET (ACTION = ALTER_COLUMN, NAME = Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME` = `SUB_COLUMNS`, `SPARSED_DETECTOR_KFF` = `20`, `COLUMNS_LIMIT` = `1024`, `MEM_LIMIT_CHUNK` = `52428800`, `OTHERS_ALLOWED_FRACTION` = `0.5`, `DICTIONARY_UNIQUE_FRACTION` = `%s`, `ENABLE_NATIVE_COLUMNS` = `%s`, `DENSE_ENCODING_VERSION` = `1`%s, `DATA_EXTRACTOR_CLASS_NAME` = `JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY` = `false`, `FORCE_SIMD_PARSING` = `true`);
+        )", fractionStr.c_str(), nativeColumnsStr.c_str(), expectedFormatVersion.c_str());
 
     checker.CheckShowCreateTable(query.c_str(), "test_show_create", expected);
 }
@@ -2756,6 +2762,14 @@ Y_UNIT_TEST(TableColumnAlterColumn) {
 
 Y_UNIT_TEST(TableColumnAlterColumnExplicitlyUnsetValues) {
     CheckAlterColumnShowCreate(0, false);
+}
+
+Y_UNIT_TEST(TableColumnAlterColumnFormatVersionOne) {
+    CheckAlterColumnShowCreate(0.5, true, 1);
+}
+
+Y_UNIT_TEST(TableColumnAlterColumnFormatVersionTwo) {
+    CheckAlterColumnShowCreate(0.5, true, 2);
 }
 
 Y_UNIT_TEST(TableColumnUpsertOptions) {

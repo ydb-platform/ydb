@@ -20,6 +20,9 @@ namespace NKikimr {
 namespace NTxMediator {
 
 class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
+    struct TEvFlushUnfreezes final
+        : TEventLocal<TEvFlushUnfreezes, EventSpaceBegin(TEvents::ES_PRIVATE) + 12> {};
+
     struct TStepEntry;
     struct TGranularWatcher;
     struct TGranularServer;
@@ -63,6 +66,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
     struct TStepEntry {
         const TStepId Step;
         TIntrusiveList<TTabletEntry::TStep> TabletSteps;
+        bool Batched = false;
 
         explicit TStepEntry(TStepId step)
             : Step(step)
@@ -161,6 +165,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         }
 
         if (updateTimecast) {
+            FlushUnfreezes(ctx);
             TEvMediatorTimecast::TEvUpdate evx;
             evx.Record.SetMediator(Mediator);
             evx.Record.SetBucket(HashBucket);
@@ -194,6 +199,18 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             {"msg", msg->ToString()},
             {"marker", "M4"});
 
+        EnqueueTabletStep(step, tabletId, msg->Transactions, ctx);
+    }
+
+    void Handle(TEvTxMediator::TEvCommitTabletStepBatch::TPtr& ev, const TActorContext& ctx) {
+        auto* msg = ev->Get();
+        for (auto& entry : msg->Tablets) {
+            EnqueueTabletStep(msg->Step, entry.TabletId, entry.Transactions, ctx);
+            ActiveStep->Batched = true;
+        }
+    }
+
+    void EnqueueTabletStep(TStepId step, TTabletId tabletId, TVector<TTx>& transactions, const TActorContext& ctx) {
         TTabletEntry* tabletEntry = EnsureTablet(tabletId);
         if (!ActiveStep) {
             Y_ABORT_UNLESS(AcceptedStep < step);
@@ -209,7 +226,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         Y_ABORT_UNLESS(res.second);
 
         TTabletEntry::TStep* tabletStep = &res.first->second;
-        tabletStep->Transactions.swap(msg->Transactions);
+        tabletStep->Transactions.swap(transactions);
         ActiveStep->TabletSteps.PushBack(tabletStep);
         ActiveTablets.PushBack(tabletEntry);
 
@@ -349,6 +366,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             Steps.emplace_back(step);
         }
 
+        FlushUnfreezes(ctx);
         AcceptedStep = step;
         SendGranularLatestStepUpdate(ctx);
         Y_ABORT_UNLESS(ActiveTablets.Empty());
@@ -388,12 +406,13 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         // between coordinator and mediator also flaps. In the future we might
         // want to avoid acking transactions by tablets directly, so it doesn't
         // introduce unnecessary interconnect chatter to single nodes.
+        const bool batchUnfreeze = sx->StepRef->Batched;
         AckTransactions(tabletId, step, sx->Transactions, ctx);
         // Note: will also auto-remove itself from sx->StepRef->TabletSteps
         tabletEntry->Queue.erase(it);
 
         // Tablet's frozen step may have changed, update watchers
-        SendGranularTabletUpdate(tabletEntry, ctx);
+        SendGranularTabletUpdate(tabletEntry, ctx, batchUnfreeze);
 
         CheckStepHead(ctx);
     }
@@ -560,7 +579,39 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         }
     }
 
-    void SendGranularTabletUpdate(TTabletEntry* tabletEntry, const TActorContext& ctx) {
+    void FlushUnfreezes(const TActorContext& ctx) {
+        if (PendingUnfreezes.empty()) {
+            return;
+        }
+        for (auto* watcher : PendingUnfreezes) {
+            SendGranularUpdate(watcher, std::move(watcher->NextUpdate), ctx);
+        }
+        PendingUnfreezes.clear();
+    }
+
+    void Handle(TEvFlushUnfreezes::TPtr&, const TActorContext& ctx) {
+        FlushScheduled = false;
+        FlushUnfreezes(ctx);
+    }
+
+    void QueueUnfreeze(TGranularWatcher* watcher, ui64 tabletId, const TActorContext& ctx) {
+        if (!watcher->NextUpdate) {
+            watcher->NextUpdate = std::make_unique<TEvMediatorTimecast::TEvGranularUpdate>(
+                Mediator, HashBucket, watcher->SubscriptionId);
+            watcher->NextUpdate->Record.SetLatestStep(AcceptedStep);
+            PendingUnfreezes.insert(watcher);
+        }
+        watcher->NextUpdate->Record.AddUnfrozenTablets(tabletId);
+        if (watcher->NextUpdate->Record.UnfrozenTabletsSize() == TEvTxMediator::TEvCommitTabletStepBatch::MaxTablets) {
+            SendGranularUpdate(watcher, std::move(watcher->NextUpdate), ctx);
+            PendingUnfreezes.erase(watcher);
+        } else if (!FlushScheduled) {
+            FlushScheduled = true;
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvFlushUnfreezes>());
+        }
+    }
+
+    void SendGranularTabletUpdate(TTabletEntry* tabletEntry, const TActorContext& ctx, bool batchUnfreeze = false) {
         if (tabletEntry->Watchers.empty()) {
             return;
         }
@@ -579,6 +630,14 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             // none of the tablets have ever been frozen, and we never reported
             // this tablet as frozen before.
             if (it->second != frozenStep) {
+                // A tablet cannot unfreeze twice without a new freeze. Flush
+                // before changing step, subscription, or sending a new freeze.
+                if (batchUnfreeze && frozenStep == Max<ui64>()) {
+                    QueueUnfreeze(watcher, tabletEntry->TabletId, ctx);
+                    it->second = frozenStep;
+                    continue;
+                }
+                FlushUnfreezes(ctx);
                 auto response = std::make_unique<TEvMediatorTimecast::TEvGranularUpdate>(Mediator, HashBucket, watcher->SubscriptionId);
                 response->Record.SetLatestStep(AcceptedStep);
                 if (frozenStep != Max<ui64>()) {
@@ -609,6 +668,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             return;
         }
 
+        FlushUnfreezes(ctx);
         TGranularServer* server = EnsureGranularServer(ev->Recipient);
         if (watcher->Server != server) {
             // Unlink from the old server
@@ -663,6 +723,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             return;
         }
 
+        FlushUnfreezes(ctx);
         watcher->SubscriptionId = subscriptionId;
 
         auto response = std::make_unique<TEvMediatorTimecast::TEvGranularUpdate>(Mediator, HashBucket, subscriptionId);
@@ -707,6 +768,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
                 }
             }
             TActorId watcherId = watcher->ActorId;
+            PendingUnfreezes.erase(watcher);
             GranularWatchers.erase(watcherId);
         }
 
@@ -752,6 +814,8 @@ public:
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvTxProcessing::TEvPlanStepAccepted, Handle);
             HFunc(TEvTxMediator::TEvCommitTabletStep, Handle);
+            HFunc(TEvTxMediator::TEvCommitTabletStepBatch, Handle);
+            HFunc(TEvFlushUnfreezes, Handle);
             HFunc(TEvTxMediator::TEvStepPlanComplete, Handle);
             HFunc(TEvTxMediator::TEvOoOTabletStep, Handle);
             HFunc(TEvTxMediator::TEvWatchBucket, Handle);
@@ -784,6 +848,8 @@ private:
     THashSet<TActorId> TimecastWatches;
     ::NMonitoring::TDynamicCounters::TCounterPtr TimecastLagCounter;
 
+    bool FlushScheduled = false;
+    THashSet<TGranularWatcher*> PendingUnfreezes;
     THashMap<TActorId, TGranularWatcher> GranularWatchers;
     THashMap<TActorId, TGranularServer> GranularServers;
 };

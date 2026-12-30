@@ -595,4 +595,7 @@ message TFeatureFlags {
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+
+    // Coalesce per-tablet dispatch within one mediator step and timecast bucket.
+    optional bool EnableMediatorStepBatching = 450 [default = false];
 }

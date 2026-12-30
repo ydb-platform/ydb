@@ -759,6 +759,123 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
         UNIT_ASSERT_VALUES_EQUAL(WatcherState->Frozen.size(), 0u);
     }
 
+    Y_UNIT_TEST_F(BatchLargeStepBeforePlanComplete, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableMediatorStepBatching(true);
+        const auto queue = runtime.AllocateEdgeActor();
+        Sync(queue, 1);
+
+        using TBatch = TEvTxMediator::TEvCommitTabletStepBatch;
+        TBlockEvents<TBatch> batches(runtime);
+        TBlockEvents<TEvTxMediator::TEvStepPlanComplete> complete(runtime);
+        // Inspect the internal envelopes before the bucket attempts to connect.
+        std::vector<ui64> tablets;
+        for (size_t i = 0; i < TBatch::MaxTablets + 3; ++i) {
+            tablets.push_back(TTestTxConfig::TxTablet1 + i);
+        }
+        SendStep(queue, 1, 1000, {{1, tablets}});
+        runtime.WaitFor("plan complete after both batches", [&] { return !complete.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(batches.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(batches.front()->Get()->Tablets.size(), TBatch::MaxTablets);
+        UNIT_ASSERT_VALUES_EQUAL(batches.back()->Get()->Tablets.size(), 3u);
+        size_t pos = 0;
+        for (const auto& ev : batches) {
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Step, 1000u);
+            for (const auto& entry : ev->Get()->Tablets) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.TabletId, tablets.at(pos++));
+                UNIT_ASSERT_VALUES_EQUAL(entry.Transactions.size(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(entry.Transactions.front().TxId, 1u);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(pos, tablets.size());
+    }
+
+    Y_UNIT_TEST_F(BatchedStepPreservesOrderAndFreezesTablets, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableMediatorStepBatching(true);
+        const auto queue = runtime.AllocateEdgeActor();
+        Sync(queue, 1);
+        const ui64 first = AddTargetTablet();
+        const ui64 second = AddTargetTablet();
+        AddWatchTablet(first);
+        AddWatchTablet(second);
+        WaitNoPending();
+
+        THashMap<ui64, std::vector<ui64>> txs;
+        for (ui64 txId = 1; txId <= 20; ++txId) {
+            txs[txId] = {first, second};
+        }
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime);
+        SendStep(queue, 1, 1000, std::move(txs));
+        runtime.WaitFor("both tablets frozen", [&] {
+            return plans.size() == 2 && WatcherState->Frozen.size() == 2;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->LatestStep, 1000u);
+        UNIT_ASSERT(WatcherState->SafeStep < 1000);
+        THashSet<ui64> recipients;
+        for (const auto& ev : plans) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStep(), 1000u);
+            UNIT_ASSERT(recipients.insert(record.GetTabletID()).second);
+            UNIT_ASSERT_VALUES_EQUAL(record.TransactionsSize(), 20);
+            for (int i = 0; i < 20; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetTransactions(i).GetTxId(), ui64(i + 1));
+            }
+        }
+        WatcherState->Updates.clear();
+        TBlockEvents<TEvTxProcessing::TEvPlanStepAccepted> accepted(runtime);
+        plans.Stop().Unblock();
+        runtime.WaitFor("two acknowledgements", [&] { return accepted.size() == 2; });
+        // Place both acknowledgements ahead of the bucket's self-flush.
+        accepted.Stop().Unblock();
+        runtime.WaitFor("both tablets accepted", [&] {
+            return WatcherState->SafeStep == 1000 && WatcherState->Frozen.empty();
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->Updates, MakeUpdates(
+            TGranularUpdate(1000, {}, {first, second}), TWatchUpdate(1000)));
+
+        // Observe the dispatch without letting StepPlanComplete overtake it.
+        size_t singles = 0;
+        auto observe = runtime.AddObserver<TEvTxMediator::TEvCommitTabletStep>([&](const auto& ev) {
+            if (ev->Get()->Step == 1010 && ev->Get()->TabletId == first) {
+                ++singles;
+            }
+        });
+        SendStep(queue, 1, 1010, {{21, {first}}});
+        runtime.WaitFor("next step", [&] { return WatcherState->SafeStep == 1010; });
+        UNIT_ASSERT_VALUES_EQUAL(singles, 1u);
+    }
+
+    Y_UNIT_TEST_F(BatchUnfreezeDoesNotWaitForSlowPeer, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableMediatorStepBatching(true);
+        const auto queue = runtime.AllocateEdgeActor();
+        Sync(queue, 1);
+        const auto first = AddTargetTablet();
+        const auto second = AddTargetTablet();
+        AddWatchTablet(first);
+        AddWatchTablet(second);
+        WaitNoPending();
+
+        TBlockEvents<TEvTxProcessing::TEvPlanStepAccepted> accepted(runtime);
+        THashMap<ui64, std::vector<ui64>> txs;
+        for (ui64 txId = 1; txId <= 16; ++txId) {
+            txs[txId] = {first, second};
+        }
+        SendStep(queue, 1, 1000, std::move(txs));
+        runtime.WaitFor("blocked peers", [&] {
+            return accepted.size() == 2 && WatcherState->Frozen.size() == 2;
+        });
+        const ui64 ready = accepted.front()->Get()->Record.GetTabletId();
+        accepted.Unblock(1);
+        runtime.WaitFor("partial batch flushed", [&] { return !WatcherState->Frozen.contains(ready); });
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->Frozen.size(), 1u);
+        UNIT_ASSERT(WatcherState->SafeStep < 1000);
+        accepted.Stop().Unblock();
+        runtime.WaitFor("step committed", [&] { return WatcherState->SafeStep == 1000; });
+    }
+
     Y_UNIT_TEST_F(TabletAckBeforePlanComplete, TMediatorTestWithWatcher) {
         auto& runtime = GetRuntime();
 

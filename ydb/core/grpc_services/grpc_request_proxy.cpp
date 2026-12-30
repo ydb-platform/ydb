@@ -1,3 +1,4 @@
+#include "grpc_request_logger.h"
 #include "grpc_request_proxy.h"
 #include "grpc_request_check_actor.h"
 #include "local_rate_limiter.h"
@@ -73,6 +74,8 @@ public:
     }
 
 private:
+    TGrpcRequestLogger RequestLogger;
+
     void HandleConfig(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void HandleProxyService(TEvTxUserProxy::TEvGetProxyServicesResponse::TPtr& ev);
@@ -150,7 +153,7 @@ private:
         requestBaseCtx->InitializePathNormalization(PathNormalizer);
         requestBaseCtx->CountRequestPaths();
 
-        LogRequest(event);
+        RequestLogger.Log(event, ctx);
 
         if (!SchemeCache) {
             const TString error = "Grpc proxy is not ready to accept request, no proxy service";
@@ -637,33 +640,6 @@ void TGRpcRequestProxyImpl::SubscribeToDatabase(const TString& database) {
 void TGRpcRequestProxyImpl::DoStartUpdate(const TString& database) {
     // we will receive update (or delete) upon sucessfull subscription
     SubscribeToDatabase(database);
-}
-
-template<typename TEvent>
-void LogRequest(const TEvent& event) {
-    auto getDebugString = [&event]()->TString {
-        TStringStream ss;
-        ss << "Got grpc request# " << event->Get()->GetRequestName();
-        ss << ", traceId# " << event->Get()->GetTraceId().GetOrElse("undef");
-        ss << ", sdkBuildInfo# " << event->Get()->GetSdkBuildInfo().GetOrElse("undef");
-        ss << ", state# " << event->Get()->GetAuthState().State;
-        ss << ", database# " << event->Get()->GetDatabaseName().GetOrElse("undef");
-        ss << ", peer# " << event->Get()->GetPeerName();
-        ss << ", grpcInfo# " << event->Get()->GetGrpcUserAgent().GetOrElse("undef");
-        if (event->Get()->GetDeadline() == TInstant::Max()) {
-            ss << ", timeout# undef";
-        } else {
-            ss << ", timeout# " << event->Get()->GetDeadline() - TInstant::Now();
-        }
-        return ss.Str();
-    };
-
-    if constexpr (std::is_same_v<TEvListEndpointsRequest::TPtr, TEvent>) {
-        YDB_LOG_INFO_CTX(*TlsActivationContext, getDebugString());
-    }
-    else {
-        YDB_LOG_DEBUG_CTX(*TlsActivationContext, getDebugString());
-    }
 }
 
 void TGRpcRequestProxyImpl::StateFunc(TAutoPtr<IEventHandle>& ev) {

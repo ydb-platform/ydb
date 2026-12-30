@@ -8,6 +8,7 @@ SRCS(
     db_metadata_cache.h
     grpc_mon.cpp
     grpc_publisher_service_actor.cpp
+    grpc_request_logger.h
     grpc_request_proxy.cpp
     grpc_request_proxy_simple.cpp
     # Own TU: this file reaches into ydb/core/client/server, which already
@@ -186,6 +187,7 @@ JOIN_SRCS(
 
 PEERDIR(
     contrib/libs/xxhash
+    library/cpp/cache
     library/cpp/cgiparam
     library/cpp/digest/old_crc
     ydb/core/actorlib_impl

@@ -15634,6 +15634,26 @@ selector_config: []
         UNIT_ASSERT_C(result.GetStatus() == result.RACE, result.DebugString());
     }
 
+    Y_UNIT_TEST(SelfHealStateReplacementAfterForwarderDisconnect) {
+        TSelfHealReassignFixture fixture;
+        fixture.StartSelfHeal(true, 2);
+        fixture.ReleaseDisableCommit();
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] {
+            const auto& config = fixture.Metadata(1).GetCommittedStorageConfig();
+            return config.GetGeneration() == 2 && config.GetStateStorageConfig().GetRing().GetRing(2).GetIsDisabled();
+        }));
+        const auto disabledAt = fixture.Runtime.GetClock();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Reassigns.size(), 1u);
+        fixture.Disconnect(2, 1);
+        UNIT_ASSERT(SimUntil(fixture.Runtime, [&] { return !fixture.SelfHealReplies.empty(); }));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplyCookie, 123);
+        const auto& result = fixture.SelfHealReplies.front();
+        UNIT_ASSERT_C(result.GetStatus() == result.RACE, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "Hop node disconnected");
+        fixture.CheckReplacement(3, disabledAt);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.SelfHealReplies.size(), 1u);
+    }
+
     Y_UNIT_TEST(SelfHealStateCompletionThroughForwarder) {
         TSelfHealReassignFixture fixture;
         fixture.StartSelfHeal(true, 2);

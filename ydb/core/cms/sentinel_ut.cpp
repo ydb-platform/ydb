@@ -567,8 +567,10 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         CheckSelfHealStatePull(false);
     }
 
-    void CheckSelfHealStateRetry(bool initiallyEnabled, bool dropReply = false, ui32 stepSeconds = 60,
-            bool legacyAck = false) {
+    enum class ESelfHealReply { Error, Lost, LegacyAck, Disconnected };
+
+    void CheckSelfHealStateRetry(bool initiallyEnabled, ESelfHealReply response = ESelfHealReply::Error,
+            ui32 stepSeconds = 60) {
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         const auto relaxTime = TDuration::Seconds(30);
         NKikimrCms::TCmsConfig config;
@@ -637,9 +639,14 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
             return node.GetNodeId() == nodeId && node.GetState() == ui32(ENodeState::BAD);
         }));
         const ui64 firstCookie = cookie;
-        if (legacyAck) {
+        if (response == ESelfHealReply::Disconnected) {
+            auto* result = new NStorage::TEvNodeConfigInvokeOnRootResult;
+            result->Record.SetStatus(TResult::RACE);
+            result->Record.SetErrorReason("Hop node disconnected");
+            env.Send(new IEventHandle(env.GetSentinelActor(), warden, result, 0, cookie));
+        } else if (response == ESelfHealReply::LegacyAck) {
             reply(true, cookie, "", false);
-        } else if (!dropReply) {
+        } else if (response != ESelfHealReply::Lost) {
             reply(!initiallyEnabled, cookie);
         }
         if (!initiallyEnabled) {
@@ -651,7 +658,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
         env.AdvanceCurrentTime(TDuration::Seconds(2));
         sample();
-        if (dropReply || legacyAck) {
+        if (response != ESelfHealReply::Error) {
             UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 1);
             // 31 seconds have elapsed. At 600 seconds the root falls back to a 60-second step.
             const auto budget = TDuration::Seconds(stepSeconds == 599 ? 599 * 10 + 5 : 180 * 5 + 5);
@@ -670,7 +677,7 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         env.AdvanceCurrentTime(relaxTime + TDuration::Seconds(1));
         sample();
         UNIT_ASSERT_VALUES_EQUAL(pushes.size(), 3);
-        if (dropReply) {
+        if (response == ESelfHealReply::Lost) {
             reply(false, cookie, "Current configuration is recommended. Nothing to self-heal.");
         } else {
             reply(true, cookie);
@@ -690,16 +697,20 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
     }
 
     Y_UNIT_TEST(SelfHealStateRetryAfterLostReply) {
-        CheckSelfHealStateRetry(true, true);
+        CheckSelfHealStateRetry(true, ESelfHealReply::Lost);
     }
 
     Y_UNIT_TEST(SelfHealStateRetryAfterLegacyAcknowledgement) {
-        CheckSelfHealStateRetry(true, false, 60, true);
+        CheckSelfHealStateRetry(true, ESelfHealReply::LegacyAck);
+    }
+
+    Y_UNIT_TEST(SelfHealStateRetryAfterForwarderDisconnect) {
+        CheckSelfHealStateRetry(true, ESelfHealReply::Disconnected);
     }
 
     Y_UNIT_TEST(SelfHealStateStepTimeoutBoundary) {
-        CheckSelfHealStateRetry(true, true, 599);
-        CheckSelfHealStateRetry(true, true, 600);
+        CheckSelfHealStateRetry(true, ESelfHealReply::Lost, 599);
+        CheckSelfHealStateRetry(true, ESelfHealReply::Lost, 600);
     }
 
     Y_UNIT_TEST(SelfHealStatePullPreservesPendingPush) {

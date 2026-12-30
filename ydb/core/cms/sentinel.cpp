@@ -1408,9 +1408,11 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
         }
         const auto& result = ev->Get()->Record;
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        if (AwaitSelfHealCompletion && result.GetStatus() == TResult::OK && !result.GetSelfHealCompleted()) {
-            // Older roots may acknowledge only the start. Keep the deadline so a retry
-            // cannot interrupt the running operation and a lost final error is retried.
+        if (AwaitSelfHealCompletion && (result.GetStatus() == TResult::RACE ||
+                (result.GetStatus() == TResult::OK && !result.GetSelfHealCompleted()))) {
+            // A forwarder can report RACE on disconnect while the root is still working.
+            // Older roots can acknowledge just the start. In either case an early retry
+            // could cancel the replacement, so keep the original deadline.
             return;
         }
         SelfHealDeadline = {};

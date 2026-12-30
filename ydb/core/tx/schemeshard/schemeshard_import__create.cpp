@@ -478,6 +478,9 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     using ESubState = TImportInfo::TItem::ESubState;
 
     static constexpr ui32 IssuesSizeLimit = 2 * 1024;
+    static constexpr ui32 MaxIndexBuildRetries = 10;
+    static constexpr TDuration IndexBuildRetryMinDelay = TDuration::MilliSeconds(100);
+    static constexpr TDuration IndexBuildRetryMaxDelay = TDuration::Seconds(10);
 
     ui64 Id;
     TMaybe<ui32> ItemIdx;
@@ -490,6 +493,7 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
     TEvIndexBuilder::TEvCreateResponse::TPtr CreateIndexResult = nullptr;
     TTxId CompletedTxId = InvalidTxId;
     TVector<std::pair<ui64, ui32>> KesusRestorersToStart;
+    TVector<std::pair<ui64, TDuration>> DelayedTxIdAllocations;
 
     explicit TTxProgress(TSelf* self, ui64 id, const TMaybe<ui32>& itemIdx)
         : TXxport::TTxBase(self)
@@ -579,6 +583,10 @@ struct TSchemeShard::TImport::TTxProgress: public TSchemeShard::TXxport::TTxBase
 
     void DoComplete(const TActorContext& ctx) override {
         YDB_LOG_DEBUG("TImport::TTxProgress: DoComplete");
+        for (const auto& [id, delay] : DelayedTxIdAllocations) {
+            ctx.TActivationContext::Schedule(delay, new IEventHandle(Self->TxAllocatorClient, Self->SelfId(),
+                new TEvTxAllocatorClient::TEvAllocate(), 0, id));
+        }
         // The helper may mutate Kesus immediately. Start only after its destination and
         // immutable input have been committed to SchemeShard's database.
         for (const auto& [id, itemIdx] : KesusRestorersToStart) {
@@ -1420,6 +1428,27 @@ private:
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
         Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, importInfo.Id);
+    }
+
+    // The result is picked up by OnAllocateResult like an immediate allocation.
+    void RetryIndexBuild(TImportInfo& importInfo, ui32 itemIdx) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        auto& item = importInfo.Items.at(itemIdx);
+
+        item.SubState = ESubState::AllocateTxId;
+        const auto delay = Min(TDuration::MicroSeconds(IndexBuildRetryMinDelay.MicroSeconds() << Min(item.IndexBuildRetries, 16u)), IndexBuildRetryMaxDelay);
+        const auto jitter = TDuration::MicroSeconds(TAppData::RandomProvider->GenRand64() % (delay.MicroSeconds() / 2 + 1));
+        ++item.IndexBuildRetries;
+
+        YDB_LOG_INFO("TImport::TTxProgress: retry index build",
+            {"info", importInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"attempt", item.IndexBuildRetries},
+            {"delay", delay + jitter},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        DelayedTxIdAllocations.emplace_back(importInfo.Id, delay + jitter);
     }
 
     void SubscribeTx(TImportInfo& importInfo, ui32 itemIdx) {
@@ -2782,6 +2811,18 @@ private:
                 }
             }
 
+            if (txId == InvalidTxId
+                && record.GetStatus() == Ydb::StatusIds::OVERLOADED
+                && importInfo->State == EState::Waiting
+                && item.State == EState::BuildIndexes
+                && item.IndexBuildRetries < MaxIndexBuildRetries)
+            {
+                // The table is busy (e.g. under a concurrent alter) or the scheme quota is exhausted
+                RetryIndexBuild(*importInfo, itemIdx);
+                Self->PersistImportItemState(db, *importInfo, itemIdx);
+                return;
+            }
+
             if (txId == InvalidTxId) {
                 item.SubState = ESubState::AllocateTxId;
                 item.Issue = GetIssues(record);
@@ -2810,6 +2851,7 @@ private:
         }
 
         item.WaitTxId = txId;
+        item.IndexBuildRetries = 0;
         Self->PersistImportItemState(db, *importInfo, itemIdx);
 
         if (importInfo->State != EState::Waiting) {

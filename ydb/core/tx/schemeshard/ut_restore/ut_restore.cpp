@@ -7248,6 +7248,118 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_UNEQUAL(item.end_time().seconds(), 0);
     }
 
+    // A concurrent alter holds the table between the data restore and the index build.
+    void ImportIndexBuildOnBusyTable(bool keepBusy, bool reboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.UpdateCurrentTime(TInstant::Now());
+        ui64 txId = 100;
+
+        TBlockEvents<TEvIndexBuilder::TEvCreateRequest> indexBuilds(runtime);
+        ui32 overloaded = 0;
+        auto responses = runtime.AddObserver<TEvIndexBuilder::TEvCreateResponse>([&](auto& ev) {
+            if (ev->Get()->Record.GetStatus() == Ydb::StatusIds::OVERLOADED) {
+                ++overloaded;
+            }
+        });
+
+        const auto data = GenerateTestData(R"(
+                columns {
+                    name: "key"
+                    type { optional_type { item { type_id: UTF8 } } }
+                }
+                columns {
+                    name: "value"
+                    type { optional_type { item { type_id: UTF8 } } }
+                }
+                primary_key: "key"
+                indexes {
+                    name: "by_value"
+                    index_columns: "value"
+                    global_index {}
+                }
+            )",
+            {{"a", 1}}
+        );
+
+        TPortManager portManager;
+        const ui16 port = portManager.GetPort();
+
+        TS3Mock s3Mock(ConvertTestData(data), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3Mock.Start());
+
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"(
+            ImportFromS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_prefix: ""
+                destination_path: "/MyRoot/Table"
+              }
+            }
+        )", port));
+
+        runtime.WaitFor("index build start", [&]{ return indexBuilds.size() >= 1; });
+
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> alterDone(runtime);
+        const ui64 alterId = ++txId;
+        AsyncAlterTable(runtime, alterId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Utf8" }
+        )");
+        runtime.WaitFor("alter in flight", [&]{ return alterDone.size() >= 1; });
+
+        std::optional<TBlockEvents<TEvTxAllocatorClient::TEvAllocate>> retries;
+        if (reboot) {
+            retries.emplace(runtime, [&](const auto& ev) { return ev->Cookie == importId; });
+        }
+
+        indexBuilds.Stop().Unblock();
+        runtime.WaitFor("busy table rejection", [&]{ return overloaded >= 1; });
+
+        if (!keepBusy) {
+            alterDone.Stop().Unblock();
+            env.TestWaitNotification(runtime, alterId);
+        }
+
+        if (reboot) {
+            runtime.WaitFor("delayed retry", [&]{ return retries->size() >= 1; });
+            retries->Stop();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
+
+        env.TestWaitNotification(runtime, importId);
+
+        if (keepBusy) {
+            UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "under operation");
+            UNIT_ASSERT_GT(overloaded, 1);
+            return;
+        }
+
+        const auto desc = TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        const auto& entry = desc.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Import::ImportProgress::PROGRESS_DONE);
+        UNIT_ASSERT_VALUES_EQUAL_C(entry.IssuesSize(), 0, entry.ShortDebugString());
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/by_value"), {
+            NLs::PathExist,
+            NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+        });
+    }
+
+    Y_UNIT_TEST(ImportRetriesIndexBuildOnBusyTable) {
+        ImportIndexBuildOnBusyTable(false, false);
+    }
+
+    Y_UNIT_TEST(ImportRetriesIndexBuildOnBusyTableAfterReboot) {
+        ImportIndexBuildOnBusyTable(false, true);
+    }
+
+    Y_UNIT_TEST(ImportStopsRetryingIndexBuildOnBusyTable) {
+        ImportIndexBuildOnBusyTable(true, false);
+    }
+
     Y_UNIT_TEST_FLAG(UidAsIdempotencyKey, EnableDataShardDirectPartImport) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions());

@@ -14,6 +14,9 @@ class TSchedulableWorkFactory : public NYql::NDq::IDqSchedulableWorkFactory {
 public:
     TSchedulableWorkFactory(NHdrf::NDynamic::TQueryPtr query, bool isSchedulable);
 
+    // Runtime queries survive pool removal. Check the current scheduler configuration.
+    bool IsPoolConfigured() const;
+
     std::unique_ptr<NYql::NDq::IDqSchedulableWork> CreateSchedulableWork() override;
     NYql::NDq::TWorkScope GetWorkScope() const override;
 

@@ -1021,20 +1021,16 @@ public:
         }
     }
 
+    bool NeedsTimedRefresh(TInstant now) const override {
+        return Buffer.IsReady() && now - Buffer.CreationStartTime > Config.LatencyLimit;
+    }
+
     void Refresh(bool force) override {
         TBase::Refresh(force);
-
-        if (!Buffer.IsReady()) {
-            return;
-        }
-
-        const auto creationDuration = TInstant::Now() - Buffer.CreationStartTime;
-        if (force || creationDuration > Config.LatencyLimit) {
+        // TODO: Account for parsing and filtering CPU when Refresh(true) bypasses the session quota.
+        // Forced flushes must finish before client or schema changes and read session restarts.
+        if (force ? Buffer.IsReady() : NeedsTimedRefresh(TInstant::Now())) {
             ParseBuffer();
-        } else {
-            YDB_LOG_TRACE("Refresh, skip parsing",
-                {"logPrefix", LogPrefix},
-                {"bufferCreationDuration", creationDuration});
         }
     }
 

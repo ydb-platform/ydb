@@ -434,6 +434,21 @@ Y_UNIT_TEST_SUITE(TestJsonParser) {
         UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
     }
 
+    Y_UNIT_TEST_F(TimedRefreshRequiresExpiredBufferedData, TJsonParserFixture) {
+        Config.LatencyLimit = TDuration::Hours(1);
+        CheckSuccess(MakeParser({ "a" }, "[DataType; Bool]"));
+        const auto later = TInstant::Now() + TDuration::Hours(2);
+        UNIT_ASSERT(!Parser->NeedsTimedRefresh(later));
+        Parser->ParseRecords({ GetRecord(FIRST_OFFSET, R"({"a":true})") });
+        UNIT_ASSERT(!Parser->NeedsTimedRefresh(TInstant::Now()));
+        UNIT_ASSERT(Parser->NeedsTimedRefresh(later));
+        Parser->Refresh();
+        UNIT_ASSERT_VALUES_EQUAL(ParserHandler->NumberBatches, 0);
+        ExpectedBatches = 1;
+        Parser->Refresh(true);
+        UNIT_ASSERT(!Parser->NeedsTimedRefresh(later));
+    }
+
     Y_UNIT_TEST_F(MemoryQuotaPreservesBufferedMessagesAfterRejectedGrowth, TJsonParserFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(4_MB, 4_MB);
         Config.MemoryQuotaManager = manager;

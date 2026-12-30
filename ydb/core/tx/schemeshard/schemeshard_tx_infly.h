@@ -124,6 +124,7 @@ struct TTxState {
     bool LoadSplitLineage = false;
     bool TxShardsListFinalized = false;
     TTxId BuildIndexId;
+    ui32 BuildColumnId = 0;
     std::shared_ptr<NKikimrSchemeOp::TBuildIndexOutcome> BuildIndexOutcome;
     // fields below used for backup/restore
     bool Cancel = false;

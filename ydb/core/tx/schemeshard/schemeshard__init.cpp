@@ -4045,6 +4045,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 txState.DataTotalSize = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::DataTotalSize>(0);
                 txState.Cancel = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::CancelBackup>(false);
                 txState.BuildIndexId =  txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::BuildIndexId>();
+                txState.BuildColumnId = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::BuildColumnId>();
 
                 txState.SourcePathId =  TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::SourceOwnerId>(),
                                                 txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::SourceLocalPathId>());
@@ -5521,12 +5522,18 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     });
 
                     if (buildInfo->IsBuildColumns()) {
-                        if (!Self->PathsById.contains(buildInfo->TablePathId)) {
+                        const bool hasSavedTarget = buildInfo->ExpectedTableSchemaVersion && !buildInfo->TargetName.empty();
+                        // Finished guarded builds retain their settings even after the source table is removed.
+                        if (!Self->PathsById.contains(buildInfo->TablePathId)
+                            && !(hasSavedTarget && buildInfo->IsFinished()))
+                        {
                             buildInfo->IsBroken = true;
                             buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
                         }
 
-                        buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        if (!hasSavedTarget) {
+                            buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        }
                     }
 
                     // Note: broken build are also added to IndexBuilds

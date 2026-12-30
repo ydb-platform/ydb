@@ -306,6 +306,7 @@ class TDataShard
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
     friend class TAlterTableUnit;
+    friend class TCheckSchemeTxUnit;
     friend class TFinalizeBuildIndexUnit;
     friend class TTableScan;
     friend class TKqpScan;
@@ -336,6 +337,7 @@ class TDataShard
     friend class THnswIndexBuildUnit;
     friend class TReadTableScan;
     friend class TWaitForStreamClearanceUnit;
+    friend class TInitiateBuildIndexUnit;
     friend class TBuildIndexScan;
     friend class TReadColumnsScan;
     friend class TCondEraseScan;
@@ -2587,6 +2589,8 @@ public:
     void ClearPendingBuildIndexFinalResponse(ui64 buildId) {
         PendingBuildIndexFinalResponses.erase(buildId);
     }
+
+    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc);
 
     TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() { return CdcStreamHeartbeatManager; }
     const TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() const { return CdcStreamHeartbeatManager; }

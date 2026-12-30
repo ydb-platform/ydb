@@ -15,10 +15,12 @@ public:
 
     explicit TColumnBuildTest(const TShardedTableOptions& options,
         const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
-        const NKikimrConfig::TFeatureFlags& featureFlags = {})
-        : TUploadTestTable(options, [&expression](auto& value) {
+        const NKikimrConfig::TFeatureFlags& featureFlags = {}, ui64 buildId = BuildId)
+        : TUploadTestTable(options, [&expression, buildId](auto& value) {
             value.SetIsBuildInProgress(true);
-            value.SetBuildIndexId(BuildId);
+            if (buildId) {
+                value.SetBuildIndexId(buildId);
+            }
             if (expression.GetStored()) {
                 *value.MutableDefaultFromExpression() = expression;
             }
@@ -28,12 +30,17 @@ public:
     void PublishColumnForReads() {
         auto& shard = FirstShard();
         const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
-        UNIT_ASSERT(active.Columns.at(ValueColumn).MatchesActiveBuild(BuildId));
+        const auto& columnInfo = active.Columns.at(ValueColumn);
+        UNIT_ASSERT(columnInfo.MatchesActiveBuild(BuildId));
 
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishColumnBuilding());
+        if (columnInfo.IsStoredGenerated) {
+            UNIT_ASSERT(ready->PublishGeneratedColumn(ValueColumn, BuildId));
+        } else {
+            UNIT_ASSERT(ready->FinishColumnBuilding());
+        }
         UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
 

@@ -334,7 +334,7 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
 
 void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuildSettings& settings, const TIndexBuildInfo& info) {
     TPath table = TPath::Init(info.TablePathId, Self);
-    settings.set_source_path(table.PathString());
+    settings.set_source_path(!table.IsResolved() && info.ExpectedTableSchemaVersion ? info.TargetName : table.PathString());
 
     if (info.IsBuildIndex()) {
         Ydb::Table::TableIndex& index = *settings.mutable_index();
@@ -379,6 +379,8 @@ void TSchemeShard::TIndexBuilder::TTxBase::Fill(NKikimrIndexBuilder::TIndexBuild
         default:
             Y_ENSURE(false, InvalidIndexType(info.IndexType));
         }
+    } else if (info.IsBuildGeneratedColumn()) {
+        info.SerializeToProto(Self, settings.mutable_column_build_operation());
     } else if (info.IsBuildColumns()) {
         for (const auto& column : info.BuildColumns) {
             auto* columnProto = settings.mutable_column_build_operation()->add_column();

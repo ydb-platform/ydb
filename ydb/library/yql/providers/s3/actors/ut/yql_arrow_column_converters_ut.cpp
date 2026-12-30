@@ -2,6 +2,7 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/api.h>
 #include <contrib/libs/apache/arrow/cpp/src/parquet/exception.h>
+#include <contrib/libs/apache/arrow/cpp/src/parquet/schema.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/deque.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
@@ -37,8 +38,9 @@ struct TTestFixture {
         RowTypes.emplace(Names.emplace_back(name), TOptionalType::Create(TDataType::Create(typeId, Env), Env));
     }
 
-    void Build(const std::shared_ptr<arrow::Schema>& outputSchema, const std::shared_ptr<arrow::Schema>& dataSchema) {
-        BuildColumnConverters(outputSchema, dataSchema, ColumnIndices, ColumnConverters, MissingColumns, RowTypes, Settings);
+    void Build(const std::shared_ptr<arrow::Schema>& outputSchema, const std::shared_ptr<arrow::Schema>& dataSchema,
+        const parquet::SchemaDescriptor* parquetSchema = nullptr) {
+        BuildColumnConverters(outputSchema, dataSchema, ColumnIndices, ColumnConverters, MissingColumns, RowTypes, Settings, parquetSchema);
     }
 
     std::shared_ptr<arrow::RecordBatch> Convert(const std::shared_ptr<arrow::RecordBatch>& batch) {
@@ -136,6 +138,37 @@ void CheckTimestampToString(bool utf8, size_t length, bool withNulls = false) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
+    Y_UNIT_TEST(UuidByteOrderDependsOnParquetAnnotation) {
+        const TString rfcUuid("\x00\x11\x22\x33\x44\x55\x46\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+        const TString yqlUuid("\x33\x22\x11\x00\x55\x44\x77\x46\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+        const auto type = arrow::fixed_size_binary(16);
+        const auto schema = arrow::schema({ arrow::field("plain", type), arrow::field("id", type) });
+        auto plain = parquet::schema::PrimitiveNode::Make(
+            "plain", parquet::Repetition::OPTIONAL, parquet::Type::FIXED_LEN_BYTE_ARRAY, parquet::ConvertedType::NONE, 16);
+        auto id = parquet::schema::PrimitiveNode::Make(
+            "id", parquet::Repetition::OPTIONAL, parquet::LogicalType::UUID(), parquet::Type::FIXED_LEN_BYTE_ARRAY, 16);
+        parquet::SchemaDescriptor parquetSchema;
+        parquetSchema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, { plain, id }));
+
+        TTestFixture f;
+        f.AddOptionalColumn("plain", NUdf::TDataType<NUdf::TUuid>::Id);
+        f.AddOptionalColumn("id", NUdf::TDataType<NUdf::TUuid>::Id);
+        f.Build(schema, schema, &parquetSchema);
+        arrow::FixedSizeBinaryBuilder builder(type);
+        UNIT_ASSERT(builder.Append(rfcUuid.data()).ok());
+        UNIT_ASSERT(builder.AppendNull().ok());
+        std::shared_ptr<arrow::Array> input;
+        UNIT_ASSERT(builder.Finish(&input).ok());
+        const auto batch = f.Convert(arrow::RecordBatch::Make(schema, 2, { input, input }));
+        UNIT_ASSERT(batch->ValidateFull().ok());
+        const auto& raw = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(0));
+        const auto& uuid = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(1));
+        UNIT_ASSERT_VALUES_EQUAL(raw.GetString(0), rfcUuid);
+        UNIT_ASSERT_VALUES_EQUAL(uuid.GetString(0), yqlUuid);
+        UNIT_ASSERT(raw.IsNull(1));
+        UNIT_ASSERT(uuid.IsNull(1));
+    }
+
     Y_UNIT_TEST(TimestampConversionRangeChecks) {
         const i64 maxTimestamp = NUdf::MAX_TIMESTAMP;
         for (const bool nullable : { false, true }) {

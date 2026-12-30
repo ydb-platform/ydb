@@ -72,6 +72,7 @@ struct TTimestampColumnStatsData {
 };
 
 struct TUuidColumnStatsData {
+    // Unsigned lexicographic bounds in RFC 4122 byte order.
     TMaybe<TString> lowValue;
     TMaybe<TString> highValue;
     TMaybe<i64> numNulls;

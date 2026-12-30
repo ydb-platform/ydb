@@ -266,6 +266,30 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         UNIT_ASSERT_VALUES_EQUAL(kept[0], 0);
     }
 
+    Y_UNIT_TEST(UuidLogicalTypeUsesOnlyRfc4122) {
+        const TString rfcUuid("\x00\x11\x22\x33\x44\x55\x46\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+        const TString yqlUuid("\x33\x22\x11\x00\x55\x44\x77\x46\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+        const TString other(16, '\x55');
+
+        TFileMetaDataBuilder builder{ MakeLogicalUuidSchema("id") };
+        for (const auto& value : { rfcUuid, yqlUuid, other }) {
+            builder.AddRowGroup().AddColumnFlbaStatistics(0, value, value).Build();
+        }
+        builder.AddRowGroup().AddColumnFlbaStatistics(0, rfcUuid, other).Build();
+        auto metadata = builder.Build();
+        auto predicate = BuildPredicate(TStringBuilder() << "comparison { operation: EQ left_value { column: \"id\" }"
+                                                         << " right_value { typed_value { type { type_id: UUID } value { "
+                                                         << UuidValueField(yqlUuid) << " } } } }");
+
+        // Group 1 encodes a different UUID, even though its bytes match the YQL literal.
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0, 3 }));
+        NYql::NConnector::NApi::TPredicate negated;
+        *negated.mutable_negation()->mutable_operand() = predicate;
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, negated), (TVector<ui64>{ 1, 2, 3 }));
+        predicate.mutable_comparison()->set_operation(NYql::NConnector::NApi::TPredicate::TComparison::NE);
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 1, 2, 3 }));
+    }
+
     Y_UNIT_TEST(UuidMatchSecondGroup) {
         const TString firstLo(16, '\x10');
         const TString firstHi(16, '\x11');
@@ -298,7 +322,8 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         UNIT_ASSERT_VALUES_EQUAL(rowGroups[0], 1);
     }
 
-    Y_UNIT_TEST(FixedSizeBinaryWithoutUuidLogicalType) {
+    Y_UNIT_TEST(Flba16WithoutUuidLogicalTypeKeepsGroup) {
+        // FLBA(16) without UUID annotation is ambiguous; do not use its min/max as UUID stats.
         const TString lo(16, '\x10');
         const TString hi(16, '\x20');
         const TString outside(16, '\x30');
@@ -315,51 +340,28 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
                                                                                             } }
                 }
             )pb");
-        // pyarrow 5 writes Uuid as FLBA(16) without UUID logical type; skip using raw bytes.
-        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(fileMetadata, predicate).size(), 0);
-    }
-
-    Y_UNIT_TEST(Flba16WithoutUuidLogicalTypeIsTreatedAsUuid) {
-        // FLBA(16) with NONE logical type is treated as UUID (pyarrow 5 compatibility).
-        const TString lo(16, '\x10');
-        const TString hi(16, '\x20');
-        const TString outside(16, '\x30');
-
-        TFileMetaDataBuilder builder{ { arrow::field("data", arrow::fixed_size_binary(16)) } };
-        auto fileMetadata = builder.AddRowGroup().AddColumnFlbaStatistics(0, lo, hi).Build() .Build();
-
-        auto predicate = BuildPredicate(TStringBuilder() << R"pb(
-                                            comparison { operation: EQ
-                                                         left_value { column: "data" }
-                                                         right_value { typed_value { type { type_id: UUID }
-                                                                                     value {)pb"
-                                                         << UuidValueField(outside) << R"pb(}
-                                                                                            } }
-                }
-            )pb");
-        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(fileMetadata, predicate).size(), 0);
-    }
-
-    Y_UNIT_TEST(Flba16WithoutUuidLogicalTypeKeepGroup) {
-        const TString lo(16, '\x10');
-        const TString hi(16, '\x20');
-        const TString inside(16, '\x15');
-
-        TFileMetaDataBuilder builder{ { arrow::field("data", arrow::fixed_size_binary(16)) } };
-        auto fileMetadata = builder.AddRowGroup().AddColumnFlbaStatistics(0, lo, hi).Build() .Build();
-
-        auto predicate = BuildPredicate(TStringBuilder() << R"pb(
-                                            comparison { operation: EQ
-                                                         left_value { column: "data" }
-                                                         right_value { typed_value { type { type_id: UUID }
-                                                                                     value {)pb"
-                                                         << UuidValueField(inside) << R"pb(}
-                                                                                           } }
-                }
-            )pb");
         auto kept = NDq::MatchedRowGroups(fileMetadata, predicate);
         UNIT_ASSERT_VALUES_EQUAL(kept.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(kept[0], 0);
+    }
+
+    Y_UNIT_TEST(NestedUuidCannotPruneUnannotatedColumnWithSameName) {
+        using namespace parquet;
+        auto id = schema::PrimitiveNode::Make("id", Repetition::REQUIRED, Type::FIXED_LEN_BYTE_ARRAY, ConvertedType::NONE, 16);
+        auto nestedId = schema::PrimitiveNode::Make("id", Repetition::REQUIRED, LogicalType::UUID(), Type::FIXED_LEN_BYTE_ARRAY, 16);
+        auto nested = schema::GroupNode::Make("nested", Repetition::REQUIRED, { nestedId });
+        auto descriptor = std::make_shared<SchemaDescriptor>();
+        descriptor->Init(schema::GroupNode::Make("schema", Repetition::REQUIRED, { id, nested }));
+
+        const TString target(16, '\x11');
+        const TString other(16, '\x22');
+        TFileMetaDataBuilder builder{ descriptor };
+        builder.AddRowGroup().AddColumnFlbaStatistics(0, target, target).AddColumnFlbaStatistics(1, other, other).Build();
+        auto metadata = builder.Build();
+        auto predicate = BuildPredicate(TStringBuilder() << "comparison { operation: EQ left_value { column: \"id\" }"
+                                                         << " right_value { typed_value { type { type_id: UUID } value { "
+                                                         << UuidValueField(target) << " } } } }");
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0 }));
     }
 
     Y_UNIT_TEST(Flba32WithoutUuidLogicalTypeNotTreatedAsUuid) {

@@ -958,8 +958,8 @@ public:
             std::vector<TColumnConverter> columnConverters;
             TMissingColumns missingColumns;
 
-            BuildColumnConverters(
-                ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec, ReadSpec->Settings);
+            BuildColumnConverters(ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec,
+                ReadSpec->Settings, fileMetadata->schema());
 
             // no columns to read (select count(*) or all requested columns are absent in file) - single reader is enough
             if (!columnIndices.empty()) {
@@ -1119,8 +1119,8 @@ public:
         std::vector<TColumnConverter> columnConverters;
         TMissingColumns missingColumns;
 
-        BuildColumnConverters(
-            ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec, ReadSpec->Settings);
+        BuildColumnConverters(ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec,
+            ReadSpec->Settings, fileReader->parquet_reader()->metadata()->schema());
 
         for (int group = 0; group < fileReader->num_row_groups(); group++) {
             if (IsPaused()) {

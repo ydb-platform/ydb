@@ -51,16 +51,18 @@ public:
             TTabletInfo* tablet = Self->FindTablet(tabletId, followerId);
             if (tablet != nullptr && metrics.HasResourceUsage()) {
                 const NKikimrTabletBase::TMetrics* resourceUsage = &metrics.GetResourceUsage();
-                NKikimrTabletBase::TMetrics withoutNamed;
-                if (resourceUsage->NamedResourcesSize() && (!tablet->Node || tablet->Node->Id != nodeId)) {
-                    // A late report from the previous node must not replace the new node's estimate.
-                    YDB_LOG_DEBUG("THive::TTxUpdateTabletMetrics::Execute ignoring named resources from another node",
+                NKikimrTabletBase::TMetrics filtered;
+                if ((resourceUsage->NamedResourcesSize() || resourceUsage->HasStorageUser())
+                        && (!tablet->Node || tablet->Node->Id != nodeId)) {
+                    // A late report from the previous node must not replace the new node's sample.
+                    YDB_LOG_DEBUG("THive::TTxUpdateTabletMetrics::Execute ignoring named resources and user storage from another node",
                         {"logPrefix", GetLogPrefix()},
                         {"tablet", tablet->ToString()},
                         {"nodeId", nodeId});
-                    withoutNamed = *resourceUsage;
-                    withoutNamed.ClearNamedResources();
-                    resourceUsage = &withoutNamed;
+                    filtered = *resourceUsage;
+                    filtered.ClearNamedResources();
+                    filtered.ClearStorageUser();
+                    resourceUsage = &filtered;
                 }
                 const bool onlyNamed = HasOnlyNamedResources(*resourceUsage, fields);
                 const auto namedBefore = onlyNamed ? tablet->GetResourceValues().NamedResources : TNamedResourceValues{};

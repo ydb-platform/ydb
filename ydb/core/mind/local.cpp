@@ -858,6 +858,9 @@ class TLocalNodeRegistrar : public TActorBootstrapped<TLocalNodeRegistrar> {
             if (metrics.HasStorage()) {
                 it->second.ResourceValues.SetStorage(metrics.GetStorage());
             }
+            if (metrics.HasStorageUser()) {
+                it->second.ResourceValues.SetStorageUser(metrics.GetStorageUser());
+            }
             if (metrics.GroupReadThroughputSize() > 0) {
                 it->second.ResourceValues.ClearGroupReadThroughput();
                 for (const auto& v : metrics.GetGroupReadThroughput()) {

@@ -559,6 +559,7 @@ struct TMetrics {
     ui64 Network = 0;
     ui64 Counter = 0;
     ui64 Storage = 0;
+    ui64 StorageUser = 0;
     TVector<NKikimrTabletBase::TThroughputRecord> GroupReadThroughput;
     TVector<NKikimrTabletBase::TThroughputRecord> GroupWriteThroughput;
     ui64 ReadThroughput = 0;

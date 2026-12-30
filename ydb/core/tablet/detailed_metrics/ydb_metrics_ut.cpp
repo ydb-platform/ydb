@@ -3,6 +3,8 @@
 
 #include <ydb/core/protos/counters_datashard.pb.h>
 #include <ydb/core/protos/counters_detailed_datashard.pb.h>
+#include <ydb/core/protos/counters_keyvalue.pb.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/sys_view/common/db_counters.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/sys_view/service/sysview_service.h>
@@ -853,6 +855,91 @@ R"json(
             expectedJson,
             "Expected JSON:" << Endl << expectedJson
         );
+    }
+
+    Y_UNIT_TEST(KeyValueStorageUsage) {
+        TTestBasicRuntime runtime(1);
+        TAppPrepare app;
+        app.SetEnableDbCounters(true);
+        app.SetEnableTopicDiskSubDomainQuota(false);
+        runtime.Initialize(app.Unwrap());
+        runtime.RegisterService(NSysView::MakeSysViewServiceID(runtime.GetNodeId(0)), runtime.AllocateEdgeActor());
+        runtime.RegisterService(MakeSchemeCacheID(), runtime.AllocateEdgeActor());
+
+        const TActorId leader = InitializeTabletCountersAggregator(runtime);
+        const TActorId follower = InitializeTabletCountersAggregator(runtime, true);
+        const TActorId sender = runtime.AllocateEdgeActor();
+        const TPathId tenant(1113, 1001);
+        const NMonitoring::TDynamicCounterPtr metrics = runtime.GetAppData(0).Counters->FindSubgroup("counters", "ydb");
+        UNIT_ASSERT(metrics);
+        const auto value = [](const NMonitoring::TDynamicCounterPtr& group, const TString& name) {
+            const NMonitoring::TDynamicCounters::TCounterPtr counter = group->FindNamedCounter("name", name);
+            UNIT_ASSERT_C(counter, name);
+            return counter->Val();
+        };
+        const auto report = [&](const TActorId& aggregator, ui64 tabletId, TTabletTypes::EType type, ui64 bytes, ui32 followerId = 0) {
+            TAutoPtr<TTabletCountersBase> counters = new TProtobufTabletCounters<
+                NKeyValue::ESimpleCounters_descriptor, NKeyValue::ECumulativeCounters_descriptor,
+                NKeyValue::EPercentileCounters_descriptor, NKeyValue::ETxTypes_descriptor>();
+            counters->Simple()[NKeyValue::COUNTER_RECORD_BYTES] = bytes;
+            runtime.Send(new IEventHandle(aggregator, sender, new TEvTabletCounters::TEvTabletAddCounters(
+                new TEvTabletCounters::TInFlightCookie, tabletId, type, tenant, new TExecutorCounters, counters, followerId)));
+        };
+
+        report(leader, 1, TTabletTypes::KeyValue, 100);
+        report(leader, 2, TTabletTypes::KeyValue, 40);
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 140);
+
+        // The processor reconstructs application counters from the tablet type alone.
+        TAutoPtr<IEventHandle> handle;
+        const NSysView::TEvSysView::TEvRegisterDbCounters* registration =
+            runtime.GrabEdgeEvent<NSysView::TEvSysView::TEvRegisterDbCounters>(handle, TDuration::Seconds(1));
+        UNIT_ASSERT(registration);
+        UNIT_ASSERT(registration->Service == NKikimrSysView::TABLETS);
+        const NMonitoring::TDynamicCounterPtr external = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        const TIntrusivePtr<NSysView::IDbCounters> processor = CreateTabletDbCounters(
+            external, MakeIntrusive<NMonitoring::TDynamicCounters>(), MakeHolder<TExecutorCounters>());
+        NSysView::TDbServiceCounters snapshot;
+        registration->Counters->ToProto(snapshot);
+        processor->FromProto(snapshot);
+        UNIT_ASSERT_VALUES_EQUAL(value(external, "resources.storage.used_bytes"), 140);
+
+        report(follower, 1, TTabletTypes::KeyValue, 100, 1);
+        ForceCounterRecalculation(runtime, follower, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 140);
+
+        report(leader, 1, TTabletTypes::KeyValue, 0);
+        report(leader, 2, TTabletTypes::KeyValue, 0);
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 0);
+
+        report(leader, 3, TTabletTypes::PersQueue, 500);
+        report(leader, 2, TTabletTypes::KeyValue, 40);
+        report(leader, 1, TTabletTypes::KeyValue, 10);
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 50);
+
+        THolder<TTabletCountersBase> scheme = CreateAppCountersByTabletType(TTabletTypes::SchemeShard);
+        scheme->Simple()[NSchemeShard::COUNTER_DISK_SPACE_TABLES_TOTAL_BYTES] = 200;
+        scheme->Simple()[NSchemeShard::COUNTER_DISK_SPACE_TOPICS_TOTAL_BYTES] = 30;
+        scheme->Simple()[NSchemeShard::COUNTER_DISK_SPACE_SOFT_QUOTA_BYTES] = 1000;
+        runtime.Send(new IEventHandle(leader, sender, new TEvTabletCounters::TEvTabletAddCounters(
+            new TEvTabletCounters::TInFlightCookie, 4, TTabletTypes::SchemeShard, tenant, new TExecutorCounters, scheme.Release())));
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 250);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.table.used_bytes"), 200);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.topic.used_bytes"), 30);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.limit_bytes"), 1000);
+
+        runtime.GetAppData(0).FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 280);
+
+        runtime.Send(new IEventHandle(leader, sender,
+            new TEvTabletCounters::TEvTabletCountersForgetTablet(2, TTabletTypes::KeyValue, tenant)));
+        ForceCounterRecalculation(runtime, leader, sender);
+        UNIT_ASSERT_VALUES_EQUAL(value(metrics, "resources.storage.used_bytes"), 240);
     }
 
     /**

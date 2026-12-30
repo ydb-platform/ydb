@@ -150,9 +150,8 @@ private:
         } else if (MemoryHardLimit) {
             MemoryLimitBytes->Set(MemoryHardLimit->Val());
         }
-        if (StorageUsedBytes->Val() != 0) {
-            metrics->AddMetric("resources.storage.used_bytes", StorageUsedBytes->Val());
-        }
+        // A KV-only database can drop to zero when its last record is deleted.
+        metrics->AddMetric("resources.storage.used_bytes", StorageUsedBytes->Val());
         if (StorageUsedBytesOnSsd->Val() != 0) {
             metrics->AddMetric("resources.storage.used_bytes.ssd", StorageUsedBytesOnSsd->Val());
         }

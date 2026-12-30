@@ -467,6 +467,7 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
         .Network = ResourceValues.Network,
         .Counter = ResourceValues.Counter,
         .Storage = ResourceValues.Storage,
+        .StorageUser = ResourceValues.StorageUser,
         .GroupReadThroughput = {},
         .GroupWriteThroughput = {},
         .ReadThroughput = ResourceValues.ReadThroughput,
@@ -534,6 +535,9 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     if (metrics.HasStorage()) {
         ResourceValues.Storage = metrics.GetStorage();
     }
+    if (metrics.HasStorageUser()) {
+        ResourceValues.StorageUser = metrics.GetStorageUser();
+    }
     if (metrics.HasReadThroughput()) {
         ResourceValues.ReadThroughput = metrics.GetReadThroughput();
     }
@@ -577,6 +581,7 @@ void TTabletInfo::UpdateResourceUsage(const NKikimrTabletBase::TMetrics& metrics
     const auto& after = ResourceValues;
     if (groupsChanged || before.CPU != after.CPU || before.Memory != after.Memory
             || before.Network != after.Network || before.Storage != after.Storage
+            || before.StorageUser != after.StorageUser
             || before.ReadThroughput != after.ReadThroughput
             || before.WriteThroughput != after.WriteThroughput
             || before.ReadIops != after.ReadIops || before.WriteIops != after.WriteIops

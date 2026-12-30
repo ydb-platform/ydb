@@ -863,6 +863,7 @@ private:
         TCounterPtr ColumnShardErasedBytes_;
         TCounterPtr ColumnShardErasedRows_;
 
+        TCounterPtr KeyValueRecordBytes;
         TCounterPtr DiskSpaceTablesTotalBytes;
         TCounterPtr DiskSpaceTablesTotalBytesOnSsd;
         TCounterPtr DiskSpaceTablesTotalBytesOnHdd;
@@ -974,6 +975,13 @@ private:
                 ColumnShardErasedRows_ = appGroup->GetCounter("ColumnShard/RowsErased");
             }
 
+            if (!KeyValueRecordBytes) {
+                // PersQueue also exposes KV counters, but its storage is accounted for by SchemeShard.
+                if (const ::NMonitoring::TDynamicCounterPtr keyValue = counters->FindSubgroup("type", "KeyValue")) {
+                    KeyValueRecordBytes = keyValue->GetSubgroup("category", "app")->FindCounter("SUM(KV/RecordBytes)");
+                }
+            }
+
             if (hasSchemeshard && !DiskSpaceTablesTotalBytes) {
                 auto schemeshardGroup = counters->GetSubgroup("type", "SchemeShard");
                 auto appGroup = schemeshardGroup->GetSubgroup("category", "app");
@@ -1011,6 +1019,7 @@ private:
                 ColumnShardEraseBytes_->Set(ColumnShardErasedBytes_->Val());
             }
 
+            ::NMonitoring::TCounterForPtr::TValueBase storageUsedBytes = 0;
             if (DiskSpaceTablesTotalBytes) {
                 ResourcesStorageLimitBytes->Set(DiskSpaceSoftQuotaBytes->Val());
                 ResourcesStorageLimitBytesOnSsd->Set(DiskSpaceSoftQuotaBytesOnSsd->Val());
@@ -1020,15 +1029,12 @@ private:
                 ResourcesStorageTableUsedBytesOnHdd->Set(DiskSpaceTablesTotalBytesOnHdd->Val());
                 ResourcesStorageTopicUsedBytes->Set(DiskSpaceTopicsTotalBytes->Val());
 
+                storageUsedBytes = ResourcesStorageTableUsedBytes->Val();
                 if (AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
-                    ResourcesStorageUsedBytes->Set(ResourcesStorageTableUsedBytes->Val() + ResourcesStorageTopicUsedBytes->Val());
-                    ResourcesStorageUsedBytesOnSsd->Set(ResourcesStorageTableUsedBytesOnSsd->Val());
-                    ResourcesStorageUsedBytesOnHdd->Set(ResourcesStorageTableUsedBytesOnHdd->Val());
-                } else {
-                    ResourcesStorageUsedBytes->Set(ResourcesStorageTableUsedBytes->Val());
-                    ResourcesStorageUsedBytesOnSsd->Set(ResourcesStorageTableUsedBytesOnSsd->Val());
-                    ResourcesStorageUsedBytesOnHdd->Set(ResourcesStorageTableUsedBytesOnHdd->Val());
+                    storageUsedBytes += ResourcesStorageTopicUsedBytes->Val();
                 }
+                ResourcesStorageUsedBytesOnSsd->Set(ResourcesStorageTableUsedBytesOnSsd->Val());
+                ResourcesStorageUsedBytesOnHdd->Set(ResourcesStorageTableUsedBytesOnHdd->Val());
 
                 auto quota = StreamShardsQuota->Val();
                 ResourcesStreamUsedShards->Set(StreamShardsCount->Val());
@@ -1043,6 +1049,12 @@ private:
                 ResourcesStreamReservedStorage->Set(StreamReservedStorage->Val());
                 ResourcesStreamReservedStorageLimit->Set(StreamReservedStorageLimit->Val());
             }
+
+            // KV leaders may run on nodes without a SchemeShard. RecordBytes has no media breakdown.
+            if (KeyValueRecordBytes) {
+                storageUsedBytes += KeyValueRecordBytes->Val();
+            }
+            ResourcesStorageUsedBytes->Set(storageUsedBytes);
         }
     };
 

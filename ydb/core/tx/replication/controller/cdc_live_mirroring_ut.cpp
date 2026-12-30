@@ -521,9 +521,13 @@ public:
         UNIT_ASSERT(mirrored.Producer.empty());
         UNIT_ASSERT_VALUES_EQUAL(mirrored.SeqNo, first.SeqNo);
         CheckOffsets(1);
+        WaitForReplication(Destination, [&] {
+            return DescribeTopicLag(Destination, "/Root/replication", DestinationFeed) == TDuration::Zero();
+        }, "CDC mirroring consumer has caught up");
 
         Pause(Destination);
         WaitForState(NKikimrReplication::TReplicationState::kPaused);
+        UNIT_ASSERT(!DescribeTopicLag(Destination, "/Root/replication", DestinationFeed));
         Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
 
         Resume(Destination);

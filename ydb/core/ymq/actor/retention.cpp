@@ -1,4 +1,3 @@
-#include "retention.h"
 #include <ydb/core/ymq/actor/cfg/cfg.h>
 #include "log.h"
 #include "executor.h"

@@ -27,13 +27,22 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/charset/utf8.h>
 #include <util/folder/path.h>
 #include <util/generic/guid.h>
 #include <util/generic/is_in.h>
 #include <util/string/ascii.h>
+#include <util/string/hex.h>
 #include <util/string/join.h>
 
 namespace NKikimr::NSQS {
+
+inline TString Utf8SafeForStructuredLog(TString value) {
+    if (IsUtf(value)) {
+        return value;
+    }
+    return HexEncode(value);
+}
 
 template <typename TDerived>
 class TActionActor
@@ -836,7 +845,7 @@ private:
             const auto& actionACLSourcePath = GetActionACLSourcePath();
             if (!actionACLSourcePath || IsForbiddenPath(actionACLSourcePath)) {
                 RLOG_SQS_ERROR("Bad ACL",
-                    {"actionACLSourcePath", actionACLSourcePath},
+                    {"actionACLSourcePath", Utf8SafeForStructuredLog(actionACLSourcePath)},
                     {"action", Action_});
                 MakeError(MutableErrorDesc(), NErrors::ACCESS_DENIED);
                 SendReplyAndDie();
@@ -869,7 +878,7 @@ private:
         if (navigate->ErrorCount > 0) {
             const NSchemeCache::TSchemeCacheNavigate::EStatus status = navigate->ResultSet.front().Status;
             RLOG_SQS_ERROR("Failed to read ACL",
-                {"actionACLSourcePath", GetActionACLSourcePath()},
+                {"actionACLSourcePath", Utf8SafeForStructuredLog(GetActionACLSourcePath())},
                 {"schemeCacheError", status});
 
             if (status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown) {

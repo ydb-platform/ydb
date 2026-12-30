@@ -272,8 +272,8 @@ private:
             }
         }
 
-        RLOG_SQS_ERROR("Get queue attributes query failed, queue exists",
-            {"queue", queueExists},
+        RLOG_SQS_ERROR("Get queue attributes query failed",
+            {"queueExists", queueExists},
             {"answer", record});
         MakeError(result, queueExists ? NErrors::INTERNAL_FAILURE : NErrors::NON_EXISTENT_QUEUE);
         SendReplyAndDie();

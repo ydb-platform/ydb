@@ -135,7 +135,7 @@ private:
             RLOG_SQS_ERROR("Failed to modify ACL",
                 {"user", user},
                 {"resource", Resource_},
-                {"request", copy});
+                {"request", copy.ShortDebugString()});
         }
     }
 

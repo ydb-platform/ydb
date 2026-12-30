@@ -160,8 +160,8 @@ private:
                 MakeError(result, NErrors::INTERNAL_FAILURE, message);
             }
         } else {
-            RLOG_SQS_ERROR("Tag queue query failed answer",
-                {"record", record});
+            RLOG_SQS_ERROR("Tag queue query failed",
+                {"answer", record});
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }
         SendReplyAndDie();

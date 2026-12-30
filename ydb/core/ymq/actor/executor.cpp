@@ -321,7 +321,7 @@ void TSchemeExecutionActor::HandleResponse(TResponse::TPtr& ev) {
             RLOG_SQS_ERROR("Error in scheme execution",
                 {"requestType", GetRequestType()},
                 {"queue", TLogQueueName(QueuePath_)},
-                {"result", response.Record});
+                {"result", response.Record.ShortDebugString()});
         }
     } else {
         PrevAttemptWaitTime_ = TDuration::Zero();

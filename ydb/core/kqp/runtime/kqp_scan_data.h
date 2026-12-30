@@ -15,6 +15,7 @@
 
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
+#include <ydb/library/yverify_stream/yverify_stream.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/parser/pg_wrapper/interface/arrow.h>
 

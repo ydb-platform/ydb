@@ -15,6 +15,7 @@
 #include <ydb/core/kqp/common/kqp_event_ids.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 

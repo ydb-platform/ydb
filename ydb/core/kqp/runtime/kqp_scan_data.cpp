@@ -8,6 +8,8 @@
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
 
+#include <ydb/library/yverify_stream/yverify_stream.h>
+
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <yql/essentials/parser/pg_wrapper/interface/arrow.h>
 #include <yql/essentials/parser/pg_wrapper/interface/pack.h>

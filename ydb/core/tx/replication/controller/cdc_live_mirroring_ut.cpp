@@ -261,19 +261,20 @@ public:
         }
         Resume(env);
 
+        WaitForMirror(env, DestinationTopic);
         WaitForRow(env, 1, 10);
     }
 
-    static void DisableSourceFeed(TEnv<>& env) {
+    static void DisableFeed(TEnv<>& env, const TString& table) {
         namespace TEvSS = NSchemeShard::TEvSchemeShard;
         constexpr ui64 txId = 100500;
-        const auto ss = env.GetSchemeshardId("/Root/source");
+        const auto ss = env.GetSchemeshardId("/Root/" + table);
         auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(txId, ss);
         auto& tx = *request->Record.AddTransaction();
         tx.SetWorkingDir("/Root");
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
         auto& alter = *tx.MutableAlterCdcStream();
-        alter.SetTableName("source");
+        alter.SetTableName(table);
         alter.SetStreamName("feed");
         alter.MutableDisable();
 
@@ -287,7 +288,7 @@ public:
         TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
         SetupSource(env);
         if (disabledSource) {
-            DisableSourceFeed(env);
+            DisableFeed(env, "source");
         }
 
         auto& runtime = env.GetRuntime();
@@ -553,6 +554,7 @@ public:
                 return row.GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Removing);
             });
         }, "skipped feed cleanup");
+        WaitForRow(Destination, 1, 10);
 
         Pause(Destination);
         limits.SetInflightDropStreamLimit(1);
@@ -564,7 +566,8 @@ public:
         CheckSourceConsumers();
 
         Resume(Destination);
-        WaitForRow(Destination, 1, 10);
+        Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
+        WaitForRow(Destination, 2, 20);
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
         Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
@@ -614,17 +617,27 @@ public:
             NKikimrScheme::StatusPathDoesNotExist);
     }
 
-    void ForceDoneWithDifferentStorageLimit() {
+    void ForceDoneWithDifferentStorageLimit(bool disabled) {
         SeedTable(Destination, "/Root/replica");
         NYdb::NTopic::TTopicClient client(Destination.GetDriver());
         const auto result = client.AlterTopic(DestinationFeed,
             NYdb::NTopic::TAlterTopicSettings().SetRetentionStorageMb(100)).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
+        if (disabled) {
+            DisableFeed(Source, "source");
+            DisableFeed(Destination, "replica");
+        }
+
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         CreateSwitchover(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination topic storage limit changed");
         FinishFailedSwitchover(true, sourceFeedId);
+
+        const auto feed = Destination.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription();
+        UNIT_ASSERT_VALUES_EQUAL(feed.GetState(), disabled
+            ? NKikimrSchemeOp::ECdcStreamStateDisabled
+            : NKikimrSchemeOp::ECdcStreamStateReady);
     }
 
     void DropAfterIncompatibleSwitchover(bool forceDone) {
@@ -887,9 +900,9 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.DropAfterIncompatibleSwitchover(ForceDone);
     }
 
-    Y_UNIT_TEST(ForceDoneWithDifferentStorageLimit) {
+    Y_UNIT_TEST_TWIN(ForceDoneWithDifferentStorageLimit, Disabled) {
         TLiveCdcMirror test(CdcReplicationFlags(true));
-        test.ForceDoneWithDifferentStorageLimit();
+        test.ForceDoneWithDifferentStorageLimit(Disabled);
     }
 
     Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {

@@ -480,17 +480,18 @@ public:
 
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
-            EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth,
-            const TString& consumer, bool attachExisting)
+            const NKikimrReplication::TReplicationConfig& config,
+            const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
         : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
-        Consistency = consistency;
+        Consistency = ConvertConsistencyLevel(config.GetConsistencySettings());
         Cdc.Settings.TablePathId = TPathId::FromProto(birth.GetTablePathId());
         Cdc.Settings.Consumer = consumer;
         if (birth.HasStreamPathId()) {
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
-        Cdc.AttachExisting = attachExisting;
+        Cdc.AttachExisting = !config.GetInitialScan();
+        Cdc.Switchover = IsSwitchover(config);
         Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();
@@ -558,10 +559,8 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
     auto* replication = GetReplication();
     const auto& cdc = GetCdc();
     if (cdc.HasInitialCreateTxId()) {
-        const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         return new TDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName(),
-            IsSwitchover(replication->GetConfig()));
+            replication->GetPathId(), replication->GetId(), GetId(), replication->GetConfig(), cdc, GetStreamConsumerName());
     }
 
     const auto* table = replication->FindTarget(cdc.GetParentTargetId());

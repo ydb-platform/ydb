@@ -106,6 +106,9 @@ EExecutionStatus TDropTableUnit::Execute(TOperation::TPtr op,
 
     txc.DB.NoMoreReadsForTx();
     DataShard.SetPersistState(TShardState::PreOffline, txc);
+    if (DataShard.GetUserTables().empty()) {
+        txc.Env.DeferDropGcToTabletDeletion();
+    }
     DataShard.NotifyAllOverloadSubscribers();
 
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

@@ -231,6 +231,44 @@ Y_UNIT_TEST_SUITE(DataShardCompaction) {
         }
     }
 
+    Y_UNIT_TEST(DropTableWithSharedParts) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        auto [src, srcId] = CreateShardedTable(server, sender, "/Root", "source", 1);
+        ExecSQL(server, sender, "UPSERT INTO `/Root/source` (key, value) VALUES (1, 100), (3, 300);");
+        const auto before = ReadTable(server, src, srcId);
+        UNIT_ASSERT(!before.empty());
+        const auto copy = AsyncCreateCopyTable(server, sender, "/Root", "copy", "/Root/source");
+        WaitTxNotification(server, sender, copy);
+        const auto dst = GetTableShards(server, sender, "/Root/copy");
+        const auto dstId = ResolveTableId(server, sender, "/Root/copy");
+        UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, src.at(0), srcId).GetStatus(),
+            NKikimrTxDataShard::TEvCompactTableResult::LOANED);
+
+        THashSet<ui64> deleting;
+        auto deletes = runtime.AddObserver<TEvHive::TEvDeleteTablet>([&](auto& ev) {
+            for (const auto id : ev->Get()->Record.GetTabletID()) {
+                deleting.insert(id);
+            }
+        });
+        const auto drop = AsyncDropTable(server, sender, "/Root", "source");
+        WaitTxNotification(server, sender, drop);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, dst, dstId), before);
+        UNIT_ASSERT(!deleting.contains(src.at(0)));
+
+        const auto dropCopy = AsyncDropTable(server, sender, "/Root", "copy");
+        WaitTxNotification(server, sender, dropCopy);
+        runtime.WaitFor("both tablets to be deleted", [&] {
+            return deleting.contains(src.at(0)) && deleting.contains(dst.at(0));
+        });
+    }
+
     Y_UNIT_TEST(ShouldNotCompactEmptyTable) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

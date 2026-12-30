@@ -1,6 +1,7 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include "datashard_ut_common_kqp.h"
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/converter.h>
@@ -191,6 +192,81 @@ Y_UNIT_TEST_SUITE(ExternalBlobsMultipleChannels) {
         ValidateReadResult(runtime, std::move(readFuture));
 
         UNIT_ASSERT_VALUES_EQUAL(putCounter->PutsByChannel.size(), 2);
+    }
+
+    Y_UNIT_TEST_TWIN(DropTableDefersBlobGcToTabletDeletion, Compact) {
+        TNode node(1);
+        auto& runtime = *node.Runtime;
+        const TString value(2_KB, 'L');
+        TMap<TLogoBlobID, TActorId> blobs;
+        auto puts = runtime.AddObserver<TEvBlobStorage::TEvPut>([&](auto& ev) {
+            const auto& put = *ev->Get();
+            if (put.Id.TabletID() == node.Shard &&
+                    (put.WriteSource == TWriteSource::FlatCompactionPut || put.Buffer.ConvertToString().Contains(value))) {
+                blobs.emplace(put.Id, ev->Recipient);
+            }
+        });
+        for (ui32 i = 0; i < 8; ++i) {
+            auto result = KqpExecSync(runtime, TStringBuilder()
+                << "UPSERT INTO `/Root/table-1` (blob_id, data0) VALUES (" << i << ", '" << value << "');");
+            UNIT_ASSERT_VALUES_EQUAL(result.Getoperation().status(), Ydb::StatusIds::SUCCESS);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(blobs.size(), 8u);
+        if (Compact) {
+            auto result = CompactTable(runtime, node.Shard, node.TableId);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrTxDataShard::TEvCompactTableResult::OK);
+            UNIT_ASSERT_GT(blobs.size(), 8u);
+        }
+        puts.Remove();
+
+        auto checkBlobs = [&](NKikimrProto::EReplyStatus expected) {
+            const auto reader = runtime.AllocateEdgeActor();
+            for (const auto& [id, proxy] : blobs) {
+                runtime.Send(new IEventHandle(proxy, reader, new TEvBlobStorage::TEvGet(
+                    id, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead)));
+                auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(reader);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Status, expected);
+            }
+        };
+        auto checkGarbage = [&](const auto& ids) {
+            for (const auto& id : ids) {
+                UNIT_ASSERT_C(!blobs.contains(id), id);
+            }
+        };
+        auto commits = runtime.AddObserver<TEvTablet::TEvCommit>([&](auto& ev) {
+            if (ev->Get()->TabletID == node.Shard) {
+                checkGarbage(ev->Get()->GcLeft);
+            }
+        });
+        THashSet<ui32> collected;
+        auto gc = runtime.AddObserver<TEvBlobStorage::TEvCollectGarbage>([&](auto& ev) {
+            const auto& msg = *ev->Get();
+            if (msg.TabletId != node.Shard) {
+                return;
+            }
+            if (msg.DoNotKeep) {
+                checkGarbage(*msg.DoNotKeep);
+            }
+            if (msg.WriteSource == TWriteSource::DeleteHardBarrier) {
+                collected.insert(msg.Channel);
+            }
+        });
+
+        // Lose the notification after the local drop commits, before SchemeShard can delete the shard.
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> changed(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetOrigin() == node.Shard;
+        });
+        const auto tx = AsyncDropTable(node.Server, node.Sender, "/Root", "table-1");
+        runtime.WaitFor("committed table drop", [&] { return !changed.empty(); });
+        checkBlobs(NKikimrProto::OK);
+        changed.Stop();
+        RebootTablet(runtime, node.Shard, runtime.AllocateEdgeActor());
+        WaitTxNotification(node.Server, node.Sender, tx);
+        runtime.WaitFor("tablet deletion barriers", [&] {
+            return AllOf(blobs, [&](const auto& blob) { return collected.contains(blob.first.Channel()); });
+        });
+        checkBlobs(NKikimrProto::NODATA);
     }
 
     Y_UNIT_TEST(WithCompaction) {

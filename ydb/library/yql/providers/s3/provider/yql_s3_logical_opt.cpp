@@ -467,6 +467,27 @@ public:
 
         const auto maxFiles = std::max(State_->Configuration->MaxFilesPerQuery, State_->Configuration->MaxDirectoriesAndFilesPerQuery);
         if (count > maxFiles) {
+            if (State_->Configuration->UseRuntimeListing.GetOrDefault()) {
+                // Discovery can drop empty projected prefixes before we enforce the plan limit.
+                status = OptimizeExpr(input, output, [](const TExprNode::TPtr& n, TExprContext& ctx) {
+                    if (const auto parseSettings = TMaybeNode<TS3ParseSettings>(n)) {
+                        if (const auto settings = parseSettings.Cast().Settings(); settings && HasSetting(settings.Cast().Ref(), "projection")) {
+                            // The projection has been expanded. Remove it so this fallback runs only once.
+                            auto remaining = RemoveSetting(settings.Cast().Ref(), "projection", ctx);
+                            auto newSettings = AddSetting(*remaining, remaining->Pos(), "directories", {}, ctx);
+                            return ctx.ChangeChild(*n, TS3ParseSettings::idx_Settings, std::move(newSettings));
+                        }
+                    }
+                    return n;
+                }, ctx, TOptimizeExprSettings(nullptr));
+                if (status != TStatus::Ok) {
+                    if (status != TStatus::Error) {
+                        YQL_CLOG(INFO, ProviderS3) << "Restarting io discovery - projected S3 prefixes exceed the plan limit";
+                        ctx.Step.Repeat(TExprStep::DiscoveryIO);
+                    }
+                    return status;
+                }
+            }
             ctx.AddError(TIssue(
                 ctx.GetPosition(input->Pos()), TStringBuilder() << "Too many objects to read: " << count << ", but limit is " << maxFiles));
             return TStatus::Error;

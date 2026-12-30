@@ -75,6 +75,8 @@ public:
             for (auto response : RequestsResponse[key]) {
                 callback(response());
             }
+        } else if (DefaultDownloadHandler) {
+            DefaultDownloadHandler(std::move(url), std::move(headers), std::move(data), std::move(callback));
         } else if (DefaultResponse) {
             callback(DefaultResponse(url, headers, data));
         } else {
@@ -98,6 +100,10 @@ public:
         DefaultResponse = response;
     }
 
+    void SetDefaultDownloadHandler(TDownloadHandler handler) override {
+        DefaultDownloadHandler = std::move(handler);
+    }
+
     void AddDownloadResponse(TString url, THeaders headers, TString data, TDataResponse response) {
         auto& entry = RequestsResponse[TKeyType(url, headers, data)];
         entry.emplace_back(std::move(response));
@@ -106,6 +112,7 @@ public:
 private:
     std::unordered_map<TKeyType, std::vector<TDataResponse>, TKeyHash, TKeyEqual> RequestsResponse;
     TDataDefaultResponse DefaultResponse;
+    TDownloadHandler DefaultDownloadHandler;
 };
 }   // namespace
 

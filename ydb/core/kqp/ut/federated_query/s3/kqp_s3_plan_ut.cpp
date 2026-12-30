@@ -72,6 +72,133 @@ Y_UNIT_TEST_SUITE(KqpS3PlanTest) {
         UNIT_ASSERT_VALUES_EQUAL(sourceOp["ReadColumns"].GetArraySafe()[1].GetStringSafe(), "value");
     }
 
+    Y_UNIT_TEST(S3ProjectedPartitionsUseRuntimeListing) {
+        const TString bucket = "test_plan_s3_projected_partitions";
+        auto s3Client = MakeS3Client();
+        CreateBucket(bucket, s3Client);
+        for (int hour = 1; hour <= 3; ++hour) {
+            const TString content = fmt::format(R"json({{"key": "{}", "value": "trololo"}}
+                                                      {{"key": "ignored", "value": "hello world"}})json", hour);
+            UploadObject(bucket, fmt::format("events/hour={}/first.json", hour), content, s3Client);
+            UploadObject(bucket, fmt::format("events/hour={}/second.json", hour), content, s3Client);
+        }
+        UploadObject(bucket, "events/hour=1/ignored.txt", TEST_CONTENT, s3Client);
+        UploadObject(bucket, "sparse/hour=2/first.json", R"json({"key": "2", "value": "trololo"})json", s3Client);
+        UploadObject(bucket, "sparse/hour=2/second.json", R"json({"key": "2", "value": "trololo"})json", s3Client);
+
+        NKikimrConfig::TAppConfig appConfig;
+        auto* queryServiceConfig = appConfig.MutableQueryServiceConfig();
+        queryServiceConfig->SetAllExternalDataSourcesAreAvailable(true);
+        auto* s3Config = queryServiceConfig->MutableS3();
+        s3Config->SetMaxFilesPerQuery(3);
+        s3Config->SetMaxDirectoriesAndFilesPerQuery(3);
+        s3Config->SetMaxDiscoveryFilesPerQuery(3);
+        auto kikimr = NTestUtils::MakeKikimrRunner(appConfig);
+
+        auto tableClient = kikimr->GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+        const TString createSource = fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE projected_s3 WITH (
+                SOURCE_TYPE="ObjectStorage",
+                LOCATION="{location}",
+                AUTH_METHOD="NONE"
+            );
+        )sql", "location"_a = GetBucketLocation(bucket));
+        auto schemeResult = session.ExecuteSchemeQuery(createSource).GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        auto queryClient = kikimr->GetQueryClient();
+        const auto source = [](const char* path) -> TString {
+            return fmt::format(R"sql(projected_s3.`{}` WITH (
+                    FORMAT = json_each_row,
+                    FILE_PATTERN = "/*.json",
+                    SCHEMA (key Utf8 NOT NULL, value Utf8, hour Int32 NOT NULL),
+                    PARTITIONED_BY = (hour),
+                    projection = $projection
+                ))sql", path);
+        };
+        const auto makeQuery = [&](const char* path, int projectedHours, const char* columns, const TString& filter,
+                                   const TString& suffix) -> TString {
+            return fmt::format(R"sql(
+                PRAGMA s3.UseRuntimeListing = "true";
+                $projection = @@{{
+                    "projection.enabled": "true",
+                    "projection.hour.type": "integer",
+                    "projection.hour.min": "1",
+                    "projection.hour.max": "{projected_hours}",
+                    "storage.location.template": "hour=${{hour}}"
+                }}@@;
+                SELECT {columns} FROM {source}
+                {filter}
+                {suffix};
+            )sql", "source"_a = source(path), "projected_hours"_a = projectedHours, "columns"_a = columns, "filter"_a = filter,
+                "suffix"_a = suffix);
+        };
+        const auto makeFilter = [](int lastHour) -> TString {
+            return fmt::format(R"sql(WHERE hour <= {} AND value = "trololo")sql", lastHour);
+        };
+        const auto explain = [&](int lastHour) {
+            const auto sql = makeQuery("events/", 4, "value", makeFilter(lastHour), "LIMIT 1");
+            return queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().ExecMode(EExecMode::Explain))
+                .GetValueSync();
+        };
+
+        // One selected partition contains two files, below the compile-time limit.
+        const auto singlePartition = explain(1);
+        UNIT_ASSERT_C(singlePartition.IsSuccess(), singlePartition.GetIssues().ToString());
+
+        // Two selected partitions have four files. With runtime listing, EXPLAIN
+        // should only need their prefixes, which fit under the limit of three.
+        const auto twoPartitions = explain(2);
+        UNIT_ASSERT_C(twoPartitions.IsSuccess(), twoPartitions.GetIssues().ToString());
+        UNIT_ASSERT(twoPartitions.GetStats());
+        UNIT_ASSERT(twoPartitions.GetStats()->GetPlan());
+
+        const auto checkRead = [&](const char* path, int lastHour, const TVector<i32>& expectedHours) {
+            const auto sql = makeQuery(path, 4, "hour, key", makeFilter(lastHour), "ORDER BY hour, key");
+            const auto result = queryClient.ExecuteQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+            TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), expectedHours.size());
+            for (const i32 hour : expectedHours) {
+                UNIT_ASSERT(parser.TryNextRow());
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("hour").GetInt32(), hour);
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("key").GetUtf8(), std::to_string(hour));
+            }
+        };
+
+        checkRead("events/", 2, { 1, 1, 2, 2 });
+        // Four prefixes exceed the limit, but the only occupied partition fits in the shared discovery budget.
+        checkRead("sparse/", 4, { 2, 2 });
+
+        // The first input exceeds its discovery budget. The two other inputs fit and each shares a prefix with it.
+        const TString overlappingInputs = fmt::format(R"sql(
+            UNION ALL SELECT key FROM {0} WHERE hour = 1
+            UNION ALL SELECT key FROM {0} WHERE hour = 2
+        )sql", source("events/"));
+        const auto overBudget =
+            queryClient
+                .ExecuteQuery(makeQuery("events/", 4, "key", "WHERE hour <= 2 OR hour = 4", overlappingInputs), TTxControl::BeginTx().CommitTx())
+                .GetValueSync();
+        UNIT_ASSERT(!overBudget.IsSuccess());
+        const auto issues = overBudget.GetIssues().ToString();
+        UNIT_ASSERT_C(issues.find("The number of S3 listing entries exceeds the limit of 3") != TString::npos, issues);
+
+        // A pushed-down LIMIT creates one range even with a stage limit of 42.
+        const auto limitedQuery = TString(R"sql(PRAGMA ydb.MaxTasksPerStage = "42";)sql") + makeQuery("events/", 2, "*", {}, "LIMIT 1");
+        const auto limited =
+            queryClient.ExecuteQuery(limitedQuery, TTxControl::BeginTx().CommitTx(), TExecuteQuerySettings().StatsMode(EStatsMode::Full))
+                .GetValueSync();
+        UNIT_ASSERT_C(limited.IsSuccess(), limited.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(limited.GetResultSet(0).RowsCount(), 1);
+        UNIT_ASSERT(limited.GetStats());
+        UNIT_ASSERT(limited.GetStats()->GetPlan());
+        NJson::TJsonValue plan;
+        UNIT_ASSERT(NJson::ReadJsonTree(*limited.GetStats()->GetPlan(), &plan));
+        UNIT_ASSERT_C(FindPlanNodeByKv(plan, "RowsLimitHint", "1").IsDefined(), *limited.GetStats()->GetPlan());
+    }
+
     Y_UNIT_TEST(S3Sink) {
         {
             Aws::S3::S3Client s3Client = MakeS3Client();

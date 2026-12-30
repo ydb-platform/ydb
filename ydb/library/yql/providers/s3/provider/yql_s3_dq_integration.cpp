@@ -88,6 +88,16 @@ using namespace NYql::NS3Details;
 class TS3DqIntegration: public TDqIntegrationBase {
     static constexpr ui64 DefaultMaxPartitions = 1000;
 
+    static size_t GetPartitionLimit(size_t maxPartitions, std::optional<ui64> rowsLimitHint) {
+        constexpr ui64 maxTaskRatio = 20;
+        const size_t limit = maxPartitions ? maxPartitions : DefaultMaxPartitions;
+        return rowsLimitHint ? std::min<ui64>(limit, std::max(*rowsLimitHint / maxTaskRatio, ui64{ 1 })) : limit;
+    }
+
+    static size_t GetRuntimePartitionCount(size_t pathCount, bool hasDirectories, size_t maxPartitions) {
+        return hasDirectories ? maxPartitions : Min(pathCount, maxPartitions);
+    }
+
 public:
     explicit TS3DqIntegration(TS3State::TPtr state)
         : State_(state)
@@ -120,18 +130,13 @@ public:
             }
         }
 
-        constexpr ui64 maxTaskRatio = 20;
-        size_t maxPartitions = settings.MaxPartitions ? settings.MaxPartitions : DefaultMaxPartitions;
-        if (!maxPartitions || (mbLimitHint && maxPartitions > *mbLimitHint / maxTaskRatio)) {
-            maxPartitions = std::max(*mbLimitHint / maxTaskRatio, ui64{ 1 });
-            YQL_CLOG(TRACE, ProviderS3) << "limited max partitions to " << maxPartitions;
-        }
+        const size_t maxPartitions = GetPartitionLimit(settings.MaxPartitions, mbLimitHint);
 
         const auto useRuntimeListing = State_->Configuration->UseRuntimeListing.GetOrDefault();
 
         YQL_CLOG(DEBUG, ProviderS3) << " useRuntimeListing=" << useRuntimeListing;
         if (useRuntimeListing) {
-            size_t partitionCount = hasDirectories ? maxPartitions : Min(parts.size(), maxPartitions);
+            const size_t partitionCount = GetRuntimePartitionCount(parts.size(), hasDirectories, maxPartitions);
             partitions.reserve(partitionCount);
             for (size_t i = 0; i < partitionCount; ++i) {
                 NS3::TRange range;
@@ -574,7 +579,8 @@ public:
                         ythrow yexception() << "Unknown 'pathpatternvariant': " << pathPatternVariantValue -> second;
                     }
                 }
-                auto consumersCount = hasDirectories ? (maxPartitions ? maxPartitions : DefaultMaxPartitions) : paths.size();
+                const auto consumersCount =
+                    GetRuntimePartitionCount(paths.size(), hasDirectories, GetPartitionLimit(maxPartitions, TryExtractLimitHint(settings)));
 
                 auto fileQueuePrefetchSize =
                     State_->Configuration->FileQueuePrefetchSize.Get().GetOrElse(consumersCount * srcDesc.GetParallelDownloadCount() * 3);
@@ -590,12 +596,17 @@ public:
                 YQL_ENSURE(NActors::TlsActivationContext,
                     "Using setting `PRAGMA s3.UseRuntimeListing = \"TRUE\"` requires an actor system. Disable this option or run the query in "
                     "an environment with actors.");   // TODO: move actor creation elsewhere
+                // EXPLAIN also creates the queue. Wait for a reader before listing projected prefixes.
+                const bool deferredListing = hasDirectories && srcDesc.GetSettings().find("projection") != srcDesc.GetSettings().end();
+                if (deferredListing) {
+                    srcDesc.MutableSettings()->insert({ "fileQueueDeferredListing", "true" });
+                }
                 auto fileQueueActor = NActors::TActivationContext::ActorSystem()->Register(
                     NDq::CreateS3FileQueueActor(0ul, std::move(paths), fileQueuePrefetchSize, fileSizeLimit, readLimit, useRuntimeListing,
                         consumersCount, fileQueueBatchSizeLimit, fileQueueBatchObjectCountLimit, State_->Gateway, State_->GatewayRetryPolicy,
                         connect.Url, TS3Credentials(State_->CredentialsFactory, State_->Configuration->Tokens.at(cluster)), pathPattern,
-                        pathPatternVariant, NS3Lister::ES3PatternType::Wildcard, State_->Configuration->AllowLocalFiles),
-                    NActors::TMailboxType::HTSwap, State_->ExecutorPoolId);
+                        pathPatternVariant, NS3Lister::ES3PatternType::Wildcard, State_->Configuration->AllowLocalFiles, nullptr,
+                        deferredListing), NActors::TMailboxType::HTSwap, State_->ExecutorPoolId);
 
                 NActorsProto::TActorId protoId;
                 ActorIdToProto(fileQueueActor, &protoId);

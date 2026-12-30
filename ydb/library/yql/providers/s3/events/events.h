@@ -61,8 +61,9 @@ struct TEvS3Provider {
 
     struct TEvUpdateConsumersCount
         : public NActors::TEventPB<TEvUpdateConsumersCount, NS3::FileQueue::TEvUpdateConsumersCount, EvUpdateConsumersCount> {
-        explicit TEvUpdateConsumersCount(ui64 consumersCountDelta = 0) {
+        explicit TEvUpdateConsumersCount(ui64 consumersCountDelta = 0, bool finished = false) {
             Record.SetConsumersCountDelta(consumersCountDelta);
+            Record.SetConsumerFinished(finished);
         }
     };
 

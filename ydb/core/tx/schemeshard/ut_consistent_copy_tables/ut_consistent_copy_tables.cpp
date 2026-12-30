@@ -71,6 +71,182 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         }
     }
 
+    Y_UNIT_TEST(BackupCopyWindowAndReplyBatchesAfterReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& config = runtime.GetAppData().SchemeShardConfig;
+        config.SetMaxBackupCopyProposalsInFlight(1);
+        config.SetBackupPreparedBatchSize(16);
+        config.SetBackupSchemaChangedBatchSize(16);
+
+        ui64 txId = 100;
+        for (const char* name : {"A", "B"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 3
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        const ui64 copyId = ++txId;
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTransaction().GetTxId() == copyId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == copyId && ev->Get()->IsPrepared();
+        });
+        TestConsistentCopyTables(runtime, copyId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/A"
+                DstPath: "/MyRoot/CopyA"
+                IsBackup: true
+            }
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/B"
+                DstPath: "/MyRoot/CopyB"
+                IsBackup: true
+            }
+        )");
+
+        // One slot per suboperation, both parts share the same transaction id.
+        auto initialWindow = [&] {
+            runtime.WaitFor("two independent copy windows", [&]{ return prepared.size() >= 2; });
+            env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+            UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 2u);
+            TSet<ui64> origins;
+            for (const auto& ev : prepared) {
+                UNIT_ASSERT(origins.insert(ev->Get()->Record.GetOrigin()).second);
+            }
+            return origins;
+        };
+        const auto initial = initialWindow();
+        TBlockEvents<NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        prepared.Unblock();
+        // Switching suboperations drains the first reply. Hold the tail of
+        // the second one and lose it on restart, together with both cursors.
+        runtime.WaitFor("one window advanced, one flush held", [&] {
+            return !flush.empty() && !prepared.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(prepared.size(), 1u);
+        UNIT_ASSERT(!initial.contains(prepared.front()->Get()->Record.GetOrigin()));
+        UNIT_ASSERT(plans.empty());
+        prepared.clear();
+        flush.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        UNIT_ASSERT(initialWindow() == initial);
+        UNIT_ASSERT(plans.empty());
+
+        TSet<ui64> participants;
+        auto observe = runtime.AddObserver<TEvDataShard::TEvProposeTransactionResult>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTxId() == copyId && ev->Get()->IsPrepared()) {
+                participants.insert(ev->Get()->Record.GetOrigin());
+            }
+        });
+        prepared.Stop().Unblock();
+        runtime.WaitFor("single joint copy proposal", [&]{ return !plans.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(participants.size(), 12u);
+        UNIT_ASSERT(participants.insert(TTestTxConfig::SchemeShard).second);
+        const auto& proposal = plans.front()->Get()->Record.GetTransaction();
+        UNIT_ASSERT_VALUES_EQUAL(proposal.AffectedSetSize(), participants.size());
+        for (const auto& item : proposal.GetAffectedSet()) {
+            UNIT_ASSERT(participants.erase(item.GetTabletId()));
+        }
+        UNIT_ASSERT(participants.empty());
+        observe.Remove();
+        plans.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyId);
+        for (const char* name : {"CopyA", "CopyB"}) {
+            const auto result = DescribePath(runtime, Sprintf("/MyRoot/%s", name), true, true);
+            TestDescribeResult(result, {NLs::PathExist, NLs::IsBackupTable(true)});
+            UNIT_ASSERT_VALUES_EQUAL(result.GetPathDescription().TablePartitionsSize(), 3);
+        }
+    }
+
+    void CheckCopyProposalWindow(ui32 limit, bool backup, bool reboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().SchemeShardConfig.SetMaxBackupCopyProposalsInFlight(limit);
+
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Source"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 4
+        )");
+        env.TestWaitNotification(runtime, 100);
+
+        ui64 replayOrigin = 0;
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> prepared(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTxId() == 101 && record.GetOrigin() != replayOrigin &&
+                record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED;
+        });
+        TestCreateTable(runtime, 101, "/MyRoot", Sprintf(R"(
+            Name: "Copy"
+            CopyFromTable: "/MyRoot/Source"
+            IsBackup: %s
+        )", backup ? "true" : "false"));
+
+        const size_t total = 8; // Four source and four destination shards.
+        const size_t window = backup && limit ? limit : total;
+        runtime.WaitFor("initial proposals", [&] { return prepared.size() >= window; });
+        env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(prepared.size(), window);
+
+        if (reboot) {
+            prepared.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            runtime.WaitFor("recovered window", [&] { return prepared.size() >= window; });
+            env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+            UNIT_ASSERT_VALUES_EQUAL(prepared.size(), window);
+        }
+
+        THashSet<ui64> origins;
+        for (size_t i = 0; i < total - window; ++i) {
+            const auto& reply = prepared.front();
+            const auto recipient = reply->GetRecipientRewrite();
+            const auto sender = reply->Sender;
+            const auto record = reply->Get()->Record;
+            UNIT_ASSERT(origins.insert(record.GetOrigin()).second);
+            prepared.Unblock(1);
+            runtime.WaitFor("replacement proposal", [&] { return prepared.size() >= window; });
+            if (i == 0) {
+                // Duplicate PREPARED must not release a second slot.
+                replayOrigin = record.GetOrigin();
+                auto duplicate = MakeHolder<TEvDataShard::TEvProposeTransactionResult>();
+                duplicate->Record.CopyFrom(record);
+                runtime.Send(recipient, sender, duplicate.Release());
+            }
+            env.SimulateSleep(runtime, TDuration::MilliSeconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(prepared.size(), window);
+        }
+        for (const auto& ev : prepared) {
+            UNIT_ASSERT(origins.insert(ev->Get()->Record.GetOrigin()).second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(origins.size(), total);
+        prepared.Stop().Unblock();
+        env.TestWaitNotification(runtime, 101);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Copy", true), {NLs::IsBackupTable(backup)});
+    }
+
+    Y_UNIT_TEST(BackupCopyProposalWindow) {
+        CheckCopyProposalWindow(3, true, false);
+    }
+
+    Y_UNIT_TEST(BackupCopyProposalWindowReboot) {
+        CheckCopyProposalWindow(1, true, true);
+    }
+
+    Y_UNIT_TEST(BackupCopyProposalWindowDisabled) {
+        CheckCopyProposalWindow(0, true, false);
+    }
+
+    Y_UNIT_TEST(RegularCopyBypassesBackupCopyProposalWindow) {
+        CheckCopyProposalWindow(2, false, false);
+    }
+
     Y_UNIT_TEST(ConsistentCopyTableWithGlobalSyncIndex) {
         ConsistentCopyTableWithIndex(R"(
             IndexDescription {

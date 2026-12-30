@@ -68,4 +68,7 @@ message TSchemeShardConfig {
     // Max SchemaChanged notifications per transaction for backup copies and
     // drops. 0 or 1 disables batching. Values above 256 are capped.
     optional uint32 BackupSchemaChangedBatchSize = 18 [default = 0];
+
+    // Limit unconfirmed proposals for a backup CopyTable part. Zero means unlimited.
+    optional uint32 MaxBackupCopyProposalsInFlight = 19 [default = 0];
 }

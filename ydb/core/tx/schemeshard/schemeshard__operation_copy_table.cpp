@@ -339,6 +339,38 @@ class TConfigureParts: public TSubOperationState {
 private:
     TOperationId OperationId;
 
+    // This round is volatile, like the messages already bound to pipes. On
+    // restart ProgressState builds fresh proposals for the entire copy.
+    TVector<TShardProposal> Proposals;
+    size_t NextProposal = 0;
+    THashSet<TTabletId> InFlight;
+    TMessageSeqNo SeqNo;
+    ui32 Limit = 0;
+
+    void Dispatch(TOperationContext& context) {
+        while (NextProposal < Proposals.size() && (!Limit || InFlight.size() < Limit)) {
+            auto& p = Proposals[NextProposal++];
+            if (Limit) {
+                InFlight.insert(p.TabletId);
+            }
+            YDB_LOG_DEBUG_CTX(context.Ctx, "Propose modify scheme on datashard",
+                {"datashard", p.TabletId},
+                {"shardIdx", p.ShardIdx},
+                {"operationId", OperationId},
+                {"seqNo", SeqNo},
+            );
+
+            context.OnComplete.BindMsgToPipe(OperationId, p.TabletId, p.ShardIdx,
+                TEvDataShard::TEvProposeTransaction::EventType, std::move(p.Fragments)
+            );
+        }
+        if (NextProposal == Proposals.size()) {
+            // Once everything has been sent the common collector handles duplicates.
+            TVector<TShardProposal>().swap(Proposals);
+            InFlight.clear();
+        }
+    }
+
 public:
     TConfigureParts(TOperationId id)
         : OperationId(id)
@@ -350,6 +382,14 @@ public:
         YDB_LOG_DEBUG_CTX(context.Ctx, "",
             {"message", ev->Get()->Record.ShortDebugString()},
         );
+
+        if (!Proposals.empty() && ev->Get()->IsPrepared()) {
+            if (!InFlight.erase(TTabletId(ev->Get()->Record.GetOrigin()))) {
+                // A duplicate or a late reply for an unsent shard cannot free a slot.
+                return false;
+            }
+            Dispatch(context);
+        }
 
         return NTableState::CollectProposeTransactionResults(OperationId, ev, context);
     }
@@ -469,22 +509,16 @@ public:
             .CreateCdcNotice = createCdcNotice,
         };
 
-        auto proposals = NCopyTable::BuildConfigurePartsProposals(inputs);
-
-        for (auto& p : proposals) {
-            YDB_LOG_DEBUG_CTX(context.Ctx, "Propose modify scheme on datashard",
-                {"datashard", p.TabletId},
-                {"shardIdx", p.ShardIdx},
-                {"operationId", OperationId},
-                {"seqNo", seqNo},
-            );
-
-            context.OnComplete.BindMsgToPipe(OperationId, p.TabletId, p.ShardIdx,
-                TEvDataShard::TEvProposeTransaction::EventType, std::move(p.Fragments)
-            );
-        }
-
+        // Planning always waits for every participant, including the unsent ones.
         txState->UpdateShardsInProgress();
+        Proposals = NCopyTable::BuildConfigurePartsProposals(inputs);
+        NextProposal = 0;
+        InFlight.clear();
+        SeqNo = seqNo;
+        Limit = dstTableInfo->IsBackup && !useIncrementalBackup
+            ? AppData(context.Ctx)->SchemeShardConfig.GetMaxBackupCopyProposalsInFlight()
+            : 0;
+        Dispatch(context);
         return false;
     }
 };

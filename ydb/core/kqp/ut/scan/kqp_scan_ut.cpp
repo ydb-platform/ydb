@@ -104,10 +104,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         settings.SetWithSampleTables(false);
         auto* tableService = settings.AppConfig.MutableTableServiceConfig();
         tableService->SetEnableNewRBO(true);
+        DisableDetailedRboFallbacks(*tableService);
         tableService->SetEnableFallbackToYqlOptimizer(false);
         // Detailed fallback policies also enable legacy retries; keep this test on NewRBO.
-        tableService->SetEnableFallbackOnDML(false);
-        tableService->SetEnableFallbackOnMultipleStatements(false);
         tableService->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         tableService->SetEnableAstCache(AstCache);
         tableService->SetEnableKqpScanQuerySourceRead(true);

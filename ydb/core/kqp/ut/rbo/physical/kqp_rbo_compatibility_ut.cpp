@@ -90,6 +90,7 @@ Y_UNIT_TEST_SUITE(KqpRboCompatibility) {
     Y_UNIT_TEST(ManyJoinsWithDecimalRanges) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        DisableDetailedRboFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
         TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));

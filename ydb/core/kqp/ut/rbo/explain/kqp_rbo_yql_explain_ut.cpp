@@ -219,6 +219,7 @@ void CreateOriginalRowsHintTables(TKikimrRunner& kikimr) {
 NKikimrConfig::TAppConfig CreateExpressionPrintingTestAppConfig() {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    DisableDetailedRboFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     return appConfig;
 }

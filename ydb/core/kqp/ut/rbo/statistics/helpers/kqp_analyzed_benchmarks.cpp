@@ -55,7 +55,9 @@ void ConfigureBenchmark(Tests::TServerSettings& settings, const NJson::TJsonValu
     config->SetDqHashOperatorsUseBlocks(true);
     config->SetEnableWindowFunctionsV2(true);
     config->SetEnableFallbackToYqlOptimizer(false);
+    config->SetEnableFallbackOnDML(false);
     config->SetEnableFallbackOnMultipleStatements(false);
+    config->SetEnableFallbackOnRowTables(false);
     config->SetEnableKqpDataQueryStreamIdxLookupJoin(false);
     config->SetEnableOrderOptimizaionFSM(true);
     config->SetEnableQueryServiceSpilling(true);

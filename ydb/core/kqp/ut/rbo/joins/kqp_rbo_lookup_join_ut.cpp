@@ -459,6 +459,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoins) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        DisableDetailedRboFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
         appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
@@ -1001,6 +1002,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoins) {
         auto runQueries = [&](bool newRbo) {
             NKikimrConfig::TAppConfig appConfig;
             appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
+            DisableDetailedRboFallbacks(*appConfig.MutableTableServiceConfig());
             if (!PhysicalStagePeephole) {
                 appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
             }

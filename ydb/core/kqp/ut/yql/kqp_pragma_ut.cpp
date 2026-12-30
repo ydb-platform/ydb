@@ -83,6 +83,7 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
             NKikimrConfig::TAppConfig appConfig;
             auto* tableServiceConfig = appConfig.MutableTableServiceConfig();
             tableServiceConfig->SetEnableNewRBO(true);
+            DisableDetailedRboFallbacks(*tableServiceConfig);
             tableServiceConfig->SetEnableFallbackToYqlOptimizer(false);
             if (!serviceDefault) {
                 tableServiceConfig->SetEnableNewRBOPhysicalStagePeephole(false);

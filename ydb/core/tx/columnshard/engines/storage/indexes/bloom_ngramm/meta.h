@@ -105,9 +105,19 @@ protected:
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
+<<<<<<< HEAD
     virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
         AFL_VERIFY(TBase::DoDeserializeFromProto(proto));
         AFL_VERIFY(proto.HasBloomNGrammFilter());
+=======
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
+        if (auto status = TBase::DoDeserializeFromProto(proto); status.IsFail()) {
+            return status;
+        }
+        if (!proto.HasBloomNGrammFilter()) {
+            return TConclusionStatus::Fail("Missing BloomNGrammFilter section");
+        }
+>>>>>>> 385188b137f (index validations have been added (#63638))
         const auto& bFilter = proto.GetBloomNGrammFilter();
 
         {
@@ -115,27 +125,30 @@ protected:
             if (conclusion.IsFail()) {
                 YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                     {"indexParsing", conclusion.GetErrorMessage()});
-                return false;
+                return conclusion;
             }
         }
 
         if (!MutableDataExtractor().DeserializeFromProto(bFilter.GetDataExtractor())) {
-            return false;
+            return TConclusionStatus::Fail("Invalid Bloom ngram data extractor");
         }
 
         if (!bFilter.HasColumnId() || !bFilter.GetColumnId()) {
-            return false;
+            return TConclusionStatus::Fail("Bloom ngram index column id cannot be zero");
         }
 
         Request = TRequestSettings::FromProtoFilter(bFilter);
         if (auto c = ValidateRequest(); c.IsFail()) {
             YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                 {"indexParsing", c.GetErrorMessage()});
-            return false;
+            return c;
         }
 
         AddColumnId(bFilter.GetColumnId());
-        return Initialize();
+        if (!Initialize()) {
+            return TConclusionStatus::Fail("Cannot initialize Bloom ngram index");
+        }
+        return TConclusionStatus::Success();
     }
 
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const override {
@@ -151,6 +164,8 @@ protected:
 
 public:
     TIndexMeta() = default;
+
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
 
     TIndexMeta(const ui32 indexId, const TString& indexName, const TString& storageId, const bool inheritPortionIndex, const ui32 columnId,
         const TReadDataExtractorContainer& dataExtractor, const std::shared_ptr<IBitsStorageConstructor>& bitsStorageConstructor,

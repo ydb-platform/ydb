@@ -29,6 +29,7 @@
 #include <util/string/builder.h>
 
 #include <array>
+#include <type_traits>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -824,6 +825,18 @@ struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeS
         {
             TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
 
+            if constexpr (std::is_same_v<TReplies, TVector<TEvDataShard::TEvSchemaChanged::TPtr>>) {
+                // An earlier item can finish the last shard and enqueue all ACKs.
+                // A restarted shard in the same batch still needs its own ACK,
+                // even when the new state would normally ignore the notification.
+                const auto* tx = Self->FindTx(OperationId);
+                if (!tx || tx->State == TTxState::Done || tx->State == TTxState::CopyTableBarrier ||
+                    tx->State == TTxState::ProposedDeleteParts) {
+                    OutOfScopeEventHandler<TEvType>(ev, context);
+                    return;
+                }
+            }
+
             if (part) {
                 YDB_LOG_CREATE_CONTEXT(
                     {"subopId", OperationId},
@@ -965,6 +978,9 @@ void TSchemeShard::FlushBackupReplies(const TActorContext& ctx) {
     if (!PendingBackupPrepared.empty()) {
         using TTx = TTxOperationReply<TEvDataShard::TEvProposeTransactionResult, decltype(PendingBackupPrepared)>;
         Execute(new TTx(this, PendingBackupReplyOp, std::exchange(PendingBackupPrepared, {})), ctx);
+    } else if (!PendingBackupSchemaChanged.empty()) {
+        using TTx = TTxOperationReply<TEvDataShard::TEvSchemaChanged, decltype(PendingBackupSchemaChanged)>;
+        Execute(new TTx(this, PendingBackupReplyOp, std::exchange(PendingBackupSchemaChanged, {})), ctx);
     }
     PendingBackupReplyOp = InvalidOperationId;
 }

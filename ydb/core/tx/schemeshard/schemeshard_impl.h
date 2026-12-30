@@ -315,6 +315,7 @@ public:
     // A single partial batch per tablet, flushed on a suboperation change.
     TOperationId PendingBackupReplyOp = InvalidOperationId;
     TVector<TEvDataShard::TEvProposeTransactionResult::TPtr> PendingBackupPrepared;
+    TVector<TEvDataShard::TEvSchemaChanged::TPtr> PendingBackupSchemaChanged;
     bool BackupReplyFlushScheduled = false;
 
     template <EventBasePtr TEvPtr>

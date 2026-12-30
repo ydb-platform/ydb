@@ -818,6 +818,7 @@ void TSchemeShard::Clear() {
     Operations.clear();
     PendingBackupReplyOp = InvalidOperationId;
     PendingBackupPrepared.clear();
+    PendingBackupSchemaChanged.clear();
     BackupReplyFlushScheduled = false;
     Publications.clear();
     TxInFlight.clear();
@@ -7033,7 +7034,11 @@ void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActor
         return;
     }
 
-    Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
+    const TOperationId id(txId, partId);
+    if (!TryBatchBackupReply(id, ev, PendingBackupSchemaChanged,
+            AppData(ctx)->SchemeShardConfig.GetBackupSchemaChangedBatchSize(), ctx)) {
+        Execute(CreateTxOperationReply(id, ev), ctx);
+    }
 }
 
 void TSchemeShard::Handle(TEvDataShard::TEvStateChanged::TPtr &ev, const TActorContext &ctx) {
@@ -7849,7 +7854,8 @@ bool TSchemeShard::TryBatchBackupReply(TOperationId id, TEvPtr& ev, TVector<TEvP
         return false;
     }
 
-    if (PendingBackupReplyOp != id) {
+    // Keep a single partial batch even if replies from different stages interleave.
+    if (PendingBackupReplyOp != id || replies.empty()) {
         FlushBackupReplies(ctx);
         PendingBackupReplyOp = id;
     }

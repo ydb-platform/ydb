@@ -1190,6 +1190,79 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/BackupTable", true), {NLs::IsBackupTable(true)});
     }
 
+    Y_UNIT_TEST(BackupSchemaChangedBatchOnDrop) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        StartBackupCopy(runtime, env, 102);
+        env.TestWaitNotification(runtime, 102);
+
+        runtime.GetAppData().SchemeShardConfig.SetBackupSchemaChangedBatchSize(3);
+        TBlockEvents<NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        TBlockEvents<TEvDataShard::TEvSchemaChangedResult> acks(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == 103;
+        });
+        THashSet<TActorId> expected;
+        auto observe = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& ev) {
+            if (ev->Get()->Record.GetTxId() == 103) {
+                expected.insert(ev->Get()->GetSource());
+            }
+        });
+        const auto before = CompletedReplies(runtime, "TxDataShardSchemaChanged");
+        TestDropTable(runtime, 103, "/MyRoot", "BackupTable");
+        runtime.WaitFor("pending SchemaChanged notifications", [&] { return !flush.empty(); });
+        env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardSchemaChanged") - before, 1u);
+        UNIT_ASSERT(acks.empty());
+
+        flush.Stop().Unblock();
+        runtime.WaitFor("one ACK for each dropped shard", [&] { return acks.size() == 4; });
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardSchemaChanged") - before, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(expected.size(), 4u);
+        for (const auto& ack : acks) {
+            UNIT_ASSERT_VALUES_EQUAL(expected.erase(ack->Recipient), 1u);
+        }
+        UNIT_ASSERT(expected.empty());
+        observe.Remove();
+        acks.Stop().Unblock();
+        env.TestWaitNotification(runtime, 103);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/BackupTable"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(BackupSchemaChangedBatchAcksLateGeneration) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().SchemeShardConfig.SetBackupSchemaChangedBatchSize(16);
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> changes(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == 102;
+        });
+        StartBackupCopy(runtime, env, 102);
+        runtime.WaitFor("all data shards changed", [&] { return changes.size() == 8; });
+
+        const auto before = CompletedReplies(runtime, "TxDataShardSchemaChanged");
+        const auto& original = changes.front();
+        const auto& record = original->Get()->Record;
+        const auto restarted = runtime.AllocateEdgeActor();
+        auto replay = MakeHolder<TEvDataShard::TEvSchemaChanged>(
+            restarted, record.GetOrigin(), record.GetState(), record.GetTxId(),
+            record.GetStep(), record.GetGeneration() + 1);
+        const auto destination = original->GetRecipientRewrite();
+        TBlockEvents<NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        changes.Stop().Unblock();
+        runtime.WaitFor("pending batch", [&] { return !flush.empty(); });
+        env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+
+        // Enqueue a new generation after the final notification in the same batch.
+        runtime.Send(new IEventHandle(destination, restarted, replay.Release()), 0, true);
+        env.SimulateSleep(runtime, TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardSchemaChanged"), before);
+        flush.Stop().Unblock();
+        auto ack = runtime.GrabEdgeEvent<TEvDataShard::TEvSchemaChangedResult>(restarted);
+        UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetTxId(), 102u);
+        env.TestWaitNotification(runtime, 102);
+        UNIT_ASSERT_VALUES_EQUAL(CompletedReplies(runtime, "TxDataShardSchemaChanged") - before, 1u);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/BackupTable", true), {NLs::IsBackupTable(true)});
+    }
+
     Y_UNIT_TEST(CannotCopyBackupTable) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

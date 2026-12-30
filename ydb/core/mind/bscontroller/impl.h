@@ -2833,7 +2833,8 @@ private:
     void FillBridgeSyncNodeRate(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update);
     void HandleRetrySyncers();
 
-    bool IsSyncTargetDropped(const TSyncerState& syncerState); // see TGroupInfo::IsBridgePartDropped
+    // the target is going away: it is a part being dropped (see TGroupInfo::IsBridgePartDropped), or it is deleted already
+    bool IsSyncTargetDropped(const TSyncerState& syncerState);
     void SerializeSyncers(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update,
         TSet<TGroupId>& groupIdsToRead);
 

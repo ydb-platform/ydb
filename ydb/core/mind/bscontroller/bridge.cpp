@@ -2043,6 +2043,9 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
                 retryAt = Min(retryAt, syncerState.NotBefore);
                 continue; // the syncer has failed recently, it is started later
             }
+            if (IsSyncTargetDropped(syncerState)) {
+                continue; // the target is going away
+            }
 
             const NKikimrBlobStorage::TGroupInfo *bridgeGroupInfo = nullptr;
             const TGroupInfo *proxyGroup = FindGroup(syncerState.BridgeProxyGroupId);
@@ -2082,8 +2085,6 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
                 if (!bridgePile || (!upgradeSync && !reconcile &&
                         bridgePile->State != NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2)) {
                     continue; // can't start syncing yet
-                } else if (proxyGroup && proxyGroup->IsBridgePartDropped(bridgePileId, poolBridgeMode)) {
-                    continue; // the part is going away
                 }
 
                 const auto *groupPile = NBridge::GetGroupPile(state, bridgePileId);
@@ -2550,10 +2551,13 @@ void TBlobStorageController::CommitStandbyPromotion(TSyncerState& syncerState, T
 }
 
 bool TBlobStorageController::IsSyncTargetDropped(const TSyncerState& syncerState) {
+    if (StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
+        return false;
+    }
     const TGroupInfo *group = FindGroup(syncerState.BridgeProxyGroupId);
     const TGroupInfo *target = FindGroup(syncerState.TargetGroupId);
-    if (!group || !target) {
-        return false;
+    if (!group || !group->BridgeGroupInfo || !target || !target->BridgePileId) {
+        return true; // it isn't a sync target anymore, but the transaction is not completed yet (see CommitSyncerUpdates)
     }
     const auto it = StoragePools.find(group->StoragePoolId);
     return it != StoragePools.end() && group->IsBridgePartDropped(target->BridgePileId, it->second.BridgeMode);
@@ -2565,8 +2569,8 @@ void TBlobStorageController::SerializeSyncers(TNodeId nodeId, NKikimrBlobStorage
         const auto& [nodeId, syncerState] = *it;
 
         // The syncer holds its slot and the share of the rate until the transaction dropping the part completes, while the
-        // new group generation is visible already. The node must not run the syncer with it, as its report coming after the
-        // slot has been given to others would look valid.
+        // changed groups are visible already. The node must not run the syncer with the new group generation, as its report
+        // coming after the slot has been given to others would look valid.
         if (IsSyncTargetDropped(*syncerState)) {
             continue;
         }
@@ -2957,16 +2961,6 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
     }
 
     for (const TGroupId groupId : targetGroupIds) {
-        if (const auto it = TargetGroupToSyncerState.find(groupId); it != TargetGroupToSyncerState.end()) {
-            TSyncerState& syncerState = it->second;
-            for (TNodeId nodeId : syncerState.NodeIds | std::views::keys) {
-                const size_t n = NodeToSyncerState.erase({nodeId, &syncerState});
-                BridgeSyncNodeRatesDirty = true;
-                Y_ABORT_UNLESS(n == 1);
-            }
-            VerticalSyncTargets.erase(groupId);
-            TargetGroupToSyncerState.erase(it);
-        }
         if (BridgeSyncState.erase(groupId)) {
             NIceDb::TNiceDb(txc.DB).Table<Schema::BridgeSyncState>().Key(groupId.GetRawId()).Delete();
         }
@@ -2976,8 +2970,29 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
     }
 
     if (!targetGroupIds.empty()) {
-        // the pile may have been waiting only for the dropped targets to get synced
-        state.Callbacks.push_back([this] {
+        // The syncers of these targets run until their nodes are told to stop them, which can't be done before the commit, so
+        // they keep their slots and shares of the rate until then. A disconnected node can't be told, but its syncer can't
+        // copy anything anymore.
+        state.Callbacks.push_back([this, groupIds = std::move(targetGroupIds)] {
+            THashSet<TNodeId> nodeIds;
+            for (const TGroupId groupId : groupIds) {
+                const auto it = TargetGroupToSyncerState.find(groupId);
+                if (it == TargetGroupToSyncerState.end()) {
+                    continue;
+                }
+                TSyncerState& syncerState = it->second;
+                for (TNodeId nodeId : syncerState.NodeIds | std::views::keys) {
+                    nodeIds.insert(nodeId);
+                    const size_t numErased = NodeToSyncerState.erase({nodeId, &syncerState});
+                    Y_ABORT_UNLESS(numErased == 1);
+                    BridgeSyncNodeRatesDirty = true;
+                }
+                VerticalSyncTargets.erase(groupId);
+                TargetGroupToSyncerState.erase(it);
+                SysViewChangedGroups.insert(groupId);
+            }
+            SendSyncersToNodes(nodeIds);
+            // the pile may have been waiting only for the dropped targets to get synced
             CheckUnsyncedBridgePiles();
             ScheduleSyncers();
         });

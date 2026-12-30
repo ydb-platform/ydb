@@ -1587,7 +1587,6 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         request.AddCommand()->MutableDeleteSpecificGroups()->AddGroupIds(*it);
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-        tracker.Release(env, vertical); // the node learns that the group is gone when it reports the syncer
         env.Sim(TDuration::Seconds(5));
 
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
@@ -1595,6 +1594,64 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         UNIT_ASSERT_VALUES_UNEQUAL(next, vertical);
         UNIT_ASSERT(test.Finish(next) == std::vector<ui32>{next});
         test.FinishSync(1);
+    }
+
+    // The syncer of the deleted group keeps its slot until BSC has committed the deletion and tells the node to stop it, even if
+    // it finishes in the meantime. The deleted groups waiting for slots don't get them.
+    Y_UNIT_TEST_TWIN(DeletedGroupKeepsSlotWhileCommitting, finishes) {
+        constexpr ui32 limit = 2;
+        TLimitedSyncersEnv test(limit);
+        auto& env = test.Env;
+        auto& tracker = test.Tracker;
+        const auto running = test.GetRunning();
+        const ui32 deleted = *running.begin();
+        const ui32 other = *running.rbegin();
+        NBridgeTest::WaitUntil(env, [&] { return tracker.FindHeld(deleted) && tracker.FindHeld(other); }, "syncers finished",
+            TDuration::Seconds(1));
+
+        // delete all the groups but the other running one and the last one in the queue, which is behind the deleted ones
+        std::map<ui32, ui32> targets; // target -> group
+        for (const ui32 groupId : env.GetGroups()) {
+            targets.emplace(NBridgeTest::GetGroupInfo(env, groupId).GetBridgeGroupState().GetPile(1).GetGroupId(), groupId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(targets.size(), test.NumGroups);
+        const ui32 last = targets.rbegin()->first;
+        UNIT_ASSERT(!running.contains(last));
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDeleteSpecificGroups();
+        for (const auto& [target, groupId] : targets) {
+            if (target != other && target != last) {
+                cmd->AddGroupIds(groupId);
+            }
+        }
+
+        NBridgeTest::TFilterChain chain(env);
+        chain.Add([&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return tracker.OnEvent(nodeId, ev); });
+        std::optional<NKikimrBlobStorage::TConfigResponse> response;
+        auto& commits = NBridgeTest::InvokeWithHeldCommit(env, chain, request, response);
+        env.Sim(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(commits.HasHeld());
+        const size_t numStarted = tracker.Started.size();
+        if (finishes) {
+            tracker.Release(env, deleted);
+            env.Sim(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted);
+        }
+        tracker.Release(env, other);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(!response);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted + 1); // the slot of the other group is taken only
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, last);
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRunning().contains(deleted), !finishes);
+
+        commits.Release();
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_C(response->GetSuccess(), response->GetErrorDescription());
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted + 2); // the slot of the deleted group is taken too
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, other);
+        UNIT_ASSERT(test.GetRunning() == (std::set<ui32>{other, last}));
+        test.FinishSync(limit);
     }
 
     // The first group to finish a stage after the pile has got back anew is the vertical one, whatever it was before.

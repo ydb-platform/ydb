@@ -760,10 +760,8 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         auto& tile = *log.CurrentRuleTile();
         const auto run = AddCboRunTrace(f.RboCtx, leaves, {}, {}, shuffle.FSM);
         UNIT_ASSERT(run);
-        run->Search.Capture(MakeJoinHypergraph<std::bitset<64>>(tree, {}, false));
-        run->Search.Algorithm = "DPHypShuffleElimination";
+        run->Search.Capture(MakeJoinHypergraph<std::bitset<64>>(tree, {}, false), "DPHypShuffleElimination", 100);
         run->Search.Outcome = TJoinSearchTrace::EOutcome::Completed;
-        run->Search.PredictedTimeNs = 100;
         run->RuntimeNs = 200;
 
         auto state = log.BuildState(f.Props.InfoUnitRegistry);

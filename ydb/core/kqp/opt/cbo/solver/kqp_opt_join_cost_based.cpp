@@ -444,9 +444,7 @@ private:
         // may have no complete plan yet.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
         if (SearchTrace) {
-            SearchTrace->Capture(hypergraph);
-            SearchTrace->Algorithm = algorithm;
-            SearchTrace->PredictedTimeNs = approxNanosToOptimize;
+            SearchTrace->Capture(hypergraph, algorithm, approxNanosToOptimize);
         }
         ui64 approxMillisToOptimize = static_cast<ui64>(std::ceil(approxNanosToOptimize / 1'000'000.0));
         ui64 timeBudgetNanos = OptimizerSettings_.CBOTimeout /* Millis */ * 1'000'000ULL;

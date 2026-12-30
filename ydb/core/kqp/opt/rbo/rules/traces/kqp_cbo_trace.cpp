@@ -143,6 +143,10 @@ std::string FormatSearchOutcome(TJoinSearchTrace::EOutcome outcome) {
 optimizer_trace::Widget BuildHypergraphInfo(
     const TJoinSearchTrace& search, const TCboTargets& targets, TTraceBuildState& state)
 {
+    if (search.GraphFailed) {
+        return optimizer_trace::Widget(optimizer_trace::WarningWidget{
+            .title = "Join search", .message = "Could not capture the join graph"});
+    }
     if (search.GraphText) {
         return optimizer_trace::Widget(optimizer_trace::TextWidget{"Join hypergraph", ToStdString(search.GraphText), false});
     }
@@ -439,10 +443,10 @@ optimizer_trace::Widget BuildSearchSummary(const TCboRunTrace& run, const TCBOSe
 } // anonymous namespace
 
 void AddCboWarning(TRBOContext& ctx, const TString& message) {
-    if (auto* tile = ctx.TraceLog.CurrentRuleTile()) {
-        TraceTab(*tile, "Joins").widgets.emplace_back(
+    ctx.TraceLog.CaptureRule([&](optimizer_trace::Tile& tile) {
+        TraceTab(tile, "Joins").widgets.emplace_back(
             optimizer_trace::WarningWidget{.title = "CBO did not run", .message = ToStdString(message)});
-    }
+    });
 }
 
 std::shared_ptr<TCboRunTrace> AddCboRunTrace(
@@ -452,35 +456,30 @@ std::shared_ptr<TCboRunTrace> AddCboRunTrace(
     const TOptimizerHints& hints,
     const TSimpleSharedPtr<TOrderingsStateMachine>& shuffleFsm)
 {
-    auto* tile = ctx.TraceLog.CurrentRuleTile();
-    if (!tile) return {};
+    std::shared_ptr<TCboRunTrace> result;
+    ctx.TraceLog.CaptureRule([&](optimizer_trace::Tile& tile) {
+        auto run = std::make_shared<TCboRunTrace>();
+        run->Search.AcceptGraph = CanDisplayTraceGraph;
+        // Keep this tab first, but build its widgets only once, after search and
+        // after the rebuilt plan has supplied the operator targets.
+        TraceTab(tile, "Joins");
+        ctx.TraceLog.AddPostBuildEnricher([leaves, settings, hints, shuffleFsm, run](
+            optimizer_trace::Tile& rule, TTraceBuildState& state) {
+            const auto targets = BuildCboTargets(state, leaves);
+            auto& joins = TraceTab(rule, "Joins");
+            SetTabTargets(joins, targets.All);
+            joins.widgets.push_back(BuildHypergraphInfo(run->Search, targets, state));
 
-    auto run = std::make_shared<TCboRunTrace>();
-    run->Search.AcceptGraph = CanDisplayTraceGraph;
-    // Keep this tab first, but build its widgets only once, after search and
-    // after the rebuilt plan has supplied the operator targets.
-    TraceTab(*tile, "Joins");
-    ctx.TraceLog.AddPostBuildEnricher([
-        leaves,
-        settings,
-        hints,
-        shuffleFsm,
-        run
-    ](optimizer_trace::Tile& rule, TTraceBuildState& state) {
-        const auto targets = BuildCboTargets(state, leaves);
-        auto& joins = TraceTab(rule, "Joins");
-        SetTabTargets(joins, targets.All);
-        joins.widgets.push_back(BuildHypergraphInfo(run->Search, targets, state));
+            auto& search = TraceTab(rule, "Search");
+            SetTabTargets(search, targets.All);
+            search.widgets.push_back(BuildSearchSummary(*run, settings));
+            AddOptimizerHintsInfo(search.widgets, hints);
 
-        auto& search = TraceTab(rule, "Search");
-        SetTabTargets(search, targets.All);
-        search.widgets.push_back(BuildSearchSummary(*run, settings));
-        AddOptimizerHintsInfo(search.widgets, hints);
-
-        AddShuffleInfo(rule, *run, leaves, targets, state, shuffleFsm);
+            AddShuffleInfo(rule, *run, leaves, targets, state, shuffleFsm);
+        });
+        result = std::move(run);
     });
-
-    return run;
+    return result;
 }
 
 } // namespace NKikimr::NKqp

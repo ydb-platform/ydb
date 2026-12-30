@@ -35,7 +35,7 @@ public:
     bool NeedToLog() const { return static_cast<bool>(Active); }
     bool ForceTypes() const;
     void SetQueryText(std::string queryText);
-    const std::string& QueryText() const;
+    std::string TakeQueryText();
 
     // Run diagnostic work only. Never wrap an optimizer operation here.
     // On failure leave the last committed checkpoint recoverable.
@@ -46,6 +46,13 @@ public:
             build();
         } catch (const std::exception&) {
             CaptureFailed();
+        }
+    }
+
+    template <class F>
+    void CaptureRule(F&& build) {
+        if (auto* tile = CurrentRuleTile()) {
+            Capture([&] { build(*tile); });
         }
     }
 

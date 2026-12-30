@@ -253,6 +253,25 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         UNIT_ASSERT(trace.Outcome == EOutcome::Fallback);
     }
 
+    Y_UNIT_TEST(TraceFailureDoesNotChangeSearch) {
+        TJoinSearchTrace trace;
+        trace.AcceptGraph = [](size_t, size_t) -> bool { throw yexception() << "Broken diagnostic"; };
+        const auto expected = Enumerate(CreateChain(3, "id"));
+        const auto actual = Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT(trace.GraphFailed);
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty() && trace.GraphText.empty());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::Completed);
+        std::stringstream a, b;
+        expected->Print(a);
+        actual->Print(b);
+        UNIT_ASSERT_STRINGS_EQUAL(a.str(), b.str());
+
+        trace.AcceptGraph = nullptr;
+        Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT(!trace.GraphFailed);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 3);
+    }
+
     Y_UNIT_TEST(NativeSearchTraceRespectsSolverCapacity) {
         TTestContext ctx;
         NYql::TExprContext exprCtx;

@@ -51,8 +51,8 @@ void TRBOTraceLog::SetQueryText(std::string queryText) {
     if (Active) Active->QueryText = std::move(queryText);
 }
 
-const std::string& TRBOTraceLog::QueryText() const {
-    return Active->QueryText;
+std::string TRBOTraceLog::TakeQueryText() {
+    return Active ? std::exchange(Active->QueryText, {}) : std::string{};
 }
 
 void TRBOTraceLog::SetStage(TStringBuf name) {
@@ -60,6 +60,7 @@ void TRBOTraceLog::SetStage(TStringBuf name) {
 }
 
 TTraceBuildState TRBOTraceLog::BuildState(const TInfoUnitRegistry& registry) {
+    Y_ENSURE(Active, "Creating a trace snapshot without an active writer");
     return TTraceBuildState(Active->OperatorIds, registry, this);
 }
 

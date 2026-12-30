@@ -4,6 +4,7 @@
 
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 
+#include <exception>
 #include <optional>
 #include <string>
 
@@ -34,6 +35,7 @@ struct TJoinSearchTrace {
     TVector<TString> Relations;
     TVector<TEdge> Edges;
     TString GraphText;
+    bool GraphFailed = false;
     std::string Algorithm;
     std::optional<ui64> PredictedTimeNs;
     EOutcome Outcome = EOutcome::NotStarted;
@@ -45,7 +47,9 @@ struct TJoinSearchTrace {
     // Snapshot the graph after applying hints exactly once. Every edge
     // has a reverse copy for traversal, even for non-commutative joins.
     template <typename TNodeSet>
-    void Capture(const TJoinHypergraph<TNodeSet>& graph) {
+    void Capture(const TJoinHypergraph<TNodeSet>& graph, const char* algorithm, ui64 predictedTimeNs) noexcept try {
+        Algorithm = algorithm;
+        PredictedTimeNs = predictedTimeNs;
         const auto count = graph.GetEdges().size() / 2;
         if (AcceptGraph && !AcceptGraph(graph.GetNodes().size(), count)) {
             GraphText = graph.String();
@@ -73,6 +77,11 @@ struct TJoinSearchTrace {
             Edges.push_back({members(edge.Left), members(edge.Right), edge.JoinKind, edge.LeftAny,
                              edge.RightAny, edge.IsCommutative, edge.LeftJoinKeys, edge.RightJoinKeys});
         }
+    } catch (const std::exception&) {
+        // A diagnostic callback or label formatter must never select the
+        // fallback plan. Drop the partial graph and leave the search alone.
+        Reset();
+        GraphFailed = true;
     }
 };
 

@@ -143,8 +143,8 @@ void SubmitQueryInputTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& input)
     auto& log = ctx.TraceLog;
     log.Capture([&] {
         log.SetStage("Plan input");
-        if (!log.QueryText().empty()) {
-            log.Submit(optimizer_trace::Tile::text("Query text", log.QueryText(), std::nullopt, optimizer_trace::TextLanguage::Sql));
+        if (auto sql = log.TakeQueryText(); !sql.empty()) {
+            log.Submit(optimizer_trace::Tile::text("Query text", std::move(sql), std::nullopt, optimizer_trace::TextLanguage::Sql));
         }
         SubmitAstTile(ctx, "AST before RewriteSelect", ctx.KqpCtx.RboTraceAstBeforeRewriteSelect);
         const auto& rewritten = ctx.KqpCtx.RboTraceAstAfterRewriteSelect;

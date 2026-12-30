@@ -184,6 +184,9 @@ Y_UNIT_TEST_SUITE(DBase) {
         struct TBlobTrackingEnv : TTestEnv {
             TResult Locate(const TPart* part, ui64 ref, ELargeObj lob) override {
                 Located.push_back(lob);
+                if (!BlobLoaded) {
+                    return {true, nullptr};
+                }
                 return TTestEnv::Locate(part, ref, lob);
             }
 
@@ -196,6 +199,7 @@ Y_UNIT_TEST_SUITE(DBase) {
             }
 
             TVector<ELargeObj> Located;
+            bool BlobLoaded = true;
             bool ValuePageLoaded = true;
             bool ValuePageRequested = false;
         } env;
@@ -206,6 +210,30 @@ Y_UNIT_TEST_SUITE(DBase) {
             const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint32);
             return db->Select(Table, {&cell, 1}, {Value}, row);
         };
+
+        const TRemap remap(*db->GetRowScheme(Table), {Key, Value});
+        const auto precharge = [&](ui32 key) {
+            const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint32);
+            return db->PrechargeRow(Table, {&cell, 1}, remap);
+        };
+
+        env.ValuePageLoaded = false;
+        UNIT_ASSERT_VALUES_EQUAL(precharge(1), EReady::Page);
+        UNIT_ASSERT(env.ValuePageRequested);
+        UNIT_ASSERT(env.Located.empty());
+        env.ValuePageRequested = false;
+        env.ValuePageLoaded = true;
+        env.BlobLoaded = false;
+        UNIT_ASSERT_VALUES_EQUAL(precharge(1), EReady::Page);
+        UNIT_ASSERT_VALUES_EQUAL(precharge(2), EReady::Page);
+        UNIT_ASSERT_VALUES_EQUAL(env.Located, (TVector<ELargeObj>{ELargeObj::Outer, ELargeObj::Extern}));
+        env.Located.clear();
+        env.BlobLoaded = true;
+        UNIT_ASSERT_VALUES_EQUAL(precharge(1), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(precharge(2), EReady::Data);
+        UNIT_ASSERT_VALUES_EQUAL(precharge(3), EReady::Gone);
+        UNIT_ASSERT_VALUES_EQUAL(env.Located, (TVector<ELargeObj>{ELargeObj::Outer, ELargeObj::Extern}));
+        env.Located.clear();
 
         // Ordinary reads confirm both payloads are available and use Locate.
         TRowState load;
@@ -249,6 +277,19 @@ Y_UNIT_TEST_SUITE(DBase) {
         UNIT_ASSERT_VALUES_EQUAL(select(1, skip), EReady::Data);
         UNIT_ASSERT_VALUES_EQUAL(ECellOp(skip.GetCellOp(0)), ECellOp::Set);
         UNIT_ASSERT(env.Located.empty());
+
+        // Only a reader that sees the pending update can skip the old family page.
+        const ui32 key = 1;
+        const TRawTypeValue cell(&key, sizeof(key), ETypes::Uint32);
+        const TUpdateOp update(Value, ECellOp::Set, TRawTypeValue("new", 3, ETypes::String));
+        db->UpdateTx(Table, ERowOp::Upsert, {&cell, 1}, {&update, 1}, 123);
+        env.ValuePageLoaded = false;
+        env.ValuePageRequested = false;
+        const auto visible = TSingleTransactionMap::Create(123, TRowVersion::Min());
+        UNIT_ASSERT_VALUES_EQUAL(db->PrechargeRow(Table, {&cell, 1}, remap, TRowVersion::Max(), visible), EReady::Data);
+        UNIT_ASSERT(!env.ValuePageRequested);
+        UNIT_ASSERT_VALUES_EQUAL(precharge(key), EReady::Page);
+        UNIT_ASSERT(env.ValuePageRequested);
         db->Commit(stamp, false);
     }
 

@@ -5494,7 +5494,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
 
     using TOperation = NKikimrDataEvents::TEvWrite::TOperation;
 
-    void CheckImagePrechargeColumnFamily(TOperation::EOperationType operation, bool separateFamily, bool limitMemory = false) {
+    void CheckImagePrechargeColumnFamily(TOperation::EOperationType operation, bool separateFamily,
+            TCdcStream::EMode imageMode = NKikimrSchemeOp::ECdcStreamModeNewAndOldImages) {
         const bool erase = operation == TOperation::OPERATION_DELETE;
         const bool replace = operation == TOperation::OPERATION_REPLACE;
         TPortManager portManager;
@@ -5529,6 +5530,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
 
         constexpr TStringBuf metadata = R"({"v":1})";
         const TStringBuf newMetadata = replace ? "null" : metadata;
+        const TStringBuf action = erase ? "erase" : (replace ? "reset" : "update");
         std::vector<TCell> initialCells;
         std::vector<TCell> updatedCells;
         TVector<TString> expected;
@@ -5537,17 +5539,20 @@ Y_UNIT_TEST_SUITE(Cdc) {
             initialCells.push_back(TCell::Make(key * 10));
             initialCells.emplace_back(metadata.data(), metadata.size());
             updatedCells.push_back(TCell::Make(key));
-            if (erase) {
-                expected.push_back(TStringBuilder()
-                    << R"({"key":[)" << key << R"(],"erase":{},"ts":"***",)"
-                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "}}");
-            } else {
+            if (!erase) {
                 updatedCells.push_back(TCell::Make(key * 100));
-                expected.push_back(TStringBuilder()
-                    << R"({"key":[)" << key << R"(],")" << (replace ? "reset" : "update") << R"(":{},"ts":"***",)"
-                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "},"
-                    << R"("newImage":{"value":)" << key * 100 << R"(,"metadata":)" << newMetadata << "}}");
             }
+
+            TStringBuilder record;
+            record << R"({"key":[)" << key << R"(],")" << action << R"(":{},"ts":"***")";
+            if (imageMode != NKikimrSchemeOp::ECdcStreamModeNewImage) {
+                record << R"(,"oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "}";
+            }
+            if (!erase && imageMode != NKikimrSchemeOp::ECdcStreamModeOldImage) {
+                record << R"(,"newImage":{"value":)" << key * 100 << R"(,"metadata":)" << newMetadata << "}";
+            }
+            record << "}";
+            expected.push_back(std::move(record));
         }
         if (operation == TOperation::OPERATION_UPDATE) {
             // A missing key after the first image fault must not produce a change record.
@@ -5558,25 +5563,18 @@ Y_UNIT_TEST_SUITE(Cdc) {
             {1, 2, 3}, initialCells);
         UNIT_ASSERT_VALUES_EQUAL(CompactTable(runtime, shard, tableId).GetStatus(),
             NKikimrTxDataShard::TEvCompactTableResult::OK);
-        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table",
-            WithVirtualTimestamps(NewAndOldImages(NKikimrSchemeOp::ECdcStreamFormatJson, "Stream", false, false))));
+        const auto stream = TCdcStream{
+            .Name = "Stream",
+            .Mode = imageMode,
+            .Format = NKikimrSchemeOp::ECdcStreamFormatJson,
+            .VirtualTimestamps = true,
+            .UserSIDs = false,
+        };
+        WaitTxNotification(server, sender, AsyncAlterAddStream(server, "/Root", "Table", stream));
         const auto currentTableId = ResolveTableId(server, sender, "/Root/Table");
-        // The tablet gets its effective resource profile in the boot event.
-        auto configureLimit = runtime.AddObserver<TEvTablet::TEvBoot>([&](auto& ev) {
-            if (!limitMemory || ev->Get()->TabletID != shard) {
-                return;
-            }
-            TResourceProfiles::TResourceProfile profile;
-            profile.SetTabletType(NKikimrTabletBase::TTabletTypes::DataShard);
-            profile.SetName("default");
-            profile.SetTxMemoryLimit(12 << 20);
-            auto& profiles = ev->Get()->ResourceProfiles;
-            profiles = new TResourceProfiles;
-            profiles->AddProfile(profile);
-        });
         RebootTablet(runtime, shard, sender);
 
-        // The write omits metadata, but the old image must include it.
+        // Only the changefeed reads metadata. The write omits it.
         using TWrite = NKikimrDataEvents::TEvWrite;
         const auto mode = erase ? TWrite::MODE_VOLATILE_PREPARE : TWrite::MODE_PREPARE;
         const auto columns = erase ? std::vector<ui32>{1} : std::vector<ui32>{1, 2};
@@ -5595,11 +5593,6 @@ Y_UNIT_TEST_SUITE(Cdc) {
         WaitForContent(server, sender, "/Root/Table/Stream", expected);
 
         UNIT_ASSERT_C(retries > 0, "The write must encounter cold pages");
-        if (limitMemory) {
-            // With a hard limit we must not pin the whole value family on a retry.
-            UNIT_ASSERT_C(retries > 4, "Expected demand reads under a memory limit, got " << retries << " retries");
-            return;
-        }
         // Allow one index and one data page round per family, independent of row count.
         UNIT_ASSERT_C(retries <= 4, "Expected batch precharge for CDC images, got " << retries << " retries");
     }
@@ -5620,11 +5613,17 @@ Y_UNIT_TEST_SUITE(Cdc) {
         CheckImagePrechargeColumnFamily(TOperation::OPERATION_DELETE, SeparateFamily);
     }
 
-    Y_UNIT_TEST(ImagePrechargeWithMemoryLimit) {
-        CheckImagePrechargeColumnFamily(TOperation::OPERATION_UPSERT, /*separateFamily*/ true, /*limitMemory*/ true);
+    Y_UNIT_TEST_TWIN(ImagePrechargeSingleImage, NewImageOnly) {
+        const auto mode = NewImageOnly
+            ? NKikimrSchemeOp::ECdcStreamModeNewImage
+            : NKikimrSchemeOp::ECdcStreamModeOldImage;
+        for (auto operation : {TOperation::OPERATION_UPSERT, TOperation::OPERATION_UPDATE,
+                TOperation::OPERATION_REPLACE, TOperation::OPERATION_DELETE}) {
+            CheckImagePrechargeColumnFamily(operation, /*separateFamily*/ true, mode);
+        }
     }
 
-    Y_UNIT_TEST(ImagePrechargeMemoryLimitOnRetry) {
+    Y_UNIT_TEST_TWIN(ImagePrechargeWithMemoryLimit, LimitOnRetry) {
         TPortManager portManager;
         auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
             .SetUseRealThreads(false)
@@ -5670,6 +5669,23 @@ Y_UNIT_TEST_SUITE(Cdc) {
 
         // Key 1 is cold. Probing the other rows pins 31 warm metadata pages.
         ExecSQL(server, sender, "SELECT metadata FROM `/Root/Table` WHERE key >= 2u");
+
+        // Leave room above the initial 4 MiB allowance for one row, too little for all 31 warm pages.
+        auto setMemoryLimit = [&] {
+            TResourceProfilesPtr profiles = new TResourceProfiles;
+            profiles->GetProfile(NKikimrTabletBase::TTabletTypes::DataShard, "default")
+                ->SetTxMemoryLimit((4 << 20) + (32 << 10));
+            bool updated = false;
+            auto observeConfig = runtime.AddObserver<TEvTablet::TEvUpdateConfig>([&](auto& ev) {
+                updated |= ev->Get()->ResourceProfiles == profiles;
+            });
+            ForwardToTablet(runtime, shard, sender, NActors::NewEvent<TEvTablet::TEvUpdateConfig>(profiles));
+            runtime.WaitFor("transaction memory limit", [&] { return updated; }, TDuration::Seconds(5));
+        };
+        if (!LimitOnRetry) {
+            setMemoryLimit();
+        }
+
         TBlockEvents<NSharedCache::TEvRequest> pages(runtime, [&](const auto& ev) {
             return ev->Get()->PageCollection->Label().TabletID() == shard &&
                 ev->Cookie == static_cast<ui64>(NSharedCache::ERequestTypeCookie::Transaction);
@@ -5679,17 +5695,9 @@ Y_UNIT_TEST_SUITE(Cdc) {
         runtime.SendToPipe(shard, sender, request.release());
         runtime.WaitFor("first key page", [&] { return !pages.empty(); }, TDuration::Seconds(5));
 
-        // Leave room for the first row above the initial 4 MiB allowance.
-        // The next miss must not be charged for the speculative pins.
-        TResourceProfilesPtr profiles = new TResourceProfiles;
-        profiles->GetProfile(NKikimrTabletBase::TTabletTypes::DataShard, "default")
-            ->SetTxMemoryLimit((4 << 20) + (32 << 10));
-        bool updated = false;
-        auto observeConfig = runtime.AddObserver<TEvTablet::TEvUpdateConfig>([&](auto& ev) {
-            updated |= ev->Get()->ResourceProfiles == profiles;
-        });
-        ForwardToTablet(runtime, shard, sender, NActors::NewEvent<TEvTablet::TEvUpdateConfig>(profiles));
-        runtime.WaitFor("transaction memory limit", [&] { return updated; }, TDuration::Seconds(5));
+        if (LimitOnRetry) {
+            setMemoryLimit();
+        }
         pages.Stop().Unblock();
         WaitForWriteCompleted(runtime, sender);
     }

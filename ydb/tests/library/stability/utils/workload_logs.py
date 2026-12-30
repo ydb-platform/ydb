@@ -36,9 +36,15 @@ _SCRIPT = r"""set +e
 mkdir -p __LOG_DIR__
 out=__STDOUT__
 err=__STDERR__
+export YDB_STRESS_STACK_FILE="$err.stacks"
 ( __COMMAND__ ) >"$out" 2>"$err"
 rc=$?
 echo "STABILITY_RC=$rc"
+if [ -s "$YDB_STRESS_STACK_FILE" ]; then
+    echo STABILITY_HAS_STACKS=1
+elif [ -f "$YDB_STRESS_STACK_FILE" ]; then
+    rm -f "$YDB_STRESS_STACK_FILE"
+fi
 echo "STABILITY_STDOUT_PATH=$out"
 echo "STABILITY_STDERR_PATH=$err"
 stdout_bytes=$(stat -c %s "$out" 2>/dev/null || echo -1)
@@ -123,6 +129,14 @@ def _shell_log_paths(log_id: str, log_dir: Optional[str]) -> tuple[str, str, str
         stdout_path,
         stderr_path,
     )
+
+
+def build_workload_stacks_command(log_id: str) -> str:
+    """Read the per-attempt stack file even if SSH timed out before the trailer."""
+    if not _LOG_ID_RE.fullmatch(log_id):
+        raise ValueError(f"unsafe workload log id: {log_id!r}")
+    _, _, err, _, _ = _shell_log_paths(log_id, None)
+    return f'if [ -s {err}.stacks ]; then tail -c 262144 -- {err}.stacks; fi'
 
 
 def build_workload_tail_command(log_id: str) -> str:

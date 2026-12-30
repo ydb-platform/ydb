@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import argparse
+from ydb.tests.stress.common.diagnostics import timeout_diagnostics
 from ydb.tests.stress.simple_queue.workload import Workload
 
 if __name__ == '__main__':
@@ -10,5 +11,6 @@ if __name__ == '__main__':
     parser.add_argument('--duration', default=10 ** 9, type=lambda x: int(x), help='A duration of workload in seconds.')
     parser.add_argument('--mode', default="row", choices=["row", "column"], help='STORE mode for CREATE TABLE')
     args = parser.parse_args()
-    with Workload(args.endpoint, args.database, args.duration, args.mode) as workload:
-        workload.start()
+    with timeout_diagnostics() as stack_output:
+        with Workload(args.endpoint, args.database, args.duration, args.mode) as workload:
+            workload.start(stack_output=stack_output)

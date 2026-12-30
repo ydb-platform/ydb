@@ -2038,7 +2038,7 @@ void TSysLocks::EraseLock(const TArrayRef<const TCell>& key) {
     }
 }
 
-void TSysLocks::CommitLock(ui64 lockId) {
+void TSysLocks::CommitLock(ui64 lockId, bool retainLock) {
     Y_ENSURE(Update);
     if (auto* lock = Locker.FindLockPtr(lockId)) {
         bool foundStoredBreakerQuerySpanId = false;
@@ -2052,7 +2052,12 @@ void TSysLocks::CommitLock(ui64 lockId) {
                 }
             }
         }
-        Update->AddEraseLock(lock);
+        // A retryable commit via a coordinator keeps the lock for another attempt after a non-fatal abort.
+        // IMMEDIATE commits have already decided. Non-retryable commits via a coordinator
+        // may still be waiting for votes, but no later attempt will need the lock.
+        if (!retainLock) {
+            Update->AddEraseLock(lock);
+        }
     }
 }
 

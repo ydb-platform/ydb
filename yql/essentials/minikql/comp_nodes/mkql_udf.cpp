@@ -486,39 +486,26 @@ bool IsDateTimeConvertible(const NUdf::TStringRef& funcName,
                            const TCallableType* funcType,
                            bool& needConvert)
 {
-    Y_DEBUG_ABORT_UNLESS(!needConvert);
+    needConvert = false;
+
+    // Both the Format closure and Convert take exactly one argument.
+    if (nodeType->GetArgumentsCount() != 1 || funcType->GetArgumentsCount() != 1) {
+        return false;
+    }
+
     if (funcName == NUdf::TStringRef::Of("DateTime2.Format")) {
-        Y_DEBUG_ABORT_UNLESS(nodeType->GetArgumentsCount());
-        Y_DEBUG_ABORT_UNLESS(funcType->GetArgumentsCount());
-        // XXX: In general, DateTime resources are not convertible
-        // in runtime, but for the stitchless upgrade of MKQL
-        // runtime, we consider the basic resource, being
-        // convertible to the extended one for DateTime2.Format...
-        if (IsDateTimeResource<false>(nodeType->GetArgumentType(0)) &&
-            IsDateTimeResource<true>(funcType->GetArgumentType(0)))
-        {
-            // XXX: ... and to implicitly convert the basic resource
-            // to the extended one, the closure has to be wrapped by
-            // DateTimeConvertWrapper.
-            needConvert = true;
-            return true;
-        }
+        // TDateTimeConvertWrapper widens the argument from TM to TM64 and forwards the result unchanged.
+        needConvert = IsDateTimeResource<false>(nodeType->GetArgumentType(0)) &&
+                      IsDateTimeResource<true>(funcType->GetArgumentType(0)) &&
+                      nodeType->GetReturnType()->IsSameType(*funcType->GetReturnType());
+        return needConvert;
     }
-    if (funcName == NUdf::TStringRef::Of("DateTime2.Convert")) {
-        // XXX: Vice versa convertion is forbidden as well, but
-        // for the stitchless upgrade of MKQL runtime, we consider
-        // the extended resource, being compatible with the basic
-        // one for the return type of DateTime2.Convert.
-        if (IsDateTimeResource<true>(nodeType->GetReturnType()) &&
-            IsDateTimeResource<false>(funcType->GetReturnType()))
-        {
-            // XXX: However, DateTime2.Convert has to convert the
-            // basic resource to the extended one.
-            needConvert = false;
-            return true;
-        }
-    }
-    return false;
+
+    // Legacy Convert declares a TM result but already produces TM64 itself.
+    return funcName == NUdf::TStringRef::Of("DateTime2.Convert") &&
+           IsDateTimeResource<true>(nodeType->GetReturnType()) &&
+           IsDateTimeResource<false>(funcType->GetReturnType()) &&
+           nodeType->GetArgumentType(0)->IsSameType(*funcType->GetArgumentType(0));
 }
 
 } // namespace

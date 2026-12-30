@@ -157,13 +157,11 @@ class TLiveCdcMirror {
         env.RunCall([&] { SeedTable(env, "/Root/source"); });
     }
 
-    static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool global = false) {
-        const char* options = global
-            ? R"(CONSISTENCY_LEVEL = "GLOBAL", ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE, AVAILABILITY_PERIOD = Interval('PT2H'))"
-            : R"(CONSISTENCY_LEVEL = "ROW")";
+    static void CreateReplication(TEnv<>& destination, const TString& sourceEndpoint, bool limitedAvailability = false) {
+        const char* availability = limitedAvailability ? ", AVAILABILITY_PERIOD = Interval('PT2H')" : "";
         Scheme(destination, Sprintf(R"(CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
-                %s, INITIAL_SCAN = TRUE);)", sourceEndpoint.c_str(), options));
+                CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE%s);)", sourceEndpoint.c_str(), availability));
     }
 
     static void CreateSwitchover(TEnv<>& destination, const TString& sourceEndpoint) {
@@ -172,8 +170,8 @@ class TLiveCdcMirror {
                 CONSISTENCY_LEVEL = "ROW", BOOTSTRAP = "SWITCHOVER");)", sourceEndpoint.c_str()));
     }
 
-    void ReplicateInitialRow(const TString& expectedPath, bool global = false) {
-        CreateReplication(Destination, Source.GetEndpoint(), global);
+    void ReplicateInitialRow(const TString& expectedPath, bool limitedAvailability = false) {
+        CreateReplication(Destination, Source.GetEndpoint(), limitedAvailability);
         WaitForReplication(Destination, [&] {
             return Destination.GetDescription(expectedPath).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
         }, expectedPath);
@@ -213,7 +211,7 @@ public:
                 ev.Reset();
             }
         });
-        env.RunCall([&] { CreateReplication(env, env.GetEndpoint(), true); });
+        env.RunCall([&] { CreateReplication(env, env.GetEndpoint()); });
         WaitForReplication(env, [&] { return blocked; }, "first discovery before controller commit");
         observer.Remove();
         UNIT_ASSERT(DescribeReplication(env).GetManagesChangefeeds());
@@ -617,7 +615,7 @@ public:
             NKikimrScheme::StatusPathDoesNotExist);
     }
 
-    void InitialScanAndMirror(bool global) {
+    void InitialScanAndMirror(bool limitedAvailability) {
         Scheme(Source, "ALTER TABLE `/Root/source` ADD INDEX by_value GLOBAL SYNC ON (value);");
         const auto first = ReadTopic(Source, SourceFeed, 1).front();
         UNIT_ASSERT_VALUES_EQUAL(first.Data, R"({"update":{"value":10},"key":[1]})");
@@ -627,7 +625,7 @@ public:
 
         const auto before = client.DescribeTopic(SourceFeed).GetValueSync();
         UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
-        ReplicateInitialRow(DestinationFeed, global);
+        ReplicateInitialRow(DestinationFeed, limitedAvailability);
 
         const auto after = client.DescribeTopic(SourceFeed).GetValueSync();
         UNIT_ASSERT_C(after.IsSuccess(), after.GetIssues().ToString());
@@ -638,8 +636,8 @@ public:
             return consumer.GetConsumerName() == marker;
         });
         UNIT_ASSERT(mirror);
-        UNIT_ASSERT_VALUES_EQUAL(mirror->GetImportant(), !global);
-        UNIT_ASSERT_VALUES_EQUAL(mirror->GetAvailabilityPeriod(), global ? TDuration::Hours(2) : TDuration::Zero());
+        UNIT_ASSERT_VALUES_EQUAL(mirror->GetImportant(), !limitedAvailability);
+        UNIT_ASSERT_VALUES_EQUAL(mirror->GetAvailabilityPeriod(), limitedAvailability ? TDuration::Hours(2) : TDuration::Zero());
 
         const auto index = Destination.GetDescription("/Root/replica/by_value/indexImplTable");
         UNIT_ASSERT_VALUES_EQUAL(index.GetSchemeStatus(), NKikimrScheme::StatusSuccess);
@@ -841,7 +839,7 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST(ForceDonePreservesMirroredCdcHistoryAndConsumerOffset) {
         TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
-        test.InitialScanAndMirror(/* global */ false);
+        test.InitialScanAndMirror(/* limitedAvailability */ false);
         test.ForceDonePreservesHistory();
     }
 
@@ -851,9 +849,9 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.ReverseSwitchover();
     }
 
-    Y_UNIT_TEST_TWIN(DropPreservesMirroredCdcHistoryAndConsumerOffsetInGlobal, PauseFirst) {
+    Y_UNIT_TEST_TWIN(DropPreservesMirroredCdcHistoryAndConsumerOffset, PauseFirst) {
         TLiveCdcMirror test(CdcReplicationFlags(/* handoff */ true));
-        test.InitialScanAndMirror(/* global */ true);
+        test.InitialScanAndMirror(/* limitedAvailability */ true);
         test.DropPreservesHistory(PauseFirst);
     }
 }

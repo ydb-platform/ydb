@@ -93,6 +93,16 @@ public:
             TotalExtraMemory.load(std::memory_order_relaxed)};
     }
 
+    void FillMemoryStats(NYql::NDqProto::TDqQueryMemory& stats) const {
+        const ui64 reserved = TaskReservedMemory.load(std::memory_order_relaxed);
+        // Extra memory is part of the task reservation. The two counters can change between loads.
+        const ui64 extra = std::min(reserved, TotalExtraMemory.load(std::memory_order_relaxed));
+        stats.SetTaskMemoryBytes(reserved - extra);
+        stats.SetExtraMemoryBytes(extra);
+        stats.SetChannelMemoryBytes(GetChannelMemory());
+        stats.SetArrowMemoryBytes(ArrowReservedMemory.load(std::memory_order_relaxed));
+    }
+
     i64 GetMemoryAvailability(i64 base, const TQueryMemoryTaskSlot& caller) const {
         if (base == std::numeric_limits<i64>::max()) {
             return base;
@@ -155,6 +165,10 @@ TQueryMemoryTotals IQueryQuotaManager::GetMemoryTotals() const {
 
 TQueryMemoryDetails IQueryQuotaManager::GetMemoryDetails() const {
     return MemoryAccounting->GetDetails();
+}
+
+void IQueryQuotaManager::FillMemoryStats(NYql::NDqProto::TDqQueryMemory& stats) const {
+    MemoryAccounting->FillMemoryStats(stats);
 }
 
 namespace {
@@ -963,11 +977,14 @@ public:
     }
 
     void HandlePoison(NActors::TEvents::TEvPoison::TPtr&) {
+        if (StatsMode >= NYql::NDqProto::DQ_STATS_MODE_FULL) {
+            SendStats(/* finished */ true);
+        }
         PassAway();
     }
 
     void HandleWakeup(NActors::TEvents::TEvWakeup::TPtr&) {
-        SendProfileStats();
+        SendStats();
         Schedule(StatsReportPeriod, new TEvents::TEvWakeup());
     }
 
@@ -1298,55 +1315,66 @@ public:
         if (StatsMode == NYql::NDqProto::DQ_STATS_MODE_NONE) {
             StatsMode = runtimeSettings.GetStatsMode();
             if (EnableChannelMemoryTracking && StatsMode == NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
-                StatsReportPeriod = reportStatsSettings.MinInterval;
-
                 auto channelCounters = Counters_->GetChannelCounters();
                 InputBufferInflightBytes = channelCounters->GetCounter("InputBuffer/InflightBytes", false);
                 OutputBufferInflightBytes = channelCounters->GetCounter("OutputBuffer/InflightBytes", false);
                 OutputBufferWaiterBytes = channelCounters->GetCounter("OutputBuffer/WaiterBytes", false);
                 LocalBufferInflightBytes = channelCounters->GetCounter("LocalBuffer/InflightBytes", false);
-
-                SendProfileStats();
-                Schedule(StatsReportPeriod, new TEvents::TEvWakeup());
             }
+            if (StatsMode >= NYql::NDqProto::DQ_STATS_MODE_FULL) {
+                StatsReportPeriod = reportStatsSettings.MinInterval ? reportStatsSettings.MinInterval : reportStatsSettings.MaxInterval;
+                if (StatsReportPeriod) {
+                    Schedule(StatsReportPeriod, new TEvents::TEvWakeup());
+                }
+            }
+        }
+        if (StatsMode >= NYql::NDqProto::DQ_STATS_MODE_FULL) {
+            SendStats();
         }
 
         Send(executerId, reply.Release(), IEventHandle::FlagTrackDelivery, txId);
     }
 
-    void SendProfileStats() {
+    void SendStats(bool finished = false) {
         auto ev = MakeHolder<NYql::NDq::TEvDqCompute::TEvNodeState>();
-
         ev->Record.SetNodeId(SelfId().NodeId());
 
+        // Send a present, zero-valued snapshot when this node finishes so its last reservation is retired.
+        auto* memory = ev->Record.MutableQueryMemory();
+        if (!finished) {
+            QueryQuotaManager->FillMemoryStats(*memory);
+            if (EnableChannelMemoryTracking && StatsMode == NYql::NDqProto::DQ_STATS_MODE_PROFILE) {
+                FillProfileStats(ev->Record);
+            }
+        }
+        Send(ExecuterId, ev.Release());
+    }
+
+    void FillProfileStats(NYql::NDqProto::TEvNodeState& stats) const {
         if (auto p = tcmalloc::MallocExtension::GetNumericProperty("generic.physical_memory_used"); p) {
-            ev->Record.SetMemPhysicalUsage(*p);
+            stats.SetMemPhysicalUsage(*p);
         }
         if (auto p = tcmalloc::MallocExtension::GetNumericProperty("generic.current_allocated_bytes"); p) {
-            ev->Record.SetMemSysAllocated(*p);
+            stats.SetMemSysAllocated(*p);
         }
         if (auto p = tcmalloc::MallocExtension::GetNumericProperty("generic.realized_fragmentation"); p) {
-            ev->Record.SetMemSysFragmented(*p);
+            stats.SetMemSysFragmented(*p);
         }
 
-        ev->Record.SetMemArrowDefault(arrow::default_memory_pool()->bytes_allocated());
-        ev->Record.SetMemMkqlAllocated(GetTotalMmapedBytes<>());
-        ev->Record.SetMemMkqlFreeList(GetTotalFreeListBytes<>());
+        stats.SetMemArrowDefault(arrow::default_memory_pool()->bytes_allocated());
+        stats.SetMemMkqlAllocated(GetTotalMmapedBytes<>());
+        stats.SetMemMkqlFreeList(GetTotalFreeListBytes<>());
 
         if (InputBufferInflightBytes) {
-            ev->Record.SetInputInflightBytes(InputBufferInflightBytes->Val());
+            stats.SetInputInflightBytes(InputBufferInflightBytes->Val());
         }
         if (OutputBufferInflightBytes && OutputBufferWaiterBytes) {
-            ev->Record.SetOutputInflightBytes(OutputBufferInflightBytes->Val() + OutputBufferWaiterBytes->Val());
+            stats.SetOutputInflightBytes(OutputBufferInflightBytes->Val() + OutputBufferWaiterBytes->Val());
         }
         if (LocalBufferInflightBytes) {
-            ev->Record.SetLocalInflightBytes(LocalBufferInflightBytes->Val());
+            stats.SetLocalInflightBytes(LocalBufferInflightBytes->Val());
         }
-        if (QueryQuotaManager) {
-            ev->Record.SetMemQueryAllocated(QueryQuotaManager->GetCurrentQuota());
-        }
-
-        Send(ExecuterId, ev.Release());
+        stats.SetMemQueryAllocated(QueryQuotaManager->GetCurrentQuota());
     }
 
     static void AddNotStartedTask(NKikimrKqp::TEvStartKqpTasksResponse& reply, ui64 taskId,

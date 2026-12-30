@@ -1,4 +1,5 @@
 #include <yql/essentials/public/purecalc/purecalc.h>
+#include <yql/essentials/public/abi_impl/test_langver.h>
 #include <yql/essentials/public/purecalc/io_specs/protobuf/spec.h>
 #include <yql/essentials/public/purecalc/ut/protos/test_structs.pb.h>
 #include <yql/essentials/public/purecalc/ut/empty_stream.h>
@@ -13,7 +14,7 @@ Y_UNIT_TEST(DynamicPullListUsedTwice) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(
@@ -40,7 +41,7 @@ Y_UNIT_TEST(DynamicPullListNotUsed) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(
@@ -71,7 +72,7 @@ Y_UNIT_TEST(DynamicPullStreamUsedTwice) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(
@@ -103,7 +104,7 @@ Y_UNIT_TEST(DynamicPullStreamNotUsed) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(
@@ -147,7 +148,7 @@ Y_UNIT_TEST(DynamicPushStreamUsedTwice) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(
@@ -179,7 +180,7 @@ Y_UNIT_TEST(DynamicPushStreamNotUsed) {
     using namespace NYql::NPureCalc;
 
     auto options = TProgramFactoryOptions();
-    options.SetLanguageVersion(NYql::GetMaxReleasedLangVersion());
+    options.SetLanguageVersion(NYql::TestLangVersion);
     auto factory = MakeProgramFactory(options);
 
     auto sql = TString(R"(

@@ -221,6 +221,57 @@ Y_UNIT_TEST_SUITE(DataShardLocksSchema) {
         exec.Commit();
     }
 
+    Y_UNIT_TEST(PessimisticLockSurvivesRestartOfLocalTransactionBeforeFirstRow) {
+        TDbExec exec;
+        FinishUpgrade(exec);
+        TTestShard shard;
+        TSysLocks locks(&shard);
+        exec.Begin();
+        TTestLocksDb db(shard, *exec.operator->());
+        TLocksUpdate update;
+        update.LockTxId = 100;
+        update.LockNodeId = 1;
+        locks.SetupUpdate(&update, &db);
+        UNIT_ASSERT(locks.EnsureCurrentLock() == EEnsureCurrentLock::Success);
+        update.Lock->SetPessimistic();
+        locks.ResetUpdate();
+        exec.Reject();
+        UNIT_ASSERT(locks.HasPessimisticLocks());
+
+        exec.Begin();
+        locks.SetupUpdate(&update, &db);
+        UNIT_ASSERT(locks.EnsureCurrentLock() == EEnsureCurrentLock::Success);
+        update.Lock->SetPessimistic();
+        locks.ResetUpdate();
+        locks.RemoveSubscribedLock(100, &db);
+        UNIT_ASSERT(!locks.HasPessimisticLocks());
+        exec.Commit();
+    }
+
+    Y_UNIT_TEST(PessimisticLockCountRollsBackWithTrackingOnlyPromotion) {
+        TDbExec exec;
+        FinishUpgrade(exec);
+        TTestShard shard;
+        TSysLocks locks(&shard);
+        exec.Begin();
+        TTestLocksDb db(shard, *exec.operator->());
+        UNIT_ASSERT(locks.RestoreLockFromSplitSrc(MakeTrackingRow(), db));
+        exec.Commit();
+
+        exec.Begin();
+        auto row = MakeTrackingRow();
+        row.Flags = ui64(ELockFlags::Pessimistic);
+        auto& ancestor = row.AncestorLocks.emplace_back();
+        ancestor.TabletId = ancestor.CreatedOn = 10;
+        ancestor.Generation = 1;
+        ancestor.Counter = 123;
+        UNIT_ASSERT(locks.RestoreLockFromSplitSrc(std::move(row), db));
+        UNIT_ASSERT(locks.HasPessimisticLocks());
+        exec.Reject();
+        UNIT_ASSERT(!locks.HasPessimisticLocks());
+        UNIT_ASSERT(locks.GetRawLock(100)->IsTrackingOnly());
+    }
+
     Y_UNIT_TEST_TWIN(TrackingOnlyPromotionSurvivesRestartAndRollback, Ancestor) {
         TDbExec exec;
         FinishUpgrade(exec);

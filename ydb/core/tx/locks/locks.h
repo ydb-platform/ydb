@@ -76,7 +76,7 @@ enum class ELockFlags : ui64 {
     Removed = 8,
     Pessimistic = 16,
     TrackingOnly = 32, // In-memory tracker for a transaction whose borrowed deltas are outside this shard.
-    PersistentMask = Frozen,
+    PersistentMask = Frozen | Pessimistic,
 };
 
 using ELockFlagsRaw = std::underlying_type<ELockFlags>::type;
@@ -535,7 +535,7 @@ public:
     void SetFrozen(ILocksDb* db = nullptr);
 
     bool IsPessimistic() const { return !!(Flags & ELockFlags::Pessimistic); }
-    void SetPessimistic() { Flags |= ELockFlags::Pessimistic; }
+    void SetPessimistic();
 
     bool IsPersisting() const { return WaitPersistentCounter > 0; }
     void AddWaitPersistentCallback(ILocksDb* db);
@@ -597,6 +597,7 @@ private:
     bool AddPoint(const TPointKey& point);
     bool AddRange(const TRangeKey& range);
     bool AddWriteLock(const TPathId& pathId);
+    void UntrackPessimisticLock();
     void SetBroken(TRowVersion at);
     void OnRemoved();
 
@@ -1018,6 +1019,7 @@ public:
         Locks.clear();
         AncestorCount = 0;
         TrackingOnlyLocksCount_ = 0;
+        PessimisticLocksCount_ = 0;
         ShardLocks.clear();
         BrokenLocks.Clear();
         CleanupPending.clear();
@@ -1050,6 +1052,8 @@ private:
     TIntrusiveList<TLockInfo, TLockInfoBrokenListTag> BrokenLocks;
     size_t BrokenLocksCount_ = 0;
     size_t TrackingOnlyLocksCount_ = 0;
+    // Count live pessimistic LockIds, including those still waiting for their first row.
+    size_t PessimisticLocksCount_ = 0;
     size_t AncestorCount = 0;
     // A queue of locks that need their ranges to be cleaned up
     TVector<ui64> CleanupPending;
@@ -1386,6 +1390,7 @@ public:
     bool HasCurrentWriteLock(const TTableId& tableId) const;
     bool HasCurrentWriteLocks() const;
     bool HasWriteLocks(const TTableId& tableId) const;
+    bool HasPessimisticLocks() const { return Locker.PessimisticLocksCount_ != 0; }
 
     TRuntimeLockHolder AddRuntimeLock(const TTableId& tableId, TConstArrayRef<TCell> key);
 

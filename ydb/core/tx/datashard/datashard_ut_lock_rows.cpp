@@ -1449,9 +1449,111 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TestRetryableCommitKeepsPessimisticOwnerUntilFinalVote(TRetryableCommitTest::TDecision::DECISION_COMMIT);
     }
 
-    Y_UNIT_TEST_TWIN(RetryableCommitBreaksConcurrentLockOnRetry, Reboot) {
-        return; // TODO: LockRows tracks only the first TxId, so a retry fails to break the competing lock.
+    Y_UNIT_TEST_TWIN(PessimisticLockBlocksUnrelatedOptimisticCommit, Reboot) {
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle writer(234, runtime.GetActorSystem(0));
+        TLockHandle nextWriter(345, runtime.GetActorSystem(0));
+        TLockHandle reader(456, runtime.GetActorSystem(0));
 
+        const auto request = test.LockRows.SendRequest(owner, test.TableId, TKeysBuilder().Add(2).Build());
+        const auto blocker = test.LockRows.ExpectResult(request)->Record.GetLocks(0);
+        if (Reboot) {
+            test.Reboot();
+        }
+
+        // Both read-only and flushed optimistic locks on key 1 fail at commit.
+        CommitLock(runtime, sender, test.Shard(), test.LockRowForRead(reader), TResult::STATUS_LOCKS_BROKEN);
+        const auto lock = test.Flush(writer);
+        const auto aborted = CommitLock(runtime, sender, test.Shard(), lock, TResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.TxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.GetTxLocks(0).GetLockId(), writer.GetLockId());
+        UNIT_ASSERT(!test.Pipe.GetOpenTxs(test.TableId).contains(writer.GetLockId()));
+        CommitLock(runtime, sender, test.Shard(), blocker, TResult::STATUS_COMPLETED);
+        CommitLock(runtime, sender, test.Shard(), test.Flush(nextWriter), TResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST(PessimisticLocksCountOwnersOnce) {
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle first(123, runtime.GetActorSystem(0));
+        TLockHandle second(234, runtime.GetActorSystem(0));
+
+        UNIT_ASSERT(!test.DataShard().SysLocksTable().HasPessimisticLocks());
+        const auto request = test.LockRows.SendRequest(first, test.TableId, TKeysBuilder().Add(1).Add(2).Build());
+        test.LockRows.ExpectResult(request);
+        const auto firstLock = test.Flush(first);
+        test.Reboot();
+        UNIT_ASSERT(test.DataShard().SysLocksTable().HasPessimisticLocks());
+        const auto more = test.LockRows.SendRequest(first, test.TableId, TKeysBuilder().Add(3).Build());
+        test.LockRows.ExpectResult(more);
+        const auto other = test.LockRows.SendRequest(second, test.TableId, TKeysBuilder().Add(4).Build());
+        const auto secondLock = test.LockRows.ExpectResult(other)->Record.GetLocks(0);
+
+        CommitLock(runtime, sender, test.Shard(), firstLock, TResult::STATUS_COMPLETED);
+        UNIT_ASSERT(test.DataShard().SysLocksTable().HasPessimisticLocks());
+        // A direct write breaks the last owner. Removing the broken lock must not count it twice.
+        UpsertOneKeyValue(runtime, sender, test.Shard(), test.TableId,
+            {{"key", "Int32", true, false}, {"value", "Int32", false, false}}, 4, 17,
+            std::nullopt, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, TResult::STATUS_COMPLETED);
+        UNIT_ASSERT(!test.DataShard().SysLocksTable().HasPessimisticLocks());
+        CommitLock(runtime, sender, test.Shard(), secondLock, TResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT(!test.DataShard().SysLocksTable().HasPessimisticLocks());
+    }
+
+    Y_UNIT_TEST_TWIN(PessimisticLockWithoutRowsBlocksCommitUntilRemoved, SkipLocked) {
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle waiter(234, runtime.GetActorSystem(0));
+        TLockHandle writer(345, runtime.GetActorSystem(0));
+        const auto lock = test.LockRow(owner);
+        auto& locks = test.DataShard().SysLocksTable();
+        TWaitGraphInterceptor waiting(runtime);
+        const auto request = test.LockRows.SendRequest(waiter, test.TableId, TKeysBuilder().Add(1).Build(),
+            [](auto* req) { req->Record.SetSkipLocked(SkipLocked); });
+        if (SkipLocked) {
+            UNIT_ASSERT_VALUES_EQUAL(test.LockRows.ExpectResult(request)->Record.GetSkippedLockedKeys().size(), 1);
+        } else {
+            runtime.WaitFor("waiting for the first row", [&] { return !waiting.empty(); });
+            const auto pending = locks.GetRawLock(waiter.GetLockId());
+            UNIT_ASSERT(pending && pending->IsPessimistic());
+            test.LockRows.SendCancel(request);
+            runtime.WaitFor("lock request cancelled", [&] { return waiting.empty(); });
+        }
+
+        // The request is over, but its LockId still blocks optimistic commits.
+        CommitLock(runtime, sender, test.Shard(), lock, TResult::STATUS_COMPLETED);
+        UNIT_ASSERT(locks.HasPessimisticLocks());
+        CommitLock(runtime, sender, test.Shard(), test.Flush(writer), TResult::STATUS_LOCKS_BROKEN);
+        waiter.Reset();
+        runtime.WaitFor("last pessimistic lock removed", [&] { return !locks.HasPessimisticLocks(); });
+    }
+
+    Y_UNIT_TEST(PessimisticLockBlocksOptimisticCommitAfterPrepare) {
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle writer(123, runtime.GetActorSystem(0));
+        TLockHandle owner(234, runtime.GetActorSystem(0));
+        const auto prepared = test.Prepare(1001, test.Flush(writer));
+        const auto blocker = test.LockRow(owner);
+        test.Plan(prepared);
+        const auto aborted = test.ExpectResult(TResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.TxLocksSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(aborted.GetTxLocks(0).GetLockId(), writer.GetLockId());
+        CommitLock(runtime, sender, test.Shard(), blocker, TResult::STATUS_COMPLETED);
+    }
+
+    Y_UNIT_TEST_TWIN(RetryableCommitRejectsOptimisticRetryWithPessimisticOwner, Reboot) {
         TPortManager pm;
         auto [runtime, server, sender] = TestCreateServer(pm);
         TRetryableCommitTest test(runtime, server, sender);
@@ -1461,7 +1563,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         const auto lock = test.Flush(owner);
         test.Plan(test.Prepare(1001, lock));
         const auto step = test.WaitForDurableLocalVote(test.DataShard());
-        test.LockRow(competitor);
+        const auto blocker = test.LockRow(competitor);
         test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
         test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED_NOT_FATAL);
         if (Reboot) {
@@ -1470,10 +1572,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         UNIT_ASSERT(!test.DataShard().SysLocksTable().IsBroken(competitor.GetLockId()));
         test.Plan(test.Prepare(1002, lock));
-        test.SendVote(test.WaitForLocalVote(), TRetryableCommitTest::TDecision::DECISION_COMMIT);
-        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
-        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
-        test.LockRows.ExpectResult(request, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_LOCKS_BROKEN);
+        CommitLock(runtime, sender, test.Shard(), blocker, TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
     }
 
     Y_UNIT_TEST_TWIN(RetryableCommitKeepsConcurrentLockWithoutRetry, Commit) {
@@ -1490,14 +1590,12 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         test.SendVote(step, Commit ? TDecision::DECISION_COMMIT : TDecision::DECISION_ABORT);
         test.ExpectResult(Commit ? TResult::STATUS_COMPLETED : TResult::STATUS_ABORTED);
 
-        // The competitor arrived after the local vote. Only a new vote can break its lock.
+        // The competitor arrived after the local vote and cannot change it.
         const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
         test.LockRows.ExpectResult(request);
     }
 
-    Y_UNIT_TEST(RetryableCommitBreaksLockTakenDuringNonFatalAbort) {
-        return; // TODO: LockRows skips conflicts with deltas retained during a non-fatal abort.
-
+    Y_UNIT_TEST(RetryableCommitRejectsOptimisticRetryAfterLockTakenDuringNonFatalAbort) {
         using TDecision = TRetryableCommitTest::TDecision;
         using TResult = TRetryableCommitTest::TWriteResult;
         TPortManager pm;
@@ -1530,13 +1628,11 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT(shard.GetVolatileTxManager().FindByTxId(1002));
         writes.Stop().Unblock();
         test.ExpectResult(TResult::STATUS_ABORTED_NOT_FATAL);
-        test.LockRows.ExpectResult(request);
+        const auto blocker = test.LockRows.ExpectResult(request)->Record.GetLocks(0);
 
         test.Plan(test.Prepare(1003, lock));
-        test.SendVote(test.WaitForLocalVote(), TDecision::DECISION_COMMIT);
-        test.ExpectResult(TResult::STATUS_COMPLETED);
-        const auto next = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
-        test.LockRows.ExpectResult(next, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        test.ExpectResult(TResult::STATUS_LOCKS_BROKEN);
+        CommitLock(runtime, sender, test.Shard(), blocker, TResult::STATUS_COMPLETED);
     }
 
     Y_UNIT_TEST_TWIN(RetryableCommitRejectsRetryAfterConflictingWrite, LockedWrite) {
@@ -1853,6 +1949,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         SetSplitMergePartCountLimit(&runtime, -1);
         TLockHandle retryOwner(123, runtime.GetActorSystem(1));
         UNIT_ASSERT(retryOwner.GetLockNodeId() != sender.NodeId());
+        test.LockRow(retryOwner);
         // WriteSeqNum lets the lock and its open deltas survive the split.
         const auto retryLock = test.Flush(retryOwner, /* withWriteSeqNum */ true);
         test.PlanWithEarlyVote(test.Prepare(1001, retryLock), TRetryableCommitTest::TDecision::DECISION_UNKNOWN,
@@ -1894,6 +1991,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_VALUES_EQUAL(splitShards.size(), 3u);
         for (ui64 shard : splitShards) {
             const auto state = ReadCommitState(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(test.DataShard(shard).SysLocksTable().HasPessimisticLocks(), shard != test.PeerShard);
             const auto rows = NClient::TValue::Create(state);
             UNIT_ASSERT_VALUES_EQUAL(rows["Results"].Size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(ui64(rows["Results"][0]["CommitId"]), completedCommitId);
@@ -1922,6 +2020,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_VALUES_EQUAL(mergedShards.size(), 1u);
         RebootTablet(runtime, mergedShards.front(), sender);
         const auto state = ReadCommitState(runtime, mergedShards.front());
+        UNIT_ASSERT(test.DataShard(mergedShards.front()).SysLocksTable().HasPessimisticLocks());
         const auto rows = NClient::TValue::Create(state);
         UNIT_ASSERT_VALUES_EQUAL(rows["Results"].Size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(ui64(rows["Results"][0]["CommitId"]), completedCommitId);
@@ -2882,7 +2981,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             "");
     }
 
-    Y_UNIT_TEST(LockOverUncommittedChangeThenCommitBreaksLock) {
+    Y_UNIT_TEST(LockOverUncommittedChangeAbortsOptimisticCommit) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -2913,19 +3012,21 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Lock key 1 by lock 1
         auto req1 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(1).Build());
-        lockRows.ExpectResult(req1);
+        const auto first = lockRows.ExpectResult(req1);
 
-        // Commit the previous transaction
+        // The optimistic commit must leave the pessimistic owner intact.
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSimpleCommit(runtime, sessionId, txId, R"(SELECT 1)"),
-            "{ items { int32_value: 1 } }");
+            "ERROR: ABORTED");
 
-        // Lock key 2 by lock 1 (lock must be broken now)
+        // Lock key 2 with the same lock
         auto req2 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(2).Build());
-        lockRows.ExpectResult(req2, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        const auto last = lockRows.ExpectResult(req2);
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetGeneration(), first->Record.GetLocks(0).GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetCounter(), first->Record.GetLocks(0).GetCounter());
     }
 
-    Y_UNIT_TEST(UncommittedChangeOverLockThenCommitBreaksLock) {
+    Y_UNIT_TEST(UncommittedChangeOverLockAbortsOptimisticCommit) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -2947,7 +3048,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Lock key 1 by lock 1
         auto req1 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(1).Build());
-        lockRows.ExpectResult(req1);
+        const auto first = lockRows.ExpectResult(req1);
 
         // Write an uncommitted row at key 1
         TString sessionId, txId;
@@ -2962,14 +3063,16 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto req2 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(2).Build());
         lockRows.ExpectResult(req2);
 
-        // Commit the previous transaction
+        // The optimistic commit must leave the pessimistic owner intact.
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSimpleCommit(runtime, sessionId, txId, R"(SELECT 1)"),
-            "{ items { int32_value: 1 } }");
+            "ERROR: ABORTED");
 
-        // Lock key 3 by lock 1 (lock must be broken now)
+        // Lock key 3 with the same lock
         auto req3 = lockRows.SendRequest(lock1, tableId, TKeysBuilder().Add(3).Build());
-        lockRows.ExpectResult(req3, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        const auto last = lockRows.ExpectResult(req3);
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetGeneration(), first->Record.GetLocks(0).GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetCounter(), first->Record.GetLocks(0).GetCounter());
     }
 
     Y_UNIT_TEST(ExplicitCancellation) {
@@ -4070,7 +4173,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         lockRows.ExpectResult(req2);
     }
 
-    Y_UNIT_TEST(UniqueIndexOverUncommittedThenCommit) {
+    Y_UNIT_TEST(UniqueIndexLockOverUncommittedAbortsOptimisticCommit) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -4107,19 +4210,21 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Lock (1, 1) by lock 1
         auto req1 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(1).Add(1).Build());
-        lockRows.ExpectResult(req1);
+        const auto first = lockRows.ExpectResult(req1);
 
-        // Commit the previous transaction
+        // The optimistic commit must leave the pessimistic owner intact.
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSimpleCommit(runtime, sessionId, txId, R"(SELECT 1)"),
-            "{ items { int32_value: 1 } }");
+            "ERROR: ABORTED");
 
-        // Lock (2, 1) by lock 1 (lock must be broken now)
+        // Lock (2, 1) with the same lock
         auto req2 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(2).Add(1).Build());
-        lockRows.ExpectResult(req2, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        const auto last = lockRows.ExpectResult(req2);
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetGeneration(), first->Record.GetLocks(0).GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetCounter(), first->Record.GetLocks(0).GetCounter());
     }
 
-    Y_UNIT_TEST(UniqueIndexUncommittedOverLock) {
+    Y_UNIT_TEST(UniqueIndexUncommittedOverLockAbortsOptimisticCommit) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -4147,7 +4252,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Lock (1, 1) by lock 1
         auto req1 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(1).Add(1).Build());
-        lockRows.ExpectResult(req1);
+        const auto first = lockRows.ExpectResult(req1);
 
         // Write an uncommitted row (1, 101)
         TString sessionId, txId;
@@ -4162,14 +4267,16 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto req2 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(2).Add(1).Build());
         lockRows.ExpectResult(req2);
 
-        // Commit the previous transaction
+        // The optimistic commit must leave the pessimistic owner intact.
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSimpleCommit(runtime, sessionId, txId, R"(SELECT 1)"),
-            "{ items { int32_value: 1 } }");
+            "ERROR: ABORTED");
 
-        // Lock (3, 1) by lock 1 (lock must be broken now)
+        // Lock (3, 1) with the same lock
         auto req3 = sendRequestWithUniq(lock1, TKeysBuilder(2).Add(3).Add(1).Build());
-        lockRows.ExpectResult(req3, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+        const auto last = lockRows.ExpectResult(req3);
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetGeneration(), first->Record.GetLocks(0).GetGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(last->Record.GetLocks(0).GetCounter(), first->Record.GetLocks(0).GetCounter());
     }
 
     Y_UNIT_TEST(RandomizedDeadlockDetection) {

@@ -78,7 +78,8 @@ TVector<TCell> MakeLockKey(const NKikimrDataEvents::TLock& lockProto, ui64 selfS
 // returns list of broken locks
 TVector<NKikimrDataEvents::TLock> ValidateLocks(
     const NKikimrDataEvents::TKqpLocks& txLocks, TSysLocks& sysLocks,
-    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit = false)
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit = false,
+    bool rejectOptimisticLocks = false)
 {
     TVector<NKikimrDataEvents::TLock> brokenLocks;
 
@@ -89,9 +90,15 @@ TVector<NKikimrDataEvents::TLock> ValidateLocks(
     ui64 selfShardId = sysLocks.SelfShardId();
 
     for (auto& lockProto : txLocks.GetLocks()) {
-        if (requireReadOnlyLocks) {
+        if (requireReadOnlyLocks || rejectOptimisticLocks) {
             const auto lock = sysLocks.GetRawLock(lockProto.GetLockId());
-            if (lock && lock->IsWriteLock()) {
+            // A volatile dependency orders just one attempt. A pessimistic lock can
+            // outlive it, so reject optimistic commits even on unrelated keys.
+            if (rejectOptimisticLocks && lock && !lock->IsPessimistic()) {
+                brokenLocks.emplace_back(lockProto);
+                continue;
+            }
+            if (requireReadOnlyLocks && lock && lock->IsWriteLock()) {
                 YDB_LOG_TRACE("ValidateLocks: read-only lock has writes",
                     {"lockId", lockProto.GetLockId()},
                     {"shardId", selfShardId});
@@ -283,13 +290,14 @@ void KqpSetTxLocksKeys(
 std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateLocks(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, const TInputOpData::TInReadSets& inReadSets,
-    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit)
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit, bool rejectOptimisticLocks)
 {
     if (kqpLocks == nullptr || !NeedValidateLocks(kqpLocks->GetOp())) {
         return {true, {}};
     }
 
-    auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks, isRetryableCommit);
+    auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks,
+        isRetryableCommit, rejectOptimisticLocks);
 
     if (!brokenLocks.empty()) {
         return {false, std::move(brokenLocks)};
@@ -362,7 +370,8 @@ std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValid
     bool sendLocks = SendLocks(*kqpLocks, selfShardId);
     if (sendLocks) {
         // Note: it is possible to have no locks
-        auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks, commitId != 0);
+        auto brokenLocks = ValidateLocks(*kqpLocks, sysLocks, allowAncestorLocks, requireReadOnlyLocks,
+            commitId != 0, sysLocks.HasPessimisticLocks());
 
         if (!brokenLocks.empty()) {
             return {EVolatileReadSetDecision::Abort, std::move(brokenLocks)};

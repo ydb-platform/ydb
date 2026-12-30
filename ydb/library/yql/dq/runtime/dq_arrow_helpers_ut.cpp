@@ -1770,7 +1770,7 @@ Y_UNIT_TEST_SUITE(TestArrowBlockSplitter) {
 
                     const auto splittedArray = splittedDatum.make_array();
                     UNIT_ASSERT_VALUES_EQUAL_C(splittedSize, splittedArray->length(), columnSuffix);
-                    UNIT_ASSERT_VALUES_EQUAL_C(rowsCount, splittedArray->offset(), columnSuffix);
+                    UNIT_ASSERT_VALUES_EQUAL_C(initialDatum.array()->offset + rowsCount, splittedArray->offset(), columnSuffix);
                     UNIT_ASSERT_C(splittedArray->Equals(initialDatum.make_array()->Slice(rowsCount, splittedSize)), columnSuffix);
                     itemSize += initialItem.BlockReaders[i]->GetDataWeight(*splittedArray->data());
                 }
@@ -1797,6 +1797,19 @@ Y_UNIT_TEST_SUITE(TestArrowBlockSplitter) {
 
         UNIT_ASSERT(splitter->ShouldSplitItem(item.Values.data(), item.Values.size()));
         ValidateSplit(item, numberParts, sizeLimit, splitter->SplitItem(item.Values.data(), item.Values.size()));
+    }
+
+    Y_UNIT_TEST(SplitSlicedBlock) {
+        TTestContext context;
+        constexpr ui64 rows = 128;
+        auto keys = context.CreateIntBlockColumn(rows + 17);
+        keys->Datum = arrow::Datum(keys->Datum.array()->Slice(17, rows));
+        keys->Size = keys->BlockReader->GetDataWeight(*keys->Datum.array());
+        const auto item = context.ComposeBlockColumns({keys, context.CreateStringBlockColumn(rows)}, rows);
+        const ui64 limit = item.ScalarsSize + item.ArraysSize / 4;
+        const auto splitter = NArrow::CreateBlockSplitter(item.Type, limit);
+        UNIT_ASSERT(splitter->ShouldSplitItem(item.Values.data(), item.Values.size()));
+        ValidateSplit(item, 4, limit, splitter->SplitItem(item.Values.data(), item.Values.size()));
     }
 
     Y_UNIT_TEST(SplitWithScalars) {

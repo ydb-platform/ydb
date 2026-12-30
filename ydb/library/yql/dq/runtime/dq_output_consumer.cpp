@@ -4,6 +4,7 @@
 #include <yql/essentials/minikql/computation/mkql_block_builder.h>
 #include <yql/essentials/minikql/computation/mkql_block_reader.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
+#include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 
@@ -13,6 +14,12 @@
 
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <arrow/buffer.h>
+#include <arrow/type.h>
+#include <arrow/type_traits.h>
+#include <arrow/util/bit_util.h>
+
+#include <cstring>
 #include <type_traits>
 #include <ydb/library/formats/arrow/hash/xx_hash.h>
 
@@ -35,6 +42,210 @@ namespace {
 using namespace NKikimr;
 using namespace NMiniKQL;
 using namespace NUdf;
+
+bool CanReorderBlock(const NMiniKQL::TType* type) {
+    if (type->IsTagged()) {
+        return CanReorderBlock(static_cast<const TTaggedType*>(type)->GetBaseType());
+    }
+    if (type->IsOptional()) {
+        return CanReorderBlock(static_cast<const TOptionalType*>(type)->GetItemType());
+    }
+    if (type->IsStruct()) {
+        const auto* structure = static_cast<const TStructType*>(type);
+        for (ui32 i = 0; i < structure->GetMembersCount(); ++i) {
+            if (!CanReorderBlock(structure->GetMemberType(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (type->IsTuple()) {
+        return AllOf(static_cast<const TTupleType*>(type)->GetElements(), CanReorderBlock);
+    }
+    return type->IsData() && static_cast<const NMiniKQL::TDataType*>(type)->GetDataSlot().Defined();
+}
+
+class TBlockShuffle {
+    struct TPartition {
+        size_t Output;
+        TConstArrayRef<ui64> Indexes;
+        size_t Offset;
+        size_t BitmapByteOffset;
+    };
+
+    using TSlices = TVector<std::shared_ptr<arrow::ArrayData>>;
+
+public:
+    TBlockShuffle(const TVector<TVector<ui64>>& indexes, arrow::MemoryPool* pool)
+        : Pool_(pool)
+    {
+        Partitions_.reserve(indexes.size());
+        for (size_t i = 0; i < indexes.size(); ++i) {
+            if (!indexes[i].empty()) {
+                Partitions_.push_back({i, indexes[i], RowCount_, BitmapBytes_});
+                RowCount_ += indexes[i].size();
+                BitmapBytes_ += arrow::BitUtil::BytesForBits(indexes[i].size());
+            }
+        }
+    }
+
+    void Push(const TVector<const arrow::Datum*>& datums, const TVector<IDqOutput::TPtr>& outputs,
+        const THolderFactory& holderFactory) const
+    {
+        TVector<TSlices> columns(datums.size());
+        for (size_t i = 0; i < datums.size(); ++i) {
+            if (!datums[i]->is_scalar()) {
+                YQL_ENSURE(datums[i]->is_array());
+                columns[i] = Reorder(*datums[i]->array());
+            }
+        }
+
+        TUnboxedValueVector values;
+        values.reserve(datums.size() + 1);
+        for (size_t i = 0; i < Partitions_.size(); ++i) {
+            values.clear();
+            for (size_t j = 0; j < datums.size(); ++j) {
+                auto datum = datums[j]->is_scalar() ? *datums[j] : arrow::Datum(std::move(columns[j][i]));
+                values.emplace_back(holderFactory.CreateArrowBlock(std::move(datum)));
+            }
+            const auto& part = Partitions_[i];
+            values.emplace_back(holderFactory.CreateArrowBlock(
+                arrow::Datum(std::make_shared<arrow::UInt64Scalar>(part.Indexes.size()))));
+            outputs[part.Output]->WidePush(values.data(), values.size());
+        }
+    }
+
+private:
+    std::shared_ptr<arrow::Buffer> Allocate(size_t size) const {
+        auto buffer = arrow::AllocateBuffer(size, Pool_);
+        if (buffer.status().IsOutOfMemory()) {
+            throw TMemoryLimitExceededException();
+        }
+        return ARROW_RESULT(std::move(buffer));
+    }
+
+    std::shared_ptr<arrow::Buffer> ReorderValidity(const arrow::ArrayData& data, bool byteAligned) const {
+        if (!data.MayHaveNulls()) {
+            return {};
+        }
+        auto bitmap = Allocate(byteAligned ? BitmapBytes_ : arrow::BitUtil::BytesForBits(RowCount_));
+        auto* dst = bitmap->mutable_data();
+        std::memset(dst, 0, bitmap->size());
+        const auto* src = data.buffers[0]->data();
+        for (const auto& part : Partitions_) {
+            size_t bit = byteAligned ? part.BitmapByteOffset * 8 : part.Offset;
+            for (auto index : part.Indexes) {
+                arrow::BitUtil::SetBitTo(dst, bit++, arrow::BitUtil::GetBit(src, data.offset + index));
+            }
+        }
+        return bitmap;
+    }
+
+    template <size_t Width>
+    std::shared_ptr<arrow::Buffer> ReorderFixed(const arrow::ArrayData& data) const {
+        YQL_ENSURE(data.buffers.size() == 2 && data.buffers[1]);
+        auto values = Allocate(RowCount_ * Width);
+        auto* dst = values->mutable_data();
+        const auto* src = data.buffers[1]->data() + data.offset * Width;
+        for (const auto& part : Partitions_) {
+            for (auto index : part.Indexes) {
+                std::memcpy(dst, src + index * Width, Width);
+                dst += Width;
+            }
+        }
+        return values;
+    }
+
+    std::shared_ptr<arrow::Buffer> ReorderFixed(const arrow::ArrayData& data) const {
+        YQL_ENSURE(arrow::is_fixed_width(data.type->id()));
+        switch (static_cast<const arrow::FixedWidthType&>(*data.type).bit_width()) {
+            case 8: return ReorderFixed<1>(data);
+            case 16: return ReorderFixed<2>(data);
+            case 32: return ReorderFixed<4>(data);
+            case 64: return ReorderFixed<8>(data);
+            case 128: return ReorderFixed<16>(data);
+            default: YQL_ENSURE(false, "Unexpected block width for " << data.type->ToString());
+        }
+    }
+
+    TSlices ReorderStrings(const arrow::ArrayData& data) const {
+        using TOffset = arrow::BinaryType::offset_type;
+        YQL_ENSURE(data.buffers.size() == 3 && data.buffers[1]);
+        const auto* srcOffsets = data.GetValues<TOffset>(1);
+        const auto* src = data.GetValues<ui8>(2, 0);
+        YQL_ENSURE(srcOffsets[0] >= 0 && srcOffsets[RowCount_] >= srcOffsets[0]);
+        YQL_ENSURE(!srcOffsets[RowCount_] || (src && srcOffsets[RowCount_] <= data.buffers[2]->size()));
+
+        // The packer can send the entire values buffer, so each view needs zero-based offsets
+        auto bitmap = ReorderValidity(data, true);
+        auto offsets = Allocate((RowCount_ + Partitions_.size()) * sizeof(TOffset));
+        const size_t totalBytes = srcOffsets[RowCount_] - srcOffsets[0];
+        auto values = Allocate(totalBytes);
+        auto* dst = values->mutable_data();
+        size_t bytes = 0;
+        TSlices slices;
+        slices.reserve(Partitions_.size());
+        for (const auto& part : Partitions_) {
+            const size_t start = bytes;
+            const size_t offset = part.Offset + slices.size();
+            auto* dstOffsets = reinterpret_cast<TOffset*>(offsets->mutable_data()) + offset;
+            *dstOffsets++ = 0;
+            for (auto index : part.Indexes) {
+                YQL_ENSURE(srcOffsets[index] >= srcOffsets[0] && srcOffsets[index + 1] >= srcOffsets[index] &&
+                    srcOffsets[index + 1] <= srcOffsets[RowCount_]);
+                const TOffset size = srcOffsets[index + 1] - srcOffsets[index];
+                if (size) {
+                    YQL_ENSURE(bytes + size <= totalBytes);
+                    std::memcpy(dst + bytes, src + srcOffsets[index], size);
+                    bytes += size;
+                }
+                *dstOffsets++ = bytes - start;
+            }
+            const size_t length = part.Indexes.size();
+            slices.emplace_back(arrow::ArrayData::Make(data.type, length, {
+                bitmap ? arrow::SliceBuffer(bitmap, part.BitmapByteOffset, arrow::BitUtil::BytesForBits(length)) : nullptr,
+                arrow::SliceBuffer(offsets, offset * sizeof(TOffset), (length + 1) * sizeof(TOffset)),
+                arrow::SliceBuffer(values, start, bytes - start),
+            }));
+        }
+        return slices;
+    }
+
+    TSlices Reorder(const arrow::ArrayData& data) const {
+        YQL_ENSURE(data.length == static_cast<i64>(RowCount_));
+        if (data.type->id() == arrow::Type::BINARY || data.type->id() == arrow::Type::STRING) {
+            return ReorderStrings(data);
+        }
+
+        auto bitmap = ReorderValidity(data, false);
+        const bool isStruct = data.type->id() == arrow::Type::STRUCT;
+        std::vector<std::shared_ptr<arrow::Buffer>> buffers{std::move(bitmap)};
+        if (!isStruct) {
+            buffers.emplace_back(ReorderFixed(data));
+        }
+        TSlices slices;
+        slices.reserve(Partitions_.size());
+        for (const auto& part : Partitions_) {
+            auto slice = arrow::ArrayData::Make(data.type, part.Indexes.size(), buffers, arrow::kUnknownNullCount, part.Offset);
+            if (isStruct) {
+                slice->child_data.reserve(data.child_data.size());
+            }
+            slices.emplace_back(std::move(slice));
+        }
+        for (const auto& child : data.child_data) {
+            auto children = Reorder(*child);
+            for (size_t i = 0; i < slices.size(); ++i) {
+                slices[i]->child_data.emplace_back(std::move(children[i]));
+            }
+        }
+        return slices;
+    }
+
+    arrow::MemoryPool* const Pool_;
+    TVector<TPartition> Partitions_;
+    size_t RowCount_ = 0;
+    size_t BitmapBytes_ = 0;
+};
 
 ///////////////////////////////////
 // Hash Function implementations //
@@ -686,7 +897,7 @@ public:
     TDqOutputHashPartitionConsumerBlock(TVector<IDqOutput::TPtr>&& outputs, TVector<TColumnInfo>&& keyColumns,
         const  NKikimr::NMiniKQL::TType* outputType,
         const NKikimr::NMiniKQL::THolderFactory& holderFactory,
-        TMaybe<ui8> minFillPercentage,
+        const TBlockHashShuffleSettings& settings,
         THashFunc hashFunc,
         NUdf::IPgBuilder* pgBuilder
     )
@@ -695,18 +906,19 @@ public:
         , Outputs_(std::move(outputs))
         , KeyColumns_(std::move(keyColumns))
         , OutputWidth_(OutputType_->GetElementsCount())
-        , MinFillPercentage_(minFillPercentage)
+        , MinFillPercentage_(settings.MinFillPercentage)
+        , FastPathPool_(settings.PackerVersion == NMiniKQL::EValuePackerVersion::V1 ? settings.FastPathPool : nullptr)
         , PgBuilder_(pgBuilder)
         , HashFunc(std::move(hashFunc))
     {
         TTypeInfoHelper helper;
 
-        TVector<const NMiniKQL::TType*> blockTypes;
-        for (auto& columnType : OutputType_->GetElements()) {
+        for (auto* columnType : OutputType_->GetElements()) {
             YQL_ENSURE(columnType->IsBlock());
-            auto blockType = static_cast<const NMiniKQL::TBlockType*>(columnType);
-            if (blockType->GetShape() == NMiniKQL::TBlockType::EShape::Many) {
-                blockTypes.emplace_back(blockType->GetItemType());
+            const auto* blockType = static_cast<const NMiniKQL::TBlockType*>(columnType);
+            if (FastPathPool_ && blockType->GetShape() == NMiniKQL::TBlockType::EShape::Many &&
+                !CanReorderBlock(blockType->GetItemType())) {
+                FastPathPool_ = nullptr;
             }
         }
 
@@ -773,6 +985,11 @@ private:
         for (ui64 i = 0; i < inputBlockLen; ++i) {
             std::size_t idx = GetHashPartitionIndex(datums.data(), i);
             outputBlockIndexes[idx].push_back(i);
+        }
+
+        if (FastPathPool_) {
+            TBlockShuffle(outputBlockIndexes, FastPathPool_).Push(datums, Outputs_, HolderFactory_);
+            return;
         }
 
         TVector<std::unique_ptr<TArgsDechunker>> outputData;
@@ -906,6 +1123,7 @@ private:
     const TVector<TColumnInfo> KeyColumns_;
     const ui32 OutputWidth_;
     const TMaybe<ui8> MinFillPercentage_;
+    arrow::MemoryPool* FastPathPool_;
 
     TVector<std::unique_ptr<IBlockReader>> Readers_;
     TVector<std::unique_ptr<IArrayBuilder>> Builders_;
@@ -1023,7 +1241,7 @@ IDqOutputConsumer::TPtr CreateOutputHashPartitionConsumer(
     TVector<IDqOutput::TPtr>&& outputs,
     TVector<TColumnInfo>&& keyColumns, const NKikimr::NMiniKQL::TType* outputType,
     const NKikimr::NMiniKQL::THolderFactory& holderFactory,
-    TMaybe<ui8> minFillPercentage,
+    const TBlockHashShuffleSettings& settings,
     const NDqProto::TTaskOutputHashPartition& hashPartition,
     NUdf::IPgBuilder* pgBuilder
 )
@@ -1085,7 +1303,9 @@ IDqOutputConsumer::TPtr CreateOutputHashPartitionConsumer(
                 return MakeIntrusive<TDqOutputHashPartitionConsumerScalar<TColumnShardHashV1>>(std::move(outputs), std::move(keyColumns), outputType, std::move(hashFunc));
             }
 
-            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TColumnShardHashV1>>(std::move(outputs), std::move(keyColumns), outputType, holderFactory, minFillPercentage, std::move(hashFunc), pgBuilder);
+            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TColumnShardHashV1>>(
+                std::move(outputs), std::move(keyColumns), outputType, holderFactory, settings,
+                std::move(hashFunc), pgBuilder);
         }
         case NDqProto::TTaskOutputHashPartition::kHashV2: {
             if (AnyOf(keyColumns, [](const auto& info) { return !info.IsBlockOrScalar(); })) {
@@ -1100,7 +1320,9 @@ IDqOutputConsumer::TPtr CreateOutputHashPartitionConsumer(
                 return MakeIntrusive<TDqOutputHashPartitionConsumerScalar<TBlockHashV2>>(std::move(outputs), std::move(keyColumns), outputType, std::move(hashFunc));
             }
 
-            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TBlockHashV2>>(std::move(outputs), std::move(keyColumns), outputType, holderFactory, minFillPercentage, std::move(hashFunc), pgBuilder);
+            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TBlockHashV2>>(
+                std::move(outputs), std::move(keyColumns), outputType, holderFactory, settings,
+                std::move(hashFunc), pgBuilder);
         }
         case NDqProto::TTaskOutputHashPartition::kHashV1:
         default: {
@@ -1117,7 +1339,9 @@ IDqOutputConsumer::TPtr CreateOutputHashPartitionConsumer(
                 return MakeIntrusive<TDqOutputHashPartitionConsumerScalar<TBlockHashV1>>(std::move(outputs), std::move(keyColumns), outputType, std::move(hashFunc));
             }
 
-            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TBlockHashV1>>(std::move(outputs), std::move(keyColumns), outputType, holderFactory, minFillPercentage, std::move(hashFunc), pgBuilder);
+            return MakeIntrusive<TDqOutputHashPartitionConsumerBlock<TBlockHashV1>>(
+                std::move(outputs), std::move(keyColumns), outputType, holderFactory, settings,
+                std::move(hashFunc), pgBuilder);
         }
     }
 }

@@ -91,7 +91,7 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://www.gnu.org/licenses/lgpl-2.1.html, http://www.gnu.org/licenses/lgpl-2.1.txt, https://spdx.org/licenses/LGPL-2.1-only
     Files with this license:
-        NEWS [2155:2155]
+        NEWS [2216:2216]
 
 KEEP     MPL-2.0              89cbf2759e712bfa7b7230d1923b29c8
 BELONGS ya.make

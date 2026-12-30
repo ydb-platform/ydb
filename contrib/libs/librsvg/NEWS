@@ -1,3 +1,64 @@
+Version 2.62.4
+==============
+
+librsvg crate version 2.62.4
+
+librsvg-rebind crate version 0.3.0
+
+- #1241: Fix use-after-free when there are duplicate XML entities in
+  nested Xinclude documents.  Thanks to Rafael B. Dias for reporting
+  this in detail.
+
+- Dependency updates: lopdf for RUSTSEC-2026-0187, crossbeam-epoch for
+  RUSTSEC-2026-0204.
+
+
+Version 2.62.3
+==============
+
+librsvg crate version 2.62.3
+
+librsvg-rebind crate version 0.3.0
+
+- #1093 - Remove loading limits from image-rs.  This means that raster
+  images, when embedded in SVG documents, have no limits for their
+  size or memory consumption.  The idea, for now, is that
+  security-sensitive applications that use librsvg should do their own
+  sandboxing if they want to impose memory limits.
+
+- Fix the logic for whether gdk-pixbuf-query-loaders should be run
+  during cross-compilation.  Native builds can of course use it; cross
+  builds can use it if they can run host binaries *and* an executable
+  wrapper has been set *and* the target sysroot contains the
+  corresponding gdk-pixbuf-query-loaders executable (Ross Burton).
+
+
+Version 2.62.2
+==============
+
+librsvg crate version 2.62.2
+
+librsvg-rebind crate version 0.3.0
+
+- #1142: Fix blurry embeded SVG images by rasterizing them at 
+  device resolution (Dylan Sechet).
+
+- #1229: Fix build when gobject-introspection is enabled but
+  gdk-pixbuf is disabled.
+
+
+Version 2.62.1
+==============
+
+librsvg crate version 2.62.1
+
+librsvg-rebind crate version 0.3.0
+
+- There are no changes from 2.62.0, just an update of the image-rs
+  crate to align it with the rest of GNOME 50's versions for
+  dependencies.
+
+
 Version 2.62.0
 ==============
 

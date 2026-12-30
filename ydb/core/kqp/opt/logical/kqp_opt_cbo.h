@@ -59,7 +59,6 @@ struct TKqpProviderContext : public TBaseProviderContext {
     }
 
     double ComputeRightShuffleCost(double rows, double bytes) const;
-    double ComputeDistinctRightKeysCost(double rows, double bytes) const;
 
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,

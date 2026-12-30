@@ -85,9 +85,7 @@ TIntrusivePtr<TOpAggregate> EmitFinalAndIntermediateAggregates(const TIntrusiveP
     const auto intermediate = MakeIntrusive<TOpAggregate>(aggregate->GetInput(), intermediateTraits, aggKeys, EOpPhase::Intermediate, distinctAll, props, pos);
     auto finalProps = props;
     finalProps.StageInputEdges.clear();
-    auto result = MakeIntrusive<TOpAggregate>(intermediate, finalTraits, distinctAll ? distKeys : aggKeys, EOpPhase::Final, distinctAll, finalProps, pos);
-    result->DistinctJoinKeyStats = aggregate->DistinctJoinKeyStats;
-    return result;
+    return MakeIntrusive<TOpAggregate>(intermediate, finalTraits, distinctAll ? distKeys : aggKeys, EOpPhase::Final, distinctAll, finalProps, pos);
 }
 
 } // namespace

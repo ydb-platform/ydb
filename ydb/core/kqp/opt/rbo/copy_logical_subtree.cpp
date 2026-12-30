@@ -299,10 +299,8 @@ TIntrusivePtr<IOperator> TOpDependentJoin::CopyImpl(TInfoUnitRegistry&, TSubstit
 }
 
 TIntrusivePtr<IOperator> TOpAggregate::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {
-    auto copy = MakeIntrusive<TOpAggregate>(GetInput(), CopyDefinitions(Aggregations, registry, renames),
+    return MakeIntrusive<TOpAggregate>(GetInput(), CopyDefinitions(Aggregations, registry, renames),
         KeyColumns, AggregationPhase, DistinctAll, Pos);
-    copy->DistinctJoinKeyStats = DistinctJoinKeyStats;
-    return copy;
 }
 
 TIntrusivePtr<IOperator> TOpGroupingSets::CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const {

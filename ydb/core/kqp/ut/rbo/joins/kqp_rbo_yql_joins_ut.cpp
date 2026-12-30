@@ -345,9 +345,6 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_VALUES_EQUAL_C(aggregate != nullptr, distinct, sql << "\n" << plan);
             if (distinct) {
                 UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", "Map"), plan);
-                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Rows"].GetDoubleSafe(), 2., plan);
-                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Size"].GetDoubleSafe(), 8., plan);
-                UNIT_ASSERT_C((*aggregate)["E-Cost"].GetDoubleSafe() > 0., plan);
             }
         };
         check("LEFT SEMI JOIN b AS b ON b.k = a.k", "[[1];[2]]", false);

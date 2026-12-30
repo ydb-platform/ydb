@@ -22,8 +22,6 @@ inline TInfoUnitId GetCBOColumnId(const TJoinColumn& column) {
 
 namespace NKikimr::NKqp::NOpt {
 
-std::optional<TRBOStatistics> EstimateDistinctJoinKeys(const TOptimizerStatistics& input, const TString& key);
-
 struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
     TRBORelOptimizerNode(TVector<TString> labels, TOptimizerStatistics stats, TIntrusivePtr<IOperator> op) :

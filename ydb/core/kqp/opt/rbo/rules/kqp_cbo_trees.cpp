@@ -435,11 +435,8 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
         // Group by the same ON keys used to price this preparation.
         if (join->Preparation == EJoinPreparation::DistinctRightKeys) {
             TOrderedIUs<> keys(joinKeys.Right().begin(), joinKeys.Right().end());
-            auto distinct = MakeIntrusive<TOpAggregate>(std::move(rightArg), TAggregationIUs{}, std::move(keys),
-                                                       EOpPhase::Undefined, /*distinctAll=*/false, pos);
-            distinct->DistinctJoinKeyStats = NOpt::EstimateDistinctJoinKeys(
-                join->RightArg->Stats, join->RightJoinKeys.front().AttributeName);
-            rightArg = std::move(distinct);
+            rightArg = MakeIntrusive<TOpAggregate>(std::move(rightArg), TAggregationIUs{}, std::move(keys),
+                                                   EOpPhase::Undefined, /*distinctAll=*/false, pos);
         }
         auto joinKind = ConvertToJoinString(join->JoinType);
 

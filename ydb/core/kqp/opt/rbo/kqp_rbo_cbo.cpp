@@ -320,28 +320,6 @@ TConstArrayRef<TJoinImplementation> TRBOProviderContext::AdditionalJoinImplement
     return {};
 }
 
-std::optional<TRBOStatistics> EstimateDistinctJoinKeys(const TOptimizerStatistics& input, const TString& key) {
-    if (!input.ColumnStatistics || input.ByteSize <= 0.) {
-        return std::nullopt;
-    }
-    const auto* column = input.ColumnStatistics->Data.FindPtr(key);
-    const auto ndv = column ? column->GetDistinctCount() : std::nullopt;
-    if (!ndv || *ndv <= 0.) {
-        return std::nullopt;
-    }
-    const double rows = std::ceil(*ndv) + 1; // Allow a group for NULL.
-    if (rows >= input.Nrows) {
-        return std::nullopt;
-    }
-
-    // The broadcast carries only the key. Its fixed width is independent of
-    // compression and discarded payload. For variable keys use the input row.
-    const auto slot = NYql::NUdf::FindDataSlot(column->Type);
-    const auto width = slot ? NYql::NUdf::GetDataTypeInfo(*slot).FixedSize : 0;
-    const double bytes = rows * (width ? width : input.ByteSize / input.Nrows);
-    return TRBOStatistics{.ERows = rows, .EBytes = bytes, .Selectivity = input.Selectivity};
-}
-
 void TRBOProviderContext::WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left,
                                              TJoinInput right, TVisitInputs visit) const {
     Y_ASSERT(impl.Preparation == EJoinPreparation::DistinctRightKeys && impl.Algo == EJoinAlgoType::MapJoin);
@@ -354,14 +332,34 @@ void TRBOProviderContext::WithPreparedInputs(TJoinImplementation impl, EJoinKind
     if (input.KeyColumns && input.KeyColumns->Data.size() == 1 && input.KeyColumns->Data.front() == key) {
         return;
     }
-    const auto keys = EstimateDistinctJoinKeys(input, key);
-    if (!keys || !CanBroadcast(kind, keys->EBytes)) {
+    if (!input.ColumnStatistics || input.ByteSize <= 0.) {
         return;
     }
+    const auto* column = input.ColumnStatistics->Data.FindPtr(key);
+    const auto ndv = column ? column->GetDistinctCount() : std::nullopt;
+    if (!ndv || *ndv <= 0.) {
+        return;
+    }
+    const double rows = std::ceil(*ndv) + 1; // Allow a group for NULL.
+    if (rows >= input.Nrows) {
+        return;
+    }
+
+    // The broadcast carries only the key. Its fixed width is independent of
+    // compression and discarded payload. For variable keys use the input row.
+    const auto slot = NYql::NUdf::FindDataSlot(column->Type);
+    const auto width = slot ? NYql::NUdf::GetDataTypeInfo(*slot).FixedSize : 0;
+    const double bytes = rows * (width ? width : input.ByteSize / input.Nrows);
+    if (!CanBroadcast(kind, bytes)) {
+        return;
+    }
+
+    // Price one hash pass and a shuffle of the full input, even though local
+    // grouping may reduce it. MapJoin prices the broadcast of the keys.
     auto distinct = input;
-    distinct.Cost += ComputeDistinctRightKeysCost(input.Nrows, input.ByteSize);
-    distinct.Nrows = keys->ERows;
-    distinct.ByteSize = keys->EBytes;
+    distinct.Cost += input.Nrows + ComputeRightShuffleCost(input.Nrows, input.ByteSize);
+    distinct.Nrows = rows;
+    distinct.ByteSize = bytes;
     visit(left.Plan.Stats, distinct);
 }
 

@@ -322,12 +322,6 @@ double TKqpProviderContext::ComputeRightShuffleCost(double rows, double bytes) c
     return CONSTS_SHUFFLE_RIGHT_SIDE_MULT * std::pow(size, CONSTS_SHUFFLE_RIGHT_SIDE_POW);
 }
 
-double TKqpProviderContext::ComputeDistinctRightKeysCost(double rows, double bytes) const {
-    // Charge a hash pass and conservatively exchange the whole input, even
-    // though local grouping can reduce it. MapJoin prices the broadcast.
-    return rows + ComputeRightShuffleCost(rows, bytes);
-}
-
 TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV1(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,

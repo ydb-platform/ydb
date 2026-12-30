@@ -2,6 +2,7 @@ import json
 import logging
 import pytest
 import random
+import re
 import string
 import time
 from operator import add
@@ -3808,6 +3809,7 @@ FROM `{table_name}`"""
                         "path does not exist",
                         "table does not exist",
                         "table not found",
+                        "the table may have been dropped or recreated, or its schema may have changed",
                     )
                     return (
                         last_state["RetryCount"] > before["RetryCount"]
@@ -3829,6 +3831,19 @@ FROM `{table_name}`"""
                     timeout_seconds=timeout,
                     step_seconds=1,
                 ), f"Retry was scheduled but execution did not restart: {query_state()}"
+
+                if table_role == "output" and table_change != "alter":
+                    table_path = f"{kikimr.get_database_name()}/{table_name}"
+                    expected_issue = re.compile(
+                        rf"Failed to resolve table `{re.escape(table_path)}` "
+                        r"by saved tableId \[\d+:\d+:\d+\], status: PathError(?:NotExist|Unknown)\. "
+                        r"The table may have been dropped or recreated, or its schema may have changed\."
+                    )
+                    assert wait_for(
+                        predicate=lambda: expected_issue.search(query_state()["Issues"]) is not None,
+                        timeout_seconds=timeout,
+                        step_seconds=1,
+                    ), query_state()
 
             finally:
                 kikimr.ydb_client.query(statement=f"DROP STREAMING QUERY `{query_name}`;")

@@ -620,7 +620,11 @@ private:
         if (NeedBlobs) {
             AFL_VERIFY(context.GetResourceGuards().size() == 3);
         } else {
+<<<<<<< HEAD
             AFL_VERIFY(context.GetResourceGuards().size() == 2);
+=======
+            YDB_LOG_ENSURE(context.GetResourceGuards().size() == 1);
+>>>>>>> 245ccbc3660 (invalid memory reservation for cleanup has been fixed (#65279))
         }
         if (NeedBlobs) {
             Changes->Blobs = context.ExtractBlobs();
@@ -644,7 +648,14 @@ private:
 
     virtual ui64 GetNecessaryDataMemory(const std::shared_ptr<NOlap::NReader::NCommon::TColumnsSetIds>& columnIds,
         const std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>& acc) const override {
+<<<<<<< HEAD
         AFL_VERIFY(!columnIds);
+=======
+        YDB_LOG_VERIFY(!columnIds);
+        if (!NeedBlobs) {
+            return 0;
+        }
+>>>>>>> 245ccbc3660 (invalid memory reservation for cleanup has been fixed (#65279))
         THashMap<ui32, ui64> memoryByColumns;
         for (auto&& a : acc) {
             THashMap<ui32, ui64> memoryByPortionColumns;

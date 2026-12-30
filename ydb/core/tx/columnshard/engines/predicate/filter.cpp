@@ -10,7 +10,7 @@
 
 namespace NKikimr::NOlap {
 
-NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
+TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
     if (IsEmpty()) {
         return NArrow::TColumnFilter::BuildAllowFilter();
     }
@@ -30,32 +30,54 @@ NKikimr::NArrow::TColumnFilter TPKRangesFilter::BuildFilter(const std::shared_pt
     for (const auto& range : SortedRanges) {
         const ui64 initialIdx = pos;
 
-        const ui64 beginIdx = [&]() -> ui64 {
+        const auto beginConclusion = [&]() -> TConclusion<ui64> {
             const auto& predFrom = range.GetPredicateFrom();
             if (predFrom.IsAll()) {
                 return pos;
             }
             auto itFrom = iteratorAt(predFrom, pos);
             const auto findBegin = predFrom.FindFirstIncluded(itFrom);
-            return findBegin ? findBegin->GetPosition() : recordsCount;
+            if (findBegin.IsFail()) {
+                return findBegin.GetError();
+            }
+            return *findBegin ? (*findBegin)->GetPosition() : recordsCount;
         }();
+<<<<<<< HEAD
         AFL_VERIFY(beginIdx >= initialIdx);
+=======
+        if (beginConclusion.IsFail()) {
+            return beginConclusion.GetError();
+        }
+        const ui64 beginIdx = *beginConclusion;
+        YDB_LOG_VERIFY(beginIdx >= initialIdx);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         result.Add(false, beginIdx - initialIdx);
         pos = beginIdx;
         if (pos >= recordsCount) {
             break;
         }
 
-        const ui64 endIdx = [&]() -> ui64 {
+        const auto endConclusion = [&]() -> TConclusion<ui64> {
             const auto& predTo = range.GetPredicateTo();
             if (predTo.IsAll()) {
                 return recordsCount;
             }
             auto itTo = iteratorAt(predTo, pos);
             const auto findEnd = predTo.FindFirstExcluded(itTo);
-            return findEnd ? findEnd->GetPosition() : recordsCount;
+            if (findEnd.IsFail()) {
+                return findEnd.GetError();
+            }
+            return *findEnd ? (*findEnd)->GetPosition() : recordsCount;
         }();
+<<<<<<< HEAD
         AFL_VERIFY(endIdx >= pos);
+=======
+        if (endConclusion.IsFail()) {
+            return endConclusion.GetError();
+        }
+        const ui64 endIdx = *endConclusion;
+        YDB_LOG_VERIFY(endIdx >= pos);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         result.Add(true, endIdx - pos);
         pos = endIdx;
         if (pos >= recordsCount) {

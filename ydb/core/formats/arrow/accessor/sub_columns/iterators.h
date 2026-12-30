@@ -2,6 +2,7 @@
 #include "columns_storage.h"
 #include "types.h"
 #include "others_storage.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -150,23 +151,38 @@ public:
         return IsValidFlag;
     }
     ui32 GetRecordIndex() const {
+<<<<<<< HEAD
         AFL_VERIFY(IsValidFlag);
         return RecordIndex;
     }
     ui32 GetKeyIndex() const {
         AFL_VERIFY(IsValidFlag);
+=======
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        return RecordIndex;
+    }
+    ui32 GetKeyIndex() const {
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return KeyIndex;
     }
 
     // Re-encode the current value to BinaryJson.
     NBinaryJson::TBinaryJson GetValueAsBinaryJson() const {
+<<<<<<< HEAD
         AFL_VERIFY(IsValidFlag);
         return ArrayElementToBinaryJson(*CurrentArray, LocalIndex, ValueType);
+=======
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
+        return CurrentValue->ToBinaryJson();
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     EValueType GetValueType() const {
         return ValueType;
     }
+<<<<<<< HEAD
     const arrow::Array& GetArray() const {
         AFL_VERIFY(IsValidFlag);
         return *CurrentArray;
@@ -178,13 +194,29 @@ public:
     ui32 GetValueSize() const {
         AFL_VERIFY(IsValidFlag);
         return ArrayElementSize(*CurrentArray, LocalIndex, ValueType);
+=======
+    const TJsonValueView& GetValueView() const {
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
+        return *CurrentValue;
+    }
+    ui32 GetValueSize() const {
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        YDB_LOG_VERIFY_OR_THROW(CurrentValue);
+        return CurrentValue->GetValueSize();
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     NJson::TJsonValue GetValue() const;
 
     bool HasValue() const {
+<<<<<<< HEAD
         AFL_VERIFY(IsValidFlag);
         return HasValueFlag;
+=======
+        YDB_LOG_VERIFY_OR_THROW(IsValidFlag);
+        return CurrentValue.has_value();
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
     bool operator<(const TGeneralIterator& item) const {
         return std::tie(item.RecordIndex, item.KeyIndex) < std::tie(RecordIndex, KeyIndex);
@@ -225,7 +257,11 @@ public:
         startRecordActor(recordIndex);
         for (ui32 iIter = 0; iIter < SortedIterators.size();) {
             auto& itColumn = *SortedIterators[iIter];
+<<<<<<< HEAD
             AFL_VERIFY(recordIndex <= itColumn.GetRecordIndex());
+=======
+            YDB_LOG_VERIFY_OR_THROW(recordIndex <= itColumn.GetRecordIndex());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             while (itColumn.GetRecordIndex() == recordIndex) {
                 if (itColumn.HasValue()) {
                     kvActor(itColumn.GetKeyIndex(), itColumn.GetValue(), itColumn.IsColumnKey());
@@ -238,7 +274,11 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
+<<<<<<< HEAD
                 AFL_VERIFY(recordIndex < itColumn.GetRecordIndex());
+=======
+                YDB_LOG_VERIFY_OR_THROW(recordIndex < itColumn.GetRecordIndex());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 ++iIter;
             }
         }
@@ -251,7 +291,11 @@ public:
                 std::swap(SortedIterators[iIter], SortedIterators[SortedIterators.size() - 1]);
                 SortedIterators.pop_back();
             } else {
+<<<<<<< HEAD
                 AFL_VERIFY(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
+=======
+                YDB_LOG_VERIFY_OR_THROW(recordIndex <= SortedIterators[iIter]->GetRecordIndex());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 ++iIter;
             }
         }
@@ -311,7 +355,11 @@ public:
         remapOthers.resize(OthersData.GetStats().GetColumnsCount());
         for (ui32 i = 0; i < Addresses.size(); ++i) {
             if (i) {
+<<<<<<< HEAD
                 AFL_VERIFY(Addresses[i].GetName() != Addresses[i - 1].GetName());
+=======
+                YDB_LOG_VERIFY_OR_THROW(Addresses[i].GetName() != Addresses[i - 1].GetName());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
             if (Addresses[i].GetIsColumn()) {
                 remapColumns[Addresses[i].GetOriginalIndex()] = i;

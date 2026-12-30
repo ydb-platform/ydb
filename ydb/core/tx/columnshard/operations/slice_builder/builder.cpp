@@ -53,6 +53,10 @@ void TBuildSlicesTask::ReplyError(const TString& message, const NColumnShard::TE
     TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
 }
 
+void TBuildSlicesTask::DoOnCannotExecute(const TString& reason) {
+    ReplyError(reason, NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Internal);
+}
+
 class TPortionWriteController: public NColumnShard::IWriteController,
                                public NColumnShard::TMonitoringObjectsCounter<TPortionWriteController, true> {
 public:
@@ -150,9 +154,18 @@ void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
             NArrow::TColumnOperator().Extract(OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
         auto batches = NArrow::NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(
             OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), WriteData.GetData()->GetSeparationPoints());
+        if (batches.IsFail()) {
+            ReplyError(batches.GetErrorMessage(), NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Internal);
+            return;
+        }
         NColumnShard::TWriteResult wResult(WriteData.GetWriteMetaPtr(), WriteData.GetSize(), pkBatch, false, OriginalBatch->num_rows());
         std::vector<TPortionWriteController::TInsertPortion> portions;
+<<<<<<< HEAD
         for (auto&& batch : batches) {
+=======
+        ISnapshotSchema::TWriteBlobPrepareStats totalStats;
+        for (auto&& batch : *batches) {
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             if (!batch) {
                 continue;
             }

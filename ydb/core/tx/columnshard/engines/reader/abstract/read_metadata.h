@@ -66,8 +66,15 @@ public:
     }
 
     void SetRequestedLimit(const ui64 value) {
+<<<<<<< HEAD
         AFL_VERIFY(!RequestedLimit);
         if (value == 0 || value >= Max<i64>()) {
+=======
+        YDB_LOG_VERIFY(!RequestedLimit);
+        // Reader limit counters are 32-bit. Leave larger limits to the outer Take
+        // instead of truncating them and stopping the shard before all needed rows are read.
+        if (value == 0 || value > Max<ui32>()) {
+>>>>>>> 166285b8020 (pushdown limit has been fixed (#63627))
             return;
         }
         RequestedLimit = value;

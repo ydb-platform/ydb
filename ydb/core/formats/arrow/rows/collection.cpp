@@ -4,12 +4,17 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/formats/arrow/arrow_helpers.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
 void TRowsCollection::Initialize(const std::shared_ptr<arrow::RecordBatch>& data) {
     std::vector<TString> rawData;
+<<<<<<< HEAD
     AFL_VERIFY(data->num_rows());
+=======
+    YDB_LOG_VERIFY_OR_THROW(data->num_rows());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     rawData.resize(data->num_rows());
     for (ui32 i = 0; i < (ui32)data->num_rows(); ++i) {
         rawData[i] = TSimpleRowViewV0::BuildString(data, i);
@@ -39,17 +44,29 @@ TConclusion<TString> TRowsCollection::DebugString(const std::shared_ptr<arrow::S
 }
 
 TSimpleRow TRowsCollection::GetFirst(const std::shared_ptr<arrow::Schema>& schema) const {
+<<<<<<< HEAD
     AFL_VERIFY(RawData.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(RawData.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return TSimpleRow(RawData.front(), schema);
 }
 
 TSimpleRow TRowsCollection::GetLast(const std::shared_ptr<arrow::Schema>& schema) const {
+<<<<<<< HEAD
     AFL_VERIFY(RawData.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(RawData.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return TSimpleRow(RawData.back(), schema);
 }
 
 TSimpleRow TRowsCollection::GetRecord(const ui32 recordIndex, const std::shared_ptr<arrow::Schema>& schema) const {
+<<<<<<< HEAD
     AFL_VERIFY(recordIndex < RawData.size());
+=======
+    YDB_LOG_VERIFY_OR_THROW(recordIndex < RawData.size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return TSimpleRow(RawData[recordIndex], schema);
 }
 

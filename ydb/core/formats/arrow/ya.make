@@ -1,6 +1,7 @@
 LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     ydb/core/formats/arrow/serializer
     ydb/core/kqp/common/result_set_format

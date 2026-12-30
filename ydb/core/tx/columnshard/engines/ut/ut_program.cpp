@@ -37,6 +37,79 @@ static const std::vector<NArrow::NTest::TTestColumn> testKey = { NArrow::NTest::
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TestProgram) {
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(InitReportsResolverFailure) {
+        class TFailingResolver: public NArrow::NSSA::TSchemaColumnResolver {
+        public:
+            using TSchemaColumnResolver::TSchemaColumnResolver;
+
+            TString GetColumnName(ui32, bool = true) const override {
+                ythrow NConclusion::TVerifyFailedException() << "injected resolver failure";
+            }
+        };
+
+        const auto schema = arrow::schema({ arrow::field("value", arrow::int32()) });
+        TFailingResolver resolver(schema);
+        NKikimrSSA::TProgram proto;
+        proto.AddCommand()->MutableProjection()->AddColumns()->SetId(1);
+        NKikimrSSA::TOlapProgram olap;
+        olap.SetProgram(proto.SerializeAsString());
+        for (ui32 overload = 0; overload != 3; ++overload) {
+            TProgramContainer program;
+            const auto status = overload == 0 ? program.Init(resolver, proto)
+                                : overload == 1
+                                    ? program.Init(resolver, olap)
+                                    : program.Init(resolver, NKikimrSchemeOp::EOlapProgramType::OLAP_PROGRAM_SSA_PROGRAM_WITH_PARAMETERS,
+                                          olap.SerializeAsString());
+            UNIT_ASSERT(status.IsFail());
+            UNIT_ASSERT_STRING_CONTAINS(status.GetErrorMessage(), "injected resolver failure");
+            UNIT_ASSERT(!program.HasProgram());
+        }
+    }
+
+    Y_UNIT_TEST(DistinctPreservesRowsInSSA) {
+        TIndexInfo indexInfo = BuildTableInfo(testColumns, testKey);
+        NReader::NCommon::TIndexColumnResolver resolver(indexInfo);
+        const ui32 keyId = resolver.GetColumnIdVerified("uid");
+        for (const bool projectionFirst : { false, true }) {
+            NKikimrSSA::TProgram proto;
+            if (projectionFirst) {
+                proto.AddCommand()->MutableProjection()->AddColumns()->SetId(keyId);
+            }
+            proto.AddCommand()->MutableDistinct()->MutableKeyColumn()->SetId(keyId);
+            if (!projectionFirst) {
+                proto.AddCommand()->MutableProjection()->AddColumns()->SetId(keyId);
+            }
+            TProgramContainer program;
+            program.Init(resolver, proto).Validate();
+            UNIT_ASSERT_VALUES_EQUAL(*program.GetDistinctKeyColumnIdOptional(), keyId);
+            const auto graph = program.GetChainVerified();
+            UNIT_ASSERT(!graph->HasAggregations());
+            UNIT_ASSERT(!graph->GetResultsAggregationProcessor());
+            UNIT_ASSERT(graph->GetFilterRoot().empty());
+            UNIT_ASSERT_VALUES_EQUAL(graph->GetResultRoot()->GetInputEdges().size(), 1);
+            const auto aggregation = std::dynamic_pointer_cast<NArrow::NSSA::NAggregation::TWithKeysAggregationProcessor>(
+                graph->GetResultRoot()->GetInputEdges().front()->GetProcessor());
+            UNIT_ASSERT(aggregation);
+            UNIT_ASSERT(aggregation->GetProcessorType() == NArrow::NSSA::EProcessorType::Aggregation);
+            UNIT_ASSERT(aggregation->GetAggregations().empty());
+
+            TTableUpdatesBuilder updates(NArrow::MakeArrowSchema({ { "uid", TTypeInfo(NTypeIds::Utf8) } }));
+            updates.AddRow().Add("a");
+            updates.AddRow().Add("a");
+            updates.AddRow().Add("");
+            updates.AddRow().AddNull();
+            updates.AddRow().AddNull();
+            const auto input = updates.BuildArrow();
+            const auto result = program.ApplyProgram(input, resolver).DetachResult();
+            UNIT_ASSERT_VALUES_EQUAL(result->num_rows(), input->num_rows());
+            UNIT_ASSERT_VALUES_EQUAL(result->num_columns(), 1);
+            UNIT_ASSERT(result->column(0)->Equals(input->column(0)));
+        }
+    }
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     TString SerializeProgram(const NKikimrSSA::TProgram& programProto) {
         NKikimrSSA::TOlapProgram olapProgramProto;
         {

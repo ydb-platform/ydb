@@ -149,7 +149,7 @@ TConclusion<TPredicateContainer> TPredicateContainer::BuildPredicateTo(std::opti
     }
 }
 
-std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicateContainer::FindFirstIncluded(
+TConclusion<std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition>> TPredicateContainer::FindFirstIncluded(
     NArrow::NMerger::TRWSortableBatchPosition& begin) const {
     AFL_VERIFY(IsForwardInterval());
     AFL_VERIFY(begin.GetRecordsCount());
@@ -162,7 +162,7 @@ std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicat
         begin, begin.GetPosition(), begin.GetRecordsCount() - 1, Object->Batch, !Object->IsInclusive());
 }
 
-std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> TPredicateContainer::FindFirstExcluded(
+TConclusion<std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition>> TPredicateContainer::FindFirstExcluded(
     NArrow::NMerger::TRWSortableBatchPosition& begin) const {
     AFL_VERIFY(IsBackwardInterval());
     AFL_VERIFY(begin.GetRecordsCount());

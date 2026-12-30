@@ -8,6 +8,12 @@
 #include <util/digest/fnv.h>
 #include <util/digest/numeric.h>
 
+<<<<<<< HEAD
+=======
+#include <ranges>
+#include <ydb/library/conclusion/verify/verify.h>
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 namespace NKikimr::NArrow::NSSA {
 
 class TProcessorContext;
@@ -41,6 +47,7 @@ public:
             UseDictionaryOnly = value;
         }
 
+<<<<<<< HEAD
         TDataAddress SelectSubColumns(const THashSet<TString>& selected) const {
             AFL_VERIFY(selected.size());
             TDataAddress result(ColumnId, ColumnName, std::nullopt);
@@ -50,6 +57,17 @@ public:
                     continue;
                 }
                 AFL_VERIFY(SubColumnNames.contains(i));
+=======
+        TDataAddress SelectSubColumns(const THashSet<NAccessor::NSubColumns::TCanonicalSubColumnName>& selected) const {
+            YDB_LOG_VERIFY_OR_THROW(selected.size());
+            TDataAddress result(ColumnId, ColumnName, std::nullopt);
+            for (auto&& i : selected) {
+                if (!i) {
+                    YDB_LOG_VERIFY_OR_THROW(selected.size() == 1);
+                    continue;
+                }
+                YDB_LOG_VERIFY_OR_THROW(SubColumnNames.contains(i));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 result.AddSubColumnName(i);
             }
             if (UseDictionaryOnly) {
@@ -74,20 +92,33 @@ public:
         explicit TDataAddress(const ui32 columnId, const TString& columnName, const std::optional<TString>& subColumnName)
             : ColumnId(columnId)
             , ColumnName(columnName) {
+<<<<<<< HEAD
             AFL_VERIFY(!!ColumnName);
+=======
+            YDB_LOG_VERIFY_OR_THROW(!!ColumnName);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             if (subColumnName) {
                 AddSubColumnName(*subColumnName);
             }
         }
 
         void MergeFrom(const TDataAddress& addr) {
+<<<<<<< HEAD
             AFL_VERIFY(ColumnId == addr.ColumnId);
             AFL_VERIFY(ColumnName == addr.ColumnName);
+=======
+            YDB_LOG_VERIFY_OR_THROW(ColumnId == addr.ColumnId);
+            YDB_LOG_VERIFY_OR_THROW(ColumnName == addr.ColumnName);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             if (addr.UseDictionaryOnly) {
                 UseDictionaryOnly = true;
             }
             if (IsFullColumn) {
+<<<<<<< HEAD
                 AFL_VERIFY(!!addr.IsFullColumn);
+=======
+                YDB_LOG_VERIFY_OR_THROW(!!addr.IsFullColumn);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 if (IsFullColumn == addr.IsFullColumn && !*IsFullColumn) {
                     SubColumnNames.insert(addr.SubColumnNames.begin(), addr.SubColumnNames.end());
                 } else {
@@ -104,10 +135,17 @@ public:
             if (!IsFullColumn) {
                 IsFullColumn = !scName;
             } else {
+<<<<<<< HEAD
                 AFL_VERIFY(*IsFullColumn == !scName);
             }
             if (!!scName) {
                 AFL_VERIFY(SubColumnNames.emplace(scName).second);
+=======
+                YDB_LOG_VERIFY_OR_THROW(*IsFullColumn == !scName);
+            }
+            if (!!scName) {
+                YDB_LOG_VERIFY_OR_THROW(SubColumnNames.emplace(scName).second);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             }
         }
 
@@ -177,18 +215,30 @@ public:
             }
 
             bool HasSubColumns() const {
+<<<<<<< HEAD
                 AFL_VERIFY(FullColumnOperations);
+=======
+                YDB_LOG_VERIFY_OR_THROW(FullColumnOperations);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 return !*FullColumnOperations;
             }
 
             TOperationsBySubColumn& Add(const TString& subColumn, const TOperation operation, const bool strict = true) {
                 if (FullColumnOperations) {
+<<<<<<< HEAD
                     AFL_VERIFY(*FullColumnOperations == !subColumn);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(*FullColumnOperations == !subColumn);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 } else {
                     FullColumnOperations = !subColumn;
                 }
                 if (strict) {
+<<<<<<< HEAD
                     AFL_VERIFY(Data[subColumn].emplace(operation).second);
+=======
+                    YDB_LOG_VERIFY_OR_THROW(Data[subColumn].emplace(operation).second);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
                 } else {
                     Data[subColumn].emplace(operation);
                 }
@@ -222,8 +272,13 @@ public:
         }
 
         void MergeFrom(const TFetchIndexContext& ctx) {
+<<<<<<< HEAD
             AFL_VERIFY(ColumnId == ctx.GetColumnId());
             AFL_VERIFY(ctx.OperationsBySubColumn.GetData().size());
+=======
+            YDB_LOG_VERIFY_OR_THROW(ColumnId == ctx.GetColumnId());
+            YDB_LOG_VERIFY_OR_THROW(ctx.OperationsBySubColumn.GetData().size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
             for (auto&& [subColumnName, operators] : ctx.OperationsBySubColumn.GetData()) {
                 for (auto&& op : operators) {
                     OperationsBySubColumn.Add(subColumnName, op, false);
@@ -234,7 +289,11 @@ public:
         TFetchIndexContext(const ui32 columnId, const TOperationsBySubColumn& operationsBySubColumn)
             : ColumnId(columnId)
             , OperationsBySubColumn(operationsBySubColumn) {
+<<<<<<< HEAD
             AFL_VERIFY(OperationsBySubColumn.GetData().size());
+=======
+            YDB_LOG_VERIFY_OR_THROW(OperationsBySubColumn.GetData().size());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
     };
 
@@ -315,9 +374,15 @@ public:
 
     TConclusion<TExecutionResult> StartReserveMemory(const NArrow::NSSA::TProcessorContext& context,
         const THashMap<ui32, IDataSource::TDataAddress>& columns, const THashMap<ui32, IDataSource::TFetchIndexContext>& indexes,
+<<<<<<< HEAD
         const THashMap<ui32, IDataSource::TFetchHeaderContext>& headers, const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
         AFL_VERIFY(policy);
         return DoStartReserveMemory(context, columns, indexes, headers, policy);
+=======
+        const std::shared_ptr<NArrow::NSSA::IMemoryCalculationPolicy>& policy) {
+        YDB_LOG_VERIFY_OR_THROW(policy);
+        return DoStartReserveMemory(context, columns, indexes, policy);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     TConclusion<TExecutionResult> StartFetch(
@@ -369,17 +434,29 @@ public:
     }
 
     const NAccessor::TAccessorsCollection& GetResources() const {
+<<<<<<< HEAD
         AFL_VERIFY(HasResources());
+=======
+        YDB_LOG_VERIFY_OR_THROW(HasResources());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *Resources;
     }
 
     NAccessor::TAccessorsCollection& MutableResources() const {
+<<<<<<< HEAD
         AFL_VERIFY(HasResources());
+=======
+        YDB_LOG_VERIFY_OR_THROW(HasResources());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *Resources;
     }
 
     std::unique_ptr<NAccessor::TAccessorsCollection> ExtractResources() {
+<<<<<<< HEAD
         AFL_VERIFY(HasResources());
+=======
+        YDB_LOG_VERIFY_OR_THROW(HasResources());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Extracted = true;
         return std::move(Resources);
     }
@@ -391,7 +468,11 @@ public:
     template <class T>
     T& GetDataSourceVerifiedAs() const {
         auto* result = dynamic_cast<T*>(&DataSource);
+<<<<<<< HEAD
         AFL_VERIFY(result);
+=======
+        YDB_LOG_VERIFY_OR_THROW(result);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *result;
     }
 
@@ -401,7 +482,11 @@ public:
         , DataSource(dataSource)
         , Limit(limit)
         , Reverse(reverse) {
+<<<<<<< HEAD
         AFL_VERIFY(!!Resources);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Resources);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 };
 
@@ -409,7 +494,11 @@ class TFailDataSource: public IDataSource {
 private:
     virtual TConclusion<TExecutionResult> DoStartFetch(const NArrow::NSSA::TProcessorContext& /*context*/,
         const std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>& /*fetchers*/) override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return TExecutionResult::Done();
     }
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchHeader(
@@ -424,6 +513,7 @@ private:
     }
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const TProcessorContext& /*context*/, const TDataAddress& /*addr*/) override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
@@ -433,11 +523,28 @@ private:
     virtual TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> DoStartFetchIndex(
         const TProcessorContext& /*context*/, const TFetchIndexContext& /*fetchContext*/) override {
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
+    }
+    virtual TConclusionStatus DoAssembleAccessor(
+        const TProcessorContext& /*context*/, const ui32 /*columnId*/, const TString& /*subColumnName*/) override {
+        YDB_LOG_VERIFY_OR_THROW(false);
+        return TConclusionStatus::Fail("unreachable");
+    }
+    virtual TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> DoStartFetchIndex(
+        const TProcessorContext& /*context*/, const TFetchIndexContext& /*fetchContext*/) override {
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>();
     }
     virtual TConclusion<NArrow::TColumnFilter> DoCheckIndex(const TProcessorContext& /*context*/, const TCheckIndexContext& /*fetchContext*/,
         const std::shared_ptr<arrow::Scalar>& /*value*/) override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return NArrow::TColumnFilter::BuildAllowFilter();
     }
 };
@@ -504,7 +611,11 @@ private:
     virtual TConclusion<std::shared_ptr<NArrow::NSSA::IFetchLogic>> DoStartFetchData(
         const TProcessorContext& /*context*/, const TDataAddress& addr) override {
         for (auto&& i : addr.GetSubColumnNames(true)) {
+<<<<<<< HEAD
             AFL_VERIFY(Blobs.contains(TBlobAddress(addr.GetColumnId(), i)));
+=======
+            YDB_LOG_VERIFY_OR_THROW(Blobs.contains(TBlobAddress(addr.GetColumnId(), i.GetValue())));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         }
         return std::shared_ptr<NArrow::NSSA::IFetchLogic>();
     }
@@ -522,12 +633,20 @@ private:
     }
     virtual TConclusion<std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>> DoStartFetchIndex(
         const TProcessorContext& /*context*/, const TFetchIndexContext& /*fetchContext*/) override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return std::vector<std::shared_ptr<NArrow::NSSA::IFetchLogic>>();
     }
     virtual TConclusion<NArrow::TColumnFilter> DoCheckIndex(const TProcessorContext& /*context*/, const TCheckIndexContext& /*fetchContext*/,
         const std::shared_ptr<arrow::Scalar>& /*value*/) override {
+<<<<<<< HEAD
         AFL_VERIFY(false);
+=======
+        YDB_LOG_VERIFY_OR_THROW(false);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return NArrow::TColumnFilter::BuildAllowFilter();
     }
     virtual TConclusion<TExecutionResult> DoStartFetch(const NArrow::NSSA::TProcessorContext& /*context*/,
@@ -537,23 +656,40 @@ private:
 
 public:
     const NAccessor::TAccessorsCollection& GetResources() const {
+<<<<<<< HEAD
         AFL_VERIFY(!!Resources);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Resources);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *Resources;
     }
 
     NAccessor::TAccessorsCollection& MutableResources() const {
+<<<<<<< HEAD
         AFL_VERIFY(!!Resources);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Resources);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return *Resources;
     }
 
     std::unique_ptr<NAccessor::TAccessorsCollection> ExtractResources() {
+<<<<<<< HEAD
         AFL_VERIFY(!!Resources);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!!Resources);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return std::move(Resources);
     }
 
     void ReturnResources(std::unique_ptr<NAccessor::TAccessorsCollection>&& res) {
+<<<<<<< HEAD
         AFL_VERIFY(!Resources);
         AFL_VERIFY(!!res);
+=======
+        YDB_LOG_VERIFY_OR_THROW(!Resources);
+        YDB_LOG_VERIFY_OR_THROW(!!res);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         Resources = std::move(res);
     }
 

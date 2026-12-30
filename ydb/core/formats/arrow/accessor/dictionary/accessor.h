@@ -7,6 +7,7 @@
 #include <ydb/library/formats/arrow/size_calcer.h>
 #include <ydb/library/formats/arrow/switch/switch_type.h>
 #include <ydb/library/formats/arrow/validation/validation.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -22,6 +23,13 @@ private:
 
     virtual void DoVisitDistinctValues(const TValuesSimpleVisitor& visitor) const override {
         visitor(ArrayDictionary);
+<<<<<<< HEAD
+=======
+        // Defensive check for null positions even if the dictionary has no null entry.
+        if (ArrayPositions->null_count() && !ArrayDictionary->null_count()) {
+            visitor(NArrow::TStatusValidator::GetValidOrThrow(arrow::MakeArrayOfNull(ArrayDictionary->type(), 1)));
+        }
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 
     ui32 GetIndexImpl(const ui32 index) const;
@@ -36,7 +44,7 @@ protected:
         if (ArrayPositions->IsNull(index)) {
             return arrow::MakeNullScalar(ArrayDictionary->type());
         }
-        return NArrow::TStatusValidator::GetValid(ArrayDictionary->GetScalar(GetIndexImpl(index)));
+        return NArrow::TStatusValidator::GetValidOrThrow(ArrayDictionary->GetScalar(GetIndexImpl(index)));
     }
     virtual TMinMax DoGetMinMaxScalars() const override;
     virtual std::shared_ptr<IChunkedArray> DoISlice(const ui32 offset, const ui32 count) const override;
@@ -49,7 +57,7 @@ protected:
 
     virtual std::optional<bool> DoCheckOneValueAccessor(std::shared_ptr<arrow::Scalar>& value) const override {
         if (ArrayDictionary->length() == 1 && (ArrayDictionary->IsNull(0) || !ArrayPositions->null_count())) {
-            value = NArrow::TStatusValidator::GetValid(ArrayDictionary->GetScalar(0));
+            value = NArrow::TStatusValidator::GetValidOrThrow(ArrayDictionary->GetScalar(0));
             return true;
         }
         if (ArrayPositions->length() && ArrayPositions->null_count() == ArrayPositions->length()) {

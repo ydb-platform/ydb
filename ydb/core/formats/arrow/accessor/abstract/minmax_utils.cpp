@@ -13,6 +13,7 @@
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/array/util.h>
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/c/bridge.h>
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/compute/api_aggregate.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -30,7 +31,12 @@ TMinMax TMinMax::Compute(std::shared_ptr<arrow::Array> arr) {
     namespace arrow5 = arrow;
 
     arrow5::Status export_status = arrow5::ExportArray(*arr, &c_array, &c_schema);
+<<<<<<< HEAD
     AFL_VERIFY(export_status.ok())("error", export_status.ToString());
+=======
+    YDB_LOG_VERIFY_OR_THROW(export_status.ok(),
+        {"error", export_status});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 
     auto import_result = arrow20::ImportArray(&c_array, &c_schema).ValueOrDie();
 
@@ -39,17 +45,32 @@ TMinMax TMinMax::Compute(std::shared_ptr<arrow::Array> arr) {
     auto new_array = arrow20::MakeArrayFromScalar(*scalar20, 1).ValueOrDie();
 
     arrow20::Status export_status20 = arrow20::ExportArray(*new_array, &c_array, &c_schema);
+<<<<<<< HEAD
     AFL_VERIFY(export_status20.ok())("error", export_status20.ToString());
 
     auto import_result5 = arrow5::ImportArray(&c_array, &c_schema).ValueOrDie();
     auto res= *dynamic_cast<arrow5::StructScalar*>(import_result5->GetScalar(0).ValueOrDie().get());
     AFL_VERIFY(res.type->field(0)->name() == "min");
     AFL_VERIFY(res.type->field(1)->name() == "max");
+=======
+    YDB_LOG_VERIFY_OR_THROW(export_status20.ok(),
+        {"error", export_status20});
+
+    auto import_result5 = arrow5::ImportArray(&c_array, &c_schema).ValueOrDie();
+    auto res= *dynamic_cast<arrow5::StructScalar*>(import_result5->GetScalar(0).ValueOrDie().get());
+    YDB_LOG_VERIFY_OR_THROW(res.type->field(0)->name() == "min");
+    YDB_LOG_VERIFY_OR_THROW(res.type->field(1)->name() == "max");
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return res;
 }
 
 std::shared_ptr<arrow::DataType> TMinMax::ElementType() const {
+<<<<<<< HEAD
     AFL_VERIFY(Min()->type->Equals(Max()->type))("details", "inconsistent TMinMax state");
+=======
+    YDB_LOG_VERIFY_OR_THROW(Min()->type->Equals(Max()->type),
+        {"details", "inconsistent TMinMax state"});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return Min()->type;
 }
 
@@ -68,9 +89,16 @@ constexpr char NullTMinMaxFlag = '0';
 constexpr char LegacyAbsentColumnFlag = '\0';
 
 TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<arrow::DataType>& fieldType) {
+<<<<<<< HEAD
     AFL_VERIFY(!data.empty())("details", "empty binary minmax payload");
     if (data[0] == NullTMinMaxFlag) {
         AFL_VERIFY(data.size() == 1);
+=======
+    YDB_LOG_VERIFY_OR_THROW(!data.empty(),
+        {"details", "empty binary minmax payload"});
+    if (data[0] == NullTMinMaxFlag) {
+        YDB_LOG_VERIFY_OR_THROW(data.size() == 1);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         return MakeNull(fieldType);
     }
     if (data.size() == 1 && data[0] == LegacyAbsentColumnFlag) {
@@ -80,6 +108,7 @@ TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<a
     ui64 offset = 1;
     auto readNext = [&] {
         TSizeType size = 0;
+<<<<<<< HEAD
         AFL_VERIFY(offset <= data.size() && sizeof(TSizeType) <= data.size() - offset )("details",
                                                                Sprintf("out of bounds read, data.size(): %i, current_offset: %i, read size: %i",
                                                                    data.size(), offset, sizeof(TSizeType)));
@@ -88,6 +117,16 @@ TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<a
         AFL_VERIFY(offset <= data.size() && size <= data.size() - offset)(
                                                   "details", Sprintf("out of bounds read, data.size(): %i, current_offset: %i, read size: %i",
                                                                  data.size(), offset, size));
+=======
+        YDB_LOG_VERIFY_OR_THROW(offset <= data.size() && sizeof(TSizeType) <= data.size() - offset,
+            {"details", Sprintf("out of bounds read, data.size(): %i, current_offset: %i, read size: %i",
+                                                                   data.size(), offset, sizeof(TSizeType))});
+        memcpy(&size, data.data() + offset, sizeof(size));
+        offset += sizeof(TSizeType);
+        YDB_LOG_VERIFY_OR_THROW(offset <= data.size() && size <= data.size() - offset,
+            {"details", Sprintf("out of bounds read, data.size(): %i, current_offset: %i, read size: %i",
+                                                                 data.size(), offset, size)});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         auto res = NArrow::NScalar::TSerializer::DeserializeFromStringWithPayload(
             TStringBuf{ data.data() + offset, data.data() + offset + size }, fieldType)
                        .DetachResult();
@@ -120,13 +159,23 @@ TString TMinMax::ToBinaryString() const {
 }
 
 bool TMinMax::IsNull() const {
+<<<<<<< HEAD
     AFL_VERIFY(Min()->is_valid == Max()->is_valid)("details", "inconsistent state");
+=======
+    YDB_LOG_VERIFY_OR_THROW(Min()->is_valid == Max()->is_valid,
+        {"details", "inconsistent state"});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     return !Min()->is_valid;
 }
 
 void TMinMax::UniteWith(TMinMax other) {
+<<<<<<< HEAD
     AFL_VERIFY(other.MinMax.type->Equals(MinMax.type));
     AFL_VERIFY(other.ElementType()->Equals(ElementType()));
+=======
+    YDB_LOG_VERIFY_OR_THROW(other.MinMax.type->Equals(MinMax.type));
+    YDB_LOG_VERIFY_OR_THROW(other.ElementType()->Equals(ElementType()));
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     
     if (other.IsNull()) {
         return;
@@ -148,7 +197,7 @@ void TMinMax::UniteWith(TMinMax other) {
 namespace NArrowCompare {
 
 bool cmp(NKikimr::NKernels::EOperation op, const std::shared_ptr<arrow::Scalar>& left, const std::shared_ptr<arrow::Scalar>& right) {
-    arrow::Datum res = NKikimr::NArrow::TStatusValidator::GetValid(
+    arrow::Datum res = NKikimr::NArrow::TStatusValidator::GetValidOrThrow(
         arrow::compute::CallFunction(NKikimr::NArrow::NSSA::TSimpleFunction::GetFunctionName(op), { left, right }));
     return res.scalar_as<arrow::BooleanScalar>().value;
 }

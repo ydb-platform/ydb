@@ -3200,6 +3200,35 @@ void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQ
         setPlan(id++, query.Transactions().Item(txId), (*queryProto.MutableTransactions())[txId]);
         serializerCtx.OptimizedStages.clear();
     }
+<<<<<<< HEAD
+=======
+}
+
+} // anonymous namespace
+
+// TODO(sk): check prepared statements params in read ranges
+// TODO(sk): check params from correlated subqueries // lookup join
+void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQuery& query,
+    const NYql::NNodes::TKqpPhysicalQuery& peepHoleOptimizedQuery,
+    TVector<TVector<NKikimrMiniKQL::TResult>> pureTxResults, TExprContext& ctx, const TString& database,
+    const TString& cluster, const TIntrusivePtr<NYql::TKikimrTablesData> tablesData, TKikimrConfiguration::TPtr config,
+    TTypeAnnotationContext& typeCtx, TIntrusivePtr<NOpt::TKqpOptimizeContext> optCtx)
+{
+
+    YQL_CVLOG(NYql::NLog::ELevel::TRACE, NYql::NLog::EComponent::Core) << "JSON_PLAN: PhyQuerySetTxPlans";
+    TSerializerCtx serializerCtx(ctx, database, cluster, tablesData, config, query.Transactions().Size(), std::move(pureTxResults), typeCtx, optCtx);
+
+    VisitPhysicalTxPlans(serializerCtx, queryProto, query, peepHoleOptimizedQuery,
+        [&queryProto](ui32 txId, TxPlanSerializer& serializer) {
+            serializer.Serialize();
+            NJsonWriter::TBuf writer;
+            writer.SetIndentSpaces(2);
+            // SSA constants may contain NaN or infinities, which are not JSON numbers.
+            writer.SetWriteNanAsString(true);
+            serializer.WriteToJson(writer);
+            queryProto.MutableTransactions(txId)->SetPlan(writer.Str());
+        });
+>>>>>>> efb8e401788 (double/float nan has been fixed (#63309))
 
     TVector<const TString> txPlans;
     txPlans.reserve(queryProto.GetTransactions().size());

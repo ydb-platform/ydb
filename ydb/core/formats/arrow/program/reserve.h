@@ -1,6 +1,7 @@
 #pragma once
 #include "abstract.h"
 #include "original.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -56,7 +57,11 @@ public:
         , HeaderContext(original.GetHeaderContext())
         , Policy(policy)
     {
+<<<<<<< HEAD
         AFL_VERIFY(policy);
+=======
+        YDB_LOG_VERIFY_OR_THROW(policy);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
 };
 

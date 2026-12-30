@@ -18,12 +18,17 @@
 #include <yql/essentials/minikql/jsonpath/parser/parser.h>
 #include <yql/essentials/types/binary_json/format.h>
 #include <yql/essentials/types/binary_json/write.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
 TConclusion<std::shared_ptr<TSubColumnsArray>> TSubColumnsArray::Make(
     const std::shared_ptr<IChunkedArray>& sourceArray, const NSubColumns::TSettings& settings, const std::shared_ptr<arrow::DataType>& columnType) {
+<<<<<<< HEAD
     AFL_VERIFY(sourceArray);
+=======
+    YDB_LOG_VERIFY_OR_THROW(sourceArray);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     NSubColumns::TDataBuilder builder(columnType, settings);
     IChunkedArray::TReader reader(sourceArray);
     for (ui32 i = 0; i < reader.GetRecordsCount();) {
@@ -33,7 +38,11 @@ TConclusion<std::shared_ptr<TSubColumnsArray>> TSubColumnsArray::Make(
             return conclusion;
         }
         i += address.GetArray()->length();
+<<<<<<< HEAD
         AFL_VERIFY(i <= reader.GetRecordsCount());
+=======
+        YDB_LOG_VERIFY_OR_THROW(i <= reader.GetRecordsCount());
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
     }
     return builder.Finish();
 }
@@ -43,7 +52,13 @@ TSubColumnsArray::TSubColumnsArray(const std::shared_ptr<arrow::DataType>& type,
     , ColumnsData(NSubColumns::TColumnsData::BuildEmpty(recordsCount))
     , OthersData(NSubColumns::TOthersData::BuildEmpty())
     , Settings(settings) {
+<<<<<<< HEAD
     AFL_VERIFY(type->id() == arrow::binary()->id())("type", type->ToString())("error", "currently supported JsonDocument only");
+=======
+    YDB_LOG_VERIFY_OR_THROW(type->id() == arrow::binary()->id(),
+        {"type", type->ToString()},
+        {"error", "currently supported JsonDocument only"});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 }
 
 TSubColumnsArray::TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColumns::TOthersData&& others,
@@ -52,7 +67,13 @@ TSubColumnsArray::TSubColumnsArray(NSubColumns::TColumnsData&& columns, NSubColu
     , ColumnsData(std::move(columns))
     , OthersData(std::move(others))
     , Settings(settings) {
+<<<<<<< HEAD
     AFL_VERIFY(type->id() == arrow::binary()->id())("type", type->ToString())("error", "currently supported JsonDocument only");
+=======
+    YDB_LOG_VERIFY_OR_THROW(type->id() == arrow::binary()->id(),
+        {"type", type->ToString()},
+        {"error", "currently supported JsonDocument only"});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 }
 
 TString TSubColumnsArray::SerializeToString(const TChunkConstructionData& externalInfo) const {
@@ -141,6 +162,27 @@ TConclusion<NBinaryJson::TBinaryJson> ToBinaryJson(const TJsonRestorer& restorer
         NBinaryJson::SerializeToBinaryJson(WriteJsonRoundTripSafe(restorer.GetResult())));
 }
 
+<<<<<<< HEAD
+=======
+namespace {
+
+std::vector<NSubColumns::TSplittedJsonPath> BuildResolvedPathsByIndex(const NSubColumns::TDictStats& stats) {
+    std::vector<NSubColumns::TSplittedJsonPath> result;
+    result.reserve(stats.GetColumnsCount());
+    for (ui32 index = 0; index < stats.GetColumnsCount(); ++index) {
+        const auto path = stats.GetColumnName(index);
+        auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+        YDB_LOG_VERIFY_OR_THROW(parsedResult.IsSuccess(),
+            {"error", parsedResult.GetErrorMessage()},
+            {"path", path});
+        result.emplace_back(std::move(parsedResult.DetachResult().Items));
+    }
+    return result;
+}
+
+} // namespace
+
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
 std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnConstructionContext& context) const {
     auto it = BuildUnorderedIterator();
     auto builder = NArrow::MakeBuilder(GetDataType());
@@ -157,11 +199,17 @@ std::shared_ptr<arrow::Array> TSubColumnsArray::BuildBJsonArray(const TColumnCon
         it.SkipRecordTo(recordIndex);
         TJsonRestorer value;
         auto onStartRecord = [&](const ui32 index) {
+<<<<<<< HEAD
             AFL_VERIFY(recordIndex == index)("count", recordIndex)("index", index);
+=======
+            YDB_LOG_VERIFY_OR_THROW(recordIndex == index,
+                {"count", recordIndex},
+                {"index", index});
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         };
         auto onFinishRecord = [&]() {
             if (value.IsNull()) {
-                TStatusValidator::Validate(builder->AppendNull());
+                TStatusValidator::ValidateOrThrow(builder->AppendNull());
             } else {
                 const TConclusion<NBinaryJson::TBinaryJson> bJson = ToBinaryJson(value);
                 NArrow::Append<arrow::BinaryType>(*builder, arrow::util::string_view(bJson->data(), bJson->size()));
@@ -206,6 +254,7 @@ const NJson::TJsonValue& TJsonRestorer::GetResult() const {
     return Result;
 }
 
+<<<<<<< HEAD
 void TJsonRestorer::SetValueByPath(const TString& path, const NJson::TJsonValue& jsonValue) {
     // Path may be empty (for backward compatibility), so make it $."" in this case
     auto splitResult = NSubColumns::SplitJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path), NSubColumns::TJsonPathSplitSettings{.FillTypes = true});
@@ -216,6 +265,16 @@ void TJsonRestorer::SetValueByPath(const TString& path, const NJson::TJsonValue&
     NJson::TJsonValue* current = &Result;
     for (decltype(pathItems)::size_type i = 0; i < pathItems.size() - 1; ++i) {
         AFL_VERIFY(pathTypes[i] == NYql::NJsonPath::EJsonPathItemType::MemberAccess);
+=======
+void TJsonRestorer::SetValueByPath(const NSubColumns::TSplittedJsonPath& path, const NJson::TJsonValue& jsonValue) {
+    const auto& pathItems = path.PathItems;
+    const auto& pathTypes = path.PathTypes;
+    YDB_LOG_VERIFY_OR_THROW(pathItems.size() > 0);
+    YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
+    NJson::TJsonValue* current = &Result;
+    for (decltype(path.PathItems)::size_type i = 0; i < pathItems.size() - 1; ++i) {
+        YDB_LOG_VERIFY_OR_THROW(pathTypes[i] == NYql::NJsonPath::EJsonPathItemType::MemberAccess);
+>>>>>>> a940084a2c6 (Arrow: propagate verification failures through TConclusion (#63493))
         NJson::TJsonValue* currentNext = nullptr;
         if (current->GetValuePointer(pathItems[i], &currentNext)) {
             current = currentNext;

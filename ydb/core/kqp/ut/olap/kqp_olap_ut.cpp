@@ -1176,6 +1176,81 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         return qBuilder;
     };
 
+    Y_UNIT_TEST_QUATRO(PredicatePushdownNonFiniteLiterals, FloatColumn, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        const TString type = FloatColumn ? "Float" : "Double";
+        auto tableClient = kikimr.GetTableClient();
+        auto schemeSession = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto createResult = schemeSession.ExecuteSchemeQuery(TStringBuilder() << R"(
+            CREATE TABLE `/Root/nan_filter` (
+                id Uint64 NOT NULL,
+                f )" << type << R"(,
+                PRIMARY KEY(id)
+            ) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto session = queryClient.GetSession().GetValueSync().GetSession();
+        const auto insertResult = session.ExecuteQuery(TStringBuilder()
+            << "UPSERT INTO `/Root/nan_filter` (id, f) VALUES "
+            << "(1ul, " << type << "('-0.0')), "
+            << "(2ul, " << type << "('2.0')), "
+            << "(3ul, NULL), "
+            << "(4ul, " << type << "('NaN')), "
+            << "(5ul, " << type << "('Inf')), "
+            << "(6ul, " << type << "('-Inf'));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            session = queryClient.GetSession().GetValueSync().GetSession();
+        }
+
+        struct TTestCase {
+            TString Literal;
+            TString EqualRows;
+            TString NotEqualRows;
+        };
+        const TVector<TTestCase> cases = {
+            {type + "('NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('nan')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('-NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {"CAST('NaN' AS " + type + ")", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('Inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('+inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('-Inf')", "[[6u]]", "[[1u];[2u];[4u];[5u]]"},
+            {type + "('-0.0')", "[[1u]]", "[[2u];[4u];[5u];[6u]]"},
+            {type + "('2.0')", "[[2u]]", "[[1u];[4u];[5u];[6u]]"},
+        };
+        for (const auto& testCase : cases) {
+            for (const bool equal : {true, false}) {
+                for (const bool pushdown : {false, true}) {
+                    const TString query = TStringBuilder()
+                        << "PRAGMA kikimr.OptEnableOlapPushdown = '" << (pushdown ? "true" : "false") << "'; "
+                        << "SELECT id FROM `/Root/nan_filter` WHERE f " << (equal ? "=" : "<>")
+                        << " " << testCase.Literal << " ORDER BY id;";
+                    const auto explainResult = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                        NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+                    UNIT_ASSERT_C(explainResult.IsSuccess(), query << ": " << explainResult.GetIssues().ToString());
+                    const auto ast = *explainResult.GetStats()->GetAst();
+                    UNIT_ASSERT_VALUES_EQUAL_C(ast.find("KqpOlapFilter") != std::string::npos, pushdown, ast);
+                    NJson::TJsonValue plan;
+                    UNIT_ASSERT_C(NJson::ReadJsonTree(TString(*explainResult.GetStats()->GetPlan()), &plan), query);
+
+                    const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                    CompareYson(FormatResultSetYson(result.GetResultSet(0)), equal ? testCase.EqualRows : testCase.NotEqualRows);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(PredicatePushdown) {
         constexpr bool logQueries = false;
         auto settings = TKikimrSettings()
@@ -2010,6 +2085,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             )"
         };
 
+        // The nested CASE is `If(Or($str_param = "One", $str_param = "Two"), ...)`: `Or` over the parameter-only
+        // comparisons is a short-circuit processor on the column shard which materializes a single-row result and breaks
+        // the row space of the filter program (see KqpOlapFilter::ConstantPredicateInIfCondition). Push it as one OlapApply.
         for (ui32 i = 0; i < queries.size(); ++i) {
             const auto query = queries[i];
             auto result =
@@ -2018,7 +2096,12 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
             auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos, TStringBuilder() << "Olap filter not pushed down. Query: " << query);
+            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos,
+                TStringBuilder() << "Olap filter not pushed down. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(ast.find("KqpOlapOr") == std::string::npos, ast);
+            if (i > 0) {
+                UNIT_ASSERT_C(ast.find("KqpOlapApply") != std::string::npos, ast);
+            }
         }
     }
 
@@ -2193,6 +2276,302 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
+<<<<<<< HEAD
+=======
+    // LIMIT must reach the OLAP read through the rename FlatMap that projection push leaves behind,
+    // so JSON_VALUE stays a subcolumn in the shard and is not parsed as JsonDocument in compute.
+    Y_UNIT_TEST_TWIN(LimitThroughOlapProjection, NewRbo) {
+        auto settings = TKikimrSettings()
+            .SetWithSampleTables(false);
+        // Populate the fixture with the old optimizer in both twins.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        auto tableClient = kikimr.GetTableClient();
+        auto session = tableClient.CreateSession().GetValueSync().GetSession();
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto result = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(result);
+        auto session2 = result.GetSession();
+
+        auto res = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LimitProj` (
+                a Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                primary key(a)
+            )
+            PARTITION BY HASH(a)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(res.IsSuccess(), res.GetIssues().ToString());
+
+        auto insertRes = session2.ExecuteQuery(R"(
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (1, 'foo', JsonDocument('{"file":"aa","name":"red"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (2, 'foo', JsonDocument('{"file":"aa","name":"blue"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (3, 'foo', JsonDocument('{"file":"bb","name":"green"}'));
+            INSERT INTO `/Root/LimitProj` (a, name, jsonDoc) VALUES
+                (4, 'bar', JsonDocument('{"file":"aa","name":"gold"}'));
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertRes.IsSuccess(), insertRes.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            auto newSession = queryClient.GetSession().GetValueSync();
+            NStatusHelpers::ThrowOnError(newSession);
+            session2 = newSession.GetSession();
+        }
+
+        auto assertItemsLimit = [](const TString& ast, ui64 limit) {
+            constexpr TStringBuf itemsLimitKey = "\"ItemsLimit\"";
+            const size_t keyPos = TStringBuf(ast).find(itemsLimitKey);
+            UNIT_ASSERT_C(keyPos != TString::npos, ast);
+
+            const TString inlineBinding1 = TStringBuilder() << "\"ItemsLimit\" (Uint64 '" << limit << "')";
+            const TString inlineBinding2 = TStringBuilder() << "\"ItemsLimit\" (Uint64 '\"" << limit << "\")";
+            if (ast.find(inlineBinding1, keyPos) != TString::npos || ast.find(inlineBinding2, keyPos) != TString::npos) {
+                return;
+            }
+
+            size_t p = keyPos + itemsLimitKey.size();
+            while (p < ast.size() && (ast[p] == ' ' || ast[p] == '\t' || ast[p] == '\n')) {
+                ++p;
+            }
+            UNIT_ASSERT_C(p < ast.size() && ast[p] == '$', ast);
+            ++p;
+            TString var = "$";
+            while (p < ast.size() && ast[p] >= '0' && ast[p] <= '9') {
+                var.push_back(ast[p]);
+                ++p;
+            }
+            const TString letBinding = TStringBuilder() << "(let " << var << " (Uint64 '" << limit << "))";
+            UNIT_ASSERT_C(ast.find(letBinding) != TString::npos, ast);
+        };
+
+        auto checkRboRead = [](const TString& planJson, const TString& ast, TMaybe<ui64> limit,
+            bool expectProjection, bool expectFilter) {
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(planJson, &plan, true);
+            const auto read = GetRboOlapRead(plan, "/Root/LimitProj");
+            const TOlapPhysicalPlan physical(ast);
+            if (limit) {
+                UNIT_ASSERT_VALUES_EQUAL(read["Limit"].GetStringSafe(), ToString(*limit));
+                // New RBO folds literal OFFSET + LIMIT into the number of rows to read.
+                physical.CheckItemsLimit(*limit);
+                UNIT_ASSERT(physical.HasSetting("Sequential"));
+            } else {
+                UNIT_ASSERT_C(!read.Has("Limit"), plan);
+                UNIT_ASSERT(!physical.HasSetting("ItemsLimit"));
+            }
+            if (expectProjection) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+                UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
+            }
+            if (expectFilter) {
+                UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+            }
+        };
+
+        // ItemsLimit makes the shard stop early, so row order is not the primary-key order.
+        auto check = [&](const TString& query, const TString& expectedRows, TMaybe<ui64> limit, bool expectProjection,
+            bool offsetEitherMatch) {
+            auto explained = session2.ExecuteQuery(
+                query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, limit, expectProjection, expectProjection);
+            } else if (limit) {
+                // OFFSET + LIMIT is precomputed (AggrAdd, with an overflow guard), not a folded Uint64.
+                if (offsetEitherMatch) {
+                    UNIT_ASSERT_C(ast.find("ItemsLimit") != TString::npos, ast);
+                    UNIT_ASSERT_C(ast.find("(Uint64 '1)") != TString::npos, ast);
+                    UNIT_ASSERT_C(ast.find("AggrAdd") != TString::npos, ast);
+                } else {
+                    assertItemsLimit(ast, *limit);
+                }
+                UNIT_ASSERT_C(ast.find("Sequential") != TString::npos, ast);
+            } else {
+                UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
+            }
+            if (!NewRbo && expectProjection) {
+                UNIT_ASSERT_C(ast.find("KqpOlapFilter") != TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("Json2.JsonDocumentSqlValueConvertToUtf8") == TString::npos, ast);
+            }
+
+            auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            const TString yson = FormatResultSetYson(executed.GetResultSet(0));
+            if (offsetEitherMatch) {
+                if (yson.Contains("red")) {
+                    CompareYson(R"([[1;["aa"];["red"]]])", yson);
+                } else {
+                    CompareYson(R"([[2;["aa"];["blue"]]])", yson);
+                }
+            } else {
+                CompareYsonUnordered(expectedRows, yson);
+            }
+        };
+
+        const TString pragma = "PRAGMA Kikimr.OptEnableOlapPushdownProjections = \"true\";\n";
+
+        // Two JSON paths of one column.
+        check(
+            pragma + R"(
+                SELECT a,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                    AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT 10;
+            )",
+            R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+            10, true, false);
+
+        check(
+            pragma + R"(
+                SELECT a,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                    AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT 1 OFFSET 1;
+            )",
+            "",
+            2, true, true);
+
+        // Stored columns only: the limit is on the read, as before.
+        check(
+            pragma + R"(
+                SELECT a, name
+                FROM `/Root/LimitProj`
+                LIMIT 10;
+            )",
+            R"([[1;["foo"]];[2;["foo"]];[3;["foo"]];[4;["bar"]]])",
+            10, false, false);
+
+        // The old optimizer keeps the limit above the CAST FlatMap. New RBO can push it through
+        // the row-preserving Map even though CAST is still computed outside the shard.
+        check(
+            pragma + R"(
+                SELECT a, CAST(a AS Utf8) AS s
+                FROM `/Root/LimitProj`
+                WHERE name = 'foo'
+                LIMIT 10;
+            )",
+            R"([[1;"1"];[2;"2"];[3;"3"]])",
+            NewRbo ? TMaybe<ui64>(10) : TMaybe<ui64>(), false, false);
+
+        // JSON_VALUE is pushed. Unwrap blocks the predicate from KqpOlapApply, so it stays in the FlatMap.
+        // The limit must stay above that predicate: rows 1-3 fail it, and LIMIT 1 has to return row 4.
+        {
+            const TString query = pragma + R"(
+                SELECT a, JSON_VALUE(jsonDoc, "$.file") AS file
+                FROM `/Root/LimitProj`
+                WHERE Unwrap(Unicode::ToLower(name)) = 'bar'
+                LIMIT 1;
+            )";
+            auto explained = session2.ExecuteQuery(
+                query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+            if (NewRbo) {
+                checkRboRead(TString(*explained.GetStats()->GetPlan()), ast, {}, true, false);
+            } else {
+                UNIT_ASSERT_C(ast.find("ItemsLimit") == TString::npos, ast);
+                UNIT_ASSERT_C(ast.find("KqpOlapProjection") != TString::npos, ast);
+            }
+            UNIT_ASSERT_C(ast.find("Unwrap") != TString::npos, ast);
+
+            auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            CompareYson(R"([[4;["aa"]]])", FormatResultSetYson(executed.GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(LargeLimitThroughOlapProjection, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LargeLimitProj` (
+                id Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto sessionResult = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(sessionResult);
+        auto session = sessionResult.GetSession();
+        auto insertResult = session.ExecuteQuery(R"(
+            INSERT INTO `/Root/LargeLimitProj` (id, name, jsonDoc) VALUES
+                (1, 'foo', JsonDocument('{"file":"aa","name":"red"}')),
+                (2, 'foo', JsonDocument('{"file":"aa","name":"blue"}')),
+                (3, 'foo', JsonDocument('{"file":"bb","name":"green"}')),
+                (4, 'bar', JsonDocument('{"file":"aa","name":"gold"}'));
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            auto newSession = queryClient.GetSession().GetValueSync();
+            NStatusHelpers::ThrowOnError(newSession);
+            session = newSession.GetSession();
+        }
+
+        // 2^32 + 1 used to become a shard limit of one, discarding a matching row.
+        for (const ui64 limit : {ui64(Max<ui32>()) + 2, ui64(Max<ui32>()), ui64(Max<ui32>()) + 1, Max<ui64>()}) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
+                SELECT id,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LargeLimitProj`
+                WHERE name = 'foo' AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT )" << limit << ";";
+
+            auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+            const TOlapPhysicalPlan physical(ast);
+            if (!NewRbo && limit == Max<ui64>()) {
+                // The legacy optimizer removes Take(Uint64_MAX) as an identity.
+                UNIT_ASSERT_C(!physical.HasSetting("ItemsLimit"), ast);
+            } else {
+                physical.CheckItemsLimit(limit);
+            }
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+
+            auto executed = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            CompareYsonUnordered(R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+                FormatResultSetYson(executed.GetResultSet(0)), query);
+        }
+    }
+
+>>>>>>> 166285b8020 (pushdown limit has been fixed (#63627))
     // Unit tests for datetime pushdowns in query service
     Y_UNIT_TEST(PredicatePushdown_Datetime_QS) {
         auto settings = TKikimrSettings()

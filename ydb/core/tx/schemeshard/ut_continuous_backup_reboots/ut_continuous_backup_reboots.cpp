@@ -19,7 +19,7 @@ using namespace NSchemeShardUT_Private;
 Y_UNIT_TEST_SUITE(TContinuousBackupWithRebootsTests) {
     Y_UNIT_TEST(Basic) {
         TTestWithReboots t;
-        t.EnvOpts = TTestEnvOptions().EnableProtoSourceIdInfo(true);
+        t.EnvOpts = TTestEnvOptions();
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
             ui64 txId = 100;
 
@@ -85,7 +85,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupWithRebootsTests) {
 
     Y_UNIT_TEST(TakeIncrementalBackup) {
         TTestWithReboots t;
-        t.EnvOpts = TTestEnvOptions().EnableProtoSourceIdInfo(true);
+        t.EnvOpts = TTestEnvOptions();
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
             ui64 txId = 100;
 
@@ -183,7 +183,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupWithRebootsTests) {
 
     Y_UNIT_TEST(TakeSeveralIncrementalBackups) {
         TTestWithReboots t;
-        t.EnvOpts = TTestEnvOptions().EnableProtoSourceIdInfo(true);
+        t.EnvOpts = TTestEnvOptions();
         t.Run([&](TTestActorRuntime& runtime, bool& activeZone) {
             ui64 txId = 100;
 
@@ -311,7 +311,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupWithRebootsTests) {
     //   MakePathElement(): requirement Self->PathsById.contains(parentPathId) failed
     Y_UNIT_TEST(RebootMidRotationOrphansStreamImplPathRow) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupWithRebootsTests) {
     // subtree. Without the control such a database cannot boot at all.
     Y_UNIT_TEST(SelfHealOrphanedPathRowViaIcb) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(

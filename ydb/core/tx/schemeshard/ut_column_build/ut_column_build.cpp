@@ -70,7 +70,6 @@ public:
 Y_UNIT_TEST_SUITE(ColumnBuildTest) {
     Y_UNIT_TEST(InitialScanBlocksColumnBuild) {
         TColumnBuildFixture fixture(TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
 
         auto& runtime = fixture.Runtime;
@@ -111,7 +110,6 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
 
     Y_UNIT_TEST(ColumnBuildBlocksInitialScan) {
         TColumnBuildFixture fixture(TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
 
         auto& runtime = fixture.Runtime;

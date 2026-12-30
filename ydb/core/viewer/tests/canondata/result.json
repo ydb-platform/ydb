@@ -7114,7 +7114,6 @@
                 "CheckACL": false,
                 "ClusterTablePath": "",
                 "ClustersUpdateTimeoutSec": 1,
-                "EnableProtoSourceIdInfo": true,
                 "Enabled": true,
                 "MaxStorageNodePort": 65535,
                 "QuotingConfig": {
@@ -8168,7 +8167,6 @@
                 "CheckACL": false,
                 "ClusterTablePath": "",
                 "ClustersUpdateTimeoutSec": 1,
-                "EnableProtoSourceIdInfo": true,
                 "Enabled": true,
                 "MaxStorageNodePort": 65535,
                 "QuotingConfig": {
@@ -9222,7 +9220,6 @@
                 "CheckACL": false,
                 "ClusterTablePath": "",
                 "ClustersUpdateTimeoutSec": 1,
-                "EnableProtoSourceIdInfo": true,
                 "Enabled": true,
                 "MaxStorageNodePort": 65535,
                 "QuotingConfig": {

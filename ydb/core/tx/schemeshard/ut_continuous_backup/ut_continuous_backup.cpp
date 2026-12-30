@@ -17,7 +17,7 @@ using namespace NSchemeShardUT_Private;
 Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
     Y_UNIT_TEST(Basic) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
     // Backup table 1 + topic 3; the topic is proposed after the backup table writes
     Y_UNIT_TEST(TakeIncrementalBackupRejectedByShardsLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         PrepareTakeIncrementalBackup(runtime, env, txId);
@@ -124,7 +124,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
     // Stream, backup table and topic; the topic is proposed after the backup table writes
     Y_UNIT_TEST(TakeIncrementalBackupRejectedByPathsLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         PrepareTakeIncrementalBackup(runtime, env, txId);
@@ -143,7 +143,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
     // Table/1_continuousBackupImpl/streamImpl is deeper than Dir/IncrBackupImpl
     Y_UNIT_TEST(TakeIncrementalBackupRejectedByDepthLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         PrepareTakeIncrementalBackup(runtime, env, txId);
@@ -163,7 +163,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
     // A composite operation cannot span the coordinators of two databases
     Y_UNIT_TEST(TakeIncrementalBackupIntoSubDomainRejected) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(
@@ -185,7 +185,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
 
     Y_UNIT_TEST(TakeIncrementalBackup) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
 
     Y_UNIT_TEST(DropAfterTakeIncrementalBackup) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(

@@ -185,13 +185,6 @@ namespace NKikimr {
         MeteringConfig.AddSystemBackupSIDs(sid);
     }
 
-    void TAppPrepare::SetEnableProtoSourceIdInfo(std::optional<bool> value)
-    {
-        if (value) {
-            PQConfig.SetEnableProtoSourceIdInfo(*value);
-        }
-    }
-
     void TAppPrepare::SetEnablePqBilling(std::optional<bool> value)
     {
         if (value) {

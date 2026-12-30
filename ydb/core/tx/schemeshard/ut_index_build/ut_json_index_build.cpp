@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(JsonIndexBuildTest) {
 
     Y_UNIT_TEST_FLAG(Limit, Compact) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true).EnableCompactFulltextIndex(Compact));
+        TTestEnv env(runtime, TTestEnvOptions().EnableCompactFulltextIndex(Compact));
         ui64 txId = 100;
 
         DoCreateJsonTable(runtime, env, txId);

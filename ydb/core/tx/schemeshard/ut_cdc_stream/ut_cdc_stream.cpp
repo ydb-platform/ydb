@@ -67,7 +67,7 @@ TCdcIndexTestCase MakeCdcIndexTestCase(NKikimrSchemeOp::EIndexType type) {
 Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(Basic) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -124,7 +124,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(DropMultipleStreams) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -185,7 +185,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(VirtualTimestamps) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedDynamoDBStreamsFormat(true)
             .EnableChangefeedDebeziumJsonFormat(true));
         ui64 txId = 100;
@@ -231,7 +230,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(UserSIDs) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedDynamoDBStreamsFormat(true)
             .EnableChangefeedDebeziumJsonFormat(true));
         ui64 txId = 100;
@@ -265,7 +263,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(TraceIds) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedDynamoDBStreamsFormat(true)
             .EnableChangefeedDebeziumJsonFormat(true));
         ui64 txId = 100;
@@ -299,7 +296,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ResolvedTimestamps) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedDynamoDBStreamsFormat(true)
             .EnableChangefeedDebeziumJsonFormat(true));
         ui64 txId = 100;
@@ -471,7 +467,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(RetentionPeriod) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -538,7 +534,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(TopicPartitions) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         for (const auto& keyType : TVector<TString>{"Uint64", "Uint32", "Utf8"}) {
@@ -596,7 +592,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(TopicAutoPartitioningMinGreaterThanMax) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -645,7 +641,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(Attributes) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -690,7 +686,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(ReplicationAttribute) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1247,7 +1243,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(Negative) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1285,32 +1281,9 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         )", {NKikimrScheme::StatusNameConflict});
     }
 
-    Y_UNIT_TEST(DisableProtoSourceIdInfo) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(false));
-        ui64 txId = 100;
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint64" }
-            Columns { Name: "value" Type: "Uint64" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-
-        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Table"
-            StreamDescription {
-              Name: "Stream"
-              Mode: ECdcStreamModeKeysOnly
-              Format: ECdcStreamFormatProto
-            }
-        )", {NKikimrScheme::StatusPreconditionFailed});
-    }
-
     Y_UNIT_TEST(CreateStream) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateCdcStream(runtime, ++txId, "/", R"(
@@ -1386,7 +1359,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(AlterStream) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestAlterCdcStream(runtime, ++txId, "/", R"(
@@ -1439,7 +1412,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(DropStream) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestDropCdcStream(runtime, ++txId, "/", R"(
@@ -1543,7 +1516,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(AlterStreamImplShouldFail) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1572,7 +1545,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(DropStreamImplShouldFail) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1598,7 +1571,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(CopyTableShouldNotCopyStream) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1640,7 +1613,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(MoveTableShouldFail) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1666,7 +1639,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(CheckSchemeLimits) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // index should not affect stream limits
@@ -1757,7 +1730,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(RebootSchemeShard) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1790,7 +1763,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(PartitioningModeCannotBeSetInRequest) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -1871,7 +1844,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(KeyRange));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -1891,7 +1863,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(KeyRange));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -1914,7 +1885,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldDropGlobalReplicationSourceWhenReplicationRemovesItsDestination) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
@@ -1939,7 +1910,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldDropTableWithRowReplicationAndUnrelatedResolvedStream) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         auto row = ReplicationStream(false);
@@ -1964,7 +1935,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -1983,7 +1953,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2008,7 +1977,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2055,7 +2023,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2098,7 +2065,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2145,7 +2111,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldPassDataShardsWithoutKeyRangesInBootstrapWhenKeyRangeFlagDisabled) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2230,7 +2196,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2264,7 +2229,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2282,7 +2246,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
@@ -2309,7 +2272,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST_FLAG(RestoreTopicBoundaryWithDifferentKeyLength, tooLong) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2352,7 +2315,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
@@ -2371,7 +2333,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
@@ -2390,7 +2351,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2409,7 +2369,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 3);
@@ -2441,7 +2400,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         auto stream = GlobalReplicationStream(false, true);
@@ -2469,7 +2427,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateReplicationStream(runtime, env, txId, 1, GlobalReplicationStream(false, true));
@@ -2491,7 +2448,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 3);
@@ -2525,7 +2481,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2544,7 +2499,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2569,7 +2523,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2591,7 +2544,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
@@ -2620,8 +2572,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldRejectSplitByPartitionKeyWhenTopicHasNoKeySchema) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // when
@@ -2642,8 +2593,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldRejectSplitByPartitionKeyWhenBoundariesAreNotIncreasing) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // when
@@ -2671,8 +2621,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldRejectSplitByPartitionKeyWhenFirstBoundaryIsAllNull) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // when
@@ -2698,8 +2647,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldCreateSplitByPartitionKeyTopicWhenFirstBoundaryHasNullPrefix) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // when
@@ -2729,7 +2677,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2748,7 +2695,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldUseDirectPartitioningWhenKeyRangeFlagDisabled) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
 
@@ -2767,7 +2714,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     Y_UNIT_TEST(ShouldUseDirectPartitioningWhenCdcAggregatorFlagEnabled) {
         // given
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         runtime.GetAppData().FeatureFlags.SetEnableCdcAggregator(true);
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2786,7 +2733,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2805,7 +2751,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2826,7 +2771,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2861,7 +2805,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2885,7 +2828,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2909,7 +2851,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2936,7 +2877,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -2960,7 +2900,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -2990,7 +2929,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
@@ -3013,7 +2951,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
     void Metering(bool serverless) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true)
             .EnablePqBilling(serverless));
         ui64 txId = 100;
@@ -3157,7 +3094,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(ChangeOwner) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -3599,7 +3536,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
     Y_UNIT_TEST(CreateCdcStreamForbiddenWhenTopicsAreNotFirstClassCitizen) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -4019,7 +3956,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithInitialScanTests) {
     void InitialScan(bool enable) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(enable));
         ui64 txId = 100;
 
@@ -4070,7 +4006,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithInitialScanTests) {
     Y_UNIT_TEST(InitialScanProgress) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
         ui64 txId = 100;
 
@@ -4179,7 +4114,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithInitialScanTests) {
     Y_UNIT_TEST(AlterStream) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
         runtime.GetAppData().DisableCdcAutoSwitchingToReadyStateForTests = true;
         ui64 txId = 100;
@@ -4280,7 +4214,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithInitialScanTests) {
     Y_UNIT_TEST(DropStream) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
         runtime.GetAppData().DisableCdcAutoSwitchingToReadyStateForTests = true;
         ui64 txId = 100;
@@ -4477,7 +4410,6 @@ Y_UNIT_TEST_SUITE(TCdcStreamWithInitialScanTests) {
     void Metering(bool serverless) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedInitialScan(true));
         ui64 txId = 100;
 

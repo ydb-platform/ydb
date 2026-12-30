@@ -556,8 +556,7 @@ void TSourceIdStorage::AdvanceSeqNoToReleasedSchemaChanges(const TRowVersion& re
 }
 
 /// TSourceIdWriter
-TSourceIdWriter::TSourceIdWriter(ESourceIdFormat format)
-    : Format(format)
+TSourceIdWriter::TSourceIdWriter()
 {
 }
 
@@ -594,21 +593,12 @@ void TSourceIdWriter::FillProtoData(const TSourceIdInfo& sourceIdInfo, TBuffer& 
     data.Assign(serialized.c_str(), serialized.size());
 }
 
-TKeyPrefix::EMark TSourceIdWriter::FormatToMark(ESourceIdFormat format) {
-    switch (format) {
-    case ESourceIdFormat::Raw:
-        return TKeyPrefix::MarkSourceId;
-    case ESourceIdFormat::Proto:
-        return TKeyPrefix::MarkProtoSourceId;
-    }
-}
-
 void TSourceIdWriter::FillRequest(TEvKeyValue::TEvRequest* request, const TPartitionId& partition) {
-    TKeyPrefix key(TKeyPrefix::TypeInfo, partition, FormatToMark(Format));
+    TKeyPrefix key(TKeyPrefix::TypeInfo, partition, TKeyPrefix::MarkProtoSourceId);
     TBuffer data;
 
     for (const auto& [sourceId, sourceIdInfo] : Registrations) {
-        FillKeyAndData(Format, sourceId, sourceIdInfo, key, data);
+        FillKeyAndData(ESourceIdFormat::Proto, sourceId, sourceIdInfo, key, data);
         FillWrite(key, data, *request->Record.AddCmdWrite());
     }
 

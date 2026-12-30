@@ -1684,7 +1684,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTableDetailedMetricsSettingsTest) {
     Y_UNIT_TEST(AlterTableRejectsIndexWithLockedImplTable) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
-            .EnableProtoSourceIdInfo(true)
             .EnableChangefeedsOnIndexTables(true)
             .EnableChangefeedInitialScan(true));
         // Keep the initial scan, and with it the lock of the impl table, from finishing

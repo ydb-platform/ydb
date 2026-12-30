@@ -20,7 +20,7 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
     static constexpr ui32 TestPartition = 1;
 
     Y_UNIT_TEST(SourceIdWriterAddMessage) {
-        TSourceIdWriter writer(ESourceIdFormat::Raw);
+        TSourceIdWriter writer;
 
         const auto sourceId = TestSourceId(1);
         const auto sourceIdInfo = TSourceIdInfo(1, 10, TInstant::Seconds(100));
@@ -45,7 +45,7 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
     }
 
     Y_UNIT_TEST(SourceIdWriterClean) {
-        TSourceIdWriter writer(ESourceIdFormat::Raw);
+        TSourceIdWriter writer;
 
         writer.RegisterSourceId(TestSourceId(), 1, 10, TInstant::Seconds(100));
         UNIT_ASSERT_VALUES_EQUAL(writer.GetSourceIdsToWrite().size(), 1);
@@ -55,7 +55,7 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
     }
 
     Y_UNIT_TEST(SourceIdWriterFormCommand) {
-        TSourceIdWriter writer(ESourceIdFormat::Raw);
+        TSourceIdWriter writer;
         auto actualRequest = MakeHolder<TEvKeyValue::TEvRequest>();
         auto expectedRequest = MakeHolder<TEvKeyValue::TEvRequest>();
 
@@ -64,10 +64,10 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         writer.RegisterSourceId(sourceId, sourceIdInfo);
         UNIT_ASSERT_VALUES_EQUAL(writer.GetSourceIdsToWrite().size(), 1);
         {
-            TKeyPrefix key(TKeyPrefix::TypeInfo, TPartitionId(TestPartition), TKeyPrefix::MarkSourceId);
+            TKeyPrefix key(TKeyPrefix::TypeInfo, TPartitionId(TestPartition), TKeyPrefix::MarkProtoSourceId);
             TBuffer data;
 
-            TSourceIdWriter::FillKeyAndData(ESourceIdFormat::Raw, sourceId, sourceIdInfo, key, data);
+            TSourceIdWriter::FillKeyAndData(ESourceIdFormat::Proto, sourceId, sourceIdInfo, key, data);
             auto write = expectedRequest.Get()->Record.AddCmdWrite();
             write->SetKey(key.Data(), key.Size());
             write->SetValue(data.Data(), data.Size());
@@ -82,11 +82,11 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         writer.RegisterSourceId(anotherSourceId, anotherSourceIdInfo);
         UNIT_ASSERT_VALUES_EQUAL(writer.GetSourceIdsToWrite().size(), 2);
         {
-            TKeyPrefix key(TKeyPrefix::TypeInfo, TPartitionId(TestPartition + 1), TKeyPrefix::MarkSourceId);
+            TKeyPrefix key(TKeyPrefix::TypeInfo, TPartitionId(TestPartition + 1), TKeyPrefix::MarkProtoSourceId);
             TBuffer data;
 
             for (const auto& [sourceId, sourceIdInfo] : writer.GetSourceIdsToWrite()) {
-                TSourceIdWriter::FillKeyAndData(ESourceIdFormat::Raw, sourceId, sourceIdInfo, key, data);
+                TSourceIdWriter::FillKeyAndData(ESourceIdFormat::Proto, sourceId, sourceIdInfo, key, data);
                 auto write = expectedRequest.Get()->Record.AddCmdWrite();
                 write->SetKey(key.Data(), key.Size());
                 write->SetValue(data.Data(), data.Size());

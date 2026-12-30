@@ -160,7 +160,8 @@ message TPQConfig {
 
     optional NKikimrNodeLimits.TNodeLimitsConfig.TPersQueueNodeConfig PersQueueNodeConfig = 36;
 
-    optional bool EnableProtoSourceIdInfo = 37 [default = true];
+    reserved 37;
+    reserved "EnableProtoSourceIdInfo";
 
     optional string Database = 38;
 

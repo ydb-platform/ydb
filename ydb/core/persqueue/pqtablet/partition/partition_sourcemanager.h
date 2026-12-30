@@ -73,7 +73,7 @@ public:
     class TModificationBatch {
         friend TSourceManager;
     public:
-        TModificationBatch(TPartitionSourceManager& manager, ESourceIdFormat format);
+        explicit TModificationBatch(TPartitionSourceManager& manager);
         ~TModificationBatch();
 
         TMaybe<THeartbeat> CanEmitHeartbeat() const;

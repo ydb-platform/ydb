@@ -40,6 +40,50 @@ using TDDiskId = NBsController::TDDiskId;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Holds replies routed through a different host until the PBuffer reconnects.
+class TDelayedReplyTransport final: public TStorageTransportMock
+{
+public:
+    TPromise<TEvSyncResult> Sync = NewPromise<TEvSyncResult>();
+    std::function<void()> ReplyToWrite;
+
+    TFuture<TEvSyncResult> SyncWithPBuffer(
+        const NTransport::THostConnection&,
+        const NTransport::THostConnection&,
+        TVector<NKikimr::NDDisk::TBlockSelector>,
+        TVector<TPBufferKey>,
+        NWilson::TSpan*) override
+    {
+        return Sync.GetFuture();
+    }
+
+    void WriteToManyPBuffers(
+        const NTransport::THostConnection&,
+        const NKikimr::NDDisk::TBlockSelector&,
+        ui64,
+        NKikimr::NDDisk::TWriteInstruction,
+        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> ids,
+        TDuration,
+        const TGuardedSgList&,
+        const TBlockChecksums&,
+        std::shared_ptr<NWilson::TSpan>,
+        TWriteToManyPBuffersCallback callback) override
+    {
+        UNIT_ASSERT_VALUES_EQUAL(2, ids.size());
+        ReplyToWrite = [ids = std::move(ids), callback = std::move(callback)]
+        {
+            TEvWriteToManyPersistentBuffersResult result;
+            auto* coordinator = result.AddResult();
+            *coordinator->MutablePersistentBufferId() = ids.front();
+            coordinator->MutableResult()->SetStatus(TReplyStatus::OK);
+            auto* peer = result.AddResult();
+            *peer->MutablePersistentBufferId() = ids.back();
+            peer->MutableResult()->SetStatus(TReplyStatus::BROKEN);
+            callback(result, nullptr);
+        };
+    }
+};
+
 class TSyncResultTransportMock final: public TStorageTransportMock
 {
 public:
@@ -1971,6 +2015,97 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
             UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, error.GetCode());
         }
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnoreRelayedBrokenAfterPBufferReconnect, TDBGFixture)
+    {
+        const auto source = THostIndex(0);
+        const auto peer = THostIndex(1);
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TDelayedReplyTransport>();
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(executor, RunAndGetInitialReady(dbg, false));
+
+        auto write = NewPromise<TDBGWriteBlocksToManyPBuffersResponse>();
+        auto written = write.GetFuture();
+        TString data(DefaultBlockSize, 'p');
+        auto sglist = MakeSgList(data);
+        auto flush = RunOnExecutor(
+                         executor,
+                         [&]
+                         {
+                             THostMask hosts;
+                             hosts.Set(peer);
+                             hosts.Set(source);
+                             const auto range = TBlockRange16::WithLength(0, 1);
+                             dbg->WriteBlocksToManyPBuffers(
+                                 0,
+                                 peer,
+                                 hosts,
+                                 TPBufferKey{.Generation = 1, .Lsn = 101},
+                                 range,
+                                 TDuration::Seconds(1),
+                                 sglist,
+                                 TBlockChecksums(),
+                                 CreateTraceId(),
+                                 [write](TDBGWriteBlocksToManyPBuffersResponse
+                                             response) mutable
+                                 { write.SetValue(std::move(response)); });
+                             return dbg->SyncWithPBuffer(
+                                 0,
+                                 source,
+                                 peer,
+                                 {TPBufferSegment(
+                                     TPBufferKey{.Generation = 1, .Lsn = 100},
+                                     range)},
+                                 CreateTraceId());
+                         })
+                         .GetValue(WaitTimeout);
+        UNIT_ASSERT(!flush.HasValue());
+        UNIT_ASSERT(transport->ReplyToWrite);
+
+        // Neither the DDisk nor the write coordinator lost its connection.
+        const auto id = transport->GetPBufferIds().front();
+        auto reconnect =
+            transport->SetPendingConnect(EConnectionType::PBuffer, id);
+        transport->FireDisconnect(EConnectionType::PBuffer, id, id.NodeId);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+        DrainExecutor(executor);
+        AssertConnectionToken(executor, dbg, EConnectionType::PBuffer, token);
+
+        TStorageTransportMock::TEvSyncResult result;
+        result.SetStatus(TStorageTransportMock::TReplyStatus::ERROR);
+        result.AddSegmentResults()->SetStatus(
+            TStorageTransportMock::TReplyStatus::BROKEN);
+        transport->Sync.SetValue(std::move(result));
+        const auto flushed = WaitFuture(executor, flush, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1, flushed.Errors.size());
+        UNIT_ASSERT(IsDeviceBrokenError(flushed.Errors.front()));
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
+
+        transport->ReplyToWrite();
+        transport->ReplyToWrite = {};
+        const auto reply = WaitFuture(executor, written, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(2, reply.Responses.size());
+        UNIT_ASSERT(!HasError(reply.Responses.front().Error));
+        UNIT_ASSERT_VALUES_EQUAL(source, reply.Responses.back().HostIndex);
+        UNIT_ASSERT(IsDeviceBrokenError(reply.Responses.back().Error));
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
+        for (auto host: {source, peer}) {
+            const auto& stats = dbg->GetOracle()->GetHostStatistics(host);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.InflightCount(EOperation::FlushCrossNode));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.InflightCount(EOperation::WriteToManyPBuffers));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.GetErrorsInfo(TInstant::Now()).ConsecutiveErrorCount);
+        }
     }
 
     Y_UNIT_TEST_F(ShouldAttributeBrokenCrossNodeFlushToFailedHost, TDBGFixture)

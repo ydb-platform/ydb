@@ -241,18 +241,21 @@ private:
     void UpdateIndirectWriteHostHealth(
         THostIndex hostIndex,
         bool isCoordinator,
+        ui64 lastAttempt,
         TDuration executionTime,
         const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,
         THostIndex coordinatorHostIndex,
+        ui64 lastAttempt,
         TWriteBlocksToManyPBuffersCallback callback,
         TDuration executionTime);
 
     TDBGFlushResponse HandleSyncWithPBufferResponse(
         THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
+        ui64 lastAttempt,
         TDuration executionTime,
         const TEvSyncResult& response,
         size_t segmentCount);
@@ -285,7 +288,8 @@ private:
         THostIndex ddiskHostIndex,
         TDuration executionTime,
         const TVector<NProto::TError>& errors,
-        std::optional<THostIndex> brokenHostIndex);
+        std::optional<THostIndex> brokenHostIndex,
+        bool staleFailure);
 
     void Thinking();
     void ScheduleOracleThinking();

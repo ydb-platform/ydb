@@ -31,23 +31,7 @@ namespace {
     // the same, but the change doesn't get committed until the returned hold is released; the response is filled in then
     TEventHold& ChangeStoragePoolBridgeModeWithHeldCommit(TEnvironmentSetup& env, TFilterChain& chain, ui64 storagePoolId,
             bool bridgeMode, std::optional<NKikimrBlobStorage::TConfigResponse>& response) {
-        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
-        request->Record.MutableRequest()->CopyFrom(MakeBridgeModeRequest(env, storagePoolId, bridgeMode));
-        auto& commits = chain.AddHold([tabletId = env.TabletId](IEventHandle& ev) {
-            return ev.GetTypeRewrite() == TEvBlobStorage::EvPut &&
-                ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == tabletId;
-        });
-        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
-        chain.Add([&response, edge](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetRecipientRewrite() != edge) {
-                return true;
-            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigResponse) {
-                response = ev->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.GetResponse();
-            }
-            return false; // edge actor gets only the events it is waiting for
-        });
-        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
-        return commits;
+        return InvokeWithHeldCommit(env, chain, MakeBridgeModeRequest(env, storagePoolId, bridgeMode), response);
     }
 
     // piles of 9 nodes, each pile being a datacenter of its own; non-uniform storage is enabled
@@ -1861,6 +1845,118 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
         WaitUntil(env, [&] { return HasOnlyPart(env, GetGroupInfo(env, droppedGroupId), 0); }, "group with the only part");
         checker.CheckAll();
+    }
+
+    // the syncer copying data to the part of the group deleted along with its pool keeps its share of the total rate limit until
+    // BSC has committed the deletion and tells the node to stop it, even when another syncer finishes in the meantime
+    Y_UNIT_TEST(DeletedPoolKeepsSyncRateWhileCommitting) {
+        constexpr ui32 numBlobs = 60;
+        constexpr ui32 blobSize = 16_KB;
+        constexpr ui64 totalRate = 50'000; // bytes per second, so that a blob takes less than a second at half the rate
+        TSyncerTracker tracker;
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        env.CreatePool();
+        CreateAnotherPool(env, 2);
+        CreateAnotherPool(env, 3);
+        env.Sim(TDuration::Seconds(30));
+        TFilterChain chain(env);
+        chain.Add([&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return tracker.OnEvent(nodeId, ev); });
+        SetBridgeSyncMaxSyncers(env, 2);
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        env.Sim(TDuration::Seconds(10)); // let the bridge proxies learn the state
+
+        const ui32 groupId = GetLogicalPoolGroups(env, 1).front();
+        const auto parts = GetPileGroups(env, groupId);
+        const ui32 sourceId = parts.at(0);
+        const ui32 partId = parts.at(1);
+        TDataChecker checker(env, blobSize);
+        for (ui32 i = 0; i < numBlobs; ++i) {
+            checker.Write(groupId);
+        }
+
+        tracker.Hold = true;
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        WaitUntil(env, [&] { return tracker.Held.size() == 2; }, "syncers finished");
+        env.Sim(TDuration::Seconds(30)); // the static group is synced by now
+        SetBridgeSyncTotalRate(env, totalRate);
+        ui32 numRead = 0; // blobs
+        chain.Add([&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult) {
+                if (const auto *msg = ev->Get<TEvBlobStorage::TEvGetResult>(); msg->GroupId == sourceId) {
+                    for (size_t i = 0; i < msg->ResponseSz; ++i) {
+                        numRead += msg->Responses[i].Buffer.size() == blobSize;
+                    }
+                }
+            }
+            return true;
+        });
+        auto findNode = [&] { // the one running the syncer of the part
+            const auto it = std::ranges::find_if(tracker.NodeSyncers, [&](const auto& item) {
+                return item.second.contains(partId);
+            });
+            return it != tracker.NodeSyncers.end() ? it->first : 0;
+        };
+        WaitUntil(env, [&] {
+            if (tracker.FindHeld(partId)) {
+                tracker.Release(env, partId);
+            } else if (!tracker.Held.empty() && !findNode()) { // the part is waiting for a slot
+                tracker.ReleaseOne(env);
+            }
+            return numRead;
+        }, "data being copied", TDuration::Seconds(1));
+        WaitUntil(env, [&] { return !tracker.Held.empty(); }, "the other syncer finished", TDuration::Seconds(1));
+        const ui32 nodeId = findNode();
+        UNIT_ASSERT(nodeId);
+
+        ui32 numUnlimited = 0; // updates taking the limit away from the node while it has the syncer to run
+        ui32 numReports = 0; // of the node
+        chain.Add([&](ui32 recipientNodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateSyncerState) {
+                numReports += ev->Sender.NodeId() == nodeId;
+            } else if (recipientNodeId == nodeId &&
+                    ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record;
+                numUnlimited += record.HasBridgeSyncNodeRateBytesPerSecond() &&
+                    !record.GetBridgeSyncNodeRateBytesPerSecond() && findNode() == nodeId;
+            }
+            return true;
+        });
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDeleteStoragePool();
+        cmd->SetBoxId(1);
+        cmd->SetStoragePoolId(1);
+        cmd->SetItemConfigGeneration(ReadStoragePool(env, 1).GetItemConfigGeneration());
+
+        // the node stops the syncer when it reports the progress while the deletion is being committed, and it does that
+        // every 10 seconds, so begin right after such a report
+        WaitUntil(env, [&] { return numReports; }, "progress reported", TDuration::MilliSeconds(100), 110);
+        std::optional<NKikimrBlobStorage::TConfigResponse> response;
+        auto& commits = InvokeWithHeldCommit(env, chain, request, response);
+        env.Sim(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(commits.HasHeld());
+        UNIT_ASSERT_VALUES_EQUAL(findNode(), nodeId);
+        const ui32 numReadBefore = numRead;
+        constexpr ui32 seconds = 2;
+        UNIT_ASSERT_GT(numBlobs - numReadBefore, 2 * seconds * totalRate / blobSize); // there is enough left to copy
+        tracker.ReleaseOne(env);
+        env.Sim(TDuration::Seconds(seconds));
+        UNIT_ASSERT(!response);
+        // one more blob may have been waiting for the quota taken before
+        UNIT_ASSERT_LE(numRead - numReadBefore, seconds * totalRate / blobSize + 1);
+
+        commits.Release();
+        env.Sim(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_C(response->GetSuccess(), response->GetErrorDescription());
+        UNIT_ASSERT_VALUES_EQUAL(findNode(), 0); // the node has been told to stop the syncer
+        UNIT_ASSERT_VALUES_EQUAL(numUnlimited, 0);
+
+        SetBridgeSyncTotalRate(env, 0);
+        tracker.RunUntil(env, 2, "pile synchronized", [&] {
+            return GetPileState(env, 1) == NKikimrBridge::TClusterState::SYNCHRONIZED;
+        });
     }
 
     // the part dropped by the pool made ordinary stops getting requests for the whole delay before it is deleted, even

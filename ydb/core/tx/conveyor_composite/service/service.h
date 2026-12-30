@@ -33,7 +33,7 @@ private:
     using TFullPoolId = NKqp::NScheduler::NHdrf::TFullPoolId;
     using TSchedulerQueryGroupKey = std::pair<ESpecialTaskCategory, TFullPoolId>;
     struct TSchedulerQueryGroup {
-        ui64 QueryId;
+        ui64 SchedulerQueryId;
         ui64 AssignedProcesses = 0;
     };
 

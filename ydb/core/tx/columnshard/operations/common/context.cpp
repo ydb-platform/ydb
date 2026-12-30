@@ -4,11 +4,6 @@
 
 namespace NKikimr::NOlap {
 
-TString TWritingContext::GetScopeId() const {
-    // Conveyor already isolates scopes by task category. Separate resource pools within the category.
-    return SchedulerPool->DatabaseId + "/" + SchedulerPool->PoolId;
-}
-
 NConveyorComposite::TCPULimitsConfig TWritingContext::GetCpuLimit() const {
     // The CPU scheduler handles throttling. Match the DEFAULT scope's high in-flight limit
     // to avoid additional throttling in Conveyor.
@@ -17,9 +12,11 @@ NConveyorComposite::TCPULimitsConfig TWritingContext::GetCpuLimit() const {
 
 void TWritingContext::CreateProcessGuard(const TOperationWriteId writeId) {
     YDB_LOG_ENSURE(SchedulerPool);
+    const auto cpuLimits = GetCpuLimit();
+    const auto scopeId = NConveyorComposite::GetScopeId(SchedulerPool, cpuLimits);
     // WriteId identifies a single write operation within this ColumnShard.
     ProcessGuard.emplace(
-        NConveyorComposite::TInsertServiceOperator::StartProcess(static_cast<ui64>(writeId), GetScopeId(), GetCpuLimit(), *SchedulerPool));
+        NConveyorComposite::TInsertServiceOperator::StartProcess(static_cast<ui64>(writeId), scopeId, cpuLimits, *SchedulerPool));
 }
 
 void TWritingContext::SendTaskToExecute(const std::shared_ptr<NConveyor::ITask>& task) const {

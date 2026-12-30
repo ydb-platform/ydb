@@ -57,7 +57,6 @@ private:
     YDB_READONLY_DEF(std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>, SchedulerPool);
     std::optional<NConveyorComposite::TProcessGuard> ProcessGuard;
 
-    TString GetScopeId() const;
     NConveyorComposite::TCPULimitsConfig GetCpuLimit() const;
     void CreateProcessGuard(const TOperationWriteId writeId);
 

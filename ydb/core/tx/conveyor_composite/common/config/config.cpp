@@ -401,7 +401,7 @@ TString TCategory::DebugString() const {
     sb << "{";
     sb << "category=" << Category << ";";
     sb << "queue_limit=" << QueueSizeLimit << ";";
-    sb << "processes_per_scheduler_query=" << ProcessesPerSchedulerQuery << ";";
+    sb << "processes_per_scheduling_group=" << ProcessesPerSchedulingGroup << ";";
     sb << "pools=" << JoinSeq(",", WorkerPools) << ";";
     sb << "}";
     return sb;

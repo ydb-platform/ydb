@@ -9,6 +9,8 @@ namespace NKikimr::NConveyorComposite {
 using ITask = NConveyor::ITask;
 class TCPULimitsConfig;
 
+TString GetScopeId(const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& pool, const TCPULimitsConfig& cpuLimits);
+
 struct TSchedulerQueryIdentity {
     ui64 QueryId;
     bool IsServiceQuery = false;

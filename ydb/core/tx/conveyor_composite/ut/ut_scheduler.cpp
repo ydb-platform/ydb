@@ -99,7 +99,7 @@ namespace NKikimr::NConveyorComposite {
         void AddCategoryLimit(NKikimrConfig::TCompositeConveyorConfig& config, ESpecialTaskCategory category, ui64 limit) {
             auto* entry = config.AddCategories();
             entry->SetName(::ToString(category));
-            entry->SetProcessesPerSchedulerQuery(limit);
+            entry->SetProcessesPerSchedulingGroup(limit);
         }
 
         NConfig::TConfig ParseConfig(const NKikimrConfig::TCompositeConveyorConfig& proto) {

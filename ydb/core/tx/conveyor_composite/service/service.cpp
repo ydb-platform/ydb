@@ -203,18 +203,18 @@ TSchedulerQueryIdentity TDistributor::ResolveSchedulerQueryIdentity(const TEvExe
 ui64 TDistributor::AssignSchedulerQueryId(ESpecialTaskCategory category, const TFullPoolId& pool, ui64 processId) {
     const TSchedulerQueryGroupKey key{category, pool};
     auto& group = SchedulerQueryGroups[key];
-    const ui64 limit = Config.GetCategoryConfig(category).GetProcessesPerSchedulerQuery();
+    const ui64 limit = Config.GetCategoryConfig(category).GetProcessesPerSchedulingGroup();
     if (!group.AssignedProcesses || (limit && group.AssignedProcesses >= limit)) {
         // TxAllocator sets a nonzero marker in the upper 16 bits of KQP transaction IDs.
         Y_ENSURE(processId && processId < (ui64{1} << 48), "Invalid local scheduler query ID: " << processId);
         if (group.AssignedProcesses) {
-            SchedulerQueryGroupKeys.erase(group.QueryId);
+            SchedulerQueryGroupKeys.erase(group.SchedulerQueryId);
         }
         group = {processId};
         Y_ENSURE(SchedulerQueryGroupKeys.emplace(processId, key).second);
     }
     ++group.AssignedProcesses;
-    return group.QueryId;
+    return group.SchedulerQueryId;
 }
 
 void TDistributor::ForgetSchedulerQueryId(ui64 queryId) {

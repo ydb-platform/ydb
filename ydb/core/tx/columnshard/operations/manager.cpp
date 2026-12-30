@@ -325,8 +325,6 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
         {"event", "remove_operation"},
         {"operationId", op->GetWriteId()});
-    // Immediate NoTx writes can bypass SetOperationFinished().
-    op->ReleaseWritingContext();
     Operations.erase(op->GetWriteId());
 }
 

@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/rpc_table_expression_preparation.h>
 #include <ydb/core/grpc_services/service_table.h>
@@ -6412,27 +6413,34 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(TableRpcValidationUsesOperationTimeout, ExceedsServerCap) {
-        TTableRpcFixture fixture;
-        auto& runtime = fixture.Runtime();
+    template <class TRpc>
+    void CheckTableRpcValidationTimeout(NActors::TTestActorRuntime& runtime, typename TRpc::TRequest request, bool exceedsServerCap) {
+        TBlockEvents<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest> profiles(runtime, [](const auto& ev) {
+            const auto& kinds = ev->Get()->ConfigItemKinds;
+            return kinds.size() == 1 && kinds.front() == NKikimrConsole::TConfigItem::TableProfilesConfigItem;
+        });
+        Y_DEFER { profiles.Stop().Unblock(); };
         TBlockEvents<TValidationRequest> requests(runtime);
         Y_DEFER { requests.Stop().Unblock(); };
 
-        auto request = MakeRpcCreateTable("RpcOperationTimeout");
-        AddRpcDefaultColumn(request, "v", DefaultExpr);
         constexpr auto serverCap = TDuration::Minutes(1);
-        const auto timeout = ExceedsServerCap ? TDuration::Minutes(2) : TDuration::Seconds(10);
+        const auto timeout = exceedsServerCap ? TDuration::Minutes(2) : TDuration::Seconds(10);
         request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(timeout.Seconds());
         const auto started = runtime.GetCurrentTime();
-        auto future = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+        auto future = StartTableRpc<TRpc>(runtime, std::move(request));
+
+        WaitForRpcEvent(runtime, "table profiles request", profiles, future);
+        const auto blockedAt = runtime.GetCurrentTime();
+        runtime.AdvanceCurrentTime(TDuration::Seconds(3));
+        const auto resumedAt = runtime.GetCurrentTime();
+        profiles.Stop().Unblock();
+
         const auto& validationRequest = WaitForRpcEvent(runtime, "validation request with operation timeout", requests, future);
-
         const auto deadline = TInstant::MicroSeconds(validationRequest->Get()->Record.GetDeadlineMicros());
-        const auto expectedTimeout = ExceedsServerCap ? serverCap : timeout;
-        UNIT_ASSERT_GE(deadline, started + expectedTimeout);
-        UNIT_ASSERT_LE(deadline, runtime.GetCurrentTime() + expectedTimeout);
+        if (exceedsServerCap) {
+            UNIT_ASSERT_GE(deadline, resumedAt + serverCap);
+            UNIT_ASSERT_LE(deadline, runtime.GetCurrentTime() + serverCap);
 
-        if (ExceedsServerCap) {
             runtime.AdvanceCurrentTime(serverCap);
             const auto response = runtime.WaitFuture(future, TableRpcWait);
             CheckRpcStatus(response.operation(), StatusIds::TIMEOUT);
@@ -6440,9 +6448,25 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             return;
         }
 
+        UNIT_ASSERT_GE(deadline, started + timeout);
+        UNIT_ASSERT_LE(deadline, blockedAt + timeout);
         requests.Stop().Unblock();
         const auto response = runtime.WaitFuture(future, TableRpcWait);
         CheckRpcStatus(response.operation(), StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST_QUAD(TableRpcValidationUsesOperationTimeout, Alter, ExceedsServerCap) {
+        TTableRpcFixture fixture;
+        if (Alter) {
+            fixture.Exec("CREATE TABLE RpcOperationTimeout (k Uint64 NOT NULL, PRIMARY KEY (k));");
+            auto request = MakeRpcAlterTable("RpcOperationTimeout");
+            SetRpcGenerated(*request.add_add_columns(), "v", "k + 1ul");
+            CheckTableRpcValidationTimeout<TAlterTableRpc>(fixture.Runtime(), std::move(request), ExceedsServerCap);
+        } else {
+            auto request = MakeRpcCreateTable("RpcOperationTimeout");
+            AddRpcDefaultColumn(request, "v", DefaultExpr);
+            CheckTableRpcValidationTimeout<TCreateTableRpc>(fixture.Runtime(), std::move(request), ExceedsServerCap);
+        }
     }
 
     Y_UNIT_TEST(TableRpcIgnoresExpressionPreparationFromOtherActors) {

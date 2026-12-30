@@ -10,9 +10,12 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/tx/replication/common/cdc.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
@@ -22,6 +25,7 @@
 #include <google/protobuf/util/time_util.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
@@ -716,6 +720,31 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         return nullptr;
     }
 
+    if (item.ReplicationConfig) {
+        // The source feed may disappear between the snapshot and STANDBY.
+        // Keep its restored copy inactive even if there is no longer a mirror to attach.
+        const auto* owner = ss->Replications.FindPtr(TPathId::FromProto(item.ReplicationConfig->GetOwnerPathId()));
+        const bool managed = owner && (*owner)->Description.GetManagesChangefeeds();
+        const bool mirrored = managed && topic.attributes().contains("_ydb_replication_consumer")
+            && NReplication::HasFixedCdcPartitions(topic);
+        if (mirrored || changefeed.state() == Ydb::Table::ChangefeedDescription::STATE_DISABLED) {
+            cdcStreamDescription.SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
+        }
+
+        if (static_cast<ui64>(topic.retention_storage_mb()) > Max<ui64>() / 1_MB) {
+            error = "Invalid changefeed retention_storage_mb";
+            return nullptr;
+        }
+
+        for (const auto& consumer : topic.consumers()) {
+            const auto& from = consumer.read_from();
+            if (from.seconds() < 0 || !google::protobuf::util::TimeUtil::IsTimestampValid(from)) {
+                error = "Invalid changefeed consumer read_from";
+                return nullptr;
+            }
+        }
+    }
+
     if (topic.has_retention_period()) {
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
@@ -774,6 +803,22 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     return propose;
 }
 
+static void RestoreReadQuota(NKikimrPQ::TPQTabletConfig& config, const TString& clientId, i64 bytes, i64 messages) {
+    if (bytes <= 0 && messages <= 0) {
+        return;
+    }
+
+    auto* quota = NPQ::GetOrAddReadQuota(config, clientId);
+    if (bytes > 0) {
+        quota->SetSpeedInBytesPerSecond(bytes);
+        quota->SetBurstSize(bytes);
+    }
+    if (messages > 0) {
+        quota->SetSpeedInMessagesPerSecond(messages);
+        quota->SetBurstSizeInMessages(messages);
+    }
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -813,10 +858,63 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     auto* tabletConfig = pqGroup.MutablePQTabletConfig();
     const auto& pqConfig = AppData()->PQConfig;
 
+    if (item.ReplicationConfig) {
+        auto& partition = *tabletConfig->MutablePartitionConfig();
+        if (topic.retention_storage_mb() > 0) {
+            partition.SetStorageLimitBytes(topic.retention_storage_mb() * 1_MB);
+        }
+        // Older backups may not carry the write limits. Keep the CREATE defaults in that case.
+        if (topic.partition_write_speed_bytes_per_second() > 0) {
+            partition.SetWriteSpeedInBytesPerSecond(topic.partition_write_speed_bytes_per_second());
+        }
+        if (topic.partition_write_burst_bytes() > 0) {
+            partition.SetBurstSize(topic.partition_write_burst_bytes());
+        }
+        if (topic.partition_write_speed_messages_per_second() > 0) {
+            partition.SetWriteSpeedInMessagesPerSecond(topic.partition_write_speed_messages_per_second());
+        }
+        if (topic.partition_write_burst_messages() > 0) {
+            partition.SetBurstSizeInMessages(topic.partition_write_burst_messages());
+        }
+
+        // DescribeTopic can report an explicit total alongside a derived per-consumer rate.
+        const auto total = topic.partition_total_read_speed_bytes_per_second();
+        const auto perConsumer = topic.partition_consumer_read_speed_bytes_per_second();
+        const auto parallel = pqConfig.GetQuotingConfig().GetMaxParallelConsumersPerPartition();
+        const bool inherited = perConsumer > 0 && total / perConsumer == parallel && total % perConsumer == 0;
+        if (total > 0 && !inherited) {
+            partition.SetReadSpeedInBytesPerSecond(total);
+            partition.SetReadBurstBytes(total);
+        }
+        if (topic.partition_total_read_speed_messages_per_second() > 0) {
+            partition.SetReadSpeedInMessagesPerSecond(topic.partition_total_read_speed_messages_per_second());
+            partition.SetReadBurstMessages(topic.partition_total_read_speed_messages_per_second());
+        }
+        RestoreReadQuota(*tabletConfig, NPQ::CLIENTID_WITHOUT_CONSUMER,
+            topic.partition_read_without_consumer_speed_bytes_per_second(),
+            topic.partition_read_without_consumer_speed_messages_per_second());
+    }
+
+    // The mirrorer's source consumer must not become a user consumer on the replica.
+    const auto mirror = topic.attributes().find("_ydb_replication_consumer");
     for (const auto& consumer : topic.consumers()) {
+        if (item.ReplicationConfig && mirror != topic.attributes().end() && consumer.name() == mirror->second) {
+            continue;
+        }
+
         auto& addedConsumer = *tabletConfig->AddConsumers();
         auto consumerName = NPersQueue::ConvertNewConsumerName(consumer.name(), pqConfig);
         addedConsumer.SetName(consumerName);
+        if (item.ReplicationConfig) {
+            if (consumer.has_replicate_offsets()) {
+                addedConsumer.SetReplicateOffsets(consumer.replicate_offsets());
+            }
+            if (consumer.has_read_from()) {
+                addedConsumer.SetReadFromTimestampsMs(TimeUtil::TimestampToMilliseconds(consumer.read_from()));
+            }
+            RestoreReadQuota(*tabletConfig, consumerName,
+                consumer.read_speed_bytes_per_second(), consumer.read_speed_messages_per_second());
+        }
         if (consumer.important()) {
             addedConsumer.SetImportant(true);
         }

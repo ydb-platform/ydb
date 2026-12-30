@@ -9,6 +9,7 @@
 #include "topic_mirror.h"
 #include "util.h"
 
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -163,13 +164,17 @@ bool HasUserChangefeeds(const NYdb::NTable::TTableDescription& description) {
 }
 
 bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
-        const NYdb::NTable::TTableDescription& description)
+        const NYdb::NTable::TTableDescription& description, bool fromBackup)
 {
     auto& streams = table.CdcStreams;
     streams = description.GetChangefeedDescriptions();
     EraseIf(streams, [&](const auto& stream) {
         Ydb::Table::ChangefeedDescription feed;
         stream.SerializeTo(feed);
+
+        if (fromBackup && NBackup::IsChangefeedOmittedFromBackup(feed)) {
+            return true;
+        }
 
         const bool supported = TTargetCdcTopic::CanMirror(feed);
         if (!supported && TTargetCdcTopic::IsUserStream(feed)) {
@@ -320,7 +325,8 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
 
             auto targets = ExpandTableTargets(path.first, path.second, description);
             if (CanMirrorChangefeeds()) {
-                if (!CollectChangefeeds(targets.front(), description)) {
+                const bool fromBackup = Config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT;
+                if (!CollectChangefeeds(targets.front(), description, fromBackup)) {
                     return RetryDescribe(*it, ScanBackoff);
                 }
             }

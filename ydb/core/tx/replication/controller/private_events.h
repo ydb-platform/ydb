@@ -31,6 +31,7 @@ enum class ECdcCreateFailure {
     Other,
     StreamAbsent,
     UnsupportedPartitions,
+    SourceRemoved,
 };
 
 struct TEvPrivate {

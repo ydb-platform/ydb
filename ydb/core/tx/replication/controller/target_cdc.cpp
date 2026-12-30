@@ -164,6 +164,11 @@ bool TTargetCdcTopic::PrepareDirectDrop() {
 
 bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
     switch (failure) {
+    case ECdcCreateFailure::SourceRemoved:
+        if (GetDstState() != EDstState::Creating || Cdc->HasInitialCreateTxId() || GetDstPathId()) {
+            return false;
+        }
+        break;
     case ECdcCreateFailure::UnsupportedPartitions:
         // The source consumer was registered before we knew both partition layouts.
         if (GetStreamState() == EStreamState::Ready) {

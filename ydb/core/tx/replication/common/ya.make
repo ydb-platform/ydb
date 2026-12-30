@@ -7,6 +7,8 @@ PEERDIR(
 )
 
 SRCS(
+    cdc.cpp
+    cdc.h
     family_settings.cpp
     family_settings.h
     schema_change.cpp

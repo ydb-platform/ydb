@@ -20,7 +20,7 @@ IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId&
 
 // Retry discovery while a user changefeed is still scanning.
 bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
-    const NYdb::NTable::TTableDescription& description);
+    const NYdb::NTable::TTableDescription& description, bool fromBackup = false);
 
 // The table target and its index targets, as discovery adds them.
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,

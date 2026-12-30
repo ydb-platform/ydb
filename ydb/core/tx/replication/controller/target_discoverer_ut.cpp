@@ -168,7 +168,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         return runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
     }
 
-    Y_UNIT_TEST(UserCdcDescriptionsStayWithParentTable) {
+    Y_UNIT_TEST_TWIN(UserCdcDescriptionsStayWithParentTable, Import) {
         Ydb::Table::DescribeTableResult table;
         const auto addFeed = [&](const TString& name, Ydb::Table::ChangefeedDescription::State state) {
             auto* stream = table.add_changefeeds();
@@ -181,6 +181,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         auto* ready = addFeed("Ready", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
         (*ready->mutable_attributes())["user"] = "value";
         addFeed("Disabled", Ydb::Table::ChangefeedDescription::STATE_DISABLED);
+        auto* omitted = addFeed("Omitted", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+        (*omitted->mutable_attributes())["__omit_backup"] = "true";
         addFeed("Virtual", Ydb::Table::ChangefeedDescription::STATE_ENABLED)->set_virtual_timestamps(true);
         addFeed("Schema", Ydb::Table::ChangefeedDescription::STATE_ENABLED)->set_schema_changes(true);
         addFeed("Resolved", Ydb::Table::ChangefeedDescription::STATE_ENABLED)
@@ -193,18 +195,25 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableConsistencySettings()->MutableRow();
 
+        if (Import) {
+            config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        }
+
         const auto result = DiscoverTable(std::move(table), config, true, /* scanFirst */ true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         const auto& targets = result->Get()->ToAdd;
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);
         UNIT_ASSERT(targets.front().Kind == TReplication::ETargetKind::Table);
         const auto& streams = targets.front().CdcStreams;
-        UNIT_ASSERT_VALUES_EQUAL(streams.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(streams.size(), Import ? 2u : 3u);
         UNIT_ASSERT_VALUES_EQUAL(streams[0].GetName(), "Ready");
         UNIT_ASSERT(streams[0].GetState() == NYdb::NTable::EChangefeedState::Enabled);
         UNIT_ASSERT_VALUES_EQUAL(streams[0].GetAttributes().at("user"), "value");
         UNIT_ASSERT_VALUES_EQUAL(streams[1].GetName(), "Disabled");
         UNIT_ASSERT(streams[1].GetState() == NYdb::NTable::EChangefeedState::Disabled);
+        if (!Import) {
+            UNIT_ASSERT_VALUES_EQUAL(streams[2].GetName(), "Omitted");
+        }
     }
 
     Ydb::Table::DescribeTableResult TableWithChangefeed() {

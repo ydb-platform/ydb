@@ -578,12 +578,18 @@ class TestBackupSingle(BaseTestBackupInFiles):
         create_table_with_data(session, path)
 
         # Backup table
-        self.create_backup(path, [path], False)
+        archive = self.create_backup(path, [path], check_data=False)
 
         assert_that(
             [child.name for child in self.driver.scheme_client.list_directory("/Root").children],
             contains_inanyorder("table", ".metadata", ".sys")
         )
+
+        restore = ["tools", "restore", "--input", os.path.join(archive, path), "--path"]
+        self.execute_ydb_cli_command(args=restore + ["/Root/restored/"])
+        assert self.scheme_listdir("/Root/restored") == ["table"]
+        self.execute_ydb_cli_command(args=restore + ["/Root/restored/table", "--replace", "--verify-existence"])
+        assert are_tables_the_same(session, self.driver.scheme_client, "/Root/table", "/Root/restored/table")
 
 
 class TestBackupSingleNotNull(BaseTestBackupInFiles):

@@ -1,11 +1,16 @@
 #include "kqp_opt_stat.h"
+#include "kqp_opt_stat_kqp.h"
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include "util/string/join.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace NKikimr::NKqp {
 
@@ -276,6 +281,29 @@ namespace {
         return 0.7;
     }
 
+}
+
+std::optional<TDistinctKeyEstimate> EstimateDistinctKeys(const TOptimizerStatistics& input, const TString& key) {
+    if (!input.ColumnStatistics || input.Nrows <= 0. || input.ByteSize <= 0.) {
+        return std::nullopt;
+    }
+    const auto* column = input.ColumnStatistics->Data.FindPtr(key);
+    const auto ndv = column ? column->GetDistinctCount() : std::nullopt;
+    if (!ndv || *ndv <= 0.) {
+        return std::nullopt;
+    }
+
+    // Allow one group for NULL. The input may already have been filtered.
+    const double rows = std::min(input.Nrows, std::ceil(*ndv) + 1);
+    // Only the key survives grouping. For variable-width keys we lack a
+    // per-column width estimate, so fall back to the average input row.
+    const auto slot = NYql::NUdf::FindDataSlot(column->Type);
+    const auto width = slot ? NYql::NUdf::GetDataTypeInfo(*slot).FixedSize : 0;
+    return TDistinctKeyEstimate{
+        .Nrows = rows,
+        .ByteSize = rows * (width ? width : input.ByteSize / input.Nrows),
+        .HashCost = input.Nrows,
+    };
 }
 
 std::shared_ptr<TOptimizerStatistics> ApplyRowsHints(

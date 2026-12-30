@@ -1,9 +1,8 @@
 #include "kqp_rbo_cbo.h"
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
-#include <yql/essentials/public/udf/udf_data_type.h>
 
-#include <cmath>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat_kqp.h>
 
 namespace {
 
@@ -332,34 +331,18 @@ void TRBOProviderContext::WithPreparedInputs(TJoinImplementation impl, EJoinKind
     if (input.KeyColumns && input.KeyColumns->Data.size() == 1 && input.KeyColumns->Data.front() == key) {
         return;
     }
-    if (!input.ColumnStatistics || input.ByteSize <= 0.) {
-        return;
-    }
-    const auto* column = input.ColumnStatistics->Data.FindPtr(key);
-    const auto ndv = column ? column->GetDistinctCount() : std::nullopt;
-    if (!ndv || *ndv <= 0.) {
-        return;
-    }
-    const double rows = std::ceil(*ndv) + 1; // Allow a group for NULL.
-    if (rows >= input.Nrows) {
+
+    const auto estimate = EstimateDistinctKeys(input, key);
+    if (!estimate || estimate->Nrows >= input.Nrows || !CanBroadcast(kind, estimate->ByteSize)) {
         return;
     }
 
-    // The broadcast carries only the key. Its fixed width is independent of
-    // compression and discarded payload. For variable keys use the input row.
-    const auto slot = NYql::NUdf::FindDataSlot(column->Type);
-    const auto width = slot ? NYql::NUdf::GetDataTypeInfo(*slot).FixedSize : 0;
-    const double bytes = rows * (width ? width : input.ByteSize / input.Nrows);
-    if (!CanBroadcast(kind, bytes)) {
-        return;
-    }
-
-    // Price one hash pass and a shuffle of the full input, even though local
-    // grouping may reduce it. MapJoin prices the broadcast of the keys.
+    // Conservatively price a shuffle of the full input before grouping.
+    // MapJoin prices the broadcast of the distinct keys.
     auto distinct = input;
-    distinct.Cost += input.Nrows + ComputeRightShuffleCost(input.Nrows, input.ByteSize);
-    distinct.Nrows = rows;
-    distinct.ByteSize = bytes;
+    distinct.Cost += estimate->HashCost + ComputeRightShuffleCost(input.Nrows, input.ByteSize);
+    distinct.Nrows = estimate->Nrows;
+    distinct.ByteSize = estimate->ByteSize;
     visit(left.Plan.Stats, distinct);
 }
 

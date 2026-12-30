@@ -271,12 +271,7 @@ public:
         if (loadFromNode) {
             config->Load(node, postprocess, setDefaults, path);
         } else {
-            auto ysonString = ConvertToYsonString(node);
-            auto string = ysonString.ToString();
-            TStringInput input(string);
-            TYsonPullParser parser(&input, EYsonType::Node);
-            auto cursor = TYsonPullParserCursor(&parser);
-            config->Load(&cursor, postprocess, setDefaults, path);
+            config->Load(ConvertToYsonString(node), postprocess, setDefaults, path);
         }
         return config;
     }
@@ -356,6 +351,30 @@ TEST_P(TYsonStructParseTest, MissingSubconfig)
     for (auto field : {"my_int", "my_uint", "my_bool", "my_enum", "my_string_list"}) {
         EXPECT_FALSE(config->Subconfig->IsSet(field));
     }
+}
+
+TEST(TYsonStructTest, LoadYsonString)
+{
+    auto config = New<TSimpleYsonStruct>();
+    config->SetUnrecognizedStrategy(EUnrecognizedStrategy::Throw);
+    TYsonStructLoadOptions options;
+    options.ExternallyConsumedKey = "type";
+    config->Load(TYsonStringBuf("<attr=1>{type=test;int_value=42}"), options);
+    EXPECT_EQ(config->IntValue, 42);
+
+    EXPECT_THROW_WITH_SUBSTRING(
+        config->Load(TYsonStringBuf("{int_value=invalid}"), /*postprocess*/ true, /*setDefaults*/ true, "/config"),
+        "/config/int_value");
+}
+
+TEST(TYsonStructTest, LoadInvalidYsonString)
+{
+    auto config = New<TSimpleYsonStruct>();
+    EXPECT_THROW(config->Load(TYsonStringBuf()), std::exception);
+    EXPECT_THROW(config->Load(TYsonStringBuf("int_value=42;", EYsonType::MapFragment)), std::exception);
+    EXPECT_THROW(config->Load(TYsonStringBuf("{};", EYsonType::ListFragment)), std::exception);
+    EXPECT_THROW(config->Load(TYsonStringBuf("{int_value=}")), std::exception);
+    EXPECT_THROW(config->Load(TYsonStringBuf("{}{}")), std::exception);
 }
 
 TEST(TYsonStructTest, CloneWithNestedUnrecognizedFields)
@@ -1205,7 +1224,7 @@ TEST(TYsonStructTest, IsSetWithManyFieldsLite)
     EXPECT_FALSE(copy.IsSet("field55"));
     EXPECT_FALSE(copy.IsSet("string"));
 
-    copy.Load(ConvertToNode(TYsonString(TStringBuf("{field05=5;field77=7;}"))));
+    copy.Load(TYsonStringBuf("{field05=5;field77=7;}"));
     EXPECT_TRUE(copy.IsSet("field05"));
     EXPECT_TRUE(copy.IsSet("field77"));
     EXPECT_FALSE(copy.IsSet("field10"));
@@ -1320,7 +1339,7 @@ TEST(TYsonStructTest, LiteFieldTracking)
     EXPECT_FALSE(config.IsSet("my_string"));
     EXPECT_FALSE(config.IsSet("nullable_int"));
 
-    config.Load(ConvertToNode(TYsonString(TStringBuf("{my_string=foo}"))));
+    config.Load(TYsonStringBuf("{my_string=foo}"));
     EXPECT_TRUE(config.IsSet("my_string"));
     EXPECT_FALSE(config.IsSet("nullable_int"));
 }
@@ -1379,7 +1398,7 @@ TEST(TYsonStructTest, LiteLoadToMovedFrom)
     EXPECT_FALSE(config1.IsSet("my_string"));
     EXPECT_FALSE(config1.IsSet("nullable_int"));
 
-    config1.Load(ConvertToNode(TYsonString(TStringBuf("{nullable_int=123}"))));
+    config1.Load(TYsonStringBuf("{nullable_int=123}"));
     EXPECT_FALSE(config1.IsSet("my_string"));
     EXPECT_TRUE(config1.IsSet("nullable_int"));
     EXPECT_EQ(config1.MyString, "foo");

@@ -11,11 +11,13 @@ using namespace NTest;
 namespace {
 
 template <typename T, typename V>
-void TestExistKernel(T operand, V expected) {
-    TBlockHelper().TestKernel(operand, expected,
-                              [](TSetup<false>& setup, TRuntimeNode node) {
-                                  return setup.PgmBuilder->BlockExists(node);
-                              });
+void TestExistKernel(const T& operand, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode node) {
+            return setup.PgmBuilder->BlockExists(node);
+        },
+        operand);
 }
 
 } // namespace

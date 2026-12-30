@@ -776,18 +776,30 @@ TString TProgram::GetSessionId() const {
 
 void TProgram::SetOperationAttrsYson(const TString& attrs) {
     Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+    OperationAttrsIssue_.Clear();
+    OperationAttrs_ = ProjectSettings_.Attributes;
+    OperationOptions_.AttrsYson.Clear();
+    if (!attrs.empty()) {
+        try {
+            auto operationAttrs = NYT::NodeFromYsonString(attrs);
+            if (OperationAttrs_.AsMap().empty()) {
+                Y_ENSURE(operationAttrs.IsMap(), "Expected a map");
+                OperationAttrs_ = std::move(operationAttrs);
+            } else {
+                for (auto& [key, value] : operationAttrs.AsMap()) {
+                    OperationAttrs_[key] = std::move(value);
+                }
+            }
+        } catch (const std::exception& e) {
+            OperationAttrsIssue_ = TIssue({}, TStringBuilder() << "Invalid operation attributes: " << e.what());
+            return;
+        }
+    }
     if (ProjectSettings_.Attributes.AsMap().empty()) {
         OperationOptions_.AttrsYson = attrs;
         return;
     }
-    auto merged = ProjectSettings_.Attributes;
-    if (!attrs.empty()) {
-        const auto operationAttrs = NYT::NodeFromYsonString(attrs);
-        for (const auto& [key, value] : operationAttrs.AsMap()) {
-            merged[key] = value;
-        }
-    }
-    OperationOptions_.AttrsYson = NYT::NodeToYsonString(merged, NYT::NYson::EYsonFormat::Binary);
+    OperationOptions_.AttrsYson = NYT::NodeToYsonString(OperationAttrs_, NYT::NYson::EYsonFormat::Binary);
 }
 
 void TProgram::SetLanguageVersion(TLangVersion version) {
@@ -943,6 +955,15 @@ bool TProgram::CheckParameters() {
     return true;
 }
 
+bool TProgram::SuppressLangVersionWarnings() const {
+    if (!OperationAttrs_.IsMap()) {
+        return false;
+    }
+    const auto& suppress = OperationAttrs_["suppress_langver_warnings"];
+    return (suppress.IsBool() && suppress.AsBool()) ||
+           (suppress.IsString() && (suppress.AsString() == "true" || suppress.AsString() == "1"));
+}
+
 bool TProgram::ValidateLangVersion() {
     if (QContext_.CanRead()) {
         auto loaded = QContext_.GetReader()->Get({.Component = FacadeComponent, .Label = LangVerLabel}).GetValueSync();
@@ -961,7 +982,7 @@ bool TProgram::ValidateLangVersion() {
 
     TMaybe<TIssue> issue;
     const auto ret = CheckLangVersion(LangVer_, MaxLangVer_, issue);
-    if (issue) {
+    if (issue && (!ret || !SuppressLangVersionWarnings())) {
         if (!ExprCtx_) {
             ExprCtx_.Reset(new TExprContext(NextUniqueId_));
         }
@@ -974,11 +995,7 @@ bool TProgram::ValidateLangVersion() {
 
 bool TProgram::ParseYql() {
     YQL_PROFILE_FUNC(TRACE);
-    if (!ValidateLangVersion()) {
-        return false;
-    }
-
-    if (!CheckParameters()) {
+    if (OperationAttrsIssue_ || !ValidateLangVersion() || !CheckParameters()) {
         return false;
     }
 
@@ -1003,11 +1020,7 @@ bool TProgram::ParseSql() {
 bool TProgram::ParseSql(const NSQLTranslation::TTranslationSettings& settings)
 {
     YQL_PROFILE_FUNC(TRACE);
-    if (!ValidateLangVersion()) {
-        return false;
-    }
-
-    if (!CheckParameters()) {
+    if (OperationAttrsIssue_ || !ValidateLangVersion() || !CheckParameters()) {
         return false;
     }
 
@@ -1097,6 +1110,9 @@ bool TProgram::Compile(const TString& username, bool skipLibraries) {
     YQL_PROFILE_FUNC(TRACE);
 
     Y_ENSURE(AstRoot_, "Program not parsed yet");
+    if (OperationAttrsIssue_) {
+        return false;
+    }
     if (!ExprCtx_) {
         ExprCtx_.Reset(new TExprContext(NextUniqueId_));
     }
@@ -2169,6 +2185,9 @@ NThreading::TFuture<void> TProgram::Abort()
 
 TIssues TProgram::Issues() const {
     TIssues result;
+    if (OperationAttrsIssue_) {
+        result.AddIssue(*OperationAttrsIssue_);
+    }
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetIssues());
     }
@@ -2178,6 +2197,9 @@ TIssues TProgram::Issues() const {
 
 TIssues TProgram::CompletedIssues() const {
     TIssues result;
+    if (OperationAttrsIssue_) {
+        result.AddIssue(*OperationAttrsIssue_);
+    }
     if (ExprCtx_) {
         result.AddIssues(ExprCtx_->IssueManager.GetCompletedIssues());
     }

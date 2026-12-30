@@ -11,16 +11,22 @@ namespace {
 
 template <typename TInputData, typename TExpectedData>
 void TestBlockGuess(const TVector<TInputData>& data, const TVector<TExpectedData>& expected, ui32 tupleIndex) {
-    TBlockHelper().TestKernelFuzzied(data, expected, [tupleIndex](TSetup<false>& setup, TRuntimeNode variantValue) {
-        return setup.PgmBuilder->BlockGuess(variantValue, tupleIndex);
-    });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [tupleIndex](TSetup<false>& setup, TRuntimeNode variantValue) {
+            return setup.PgmBuilder->BlockGuess(variantValue, tupleIndex);
+        },
+        data);
 }
 
 template <typename TInputData, typename TExpectedData>
 void TestBlockGuess(const TVector<TInputData>& data, const TVector<TExpectedData>& expected, const std::string_view& memberName) {
-    TBlockHelper().TestKernelFuzzied(data, expected, [memberName](TSetup<false>& setup, TRuntimeNode variantValue) {
-        return setup.PgmBuilder->BlockGuess(variantValue, memberName);
-    });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [memberName](TSetup<false>& setup, TRuntimeNode variantValue) {
+            return setup.PgmBuilder->BlockGuess(variantValue, memberName);
+        },
+        data);
 }
 
 } // namespace

@@ -1,6 +1,5 @@
 #include "suite.h"
 
-#include <library/cpp/string_utils/quote/quote.h>
 #include <library/cpp/testing/common/env.h>
 
 #include <util/folder/path.h>
@@ -9,6 +8,7 @@
 #include <util/generic/maybe.h>
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
+#include <util/string/ascii.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
@@ -153,7 +153,7 @@ TVector<TBenchmarkCase> ParseConfiguration(const TFsPath& configurationPath) {
     return cases;
 }
 
-TVector<TBenchmarkCase> LoadQueryCases(TStringBuf suiteName, const TFsPath& suiteDirectory, const TFsPath& relativeQueryPath) {
+TVector<TBenchmarkCase> LoadQueryCases(TStringBuf testName, const TFsPath& suiteDirectory, const TFsPath& relativeQueryPath) {
     const TFsPath measuredQueryPath = suiteDirectory / relativeQueryPath;
     const TFsPath queryDirectory = measuredQueryPath.Parent();
     const TString basename = measuredQueryPath.GetName().substr(0, measuredQueryPath.GetName().size() - QueryFileSuffix.size());
@@ -163,18 +163,12 @@ TVector<TBenchmarkCase> LoadQueryCases(TStringBuf suiteName, const TFsPath& suit
                                             ? ReadRequiredFile(preparationPath)
                                             : TMaybe<TString>();
     const TString measuredQuery = ReadRequiredFile(measuredQueryPath);
-    TString queryName = JoinSeq('/', relativeQueryPath.PathSplit());
-    queryName.resize(queryName.size() - QueryFileSuffix.size());
-    TString encodedSuiteName(suiteName);
-    Quote(encodedSuiteName, "");
-    Quote(queryName);
     for (auto& benchmarkCase : cases) {
         if (preparation) {
             benchmarkCase.Options.GenerationQuery = *preparation;
         }
         benchmarkCase.Options.MeasuredQuery = measuredQuery;
-        benchmarkCase.Name = TStringBuilder() << encodedSuiteName << '/' << queryName
-                                              << CaseEngineSeparator << ToString(benchmarkCase.Options.BlockEngineMode);
+        benchmarkCase.Name = TStringBuilder() << testName << CaseEngineSeparator << ToString(benchmarkCase.Options.BlockEngineMode);
     }
     return cases;
 }
@@ -190,8 +184,15 @@ TVector<TBenchmarkCase> LoadBenchmarkSuite(TStringBuf suiteName, TStringBuf suit
     }
     suiteDirectory.Fix();
     TVector<TBenchmarkCase> cases;
+    THashSet<TString> testNames;
     for (const auto& relativeQueryPath : ListMeasuredQueries(suiteDirectory)) {
-        for (auto& benchmarkCase : LoadQueryCases(suiteName, suiteDirectory, relativeQueryPath)) {
+        // Pulse uses the part before the first '/' as the test name.
+        auto parts = relativeQueryPath.PathSplit();
+        parts.back().ChopSuffix(QueryFileSuffix);
+        const TString testName = TStringBuilder() << "sql_" << suiteName << "__" << JoinSeq("__", parts);
+        Y_ENSURE(AllOf(testName, [](char c) { return IsAsciiAlnum(c) || c == '_'; }), "Invalid SQL benchmark name: " << testName);
+        Y_ENSURE(testNames.insert(testName).second, "Duplicate SQL benchmark name: " << testName);
+        for (auto& benchmarkCase : LoadQueryCases(testName, suiteDirectory, relativeQueryPath)) {
             cases.push_back(std::move(benchmarkCase));
         }
     }

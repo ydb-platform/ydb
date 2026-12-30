@@ -105,6 +105,7 @@ bool IsVersionedType(EObjectType type)
         case EObjectType::TabletNodeMap:
         case EObjectType::ChaosNodeMap:
         case EObjectType::Orchid:
+        case EObjectType::Plugin:
         case EObjectType::AccountMap:
         case EObjectType::UserMap:
         case EObjectType::GroupMap:

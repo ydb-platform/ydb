@@ -54,6 +54,7 @@ message TDrop {
     optional EDropWaitPolicy WaitPolicy = 2;
     optional uint64 Id = 3;
     optional NKikimrReplication.ESourceCleanupPolicy ReplicationSourceCleanup = 4 [default = SOURCE_CLEANUP_POLICY_DROP];
+    optional NKikimrProto.TPathID PathId = 5; // full path id, internal operations only
 }
 
 enum EColumnCodec {
@@ -172,10 +173,12 @@ message TTierDescription {
     optional TFamilyDescription Family = 9;
 }
 
+// Deprecated: fast-split settings are not used for any split/merge decision anymore;
+// the message is kept in the proto for backward compatibility only and will be removed.
 message TFastSplitSettings {
-    optional uint64 SizeThreshold = 1;
-    optional uint64 RowCountThreshold = 2;
-    optional uint32 CpuPercentageThreshold = 3;
+    optional uint64 SizeThreshold = 1 [deprecated = true];
+    optional uint64 RowCountThreshold = 2 [deprecated = true];
+    optional uint32 CpuPercentageThreshold = 3 [deprecated = true];
 }
 
 message TSplitByLoadSettings {
@@ -191,7 +194,7 @@ message TPartitioningPolicy {
     optional uint32 MinPartitionsCount = 2;
     optional uint32 MaxPartitionsCount = 3;
 
-    optional TFastSplitSettings FastSplitSettings = 4;
+    optional TFastSplitSettings FastSplitSettings = 4 [deprecated = true];
     optional TSplitByLoadSettings SplitByLoadSettings = 5;
 }
 

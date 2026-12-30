@@ -16,6 +16,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <map>
+#include <ranges>
+
 namespace NKikimr {
 namespace NBlobStorageProxySequenceTest {
 
@@ -797,6 +800,91 @@ Y_UNIT_TEST(InvalidAssimilationPageIsDiscarded) {
             }
         }
     }
+}
+
+// Blobs are reported complete by the same rules an index query restores them by.
+void CheckCompleteBlobs(TErasureType::EErasureSpecies erasure, EMirror3dcGroupState groupState, bool includePartPlacement,
+        const std::vector<std::pair<std::vector<std::pair<ui32, ui32>>, bool>>& layouts) {
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    const auto realms = *GetMirror3dcRealmStates(groupState);
+    env.Configure(runtime, erasure, 0, 0, TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
+        erasure == TErasureType::ErasureMirror3dc
+            ? TVector<EMirror3dcFailRealmState>(realms.begin(), realms.end())
+            : TVector<EMirror3dcFailRealmState>(), groupState);
+    TTestState state(runtime, env.Info);
+
+    // every layout is a list of (disk in the subgroup, part) for a blob of its own
+    auto getId = [](size_t index) { return TLogoBlobID(100500, 1, index + 1, 0, 100, 0); };
+    std::map<TVDiskID, std::map<TLogoBlobID, TIngress>> disks;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+        for (const auto& [disk, part] : layouts[i].first) {
+            const TVDiskID vdiskId = env.Info->GetVDiskInSubgroup(disk, getId(i).Hash());
+            disks[vdiskId][getId(i)].Merge(*TIngress::CreateIngressWithLocal(&env.Info->GetTopology(), vdiskId,
+                TLogoBlobID(getId(i), part + 1)));
+        }
+    }
+
+    auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(std::nullopt, std::nullopt, std::nullopt, true, true);
+    request->IncludePartPlacement = includePartPlacement;
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, request.release()));
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        const auto [scan, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVAssimilate,
+            TEvBlobStorage::TEvAssimilateResult>(handle);
+        if (scan) {
+            const TVDiskID vdiskId = VDiskIDFromVDiskID(scan->Record.GetVDiskID());
+            auto reply = NActors::MakeEventUnique<TEvBlobStorage::TEvVAssimilateResult>(NKikimrProto::OK, TString(), vdiskId);
+            if (!scan->Record.HasSkipBlobsUpTo()) {
+                for (const auto& [id, ingress] : disks[vdiskId] | std::views::reverse) {
+                    auto *blob = reply->Record.AddBlobs();
+                    blob->SetRawX1(id.GetRaw()[0]);
+                    blob->SetRawX2(id.GetRaw()[1]);
+                    blob->SetRawX3(id.GetRaw()[2]);
+                    blob->SetIngress(ingress.Raw());
+                }
+            }
+            runtime.Send(IEventHandle::New(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+            continue;
+        }
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Blobs.size(), layouts.size());
+        for (const auto& blob : result->Blobs) {
+            UNIT_ASSERT(blob.HasData);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Complete, layouts[blob.Id.Step() - 1].second, blob.Id);
+        }
+        break;
+    }
+}
+
+Y_UNIT_TEST(PlacementScanReportsCompleteBlobs) {
+    using TGroupState = NKikimrBlobStorage::TGroupState;
+    CheckCompleteBlobs(TErasureType::Erasure4Plus2Block, TGroupState::NORMAL, true, {
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}, true},
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {6, 5}}, true}, // the last part is on a handoff disk
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}}, false},
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {6, 4}, {6, 5}}, false}, // two parts share a disk
+        {{{0, 0}}, false},
+    });
+    const std::vector<std::pair<ui32, ui32>> threeRealms{{0, 0}, {1, 1}, {2, 2}};
+    const std::vector<std::pair<ui32, ui32>> twoRealms{{0, 0}, {3, 0}, {1, 1}, {4, 1}};
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::NORMAL, true, {
+        {threeRealms, true},
+        {twoRealms, true},
+        {{{0, 0}, {3, 0}, {1, 1}}, false},
+        {{{0, 0}, {3, 0}, {6, 0}}, false},
+    });
+    // an index query counts copies by other rules here, so it has to be made
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::DC_FAILURE_INV1, true, {{twoRealms, false}});
+    CheckCompleteBlobs(TErasureType::ErasureMirror3dc, TGroupState::DC_RECOVERY_INV1, true, {{threeRealms, false}});
+}
+
+Y_UNIT_TEST(OrdinaryScanReportsNoCompleteBlobs) {
+    CheckCompleteBlobs(TErasureType::Erasure4Plus2Block, NKikimrBlobStorage::TGroupState::NORMAL, false, {
+        {{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}}, false},
+    });
 }
 
 Y_UNIT_TEST(TestOldVDiskGenerationRaceIsHandledForAllCommonResultTypes) {

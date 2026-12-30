@@ -807,7 +807,7 @@ public:
     IChannelPtr CreateChannel(const std::string& address) override
     {
         auto channelConfig = New<TChannelConfig>();
-        channelConfig->Load(ConvertToNode(FactoryConfig_), /*postprocess*/ false, /*setDefaults*/ false);
+        channelConfig->Load(ConvertToYsonString(FactoryConfig_), /*postprocess*/ false, /*setDefaults*/ false);
         channelConfig->Address = address;
         channelConfig->Postprocess();
         return CreateGrpcChannel(channelConfig);

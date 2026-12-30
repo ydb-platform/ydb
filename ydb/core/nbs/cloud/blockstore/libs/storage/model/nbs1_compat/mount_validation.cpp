@@ -22,14 +22,12 @@ NProto::TError ValidateCommonMountParameters(const TRequest& request)
         return MakeError(E_NOT_IMPLEMENTED, "Unsupported NBS2 mount mode");
     }
 
-    // TODO: Implement mount/writer generation and fencing, as well as disk fill
-    // sequence/generation checks, before accepting nonzero generation values.
-    if (request.GetMountSeqNumber() || request.GetFillSeqNumber() ||
-        request.GetFillGeneration())
-    {
+    // TODO: Implement disk fill sequence/generation checks before accepting
+    // nonzero values.
+    if (request.GetFillSeqNumber() || request.GetFillGeneration()) {
         return MakeError(
             E_NOT_IMPLEMENTED,
-            "NBS2 mount generations are not implemented");
+            "NBS2 fill generations are not implemented");
     }
 
     if (request.GetMountFlags() || request.GetThrottlingDisabled()) {

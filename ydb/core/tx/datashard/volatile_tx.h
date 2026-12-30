@@ -20,9 +20,22 @@ namespace NKikimr::NIceDb {
 
 } // namespace NKikimr::NIceDb
 
+namespace NKikimrDataEvents {
+    class TEvWriteResult;
+}
+
 namespace NKikimr::NDataShard {
 
     class TDataShard;
+
+    enum class EVolatileReadSetDecision {
+        Commit,
+        Abort,
+        Retry,
+    };
+
+    EVolatileReadSetDecision ClassifyVolatileReadSet(const NKikimrTx::TEvReadSet& record,
+        std::optional<ui64> expectedStep);
 
     enum class EVolatileTxState : ui32 {
         // Volatile transaction is waiting for decisions from other participants
@@ -51,14 +64,24 @@ namespace NKikimr::NDataShard {
     {
         ui64 CommitOrder;
         ui64 TxId;
+        // KQP reuses this id across attempts of one logical commit. Zero for non-retryable transactions.
+        ui64 CommitId = 0;
         EVolatileTxState State = EVolatileTxState::Waiting;
         ui32 AddCommitted : 1 = false;
         ui32 CommitOrdered : 1 = false;
         ui32 IsArbiter : 1 = false;
         ui32 IsArbiterOnHold : 1 = false;
         ui32 DisableExpectations : 1 = false;
+        ui32 AbortNotFatal : 1 = false;
         TRowVersion Version;
+        // LocalDB transaction ids that own the deltas: lock ids for previously
+        // flushed writes and the volatile transaction's own TxId for direct writes.
         absl::flat_hash_set<ui64> CommitTxIds;
+        // Retained locks, including those without deltas, restored from CommitIdToLockIds.
+        TVector<ui64> LockIds;
+        // Only used for retryable commits (CommitId != 0). Keep the fatal abort
+        // result written to CommitResults in Execute until OnAbort sends it.
+        std::unique_ptr<NKikimrDataEvents::TEvWriteResult> FatalWriteResult;
         absl::flat_hash_set<ui64> Dependencies;
         absl::flat_hash_set<ui64> Dependents;
         absl::flat_hash_set<ui64> Participants;
@@ -203,6 +226,7 @@ namespace NKikimr::NDataShard {
 
         TVolatileTxInfo* FindByTxId(ui64 txId) const;
         TVolatileTxInfo* FindByCommitTxId(ui64 txId) const;
+        bool OwnsLockDeltas(ui64 lockId) const;
 
         size_t GetTxInFlight() const { return VolatileTxs.size(); }
 
@@ -233,7 +257,9 @@ namespace NKikimr::NDataShard {
             bool commitOrdered,
             bool isArbiter,
             bool disableExpectations,
-            TTransactionContext& txc);
+            TTransactionContext& txc,
+            ui64 commitId = 0,
+            TVector<ui64> lockIds = {});
 
         bool AttachVolatileTxCallback(
             ui64 txId, IVolatileTxCallback::TPtr callback);
@@ -247,7 +273,7 @@ namespace NKikimr::NDataShard {
         void AttachWaitingSnapshotEvent(
             const TRowVersion& snapshot, std::unique_ptr<IEventHandle>&& event);
 
-        void AbortWaitingTransaction(TVolatileTxInfo* info);
+        void AbortWaitingTransaction(TVolatileTxInfo* info, bool notFatal);
 
         /**
          * Process incoming readset for a known volatile transaction.

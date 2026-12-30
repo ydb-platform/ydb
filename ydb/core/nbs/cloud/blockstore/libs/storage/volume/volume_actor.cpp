@@ -99,6 +99,7 @@ bool TVolumeActor::RemoveClientPipe(const TActorId& pipe)
     const bool removed = ClientPipes.erase(pipe) != 0;
     if (removed && ClientPipes.empty()) {
         RegisteredClientId.clear();
+        RegisteredMountSeqNumber = 0;
     }
 
     return removed;
@@ -176,17 +177,28 @@ void TVolumeActor::HandleAddClient(
         error = NBlockStore::ValidateMountParameters(record);
     }
 
-    if (!HasError(error) && !RegisteredClientId.empty() &&
-        RegisteredClientId != clientId)
-    {
-        error = MakeError(
-            E_BS_MOUNT_CONFLICT,
-            "NBS2 volume has another registered client");
+    const ui64 mountSeqNumber = record.GetMountSeqNumber();
+    const bool sameClient = RegisteredClientId == clientId;
+    if (!HasError(error) && !RegisteredClientId.empty()) {
+        if (!sameClient && mountSeqNumber <= RegisteredMountSeqNumber) {
+            error = MakeError(
+                E_BS_MOUNT_CONFLICT,
+                "NBS2 volume has another registered client");
+        } else if (sameClient && mountSeqNumber < RegisteredMountSeqNumber) {
+            error = MakeError(
+                E_BS_MOUNT_CONFLICT,
+                "Stale NBS2 mount sequence number");
+        }
     }
 
     auto response = std::make_unique<TNbs1Volume::TEvAddClientResponse>(error);
     if (!HasError(error)) {
+        if (!sameClient) {
+            // Pipes of a preempted client do not hold the new registration.
+            ClientPipes.clear();
+        }
         RegisteredClientId = clientId;
+        RegisteredMountSeqNumber = mountSeqNumber;
 
         // The pipe server remains in Recipient after forwarding to the tablet.
         ClientPipes.insert(ev->Recipient);

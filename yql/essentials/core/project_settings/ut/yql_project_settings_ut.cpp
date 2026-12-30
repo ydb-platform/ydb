@@ -465,6 +465,50 @@ Y_UNIT_TEST(OperationAttributesOverrideProjectAttributes) {
     UNIT_ASSERT_VALUES_EQUAL(actualAttrs["nested"]["operation"].AsInt64(), 2);
 }
 
+Y_UNIT_TEST(CorrectingOperationAttributesClearsDiagnostic) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, {}, "test");
+    for (bool sql : {false, true}) {
+        auto program = factory.Create("test", sql ? "SELECT 1" : "(return world)", "attributes");
+        program->SetOperationAttrsYson("{");
+        const bool parsed = sql ? program->ParseSql() : program->ParseYql();
+        UNIT_ASSERT(!parsed);
+        UNIT_ASSERT_VALUES_EQUAL(program->Issues().Size(), 1U);
+        UNIT_ASSERT_STRING_CONTAINS(program->CompletedIssues().ToString(), "Invalid operation attributes");
+
+        program->SetOperationAttrsYson("{}");
+        UNIT_ASSERT_C(program->Issues().Empty(), program->Issues().ToString());
+        UNIT_ASSERT(program->CompletedIssues().Empty());
+    }
+}
+
+Y_UNIT_TEST(ValidateOperationAttributesBeforeProviderInitialization) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    NYT::TNode actualAttrs;
+    TVector<TDataProviderInitializer> providers = {[&](const auto&, const auto&, const auto&, const auto&, const auto&, const auto&,
+                                                       const auto&, const auto& options, const auto&...) {
+        UNIT_ASSERT(options.AttrsYson);
+        actualAttrs = NYT::NodeFromYsonString(*options.AttrsYson);
+        return TDataProviderInfo{};
+    }};
+    TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
+    TProjectSettings settings;
+    settings.Attributes = NYT::TNode()("project_only", 1);
+    factory.SetProjectSettings(settings);
+    auto program = factory.Create("test", "SELECT 1", "retry");
+    UNIT_ASSERT(program->ParseSql());
+    program->SetOperationAttrsYson("{");
+    UNIT_ASSERT(!program->Compile("test"));
+    UNIT_ASSERT(actualAttrs.IsUndefined());
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Invalid operation attributes");
+
+    program->SetOperationAttrsYson("{operation_only=2;}");
+    UNIT_ASSERT(program->Compile("test"));
+    UNIT_ASSERT(program->Issues().Empty());
+    UNIT_ASSERT_VALUES_EQUAL(actualAttrs["project_only"].AsInt64(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(actualAttrs["operation_only"].AsInt64(), 2);
+}
+
 Y_UNIT_TEST(EmptyProjectLeavesOperationAttributesUnset) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
     bool initialized = false;

@@ -2293,9 +2293,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (serviceMask.EnableViewerService) {
         sil->AddServiceInitializer(new TViewerInitializer(runConfig, ModuleFactories));
     }
-    if (serviceMask.EnableLoadService) {
-        sil->AddServiceInitializer(new TLoadInitializer(runConfig));
-    }
     if (serviceMask.EnableFailureInjectionService) {
         sil->AddServiceInitializer(new TFailureInjectionInitializer(runConfig));
     }

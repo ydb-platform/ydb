@@ -333,8 +333,9 @@ struct TEvPrivate {
     struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
         const ui64 ReplicationId;
         const bool Request;
+        const bool HeldRecheck; // requests a round only while targets are held
 
-        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false);
+        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false, bool heldRecheck = false);
         TString ToString() const override;
     };
 

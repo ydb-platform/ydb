@@ -67,6 +67,7 @@ public:
     {
         CaFactory_->AccountDefaultPoolInScheduler.store(config.GetComputeSchedulerSettings().GetAccountDefaultPool());
         CaFactory_->EnableTaskAwareMemoryAvailability.store(config.GetEnableTaskAwareMemoryAvailability());
+        CaFactory_->BlockHashShuffleConsumerFastPath.store(config.GetBlockHashShuffleConsumerFastPath());
         EnableSmallComputeMemoryAllocations = config.GetEnableSmallComputeMemoryAllocations();
         EnableChannelMemoryTracking = config.GetEnableChannelMemoryTracking();
         if (config.HasIteratorReadsRetrySettings()) {
@@ -304,6 +305,7 @@ private:
         }
 
         CaFactory_->EnableTaskAwareMemoryAvailability.store(event.GetConfig().GetTableServiceConfig().GetEnableTaskAwareMemoryAvailability());
+        CaFactory_->BlockHashShuffleConsumerFastPath.store(event.GetConfig().GetTableServiceConfig().GetBlockHashShuffleConsumerFastPath());
         EnableSmallComputeMemoryAllocations = event.GetConfig().GetTableServiceConfig().GetEnableSmallComputeMemoryAllocations();
         EnableChannelMemoryTracking = event.GetConfig().GetTableServiceConfig().GetEnableChannelMemoryTracking();
 

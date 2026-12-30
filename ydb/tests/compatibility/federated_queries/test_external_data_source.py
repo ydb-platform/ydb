@@ -3,11 +3,7 @@ import boto3
 import pytest
 import yatest
 import os
-import requests
-import yaml
 
-from ydb.draft import DynamicConfigClient
-from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.oss.ydb_sdk_import import ydb
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
@@ -20,8 +16,8 @@ from ydb.export import ExportToS3Settings
 
 class ExternalDataTableTestBase:
     def setup_cluster(self):
-        if min(self.versions) < (25, 1):
-            pytest.skip("Only available since 25-1")
+        if min(self.versions) < (25, 4):
+            pytest.skip("External data sources with schema secrets require 25-4 or later")
 
         output_path = yatest.common.test_output_path()
         self.output_f = open(os.path.join(output_path, "out.log"), "w")
@@ -35,42 +31,10 @@ class ExternalDataTableTestBase:
             .with_bucket(s3_bucket)
         )
 
-        for _ in super().setup_cluster(
+        yield from super().setup_cluster(
             disabled_feature_flags=["enable_drain_on_shutdown"],
             extra_feature_flags=["enable_external_data_sources"],
-        ):
-            # Dynamic config tolerates unknown flags on older binaries, unlike
-            # the startup YAML. Keep legacy secrets enabled across version changes.
-            config = {
-                "metadata": {"kind": "MainConfig", "cluster": "", "version": 0},
-                "config": {
-                    "yaml_config_enabled": True,
-                    "feature_flags": dict(
-                        self.config.yaml_config["feature_flags"],
-                        disable_old_secret_creation=False,
-                        disable_old_secrets=False,
-                    ),
-                },
-            }
-            DynamicConfigClient(self.driver).set_config(
-                yaml.safe_dump(config), dry_run=False, allow_unknown_fields=True
-            )
-            assert wait_for(self.legacy_secrets_enabled, timeout_seconds=30), "Legacy secrets flags were not applied"
-            yield
-
-    def legacy_secrets_enabled(self):
-        for node in self.cluster.nodes.values():
-            response = requests.get(
-                f"http://{node.host}:{node.mon_port}/viewer/json/feature_flags",
-                params={"direct": "true", "features": "DisableOldSecretCreation,DisableOldSecrets"},
-                timeout=5,
-            )
-            response.raise_for_status()
-            for database in response.json()["Databases"]:
-                for flag in database.get("FeatureFlags", []):
-                    if flag.get("Current", flag.get("Default")) is not False:
-                        return False
-        return True
+        )
 
     @staticmethod
     def setup_s3():
@@ -95,8 +59,8 @@ class ExternalDataTableTestBase:
 
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE OBJECT s3_access_key (TYPE SECRET) WITH value="{s3_access_key}";
-                CREATE OBJECT s3_secret_key (TYPE SECRET) WITH value="{s3_secret_key}";
+                CREATE SECRET `s3_access_key` WITH (value="{s3_access_key}");
+                CREATE SECRET `s3_secret_key` WITH (value="{s3_secret_key}");
             """
             session_pool.execute_with_retries(query)
 
@@ -105,8 +69,8 @@ class ExternalDataTableTestBase:
                     SOURCE_TYPE = "ObjectStorage",
                     LOCATION = "{s3_endpoint}/{s3_bucket}",
                     AUTH_METHOD="AWS",
-                    AWS_ACCESS_KEY_ID_SECRET_NAME="s3_access_key",
-                    AWS_SECRET_ACCESS_KEY_SECRET_NAME="s3_secret_key",
+                    AWS_ACCESS_KEY_ID_SECRET_PATH="s3_access_key",
+                    AWS_SECRET_ACCESS_KEY_SECRET_PATH="s3_secret_key",
                     AWS_REGION="us-east-1"
                 );
             """
@@ -144,6 +108,7 @@ class TestExternalDataTableRestartToAnotherVersion(ExternalDataTableTestBase, Re
 
     def test_external_data_source(self):
         self.create_external_data_source()
+        self.do_test_external_data()
         self.change_cluster_version()
         self.do_test_external_data()
 

@@ -26,16 +26,13 @@ TRuntimeNode CombineHashedByKeys(TSetup<false>& setup, TRuntimeNode fuzzedWideSt
 template <typename... TExpected, typename... TInputs>
 void RunHashedGroupByTest(const std::tuple<TVector<TExpected>...>& expected,
                           const std::tuple<TInputs...>& input, const TVector<ui32>& keys) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return CombineHashedByKeys(setup, fuzzedWideStream, keys);
-            },
-            /*unordered=*/true,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        {.Unordered = true},
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return CombineHashedByKeys(setup, fuzzedWideStream, keys);
+        },
+        input);
 }
 
 TType* MakeAggResultItemType(TProgramBuilder& pb, TArrayRef<TType* const> items, const TAggInfo& agg) {
@@ -63,16 +60,12 @@ TRuntimeNode CombineAll(TSetup<false>& setup, TRuntimeNode fuzzedWideStream,
 template <typename... TExpected, typename... TInputs>
 void RunCombineAllTest(const std::tuple<TVector<TExpected>...>& expected, const std::tuple<TInputs...>& input,
                        const TVector<TAggInfo>& aggs, std::optional<ui32> filterColumn = {}) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return CombineAll(setup, fuzzedWideStream, aggs, filterColumn);
-            },
-            /*unordered=*/false,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return CombineAll(setup, fuzzedWideStream, aggs, filterColumn);
+        },
+        input);
 }
 
 TType* MakeHashedAggReturnType(TProgramBuilder& pb, TRuntimeNode wideStream, const TVector<ui32>& keys,
@@ -99,16 +92,13 @@ TRuntimeNode CombineHashedWithAggs(TSetup<false>& setup, TRuntimeNode fuzzedWide
 template <typename... TExpected, typename... TInputs>
 void RunCombineHashedWithAggsTest(const std::tuple<TVector<TExpected>...>& expected, const std::tuple<TInputs...>& input,
                                   const TVector<ui32>& keys, const TVector<TAggInfo>& aggs) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return CombineHashedWithAggs(setup, fuzzedWideStream, keys, aggs);
-            },
-            /*unordered=*/true,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        {.Unordered = true},
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return CombineHashedWithAggs(setup, fuzzedWideStream, keys, aggs);
+        },
+        input);
 }
 
 TRuntimeNode MergeFinalizeHashedByKeys(TSetup<false>& setup, TRuntimeNode fuzzedWideStream, const TVector<ui32>& keys,
@@ -120,16 +110,13 @@ TRuntimeNode MergeFinalizeHashedByKeys(TSetup<false>& setup, TRuntimeNode fuzzed
 template <typename... TExpected, typename... TInputs>
 void RunMergeFinalizeHashedTest(const std::tuple<TVector<TExpected>...>& expected, const std::tuple<TInputs...>& input,
                                 const TVector<ui32>& keys, const TVector<TAggInfo>& aggs) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return MergeFinalizeHashedByKeys(setup, fuzzedWideStream, keys, aggs);
-            },
-            /*unordered=*/true,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        {.Unordered = true},
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return MergeFinalizeHashedByKeys(setup, fuzzedWideStream, keys, aggs);
+        },
+        input);
 }
 
 TType* MakeManyAggFinalItemType(TProgramBuilder& pb, TArrayRef<TType* const> items, const TAggInfo& agg) {
@@ -167,16 +154,13 @@ template <typename... TExpected, typename... TInputs>
 void RunMergeManyFinalizeHashedTest(const std::tuple<TVector<TExpected>...>& expected, const std::tuple<TInputs...>& input,
                                     const TVector<ui32>& keys, const TVector<TAggInfo>& aggs, ui32 streamIndexColumn,
                                     const TVector<TVector<ui32>>& streams) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                return MergeManyFinalizeHashedByKeys(setup, fuzzedWideStream, keys, aggs, streamIndexColumn, streams);
-            },
-            /*unordered=*/true,
-            input);
-    });
+    TBlockHelper().TestBlockStreamOperation(
+        {.Unordered = true},
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            return MergeManyFinalizeHashedByKeys(setup, fuzzedWideStream, keys, aggs, streamIndexColumn, streams);
+        },
+        input);
 }
 
 } // namespace

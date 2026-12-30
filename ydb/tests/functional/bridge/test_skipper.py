@@ -150,6 +150,7 @@ class LoadedWrites:
         self.counts = [0] * workers
         self.last_success = [None] * workers
         self.last_errors = [None] * workers
+        self.failures = Counter()
         self.futures = []
         self.executor = None
         self.driver = None
@@ -215,8 +216,7 @@ class LoadedWrites:
                     query, {"$id": key, "$value": value}, commit_tx=True, settings=self.settings())
                 self.acknowledge(worker, key, value, sent)
             except (ydb.Error, grpc.RpcError) as error:
-                with self.lock:
-                    self.last_errors[worker] = str(error)[:500]
+                self.fail(worker, error)
                 if isinstance(error, (ydb.BadSession, ydb.SessionExpired, ydb.SessionBusy)):
                     session = query = None
             self.stop.wait(max(0, 0.05 - (time.monotonic() - started)))
@@ -228,6 +228,11 @@ class LoadedWrites:
             self.successful.append((sent, finished, worker))
             self.counts[worker] += 1
             self.last_success[worker] = finished
+
+    def fail(self, worker, error):
+        with self.lock:
+            self.last_errors[worker] = str(error)[:500]
+            self.failures[type(error).__name__] += 1
 
     def ready(self, require_fresh=False):
         for future in self.futures:
@@ -315,8 +320,7 @@ class LoadedTopic(LoadedWrites):
                     ack.result()
                     self.acknowledge(worker, (worker, serial), value, sent)
                 except ydb.Error as error:
-                    with self.lock:
-                        self.last_errors[worker] = str(error)[:500]
+                    self.fail(worker, error)
                     if writer is not None:
                         broken, writer = writer, None
                         broken.close(flush=False, timeout=10)
@@ -781,10 +785,10 @@ class TestSkipperSecondaryLoss(RealSkipperCluster):
 class TestSkipperSecondaryLossTablets(RealSkipperCluster):
     """What the loss of a secondary pile costs the tablets which run on the surviving piles."""
 
-    erasure = Erasure.NONE
     pile_names = ("r1", "r2", "r3")
-    nodes_count = 9
+    nodes_count = 24
     use_in_memory_pdisks = True
+    failover_wait_ms = 0
 
     # The requests answered by the bridge proxy only when every pile in data quorum has answered.
     FULL_QUORUM_REQUESTS = ("Put", "Patch", "Block", "GetBlock", "CollectGarbage", "Status")
@@ -794,6 +798,8 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
         # Topics need a pool of exactly the kind the default channel profile has, and it follows default_disk_type.
         kind = self.configurator.yaml_config["default_disk_type"].lower()
         self.configurator.dynamic_storage_pools = [dict(pool, kind=kind) for pool in self.configurator.dynamic_storage_pools]
+        self.configurator.yaml_config.setdefault("immediate_controls_config", {})["dsproxy_controls"] = {
+            "bridge_failover_wait_ms": self.failover_wait_ms}
 
     @staticmethod
     def whiteboard(nodes, handler, field):
@@ -819,40 +825,76 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
                 found[tablet_id] = leader
         return found
 
+    @staticmethod
+    def wait_counters(nodes):
+        """Counters of the errors held by the bridge proxies, for every node."""
+        def read(node):
+            status, result = http("http://%s:%d/counters/counters=dsproxynode/json" % (node.host, node.mon_port), timeout=10)
+            assert status == 200, (node.node_id, status)
+            return {item["labels"]["sensor"]: item["value"] for item in result["sensors"]
+                    if item["labels"].get("subsystem") == "bridge_failover_wait"}
+
+        with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+            return list(executor.map(read, nodes))
+
+    def wait_totals(self, nodes):
+        """How many errors have been held on all the nodes since they started, and what has become of them."""
+        counters = self.wait_counters(nodes)
+        return {name: sum(node.get(name, 0) for node in counters)
+                for name in ("ErrorsHeld", "RequestsRestarted", "ErrorsExpired", "ErrorsOverBudget")}
+
+    def watch_held(self, nodes, stop):
+        """The most requests and bytes seen held by a node at once."""
+        peak = dict(RequestsHeld=0, BytesHeld=0)
+        while not stop.wait(0.5):
+            for counters in self.wait_counters(nodes):
+                for name in peak:
+                    peak[name] = max(peak[name], counters.get(name, 0))
+        return peak
+
     def read_log(self, node, since, generation, lost_groups):
-        """Errors of the lost pile, deaths of the tablets and the time when the node has applied the cluster state, if it has."""
-        errors, deaths, applied = [], [], None
+        """
+        Errors of the lost pile, held errors by whether they are of the lost pile, deaths of the tablets and the time when
+        the node has applied the cluster state, if it has.
+        """
+        errors, held, deaths, applied = [], Counter(), [], None
         with open(node.ydbd_log_file_path, errors="replace") as log:
             for line in log:
-                if not any(mark in line for mark in ("marker=BPB02", "marker=TSYS31", "Local bridge cluster state applied")):
+                if not any(mark in line for mark in ("marker=BPB02", "marker=BPB14", "marker=TSYS31",
+                                                     "Local bridge cluster state applied")):
                     continue
                 at = datetime.fromisoformat(line.split(" ", 1)[0])
                 if at < since:
                     continue
-                if "marker=BPB02" in line:
+                if "marker=BPB02" in line or "marker=BPB14" in line:
                     request = re.search(r"TEv(\w+)Result ", line).group(1)
                     group_id = int(re.search(r"\bgroupId=(\d+)", line).group(1))
-                    if (re.search(r"\bstatus=ERROR\b", line) and request in self.FULL_QUORUM_REQUESTS
+                    is_held = "marker=BPB14" in line
+                    if is_held:
+                        held["lost_pile" if group_id in lost_groups else "other_piles"] += 1
+                    if ((is_held or re.search(r"\bstatus=ERROR\b", line)) and request in self.FULL_QUORUM_REQUESTS
                             and group_id in lost_groups):
-                        errors.append((at, group_id, request))
+                        errors.append((at, group_id, request, is_held))
                 elif "marker=TSYS31" in line:
                     deaths.append((at, int(re.search(r"\btablet=(\d+)", line).group(1)),
                                    re.search(r"\bEReason=(\S+)", line).group(1)))
                 elif int(re.search(r"\bgeneration=(\d+)", line).group(1)) == generation and applied is None:
                     applied = at
-        return (errors, deaths, applied) if applied else None
+        return (errors, held, deaths, applied) if applied else None
 
     def report(self, fault, since, generation, lost_groups, survivors, before, after):
-        reasons, requests, first_errors, intervals = {}, Counter(), [], []
+        reasons, requests, held, first_errors, intervals = {}, Counter(), Counter(), [], []
         for node in survivors:
-            errors, deaths, applied = eventually(lambda: self.read_log(node, since, generation, lost_groups),
-                                                 "cluster state %d on node %d" % (generation, node.node_id), timeout=60)
+            errors, node_held, deaths, applied = eventually(lambda: self.read_log(node, since, generation, lost_groups),
+                                                            "cluster state %d on node %d" % (generation, node.node_id),
+                                                            timeout=60)
             for at, tablet_id, reason in deaths:
                 reasons.setdefault(tablet_id, []).append((at, reason))
-            requests.update(request for _, _, request in errors)
+            held.update(node_held)
+            requests.update(request for _, _, request, is_held in errors if not is_held)
             # The wait has to last this long in the proxy of every group whose request has failed.
             first = {}
-            for at, group_id, _ in errors:
+            for at, group_id, _, _ in errors:
                 first[group_id] = min(at, first.get(group_id, at))
             first_errors.extend((at - since).total_seconds() for at in first.values())
             intervals.extend((applied - at).total_seconds() for at in first.values() if at <= applied)
@@ -868,6 +910,7 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
             restarted=dict(Counter(leader["type"] for leader in restarted)),
             first_reasons=dict(Counter(leader["first_reason"] for leader in restarted)),
             pile_errors=dict(requests),
+            held_errors=dict(held),
             proxies_with_errors=len(first_errors),
             first_error_seconds=min(first_errors, default=None),
             error_to_exclusion_seconds=dict(
@@ -880,6 +923,9 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
         lost = self.pile_nodes["r3"]
         survivors = self.pile_nodes["r1"] + self.pile_nodes["r2"]
         expected = {"r1": "PRIMARY", "r2": "SYNCHRONIZED", "r3": "DISCONNECTED"}
+        watcher, stop_watching = ThreadPoolExecutor(max_workers=1), Event()
+        self.cleanup.callback(watcher.shutdown)
+        self.cleanup.callback(stop_watching.set)
         with LoadedShards(self, "r1", workers=6) as table, LoadedTopic(self, "r1", workers=6) as topic:
             loads = dict(table=table, topic=topic)
             self.start_skipper()
@@ -892,6 +938,9 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
             before = eventually(lambda: self.leaders(survivors), "leaders of the surviving piles", timeout=30)
             eventually(lambda: all(load.ready(require_fresh=True) for load in loads.values()),
                        "fresh writes before secondary loss", timeout=15)
+            totals = self.wait_totals(survivors)
+            failures = {name: Counter(load.failures) for name, load in loads.items()}
+            watching = watcher.submit(self.watch_held, survivors, stop_watching)
             since, started = datetime.now(timezone.utc), time.monotonic()
             with ThreadPoolExecutor(max_workers=len(lost)) as executor:
                 list(executor.map(lambda node: node.freeze() if fault == "freeze" else daemon.Daemon.kill(node), lost))
@@ -909,9 +958,19 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
 
             after = eventually(survived, "all leaders of the surviving piles active again")
             pauses = {name: load.longest_pauses(started) for name, load in loads.items()}
+            fresh = {name: load.first_ack_after(committed)[1] - started for name, load in loads.items()}
+            stop_watching.set()
+            held = {name: value - totals[name] for name, value in self.wait_totals(survivors).items()}
 
         report = self.report(fault, since, int(state["view"]["generation"]), lost_groups, survivors, before, after)
-        report.update(committed_seconds=committed - started, longest_pauses_seconds=pauses)
+        report.update(
+            failover_wait_ms=self.failover_wait_ms,
+            committed_seconds=committed - started,
+            first_fresh_ack_seconds=fresh,
+            longest_pauses_seconds=pauses,
+            failed_requests={name: dict(load.failures - failures[name]) for name, load in loads.items()},
+            wait_counters=held,
+            peak_on_node=watching.result())
         (self.output / "surviving_tablets.json").write_text(json.dumps(report, indent=2))
         self.logger.info("Surviving tablets: %s", {name: value for name, value in report.items() if name != "details"})
         for pile in ("r1", "r2"):
@@ -919,6 +978,13 @@ class TestSkipperSecondaryLossTablets(RealSkipperCluster):
                 load.verify(pile)
             self.check_data(pile)
         self.write_after_fault("r1")
+        assert bool(held["ErrorsHeld"]) == bool(self.failover_wait_ms), report
+
+
+class TestSkipperSecondaryLossTabletsWithWait(TestSkipperSecondaryLossTablets):
+    """The same when requests wait for the lost pile to leave data quorum."""
+
+    failover_wait_ms = 20_000
 
 
 class TestSkipperLiveStorageFailure(RealSkipperCluster):

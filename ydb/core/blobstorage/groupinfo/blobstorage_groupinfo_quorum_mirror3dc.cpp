@@ -254,7 +254,7 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetForgottenParts(const TSubgroupPartLa
     const std::array<ui32, 3> copies = CountParts(parts);
     const ui32 localRealm = idxInSubgroup % 3;
     const bool localPartPresent = parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup);
-    if (!IsIncluded(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
+    if (!IsReadable(Realms[localRealm]) || localPartPresent || copies[localRealm] >= 2 || CheckEnsuredLayout(copies)) {
         return 0; // no layout needs more than two copies in a realm
     }
     for (ui32 realm = 0; realm < 3; ++realm) {

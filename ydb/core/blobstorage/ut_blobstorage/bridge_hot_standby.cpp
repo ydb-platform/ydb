@@ -820,6 +820,54 @@ Y_UNIT_TEST_SUITE(BridgeHotStandby) {
         CheckPileData(env, checker, 1, 9);
     }
 
+    // The client write failed by the third pile waits for it to leave data quorum. The loss of the background copy and the
+    // seal of the part being promoted wait for the client write, and complete once the third pile is out.
+    Y_UNIT_TEST(PromotionCompletesWhenFailingPileIsExcluded) {
+        TEnvironmentSetup env(MakeLocalPileFirstSettings(false, 3));
+        const ui32 groupId = PrepareStandby(env);
+        const auto piles = GetPileGroups(env, groupId);
+        env.Sim(TDuration::Minutes(2)); // the reconciliation that started with the standby is over
+        for (const ui32 nodeId : env.Runtime->GetNodes()) {
+            TControlBoard::SetValue(TDuration::Minutes(5).MilliSeconds(),
+                env.Runtime->GetNode(nodeId)->AppData->Icb->DSProxyControls.BridgeFailoverWaitMs);
+        }
+        SetStandbyBudget(env, 0);
+        ui32 failures = 0;
+        ui32 marks = 0;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvPut && ev->Recipient == MakeBlobStorageProxyID(piles[2])) {
+                ++failures;
+                auto result = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(NKikimrProto::ERROR, "pile failure",
+                    TGroupId::FromValue(piles[2]));
+                env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+                return false;
+            }
+            marks += CountStandbyMarks(*ev, piles[1]);
+            return true;
+        };
+        TDataChecker checker(env);
+        const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+        checker.SendPut(groupId, edge);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(failures, 1);
+        SetStandbyBudget(env, 256 << 20);
+
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        env.Sim(TDuration::Minutes(1)); // longer than the seal waits for the nodes it can't reach
+        UNIT_ASSERT_EQUAL(GetPileState(env, 1), NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        UNIT_ASSERT_VALUES_EQUAL(marks, 0);
+
+        SwitchPileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
+        const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
+            env.Runtime->GetClock() + TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+        UNIT_ASSERT_LT(0, marks);
+        env.Runtime->FilterFunction = {};
+        CheckPileData(env, checker, 1, 9);
+    }
+
     // Once a flushed seal's client write finishes, it must progress without waiting for the background reply.
     Y_UNIT_TEST(FlushedSealProgressesAfterClientCompletion) {
         TEnvironmentSetup env(MakeSettings());

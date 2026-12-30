@@ -4,6 +4,7 @@
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
+#include <ydb/core/driver_lib/load_test/init/initializers.h>
 #include <ydb/core/driver_lib/long_tx_service/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/driver_lib/udf_store/init/initializers.h>
@@ -56,6 +57,7 @@ int main(int argc, char **argv) {
         }),
         NKikimr::CreateKqpServiceInitializer,
         NKikimr::CreateHttpProxyServiceInitializer,
+        NKikimr::CreateLoadTestServiceInitializer,
         NKikimr::CreateLongTxServiceInitializer,
         NKikimr::CreateColumnShardServiceInitializer,
         NKikimr::CreateUdfStoreServiceInitializer,

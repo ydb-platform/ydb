@@ -689,6 +689,8 @@ struct TEvBlobStorage {
         EvBridgeProxyReadLayouts,
         EvNodeConfigBeat,
         EvNodeConfigBeatAck,
+        EvInterpileAssimilate,
+        EvInterpileAssimilateResult,
 
         // Other
         EvRunActor = EvPut + 15 * 512,
@@ -768,6 +770,9 @@ struct TEvBlobStorage {
         // Capture time and pool on first receipt by the logical bridge. Restarts keep both on the original event.
         TMonotonic BridgeProxyStartTime;
         std::shared_ptr<const TBridgeProxyPoolCounters> BridgeProxyPoolCounters;
+        // When the bridge stops waiting for failing piles to leave data quorum. The first error held sets it, and restarts
+        // keep it on the original event, so the total wait is limited.
+        std::optional<TMonotonic> BridgeFailoverWaitDeadline;
 
         // Admission hint deciding whether the write this request performs -- the put itself, or the
         // restore a MustRestoreFirst read triggers -- is still accepted when the group is low on
@@ -2585,6 +2590,9 @@ struct TEvBlobStorage {
         bool Reverse;
         std::optional<ui32> ExpectedGeneration;
         bool IncludePartPlacement = false;
+        // The group is in another pile: let a node of that pile merge the copies of records from different VDisks. It has no
+        // effect along with IncludePartPlacement.
+        bool ReduceInterpileTraffic = false;
 
         TEvAssimilate(TCloneEventPolicy, const TEvAssimilate& origin)
             : TEvRequestCommon(CloneEventPolicy, origin)
@@ -2595,6 +2603,7 @@ struct TEvBlobStorage {
             , Reverse(origin.Reverse)
             , ExpectedGeneration(origin.ExpectedGeneration)
             , IncludePartPlacement(origin.IncludePartPlacement)
+            , ReduceInterpileTraffic(origin.ReduceInterpileTraffic)
         {}
 
         TEvAssimilate(std::optional<ui64> skipBlocksUpTo, std::optional<std::tuple<ui64, ui8>> skipBarriersUpTo,
@@ -2623,6 +2632,9 @@ struct TEvBlobStorage {
             if (SkipBlobsUpTo) {
                 str << " SkipBlobsUpTo# ";
                 SkipBlobsUpTo->Out(str);
+            }
+            if (ReduceInterpileTraffic) {
+                str << " ReduceInterpileTraffic# " << ReduceInterpileTraffic;
             }
             str << "}";
             return str.Str();
@@ -2710,6 +2722,9 @@ struct TEvBlobStorage {
 
             // Masks of subgroup positions holding each part, populated for a placement scan.
             TStackVec<ui16, TBlobStorageGroupType::MaxTotalParts> PartDisks{};
+            // The placement scan has found all the parts in their places, so there is nothing to restore. It isn't set when
+            // this is not known, which is always the case for groups without VDisks and for mirror-3-dc not in normal state.
+            bool Complete = false;
 
             TString ToString() const {
                 TStringStream str;
@@ -2738,7 +2753,7 @@ struct TEvBlobStorage {
         std::deque<TBlock> Blocks;
         std::deque<TBarrier> Barriers;
         std::deque<TBlob> Blobs;
-        ui64 ReplyBytes = 0; // total size of the VDisk replies the proxy has got for this result
+        ui64 ReplyBytes = 0; // total size of the replies (from VDisks, or a merged one) the proxy has got for this result
 
         TEvAssimilateResult(NKikimrProto::EReplyStatus status, TString errorReason = {})
             : TEvResultCommon(status)

@@ -209,11 +209,26 @@ Y_UNIT_TEST_SUITE(Discover) {
         return vdiskId;
     }
 
-    // with the flag set, Discover relies on VDisks that have lost their data to add the copies they have forgotten again
-    TFeatureFlags MakeOsirisFlags(bool allow111Or22) {
-        TFeatureFlags flags;
-        flags.SetEnableMirror3DCNormalOsirisLayout111Or22(allow111Or22);
-        return flags;
+    // the data center of the first disk of the blob's subgroup gets the first role of the state, and so on
+    void SetGroupState(TEnvironmentSetup& env, TIntrusivePtr<TBlobStorageGroupInfo>& info, const TLogoBlobID& id,
+            EMirror3dcGroupState state) {
+        const auto roles = GetMirror3dcRealmStates(state);
+        UNIT_ASSERT(roles);
+        const ui32 groupId = info->GroupID.GetRawId();
+        const ui32 firstRealm = info->GetVDiskInSubgroup(0, id.Hash()).FailRealm;
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        request.SetIgnoreDegradedGroupsChecks(true);
+        auto *group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        group->SetGroupId(groupId);
+        group->SetGroupState(state);
+        for (ui32 realm = 0; realm < roles->size(); ++realm) {
+            group->AddFailRealmStates((*roles)[(realm + roles->size() - firstRealm) % roles->size()]);
+        }
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        env.Sim(TDuration::Seconds(30));
+        info = env.GetGroupInfo(groupId);
     }
 
     // The newest blob is written in full, but some nodes may go down before the other VDisks learn about the parts written
@@ -226,7 +241,6 @@ Y_UNIT_TEST_SUITE(Discover) {
             .NodeCount = type.BlobSubgroupSize(),
             .VDiskReplPausedAtStart = true,
             .Erasure = type,
-            .FeatureFlags = MakeOsirisFlags(true),
         }};
         env.CreateBoxAndPool(1, 1);
         env.CommenceReplication();
@@ -286,7 +300,6 @@ Y_UNIT_TEST_SUITE(Discover) {
             .NodeCount = type.BlobSubgroupSize(),
             .VDiskReplPausedAtStart = true,
             .Erasure = type,
-            .FeatureFlags = MakeOsirisFlags(true),
         }};
         env.CreateBoxAndPool(1, 1);
         env.CommenceReplication();
@@ -363,13 +376,12 @@ Y_UNIT_TEST_SUITE(Discover) {
     // The newest blob is confirmed with copies on disks 0, 2 and handoff 4 of the subgroup. Disk 2 goes down, and the drive of
     // disk 4 is replaced before anybody learns about these copies. After disk 4 has recovered, the drive of disk 0 is replaced
     // too, and then disk 4 goes down. At most two disks are out at any time, and the data is still there on disk 2.
-    void NewestBlobWithTwoReplacedDisksTest(bool osirisFlag) {
+    Y_UNIT_TEST(NewestBlobWithTwoReplacedDisks_mirror3dc) {
         const TBlobStorageGroupType type = TBlobStorageGroupType::ErasureMirror3dc;
         TEnvironmentSetup env{{
             .NodeCount = type.BlobSubgroupSize(),
             .VDiskReplPausedAtStart = true,
             .Erasure = type,
-            .FeatureFlags = MakeOsirisFlags(osirisFlag),
         }};
         env.CreateBoxAndPool(1, 1);
         env.CommenceReplication();
@@ -419,18 +431,10 @@ Y_UNIT_TEST_SUITE(Discover) {
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
     }
 
-    Y_UNIT_TEST(NewestBlobWithTwoReplacedDisks_mirror3dc) {
-        NewestBlobWithTwoReplacedDisksTest(false);
-    }
-
-    Y_UNIT_TEST(NewestBlobWithTwoReplacedDisksAndOsirisFlag_mirror3dc) {
-        NewestBlobWithTwoReplacedDisksTest(true);
-    }
-
     // The newest blob is confirmed, but the drive of one of its VDisks is replaced before the others learn about the copy
     // written there. The rest of the copies are still readable, so Discover has to find the blob.
-    void NewestBlobWithForgottenCopyTest(EMirror3dcGroupState state, std::optional<ui32> stoppedIdx,
-            const std::vector<ui32>& copies, ui32 replacedIdx) {
+    void NewestBlobWithForgottenCopyTest(EMirror3dcGroupState stateOnWrite, EMirror3dcGroupState stateOnLoss,
+            std::optional<ui32> stoppedIdx, const std::vector<ui32>& copies, ui32 replacedIdx) {
         const TBlobStorageGroupType type = TBlobStorageGroupType::ErasureMirror3dc;
         TEnvironmentSetup env{{.NodeCount = type.BlobSubgroupSize(), .Erasure = type}};
         env.CreateBoxAndPool(1, 1);
@@ -443,23 +447,8 @@ Y_UNIT_TEST_SUITE(Discover) {
         const TString data(1000, 'x');
         const TLogoBlobID older(tabletId, 1, 1, 0, data.size(), 0);
         const TLogoBlobID newest = PickNewestBlobId(env, *info, tabletId, data.size());
-        if (state != NKikimrBlobStorage::TGroupState::NORMAL) { // the third data center of the subgroup is not in use
-            const auto roles = GetMirror3dcRealmStates(state);
-            UNIT_ASSERT(roles);
-            const ui32 firstRealm = info->GetVDiskInSubgroup(0, newest.Hash()).FailRealm;
-            NKikimrBlobStorage::TConfigRequest request;
-            request.SetIgnoreGroupFailModelChecks(true);
-            request.SetIgnoreDegradedGroupsChecks(true);
-            auto *group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
-            group->SetGroupId(groupId);
-            group->SetGroupState(state);
-            for (ui32 realm = 0; realm < roles->size(); ++realm) {
-                group->AddFailRealmStates((*roles)[(realm + roles->size() - firstRealm) % roles->size()]);
-            }
-            const auto response = env.Invoke(request);
-            UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-            env.Sim(TDuration::Seconds(30));
-            info = env.GetGroupInfo(groupId);
+        if (stateOnWrite != NKikimrBlobStorage::TGroupState::NORMAL) {
+            SetGroupState(env, info, newest, stateOnWrite);
         }
         PutBlobs(env, edge, groupId, {older}, data);
         env.Sim(TDuration::Seconds(30));
@@ -469,20 +458,29 @@ Y_UNIT_TEST_SUITE(Discover) {
             env.Sim(TDuration::Seconds(30));
         }
         const ui32 replacedNode = GetSubgroupNodeId(*info, newest, replacedIdx);
+        bool replaced = false;
         env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            return ev->GetTypeRewrite() != TEvBlobStorage::EvVSyncResult || ev->Sender.NodeId() != replacedNode;
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvVSyncResult: return replaced || ev->Sender.NodeId() != replacedNode;
+                case TEvBlobStorage::EvRunMirror3dcRepair: return false; // the group doesn't go on to the next state
+                default: return true;
+            }
         };
         PutBlobs(env, edge, groupId, {newest}, data);
         for (const ui32 idx : copies) {
             const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, newest.Hash());
             env.CheckBlob(info->GetActorId(vdiskId), vdiskId, TLogoBlobID(newest, idx % 3 + 1), data);
         }
+        if (stateOnLoss != stateOnWrite) {
+            SetGroupState(env, info, newest, stateOnLoss);
+        }
         ReplaceDrive(env, *info, newest, replacedIdx);
-        env.Runtime->FilterFunction = {};
+        replaced = true;
         if (stoppedIdx) {
             env.StartNode(GetSubgroupNodeId(*info, newest, *stoppedIdx));
         }
         env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(env.GetGroupInfo(groupId)->GetMirror3dcState().State == stateOnLoss);
 
         const auto res = RunDiscover(env, edge, groupId, tabletId, false);
         UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
@@ -491,11 +489,18 @@ Y_UNIT_TEST_SUITE(Discover) {
     }
 
     Y_UNIT_TEST(NewestBlobWithForgottenHandoffCopy_mirror3dc) {
-        NewestBlobWithForgottenCopyTest(NKikimrBlobStorage::TGroupState::NORMAL, 1, {0, 2, 4}, 4);
+        using TState = NKikimrBlobStorage::TGroupState;
+        NewestBlobWithForgottenCopyTest(TState::NORMAL, TState::NORMAL, 1, {0, 2, 4}, 4);
     }
 
     Y_UNIT_TEST(NewestBlobWithForgottenCopyAndExcludedDataCenter_mirror3dc) {
-        NewestBlobWithForgottenCopyTest(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2, {}, {0, 1, 3, 4}, 0);
+        using TState = NKikimrBlobStorage::TGroupState;
+        NewestBlobWithForgottenCopyTest(TState::DC_FAILURE_INV2, TState::DC_FAILURE_INV2, {}, {0, 1, 3, 4}, 0);
+    }
+
+    Y_UNIT_TEST(NewestBlobWithForgottenCopyInLeavingDataCenter_mirror3dc) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        NewestBlobWithForgottenCopyTest(TState::NORMAL, TState::DC_FAILURE, {}, {0, 1, 2}, 2);
     }
 
     // The writer of the newest blob fails when only the minimum of parts needed to restore it is written, so the blob isn't
@@ -503,7 +508,7 @@ Y_UNIT_TEST_SUITE(Discover) {
     // group is within its failure model, so Discover has to return the older blob, otherwise the tablet couldn't boot until
     // the nodes are back.
     void NewestBlobNotFullyWrittenTest(TBlobStorageGroupType type, bool replaceDrive, const std::vector<ui32>& failedIdxs) {
-        TEnvironmentSetup env{{.NodeCount = type.BlobSubgroupSize(), .Erasure = type, .FeatureFlags = MakeOsirisFlags(true)}};
+        TEnvironmentSetup env{{.NodeCount = type.BlobSubgroupSize(), .Erasure = type}};
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
         const ui32 groupId = env.GetGroups().front();

@@ -251,7 +251,9 @@ Keep operator and rule code independent of HTML and the wire format.
 
 - For an existing property, read it from the snapshot in
   [kqp_rbo_trace.cpp](../traces/kqp_rbo_trace.cpp). For a new operator,
-  project its existing bindings in
+  add its full label and optional graph abbreviation in
+  [kqp_rbo_trace_format.cpp](../traces/kqp_rbo_trace_format.cpp).
+  Project its existing bindings in
   [kqp_rbo_trace_columns.cpp](../traces/kqp_rbo_trace_columns.cpp).
   Avoid lazy getters that allocate IDs, run analysis or rebind expressions.
 - For a choice that disappears in the next rewrite, record its small value

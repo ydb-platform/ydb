@@ -9,9 +9,12 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
-namespace NKikimr {
-namespace NKqp {
+namespace NKikimr::NKqp {
 
+class IOperator;
+class TExplainContext;
+class TOpJoin;
+class TTraceColumns;
 struct TTraceBuildState;
 
 std::string ToStdString(const TString& value);
@@ -30,5 +33,12 @@ TString FormatInfoUnits(const TRange& units, TTraceBuildState& state) {
 
 std::string JoinStrings(const std::vector<std::string>& items, const char* delimiter = ", ");
 
-} // namespace NKqp
-} // namespace NKikimr
+// Full labels also participate in diffs. The graph overview is display only.
+namespace NTraceLabel {
+TString Plan(const IOperator& op, TTraceBuildState& state, TExplainContext& explain, TTraceColumns& schema);
+TString Overview(const IOperator& op);
+TString JoinAlgorithm(const TOpJoin& join);
+TString ColumnAssignments(const TOrderedIUs<TString>& columns, TTraceBuildState& state);
+} // namespace NTraceLabel
+
+} // namespace NKikimr::NKqp

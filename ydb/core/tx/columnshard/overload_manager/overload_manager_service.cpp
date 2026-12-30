@@ -143,11 +143,11 @@ void TOverloadManagerServiceOperator::SyncNodeOverloadPublication() {
     SendToOverloadManager(new TEvSyncNodeOverloadPublication());
 }
 
-EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCount, ui64 writesSize) {
+EResourcesStatus TOverloadManagerServiceOperator::AcquireResources(ui64 writesCount, ui64 writesSize, bool rejectIfOverloaded) {
     const auto countLimit = GetShardWritesInFlyLimit();
     const auto bytesLimit = GetShardWritesSizeInFlyLimit();
     return UpdateWriteResources([&](TWriteResources& resources) {
-        if (resources.Status != EResourcesStatus::Ok) {
+        if (rejectIfOverloaded && resources.Status != EResourcesStatus::Ok) {
             return resources.Status;
         }
 
@@ -155,6 +155,9 @@ EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCo
         Y_ABORT_UNLESS(writesSize <= Max<ui64>() - resources.Bytes);
         resources.Count += writesCount;
         resources.Bytes += writesSize;
+        if (resources.Status != EResourcesStatus::Ok) {
+            return EResourcesStatus::Ok;
+        }
         if (resources.Count >= countLimit) {
             resources.Status = EResourcesStatus::WritesInFlyLimitReached;
         } else if (resources.Bytes >= bytesLimit) {
@@ -162,6 +165,14 @@ EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCo
         }
         return EResourcesStatus::Ok;
     });
+}
+
+EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCount, ui64 writesSize) {
+    return AcquireResources(writesCount, writesSize, /*rejectIfOverloaded=*/true);
+}
+
+void TOverloadManagerServiceOperator::AddResources(ui64 writesCount, ui64 writesSize) {
+    AcquireResources(writesCount, writesSize, /*rejectIfOverloaded=*/false);
 }
 
 void TOverloadManagerServiceOperator::ReleaseResources(ui64 writesCount, ui64 writesSize) {

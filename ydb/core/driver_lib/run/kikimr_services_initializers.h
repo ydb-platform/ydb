@@ -314,13 +314,6 @@ private:
     std::shared_ptr<TModuleFactories> Factories;
 };
 
-class TLoadInitializer : public IKikimrServicesInitializer {
-public:
-    TLoadInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
-};
-
 class TFailureInjectionInitializer : public IKikimrServicesInitializer {
 public:
     TFailureInjectionInitializer(const TKikimrRunConfig& runConfig);

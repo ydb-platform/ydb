@@ -1618,14 +1618,6 @@ TNodePtr BuildAlterObjectOperation(TPosition pos, const TDeferredAtom& objectId,
                                    bool missingOk, TObjectFeatureNodePtr features, std::set<TString>&& featuresToReset, const TObjectOperatorContext& context);
 TNodePtr BuildDropObjectOperation(TPosition pos, const TDeferredAtom& objectId, const TString& typeId,
                                   bool missingOk, TObjectFeatureNodePtr features, const TObjectOperatorContext& context);
-TNodePtr BuildCreateAsyncReplication(TPosition pos, const TString& id,
-                                     std::vector<std::pair<TString, TString>>&& targets,
-                                     std::map<TString, TNodePtr>&& settings,
-                                     const TObjectOperatorContext& context);
-TNodePtr BuildAlterAsyncReplication(TPosition pos, const TString& id,
-                                    std::map<TString, TNodePtr>&& settings,
-                                    const TObjectOperatorContext& context);
-TNodePtr BuildDropAsyncReplication(TPosition pos, const TString& id, const TString& mode, const TObjectOperatorContext& context);
 TNodePtr BuildWriteResult(TPosition pos, const TString& label, TNodePtr settings);
 TNodePtr BuildMaterialize(TPosition pos, TSourcePtr source, const TString& serviceId, TNodePtr cluster, TTableHints hints, TString alias, TScopedStatePtr scoped);
 TNodePtr BuildCommitClusters(TPosition pos);

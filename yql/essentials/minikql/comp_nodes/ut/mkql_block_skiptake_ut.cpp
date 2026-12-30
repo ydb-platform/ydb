@@ -22,10 +22,7 @@ template <typename TStreamOp, typename... TExpected, typename... TInputs>
 void RunSkipTakeTest(TStreamOp&& streamOp,
                      const std::tuple<TVector<TExpected>...>& expected,
                      const std::tuple<TInputs...>& input) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(expected, streamOp, /*unordered=*/false, input);
-    });
+    TBlockHelper().TestBlockStreamOperation(expected, streamOp, input);
 }
 
 } // namespace

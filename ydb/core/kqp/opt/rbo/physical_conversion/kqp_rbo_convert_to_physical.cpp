@@ -19,6 +19,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt_peephole.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
@@ -32,6 +33,31 @@ using namespace NKikimr::NKqp;
 namespace NKikimr::NKqp {
 
 namespace {
+
+bool ShouldUseBlockAggregation(const TOpAggregate& aggregate, TRBOContext& ctx) {
+    if (!ctx.KqpCtx.Config->GetDqHashOperatorsUseBlocks()) {
+        return false;
+    }
+
+    const auto inputType = [&](TInfoUnitId iu) {
+        const auto* type = aggregate.GetInput()->GetIUType(iu, ctx.ExprCtx);
+        Y_ENSURE(type, "Missing aggregate input type");
+        return type;
+    };
+
+    // The row combiner requires data or optional data keys. Keep other keys on
+    // the block path so unsupported types trigger optimizer fallback at compile time.
+    for (const auto key : aggregate.GetKeyColumns().Items()) {
+        if (!NYql::IsDataOrOptionalOfData(inputType(key))) {
+            return true;
+        }
+    }
+
+    // WideToBlocks sees the entire candidate, including the MIN_BY/MAX_BY payload.
+    return AllOf(aggregate.GetAggregationTraits().MappedIUs(), [&](TInfoUnitId iu) {
+        return NYql::IsSupportedAsBlockType(aggregate.Pos, *inputType(iu), ctx.ExprCtx, ctx.TypeCtx);
+    });
+}
 
 NPhysicalConvertionUtils::TStageBody BuildLimit(TOpLimit& limit, const NPhysicalConvertionUtils::TStageBody& input,
                                                const TPhysicalNames& names, TExprContext& ctx) {
@@ -356,9 +382,9 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
 
                 // The full physical-stage peephole performs this pruning later.
                 const bool pruneUnusedOutputs = !rboCtx.KqpCtx.Config->GetEnableNewRBOPhysicalStagePeephole();
+                const bool useBlocks = ShouldUseBlockAggregation(aggregate, rboCtx);
                 currentStageBody = NPhysicalConvertionUtils::TransformStageOutput(currentStageBody, [&](const NPhysicalConvertionUtils::TStageBody& body) {
-                    return TPhysicalAggregationBuilder(aggregate, ctx, op->Pos, names, pruneUnusedOutputs,
-                        rboCtx.KqpCtx.Config->GetDqHashOperatorsUseBlocks(),
+                    return TPhysicalAggregationBuilder(aggregate, ctx, op->Pos, names, pruneUnusedOutputs, useBlocks,
                         rboCtx.KqpCtx.Config->GetDqHashAggregationDescriptorVersion()).BuildPhysicalOp(body, memLimit);
                 }, GetReplicateOutputIndex(aggregate), ctx);
 

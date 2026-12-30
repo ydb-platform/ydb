@@ -487,6 +487,10 @@ void TDataShard::SwitchToWork(const TActorContext &ctx) {
     if (State != TShardState::Offline) {
         VolatileTxManager.Start(ctx);
         MultiTxIdManager.Start();
+        // A split destination must finish borrowing data from every source before GC.
+        if (State != TShardState::SplitDstReceivingSnapshot) {
+            StartCommitSubscriptions();
+        }
     }
 
     SignalTabletActive(ctx);
@@ -582,7 +586,8 @@ void TDataShard::PrepareAndSaveOutReadSets(ui64 step,
                                                   const TMap<std::pair<ui64, ui64>, TString>& txOutReadSets,
                                                   TVector<THolder<TEvTxProcessing::TEvReadSet>> &preparedRS,
                                                   TTransactionContext &txc,
-                                                  const TActorContext& ctx)
+                                                  const TActorContext& ctx,
+                                                  ui32 flags)
 {
     NIceDb::TNiceDb db(txc.DB);
     OutReadSets.Cleanup(db, ctx);
@@ -601,8 +606,8 @@ void TDataShard::PrepareAndSaveOutReadSets(ui64 step,
         TReadSetKey rsKey(txId, TabletID(), source, target);
         if (! OutReadSets.Has(rsKey)) {
             ui64 seqno = NextSeqno++;
-            OutReadSets.SaveReadSet(db, seqno, step, rsKey, kv.second);
-            preparedRS.push_back(PrepareReadSet(step, txId, source, target, kv.second, seqno));
+            OutReadSets.SaveReadSet(db, seqno, step, rsKey, kv.second, flags);
+            preparedRS.push_back(PrepareReadSet(step, txId, source, target, kv.second, seqno, flags));
             if (info) {
                 // ReadSet seqnos that must be replaced on abort
                 info->ArbiterReadSets.push_back(seqno);
@@ -850,7 +855,17 @@ public:
     void OnAbort(ui64 txId) override {
         // Preserve TxStats (including BreakerQuerySpanIds)
         auto txStats = std::move(*WriteResult->Record.MutableTxStats());
-        WriteResult = NEvents::TDataEvents::TEvWriteResult::BuildError(Self->TabletID(), txId, NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED, "Distributed transaction aborted due to commit failure");
+        const auto* info = Self->VolatileTxManager.FindByTxId(txId);
+        Y_ENSURE(info && info->State == EVolatileTxState::Aborting);
+        if (info->FatalWriteResult) {
+            WriteResult->Record = *info->FatalWriteResult;
+        } else {
+            const auto status = info->AbortNotFatal
+                ? NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL
+                : NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED;
+            WriteResult = NEvents::TDataEvents::TEvWriteResult::BuildError(Self->TabletID(), txId, status,
+                "Distributed transaction aborted due to commit failure");
+        }
         *WriteResult->Record.MutableTxStats() = std::move(txStats);
         OnCommit(txId);
     }
@@ -1824,6 +1839,48 @@ bool TDataShard::SysGetActorId(NIceDb::TNiceDb& db, ui64 key, TActorId& value) {
         value = TActorId(x1, x2);
     }
     return true;
+}
+
+bool TDataShard::LoadCommitResults(NIceDb::TNiceDb& db, ui64 commitId, TWriteOperation::TCommitHistory& results) {
+    // Every result has a tracked owner, so a fresh CommitId needs no LocalDB lookup.
+    if (!HasCommitState(commitId)) {
+        return true;
+    }
+    using TResults = Schema::CommitResults;
+    // A merge can bring results from several origins. Finish the scan before
+    // registering dependencies, since Next() may page fault.
+    auto rows = db.Table<TResults>().Prefix(commitId).Select<TResults::Result>();
+    if (!rows.IsReady()) {
+        return false;
+    }
+    while (!rows.EndOfSet()) {
+        results.push_back(std::make_unique<NKikimrDataEvents::TEvWriteResult>(rows.GetValue<TResults::Result>()));
+        if (!rows.Next()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void TDataShard::PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
+        const NKikimrDataEvents::TEvWriteResult& result) {
+    Y_ENSURE(commitId && result.GetOrigin());
+    Y_ENSURE(result.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL);
+    using TResults = Schema::CommitResults;
+    db.Table<TResults>().Key(commitId, result.GetOrigin()).Update(
+        NIceDb::TUpdate<TResults::OwnerNodeId>(ownerNodeId),
+        NIceDb::TUpdate<TResults::Result>(result));
+}
+
+void TDataShard::PersistCommitLockLink(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested) {
+    Y_ENSURE(commitId && lockId);
+    using TLocks = Schema::CommitIdToLockIds;
+    auto row = db.Table<TLocks>().Key(commitId, lockId);
+    row.Update(NIceDb::TUpdate<TLocks::OwnerNodeId>(ownerNodeId));
+    // An unset flag is false. Once requested, cleanup survives repeated writes and merges.
+    if (cleanupRequested) {
+        row.Update(NIceDb::TUpdate<TLocks::CleanupRequested>(true));
+    }
 }
 
 void TDataShard::PersistUserTable(NIceDb::TNiceDb& db, ui64 tableId, const TUserTable& tableInfo) {
@@ -3976,7 +4033,7 @@ void TDataShard::AbortExpectationsFromDeletedTablet(ui64 tabletId, THashMap<ui64
     for (auto& pr : expectations) {
         auto* info = VolatileTxManager.FindByTxId(pr.first);
         if (info && info->State == EVolatileTxState::Waiting && info->Participants.contains(tabletId)) {
-            VolatileTxManager.AbortWaitingTransaction(info);
+            VolatileTxManager.AbortWaitingTransaction(info, /* notFatal */ info->CommitId != 0);
         }
     }
 }
@@ -4352,9 +4409,12 @@ void TDataShard::FillSplitTrajectory(ui64 origin, NKikimrTx::TBalanceTrackList& 
 
 THolder<TEvTxProcessing::TEvReadSet>
 TDataShard::PrepareReadSet(ui64 step, ui64 txId, ui64 source, ui64 target,
-                                  const TString& body, ui64 seqno)
+                           const TString& body, ui64 seqno, ui32 flags)
 {
     auto ev = MakeHolder<TEvTxProcessing::TEvReadSet>(step, txId, source, target, TabletID(), body, seqno);
+    if (flags) {
+        ev->Record.SetFlags(flags);
+    }
     if (source != TabletID())
         FillSplitTrajectory(source, *ev->Record.MutableBalanceTrackList());
     return ev;
@@ -4399,9 +4459,9 @@ void TDataShard::SendReadSet(
 
 void TDataShard::SendReadSet(const TActorContext& ctx, ui64 step,
                                     ui64 txId, ui64 source, ui64 target,
-                                    const TString& body, ui64 seqno)
+                                    const TString& body, ui64 seqno, ui32 flags)
 {
-    auto ev = PrepareReadSet(step, txId, source, target, body, seqno);
+    auto ev = PrepareReadSet(step, txId, source, target, body, seqno, flags);
     SendReadSet(ctx, std::move(ev));
 }
 
@@ -4496,7 +4556,7 @@ void TDataShard::SendReadSets(const TActorContext& ctx,
 }
 
 void TDataShard::ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target,
-                                      const TString& body, ui64 seqNo)
+                                      const TString& body, ui64 seqNo, ui32 flags)
 {
     YDB_LOG_INFO_CTX(ctx, "Resend RS",
         {"tabletId", TabletID()},
@@ -4504,7 +4564,7 @@ void TDataShard::ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, u
         {"target", target},
         {"txId", txId});
 
-    SendReadSet(ctx, step, txId, source, target, body, seqNo);
+    SendReadSet(ctx, step, txId, source, target, body, seqNo, flags);
 }
 
 void TDataShard::UpdateLastSchemeOpSeqNo(const TSchemeOpSeqNo &newSeqNo,

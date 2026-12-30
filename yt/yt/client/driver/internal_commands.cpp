@@ -310,4 +310,45 @@ void TGetConnectionOrchidValue::DoExecute(ICommandContextPtr context)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+void TExecutePluginCommand::Register(TRegistrar registrar)
+{
+    registrar.Parameter("path", &TThis::Path_);
+    registrar.Parameter("transaction_id", &TThis::TransactionId_)
+        .Default();
+    registrar.Parameter("prerequisite_transaction_ids", &TThis::PrerequisiteTransactionIds_)
+        .Default();
+    registrar.Parameter("prerequisite_revisions", &TThis::PrerequisiteRevisions_)
+        .Default();
+}
+
+void TExecutePluginCommand::DoExecute(ICommandContextPtr context)
+{
+    if (Options.Timeout && *Options.Timeout <= TDuration::Zero()) {
+        THROW_ERROR_EXCEPTION("ExecutePlugin timeout must be positive");
+    }
+
+    if (TransactionId_) {
+        THROW_ERROR_EXCEPTION("ExecutePlugin does not support transactions");
+    }
+
+    if (!PrerequisiteTransactionIds_.empty() || !PrerequisiteRevisions_.empty()) {
+        THROW_ERROR_EXCEPTION("ExecutePlugin does not support prerequisites");
+    }
+
+    auto internalClient = context->GetInternalClientOrThrow();
+    auto response = WaitFor(internalClient->ExecutePlugin(Path_, context->Request().InputStream, Options))
+        .ValueOrThrow();
+
+    ProduceResponseParameters(context, /*producer*/ {});
+    WaitFor(context->Request().OutputStream->Write(response))
+        .ThrowOnError();
+}
+
+bool TExecutePluginCommand::HasResponseParameters() const
+{
+    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 } // namespace NYT::NDriver

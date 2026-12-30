@@ -1166,7 +1166,16 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         const auto description = DescribeReplication(env, info);
         const TString feed = description->Get()->Record.GetTargets(0).GetSrcStreamName();
         const TString feedPath = "/Root/table1/" + feed;
-        runtime.WaitFor("initial scan complete", [&] {
+        // Describe requests dispatch events themselves. Poll outside runtime.WaitFor,
+        // which evaluates its predicate under the runtime mutex during dispatch.
+        auto pollDescription = [&](TStringBuf what, const auto& ready, TDuration timeout) {
+            const auto deadline = runtime.GetCurrentTime() + timeout;
+            while (!ready()) {
+                UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, "Timed out waiting for " << what);
+                runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            }
+        };
+        pollDescription("initial scan complete", [&] {
             return env.GetDescription(feedPath).GetPathDescription().GetCdcStreamDescription().GetState() ==
                    NKikimrSchemeOp::ECdcStreamStateReady;
         }, TDuration::Minutes(1));
@@ -1225,7 +1234,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             runtime.Send(ev.Release());
         }
         auto waitForMatch = [&](const TString& hash, ui64 count) {
-            runtime.WaitFor("destination checksum at the published snapshot", [&] {
+            pollDescription("destination checksum at the published snapshot", [&] {
                 const auto desc = DescribeReplication(env, info);
                 UNIT_ASSERT_C(!desc->Get()->Record.GetState().HasError(), desc->Get()->Record.DebugString());
                 const auto& status = desc->Get()->Record.GetTargets(0).GetChecksumStatus();
@@ -2079,6 +2088,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             InvalidateTabletResolverCache(runtime, info.ControllerId);
             return ResolveTablet(runtime, info.ControllerId) != previous;
         }));
+        destination.WaitTabletActive(info.ControllerId);
         const auto restarted = DescribeReplication(destination, info);
         const auto& record = restarted->Get()->Record;
         UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());

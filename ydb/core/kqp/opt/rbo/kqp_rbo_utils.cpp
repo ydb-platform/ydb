@@ -247,15 +247,53 @@ std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join
     return {std::move(lhs), std::move(rhs)};
 }
 
+namespace {
+
+// Converting a key to NULL would allow it to match a genuine NULL.
+const TTypeAnnotationNode* GetNullSafeJoinKeyType(TPositionHandle pos, const TTypeAnnotationNode* left, const TTypeAnnotationNode* right,
+                                                 TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
+    if (IsSameAnnotation(*left, *right)) {
+        return left;
+    }
+
+    const auto* common = CommonType<false, true>(pos, left, right, ctx, typesCtx);
+    const auto complete = [&](const TTypeAnnotationNode* target) {
+        return CastResult<true>(left, target) == NUdf::ECastOptions::Complete &&
+               CastResult<true>(right, target) == NUdf::ECastOptions::Complete;
+    };
+    if (common && complete(common)) {
+        return common;
+    }
+
+    // Numeric promotion can select Int32 for Int32 and Uint32. Try a wider signed key.
+    const auto& lhs = RemoveOptionality(*left);
+    const auto& rhs = RemoveOptionality(*right);
+    if (lhs.GetKind() == ETypeAnnotationKind::Data && rhs.GetKind() == ETypeAnnotationKind::Data &&
+        IsDataTypeIntegral(lhs.Cast<TDataExprType>()->GetSlot()) && IsDataTypeIntegral(rhs.Cast<TDataExprType>()->GetSlot())) {
+        const TTypeAnnotationNode* wide = ctx.MakeType<TDataExprType>(EDataSlot::Int64);
+        if (left->IsOptionalOrNull() || right->IsOptionalOrNull()) {
+            wide = ctx.MakeType<TOptionalExprType>(wide);
+        }
+        if (complete(wide)) {
+            return wide;
+        }
+    }
+    return nullptr;
+}
+
+} // anonymous namespace
+
 TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
     const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
     const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);
     Y_ENSURE(left && right, "No types for join keys");
 
     const auto kind = GetValidJoinKind(join.JoinKind);
-    const bool keepOptional = key.EqualNulls || !(kind == "Inner" || kind.EndsWith("Semi"));
+    const bool keepOptional = !(kind == "Inner" || kind.EndsWith("Semi"));
     const TTypeAnnotationNode* common;
-    if (kind.StartsWith("Left")) {
+    if (key.EqualNulls) {
+        common = GetNullSafeJoinKeyType(join.Pos, left, right, ctx, typesCtx);
+    } else if (kind.StartsWith("Left")) {
         common = JoinDryKeyType(keepOptional, left, right, ctx);
     } else if (kind.StartsWith("Right")) {
         common = JoinDryKeyType(keepOptional, right, left, ctx);
@@ -263,6 +301,17 @@ TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprCon
         common = JoinCommonDryKeyType(join.Pos, keepOptional, left, right, ctx, typesCtx);
     }
     return {left, right, common};
+}
+
+bool IsSupportedRboAggregation(const TString& function) {
+    static const THashSet<TString> functions{
+        "sum", "min", "max", "min_by", "max_by", "count", "distinct", "avg", "variance_1_1", "some"};
+    return functions.contains(function);
+}
+
+std::pair<TString, TString> SplitAggregationFunction(const TString& function) {
+    Y_ENSURE(IsSupportedRboAggregation(function), "Cannot split aggregation " << function);
+    return {function, function == "count" ? "sum" : function};
 }
 
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate) {

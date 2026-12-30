@@ -1111,6 +1111,44 @@ private:
         return result;
     }
 
+    // MIN_BY/MAX_BY reduce a single candidate so that partial aggregation and
+    // the final merge use the same representation. Only a missing key makes
+    // a candidate absent. A winning payload may itself be NULL.
+    TRboExpression MinMaxByCandidate(const TAnnotatedAggregate& aggregate, const TRboExpression& payload,
+        const TColumnMappings& columns)
+    {
+        const auto key = Expression(*aggregate.Key, columns).GetExpressionBody();
+        const auto pos = key->Pos();
+        const auto* keyType = Annotations.Expressions.at(aggregate.Key).GetType();
+        const auto keyKind = keyType->GetKind();
+        const auto candidate = [&](TExprNode::TPtr keyValue) {
+            // Without the physical peephole MiniKQL can compare only data
+            // values. Encode a composite key once, after skipping absent keys.
+            if (keyKind != ETypeAnnotationKind::Null && !IsDataOrOptionalOfData(keyType)) {
+                keyValue = Ctx.NewCallable(pos, "Ascending", {keyValue});
+            }
+            return Ctx.NewCallable(pos, "AsStruct", {
+                Ctx.NewList(pos, {Ctx.NewAtom(pos, "key"), keyValue}),
+                Ctx.NewList(pos, {Ctx.NewAtom(pos, "payload"), payload.GetExpressionBody()})});
+        };
+        TExprNode::TPtr value;
+        if (keyKind == ETypeAnnotationKind::Optional) {
+            auto present = Ctx.NewArgument(pos, "key");
+            auto pack = Ctx.NewLambda(pos, Ctx.NewArguments(pos, {present}), candidate(present));
+            value = Ctx.NewCallable(pos, "Map", {key, pack});
+        } else {
+            value = candidate(key);
+            if (aggregate.OptionalState) {
+                // Scalar groups (also the grand total of a ROLLUP) may be empty.
+                value = Ctx.NewCallable(pos, "Just", {value});
+            }
+            if (keyKind == ETypeAnnotationKind::Null) {
+                value = Ctx.NewCallable(pos, "EmptyFrom", {value});
+            }
+        }
+        return TRboExpression(std::move(value), &Ctx, &Props);
+    }
+
     // Lower the query's annotated grouping over the input after WHERE.
     // Map aggregate arguments and grouping keys before Aggregate; grouping sets
     // add their column remapping and GROUPING indicators. Post-aggregate copies
@@ -1152,9 +1190,7 @@ private:
             auto argument = aggregate.Argument ? Expression(*aggregate.Argument, input.ColumnMappings)
                 : TRboExpression(Ctx.NewCallable(pos, "Void", {}), &Ctx, &Props);
             if (aggregate.Key) {
-                // The prototype extends RBO aggregation traits for MIN_BY and
-                // MAX_BY. Keep this branch's optimizer and use explicit fallback.
-                Unsupported(query.Range, "MIN_BY/MAX_BY require unsupported RBO aggregation traits");
+                argument = MinMaxByCandidate(aggregate, argument, input.ColumnMappings);
             }
             const auto input = map(std::move(argument), "aggregate_argument");
             const auto output = Props.InfoUnitRegistry.AddGenerated("aggregate");
@@ -1195,6 +1231,17 @@ private:
             }
             plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(constants));
         }
+        // Project after grouping-set remapping, before HAVING and window expressions.
+        // Member propagates an absent winner without nesting an optional payload.
+        TMapIUs payloads;
+        for (const auto& item : grouping->Aggregates) {
+            if (!item.Key) { continue; }
+            auto& output = outputs.at(item.Output);
+            auto winner = MakeColumnAccess(output, pos, &Ctx, &Props).GetExpressionBody();
+            output = Props.InfoUnitRegistry.AddGenerated("aggregate_payload");
+            payloads.Add(output, TRboExpression(Ctx.NewCallable(pos, "Member", {winner, Ctx.NewAtom(pos, "payload")}), &Ctx, &Props));
+        }
+        if (!payloads.Keys().Empty()) { plan.Op = MakeIntrusive<TOpMap>(plan.Op, pos, std::move(payloads)); }
         plan.ColumnMappings = std::move(outputs);
         const auto* windows = Annotations.Windows.FindPtr(&query);
         if (!grouping->Aggregates.empty() && (!windows || windows->empty())) {

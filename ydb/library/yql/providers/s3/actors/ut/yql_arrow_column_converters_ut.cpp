@@ -39,8 +39,9 @@ struct TTestFixture {
     }
 
     void Build(const std::shared_ptr<arrow::Schema>& outputSchema, const std::shared_ptr<arrow::Schema>& dataSchema,
-        const parquet::SchemaDescriptor* parquetSchema = nullptr) {
-        BuildColumnConverters(outputSchema, dataSchema, ColumnIndices, ColumnConverters, MissingColumns, RowTypes, Settings, parquetSchema);
+        const parquet::SchemaDescriptor* parquetSchema = nullptr, EParquetUuidByteOrder uuidByteOrder = EParquetUuidByteOrder::Rfc4122) {
+        BuildColumnConverters(
+            outputSchema, dataSchema, ColumnIndices, ColumnConverters, MissingColumns, RowTypes, Settings, parquetSchema, uuidByteOrder);
     }
 
     std::shared_ptr<arrow::RecordBatch> Convert(const std::shared_ptr<arrow::RecordBatch>& batch) {
@@ -150,23 +151,25 @@ Y_UNIT_TEST_SUITE(TArrowColumnConvertersTest) {
         parquet::SchemaDescriptor parquetSchema;
         parquetSchema.Init(parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, { plain, id }));
 
-        TTestFixture f;
-        f.AddOptionalColumn("plain", NUdf::TDataType<NUdf::TUuid>::Id);
-        f.AddOptionalColumn("id", NUdf::TDataType<NUdf::TUuid>::Id);
-        f.Build(schema, schema, &parquetSchema);
         arrow::FixedSizeBinaryBuilder builder(type);
         UNIT_ASSERT(builder.Append(rfcUuid.data()).ok());
         UNIT_ASSERT(builder.AppendNull().ok());
         std::shared_ptr<arrow::Array> input;
         UNIT_ASSERT(builder.Finish(&input).ok());
-        const auto batch = f.Convert(arrow::RecordBatch::Make(schema, 2, { input, input }));
-        UNIT_ASSERT(batch->ValidateFull().ok());
-        const auto& raw = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(0));
-        const auto& uuid = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(1));
-        UNIT_ASSERT_VALUES_EQUAL(raw.GetString(0), rfcUuid);
-        UNIT_ASSERT_VALUES_EQUAL(uuid.GetString(0), yqlUuid);
-        UNIT_ASSERT(raw.IsNull(1));
-        UNIT_ASSERT(uuid.IsNull(1));
+        for (auto order : { EParquetUuidByteOrder::Rfc4122, EParquetUuidByteOrder::LegacyYql }) {
+            TTestFixture f;
+            f.AddOptionalColumn("plain", NUdf::TDataType<NUdf::TUuid>::Id);
+            f.AddOptionalColumn("id", NUdf::TDataType<NUdf::TUuid>::Id);
+            f.Build(schema, schema, &parquetSchema, order);
+            const auto batch = f.Convert(arrow::RecordBatch::Make(schema, 2, { input, input }));
+            UNIT_ASSERT(batch->ValidateFull().ok());
+            const auto& raw = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(0));
+            const auto& uuid = static_cast<const arrow::FixedSizeBinaryArray&>(*batch->column(1));
+            UNIT_ASSERT_VALUES_EQUAL(raw.GetString(0), rfcUuid);
+            UNIT_ASSERT_VALUES_EQUAL(uuid.GetString(0), (order == EParquetUuidByteOrder::Rfc4122 ? yqlUuid : rfcUuid));
+            UNIT_ASSERT(raw.IsNull(1));
+            UNIT_ASSERT(uuid.IsNull(1));
+        }
     }
 
     Y_UNIT_TEST(UuidAfterUnselectedMapUsesParquetLeafIndex) {

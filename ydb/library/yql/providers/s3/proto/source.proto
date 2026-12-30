@@ -28,4 +28,5 @@ message TSource {
     NYql.NConnector.NApi.TPredicate Predicate = 15;
     bool AsyncDecompressing = 16;
     repeated string UserSchemaColumns = 17;
+    bool UseLegacyParquetUuidByteOrder = 18;
 }

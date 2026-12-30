@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0 }));
     }
 
-    Y_UNIT_TEST(UuidLogicalTypeUsesOnlyRfc4122) {
+    Y_UNIT_TEST(UuidLogicalTypeUsesReaderByteOrder) {
         const TString rfcUuid("\x00\x11\x22\x33\x44\x55\x46\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
         const TString yqlUuid("\x33\x22\x11\x00\x55\x44\x77\x46\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
         const TString other(16, '\x55');
@@ -263,11 +263,14 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
 
         // Group 1 encodes a different UUID, even though its bytes match the YQL literal.
         UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0, 3 }));
+        const auto legacy = NDq::EParquetUuidByteOrder::LegacyYql;
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate, legacy), (TVector<ui64>{ 1, 3 }));
         NYql::NConnector::NApi::TPredicate negated;
         *negated.mutable_negation()->mutable_operand() = predicate;
         UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, negated), (TVector<ui64>{ 1, 2, 3 }));
         predicate.mutable_comparison()->set_operation(NYql::NConnector::NApi::TPredicate::TComparison::NE);
         UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 1, 2, 3 }));
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate, legacy), (TVector<ui64>{ 0, 2, 3 }));
     }
 
     Y_UNIT_TEST(UuidMatchSecondGroup) {

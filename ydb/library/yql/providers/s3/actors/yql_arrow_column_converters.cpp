@@ -611,7 +611,7 @@ std::shared_ptr<arrow::Array> ParquetUuidAsYqlUuid(const std::shared_ptr<arrow::
 }
 
 TColumnConverter BuildCustomConverter(const std::shared_ptr<arrow::DataType>& originalType, const std::shared_ptr<arrow::DataType>& targetType,
-    TType* yqlType, const NDB::FormatSettings& formatSettings, const parquet::ColumnDescriptor* parquetColumn) {
+    TType* yqlType, const NDB::FormatSettings& formatSettings, bool convertParquetUuid) {
     // TODO: support more than 1 optional level
     bool isOptional = false;
     auto unpackedYqlType = UnpackOptional(yqlType, isOptional);
@@ -627,9 +627,7 @@ TColumnConverter BuildCustomConverter(const std::shared_ptr<arrow::DataType>& or
     switch (originalType->id()) {
         case arrow::Type::FIXED_SIZE_BINARY:
             // Arrow exposes both annotated UUIDs and plain FLBA(16) as fixed-size binary.
-            if (slotItem == NUdf::EDataSlot::Uuid && parquetColumn && parquetColumn->logical_type()->is_UUID() &&
-                parquetColumn->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY && parquetColumn->type_length() == 16 &&
-                originalType->Equals(targetType)) {
+            if (slotItem == NUdf::EDataSlot::Uuid && convertParquetUuid && originalType->Equals(targetType)) {
                 return ParquetUuidAsYqlUuid;
             }
             return {};
@@ -839,8 +837,7 @@ TColumnConverter DecimalToArrowConverter(bool isOptional, const std::shared_ptr<
 namespace NYql::NDq {
 
 TColumnConverter BuildColumnConverter(const std::string& columnName, const std::shared_ptr<arrow::DataType>& originalType,
-    const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings,
-    const parquet::ColumnDescriptor* parquetColumn) {
+    const std::shared_ptr<arrow::DataType>& targetType, TType* yqlType, const NDB::FormatSettings& formatSettings, bool convertParquetUuid) {
     if (yqlType->IsPg()) {
         auto pgType = AS_TYPE(TPgType, yqlType);
         auto conv = BuildPgColumnConverter(originalType, pgType);
@@ -852,7 +849,7 @@ TColumnConverter BuildColumnConverter(const std::string& columnName, const std::
         return conv;
     }
 
-    if (auto customConverter = BuildCustomConverter(originalType, targetType, yqlType, formatSettings, parquetColumn); customConverter) {
+    if (auto customConverter = BuildCustomConverter(originalType, targetType, yqlType, formatSettings, convertParquetUuid); customConverter) {
         return customConverter;
     }
 
@@ -926,7 +923,7 @@ TColumnConverter BuildOutputColumnConverter(const std::string& columnName, NKiki
 void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::shared_ptr<arrow::Schema> dataSchema,
     std::vector<int>& columnIndices, std::vector<TColumnConverter>& columnConverters, TMissingColumns& missingColumns,
     std::unordered_map<TStringBuf, NKikimr::NMiniKQL::TType*, THash<TStringBuf>> rowTypes, const NDB::FormatSettings& settings,
-    const parquet::SchemaDescriptor* parquetSchema) {
+    const parquet::SchemaDescriptor* parquetSchema, EParquetUuidByteOrder uuidByteOrder) {
     for (int i = 0; i < dataSchema->num_fields(); ++i) {
         switch (dataSchema->field(i)->type()->id()) {
             case arrow::Type::LIST:
@@ -973,8 +970,11 @@ void BuildColumnConverters(std::shared_ptr<arrow::Schema> outputSchema, std::sha
         }
         columnIndices.push_back(columnIndex);
         const auto* parquetColumn = parquetSchema ? parquetSchema->Column(columnIndex) : nullptr;
+        const bool convertParquetUuid =
+            uuidByteOrder == EParquetUuidByteOrder::Rfc4122 && parquetColumn && parquetColumn->logical_type()->is_UUID() &&
+            parquetColumn->physical_type() == parquet::Type::FIXED_LEN_BYTE_ARRAY && parquetColumn->type_length() == 16;
         columnConverters.emplace_back(
-            BuildColumnConverter(targetField->name(), originalType, targetType, rowSpecColumnIt->second, settings, parquetColumn));
+            BuildColumnConverter(targetField->name(), originalType, targetType, rowSpecColumnIt->second, settings, convertParquetUuid));
     }
 }
 

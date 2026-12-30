@@ -67,6 +67,7 @@ message TPDiskConfig {
 
 
     optional uint32 SectorSize = 6;
+    // With EnableVDiskPackedSstIndex, keep ChunkSize at most 928 MiB (see hullds_sst_packed.cpp).
     optional uint32 ChunkSize = 7;
 
 

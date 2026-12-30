@@ -250,4 +250,6 @@ message TFeatureFlags {
     // Prioritizes replication-token requests by the number of additional VDisk failures needed to violate the group
     // failure model. Existing FIFO token scheduling is preserved while the flag is disabled.
     optional bool EnableReplTokenPriority = 417 [default = false];
+    // Selects the packed in-memory LogoBlob SST index at VDisk startup; the on-disk format is unchanged.
+    optional bool EnableVDiskPackedSstIndex = 435 [default = false, (RequireRestart) = true];
 }

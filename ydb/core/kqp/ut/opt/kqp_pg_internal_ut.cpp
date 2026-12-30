@@ -16,7 +16,7 @@ TKikimrSettings PgEnabledSettings() {
 }
 
 void AssertRejected(const TDataQueryResult& result, TStringBuf message) {
-    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
     UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), message);
 }
 
@@ -57,19 +57,19 @@ Y_UNIT_TEST_SUITE(KqpPgInternalCalls) {
             SELECT FromPg(Pg::abs(-42p));
         )"), txControl).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(absResult.GetStatus(), EStatus::SUCCESS, absResult.GetIssues().ToString());
-        CompareYson(R"([[42]])", FormatResultSetYson(absResult.GetResultSet(0)));
+        CompareYson(R"([[[42]]])", FormatResultSetYson(absResult.GetResultSet(0)));
 
         auto sumResult = session.ExecuteDataQuery(Q1_(R"(
             SELECT FromPg(Pg::sum(x)) FROM (VALUES (1p), (2p), (3p)) AS t(x);
         )"), txControl).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(sumResult.GetStatus(), EStatus::SUCCESS, sumResult.GetIssues().ToString());
-        CompareYson(R"([[6]])", FormatResultSetYson(sumResult.GetResultSet(0)));
+        CompareYson(R"([[[6]]])", FormatResultSetYson(sumResult.GetResultSet(0)));
 
         auto arrayResult = session.ExecuteDataQuery(Q1_(R"(
-            SELECT FromPg(Pg::array_agg(x)) FROM (VALUES (1p), (2p)) AS t(x);
+            SELECT FromPg(PgCast(Pg::array_agg(x), PgText)) FROM (VALUES (1p), (2p)) AS t(x);
         )"), txControl).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(arrayResult.GetStatus(), EStatus::SUCCESS, arrayResult.GetIssues().ToString());
-        CompareYson(R"([["{1,2}"]])", FormatResultSetYson(arrayResult.GetResultSet(0)));
+        CompareYson(R"([[["{1,2}"]]])", FormatResultSetYson(arrayResult.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(RejectsPreparedInternalHelperCall) {
@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(KqpPgInternalCalls) {
         auto prepared = session.PrepareDataQuery(Q1_(R"(
             SELECT Pg::internal_in("0");
         )")).ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), EStatus::GENERIC_ERROR, prepared.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), EStatus::BAD_REQUEST, prepared.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(prepared.GetIssues().ToString(),
             "PostgreSQL function internal_in cannot be called directly");
     }

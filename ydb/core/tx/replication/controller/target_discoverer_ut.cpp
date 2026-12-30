@@ -749,15 +749,30 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         }
     }
 
-    Y_UNIT_TEST(RejectsConflictingTopicDestinations) {
+    void CreateTableWithFeed(TEnv<>& env) {
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        const auto created = env.Send<TEvYdbProxy::TEvAlterTableResponse>(env.GetYdbProxy(),
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/Table",
+                NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
+                    NYdb::NTable::TChangefeedDescription("Feed", NYdb::NTable::EChangefeedMode::Updates,
+                        NYdb::NTable::EChangefeedFormat::Json))));
+        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(RejectsConflictingTopicDestinations, Cdc) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
         TEnv env(flags);
-        env.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
+        if (Cdc) {
+            CreateTableWithFeed(env);
+        } else {
+            env.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
+        }
 
-        auto config = CreateConfig({{"/Root", "/Root/Replicated"}, {"/Root/Topic", "/Root/Renamed"}});
+        const auto* src = Cdc ? "/Root/Table" : "/Root/Topic";
+        auto config = CreateConfig({{"/Root", "/Root/Replicated"}, {src, "/Root/Renamed"}});
         config.MutableConsistencySettings()->MutableRow();
-        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config, TPathId{1, 2}));
 
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
         UNIT_ASSERT(!result->Get()->IsSuccess());
@@ -909,13 +924,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);
 
-        enabled.CreateTable("/Root", *MakeTableDescription(DummyTable()));
-        const auto created = enabled.Send<TEvYdbProxy::TEvAlterTableResponse>(enabled.GetYdbProxy(),
-            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/Table",
-                NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
-                    NYdb::NTable::TChangefeedDescription("Feed", NYdb::NTable::EChangefeedMode::Updates,
-                        NYdb::NTable::EChangefeedFormat::Json))));
-        UNIT_ASSERT_C(created->Get()->Result.IsSuccess(), created->Get()->Result.GetIssues().ToString());
+        CreateTableWithFeed(enabled);
         result = discover(enabled, false, false, "/Root/Table/Feed");
         UNIT_ASSERT(!result->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),

@@ -202,4 +202,38 @@ Y_UNIT_TEST_SUITE(CompositeArrayAccessor) {
         const auto oneValue = composite->CheckOneValueAccessor(value);
         UNIT_ASSERT(oneValue && !*oneValue);
     }
+<<<<<<< HEAD
+=======
+
+    Y_UNIT_TEST(CompositeHasNoNulls) {
+        auto composite = BuildCompositeFromScalars(
+            std::make_shared<arrow::UInt8Scalar>(0), std::make_shared<arrow::UInt8Scalar>(1));
+        UNIT_ASSERT(composite->HasNulls() == false);
+    }
+
+    static std::shared_ptr<IChunkedArray> BuildCompositeWithUnusedNullDictionaryEntry(const std::shared_ptr<arrow::Scalar>& second) {
+        TTrivialArray::TPlainBuilder<arrow::UInt8Type> dictionaryBuilder;
+        dictionaryBuilder.AddValue(0, 0);
+        dictionaryBuilder.AddNull(1);
+        auto dictionary = dictionaryBuilder.Finish(2)->GetChunkedArray()->chunk(0);
+        TTrivialArray::TPlainBuilder<arrow::UInt8Type> positionsBuilder;
+        positionsBuilder.AddValue(0, 0);
+        auto positions = positionsBuilder.Finish(1)->GetChunkedArray()->chunk(0);
+
+        TCompositeChunkedArray::TBuilder builder(arrow::uint8());
+        builder.AddChunk(std::make_shared<TDictionaryArray>(dictionary, positions));
+        builder.AddChunk(std::make_shared<TTrivialArray>(second));
+        return builder.Finish();
+    }
+
+    Y_UNIT_TEST(CompositeIgnoresUnusedNullDictionaryEntry) {
+        auto composite = BuildCompositeWithUnusedNullDictionaryEntry(std::make_shared<arrow::UInt8Scalar>(1));
+        UNIT_ASSERT(composite->HasNulls() == false);
+    }
+
+    Y_UNIT_TEST(CompositeFindsNullsAfterDictionaryChunk) {
+        auto composite = BuildCompositeWithUnusedNullDictionaryEntry(arrow::MakeNullScalar(arrow::uint8()));
+        UNIT_ASSERT(composite->HasNulls() == true);
+    }
+>>>>>>> 53633ec53b7 (ttl, dictionary, min/max have been fixed or improved (#64189))
 };

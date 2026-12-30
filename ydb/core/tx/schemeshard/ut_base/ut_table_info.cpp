@@ -1062,7 +1062,8 @@ Y_UNIT_TEST(MergeWalkStopsAtWidthCap) {
         /*mainTableForIndex=*/nullptr,
         TInstant::Zero(),
         reason,
-        mergeByLoad
+        mergeByLoad,
+        /*splitByLoadDefaultForTable=*/false
     );
 
     UNIT_ASSERT_C(canMerge, reason);
@@ -1096,7 +1097,8 @@ Y_UNIT_TEST(MergeWalkWidthCapConfigurable) {
         /*mainTableForIndex=*/nullptr,
         TInstant::Zero(),
         reason,
-        mergeByLoad
+        mergeByLoad,
+        /*splitByLoadDefaultForTable=*/false
     );
 
     UNIT_ASSERT_C(canMerge, reason);

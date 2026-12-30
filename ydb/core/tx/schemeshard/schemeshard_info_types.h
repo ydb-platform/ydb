@@ -97,6 +97,12 @@ struct TSplitSettings {
     // Deprecated: not used for split/merge decisions anymore (MaxPartitionsCount is the
     // single split ceiling); kept registered only so config deltas mentioning it still load.
     TControlWrapper SplitByLoadMaxShardsDefault;
+    // Split-by-load default for tables without an explicit SplitByLoadSettings:
+    // a table created by schemeshard at a plan step at or after this unix-time
+    // milliseconds value gets split-by-load by default. 0 disables the default.
+    // Plan steps are coordinator wall-clock milliseconds, so the persisted
+    // creation step is directly comparable to this value.
+    TControlWrapper SplitByLoadDefaultSinceMs;
     TControlWrapper MergeByLoadMinUptimeSec;
     TControlWrapper MergeByLoadMinLowLoadDurationSec;
     TControlWrapper ForceShardSplitDataSize;
@@ -114,6 +120,7 @@ struct TSplitSettings {
         , FastSplitCpuPercentageThreshold(50, 1, 146)
         , SplitByLoadEnabled(1, 0, 1)
         , SplitByLoadMaxShardsDefault(50, 0, 10000)
+        , SplitByLoadDefaultSinceMs(0, 0, 4102444800000ll)
         , MergeByLoadMinUptimeSec(10*60, 0, 4ll*1000*1000*1000)
         , MergeByLoadMinLowLoadDurationSec(1*60*60, 0, 4ll*1000*1000*1000)
         , ForceShardSplitDataSize(2ULL * 1024 * 1024 * 1024, 10 * 1024 * 1024, 16ULL * 1024 * 1024 * 1024)
@@ -133,6 +140,7 @@ struct TSplitSettings {
 
         TControlBoard::RegisterSharedControl(SplitByLoadEnabled,               icb->SchemeShardControls.SplitByLoadEnabled);
         TControlBoard::RegisterSharedControl(SplitByLoadMaxShardsDefault,      icb->SchemeShardControls.SplitByLoadMaxShardsDefault);
+        TControlBoard::RegisterSharedControl(SplitByLoadDefaultSinceMs,        icb->SchemeShardControls.SplitByLoadDefaultSinceMs);
         TControlBoard::RegisterSharedControl(MergeByLoadMinUptimeSec,          icb->SchemeShardControls.MergeByLoadMinUptimeSec);
         TControlBoard::RegisterSharedControl(MergeByLoadMinLowLoadDurationSec, icb->SchemeShardControls.MergeByLoadMinLowLoadDurationSec);
 
@@ -1546,13 +1554,13 @@ public:
                             TShardIdx shardIdx, TVector<TShardIdx>& shardsToMerge,
                             THashSet<TTabletId>& partOwners, ui64& totalSize, float& totalLoad,
                             float cpuUsageThreshold, const TTableInfo* mainTableForIndex, TInstant now,
-                            TString& reason, bool& mergeByLoad) const;
+                            TString& reason, bool& mergeByLoad, bool splitByLoadDefaultForTable) const;
 
     bool CheckCanMergePartitions(const TSplitSettings& splitSettings,
                                  const TForceShardSplitSettings& forceShardSplitSettings,
                                  TShardIdx shardIdx, const TTabletId& tabletId, TVector<TShardIdx>& shardsToMerge,
                                  const TTableInfo* mainTableForIndex, TInstant now,
-                                 TString& reason, bool& mergeByLoad) const;
+                                 TString& reason, bool& mergeByLoad, bool splitByLoadDefaultForTable) const;
 
     /**
      * Check if the given partition should be split by load.
@@ -1561,6 +1569,8 @@ public:
      * @param[in] shardIdx The shard index
      * @param[in] currentCpuUsage The current CPU usage to use for checking the split conditions
      * @param[in] mainTableForIndex The parent table (set only for index tables)
+     * @param[in] splitByLoadDefaultForTable Whether split-by-load is enabled by default for
+     *            this table (see TSchemeShard::IsSplitByLoadDefaultCandidate)
      * @param[out] reason Receives the human readable explanation for the decision
      *
      * @return True if the given partition should be split by load
@@ -1570,7 +1580,8 @@ public:
         const TShardIdx& shardIdx,
         ui64 currentCpuUsage,
         const TTableInfo* mainTableForIndex,
-        TString& reason
+        TString& reason,
+        bool splitByLoadDefaultForTable
     ) const;
 
     bool IsSplitBySizeEnabled(const TForceShardSplitSettings& params) const {
@@ -1627,7 +1638,14 @@ public:
         return settings;
     }
 
-    bool IsSplitByLoadEnabled(const TTableInfo* mainTableForIndex) const {
+    /**
+     * @param[in] mainTableForIndex The parent table (set only for index tables)
+     * @param[in] splitByLoadDefaultForTable Whether split-by-load is enabled by default
+     *            for this table, i.e. the table was created by schemeshard at a plan
+     *            step at or after SplitByLoadDefaultSinceMs (see TSchemeShard::
+     *            IsSplitByLoadDefaultCandidate). Unknown/old tables pass false.
+     */
+    bool IsSplitByLoadEnabled(const TTableInfo* mainTableForIndex, bool splitByLoadDefaultForTable) const {
         // We cannot split when external blobs are enabled
         if (IsExternalBlobsEnabled) {
             return false;
@@ -1640,18 +1658,20 @@ public:
         }
 
         if (mainTableForIndex) {
-            // Enable by default for indexes, when enabled for the main table
-            // TODO: consider always enabling by default
             const auto& mainPolicy = mainTableForIndex->PartitionConfig().GetPartitioningPolicy();
-            return mainPolicy.GetSplitByLoadSettings().GetEnabled();
+            if (mainPolicy.HasSplitByLoadSettings() && mainPolicy.GetSplitByLoadSettings().HasEnabled()) {
+                // An explicit main-table setting wins, including an explicit opt-out
+                return mainPolicy.GetSplitByLoadSettings().GetEnabled();
+            }
+            // No explicit setting anywhere: an index table created after the
+            // cutover is a new table and follows the default
         }
 
-        // Disable by default for normal tables
-        return false;
+        return splitByLoadDefaultForTable;
     }
 
-    bool IsMergeByLoadEnabled(const TTableInfo* mainTableForIndex) const {
-        return IsSplitByLoadEnabled(mainTableForIndex);
+    bool IsMergeByLoadEnabled(const TTableInfo* mainTableForIndex, bool splitByLoadDefaultForTable) const {
+        return IsSplitByLoadEnabled(mainTableForIndex, splitByLoadDefaultForTable);
     }
 
     ui64 GetShardSizeToSplit(const TForceShardSplitSettings& params) const {

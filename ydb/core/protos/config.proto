@@ -1860,6 +1860,11 @@ message TImmediateControlsConfig {
             MinValue: 1,
             MaxValue: 1000000,
             DefaultValue: 32768 }];
+        optional uint64 SplitByLoadDefaultSinceMs = 25 [(ControlOptions) = {
+            Description: "Unix time in milliseconds: tables created by schemeshard at a plan step at or after this moment get split-by-load enabled by default (no explicit table flag needed). 0 disables the default",
+            MinValue: 0,
+            MaxValue: 4102444800000,
+            DefaultValue: 0 }];
     }
 
     message TTCMallocControls {

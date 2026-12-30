@@ -414,7 +414,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
 
         TString splitReason;
 
-        if (!(table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason))) {
+        if (!(table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason, Self->IsSplitByLoadDefaultCandidate(pathId)))) {
             YDB_LOG_DEBUG_CTX(ctx, "Do not want to split tablet by the CPU load from the follower",
                 {"tabletId", datashardId},
                 {"followerId", followerId},
@@ -648,7 +648,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
     TString mergeReason;
     bool mergeByLoad = false;
     if ((!index || index->State == NKikimrSchemeOp::EIndexStateReady)
-        && table->CheckCanMergePartitions(Self->SplitSettings, forceShardSplitSettings, shardIdx, Self->ShardInfos[shardIdx].TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad)) {
+        && table->CheckCanMergePartitions(Self->SplitSettings, forceShardSplitSettings, shardIdx, Self->ShardInfos[shardIdx].TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad, Self->IsSplitByLoadDefaultCandidate(pathId))) {
 
         Self->NoteMergeDemandDetected();
         if (DemandTracking) {
@@ -744,7 +744,7 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
             {"maxPartitions", table->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault)},
         );
         return true;
-    } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {
+    } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason, Self->IsSplitByLoadDefaultCandidate(pathId))) {
         YDB_LOG_NOTICE_CTX(ctx, "Want to split tablet by load",
             {"datashard", datashardId},
             {"reason", splitReason},
@@ -1406,7 +1406,7 @@ private:
         bool mergeByLoad = false;
         if ((index && index->State != NKikimrSchemeOp::EIndexStateReady)
             || !table->CheckCanMergePartitions(Self->SplitSettings, forceShardSplitSettings, shardIdx,
-                shardInfo->TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad)) {
+                shardInfo->TabletID, shardsToMerge, mainTableForIndex, now, mergeReason, mergeByLoad, Self->IsSplitByLoadDefaultCandidate(pathId))) {
             return false;
         }
 

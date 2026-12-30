@@ -442,7 +442,8 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
             shardIdx,
             currentCpuUsage,
             Self->GetMainTableForIndex(tableId),
-            splitReasonMsg
+            splitReasonMsg,
+            Self->IsSplitByLoadDefaultCandidate(tableId)
         )) {
             splitReason = ESplitReason::SPLIT_BY_LOAD;
 

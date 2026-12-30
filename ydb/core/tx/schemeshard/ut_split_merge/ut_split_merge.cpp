@@ -2533,6 +2533,113 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         TestDescribeResult(tableInfo, {NLs::PartitionCount(expectedPartitionCount)});
     }
 
+    Y_UNIT_TEST(SplitByLoadDefaultSinceCutoverEnablesDefault) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+
+        // Tables created after the cutover get split-by-load by default and
+        // must not need an explicit SplitByLoadSettings flag. The cutover is
+        // unix time in milliseconds and is compared against the table's
+        // persisted creation step (also wall-clock milliseconds); unix epoch
+        // (1) makes every table count as created after it.
+        TControlBoard::SetValue(
+            1,
+            runtime.GetAppData().Icb->SchemeShardControls.SplitByLoadDefaultSinceMs
+        );
+
+        const ui32 expectedPartitionCount = 5;
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            Sprintf(
+                "Name: \"Table\"\n"
+                "Columns { Name: \"key\" Type: \"Uint64\"}\n"
+                "Columns { Name: \"value\" Type: \"Uint64\"}\n"
+                "KeyColumnNames: [\"key\"]\n"
+                "UniformPartitionsCount: 1\n"
+                "PartitionConfig {\n"
+                "  PartitioningPolicy {\n"
+                "    MaxPartitionsCount: %d\n"
+                "  }\n"
+                "}\n",
+                expectedPartitionCount
+            ));
+        env.TestWaitNotification(runtime, txId);
+
+        SplitByLoad(
+            runtime,
+            "/MyRoot/Table",
+            {{0, 100}}, // Target CPU load for the leader only
+            {{0, 100}} // Target CPU load for the leader only
+        );
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
+            {NLs::PartitionCount(expectedPartitionCount)});
+    }
+
+    Y_UNIT_TEST(SplitByLoadDefaultSinceCutoverInFutureDisablesDefault) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+
+        // With the cutover in the future no table qualifies for the default:
+        // without an explicit SplitByLoadSettings flag split-by-load must stay off.
+        TControlBoard::SetValue(
+            4102444800000ll, // 2100-01-01
+            runtime.GetAppData().Icb->SchemeShardControls.SplitByLoadDefaultSinceMs
+        );
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\"}\n"
+            "Columns { Name: \"value\" Type: \"Uint64\"}\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "UniformPartitionsCount: 1\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    MaxPartitionsCount: 5\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        NoSplitByLoad(runtime, "/MyRoot/Table", 100);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
+            {NLs::PartitionCount(1)});
+    }
+
+    Y_UNIT_TEST(SplitByLoadExplicitOptOutWinsOverDefaultSinceCutover) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+
+        // An explicit Enabled: false must win over the default, even when the
+        // table was created after the cutover.
+        TControlBoard::SetValue(
+            1,
+            runtime.GetAppData().Icb->SchemeShardControls.SplitByLoadDefaultSinceMs
+        );
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\"}\n"
+            "Columns { Name: \"value\" Type: \"Uint64\"}\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "UniformPartitionsCount: 1\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    SplitByLoadSettings { Enabled: false }\n"
+            "    MaxPartitionsCount: 5\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        NoSplitByLoad(runtime, "/MyRoot/Table", 100);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
+            {NLs::PartitionCount(1)});
+    }
+
     Y_UNIT_TEST(IndexTableDoesNotSplitsIfDisabledByMainTable) {
         TTestBasicRuntime runtime;
         auto env = SetupEnv(runtime);

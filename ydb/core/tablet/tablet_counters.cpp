@@ -53,6 +53,7 @@ TTabletCountersBase::operator = (const TTabletCountersBase& rp) {
 
         CumulativeCounters.Reset(rp.CumulativeCounters);
         CumulativeCountersMetaInfo = rp.CumulativeCountersMetaInfo;
+        CumulativeLazy = rp.CumulativeLazy;
 
         PercentileCounters.Reset(rp.PercentileCounters);
         PercentileCountersMetaInfo = rp.PercentileCountersMetaInfo;

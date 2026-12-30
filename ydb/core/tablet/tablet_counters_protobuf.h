@@ -27,6 +27,7 @@ public:
 protected:
     TVector<TString> NamesStrings;
     TVector<const char*> Names;
+    TVector<ui8> Lazy;
     TVector<TVector<TTabletPercentileCounter::TRangeDef>> Ranges;
     TVector<TTabletPercentileCounter::TRangeDef> AppGlobalRanges;
     TVector<bool> Integral;
@@ -47,6 +48,7 @@ public:
         const NProtoBuf::EnumDescriptor* appDesc = AppCountersDesc();
         NamesStrings.reserve(Size);
         Names.reserve(Size);
+        Lazy.reserve(Size);
         Ranges.reserve(Size);
         Integral.reserve(Size);
         LeaderOnly.reserve(Size);
@@ -65,6 +67,7 @@ public:
                 Ranges.emplace_back(); // empty ranges
                 Integral.push_back(false);
                 LeaderOnly.push_back(false);
+                Lazy.push_back(false);
 
                 Y_ABORT_UNLESS(
                     !ParseSourceCounters,
@@ -89,6 +92,7 @@ public:
             Ranges.push_back(ParseRanges(co));
             Integral.push_back(co.GetIntegral());
             LeaderOnly.push_back(co.GetLeaderOnly());
+            Lazy.push_back(co.GetLazy());
 
             if constexpr (ParseSourceCounters) {
                 // Parse SourceCounters but make sure there is always at least one
@@ -121,6 +125,10 @@ public:
     virtual ~TAppParsedOpts()
     {}
 
+    const ui8* GetLazy() const {
+        return Lazy.data();
+    }
+
     const char* const * GetNames() const
     {
         return Names.data();
@@ -136,6 +144,16 @@ public:
                 return AppGlobalRanges;
         }
         Y_ABORT("Ranges for percentile counter '%s' are not defined", AppCountersDesc()->value(idx)->full_name().c_str());
+    }
+
+    void InitPercentileCounters(TCountersArray<TTabletPercentileCounter>& counters) const {
+        for (size_t i = 0; i < Size; ++i) {
+            if (!Names[i]) {
+                continue;
+            }
+            const auto& ranges = GetRanges(i);
+            counters[i].Initialize(ranges.size(), ranges.begin(), GetIntegral(i), Lazy[i]);
+        }
     }
 
     virtual bool GetIntegral(size_t idx) const {
@@ -205,6 +223,7 @@ private:
     using TBase::Ranges;
     using TBase::Integral;
     using TBase::LeaderOnly;
+    using TBase::Lazy;
     using TBase::AppGlobalRanges;
     TVector<TTabletPercentileCounter::TRangeDef> TxGlobalRanges;
 public:
@@ -238,6 +257,7 @@ public:
                     Ranges.emplace_back(); // empty ranges
                     Integral.push_back(false);
                     LeaderOnly.push_back(false);
+                    Lazy.push_back(false);
                     continue;
                 }
                 const TCounterOptions& co = v->options().GetExtension(CounterOpts);
@@ -248,6 +268,7 @@ public:
                 Ranges.push_back(TBase::ParseRanges(co));
                 Integral.push_back(co.GetIntegral());
                 LeaderOnly.push_back(co.GetLeaderOnly());
+                Lazy.push_back(co.GetLazy());
             }
         }
         // Make plain strings out of Strokas to fullfil interface of TTabletCountersBase
@@ -292,6 +313,7 @@ private:
     T1 Opts1;
     T2 Opts2;
     TVector<const char*> Names;
+    TVector<ui8> Lazy;
 public:
     const size_t Size;
 public:
@@ -301,12 +323,19 @@ public:
         , Size(Opts1.Size + Opts2.Size)
     {
         Names.reserve(Size);
+        Lazy.reserve(Size);
         for (size_t i = 0; i < Opts1.Size; ++i) {
             Names.push_back(Opts1.GetNames()[i]);
+            Lazy.push_back(Opts1.GetLazy()[i]);
         }
         for (size_t i = 0; i < Opts2.Size; ++i) {
             Names.push_back(Opts2.GetNames()[i]);
+            Lazy.push_back(Opts2.GetLazy()[i]);
         }
+    }
+
+    const ui8* GetLazy() const {
+        return Lazy.data();
     }
 
     const char* const * GetNames() const
@@ -521,11 +550,12 @@ public:
     TProtobufTabletCounters()
         : TTabletCountersWithTxTypes(
               SimpleOpts()->Size,       CumulativeOpts()->Size,       PercentileOpts()->Size,
-              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames()
+              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames(),
+              CumulativeOpts()->GetLazy()
         )
     {
         FillOffsets();
-        InitCounters();
+        PercentileOpts()->InitPercentileCounters(Percentile());
     }
 
     //constructor from external counters
@@ -533,7 +563,7 @@ public:
         : TTabletCountersWithTxTypes(simpleOffset, cumulativeOffset, percentileOffset, counters)
     {
         FillOffsets();
-        InitCounters();
+        PercentileOpts()->InitPercentileCounters(Percentile());
     }
 
 private:
@@ -549,19 +579,6 @@ private:
         Size[CT_PERCENTILE] = PercentileOpts()->Size;
         TxOffset[CT_PERCENTILE] = PercentileOpts()->TxOffset;
         TxCountersSize[CT_PERCENTILE] = PercentileOpts()->TxCountersSize;
-    }
-
-    void InitCounters()
-    {
-        // Initialize percentile counters
-        const auto* opts = PercentileOpts();
-        for (size_t i = 0; i < opts->Size; i++) {
-            if (!opts->GetNames()[i]) {
-                continue;
-            }
-            const auto& vec = opts->GetRanges(i);
-            Percentile()[i].Initialize(vec.size(), vec.begin(), opts->GetIntegral(i));
-        }
     }
 };
 
@@ -590,31 +607,18 @@ public:
     TAppProtobufTabletCounters()
         : TTabletCountersBase(
               SimpleOpts()->Size,       CumulativeOpts()->Size,       PercentileOpts()->Size,
-              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames()
+              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames(),
+              CumulativeOpts()->GetLazy()
         )
     {
-        InitCounters();
+        PercentileOpts()->InitPercentileCounters(Percentile());
     }
 
     //constructor from external counters
     TAppProtobufTabletCounters(const ui32 simpleOffset, const ui32 cumulativeOffset, const ui32 percentileOffset, TTabletCountersBase* counters)
         : TTabletCountersBase(simpleOffset, cumulativeOffset, percentileOffset, counters)
     {
-        InitCounters();
-    }
-
-private:
-    void InitCounters()
-    {
-        // Initialize percentile counters
-        const auto* opts = PercentileOpts();
-        for (size_t i = 0; i < opts->Size; i++) {
-            if (!opts->GetNames()[i]) {
-                continue;
-            }
-            const auto& vec = opts->GetRanges(i);
-            Percentile()[i].Initialize(vec.size(), vec.begin(), opts->GetIntegral(i));
-        }
+        PercentileOpts()->InitPercentileCounters(Percentile());
     }
 };
 
@@ -652,7 +656,8 @@ public:
     TProtobufTabletCountersPair()
         : TTabletCountersBase(
               SimpleOpts()->Size,       CumulativeOpts()->Size,       PercentileOpts()->Size,
-              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames()
+              SimpleOpts()->GetNames(), CumulativeOpts()->GetNames(), PercentileOpts()->GetNames(),
+              CumulativeOpts()->GetLazy()
           )
         , FirstTabletCounters(new T1(0, 0, 0, dynamic_cast<TTabletCountersBase*>(this)))
         , SecondTabletCounters(new T2(T1::SimpleOpts()->Size, T1::CumulativeOpts()->Size, T1::PercentileOpts()->Size,

@@ -70,6 +70,9 @@ message TCounterOptions {
     repeated TSourceCounter SourceCounters = 5;
 
     optional bool LeaderOnly = 6;
+    // Omit a plain cumulative rate or histogram rate until its first positive delta.
+    // Consumers that compute deltas from consecutive samples will miss that first delta.
+    optional bool Lazy = 7;
 }
 
 message TTxTypeOptions {

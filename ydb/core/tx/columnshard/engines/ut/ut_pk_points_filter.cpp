@@ -231,6 +231,23 @@ Y_UNIT_TEST_SUITE(TPKRangesFilterPoints) {
         }
         UNIT_ASSERT_VALUES_EQUAL(NOlap::TPKRangesFilter::GetFiltersTotalMemorySize(), before);
     }
+
+    Y_UNIT_TEST(MoveKeepsAccountedMemory) {
+        const ui64 before = NOlap::TPKRangesFilter::GetFiltersTotalMemorySize();
+        const std::vector<TKey> keys = { { 1, "a" }, { 2, "b" } };
+        for (auto source : { MakeLegacyPoints(keys), NOlap::TPKRangesFilter::BuildFromRecordBatchLines(MakeKeys(keys)) }) {
+            const ui64 accounted = source->GetMemorySize();
+            UNIT_ASSERT_GT(accounted, 0);
+            const ui64 total = NOlap::TPKRangesFilter::GetFiltersTotalMemorySize();
+            {
+                const NOlap::TPKRangesFilter moved(std::move(*source));
+                UNIT_ASSERT_VALUES_EQUAL(NOlap::TPKRangesFilter::GetFiltersTotalMemorySize(), total);
+                UNIT_ASSERT_VALUES_EQUAL(moved.GetMemorySize(), accounted);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(NOlap::TPKRangesFilter::GetFiltersTotalMemorySize(), total - accounted);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(NOlap::TPKRangesFilter::GetFiltersTotalMemorySize(), before);
+    }
 }
 
 }   // namespace NKikimr

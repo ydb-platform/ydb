@@ -8,6 +8,7 @@
 
 #include <deque>
 #include <functional>
+#include <utility>
 
 namespace NKikimr::NOlap {
 
@@ -23,6 +24,11 @@ class TPKRangesFilter {
             : Bytes(mem)
         {
             TotalFiltersMemorySize += mem;
+        }
+
+        TMemoryTrackingGuard(TMemoryTrackingGuard&& other)
+            : Bytes(std::exchange(other.Bytes, 0))
+        {
         }
 
         ~TMemoryTrackingGuard() {
@@ -77,7 +83,7 @@ public:
         , Data(other.Data)
         , DataMemorySize(other.DataMemorySize)
         , Points(other.Points)
-        , MemoryGuard(other.MemoryGuard.GetBytes())
+        , MemoryGuard(std::move(other.MemoryGuard))
     {
     }
 

@@ -8,7 +8,6 @@ SRCS(
 
 PEERDIR(
     ydb/core/kqp/tracing
-    ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/cms/console/events
     ydb/core/kqp/common
@@ -18,7 +17,6 @@ PEERDIR(
     ydb/core/kqp/gateway/behaviour/external_data_source
     ydb/services/workload_manager/metadata_subscription
     ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
-    ydb/services/workload_manager/service
     ydb/core/kqp/gateway/behaviour/streaming_query
     ydb/core/kqp/gateway/behaviour/table
     ydb/core/kqp/gateway/behaviour/tablestore
@@ -30,7 +28,6 @@ PEERDIR(
     ydb/core/statistics/service
     ydb/core/sys_view/common
     ydb/library/actors/core
-    yql/essentials/providers/result/expr_nodes
 )
 
 YQL_LAST_ABI_VERSION()

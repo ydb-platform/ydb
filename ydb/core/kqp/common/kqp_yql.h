@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
+#include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <yql/essentials/ast/yql_pos_handle.h>
 #include <yql/essentials/ast/yql_expr.h>
 

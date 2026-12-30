@@ -8,7 +8,7 @@ SRCS(
 )
 
 PEERDIR(
-    ydb/core/formats
+    ydb/core/formats/arrow
     ydb/core/kqp/common
     ydb/core/kqp/common/simple
     ydb/core/kqp/predictor
@@ -24,7 +24,6 @@ PEERDIR(
     ydb/library/yql/providers/dq/common
     ydb/library/yql/providers/dq/expr_nodes
     ydb/library/yql/providers/pq/proto
-    ydb/library/yql/providers/s3/expr_nodes
     yql/essentials/core
     yql/essentials/core/arrow_kernels/request
     yql/essentials/core/dq_integration

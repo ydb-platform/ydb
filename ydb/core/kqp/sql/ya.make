@@ -7,7 +7,6 @@ SRCS(
 PEERDIR(
     yql/essentials/ast
     yql/essentials/core/sql_types
-    yql/essentials/parser/proto_ast/gen/v1_antlr4
     yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
     yql/essentials/sql/v1/lexer/antlr4
     yql/essentials/sql/v1/lexer/antlr4_ansi

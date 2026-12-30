@@ -15,7 +15,6 @@ PEERDIR(
     ydb/core/kqp/counters
     ydb/core/kqp/runtime/scheduler
     ydb/core/protos
-    ydb/core/tablet
     ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/yql/dq/actors/compute

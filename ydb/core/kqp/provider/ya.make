@@ -45,7 +45,6 @@ PEERDIR(
     ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc
     ydb/core/util
     ydb/library/aclib
-    ydb/library/aclib/protos
     ydb/library/table_digest
     ydb/library/ydb_issue/proto
     ydb/library/yql/dq/common
@@ -61,14 +60,11 @@ PEERDIR(
     ydb/services/metadata/optimization
     yql/essentials/core
     yql/essentials/core/expr_nodes
-    yql/essentials/core/langver
     yql/essentials/core/peephole_opt
-    yql/essentials/core/services
     yql/essentials/core/sql_types
     yql/essentials/core/type_ann
     yql/essentials/minikql
     yql/essentials/parser/pg_wrapper/interface
-    yql/essentials/providers/common/codec
     yql/essentials/providers/common/config
     yql/essentials/providers/common/gateway
     yql/essentials/providers/common/proto
@@ -82,8 +78,6 @@ PEERDIR(
     yql/essentials/public/issue
     yql/essentials/sql
     yql/essentials/sql/settings
-    yql/essentials/sql/v1/proto_parser
-    yql/essentials/sql/v1/translation
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
     yql/essentials/utils

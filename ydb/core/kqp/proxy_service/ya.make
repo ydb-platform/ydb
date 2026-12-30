@@ -10,8 +10,6 @@ SRCS(
 
 PEERDIR(
     library/cpp/cache
-    library/cpp/protobuf/interop
-    library/cpp/protobuf/json
     library/cpp/string_utils/quote
     ydb/core/actorlib_impl
     ydb/core/base
@@ -31,30 +29,21 @@ PEERDIR(
     ydb/core/kqp/script_executions/finalization
     ydb/core/kqp/script_executions/table_queries
     ydb/core/kqp/tracing
-    ydb/core/mind
     ydb/core/mon
     ydb/core/protos
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
-    ydb/core/tx/tx_proxy
     ydb/library/actors/core
     ydb/library/actors/http
-    ydb/library/query_actor
     ydb/library/security
-    ydb/library/table_creator
     ydb/library/yql/dq/actors/common
     ydb/library/yql/dq/actors/spilling
     ydb/library/yql/providers/common/http_gateway
-    ydb/library/yql/providers/pq/proto
     ydb/library/yql/providers/s3/actors_factory
     ydb/public/api/protos
-    ydb/public/lib/scheme_types
-    ydb/public/sdk/cpp/src/client/params
-    ydb/public/sdk/cpp/src/library/operation_id
+    ydb/public/sdk/cpp/src/library/operation_id/protos
     ydb/services/workload_manager
     ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
-    ydb/services/workload_manager/service
-    yql/essentials/providers/common/proto
     yql/essentials/public/issue
 )
 

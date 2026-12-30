@@ -28,14 +28,31 @@ protected:
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
+<<<<<<< HEAD
     virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
         AFL_VERIFY(TBase::DoDeserializeFromProto(proto));
         AFL_VERIFY(proto.HasCountMinSketch());
         auto& sketch = proto.GetCountMinSketch();
         for (auto&& i : sketch.GetColumnIds()) {
             AddColumnId(i);
+=======
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override {
+        if (auto status = TBase::DoDeserializeFromProto(proto); status.IsFail()) {
+            return status;
+>>>>>>> 385188b137f (index validations have been added (#63638))
         }
-        return true;
+        if (!proto.HasCountMinSketch()) {
+            return TConclusionStatus::Fail("Missing CountMinSketch section");
+        }
+        auto& sketch = proto.GetCountMinSketch();
+        if (sketch.ColumnIdsSize() != 1 || !sketch.GetColumnIds(0)) {
+            return TConclusionStatus::Fail("Count-min sketch index must reference exactly one nonzero column id");
+        }
+        AddColumnId(sketch.GetColumnIds(0));
+        if (!MutableDataExtractor().Initialize(TDefaultDataExtractor::GetClassNameStatic())) {
+            return TConclusionStatus::Fail("Cannot initialize count-min sketch data extractor");
+        }
+        return TConclusionStatus::Success();
     }
 
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const override {

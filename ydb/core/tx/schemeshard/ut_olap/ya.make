@@ -30,6 +30,7 @@ YQL_LAST_ABI_VERSION()
 
 SRCS(
     ut_olap.cpp
+    ut_olap_index_validation.cpp
     ut_olap_schema_entity_id.cpp
 )
 

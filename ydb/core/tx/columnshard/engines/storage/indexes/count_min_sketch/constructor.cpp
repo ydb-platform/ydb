@@ -12,7 +12,11 @@ std::shared_ptr<NKikimr::NOlap::NIndexes::IIndexMeta> TCountMinSketchConstructor
     std::set<ui32> columnIds;
     if (ColumnNames.empty()) {
         for (const auto& [id, _] : currentSchema.GetColumns().GetColumns()) {
+<<<<<<< HEAD
             AFL_VERIFY(columnIds.emplace(id).second);
+=======
+            columnIds.emplace(id);
+>>>>>>> 385188b137f (index validations have been added (#63638))
         }
     }
     for (auto&& i : ColumnNames) {
@@ -21,9 +25,18 @@ std::shared_ptr<NKikimr::NOlap::NIndexes::IIndexMeta> TCountMinSketchConstructor
             errors.AddError("no column with name " + i);
             return nullptr;
         }
+<<<<<<< HEAD
         AFL_VERIFY(columnIds.emplace(columnInfo->GetId()).second);
     }
     AFL_VERIFY(columnIds.size() == 1);
+=======
+        columnIds.emplace(columnInfo->GetId());
+    }
+    if (columnIds.size() != 1) {
+        errors.AddError("Count-min sketch index must reference exactly one column");
+        return nullptr;
+    }
+>>>>>>> 385188b137f (index validations have been added (#63638))
     return std::make_shared<TIndexMeta>(indexId, indexName, GetStorageId().value_or(NBlobOperations::TGlobal::DefaultStorageId),
         GetInheritPortionStorage().value_or(false), *columnIds.begin());
 }

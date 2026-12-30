@@ -82,15 +82,6 @@ struct TFeatureFlagExtractor: public NKqp::IFeatureFlagExtractor {
             NYql::TIssuesIds::KIKIMR_BAD_REQUEST, TStringBuilder() << "Unknown property: " << featuresExtractor.GetRemainedParamsString());
     }
 
-    if (settings.GetObjectId() == NResourcePool::DEFAULT_POOL_ID) {
-        std::vector<TString> forbiddenProperties = { "concurrent_query_limit", "database_load_cpu_threshold" };
-        for (const TString& property : forbiddenProperties) {
-            if (properties.contains(property)) {
-                return TYqlConclusionStatus::Fail(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
-                    TStringBuilder() << "Cannot change property " << property << " for default pool");
-            }
-        }
-    }
     return TYqlConclusionStatus::Success();
 }
 
@@ -278,6 +269,10 @@ TYqlConclusionStatus TResourcePoolManager::PrepareCreateResourcePool(
 
 TYqlConclusionStatus TResourcePoolManager::PrepareAlterResourcePool(
     NKqpProto::TKqpSchemeOperation& schemeOperation, const NYql::TDropObjectSettings& settings, TInternalModificationContext& context) const {
+    if (settings.GetObjectId() == NResourcePool::DEFAULT_POOL_ID) {
+        return TYqlConclusionStatus::Fail(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, "Cannot alter default resource pool");
+    }
+
     auto& schemeTx = *schemeOperation.MutableAlterResourcePool();
     schemeTx.SetWorkingDir(JoinPath({ context.GetExternalData().GetDatabase(), ".metadata/workload_manager/pools/" }));
     schemeTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterResourcePool);

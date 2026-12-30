@@ -10,6 +10,10 @@
 #include <ydb/services/workload_manager/session_updater.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
+#include <util/generic/mapfindptr.h>
+
+#include <atomic>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
 
 namespace NKikimr::NWorkloadManager {
@@ -19,6 +23,12 @@ namespace {
 using namespace NActors;
 
 constexpr TDuration LEASE_DURATION = TDuration::Seconds(30);
+
+// A session may outlive its pool handler. Keep IDs unique across handlers on this node.
+ui64 NextPlacementId() {
+    static std::atomic<ui64> sequence{ 0 };
+    return sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 template <typename TDerived>
 class TPoolHandlerActorBase: public TActor<TDerived> {
@@ -109,21 +119,21 @@ protected:
             Canceling   // after TEvCancelRequest
         };
 
-        TRequest(const TActorId& workerActorId, const TString& sessionId, ui64 queryId, const TString& requestText = "",
+        TRequest(const TActorId& workerActorId, const TString& sessionId, ui64 queryId, ui64 placementId, const TString& requestText = "",
             std::shared_ptr<ISessionUpdater> wmSessionUpdater = nullptr)
             : WorkerActorId(workerActorId)
-            , SessionId(sessionId)
             , QueryId(queryId)
+            , RequestKey{ sessionId, placementId }
             , RequestText(requestText)
             , WmSessionUpdater(wmSessionUpdater)
         {
         }
 
         const TActorId WorkerActorId;
-        const TString SessionId;
         // Echoed back on TEvContinueRequest so the session actor can drop
         // stale/duplicate replies (see AcceptWmAdmissionReply).
         const ui64 QueryId;
+        const TRequestKey RequestKey;
         const TString RequestText;
         const TInstant StartTime = TInstant::Now();
         TInstant ContinueTime;
@@ -207,19 +217,26 @@ private:
         const TString& sessionId = event->Get()->SessionId;
         const TString& requestText = event->Get()->RequestText;
         auto wmSessionUpdater = event->Get()->WmSessionUpdater;
-        this->Send(NWorkloadManager::MakeServiceId(this->SelfId().NodeId()),
-            new TEvPrivate::TEvPlaceRequestIntoPoolResponse(DatabaseId, PoolId, sessionId));
-
         const TActorId& workerActorId = event->Sender;
         const ui64 queryId = event->Get()->QueryId;
-        if (!InFlightLimit) {
-            this->Send(workerActorId,
-                new TEvContinueRequest(queryId, Ydb::StatusIds::PRECONDITION_FAILED, PoolId, PoolConfig,
-                    { NYql::TIssue(TStringBuilder() << "Resource pool " << PoolId << " was disabled due to zero concurrent query limit") }));
+        const bool duplicate = LocalSessions.contains(sessionId);
+        const bool disabled = PoolConfig.IsDisabled();
+        this->Send(NWorkloadManager::MakeServiceId(this->SelfId().NodeId()),
+            new TEvPrivate::TEvPlaceRequestIntoPoolResponse(DatabaseId, PoolId, sessionId, !disabled && !duplicate));
+
+        // Subscribe even on rejection so a new handler observes the pool being re-enabled.
+        UpdateSchemeboardSubscription(ev->Get()->PathId);
+        // A resolve started before ALTER may still carry the previous limits.
+        if (disabled) {
+            if (wmSessionUpdater) {
+                wmSessionUpdater->SetRequestState(ISessionUpdater::EState::NONE, TActivationContext::Now());
+            }
+            this->Send(workerActorId, new TEvContinueRequest(queryId, Ydb::StatusIds::PRECONDITION_FAILED, PoolId, PoolConfig,
+                                          { NYql::TIssue(ResourcePoolDisabledMessage(PoolId, PoolConfig)) }));
             return;
         }
 
-        if (LocalSessions.contains(sessionId)) {
+        if (duplicate) {
             this->Send(
                 workerActorId, new TEvContinueRequest(queryId, Ydb::StatusIds::INTERNAL_ERROR, PoolId, PoolConfig,
                                    { NYql::TIssue(TStringBuilder() << "Got duplicate session id " << sessionId << " for pool " << PoolId) }));
@@ -231,16 +248,17 @@ private:
             {"workerId", workerActorId},
             {"sessionId", sessionId},
             {"requestText", requestText});
-        if (auto cancelAfter = PoolConfig.QueryCancelAfter) {
-            this->Schedule(cancelAfter, new TEvPrivate::TEvCancelRequest(sessionId));
-        }
-
-        TRequest* request =
-            &LocalSessions.insert({ sessionId, TRequest(workerActorId, sessionId, queryId, requestText, wmSessionUpdater) }).first->second;
+        const auto it =
+            LocalSessions.try_emplace(sessionId, workerActorId, sessionId, queryId, NextPlacementId(), requestText, wmSessionUpdater).first;
+        TRequest* request = &it->second;
         Counters.LocalDelayedRequests->Inc();
 
         UpdatePoolConfig(ev->Get()->PoolConfig);
-        UpdateSchemeboardSubscription(ev->Get()->PathId);
+
+        if (auto cancelAfter = PoolConfig.QueryCancelAfter) {
+            TActivationContext::Schedule(cancelAfter, new IEventHandle(this->SelfId(), this->SelfId(),
+                                                          new TEvPrivate::TEvCancelRequest(sessionId), 0, request->RequestKey.PlacementId));
+        }
         OnScheduleRequest(request);
     }
 
@@ -248,7 +266,7 @@ private:
         const TString& sessionId = ev->Get()->SessionId;
         const TActorId& workerActorId = ev->Sender;
 
-        TRequest* request = GetRequestSafe(sessionId);
+        TRequest* request = MapFindPtr(LocalSessions, sessionId);
         if (!request || request->State == TRequest::EState::Canceling) {
             this->Send(workerActorId, new TEvCleanupResponse(Ydb::StatusIds::SUCCESS));
             return;
@@ -265,8 +283,9 @@ private:
     }
 
     void Handle(TEvPrivate::TEvCancelRequest::TPtr& ev) {
-        TRequest* request = GetRequestSafe(ev->Get()->SessionId);
-        if (!request || request->State == TRequest::EState::Finishing || request->State == TRequest::EState::Canceling) {
+        TRequest* request = MapFindPtr(LocalSessions, ev->Get()->SessionId);
+        if (!request || request->RequestKey.PlacementId != ev->Cookie || request->State == TRequest::EState::Finishing ||
+            request->State == TRequest::EState::Canceling) {
             return;
         }
 
@@ -275,7 +294,7 @@ private:
         YDB_LOG_DEBUG("[WorkloadService] Cancel request by deadline",
             {"logPrefix", LogPrefix()},
             {"workerId", request->WorkerActorId},
-            {"sessionId", request->SessionId});
+            {"sessionId", request->RequestKey.SessionId});
         OnCleanupRequest(request);
     }
 
@@ -366,7 +385,7 @@ public:
                     {"logPrefix", LogPrefix()},
                     {"status", status},
                     {"workerActorId", request->WorkerActorId},
-                    {"sessionId", request->SessionId},
+                    {"sessionId", request->RequestKey.SessionId},
                     {"requestText", request->RequestText},
                     {"issues", issues.ToOneLineString()});
             }
@@ -416,6 +435,14 @@ public:
     }
 
 protected:
+    bool RejectIfPoolDisabled(TRequest* request) {
+        if (!PoolConfig.IsDisabled()) {
+            return false;
+        }
+        ReplyContinue(request, Ydb::StatusIds::PRECONDITION_FAILED, ResourcePoolDisabledMessage(PoolId, PoolConfig));
+        return true;
+    }
+
     virtual bool ShouldResign() const = 0;
     virtual void OnScheduleRequest(TRequest* request) = 0;
     virtual void OnCleanupRequest(TRequest* request) = 0;
@@ -425,18 +452,15 @@ protected:
     };
 
 protected:
-    TRequest* GetRequest(const TString& sessionId) {
-        auto resultIt = LocalSessions.find(sessionId);
-        Y_ENSURE(resultIt != LocalSessions.end(), "Invalid session id " << sessionId);
-        return &resultIt->second;
+    TRequest* GetRequest(const TRequestKey& requestKey) {
+        auto* request = GetRequestSafe(requestKey);
+        Y_ENSURE(request, "Invalid request key " << requestKey.ToString());
+        return request;
     }
 
-    TRequest* GetRequestSafe(const TString& sessionId) {
-        auto resultIt = LocalSessions.find(sessionId);
-        if (resultIt != LocalSessions.end()) {
-            return &resultIt->second;
-        }
-        return nullptr;
+    TRequest* GetRequestSafe(const TRequestKey& requestKey) {
+        auto* request = MapFindPtr(LocalSessions, requestKey.SessionId);
+        return request && request->RequestKey.PlacementId == requestKey.PlacementId ? request : nullptr;
     }
 
     void RemoveRequest(TRequest* request) {
@@ -444,7 +468,7 @@ protected:
             DatabaseId, PoolId, request->Duration, request->CpuConsumed, request->UsedCpuQuota);
         this->Send(NWorkloadManager::MakeServiceId(this->SelfId().NodeId()), event.release());
 
-        LocalSessions.erase(request->SessionId);
+        LocalSessions.erase(request->RequestKey.SessionId);
         if (StopHandler && LocalSessions.empty()) {
             YDB_LOG_INFO("[WorkloadService] All requests finished, stop handler",
                 {"logPrefix", LogPrefix()});
@@ -489,7 +513,7 @@ private:
             YDB_LOG_DEBUG("[WorkloadService] Reply cleanup success to session local",
                 {"logPrefix", LogPrefix()},
                 {"workerActorId", request->WorkerActorId},
-                {"sessionId", request->SessionId},
+                {"sessionId", request->RequestKey.SessionId},
                 {"localInFlight", LocalInFlight});
         } else {
             Counters.CleanupError->Inc();
@@ -497,7 +521,7 @@ private:
                 {"logPrefix", LogPrefix()},
                 {"status", status},
                 {"workerActorId", request->WorkerActorId},
-                {"sessionId", request->SessionId},
+                {"sessionId", request->RequestKey.SessionId},
                 {"issues", issues.ToOneLineString()});
         }
     }
@@ -506,23 +530,23 @@ private:
         Counters.CollectRequestLatency(request->ContinueTime);
 
         // TODO: Represent SessionId as a struct with a workload kind so WLM can route cancellation to its owner.
-        if (request->SessionId.StartsWith("bulk-upsert/")) {
+        if (request->RequestKey.SessionId.StartsWith("bulk-upsert/")) {
             YDB_LOG_WARN("[WorkloadService] BulkUpsert exceeded QueryCancelAfter and will continue without a pool slot",
                 {"logPrefix", LogPrefix()},
                 {"workerActorId", request->WorkerActorId},
-                {"sessionId", request->SessionId});
+                {"sessionId", request->RequestKey.SessionId});
             return;
         }
 
         auto ev = std::make_unique<NKqp::TEvKqp::TEvCancelQueryRequest>();
-        ev->Record.MutableRequest()->SetSessionId(request->SessionId);
+        ev->Record.MutableRequest()->SetSessionId(request->RequestKey.SessionId);
         this->Send(NKqp::MakeKqpProxyID(this->SelfId().NodeId()), ev.release());
 
         Counters.Cancelled->Inc();
         YDB_LOG_INFO("[WorkloadService] Cancel request for worker session",
             {"logPrefix", LogPrefix()},
             {"workerActorId", request->WorkerActorId},
-            {"sessionId", request->SessionId},
+            {"sessionId", request->RequestKey.SessionId},
             {"localInFlight", LocalInFlight});
     }
 
@@ -726,11 +750,11 @@ protected:
             return;
         }
 
-        PendingRequests.emplace_back(request->SessionId);
+        PendingRequests.emplace_back(request->RequestKey);
         FifoCounters.PendingRequestsCount->Inc();
         YDB_LOG_DEBUG("[WorkloadService] Request placed into pending queue",
             {"logPrefix", LogPrefix()},
-            {"sessionId", request->SessionId},
+            {"requestKey", request->RequestKey.ToString()},
             {"requestText", request->RequestText},
             {"pendingRequestsSize", PendingRequests.size()});
 
@@ -750,7 +774,7 @@ protected:
         if (!request->CleanupRequired) {
             FinalReply(request);
         } else {
-            AddFinishedRequest(request->SessionId);
+            AddFinishedRequest(request->RequestKey);
         }
         RefreshState();
     }
@@ -876,7 +900,7 @@ private:
 
         if (PendingRequests.empty() && delayedRequestsCount > QueueSizeLimit) {
             RemoveBackRequests(DelayedRequests, delayedRequestsCount - QueueSizeLimit, [this, delayedRequestsCount](TRequest* request) {
-                AddFinishedRequest(request->SessionId);
+                AddFinishedRequest(request->RequestKey);
                 ReplyContinue(request, Ydb::StatusIds::OVERLOADED,
                     TStringBuilder() << "Request was rejected, number of local delayed requests is " << delayedRequestsCount
                                      << ", that is larger than allowed limit " << QueueSizeLimit << " for pool " << PoolId);
@@ -889,17 +913,21 @@ private:
     };
 
     void Handle(TEvPrivate::TEvDelayRequestResponse::TPtr& ev) {
+        if (!DelayCookie || ev->Cookie != DelayCookie) {
+            return;
+        }
+        DelayCookie = 0;
         RunningOperation = false;
         ScheduleRefresh();
 
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR("[WorkloadService] failed to delay request session",
+            YDB_LOG_ERROR("[WorkloadService] failed to delay request",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
-                {"sessionId", ev->Get()->SessionId},
+                {"requestKey", ev->Get()->RequestKey.ToString()},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
             NYql::TIssues issues = GroupIssues(ev->Get()->Issues, "Failed to put request in queue");
-            ForUnfinished(ev->Get()->SessionId, [this, ev, issues](TRequest* request) {
+            ForUnfinished(ev->Get()->RequestKey, [this, ev, issues](TRequest* request) {
                 ReplyContinue(request, ev->Get()->Status, issues);
             });
             RefreshRequired = true;
@@ -909,17 +937,17 @@ private:
         GlobalState.DelayedRequests++;
         FifoCounters.GlobalDelayedRequests->Inc();
 
-        const TString& sessionId = ev->Get()->SessionId;
-        TRequest* request = GetRequestSafe(sessionId);
+        const TRequestKey& requestKey = ev->Get()->RequestKey;
+        TRequest* request = GetRequestSafe(requestKey);
         if (request) {
             // Notify proxy that request moved to Delayed state via shared interface
             if (request->WmSessionUpdater) {
                 request->WmSessionUpdater->SetRequestState(ISessionUpdater::EState::DELAYED, TActivationContext::Now());
             }
         } else {
-            YDB_LOG_DEBUG("[WorkloadService] successfully delayed request, session",
+            YDB_LOG_DEBUG("[WorkloadService] successfully delayed request",
                 {"logPrefix", LogPrefix()},
-                {"sessionId", sessionId});
+                {"requestKey", requestKey.ToString()});
         }
 
         DoStartDelayedRequest(GetLoadCpuThreshold());
@@ -937,7 +965,7 @@ private:
                     ev->Get()->Issues, TStringBuilder() << "Request was rejected, failed to request CPU quota for pool " << PoolId
                                                         << ", current CPU threshold is " << 100.0 * ev->Get()->MaxClusterLoad << "%");
                 ForEachUnfinished(DelayedRequests.begin(), DelayedRequests.end(), [this, issues](TRequest* request) {
-                    AddFinishedRequest(request->SessionId);
+                    AddFinishedRequest(request->RequestKey);
                     ReplyContinue(request, Ydb::StatusIds::OVERLOADED, issues);
                 });
             }
@@ -950,10 +978,7 @@ private:
             case EStartRequestCase::Pending:
                 if (!RunningOperation && !DelayedRequests.empty()) {
                     RunningOperation = true;
-                    const TString& sessionId = DelayedRequests.front();
-                    this->Register(
-                        CreateStartRequestActor(this->SelfId(), DatabaseId, PoolId, sessionId, LEASE_DURATION, Counters.CountersSubgroup));
-                    GetRequest(sessionId)->CleanupRequired = true;
+                    StartRequest(GetRequest(DelayedRequests.front()));
                 }
                 break;
 
@@ -966,18 +991,22 @@ private:
     }
 
     void Handle(TEvPrivate::TEvStartRequestResponse::TPtr& ev) {
+        if (!StartCookie || ev->Cookie != StartCookie) {
+            return;
+        }
+        StartCookie = 0;
         RunningOperation = false;
 
-        const TString& sessionId = ev->Get()->SessionId;
+        const TRequestKey& requestKey = ev->Get()->RequestKey;
         if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
-            YDB_LOG_ERROR("[WorkloadService] failed start request session",
+            YDB_LOG_ERROR("[WorkloadService] failed start request",
                 {"logPrefix", LogPrefix()},
                 {"status", ev->Get()->Status},
-                {"sessionId", sessionId},
+                {"requestKey", requestKey.ToString()},
                 {"issues", ev->Get()->Issues.ToOneLineString()});
             NYql::TIssues issues = GroupIssues(ev->Get()->Issues, "Failed to start request");
-            ForUnfinished(sessionId, [this, ev, issues](TRequest* request) {
-                AddFinishedRequest(request->SessionId);
+            ForUnfinished(requestKey, [this, ev, issues](TRequest* request) {
+                AddFinishedRequest(request->RequestKey);
                 ReplyContinue(request, ev->Get()->Status, issues);
             });
             RefreshState();
@@ -997,28 +1026,33 @@ private:
             return;
         }
 
-        YDB_LOG_DEBUG("[WorkloadService] started request, session",
+        YDB_LOG_DEBUG("[WorkloadService] started request",
             {"logPrefix", LogPrefix()},
-            {"sessionId", sessionId});
+            {"requestKey", requestKey.ToString()});
         bool requestFound = false;
         while (!DelayedRequests.empty() && !requestFound) {
-            ForUnfinished(DelayedRequests.front(), [this, sessionId, &requestFound](TRequest* request) {
-                if (request->SessionId == sessionId) {
-                    request->UsedCpuQuota = !!GetLoadCpuThreshold();
+            ForUnfinished(DelayedRequests.front(), [this, requestKey, &requestFound](TRequest* request) {
+                if (request->RequestKey == requestKey) {
                     requestFound = true;
+                    // ALTER may have disabled the pool while the request waited or Start was in flight.
+                    if (RejectIfPoolDisabled(request)) {
+                        AddFinishedRequest(requestKey);
+                        return;
+                    }
+                    request->UsedCpuQuota = !!GetLoadCpuThreshold();
                     GlobalState.RunningRequests++;
                     FifoCounters.GlobalInFly->Inc();
                     ReplyContinue(request);
                 } else {
                     // Request was dropped due to lease expiration
-                    PendingRequests.emplace_front(request->SessionId);
+                    PendingRequests.emplace_front(request->RequestKey);
                     FifoCounters.PendingRequestsCount->Inc();
                 }
             });
             DelayedRequests.pop_front();
         }
         if (!requestFound) {
-            AddFinishedRequest(sessionId);
+            AddFinishedRequest(requestKey);
         }
 
         ScheduleRefresh();
@@ -1035,11 +1069,11 @@ private:
                 {"issues", ev->Get()->Issues.ToOneLineString()});
         }
 
-        for (const TString& sessionId : ev->Get()->SesssionIds) {
-            YDB_LOG_TRACE("[WorkloadService] cleanuped request, session",
+        for (const TRequestKey& requestKey : ev->Get()->RequestKeys) {
+            YDB_LOG_TRACE("[WorkloadService] cleanuped request",
                 {"logPrefix", LogPrefix()},
-                {"sessionId", sessionId});
-            if (TRequest* request = GetRequestSafe(sessionId)) {
+                {"requestKey", requestKey.ToString()});
+            if (TRequest* request = GetRequestSafe(requestKey); request && request->State != TRequest::EState::Pending) {
                 FinalReply(request, ev->Get()->Status, ev->Get()->Issues);
             }
         }
@@ -1048,6 +1082,17 @@ private:
     };
 
 private:
+    void StartRequest(TRequest* request) {
+        // For a distributed start the table selects the request. Use a separate cookie for this operation.
+        StartCookie = request ? request->RequestKey.PlacementId : NextPlacementId();
+        std::optional<TRequestKey> key;
+        if (request) {
+            key = request->RequestKey;
+            request->CleanupRequired = true;
+        }
+        this->Register(CreateStartRequestActor(this->SelfId(), DatabaseId, PoolId, key, LEASE_DURATION, Counters.CountersSubgroup, StartCookie));
+    }
+
     void DoStartPendingRequest(TMaybe<double> loadCpuThreshold) {
         RemoveFinishedRequests();
         if (RunningOperation) {
@@ -1059,14 +1104,12 @@ private:
                            GlobalState.RunningRequests + NodeCount < InFlightLimit;
         if (!PendingRequests.empty() && canStartRequest) {
             RunningOperation = true;
-            const TString& sessionId = PopPendingRequest();
-            DelayedRequests.emplace_front(sessionId);
+            const TRequestKey& requestKey = PopPendingRequest();
+            DelayedRequests.emplace_front(requestKey);
             if (loadCpuThreshold) {
                 RequestCpuQuota(*loadCpuThreshold, EStartRequestCase::Pending);
             } else {
-                this->Register(
-                    CreateStartRequestActor(this->SelfId(), DatabaseId, PoolId, sessionId, LEASE_DURATION, Counters.CountersSubgroup));
-                GetRequest(sessionId)->CleanupRequired = true;
+                StartRequest(GetRequest(requestKey));
             }
         }
     }
@@ -1082,8 +1125,7 @@ private:
             if (loadCpuThreshold) {
                 RequestCpuQuota(*loadCpuThreshold, EStartRequestCase::Delayed);
             } else {
-                this->Register(
-                    CreateStartRequestActor(this->SelfId(), DatabaseId, PoolId, std::nullopt, LEASE_DURATION, Counters.CountersSubgroup));
+                StartRequest(nullptr);
             }
         }
     }
@@ -1096,11 +1138,12 @@ private:
 
         if (!PendingRequests.empty()) {
             RunningOperation = true;
-            const TString& sessionId = PopPendingRequest();
-            TRequest* request = GetRequest(sessionId);
-            this->Register(CreateDelayRequestActor(this->SelfId(), DatabaseId, PoolId, sessionId, request->StartTime,
-                GetWaitDeadline(request->StartTime), LEASE_DURATION, Counters.CountersSubgroup));
-            DelayedRequests.emplace_back(sessionId);
+            const TRequestKey& requestKey = PopPendingRequest();
+            TRequest* request = GetRequest(requestKey);
+            DelayCookie = request->RequestKey.PlacementId;
+            this->Register(CreateDelayRequestActor(this->SelfId(), DatabaseId, PoolId, requestKey, request->StartTime,
+                GetWaitDeadline(request->StartTime), LEASE_DURATION, Counters.CountersSubgroup, DelayCookie));
+            DelayedRequests.emplace_back(requestKey);
             request->CleanupRequired = true;
         }
     }
@@ -1142,7 +1185,7 @@ private:
         FifoCounters.PendingRequestsCount->Set(PendingRequests.size());
     }
 
-    void RemoveFinishedRequests(std::deque<TString>& requests) {
+    void RemoveFinishedRequests(std::deque<TRequestKey>& requests) {
         while (!requests.empty()) {
             TRequest* request = GetRequestSafe(requests.front());
             if (!RequestFinished(request)) {
@@ -1152,7 +1195,7 @@ private:
         }
     }
 
-    void RemoveBackRequests(std::deque<TString>& requests, size_t countToDelete, std::function<void(TRequest*)> func) {
+    void RemoveBackRequests(std::deque<TRequestKey>& requests, size_t countToDelete, std::function<void(TRequest*)> func) {
         auto firstRequest = requests.begin() + (requests.size() - countToDelete);
         ForEachUnfinished(firstRequest, requests.end(), func);
         requests.erase(firstRequest, requests.end());
@@ -1165,8 +1208,8 @@ private:
         }
     }
 
-    void ForUnfinished(const TString& sessionId, std::function<void(TRequest*)> func) {
-        TRequest* request = GetRequestSafe(sessionId);
+    void ForUnfinished(const TRequestKey& requestKey, std::function<void(TRequest*)> func) {
+        TRequest* request = GetRequestSafe(requestKey);
         if (!RequestFinished(request)) {
             func(request);
         }
@@ -1177,15 +1220,15 @@ private:
     }
 
 private:
-    TString PopPendingRequest() {
-        TString sessionId = PendingRequests.front();
+    TRequestKey PopPendingRequest() {
+        TRequestKey requestKey = PendingRequests.front();
         PendingRequests.pop_front();
         FifoCounters.PendingRequestsCount->Dec();
-        return sessionId;
+        return requestKey;
     }
 
-    void AddFinishedRequest(const TString& sessionId) {
-        FinishedRequests.emplace_back(sessionId);
+    void AddFinishedRequest(const TRequestKey& requestKey) {
+        FinishedRequests.emplace_back(requestKey);
         FifoCounters.FinishingRequestsCount->Inc();
     }
 
@@ -1195,11 +1238,13 @@ private:
     bool PreparingFinished = false;
     bool RefreshRequired = false;
     bool RunningOperation = false;
+    ui64 DelayCookie = 0;
+    ui64 StartCookie = 0;
     bool RefreshScheduled = false;
 
-    std::deque<TString> PendingRequests;
-    std::deque<TString> DelayedRequests;
-    std::vector<TString> FinishedRequests;
+    std::deque<TRequestKey> PendingRequests;
+    std::deque<TRequestKey> DelayedRequests;
+    std::vector<TRequestKey> FinishedRequests;
 
     TInstant LastRefreshTime = TInstant::Zero();
     TPoolStateDescription GlobalState;

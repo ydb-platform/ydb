@@ -37,6 +37,10 @@ struct TPoolSettings: public TSettingsBase {
     std::unordered_map<TString, TProperty> GetPropertiesMap(bool restricted = false);
     [[nodiscard]] std::optional<TString> Validate() const;
 
+    bool IsDisabled() const {
+        return ConcurrentQueryLimit == 0 || TotalCpuLimitPercentPerNode == 0;
+    }
+
     // True iff admission control (concurrency, CPU-threshold, cancel-after) applies to this pool.
     bool IsAdmissionRequired() const {
         return ConcurrentQueryLimit != -1 || DatabaseLoadCpuThreshold >= 0.0 || QueryCancelAfter;

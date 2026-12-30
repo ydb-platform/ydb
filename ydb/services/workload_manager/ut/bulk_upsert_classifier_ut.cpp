@@ -1,6 +1,7 @@
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
 
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/services/workload_manager/bulk_upsert_classifier.h>
 #include <ydb/services/workload_manager/events.h>
 #include <ydb/services/workload_manager/gateway_internal.h>
@@ -102,6 +103,18 @@ Y_UNIT_TEST_SUITE(BulkUpsertClassifier) {
 
     Y_UNIT_TEST(ShouldResolvePoolWithAclForAnonymousUser) {
         AssertResolved(Classify("target", WithPool(PrivatePool())), "target", false);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRejectDisabledPool, ZeroCpu) {
+        auto pool = MakePoolEntry();
+        if (ZeroCpu) {
+            pool.Config.TotalCpuLimitPercentPerNode = 0;
+        } else {
+            pool.Config.ConcurrentQueryLimit = 0;
+        }
+        const auto result = Classify("target", WithPool(std::move(pool)));
+        UNIT_ASSERT(std::holds_alternative<TReject>(result));
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TReject>(result).Code, Ydb::StatusIds::PRECONDITION_FAILED);
     }
 
     Y_UNIT_TEST(ShouldBypassPoolWithoutSettings) {

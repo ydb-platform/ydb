@@ -161,6 +161,7 @@ struct TPoolState {
     std::optional<TActorId> NewPoolHandler = std::nullopt;
     std::unordered_set<TActorId> PreviousPoolHandlers = {};
 
+    // Previous handlers still report completions after a handler switch.
     ui64 InFlightRequests = 0;
     TInstant LastUpdateTime = TInstant::Now();
 
@@ -173,7 +174,6 @@ struct TPoolState {
         PreviousPoolHandlers.insert(PoolHandler);
         PoolHandler = *NewPoolHandler;
         NewPoolHandler = std::nullopt;
-        InFlightRequests = 0;
     }
 
     void StartPlaceRequest() {

@@ -64,6 +64,15 @@ protected:
             return false;
         }
 
+        if (poolInfo->Config.IsDisabled()) {
+            store = TReject{
+                .Code = Ydb::StatusIds::PRECONDITION_FAILED,
+                .Message = ResourcePoolDisabledMessage(poolId, poolInfo->Config),
+                .Resolver = resolver.ToLogString(),
+            };
+            return true;
+        }
+
         if (!poolInfo->Config.IsWorkloadServiceRequired() && !mandatoryPool) {
             store = TBypass{ .Resolver = resolver.ToLogString() };
         } else if (!poolInfo->Config.IsAdmissionRequired()) {

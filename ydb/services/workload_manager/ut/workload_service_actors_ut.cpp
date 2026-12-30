@@ -130,12 +130,11 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         settings.UserSID(userSID);
         TSampleQueries::TSelect42::CheckResult(ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings));
 
-        // Check alter access
-        TSampleQueries::CheckSuccess(ydb->ExecuteQuery(TStringBuilder() << R"(
-            ALTER RESOURCE POOL )" << NResourcePool::DEFAULT_POOL_ID << R"( SET (
-                TOTAL_CPU_LIMIT_PERCENT_PER_NODE=10
-            );
-        )", settings));
+        // Even administrators cannot alter the default pool.
+        const auto result = ydb->ExecuteQuery(TStringBuilder() << "ALTER RESOURCE POOL " << NResourcePool::DEFAULT_POOL_ID
+                                                               << " SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=10);", settings);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::GENERIC_ERROR, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot alter default resource pool");
 
         // Check drop access
         TSampleQueries::CheckSuccess(ydb->ExecuteQuery(TStringBuilder() << R"(

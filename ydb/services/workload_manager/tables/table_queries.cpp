@@ -9,6 +9,8 @@
 #include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/common/service_id.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
 
 namespace NKikimr::NWorkloadManager {
@@ -27,19 +29,19 @@ public:
         SetOperationInfo(operationName, traceId, counters);
     }
 
-    TQueryBase(const TString& operationName, const TString& traceId, const TString& databaseId, const TString& sessionId,
+    TQueryBase(const TString& operationName, const TString& traceId, const TString& databaseId, const TRequestKey& requestKey,
         NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(operationName, ComposeTraceId(traceId, databaseId, sessionId), counters)
+        : TQueryBase(operationName, ComposeTraceId(traceId, databaseId, requestKey), counters)
     {
     }
 
-    void UpdateLogInfo(const TString& traceId, const TString& databaseId, const TString& sessionId) {
-        SetOperationInfo(OperationName, ComposeTraceId(traceId, databaseId, sessionId), nullptr);
+    void UpdateLogInfo(const TString& traceId, const TString& databaseId, const TRequestKey& requestKey) {
+        SetOperationInfo(OperationName, ComposeTraceId(traceId, databaseId, requestKey), nullptr);
     }
 
 private:
-    static TString ComposeTraceId(const TString& traceId, const TString& databaseId, const TString& sessionId) {
-        return TStringBuilder() << traceId << ", RequestDatabase: " << databaseId << ", RequestSessionId: " << sessionId;
+    static TString ComposeTraceId(const TString& traceId, const TString& databaseId, const TRequestKey& requestKey) {
+        return TStringBuilder() << traceId << ", RequestDatabase: " << databaseId << ", RequestKey: " << requestKey.ToString();
     }
 };
 
@@ -84,7 +86,7 @@ private:
                 Col("database", NScheme::NTypeIds::Text), Col("pool_id", NScheme::NTypeIds::Text),
                 Col("start_time", NScheme::NTypeIds::Timestamp), Col("session_id", NScheme::NTypeIds::Text),
                 Col("node_id", NScheme::NTypeIds::Uint32), Col("wait_deadline", NScheme::NTypeIds::Timestamp),
-                Col("lease_deadline", NScheme::NTypeIds::Timestamp),
+                Col("lease_deadline", NScheme::NTypeIds::Timestamp), Col("placement_id", NScheme::NTypeIds::Uint64),
             },
             { "database", "pool_id", "node_id", "start_time", "session_id" }, NKikimrServices::KQP_WORKLOAD_SERVICE,
             TtlCol("lease_deadline", DEADLINE_OFFSET, BRO_RUN_INTERVAL));
@@ -95,6 +97,7 @@ private:
             {
                 Col("database", NScheme::NTypeIds::Text), Col("pool_id", NScheme::NTypeIds::Text), Col("session_id", NScheme::NTypeIds::Text),
                 Col("node_id", NScheme::NTypeIds::Uint32), Col("lease_deadline", NScheme::NTypeIds::Timestamp),
+                Col("placement_id", NScheme::NTypeIds::Uint64),
             },
             { "database", "pool_id", "node_id", "session_id" }, NKikimrServices::KQP_WORKLOAD_SERVICE,
             TtlCol("lease_deadline", DEADLINE_OFFSET, BRO_RUN_INTERVAL));
@@ -168,7 +171,7 @@ public:
 
             std::pair<TString, TString> pathPair;
             if (TString error; !TrySplitPathByDb(fullPath, AppData()->TenantName, pathPair, error)) {
-                TablesExists = false;
+                TablesReady = false;
                 AddError(TStringBuilder() << "Failed to describe table path " << fullPath << ", " << error);
                 continue;
             }
@@ -179,7 +182,7 @@ public:
                 case EStatus::PathNotPath:
                 case EStatus::AccessDenied:
                 case EStatus::RedirectLookupError:
-                    TablesExists = false;
+                    TablesReady = false;
                     AddError(TStringBuilder() << "Failed to describe table path " << fullPath << ", " << result.Status);
                     break;
                 case EStatus::LookupError:
@@ -188,9 +191,13 @@ public:
                 case EStatus::RootUnknown:
                 case EStatus::PathErrorUnknown:
                 case EStatus::TableCreationNotComplete:
-                    TablesExists = false;
+                    TablesReady = false;
                     break;
                 case EStatus::Ok:
+                    // Existing tables from older nodes need an additive schema upgrade before use.
+                    TablesReady &= std::any_of(result.Columns.begin(), result.Columns.end(), [](const auto& column) {
+                        return column.second.Name == "placement_id";
+                    });
                     YDB_LOG_DEBUG("[WorkloadService] Start cleanup for table",
                         {"logPrefix", LogPrefix()},
                         {"fullPath", fullPath});
@@ -241,7 +248,7 @@ protected:
     void OnFatalError(Ydb::StatusIds::StatusCode status, NYql::TIssue issue) override {
         Y_UNUSED(status);
 
-        TablesExists = false;
+        TablesReady = false;
         AddError(issue);
         TablePathsToCheck.clear();
         TryFinish();
@@ -254,7 +261,7 @@ protected:
 private:
     void RetryPathCheck(const TString& path, EStatus status) {
         if (TablePathsToCheck.empty() && !ScheduleRetry(TStringBuilder() << "Retry " << status << " for table " << path)) {
-            TablesExists = false;
+            TablesReady = false;
             AddError(TStringBuilder() << "Retry limit exceeded for table " << path << ", " << status);
             return;
         }
@@ -289,7 +296,7 @@ private:
         }
 
         Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()),
-            new TEvPrivate::TEvCleanupTablesFinished(Success, TablesExists, std::move(Issues)));
+            new TEvPrivate::TEvCleanupTablesFinished(Success, TablesReady, std::move(Issues)));
         PassAway();
     }
 
@@ -298,13 +305,13 @@ private:
     size_t CleanupQueriesInFlight = 0;
 
     bool Success = true;
-    bool TablesExists = true;
+    bool TablesReady = true;
 };
 
 class TRefreshPoolStateQuery: public TQueryBase, public TQueryRetryActorMixin<TRefreshPoolStateQuery, TEvPrivate::TEvRefreshPoolStateResponse> {
 public:
     TRefreshPoolStateQuery(const TString& databaseId, const TString& poolId, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(__func__, poolId, databaseId, "", counters)
+        : TQueryBase(__func__, poolId, databaseId, {}, counters)
         , DatabaseId(databaseId)
         , PoolId(poolId)
         , LeaseDuration(leaseDuration)
@@ -435,15 +442,16 @@ private:
 
 class TDelayRequestQuery: public TQueryBase, public TQueryRetryActorMixin<TDelayRequestQuery, TEvPrivate::TEvDelayRequestResponse> {
 public:
-    TDelayRequestQuery(const TString& databaseId, const TString& poolId, const TString& sessionId, TInstant startTime,
-        std::optional<TInstant> waitDeadline, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(__func__, poolId, databaseId, sessionId, counters)
+    TDelayRequestQuery(const TString& databaseId, const TString& poolId, const TRequestKey& requestKey, TInstant startTime,
+        std::optional<TInstant> waitDeadline, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie)
+        : TQueryBase(__func__, poolId, databaseId, requestKey, counters)
         , DatabaseId(databaseId)
         , PoolId(poolId)
-        , SessionId(sessionId)
+        , RequestKey(requestKey)
         , StartTime(startTime)
         , WaitDeadline(waitDeadline)
         , LeaseDuration(leaseDuration)
+        , ReplyCookie(cookie)
     {
     }
 
@@ -454,15 +462,16 @@ public:
             DECLARE $pool_id AS Text;
             DECLARE $start_time AS Timestamp;
             DECLARE $session_id AS Text;
+            DECLARE $placement_id AS Uint64;
             DECLARE $node_id AS Uint32;
             DECLARE $wait_deadline AS Optional<Timestamp>;
             DECLARE $lease_duration AS Interval;
 
             UPSERT INTO `)" << TTablesCreator::GetDelayedRequestsPath()
                                        << R"(`
-                (database, pool_id, start_time, session_id, node_id, wait_deadline, lease_deadline)
+                (database, pool_id, start_time, session_id, placement_id, node_id, wait_deadline, lease_deadline)
             VALUES (
-                $database_id, $pool_id, $start_time, $session_id, $node_id, $wait_deadline,
+                $database_id, $pool_id, $start_time, $session_id, $placement_id, $node_id, $wait_deadline,
                 CurrentUtcTimestamp() + $lease_duration
             );
         )";
@@ -480,7 +489,10 @@ public:
                 .Timestamp(StartTime)
                 .Build()
             .AddParam("$session_id")
-                .Utf8(SessionId)
+                .Utf8(RequestKey.SessionId)
+                .Build()
+            .AddParam("$placement_id")
+                .Uint64(RequestKey.PlacementId)
                 .Build()
             .AddParam("$node_id")
                 .Uint32(SelfId().NodeId())
@@ -501,27 +513,29 @@ public:
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
-        Send(Owner, new TEvPrivate::TEvDelayRequestResponse(status, SessionId, std::move(issues)));
+        Send(Owner, new TEvPrivate::TEvDelayRequestResponse(status, RequestKey, std::move(issues)), 0, ReplyCookie);
     }
 
 private:
     const TString DatabaseId;
     const TString PoolId;
-    const TString SessionId;
+    const TRequestKey RequestKey;
     const TInstant StartTime;
     const std::optional<TInstant> WaitDeadline;
     const TDuration LeaseDuration;
+    const ui64 ReplyCookie;
 };
 
 class TStartFirstDelayedRequestQuery: public TQueryBase,
                                       public TQueryRetryActorMixin<TStartFirstDelayedRequestQuery, TEvPrivate::TEvStartRequestResponse> {
 public:
     TStartFirstDelayedRequestQuery(
-        const TString& databaseId, const TString& poolId, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(__func__, poolId, databaseId, "", counters)
+        const TString& databaseId, const TString& poolId, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie)
+        : TQueryBase(__func__, poolId, databaseId, {}, counters)
         , DatabaseId(databaseId)
         , PoolId(poolId)
         , LeaseDuration(leaseDuration)
+        , ReplyCookie(cookie)
     {
     }
 
@@ -533,7 +547,7 @@ public:
             DECLARE $database_id AS Text;
             DECLARE $pool_id AS Text;
 
-            SELECT database, pool_id, start_time, session_id, node_id
+            SELECT database, pool_id, start_time, session_id, placement_id, node_id
             FROM `)" << TTablesCreator::GetDelayedRequestsPath()
                                        << R"(`
             WHERE database = $database_id
@@ -575,14 +589,16 @@ public:
             return;
         }
 
-        std::optional<std::string> sessionId = result.ColumnParser("session_id").GetOptionalUtf8();
+        const auto sessionId = result.ColumnParser("session_id").GetOptionalUtf8();
         if (!sessionId) {
             Finish(Ydb::StatusIds::INTERNAL_ERROR, "Session id is not specified for delayed request");
             return;
         }
 
-        RequestSessionId = *sessionId;
-        UpdateLogInfo(PoolId, DatabaseId, RequestSessionId);
+        RequestKey.SessionId = *sessionId;
+        // Legacy rows have NULL placement_id. New placements start at one.
+        RequestKey.PlacementId = result.ColumnParser("placement_id").GetOptionalUint64().value_or(0);
+        UpdateLogInfo(PoolId, DatabaseId, RequestKey);
 
         std::optional<TInstant> startTime = result.ColumnParser("start_time").GetOptionalTimestamp();
         if (!startTime) {
@@ -601,6 +617,7 @@ public:
             DECLARE $pool_id AS Text;
             DECLARE $start_time AS Timestamp;
             DECLARE $session_id AS Text;
+            DECLARE $placement_id AS Uint64;
             DECLARE $node_id AS Uint32;
             DECLARE $lease_duration AS Interval;
 
@@ -610,13 +627,14 @@ public:
               AND pool_id = $pool_id
               AND node_id = $node_id
               AND start_time = $start_time
-              AND session_id = $session_id;
+              AND session_id = $session_id
+              AND (placement_id ?? 0ul) = $placement_id;
 
             UPSERT INTO `)" << TTablesCreator::GetRunningRequestsPath()
                                        << R"(`
-                (database, pool_id, session_id, node_id, lease_deadline)
+                (database, pool_id, session_id, placement_id, node_id, lease_deadline)
             VALUES (
-                $database_id, $pool_id, $session_id, $node_id,
+                $database_id, $pool_id, $session_id, $placement_id, $node_id,
                 CurrentUtcTimestamp() + $lease_duration
             );
         )";
@@ -634,7 +652,10 @@ public:
                 .Timestamp(RequestStartTime)
                 .Build()
             .AddParam("$session_id")
-                .Utf8(RequestSessionId)
+                .Utf8(RequestKey.SessionId)
+                .Build()
+            .AddParam("$placement_id")
+                .Uint64(RequestKey.PlacementId)
                 .Build()
             .AddParam("$node_id")
                 .Uint32(SelfId().NodeId())
@@ -653,28 +674,30 @@ public:
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
-        Send(Owner, new TEvPrivate::TEvStartRequestResponse(status, RequestNodeId, RequestSessionId, std::move(issues)));
+        Send(Owner, new TEvPrivate::TEvStartRequestResponse(status, RequestNodeId, RequestKey, std::move(issues)), 0, ReplyCookie);
     }
 
 private:
     const TString DatabaseId;
     const TString PoolId;
     const TDuration LeaseDuration;
+    const ui64 ReplyCookie;
 
     ui32 RequestNodeId = 0;
-    TString RequestSessionId;
+    TRequestKey RequestKey;
     TInstant RequestStartTime;
 };
 
 class TStartRequestQuery: public TQueryBase, public TQueryRetryActorMixin<TStartRequestQuery, TEvPrivate::TEvStartRequestResponse> {
 public:
-    TStartRequestQuery(const TString& databaseId, const TString& poolId, const TString& sessionId, TDuration leaseDuration,
-        NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(__func__, poolId, databaseId, sessionId, counters)
+    TStartRequestQuery(const TString& databaseId, const TString& poolId, const TRequestKey& requestKey, TDuration leaseDuration,
+        NMonitoring::TDynamicCounterPtr counters, ui64 cookie)
+        : TQueryBase(__func__, poolId, databaseId, requestKey, counters)
         , DatabaseId(databaseId)
         , PoolId(poolId)
-        , SessionId(sessionId)
+        , RequestKey(requestKey)
         , LeaseDuration(leaseDuration)
+        , ReplyCookie(cookie)
     {
     }
 
@@ -684,14 +707,15 @@ public:
             DECLARE $database_id AS Text;
             DECLARE $pool_id AS Text;
             DECLARE $session_id AS Text;
+            DECLARE $placement_id AS Uint64;
             DECLARE $node_id AS Uint32;
             DECLARE $lease_duration AS Interval;
 
             UPSERT INTO `)" << TTablesCreator::GetRunningRequestsPath()
                                        << R"(`
-                (database, pool_id, session_id, node_id, lease_deadline)
+                (database, pool_id, session_id, placement_id, node_id, lease_deadline)
             VALUES (
-                $database_id, $pool_id, $session_id, $node_id,
+                $database_id, $pool_id, $session_id, $placement_id, $node_id,
                 CurrentUtcTimestamp() + $lease_duration
             );
         )";
@@ -706,7 +730,10 @@ public:
                 .Utf8(PoolId)
                 .Build()
             .AddParam("$session_id")
-                .Utf8(SessionId)
+                .Utf8(RequestKey.SessionId)
+                .Build()
+            .AddParam("$placement_id")
+                .Uint64(RequestKey.PlacementId)
                 .Build()
             .AddParam("$node_id")
                 .Uint32(SelfId().NodeId())
@@ -724,25 +751,27 @@ public:
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
-        Send(Owner, new TEvPrivate::TEvStartRequestResponse(status, SelfId().NodeId(), SessionId, std::move(issues)));
+        Send(Owner, new TEvPrivate::TEvStartRequestResponse(status, SelfId().NodeId(), RequestKey, std::move(issues)), 0, ReplyCookie);
     }
 
 private:
     const TString DatabaseId;
     const TString PoolId;
-    const TString SessionId;
+    const TRequestKey RequestKey;
     const TDuration LeaseDuration;
+    const ui64 ReplyCookie;
 };
 
 class TStartRequestActor: public TActorBootstrapped<TStartRequestActor> {
 public:
-    TStartRequestActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId, const std::optional<TString>& sessionId,
-        TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters)
+    TStartRequestActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId,
+        const std::optional<TRequestKey>& requestKey, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie)
         : ReplyActorId(replyActorId)
         , DatabaseId(databaseId)
         , PoolId(poolId)
-        , SessionId(sessionId)
+        , RequestKey(requestKey)
         , LeaseDuration(leaseDuration)
+        , ReplyCookie(cookie)
         , Counters(counters)
     {
     }
@@ -750,10 +779,10 @@ public:
     void Bootstrap() {
         Become(&TStartRequestActor::StateFunc);
 
-        if (!SessionId) {
-            Register(TStartFirstDelayedRequestQuery::MakeRetry(SelfId(), DatabaseId, PoolId, LeaseDuration, Counters));
+        if (!RequestKey) {
+            Register(TStartFirstDelayedRequestQuery::MakeRetry(SelfId(), DatabaseId, PoolId, LeaseDuration, Counters, ReplyCookie));
         } else {
-            Register(TStartRequestQuery::MakeRetry(SelfId(), DatabaseId, PoolId, *SessionId, LeaseDuration, Counters));
+            Register(TStartRequestQuery::MakeRetry(SelfId(), DatabaseId, PoolId, *RequestKey, LeaseDuration, Counters, ReplyCookie));
         }
     }
 
@@ -769,19 +798,20 @@ private:
     const TActorId ReplyActorId;
     const TString DatabaseId;
     const TString PoolId;
-    const std::optional<TString> SessionId;
+    const std::optional<TRequestKey> RequestKey;
     const TDuration LeaseDuration;
+    const ui64 ReplyCookie;
     const NMonitoring::TDynamicCounterPtr Counters;
 };
 
 class TCleanupRequestsQuery: public TQueryBase, public TQueryRetryActorMixin<TCleanupRequestsQuery, TEvPrivate::TEvCleanupRequestsResponse> {
 public:
     TCleanupRequestsQuery(
-        const TString& databaseId, const TString& poolId, const std::vector<TString>& sessionIds, NMonitoring::TDynamicCounterPtr counters)
-        : TQueryBase(__func__, poolId, databaseId, "", counters)
+        const TString& databaseId, const TString& poolId, const std::vector<TRequestKey>& requestKeys, NMonitoring::TDynamicCounterPtr counters)
+        : TQueryBase(__func__, poolId, databaseId, {}, counters)
         , DatabaseId(databaseId)
         , PoolId(poolId)
-        , SessionIds(sessionIds)
+        , RequestKeys(requestKeys)
     {
     }
 
@@ -793,21 +823,21 @@ public:
             DECLARE $database_id AS Text;
             DECLARE $pool_id AS Text;
             DECLARE $node_id AS Uint32;
-            DECLARE $session_ids AS List<Text>;
+            DECLARE $requests AS List<Tuple<Text, Uint64>>;
 
             DELETE FROM `)" << TTablesCreator::GetDelayedRequestsPath()
                                        << R"(`
             WHERE database = $database_id
               AND pool_id = $pool_id
               AND node_id = $node_id
-              AND session_id IN $session_ids;
+              AND (session_id, placement_id ?? 0ul) IN $requests;
 
             DELETE FROM `)" << TTablesCreator::GetRunningRequestsPath()
                                        << R"(`
             WHERE database = $database_id
               AND pool_id = $pool_id
               AND node_id = $node_id
-              AND session_id IN $session_ids;
+              AND (session_id, placement_id ?? 0ul) IN $requests;
         )";
 
         NYdb::TParamsBuilder params;
@@ -824,12 +854,12 @@ public:
                 .Build();
         // clang-format on
 
-        auto& param = params.AddParam("$session_ids").BeginList();
-        for (const TString& sessionId : SessionIds) {
+        auto& param = params.AddParam("$requests").BeginList();
+        for (const TRequestKey& requestKey : RequestKeys) {
             YDB_LOG_TRACE("[WorkloadService] Cleanup request with session",
                 {"logPrefix", LogPrefix()},
-                {"id", sessionId});
-            param.AddListItem().Utf8(sessionId);
+                {"id", requestKey.ToString()});
+            param.AddListItem().BeginTuple().AddElement().Utf8(requestKey.SessionId).AddElement().Uint64(requestKey.PlacementId).EndTuple();
         }
         param.EndList().Build();
 
@@ -841,7 +871,7 @@ public:
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
-        Send(Owner, new TEvPrivate::TEvCleanupRequestsResponse(status, SessionIds, std::move(issues)));
+        Send(Owner, new TEvPrivate::TEvCleanupRequestsResponse(status, RequestKeys, std::move(issues)));
     }
 
 private:
@@ -853,7 +883,7 @@ private:
 private:
     const TString DatabaseId;
     const TString PoolId;
-    const std::vector<TString> SessionIds;
+    const std::vector<TRequestKey> RequestKeys;
 };
 
 }   // anonymous namespace
@@ -871,19 +901,19 @@ IActor* CreateRefreshPoolStateActor(const TActorId& replyActorId, const TString&
     return TRefreshPoolStateQuery::MakeRetry(replyActorId, databaseId, poolId, leaseDuration, counters);
 }
 
-IActor* CreateDelayRequestActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId, const TString& sessionId,
-    TInstant startTime, std::optional<TInstant> waitDeadline, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters) {
-    return TDelayRequestQuery::MakeRetry(replyActorId, databaseId, poolId, sessionId, startTime, waitDeadline, leaseDuration, counters);
+IActor* CreateDelayRequestActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId, const TRequestKey& requestKey,
+    TInstant startTime, std::optional<TInstant> waitDeadline, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie) {
+    return TDelayRequestQuery::MakeRetry(replyActorId, databaseId, poolId, requestKey, startTime, waitDeadline, leaseDuration, counters, cookie);
 }
 
 IActor* CreateStartRequestActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId,
-    const std::optional<TString>& sessionId, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters) {
-    return new TStartRequestActor(replyActorId, databaseId, poolId, sessionId, leaseDuration, counters);
+    const std::optional<TRequestKey>& requestKey, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie) {
+    return new TStartRequestActor(replyActorId, databaseId, poolId, requestKey, leaseDuration, counters, cookie);
 }
 
 IActor* CreateCleanupRequestsActor(const TActorId& replyActorId, const TString& databaseId, const TString& poolId,
-    const std::vector<TString>& sessionIds, NMonitoring::TDynamicCounterPtr counters) {
-    return TCleanupRequestsQuery::MakeRetry(replyActorId, databaseId, poolId, sessionIds, counters);
+    const std::vector<TRequestKey>& requestKeys, NMonitoring::TDynamicCounterPtr counters) {
+    return TCleanupRequestsQuery::MakeRetry(replyActorId, databaseId, poolId, requestKeys, counters);
 }
 
 }   // namespace NKikimr::NWorkloadManager

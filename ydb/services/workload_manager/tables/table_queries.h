@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/library/actors/core/actor.h>
+#include <ydb/services/workload_manager/common/events.h>
 
 namespace NKikimr::NWorkloadManager {
 
@@ -16,11 +16,11 @@ NActors::IActor* CreateRefreshPoolStateActor(const NActors::TActorId& replyActor
 
 // Push / Start / Finish requests in pool
 NActors::IActor* CreateDelayRequestActor(const NActors::TActorId& replyActorId, const TString& databaseId, const TString& poolId,
-    const TString& sessionId, TInstant startTime, std::optional<TInstant> waitDeadline, TDuration leaseDuration,
-    NMonitoring::TDynamicCounterPtr counters);
+    const TRequestKey& requestKey, TInstant startTime, std::optional<TInstant> waitDeadline, TDuration leaseDuration,
+    NMonitoring::TDynamicCounterPtr counters, ui64 cookie);
 NActors::IActor* CreateStartRequestActor(const NActors::TActorId& replyActorId, const TString& databaseId, const TString& poolId,
-    const std::optional<TString>& sessionId, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters);
+    const std::optional<TRequestKey>& requestKey, TDuration leaseDuration, NMonitoring::TDynamicCounterPtr counters, ui64 cookie);
 NActors::IActor* CreateCleanupRequestsActor(const NActors::TActorId& replyActorId, const TString& databaseId, const TString& poolId,
-    const std::vector<TString>& sessionIds, NMonitoring::TDynamicCounterPtr counters);
+    const std::vector<TRequestKey>& requestKeys, NMonitoring::TDynamicCounterPtr counters);
 
 }   // namespace NKikimr::NWorkloadManager

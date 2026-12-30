@@ -23,6 +23,11 @@ inline TString ResourcePoolAccessDeniedMessage(const TString& poolId) {
     return TStringBuilder() << "You do not have permission to use resource pool \"" << poolId << "\".";
 }
 
+inline TString ResourcePoolDisabledMessage(const TString& poolId, const NResourcePool::TPoolSettings& config) {
+    return TStringBuilder() << "Resource pool " << poolId << " was disabled due to zero "
+                            << (config.ConcurrentQueryLimit == 0 ? "concurrent query limit" : "total CPU limit");
+}
+
 inline TString GetPoolKey(const TString& databaseId, const TString& poolId) {
     return CanonizePath(TStringBuilder() << databaseId << "/" << poolId);
 }

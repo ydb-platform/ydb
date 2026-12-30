@@ -31,6 +31,7 @@ SRCS(
     context.cpp
     ddl_backup.cpp
     ddl_identity.cpp
+    ddl_replication.cpp
     ddl_resource_pool.cpp
     ddl_session.cpp
     ddl_streaming_query.cpp
@@ -56,6 +57,7 @@ SRCS(
     sql_ddl_backup.cpp
     sql_ddl_identity.cpp
     sql_ddl_module.cpp
+    sql_ddl_replication.cpp
     sql_ddl_resource_pool.cpp
     sql_ddl_session.cpp
     sql_ddl_streaming_query.cpp

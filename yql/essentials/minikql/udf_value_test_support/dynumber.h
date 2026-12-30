@@ -26,6 +26,12 @@ struct TTestDyNumber {
         : Value(value)
     {
     }
+
+    TString ToBytes() const {
+        const auto bytes = NKikimr::NDyNumber::ParseDyNumberString(Value);
+        Y_ENSURE(bytes, "Invalid DyNumber string: " << Value);
+        return *bytes;
+    }
 };
 
 } // namespace NYql::NUdf::NTest

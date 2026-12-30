@@ -19,9 +19,12 @@ namespace {
 
 template <typename TInputData, typename TExpectedData>
 void TestBlockWay(const TVector<TInputData>& data, const TVector<TExpectedData>& expected) {
-    TBlockHelper().TestKernelFuzzied(data, expected, [](TSetup<false>& setup, TRuntimeNode variantValue) {
-        return setup.PgmBuilder->BlockWay(variantValue);
-    });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode variantValue) {
+            return setup.PgmBuilder->BlockWay(variantValue);
+        },
+        data);
 }
 
 template <char Fill, size_t Length>
@@ -152,25 +155,24 @@ Y_UNIT_TEST(StructVariant_LongNames_ChunkedOutput) {
         TRepeatedNameMember<'c', NameLength>>;
 
     auto rng = CreateDeterministicRandomProvider(7);
-    TBlockHelper helper;
-
-    helper.WithScopedFuzzers([&] {
+    auto generate = [&] {
         size_t randomSize = rng->GenRand() % ItemsPerIteration;
-        const TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, randomSize);
+        TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, randomSize);
 
         TVector<TUtf8> expected;
         expected.reserve(data.size());
         for (const auto& value : data) {
             expected.emplace_back(value.Name());
         }
+        return std::make_tuple(std::move(expected), std::move(data));
+    };
 
-        helper.RunNodeOverWideStream(
-            expected,
-            [](TSetup<false>& setup, TRuntimeNode variantBlock) {
-                return setup.PgmBuilder->BlockWay(variantBlock);
-            },
-            data);
-    });
+    TBlockHelper().TestBlockOperation(
+        {.CheckWholeBlocksAndScalars = false},
+        generate,
+        [](TSetup<false>& setup, TRuntimeNode variantBlock) {
+            return setup.PgmBuilder->BlockWay(variantBlock);
+        });
 }
 
 Y_UNIT_TEST(StructVariant_LongNames_ChunkedOutput_Optional) {
@@ -185,11 +187,9 @@ Y_UNIT_TEST(StructVariant_LongNames_ChunkedOutput_Optional) {
             TRepeatedNameMember<'c', NameLength>>>;
 
     auto rng = CreateDeterministicRandomProvider(7);
-    TBlockHelper helper;
-
-    helper.WithScopedFuzzers([&] {
+    auto generate = [&] {
         size_t randomSize = rng->GenRand() % ItemsPerIteration;
-        const TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, randomSize);
+        TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, randomSize);
 
         TVector<TMaybe<TUtf8>> expected;
         expected.reserve(data.size());
@@ -200,20 +200,21 @@ Y_UNIT_TEST(StructVariant_LongNames_ChunkedOutput_Optional) {
                 expected.emplace_back(Nothing());
             }
         }
+        return std::make_tuple(std::move(expected), std::move(data));
+    };
 
-        helper.RunNodeOverWideStream(
-            expected,
-            [](TSetup<false>& setup, TRuntimeNode variantBlock) {
-                return setup.PgmBuilder->BlockWay(variantBlock);
-            },
-            data);
-    });
+    TBlockHelper().TestBlockOperation(
+        {.CheckWholeBlocksAndScalars = false},
+        generate,
+        [](TSetup<false>& setup, TRuntimeNode variantBlock) {
+            return setup.PgmBuilder->BlockWay(variantBlock);
+        });
 }
 
 Y_UNIT_TEST(TupleVariant_Scalar) {
     using TVariant = std::variant<ui32, ui64>;
 
-    TBlockHelper().RunNodeOverWideStream(
+    TBlockHelper().TestBlockOperation(
         ui32{1},
         [](TSetup<false>& setup, TRuntimeNode variantBlock) {
             return setup.PgmBuilder->BlockWay(variantBlock);
@@ -226,7 +227,7 @@ Y_UNIT_TEST(StructVariant_Scalar) {
     using TMemberBeta = NTest::TStructMember<"beta_member_longer_than_sixteen_bytes", ui64>;
     using TVariant = NTest::TStructVariant<TMemberAlpha, TMemberBeta>;
 
-    TBlockHelper().RunNodeOverWideStream(
+    TBlockHelper().TestBlockOperation(
         TUtf8(TString("beta_member_longer_than_sixteen_bytes")),
         [](TSetup<false>& setup, TRuntimeNode variantBlock) {
             return setup.PgmBuilder->BlockWay(variantBlock);

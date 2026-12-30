@@ -169,6 +169,11 @@ message TActorSystemConfig {
 
     optional uint32 MinLocalQueueSize = 20;
     optional uint32 MaxLocalQueueSize = 21;
+
+    // Do not count the time threads spend spinning in active wait for events (see SpinThreshold) as pool usage.
+    // Affects the usage published to whiteboard and everything derived from it: metrics reported to Hive,
+    // health check, viewer, .sys/nodes, KQP resource manager.
+    optional bool ExcludeSpinFromPoolUsage = 29 [default = true];
 }
 
 message TStaticNameserviceConfig {
@@ -2326,6 +2331,18 @@ message TImmediateControlsConfig {
 
         optional uint64 BridgeStandbyMaxBytesInFlight = 19 [(ControlOptions) = {
             Description: "Memory the writes to HOT_STANDBY Bridge piles may hold on a node, bytes; the writes beyond it are dropped and recovered when the pile rejoins (0 drops every such write)",
+            MinValue: 0,
+            MaxValue: 68719476736,
+            DefaultValue: 268435456 }];
+
+        optional uint64 BridgeFailoverWaitMs = 20 [(ControlOptions) = {
+            Description: "How long a request that needs every Bridge pile in data quorum waits for the remote pile failing it to leave the quorum, ms; then the error is returned (0 returns it at once)",
+            MinValue: 0,
+            MaxValue: 600000,
+            DefaultValue: 0 }];
+
+        optional uint64 BridgeFailoverWaitMaxBytes = 21 [(ControlOptions) = {
+            Description: "Memory the requests waiting for the failing Bridge pile to leave data quorum may hold on a node, bytes; the errors of the requests beyond it are returned at once",
             MinValue: 0,
             MaxValue: 68719476736,
             DefaultValue: 268435456 }];

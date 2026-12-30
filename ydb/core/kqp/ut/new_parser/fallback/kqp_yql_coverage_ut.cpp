@@ -192,6 +192,33 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         f.Check("$q = (SELECT RandomUuid(1) AS value); SELECT COALESCE($q == $q, false);", "[[%true]]");
     }
 
+    Y_UNIT_TEST(CorrelatedAggregatesWithMixedDomainKeyTypes) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE t (id Int32 NOT NULL, x Int32, y Int64, u Uint32, z Uint64, PRIMARY KEY(id));");
+        f.Run("UPSERT INTO t (id, x, y, u, z) VALUES "
+            "(1, NULL, 4294967297l, 1u, 4294967297ul), (2, 2, 2l, 2u, 2ul), (3, 3, 4294967298l, 3u, 3ul);");
+
+        for (const TString& pragma : {TString(), TString("PRAGMA ydb.EnableBlockHashJoinEqualNulls = 'false'; "),
+                                      TString("PRAGMA ydb.UseBlockHashJoin = 'false'; ")}) {
+            // Neither out-of-range Int64 can match the NULL binding or duplicate its row.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.y = o.x) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;#]]");
+            // Signed and unsigned keys need the same representation before serialization.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.x = o.u) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;[3]]]");
+            // An out-of-range Uint64 cannot match the NULL Int32 capture.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX(i.id) FROM t AS i WHERE i.z = o.x) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;[3]]]");
+            // Both levels must keep the original Uint32 key when binding it to Int64 and Uint64.
+            f.Check(pragma + "SELECT o.id, (SELECT MAX((SELECT MAX(j.id) FROM t AS j WHERE j.z = o.u)) "
+                "FROM t AS i WHERE i.y = o.u) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;#];[2;[2]];[3;#]]");
+            // A failed cast must be discarded before restoring a required capture and counting its rows.
+            f.Check(pragma + "SELECT o.id, (SELECT COUNT(*) FROM t AS i WHERE i.z = o.id) AS v FROM t AS o ORDER BY o.id;",
+                "[[1;[0u]];[2;[1u]];[3;[1u]]]");
+        }
+    }
+
     Y_UNIT_TEST(TemporaryTablesUseSessionMetadata) {
         TCoverageFixture f(true);
         f.Schema("CREATE TABLE `/Root/session_table` (k Int64 NOT NULL, v Int64, PRIMARY KEY(k));");

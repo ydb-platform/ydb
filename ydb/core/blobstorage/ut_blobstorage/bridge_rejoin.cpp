@@ -646,6 +646,12 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
                     ev->Recipient == targetProxyId) {
                 heldAssimilation.emplace_back(nodeId, std::move(ev));
                 return false;
+            } else if (holdTargetCheck && ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilateResult) {
+                for (auto& blob : ev->Get<TEvBlobStorage::TEvAssimilateResult>()->Blobs) {
+                    if (blob.Id == checkedId) {
+                        blob.Complete = false; // the syncer checks only such blobs
+                    }
+                }
             } else if (holdTargetCheck && ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult) {
                 auto* msg = ev->Get<TEvBlobStorage::TEvGetResult>();
                 if (msg->GroupId == target.GetRawId() && msg->Status == NKikimrProto::OK) {

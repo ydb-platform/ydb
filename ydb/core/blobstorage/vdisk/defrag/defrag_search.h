@@ -12,6 +12,17 @@ namespace NKikimr {
     namespace NDefrag {
         static constexpr TDuration MaxSnapshotHoldDuration = TDuration::Seconds(30);
         static constexpr TDuration WorkQuantum = TDuration::MilliSeconds(10);
+
+        template<typename TSnap, typename TCallback>
+        void ForEachStripeSst(const TSnap& snap, TCallback&& callback) {
+            typename std::decay_t<decltype(snap.SliceSnap)>::TSstIterator it(&snap.SliceSnap);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                const auto& sst = *it.Get().SstPtr;
+                if (!sst.HeapStripe.Empty()) {
+                    callback(sst);
+                }
+            }
+        }
     }
 
     struct TChunksToDefrag {
@@ -75,17 +86,6 @@ namespace NKikimr {
         NMatrix::TVectorType SeenParts;
         std::array<std::tuple<ui64, TDiskPart, const TLevelSegment*>, TErasureType::MaxTotalParts> PartInfo;
 
-        template<typename TSnap>
-        static void CollectStripeSsts(const TSnap& snap, std::vector<TDiskPart>& extents) {
-            typename std::decay_t<decltype(snap.SliceSnap)>::TSstIterator it(&snap.SliceSnap);
-            for (it.SeekToFirst(); it.Valid(); it.Next()) {
-                const TDiskPart& hs = it.Get().SstPtr->HeapStripe;
-                if (!hs.Empty()) {
-                    extents.push_back(hs);
-                }
-            }
-        }
-
     public:
         TDefragScanner(THullDsSnap&& fullSnap, std::optional<TKeyLogoBlob> seek = std::nullopt,
                 bool collectStripeSsts = false)
@@ -103,8 +103,9 @@ namespace NKikimr {
             }
             if (collectStripeSsts) {
                 // Blocks/Barriers SSTs on the stripe heap occupy bytes that a LogoBlobs-only scan never sees.
-                CollectStripeSsts(FullSnap.BlocksSnap, StripeSstExtents);
-                CollectStripeSsts(FullSnap.BarriersSnap, StripeSstExtents);
+                auto collect = [&](const auto& sst) { StripeSstExtents.push_back(sst.HeapStripe); };
+                NDefrag::ForEachStripeSst(FullSnap.BlocksSnap, collect);
+                NDefrag::ForEachStripeSst(FullSnap.BarriersSnap, collect);
             }
             FullSnap.BarriersSnap.Destroy();
             FullSnap.BlocksSnap.Destroy();
@@ -539,6 +540,19 @@ namespace NKikimr {
 
         void SetLockedChunks(THashSet<ui32> lockedChunks) {
             LockedChunks = std::move(lockedChunks);
+        }
+
+        auto GetStripeTablesToCompact(const THullDsSnap& snap) const {
+            auto collect = [&](const auto& db) {
+                THashSet<ui64> tables;
+                NDefrag::ForEachStripeSst(db, [&](const auto& sst) {
+                    if (LockedChunks.contains(sst.HeapStripe.ChunkIdx)) {
+                        tables.insert(sst.AssignedSstId);
+                    }
+                });
+                return tables;
+            };
+            return std::pair{collect(snap.BlocksSnap), collect(snap.BarriersSnap)};
         }
 
         std::vector<TDefragRecord> GetRecordsToRewrite() { return std::move(RecsToRewrite); }

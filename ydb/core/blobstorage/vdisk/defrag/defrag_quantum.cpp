@@ -232,7 +232,14 @@ namespace NKikimr {
                         {"actorId", SelfActorId},
                         {"tablesToCompact", tablesToCompact},
                         {"needsFreshCompaction", needsFreshCompaction});
-                    Compact(std::move(tablesToCompact), needsFreshCompaction);
+                    Compact(EHullDbType::LogoBlobs, std::move(tablesToCompact), needsFreshCompaction);
+                }
+
+                // Deferred compaction only covers LogoBlobs. Shredding compacts its own metadata SSTs.
+                if (std::ranges::any_of(lockedChunks, [](const auto& chunk) { return chunk.SlotSize == 0; })) {
+                    auto [blocks, barriers] = findRecords.GetStripeTablesToCompact(GetSnapshot(/*indexOnly=*/true));
+                    Compact(EHullDbType::Blocks, std::move(blocks));
+                    Compact(EHullDbType::Barriers, std::move(barriers));
                 }
             }
 
@@ -245,8 +252,8 @@ namespace NKikimr {
             Send(ParentActorId, NActors::NewEvent<TEvDefragQuantumResult>(std::move(stat)));
         }
 
-        THullDsSnap GetSnapshot() {
-            Send(DCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(false));
+        THullDsSnap GetSnapshot(bool indexOnly = false) {
+            Send(DCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(indexOnly));
             return std::move(WaitForSpecificEvent<TEvTakeHullSnapshotResult>(&TDefragQuantum::ProcessUnexpectedEvent)->Get()->Snap);
         }
 
@@ -275,11 +282,11 @@ namespace NKikimr {
             return res->Get()->StripeChunks;
         }
 
-        void Compact(THashSet<ui64> tablesToCompact, bool needsFreshCompaction) {
+        void Compact(EHullDbType db, THashSet<ui64> tablesToCompact, bool needsFreshCompaction = false) {
             if (tablesToCompact) {
-                Send(DCtx->SkeletonId, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, std::move(tablesToCompact)), false);
+                Send(DCtx->SkeletonId, TEvCompactVDisk::Create(db, std::move(tablesToCompact)), false);
             } else if (needsFreshCompaction) {
-                Send(DCtx->SkeletonId, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY));
+                Send(DCtx->SkeletonId, TEvCompactVDisk::Create(db, TEvCompactVDisk::EMode::FRESH_ONLY));
             } else {
                 return; // nothing to do
             }

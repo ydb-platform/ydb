@@ -474,3 +474,11 @@ message TEvShredInfoResponse {
 
 message TEvShredManualStartupRequest {
 }
+
+// Stored in TxInFlightV2.ExtraBytes. Consecutive groups in ascending ShardIdx
+// order own distinct transaction ids, fixed before preparing the first shard.
+message TExportDropPlan {
+    optional uint32 ShardsPerPlan = 1;
+    repeated fixed64 TxIds = 2;
+    optional uint32 NextGroup = 3;
+}

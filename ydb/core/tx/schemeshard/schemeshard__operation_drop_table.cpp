@@ -5,6 +5,9 @@
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
+#include <ydb/core/tx/tx.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -65,6 +68,26 @@ public:
 
 private:
     TOperationId OperationId;
+    TString TxBody;
+    size_t NextShard = 0;
+
+    void SendMore(TTxState& txState, TOperationContext& context) {
+        const auto& plan = txState.ExportDropPlan;
+        const size_t count = txState.Shards.size();
+        const size_t prepared = count - txState.ShardsInProgress.size();
+        const auto limit = plan ? Min(count, prepared + plan->GetShardsPerPlan()) : count;
+        while (NextShard < limit) {
+            const auto idx = txState.Shards[NextShard].Idx;
+            const auto tablet = context.SS->ShardInfos.at(idx).TabletID;
+            auto id = OperationId;
+            if (plan) {
+                id = TOperationId(TTxId(plan->GetTxIds(NextShard / plan->GetShardsPerPlan())), FirstSubTxId);
+            }
+            auto event = context.SS->MakeDataShardProposal(txState.TargetPathId, id, TxBody, context.Ctx);
+            context.OnComplete.BindMsgToPipe(OperationId, tablet, idx, event.Release());
+            ++NextShard;
+        }
+    }
 
 public:
     TDropParts(TOperationId id)
@@ -79,13 +102,24 @@ public:
             {"message", ev->Get()->Record.ShortDebugString()},
         );
 
-        if (!NTableState::CollectProposeTransactionResults(OperationId, ev, context)) {
-            return false;
-        }
-
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxDropTable);
+        if (txState->ExportDropPlan) {
+            // An earlier SchemeShard incarnation may already have prepared
+            // more shards. Only replies to the open window can advance it.
+            const auto idx = context.SS->GetShardIdx(TTabletId(ev->Get()->Record.GetOrigin()));
+            if (!NextShard || txState->Shards[NextShard - 1].Idx < idx) {
+                return false;
+            }
+        }
+        if (!NTableState::CollectProposeTransactionResults(OperationId, ev, context)) {
+            if (txState->ExportDropPlan) {
+                SendMore(*txState, context);
+            }
+            return false;
+        }
+
         Y_ABORT_UNLESS(txState->MinStep);
 
         return true;
@@ -106,7 +140,7 @@ public:
 
         txState->ClearShardsInProgress();
 
-        TString txBody;
+        NextShard = 0;
         {
             TPathId pathId = txState->TargetPathId;
             Y_ABORT_UNLESS(context.SS->PathsById.contains(pathId));
@@ -120,19 +154,12 @@ public:
             tx.MutableDropTable()->SetId_Deprecated(pathId.LocalPathId);
             pathId.ToProto(tx.MutableDropTable()->MutablePathId());
             tx.MutableDropTable()->SetName(path->Name);
-            Y_PROTOBUF_SUPPRESS_NODISCARD tx.SerializeToString(&txBody);
+            TxBody = tx.SerializeAsString();
         }
 
         Y_ABORT_UNLESS(txState->Shards.size());
-        for (ui32 i = 0; i < txState->Shards.size(); ++i) {
-            auto idx = txState->Shards[i].Idx;
-            auto datashardId = context.SS->ShardInfos[idx].TabletID;
-
-            auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, txBody, context.Ctx);
-            context.OnComplete.BindMsgToPipe(OperationId, datashardId, idx, event.Release());
-        }
-
         txState->UpdateShardsInProgress(TTxState::DropParts);
+        SendMore(*txState, context);
         return false;
     }
 };
@@ -189,6 +216,13 @@ public:
         TTxState* txState = context.SS->FindTx(OperationId);
         Y_ABORT_UNLESS(txState);
         Y_ABORT_UNLESS(txState->TxType == TTxState::TxDropTable);
+
+        if (txState->ExportDropPlan) {
+            // Every participant has durably prepared DROP and rejects new
+            // data transactions. Order the logical removal on SchemeShard.
+            context.OnComplete.ProposeToCoordinator(OperationId, txState->TargetPathId, txState->MinStep);
+            return false;
+        }
 
         TSet<TTabletId> shardSet;
         for (const auto& shard : txState->Shards) {
@@ -324,6 +358,99 @@ public:
     }
 };
 
+// Keep the regular DROP lifecycle, including the publication barrier, the
+// durable SchemaChanged handshake, and PreOffline / borrowed part returns.
+// Only the coordinator plans after logical removal are issued in groups.
+class TWaitDropParts final : public NTableState::TProposedWaitParts {
+    using TBase = NTableState::TProposedWaitParts;
+    const TOperationId OperationId;
+    bool Submitted = false;
+    size_t FirstPending = 0;
+
+    void Advance(TTxState& tx, TOperationContext& context) {
+        auto& plan = *tx.ExportDropPlan;
+        const size_t width = plan.GetShardsPerPlan();
+        const auto first = plan.GetNextGroup();
+        auto group = first;
+
+        while (group < plan.TxIdsSize()) {
+            const auto child = TTxId(plan.GetTxIds(group));
+            const auto coordinator = context.SS->SelectCoordinator(child, tx.TargetPathId);
+            const TPipeMessageId cookie(0, child);
+            const auto begin = width * group;
+            const auto end = Min(begin + width, tx.Shards.size());
+            FirstPending = Max(FirstPending, begin);
+            while (FirstPending < end && !tx.ShardsInProgress.contains(tx.Shards[FirstPending].Idx)) {
+                ++FirstPending;
+            }
+
+            if (FirstPending < end) {
+                if (!Submitted) {
+                    // Retry the identical affected set even if some answers
+                    // were received before a SchemeShard restart.
+                    auto message = MakeHolder<TEvTxProxy::TEvProposeTransaction>(
+                        ui64(coordinator), ui64(child), 0, ui64(tx.PlanStep), Max<ui64>());
+                    auto* proposal = message->Record.MutableTransaction();
+                    proposal->SetIgnoreLowDiskSpace(true);
+                    for (size_t i = begin; i < end; ++i) {
+                        auto* affected = proposal->AddAffectedSet();
+                        affected->SetTabletId(ui64(context.SS->ShardInfos.at(tx.Shards[i].Idx).TabletID));
+                        affected->SetFlags(TEvTxProxy::TEvProposeTransaction::AffectedWrite);
+                    }
+                    context.OnComplete.BindMsgToPipe(OperationId, coordinator, cookie, message.Release());
+                    Submitted = true;
+                }
+                break;
+            }
+
+            context.OnComplete.UnbindMsgFromPipe(OperationId, coordinator, cookie);
+            Submitted = false;
+            ++group;
+        }
+
+        if (group != first) {
+            // Persist the cursor in the same commit that authorizes the next
+            // send. Completed groups keep retrying notifications until the
+            // parent commits the final ACKs, just like ordinary DROP.
+            using TTable = Schema::TxInFlightV2;
+            NIceDb::TNiceDb db(context.GetDB());
+            plan.SetNextGroup(group);
+            db.Table<TTable>().Key(OperationId.GetTxId(), OperationId.GetSubTxId()).Update(
+                NIceDb::TUpdate<TTable::ExtraBytes>(plan.SerializeAsString()));
+        }
+    }
+
+public:
+    explicit TWaitDropParts(TOperationId opId)
+        : TBase(opId)
+        , OperationId(opId)
+    {}
+
+    using TBase::HandleReply;
+
+    bool ProgressState(TOperationContext& context) override {
+        if (TBase::ProgressState(context)) {
+            return true;
+        }
+        auto& tx = *context.SS->FindTx(OperationId);
+        if (tx.ExportDropPlan) {
+            Advance(tx, context);
+        }
+        return false;
+    }
+
+    bool HandleReply(TEvDataShard::TEvSchemaChanged::TPtr& ev, TOperationContext& context) override {
+        if (TBase::HandleReply(ev, context)) {
+            return true;
+        }
+        auto& tx = *context.SS->FindTx(OperationId);
+        if (tx.ExportDropPlan && tx.ReadyForNotifications) {
+            Advance(tx, context);
+        }
+        return false;
+    }
+};
+
 class TProposedDeletePart: public TSubOperationState {
 public:
     virtual const char* Name() const override final { return "TProposedDeletePart"; }
@@ -344,7 +471,7 @@ public:
         YDB_LOG_INFO_CTX(context.Ctx, "");
 
         THolder<TEvDataShard::TEvSchemaChangedResult> event = MakeHolder<TEvDataShard::TEvSchemaChangedResult>();
-        event->Record.SetTxId(ui64(OperationId.GetTxId()));
+        event->Record.SetTxId(ev->Get()->Record.GetTxId());
 
         context.OnComplete.Send(ackTo, std::move(event));
         return false;
@@ -406,7 +533,7 @@ class TDropTable: public TSubOperation {
         case TTxState::DeletePathBarrier:
             return MakeHolder<TDeleteTableBarrier>(OperationId);
         case TTxState::ProposedWaitParts:
-            return MakeHolder<NTableState::TProposedWaitParts>(OperationId);
+            return MakeHolder<TWaitDropParts>(OperationId);
         case TTxState::Done:
         case TTxState::ProposedDeleteParts:
             return MakeHolder<TProposedDeletePart>(OperationId);
@@ -550,6 +677,11 @@ public:
 
     void AbortPropose(TProposeContext& context) override {
         YDB_LOG_NOTICE_CTX(context.Ctx, "");
+        // The commit size limit is checked after PersistTxState. The database
+        // rollback restores the fence, but the routing map is in memory.
+        if (const auto* tx = context.SS->FindTx(OperationId); tx && tx->ExportDropPlan) {
+            context.SS->UnregisterExportDrop(*tx);
+        }
     }
 
     void AbortUnsafe(TTxId forceDropTxId, TOperationContext& context) override {

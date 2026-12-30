@@ -6,6 +6,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/tx/schemeshard/olap/operations/local_index_helpers.h>
@@ -1434,6 +1435,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_MaxIncompatibleChange, Self->MaxIncompatibleChange));
+        Self->RecoveringExportDrops = Self->MaxIncompatibleChange & Schema::ExportDropInProgress;
+        Self->MaxIncompatibleChange &= ~Schema::ExportDropInProgress;
         if (Self->MaxIncompatibleChange > Schema::MaxIncompatibleChangeSupported) {
             YDB_LOG_ERROR_CTX(ctx, "TTxInit: unsupported changes detected, restarting",
                 {"MaxIncompatibleChange", Self->MaxIncompatibleChange},
@@ -4015,6 +4018,24 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         // disabled afterwards
         THashSet<TOperationId> skippedOrphanTxs;
         THashSet<TTxId> skippedOrphanTxIds;
+        bool skippedExportDrop = false;
+
+        auto rejectExportDrop = [&](TOperationId opId, TStringBuf reason, ui64 child = 0, TShardIdx shard = InvalidShardIdx) {
+            const auto* tx = Self->FindTx(opId);
+            YDB_LOG_ERROR_CTX(ctx, "TTxInit: invalid export DROP plan, restarting",
+                {"schemeshard", Self->TabletID()},
+                {"operationId", opId},
+                {"pathId", tx ? tx->TargetPathId : InvalidPathId},
+                {"state", tx ? ui32(tx->State) : 0},
+                {"childTxId", child},
+                {"shardIdx", shard},
+                {"reason", reason},
+            );
+            txc.DB.RollbackChanges();
+            Self->BreakTabletAndRestart(ctx);
+            Broken = true;
+            return true;
+        };
 
         // Read in-flight txid
         {
@@ -4063,6 +4084,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                             {"TxType", TTxState::TypeName(txState.TxType)},
                             {"pathId", orphanTarget ? txState.TargetPathId : txState.SourcePathId},
                         );
+                        if (txState.TxType == TTxState::TxDropTable && !extraData.empty()) {
+                            skippedExportDrop = true;
+                        }
                         Self->PersistRemoveTx(db, operationId, txState);
                         skippedOrphanTxs.insert(operationId);
                         skippedOrphanTxIds.insert(operationId.GetTxId());
@@ -4070,6 +4094,30 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         if (!txInFlightRowset.Next())
                             return false;
                         continue;
+                    }
+                }
+
+                if (txState.TxType == TTxState::TxDropTable && !extraData.empty()) {
+                    if (!Self->RecoveringExportDrops) {
+                        return rejectExportDrop(operationId, "missing compatibility bit");
+                    }
+                    if (!operationId || operationId.GetSubTxId() != FirstSubTxId || txState.SourcePathId ||
+                        !Self->PathsById.contains(txState.TargetPathId) || !Self->IsBackupTable(txState.TargetPathId)) {
+                        return rejectExportDrop(operationId, "invalid parent operation or target");
+                    }
+                    txState.ExportDropPlan = std::make_shared<NKikimrScheme::TExportDropPlan>();
+                    if (!txState.ExportDropPlan->ParseFromString(extraData)) {
+                        return rejectExportDrop(operationId, "invalid plan encoding");
+                    }
+                    const auto state = txState.State;
+                    const bool preparing = state == TTxState::DropParts || state == TTxState::Propose;
+                    const bool publishing = state == TTxState::WaitShadowPathPublication || state == TTxState::DeletePathBarrier;
+                    const bool physical = state == TTxState::ProposedWaitParts ||
+                        state == TTxState::ProposedDeleteParts || state == TTxState::Done;
+                    const bool planned = txState.PlanStep != InvalidStepId;
+                    if ((!preparing && !publishing && !physical) || planned != (publishing || physical) ||
+                        (planned && txState.PlanStep < txState.MinStep) || (!physical && txState.ExportDropPlan->GetNextGroup())) {
+                        return rejectExportDrop(operationId, "inconsistent DROP phase, step or cursor");
                     }
                 }
 
@@ -4447,6 +4495,18 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                                << ", shardIdx: " << shardIdx
                                << ", txId: " << operationId.GetTxId());
 
+                if (txState->ExportDropPlan) {
+                    const auto* shard = Self->ShardInfos.FindPtr(shardIdx);
+                    const bool finished = txState->State == TTxState::Done || txState->State == TTxState::ProposedDeleteParts;
+                    const bool validShard = shard
+                        ? shard->PathId == txState->TargetPathId && shard->TabletType == ETabletType::DataShard &&
+                            shard->TabletID != InvalidTabletId && ui64(shard->TabletID)
+                        : finished; // Only the final cleanup may have lost a participant.
+                    if (!shardIdx || !validShard || (operation != TTxState::DropParts && operation != TTxState::ProposedWaitParts)) {
+                        return rejectExportDrop(operationId, "invalid DROP participant", 0, shardIdx);
+                    }
+                }
+
                 // shard no present in ShardInfos if it is deleted, type unknown
                 auto type = Self->ShardInfos.contains(shardIdx) ? Self->ShardInfos.at(shardIdx).TabletType : ETabletType::TypeInvalid;
                 txState->Shards.emplace_back(TTxState::TShardOperation(shardIdx, type, operation));
@@ -4510,6 +4570,55 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         txState->SourcePathRef.Reset(Self, txState->SourcePathId, "transaction source path");
                     }
                 }
+            }
+        }
+
+        if (Self->RecoveringExportDrops) {
+            THashSet<TTxId> children;
+            THashSet<TPathId> targets;
+            for (auto& [opId, txState] : Self->TxInFlight) {
+                if (!txState.ExportDropPlan) {
+                    continue;
+                }
+                const auto& plan = *txState.ExportDropPlan;
+                const size_t width = plan.GetShardsPerPlan();
+                const size_t groups = plan.TxIdsSize();
+                if (Self->Operations.at(opId.GetTxId())->Parts.size() != 1 || !targets.insert(txState.TargetPathId).second) {
+                    return rejectExportDrop(opId, "multiple parts or duplicate DROP target");
+                }
+                if (!width || txState.Shards.size() <= width || (txState.Shards.size() - 1) / width + 1 != groups ||
+                    plan.GetNextGroup() > groups) {
+                    return rejectExportDrop(opId, "inconsistent group count, width or cursor");
+                }
+                for (ui64 child : plan.GetTxIds()) {
+                    const TTxId id(child);
+                    if (!child || Self->Operations.contains(id) || !children.insert(id).second) {
+                        return rejectExportDrop(opId, "invalid or duplicate child id", child);
+                    }
+                }
+                THashSet<TShardIdx> participants;
+                for (const auto& shard : txState.Shards) {
+                    if (!participants.insert(shard.Idx).second) {
+                        return rejectExportDrop(opId, "duplicate participant", 0, shard.Idx);
+                    }
+                }
+                for (const auto* part : Self->Tables.at(txState.TargetPathId)->GetPartitions()) {
+                    if (!participants.erase(part->ShardIdx)) {
+                        return rejectExportDrop(opId, "missing participant", 0, part->ShardIdx);
+                    }
+                }
+                if (!participants.empty()) {
+                    return rejectExportDrop(opId, "unexpected participant", 0, *participants.begin());
+                }
+                Self->RegisterExportDrop(opId, txState);
+            }
+            Self->RecoveringExportDrops = false;
+            if (Self->ExportDropParents.empty()) {
+                // Orphan cleanup during load may have removed the last operation.
+                if (!skippedExportDrop) {
+                    return rejectExportDrop(InvalidOperationId, "compatibility bit without a plan");
+                }
+                Self->PersistIncompatibleChanges(db);
             }
         }
 

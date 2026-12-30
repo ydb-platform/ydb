@@ -702,7 +702,10 @@ void AckAllSchemaChanges(const TOperationId &operationId, TTxState &txState, TOp
         );
 
         auto event = MakeHolder<TEvDataShard::TEvSchemaChangedResult>();
-        event->Record.SetTxId(ui64(operationId.GetTxId()));
+        // A grouped export drop has one parent operation, but DataShard
+        // tracks the transaction id of its own group until this ack.
+        const auto txId = txState.ExportDropPlan ? txState.ExportDropTxId(shardIdx) : operationId.GetTxId();
+        event->Record.SetTxId(ui64(txId));
 
         context.OnComplete.Send(ackTo, std::move(event), ui64(shardIdx.GetLocalId()));
     }

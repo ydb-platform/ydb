@@ -822,6 +822,8 @@ void TSchemeShard::Clear() {
     BackupReplyFlushScheduled = false;
     Publications.clear();
     TxInFlight.clear();
+    RecoveringExportDrops = false;
+    ExportDropParents.clear();
 
     ShardInfos.clear();
     AdoptedShards.clear();
@@ -2301,20 +2303,27 @@ void TSchemeShard::BumpIncompatibleChanges(NIceDb::TNiceDb& db, ui64 incompatibl
         Y_VERIFY_S(incompatibleChange <= Schema::MaxIncompatibleChangeSupported,
             "Attempting to bump incompatible changes to " << incompatibleChange <<
             ", but maximum supported change is " << Schema::MaxIncompatibleChangeSupported);
-        // We add a special path on the first incompatible change, which breaks
-        // all versions that don't know about incompatible changes. Newer
-        // versions will just skip this non-sensible entry.
-        if (MaxIncompatibleChange == 0) {
-            db.Table<Schema::Paths>().Key(0).Update(
-                NIceDb::TUpdate<Schema::Paths::ParentId>(0),
-                NIceDb::TUpdate<Schema::Paths::Name>("/incompatible/"));
-        }
-        // Persist a new maximum incompatible change, this will cause older
-        // versions to stop gracefully instead of working inconsistently.
-        db.Table<Schema::SysParams>().Key(Schema::SysParam_MaxIncompatibleChange).Update(
-            NIceDb::TUpdate<Schema::SysParams::Value>(ToString(incompatibleChange)));
         MaxIncompatibleChange = incompatibleChange;
+        PersistIncompatibleChanges(db);
     }
+}
+
+void TSchemeShard::PersistIncompatibleChanges(NIceDb::TNiceDb& db) {
+    // Older versions that predate the compatibility check stop on the
+    // sentinel path. Later readers reject unsupported levels at startup.
+    ui64 level = MaxIncompatibleChange;
+    if (RecoveringExportDrops || !ExportDropParents.empty()) {
+        level |= Schema::ExportDropInProgress;
+    }
+    if (level) {
+        db.Table<Schema::Paths>().Key(0).Update(
+            NIceDb::TUpdate<Schema::Paths::ParentId>(0),
+            NIceDb::TUpdate<Schema::Paths::Name>("/incompatible/"));
+    } else {
+        db.Table<Schema::Paths>().Key(0).Delete();
+    }
+    db.Table<Schema::SysParams>().Key(Schema::SysParam_MaxIncompatibleChange).Update(
+        NIceDb::TUpdate<Schema::SysParams::Value>(ToString(level)));
 }
 
 void TSchemeShard::PersistTableIndex(NIceDb::TNiceDb& db, const TPathId& pathId) {
@@ -3098,6 +3107,31 @@ void TSchemeShard::PersistDropStep(NIceDb::TNiceDb& db, const TPathId pathId, TS
     }
 }
 
+void TSchemeShard::RegisterExportDrop(TOperationId opId, TTxState& txState) {
+    txState.SortExportDropShards();
+    // Fresh ids come from the allocator. Recovery validates uniqueness
+    // across all parent and child operations before resuming execution.
+    for (ui64 child : txState.ExportDropPlan->GetTxIds()) {
+        ExportDropParents.emplace(TTxId(child), opId);
+    }
+}
+
+void TSchemeShard::UnregisterExportDrop(const TTxState& txState) {
+    for (ui64 child : txState.ExportDropPlan->GetTxIds()) {
+        ExportDropParents.erase(TTxId(child));
+    }
+}
+
+TOperationId TSchemeShard::FindExportDropParent(TTxId txId, TTabletId tabletId) {
+    if (const auto* parent = ExportDropParents.FindPtr(txId)) {
+        auto* tx = FindTx(*parent);
+        if (tx && tx->ExportDropPlan && tx->ExportDropTxId(GetShardIdx(tabletId)) == txId) {
+            return *parent;
+        }
+    }
+    return InvalidOperationId;
+}
+
 void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) {
     Y_ABORT_UNLESS(TxInFlight.contains(opId));
     TTxState& txState = TxInFlight.at(opId);
@@ -3105,7 +3139,14 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
     Y_ABORT_UNLESS(txState.TxType != TTxState::TxInvalid);
     Y_ABORT_UNLESS(txState.State != TTxState::Invalid);
     TString extraData;
-    if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
+    if (txState.ExportDropPlan) {
+        const bool first = ExportDropParents.empty();
+        RegisterExportDrop(opId, txState);
+        if (first) {
+            PersistIncompatibleChanges(db);
+        }
+        extraData = txState.ExportDropPlan->SerializeAsString();
+    } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
         if (txState.ReplicationSourceCleanup != NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP) {
             NKikimrSchemeOp::TDrop drop;
             drop.SetReplicationSourceCleanup(txState.ReplicationSourceCleanup);
@@ -3220,6 +3261,12 @@ void TSchemeShard::PersistTxPlanStep(NIceDb::TNiceDb &db, TOperationId opId, TSt
 }
 
 void TSchemeShard::PersistRemoveTx(NIceDb::TNiceDb& db, const TOperationId opId, const TTxState& txState) {
+    if (txState.ExportDropPlan) {
+        UnregisterExportDrop(txState);
+        if (ExportDropParents.empty()) {
+            PersistIncompatibleChanges(db);
+        }
+    }
     db.Table<Schema::TxInFlightV2>().Key(opId.GetTxId(), opId.GetSubTxId()).Delete();
     for (const auto& shardOp : txState.Shards) {
         PersistRemoveTxShard(db, opId, shardOp.Idx);
@@ -7010,6 +7057,13 @@ void TSchemeShard::Handle(TEvDataShard::TEvSchemaChanged::TPtr& ev, const TActor
     TActorId ackTo = ev->Get()->GetSource();
 
     if (!Operations.contains(txId)) {
+        if (const auto parent = FindExportDropParent(txId, tableId)) {
+            if (!TryBatchBackupReply(parent, ev, PendingBackupSchemaChanged,
+                    AppData(ctx)->SchemeShardConfig.GetBackupSchemaChangedBatchSize(), ctx)) {
+                Execute(CreateTxOperationReply(parent, ev), ctx);
+            }
+            return;
+        }
         YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvSchemaChanged for unknown txId",
             {"txId", txId},
             {"message", ev->Get()->Record.DebugString()},
@@ -7884,6 +7938,13 @@ void TSchemeShard::Handle(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, c
 
     const auto txId = TTxId(ev->Get()->Record.GetTxId());
     if (!Operations.contains(txId)) {
+        if (const auto parent = FindExportDropParent(txId, TTabletId(ev->Get()->Record.GetOrigin()))) {
+            if (!ev->Get()->IsPrepared() || !TryBatchBackupReply(parent, ev, PendingBackupPrepared,
+                    AppData(ctx)->SchemeShardConfig.GetBackupPreparedBatchSize(), ctx)) {
+                Execute(CreateTxOperationReply(parent, ev), ctx);
+            }
+            return;
+        }
         YDB_LOG_WARN_CTX(ctx, "Got TEvDataShard::TEvProposeTransactionResult for unknown txId, ignore it",
             {"txId", txId},
             {"message", ev->Get()->Record.ShortDebugString()},

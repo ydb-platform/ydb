@@ -1,5 +1,4 @@
 #include "datashard_impl.h"
-#include "build_index/build_kind.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
@@ -35,11 +34,8 @@ public:
         const auto pathId = TPathId::FromProto(params.GetPathId());
         Y_ENSURE(pathId.OwnerId == DataShard.GetPathOwnerId());
 
-        const auto kind = GetBuildKind(params);
-        Y_ENSURE(kind != EBuildKind::Invalid);
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
-        Y_ENSURE(tx->GetStep());
 
         TUserTable::TPtr tableInfo;
         if (params.HasIndexDescription()) {
@@ -53,11 +49,6 @@ public:
             }
 
             tableInfo = DataShard.AlterTableAddIndex(ctx, txc, pathId, version, indexDesc);
-        } else if (kind == EBuildKind::WithoutSnapshot) {
-            tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            tableInfo->InitiateGeneratedColumnBuild(params.GetBuildColumnIds(0), params.GetBuildIndexId());
-            NIceDb::TNiceDb db(txc.DB);
-            DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version);
         }
@@ -70,13 +61,15 @@ public:
             DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (kind == EBuildKind::WithSnapshot) {
-            const TSnapshotKey key(pathId, tx->GetStep(), tx->GetTxId());
-            const ui64 flags = TSnapshot::FlagScheme;
+        ui64 step = tx->GetStep();
+        ui64 txId = tx->GetTxId();
+        Y_ENSURE(step != 0);
 
-            DataShard.GetSnapshotManager().AddSnapshot(
-                txc.DB, key, params.GetSnapshotName(), flags, TDuration::Zero());
-        }
+        const TSnapshotKey key(pathId, step, txId);
+        const ui64 flags = TSnapshot::FlagScheme;
+
+        DataShard.GetSnapshotManager().AddSnapshot(
+            txc.DB, key, params.GetSnapshotName(), flags, TDuration::Zero());
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());

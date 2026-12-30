@@ -1,5 +1,4 @@
 #include "datashard_impl.h"
-#include "build_index/build_kind.h"
 #include "cdc_schema_change.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
@@ -7,29 +6,6 @@
 
 namespace NKikimr {
 namespace NDataShard {
-
-void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, EBuildKind kind) {
-    // STORED has no scheme snapshot. Another operation may already own the shared scan slot.
-    const auto* record = kind == EBuildKind::WithoutSnapshot
-        ? ScanManager.Find(buildId)
-        : ScanManager.Get(buildId);
-    if (record) {
-        for (auto scanId : record->ScanIds) {
-            CancelScan(localTid, scanId);
-        }
-        ScanManager.Drop(buildId);
-    }
-
-    if (const auto* info = BuildIndexScanManager.GetScans().FindPtr(buildId)) {
-        NIceDb::TNiceDb db(txc.DB);
-        BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
-    }
-
-    // An earlier progress transaction can still publish its reply before this commit.
-    txc.DB.OnPersistent([this, buildId] {
-        PendingBuildIndexFinalResponses.erase(buildId);
-    });
-}
 
 class TFinalizeBuildIndexUnit : public TExecutionUnit {
     THolder<TEvChangeExchange::TEvRemoveSender> RemoveSender;
@@ -62,17 +38,10 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
-        const auto kind = GetBuildKind(params);
-        Y_ENSURE(kind != EBuildKind::Invalid);
-        if (kind == EBuildKind::WithSnapshot) {
-            Y_ENSURE(params.GetSnapshotStep() != 0);
-        }
-
-        const auto& outcome = params.GetOutcome();
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
-        if (outcome.HasApply()) {
-            const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
+        if (params.HasOutcome() && params.GetOutcome().HasApply()) {
+            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
@@ -80,8 +49,8 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (outcome.HasCancel()) {
-            const auto indexPathId = TPathId::FromProto(outcome.GetCancel().GetIndexPathId());
+        } else if (params.HasOutcome() && params.GetOutcome().HasCancel()) {
+            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
             Y_ENSURE(userTables.contains(pathId.LocalPathId));
@@ -91,14 +60,10 @@ public:
 
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
+            // DEFAULT column builds carry no outcome. Successful builds make their columns ready;
+            // cancelled builds have already dropped their columns.
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (kind == EBuildKind::WithoutSnapshot) {
-                schemaChanged = tableInfo->PublishGeneratedColumn(params.GetBuildColumnIds(0), params.GetBuildIndexId());
-                Y_ENSURE(schemaChanged,
-                    "Cannot publish generated column for build " << params.GetBuildIndexId() << " on table " << pathId);
-            } else {
-                schemaChanged = tableInfo->FinishColumnBuilding();
-            }
+            schemaChanged = tableInfo->FinishColumnBuilding();
             NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }
@@ -115,15 +80,20 @@ public:
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
-        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc, kind);
-        if (kind == EBuildKind::WithSnapshot) {
-            const TSnapshotKey key(pathId, params.GetSnapshotStep(), params.GetSnapshotTxId());
-            DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
+        ui64 step = params.GetSnapshotStep();
+        ui64 txId = params.GetSnapshotTxId();
+        Y_ENSURE(step != 0);
 
-            if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
-                const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());
-                DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, extraKey);
-            }
+        const ui64 buildIndexId = params.GetBuildIndexId();
+        const auto* scan = DataShard.GetScanManager().Get(buildIndexId);
+        DataShard.CleanupBuildIndexScan(txc, tableInfo->LocalTid, buildIndexId, scan);
+
+        const TSnapshotKey key(pathId, step, txId);
+        DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
+
+        if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
+            const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());
+            DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, extraKey);
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

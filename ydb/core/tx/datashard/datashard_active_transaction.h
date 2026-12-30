@@ -60,6 +60,8 @@ struct TSchemaOperation {
         ETypeRotateCdcStream = 19,
         ETypeTruncate = 20,
         ETypePrepareIndexValidation = 21,
+        ETypeInitiateBuildGeneratedColumn = 22,
+        ETypeFinalizeBuildGeneratedColumn = 23,
 
         ETypeUnknown = Max<ui32>()
     };
@@ -111,6 +113,8 @@ struct TSchemaOperation {
     bool IsInitiateBuildIndex() const { return Type == ETypeInitiateBuildIndex; }
     bool IsPrepareIndexValidation() const { return Type == ETypePrepareIndexValidation; }
     bool IsFinalizeBuildIndex() const { return Type == ETypeFinalizeBuildIndex; }
+    bool IsInitiateBuildGeneratedColumn() const { return Type == ETypeInitiateBuildGeneratedColumn; }
+    bool IsFinalizeBuildGeneratedColumn() const { return Type == ETypeFinalizeBuildGeneratedColumn; }
     bool IsDropIndexNotice() const { return Type == ETypeDropIndexNotice; }
     bool IsMove() const { return Type == ETypeMoveTable; }
     bool IsMoveIndex() const { return Type == ETypeMoveIndex; }

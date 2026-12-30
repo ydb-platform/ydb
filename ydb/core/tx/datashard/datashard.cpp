@@ -1,5 +1,4 @@
 #include "datashard_impl.h"
-#include "build_index/build_kind.h"
 #include "datashard_txs.h"
 #include "datashard_locks_db.h"
 #include "memory_state_migration.h"
@@ -1713,6 +1712,30 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
     );
 }
 
+void TDataShard::CleanupBuildIndexScan(TTransactionContext& txc, ui32 localTid, ui64 buildId, const TScanRecord* scan) {
+    if (scan) {
+        for (auto scanId : scan->ScanIds) {
+            CancelScan(localTid, scanId);
+        }
+        ScanManager.Drop(buildId);
+    }
+
+    if (const auto* info = BuildIndexScanManager.GetScans().FindPtr(buildId)) {
+        NIceDb::TNiceDb db(txc.DB);
+        BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
+    }
+
+    // An earlier progress transaction can still publish its reply before this commit.
+    txc.DB.OnPersistent([this, buildId] {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    });
+}
+
+void TDataShard::CleanupGeneratedColumnScan(TTransactionContext& txc, ui32 localTid, ui64 buildId) {
+    // Another operation may own the scan slot while this column is being published or dropped.
+    CleanupBuildIndexScan(txc, localTid, buildId, ScanManager.Find(buildId));
+}
+
 void TDataShard::SendPendingBuildIndexFinalResponses(const TActorContext& ctx) {
     for (auto& [buildId, response] : PendingBuildIndexFinalResponses) {
         auto copy = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
@@ -2296,7 +2319,7 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     // A restart in PreOffline still replays persisted build reports.
     for (const auto& [_, column] : ti->second->Columns) {
         if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
-            CleanupBuildIndexScan(ti->second->LocalTid, column.BuildIndexId, txc, EBuildKind::WithoutSnapshot);
+            CleanupGeneratedColumnScan(txc, ti->second->LocalTid, column.BuildIndexId);
         }
     }
 

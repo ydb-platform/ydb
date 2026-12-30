@@ -67,6 +67,7 @@ THolder<TExecutionUnit> CreateDropVolatileSnapshotUnit(TDataShard &dataShard, TP
 THolder<TExecutionUnit> CreateInitiateBuildIndexUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreatePrepareIndexValidationUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreateFinalizeBuildIndexUnit(TDataShard &dataShard, TPipeline &pipeline);
+THolder<TExecutionUnit> CreateBuildGeneratedColumnUnit(TDataShard& dataShard, TPipeline& pipeline);
 THolder<TExecutionUnit> CreateDropIndexNoticeUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreateMoveIndexUnit(TDataShard &dataShard, TPipeline &pipeline);
 THolder<TExecutionUnit> CreateMoveTableUnit(TDataShard &dataShard, TPipeline &pipeline);

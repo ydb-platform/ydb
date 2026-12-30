@@ -89,8 +89,6 @@ namespace NDataShard {
 
 extern TStringBuf SnapshotTransferReadSetMagic;
 
-enum class EBuildKind;
-
 using NTabletFlatExecutor::ITransaction;
 using NTabletFlatExecutor::TScanOptions;
 using NLongTxService::TEvLongTxService;
@@ -310,6 +308,7 @@ class TDataShard
     friend class TAlterTableUnit;
     friend class TCheckSchemeTxUnit;
     friend class TFinalizeBuildIndexUnit;
+    friend class TBuildGeneratedColumnUnit;
     friend class TTableScan;
     friend class TKqpScan;
 
@@ -339,7 +338,6 @@ class TDataShard
     friend class THnswIndexBuildUnit;
     friend class TReadTableScan;
     friend class TWaitForStreamClearanceUnit;
-    friend class TInitiateBuildIndexUnit;
     friend class TBuildIndexScan;
     friend class TReadColumnsScan;
     friend class TCondEraseScan;
@@ -1771,9 +1769,11 @@ class TDataShard
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, bool value) const;
     void PersistSys(NIceDb::TNiceDb& db, ui64 key, const TActorId& value) const;
     void PersistUserTable(NIceDb::TNiceDb& db, ui64 tableId, const TUserTable& tableInfo);
-    void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc, EBuildKind kind);
     void PersistUserTableFullCompactionTs(NIceDb::TNiceDb& db, ui64 tableId, ui64 ts);
     void PersistMoveUserTable(NIceDb::TNiceDb& db, ui64 prevTableId, ui64 tableId, const TUserTable& tableInfo);
+
+    void CleanupBuildIndexScan(TTransactionContext& txc, ui32 localTid, ui64 buildId, const TScanRecord* scan);
+    void CleanupGeneratedColumnScan(TTransactionContext& txc, ui32 localTid, ui64 buildId);
 
     void DropAllUserTables(TTransactionContext& txc);
     void PurgeTxTables(TTransactionContext& txc);

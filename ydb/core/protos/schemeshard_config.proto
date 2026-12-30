@@ -64,4 +64,8 @@ message TSchemeShardConfig {
     // Max PREPARED replies per transaction for backup table copies and drops.
     // 0 or 1 disables batching. Values above 256 are capped.
     optional uint32 BackupPreparedBatchSize = 17 [default = 0];
+
+    // Max SchemaChanged notifications per transaction for backup copies and
+    // drops. 0 or 1 disables batching. Values above 256 are capped.
+    optional uint32 BackupSchemaChangedBatchSize = 18 [default = 0];
 }

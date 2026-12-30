@@ -1058,7 +1058,7 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryPlan) {
                 UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Streaming aggregation sources changed for output table /Root/first");
 
                 if (force) {
-                    UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "FORCE=true discards this state");
+                    UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "The query will continue without this state");
                     UNIT_ASSERT(!plan.at(4).GetProgram().HasForeignTaskId());
                     UNIT_ASSERT_VALUES_EQUAL(plan.at(5).GetProgram().GetForeignTaskId(), 5);
                     UNIT_ASSERT_VALUES_EQUAL(plan.at(1).GetSources(0).GetForeignTasksSources(0).GetTaskId(), 1);

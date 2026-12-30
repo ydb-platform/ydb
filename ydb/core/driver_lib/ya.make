@@ -6,6 +6,7 @@ RECURSE(
     federated_query
     http_proxy
     kqp
+    load_test
     long_tx_service
     run
     service_initializer

@@ -24,8 +24,7 @@ EXTERNAL_PREFIXES = frozenset(
 
 PRIVATE_PATTERNS = frozenset(["detail/", "impl/", "internal/", "src/"])
 
-INCLUDE_PATTERN = re.compile(r'#\s*include\s*[<"]([^">]+)[">]')
-COMMENT_PATTERN = re.compile(r"//.*")
+INCLUDE_PATTERN = re.compile(r'#\s*include\s*("[^"]+"|<[^>]+>)')
 ERROR_PATTERNS = re.compile(r"(error:|failed)", re.IGNORECASE)
 
 CORRECT_INCLUDES_RE = re.compile(r"has correct #includes/fwd-decls")
@@ -83,11 +82,15 @@ def is_generated(testing_src: str, build_root: str) -> bool:
 
 
 @lru_cache(maxsize=2048)
+def include_token(line: str) -> Optional[str]:
+    """The literal header token in the directive, excluding any trailing comment."""
+    match = INCLUDE_PATTERN.match(line.lstrip("- \t"))
+    return match.group(1) if match else None
+
+
 def parse_include_line(line: str) -> Optional[str]:
-    """Return include path without quotes/angles if line is an #include."""
-    s = COMMENT_PATTERN.sub("", line.lstrip("- ").strip())
-    m = INCLUDE_PATTERN.match(s)
-    return m.group(1) if m else None
+    token = include_token(line)
+    return token[1:-1] if token else None
 
 
 def _basename(s: str) -> str:
@@ -323,7 +326,7 @@ def process_full_section(
     Process FULL section:
       - 1↔1:
           Drop only headers actually present in removed_includes_1to1
-          (either full path or basename).
+          (same path and include delimiters).
       - N↔M (conflict keys):
           Instead of dropping ALL headers with that key (too aggressive),
           drop only those that were suggested in ADD under the same key
@@ -335,7 +338,6 @@ def process_full_section(
           After filtering, append cleaned headers collected from REMOVE,
           deduplicated by include path and respecting auto-skip.
     """
-    removed_basenames = {_basename(h) for h in removed_includes_1to1}
     kept: List[str] = []
     seen: Set[str] = set()
 
@@ -351,7 +353,7 @@ def process_full_section(
             continue
         if inc in add_conflict_includes:
             continue
-        if inc in removed_includes_1to1 or (base and base in removed_basenames):
+        if include_token(line) in removed_includes_1to1:
             continue
         kept.append(line)
         seen.add(inc)
@@ -439,7 +441,7 @@ def count_key_stats(
 
 def removed_set_from_rem_kept(rem_kept: List[str]) -> Set[str]:
     """Collect includes kept in REMOVE (used to filter 1↔1 from FULL)."""
-    return {inc for _, inc, _ in _preparse_lines(rem_kept) if inc}
+    return {token for line in rem_kept if (token := include_token(line))}
 
 
 def emit_sections(
@@ -522,7 +524,88 @@ def postprocess_ok_and_migration(
 # ------------------------------ builder ------------------------------
 
 
-def build_clean_output(structured_blocks: dict, headers_to_skip: Dict[str, Set[str]], global_removes: Set[str]) -> str:
+@lru_cache(maxsize=256)
+def depends_on_search_origin(header):
+    # A shorter spelling can change where #include_next resumes searching.
+    try:
+        with open(header, "rb") as source:
+            # Preprocessing splices escaped newlines before recognizing directives.
+            contents = re.sub(rb"(?:\\|\?\?/)[ \t\v\f]*(?:\r\n|\n\r|[\r\n])", b"", source.read())
+            return b"include_next" in contents
+    except OSError:
+        return True
+
+
+def unique_header(name, roots, system_paths):
+    """Only rewrite unambiguous non-system headers found without header maps or file aliases."""
+    matches = set()
+    for root in roots:
+        candidate = os.path.join(root, name)
+        if os.path.isfile(root):  # Clang may use a header map instead of a directory.
+            return None
+        if os.path.isfile(candidate):
+            if os.path.islink(candidate) or root in system_paths:
+                return None
+            matches.add(os.path.realpath(candidate))
+    return matches.pop() if len(matches) == 1 else None
+
+
+def prefer_sibling_includes(
+    filename: str,
+    additions: List[str],
+    removals: List[str],
+    full: List[str],
+    source_root: str,
+    include_paths: List[str],
+    system_paths: List[str],
+) -> None:
+    """Keep local spelling when IWYU names the same header relative to the source root."""
+    directory = os.path.dirname(filename)
+    if not directory.startswith(_norm_prefix(source_root)):
+        return
+    relative_dir = os.path.relpath(directory, source_root)
+    for line in additions.copy():
+        token = include_token(line)
+        if not token or not token.startswith('"') or os.path.dirname(token[1:-1]) != relative_dir:
+            continue
+        # Only shorten an unambiguous spelling, regardless of search order.
+        header = token[1:-1]
+        local = os.path.basename(header)
+        short = f'"{local}"'
+        sibling = os.path.join(directory, local)
+        resolved = unique_header(header, (directory, *include_paths), system_paths)
+        if not resolved or os.path.islink(sibling) or not os.path.isfile(sibling):
+            continue
+        if resolved != os.path.realpath(sibling) or depends_on_search_origin(resolved):
+            continue
+
+        def is_local(entry):
+            return include_token(entry) == short
+
+        removed = next(filter(is_local, removals), None)
+        present = any(is_local(entry) and entry not in additions for entry in full)
+        if removed or present:
+            additions.remove(line)
+            if removed and not present:
+                removals.remove(removed)
+        else:
+            additions[additions.index(line)] = line.replace(token, short, 1)
+        for index, entry in enumerate(full):
+            if include_token(entry) == token:
+                full[index] = entry.replace(token, short, 1)
+
+
+def build_clean_output(
+    structured_blocks: dict,
+    headers_to_skip: Dict[str, Set[str]],
+    global_removes: Set[str],
+    source_root: str,
+    include_paths: List[str],
+    quote_paths: List[str],
+    system_paths: List[str],
+    build_root: str,
+    rewrite_paths: bool,
+) -> str:
     """
     Build a cleaned IWYU suggestion text from parsed sections with external-key
     semantics, auto-related filtering, and cross-file migration handling.
@@ -595,7 +678,7 @@ def build_clean_output(structured_blocks: dict, headers_to_skip: Dict[str, Set[s
        - For conflict_keys: drop all FULL includes with those keys; then append
          `rem_for_full` (deduplicated by include path).
        - For valid 1↔1: drop only the headers actually present in REMOVE
-         (match by full path or basename).
+         (match by path and include delimiters).
        - Keep all other lines.
 
     5) OK-case:
@@ -625,6 +708,8 @@ def build_clean_output(structured_blocks: dict, headers_to_skip: Dict[str, Set[s
     out_chunks: List[str] = []
 
     parsed = preparse_all(structured_blocks)
+    normalize = header_normalizer(build_root, quote_paths, include_paths, system_paths)
+    system_roots = tuple(_norm_prefix(os.path.realpath(root)) for root in system_paths)
 
     for file_name, sect in structured_blocks.items():
         add_hdr, rem_hdr, full_hdr = sect["add"]["hdr"], sect["remove"]["hdr"], sect["full"]["hdr"]
@@ -700,10 +785,18 @@ def build_clean_output(structured_blocks: dict, headers_to_skip: Dict[str, Set[s
         if skip_file:
             continue
 
-        if not any(x.strip() for x in (add_kept + rem_kept + full_kept)):
+        # Match migrations by the original path before changing include spelling.
+        # Quoted siblings inherit the search classification of the including file.
+        can_rewrite = rewrite_paths and not os.path.realpath(file_name).startswith(system_roots)
+        if can_rewrite and add_kept:
+            prefer_sibling_includes(
+                file_name, add_kept, rem_kept, full_kept, source_root, quote_paths + include_paths, system_paths
+            )
+        if not any(x.strip() for x in (add_kept + rem_kept)):
             continue
 
-        # Emit
+        for section in (add_kept, rem_kept, full_kept):
+            normalize(os.path.dirname(file_name), section, can_rewrite and section is not rem_kept)
         chunk = emit_sections(add_hdr, add_kept, rem_hdr, rem_kept, full_hdr, full_kept)
         if chunk and any(c.strip() for c in chunk):
             out_chunks.append("\n".join(chunk).rstrip())
@@ -724,6 +817,10 @@ def run_iwyu_command(iwyu_bin: str, filtered_clang_cmd: List[str], verbose: str,
         "--no_fwd_decls",
         "--error",
         "--no_default_mappings",
+        # Shader fragments are literal data inside initializers, not declarations.
+        "--keep=*/shaders/*.vert.inl",
+        "--keep=*/shaders/*.frag.inl",
+        "--keep=*/shaders/*.spv.inl",
     ):
         cmd.extend(["-Xiwyu", arg])
     return subprocess.Popen(stdout=subprocess.PIPE, stderr=subprocess.PIPE, args=cmd)
@@ -739,144 +836,56 @@ def _normalize_paths(text: str, source_root: str) -> str:
     return text.replace(_norm_prefix(source_root), "$(SOURCE_ROOT)/")
 
 
-def extract_include_paths(clang_cmd: List[str]) -> List[str]:
+def extract_include_paths(clang_cmd: List[str], flags=("-I",)) -> List[str]:
     paths = []
-    for arg in clang_cmd:
-        if arg.startswith("-I"):
-            paths.append(arg[2:])
+    args = iter(clang_cmd)
+    for arg in args:
+        for flag in flags:
+            if arg.startswith(flag):
+                directory = arg[len(flag) :] or next(args, "")
+                if directory:
+                    paths.append(directory)
+                break
     return paths
 
 
-def filter_ros_include_paths(include_paths: List[str], source_root: str) -> List[str]:
-    ros_paths = []
-    for path in include_paths:
-        abs_path = path if os.path.isabs(path) else os.path.join(source_root, path)
-        for ros_base in ROS_HEADER_PATHS:
-            ros_full_path = os.path.join(source_root, ros_base)
-            if abs_path.startswith(ros_full_path) or ros_full_path in abs_path:
-                ros_paths.append(abs_path)
-                break
-    return ros_paths
+def header_normalizer(build_root: str, quote_paths: List[str], include_paths: List[str], system_paths: List[str]):
+    """Expand a bare ROS name only if both spellings select the same generated header."""
 
+    generated = os.path.realpath(build_root)
+    has_ros = any(os.path.isdir(os.path.join(generated, prefix)) for prefix in ROS_HEADER_PATHS)
 
-def _iter_headers(root: str):
-    stack = [root]
-    while stack:
-        d = stack.pop()
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
-                    elif e.is_file(follow_symlinks=False) and e.name.endswith(('.h', '.hpp')):
-                        yield e.path
-        except (FileNotFoundError, PermissionError, NotADirectoryError):
-            pass
+    @lru_cache(maxsize=1024)
+    def expand(directory, token):
+        quoted_roots = [directory, *quote_paths, *include_paths]
+        roots = quoted_roots if token.startswith('"') else include_paths
+        original = unique_header(token[1:-1], roots, system_paths)
+        if original:
+            relative = os.path.relpath(original, generated)
+            if relative.startswith(tuple(ROS_HEADER_PATHS)):
+                name = relative[len("sdg/sdc/") :]
+                if unique_header(name, quoted_roots, system_paths) == original and not depends_on_search_origin(
+                    original
+                ):
+                    return f'"{name}"'
+        return token
 
-
-@lru_cache(maxsize=1024)
-def _find_header_once(basename: str, search_root: str) -> Optional[str]:
-    for path in _iter_headers(search_root):
-        if os.path.basename(path) == basename:
-            return path
-    return None
-
-
-@lru_cache(maxsize=1024)
-def normalize_sdg_sdc_header_path(header_path: str) -> str:
-    return header_path.removeprefix("sdg/sdc/")
-
-
-def find_header_in_ros_paths(
-    header_basename: str, ros_paths: List[str], source_root: str, build_root: str
-) -> Optional[str]:
-    # Try build mirrors first
-    for ros_base in ROS_HEADER_PATHS:
-        root = os.path.join(build_root, ros_base)
-        candidate = _find_header_once(header_basename, root)
-        if candidate:
-            try:
-                rel = os.path.relpath(candidate, build_root)
-                return normalize_sdg_sdc_header_path(rel)
-            except ValueError:
-                return normalize_sdg_sdc_header_path(candidate)
-
-    return None
-
-
-def normalize_header_suggestions(
-    suggestions_text: str, include_paths: List[str], source_root: str, build_root: str
-) -> str:
-    """Resolve bare names to full ROS paths; deduplicate within a section (optimized for single TU)."""
-    lines = suggestions_text.split("\n")
-    out: List[str] = []
-    ros_paths: Optional[List[str]] = None
-    # Cache for basename
-    resolve_cache: Dict[str, str] = {}  # basename -> full path (or "" if not found)
-    seen_in_section: Set[str] = set()
-    in_include_section = False
-
-    for line in lines:
-        stripped = line.strip()
-
-        # Section headers
-        if (
-            stripped.endswith(SECTION_SUFFIX_ADD)
-            or stripped.endswith(SECTION_SUFFIX_REMOVE)
-            or stripped.startswith(SECTION_PREFIX_FULL)
-        ):
-            seen_in_section.clear()
-            in_include_section = True
-            out.append(line)
-            continue
-
-        # Section boundaries
-        if stripped == "---" or (not stripped and in_include_section):
-            in_include_section = False
-            out.append(line)
-            continue
-
-        # Fast guard: skip regex if line doesn't start with "#include"
-        lstr = line.lstrip(" -")
-        if not lstr.startswith("#include"):
-            out.append(line)
-            continue
-
-        inc = parse_include_line(line)
-        if not inc:
-            out.append(line)
-            continue
-
-        normalized = inc
-        new_line = line
-
-        # Resolve only bare includes
-        if "/" not in inc and not inc.startswith("<"):
-            if ros_paths is None:
-                ros_paths = filter_ros_include_paths(include_paths, source_root)
-
-            full_path = resolve_cache.get(inc)
-            if full_path is None:
-                fp = find_header_in_ros_paths(inc, ros_paths, source_root, build_root)
-                full_path = fp if fp else ""
-                resolve_cache[inc] = full_path
-
-            if full_path:
-                normalized = full_path
-                if lstr.startswith('#include "'):
-                    new_line = line.replace(f'"{inc}"', f'"{full_path}"', 1)
-                elif lstr.startswith('#include <'):
-                    new_line = line.replace(f'<{inc}>', f'"{full_path}"', 1)
-
-        # Deduplication within a section
-        if in_include_section:
-            if normalized in seen_in_section:
+    def normalize(directory, lines, expand_ros):
+        seen = set()
+        result = []
+        for line in lines:
+            token = include_token(line)
+            if not token:
+                result.append(line)
                 continue
-            seen_in_section.add(normalized)
+            # REMOVE must match the original directive.
+            new = expand(directory, token) if has_ros and expand_ros and "/" not in token else token
+            if new not in seen:
+                result.append(line.replace(token, new, 1))
+                seen.add(new)
+        lines[:] = result
 
-        out.append(new_line)
-
-    return "\n".join(out)
+    return normalize
 
 
 def make_result(src, code, stderr, stdout):
@@ -924,11 +933,47 @@ def main() -> None:
 
     if iwyu_ok:
         headers_to_skip = parse_verbose_headers_to_skip(verbose_text)
-        iwyu_clean_output = build_clean_output(structured_blocks, headers_to_skip, global_removes)
-
-        include_paths = extract_include_paths(filtered_clang_cmd)
-        iwyu_clean_output = normalize_header_suggestions(
-            iwyu_clean_output, include_paths, args.source_root, args.build_root
+        quote_paths = extract_include_paths(filtered_clang_cmd, ("-iquote",))
+        search_paths = extract_include_paths(filtered_clang_cmd)
+        system_paths = extract_include_paths(
+            filtered_clang_cmd, ("-isystem", "-cxx-isystem", "-c-isystem", "-objc-isystem", "-objcxx-isystem")
+        )
+        search_paths.extend(system_paths)
+        # Frameworks, virtual files and redirected search paths require Clang's own resolver.
+        unsupported = (
+            "-F",
+            "-iframework",
+            "-ivfs",
+            "-vfsoverlay",
+            "-iprefix",
+            "-iwith",
+            "-idirafter",
+            "-working-directory",
+            "-I-",
+            "-Xclang",
+            "-Xpreprocessor",
+            "-Wp,",
+            "--config",
+            "@",
+            "-imsvc",
+            "-internal-",
+            "-isystem-after",
+            "-system-header-prefix",
+            "--system-header-prefix",
+            "-stdlib++-isystem",
+        )
+        rewrite_paths = not any(arg.startswith(unsupported) for arg in filtered_clang_cmd)
+        rewrite_paths &= not any(root.startswith(("=", "$SYSROOT")) for root in quote_paths + search_paths)
+        iwyu_clean_output = build_clean_output(
+            structured_blocks,
+            headers_to_skip,
+            global_removes,
+            args.source_root,
+            search_paths,
+            quote_paths,
+            system_paths,
+            args.build_root,
+            rewrite_paths,
         )
         iwyu_clean_output = _normalize_paths(iwyu_clean_output, args.source_root)
         iwyu_stderr = _normalize_paths(stderr, args.source_root)

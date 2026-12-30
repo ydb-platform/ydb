@@ -3541,7 +3541,7 @@ Y_UNIT_TEST(ForStatementLangVerFailure) {
     UNIT_ASSERT(!res.IsOk());
     UNIT_ASSERT_STRING_CONTAINS(
         Err2Str(res),
-        "FOR without EVALUATE is not available before language version 2026.03");
+        "FOR without EVALUATE is not available before language version 2027.01");
 }
 
 Y_UNIT_TEST(ForStatementLangVerSuccess) {
@@ -3565,7 +3565,7 @@ Y_UNIT_TEST(ParallelForStatementLangVer) {
     UNIT_ASSERT(!res.IsOk());
     UNIT_ASSERT_STRING_CONTAINS(
         Err2Str(res),
-        "PARALLEL FOR is not available before language version 2026.03");
+        "PARALLEL FOR is not available before language version 2027.01");
 }
 
 Y_UNIT_TEST(FunctionLangVerUnavailable) {
@@ -5461,7 +5461,7 @@ Y_UNIT_TEST(AlterAsyncReplicationBootstrapIsNotSupported) {
     ExpectFailWithError(R"(
         USE ydb;
         ALTER ASYNC REPLICATION r SET (BOOTSTRAP = "SWITCHOVER");
-    )", "<main>:3:52: Error: BOOTSTRAP is not supported in ALTER\n");
+    )", "<main>:3:40: Error: BOOTSTRAP is not supported in ALTER\n");
 }
 
 Y_UNIT_TEST(AlterTableAlterIndexResetReadReplicasSettingsIsNotSupported) {
@@ -6185,7 +6185,7 @@ Y_UNIT_TEST(CreateAsyncReplicationParseSecretPathsCorrect) {
     const auto req = R"sql(
         USE plato; PRAGMA TablePathPrefix = "/PathPrefix";
         CREATE ASYNC REPLICATION MyReplication
-        FOR table AS table
+        FOR RemoteTable AS LocalTable
         WITH (
             CONNECTION_STRING = "grpc://localhost:2135/?database=/MyDatabase",
             ENDPOINT = "localhost:2135",
@@ -6200,6 +6200,10 @@ Y_UNIT_TEST(CreateAsyncReplicationParseSecretPathsCorrect) {
 
     TVerifyLineFunc verifyLine = [](const TString& word, const TString& line) {
         if (word == "Write") {
+            UNIT_ASSERT_STRING_CONTAINS(line, "/PathPrefix/MyReplication");
+            UNIT_ASSERT_STRING_CONTAINS(line, "RemoteTable");
+            UNIT_ASSERT_C(!line.Contains("/PathPrefix/RemoteTable"), line);
+            UNIT_ASSERT_STRING_CONTAINS(line, "/PathPrefix/LocalTable");
             UNIT_ASSERT_STRING_CONTAINS(line, "\"/token_secret_path");
             UNIT_ASSERT_STRING_CONTAINS(line, "\"password_secret_name");
             UNIT_ASSERT_STRING_CONTAINS(line, "/PathPrefix/initial_token_secret_path");
@@ -6280,7 +6284,7 @@ Y_UNIT_TEST(CreateAsyncReplicationDuplicateConsumerName) {
     const auto res = SqlToYql("USE plato; CREATE ASYNC REPLICATION MyReplication FOR topic1 AS topic2 "
                               "WITH (CONSUMER = 'one', consumer = 'two');");
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Duplicate replication setting: consumer");
+    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:1:96: Error: Duplicate replication setting: consumer\n");
 }
 
 Y_UNIT_TEST(AlterAsyncReplicationConsumerName) {
@@ -6352,7 +6356,7 @@ Y_UNIT_TEST(CreateAsyncReplicationUnsupportedSettings) {
             k.c_str(),
             v.c_str()));
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), std::format("<main>:6:{}: Error: {} is not supported in CREATE\n", 24 + k.size(), k.c_str()));
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), std::format("<main>:6:21: Error: {} is not supported in CREATE\n", k.c_str()));
     }
 }
 
@@ -6391,7 +6395,7 @@ Y_UNIT_TEST(AsyncReplicationInvalidCommitInterval) {
             CREATE ASYNC REPLICATION MyReplication
             FOR table1 AS table2, table3 AS table4
             WITH (
-                COMMIT_INTERVAL = "FOO"
+                COMMIT_INTERVAL = "FOO" || "BAR"
             );
         )";
 
@@ -6427,6 +6431,14 @@ Y_UNIT_TEST(AlterAsyncReplicationGeneralParsingCorrect) {
     VerifyProgram(res, elementStat, verifyLine);
 
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["Write"]);
+}
+
+Y_UNIT_TEST(AlterAsyncReplicationCombinesSetClauses) {
+    const auto combined = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+    const auto separate = SqlToYql("USE plato; ALTER ASYNC REPLICATION MyReplication SET (STATE = 'DONE'), SET (FAILOVER_MODE = 'FORCE');");
+    UNIT_ASSERT_C(combined.IsOk(), Err2Str(combined));
+    UNIT_ASSERT_C(separate.IsOk(), Err2Str(separate));
+    UNIT_ASSERT_NO_DIFF(GetPrettyPrint(combined), GetPrettyPrint(separate));
 }
 
 Y_UNIT_TEST(AlterAsyncReplicationSecretsWithoutTablePathPrefixParsingCorrect) {
@@ -6547,7 +6559,7 @@ Y_UNIT_TEST(AlterAsyncReplicationUnsupportedSettings) {
             )";
         auto res = SqlToYql(req);
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:80: Error: CONSISTENCY_LEVEL is not supported in ALTER\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:60: Error: CONSISTENCY_LEVEL is not supported in ALTER\n");
     }
     {
         auto req = R"(
@@ -6556,7 +6568,7 @@ Y_UNIT_TEST(AlterAsyncReplicationUnsupportedSettings) {
             )";
         auto res = SqlToYql(req);
         UNIT_ASSERT(!res.IsOk());
-        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:87: Error: COMMIT_INTERVAL is not supported in ALTER\n");
+        UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:60: Error: COMMIT_INTERVAL is not supported in ALTER\n");
     }
     {
         static const TVector<std::pair<TString, TString>> MutuallyExclusiveSettings = {
@@ -6594,7 +6606,7 @@ Y_UNIT_TEST(AsyncReplicationInvalidSettings) {
         )";
     auto res = SqlToYql(req);
     UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:62: Error: Unknown replication setting: FOO\n");
+    UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:3:56: Error: Unknown replication setting: FOO\n");
 }
 
 Y_UNIT_TEST(DropAsyncReplicationModes) {

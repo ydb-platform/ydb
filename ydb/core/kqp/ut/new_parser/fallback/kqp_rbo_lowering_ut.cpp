@@ -388,11 +388,32 @@ Y_UNIT_TEST_SUITE(KqpNewYqlRboLowering) {
         }
     }
 
-    Y_UNIT_TEST(AggregationTraitsAbsentFromCurrentRboRequestFallback) {
-        for (const TString sql : {"SELECT MIN_BY(value, id) FROM t;", "SELECT MAX_BY(id, value) FROM t;"}) {
+    Y_UNIT_TEST(MinMaxByResultTypes) {
+        for (const TString grouping : {"", " GROUP BY a", " GROUP BY ROLLUP(a)"}) {
             TFixture f;
-            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(sql), TNewYqlParserFallback, "unsupported RBO aggregation traits");
+            auto root = f.Run("SELECT MIN_BY(id, a), MaxBy(value, id), MINBY(id, value), MAX_BY(value, value), "
+                "MAX_BY(id, NULL), MIN_BY(NULL, id) FROM t" + grouping + ";");
+            auto annotator = CreateTypeAnnotationTransformer(CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+            TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+            UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
+            const TVector<TString> types = {grouping == " GROUP BY a" ? "Int64" : "Optional<Int64>",
+                "Optional<String>", "Optional<Int64>", "Optional<String>", "Optional<Int64>", "Null"};
+            const auto& columns = root->GetColumns().Items();
+            UNIT_ASSERT_VALUES_EQUAL(columns.size(), types.size());
+            for (size_t i = 0; i < columns.size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatType(root->GetInput()->GetIUType(columns[i].first, f.ExprCtx)), types[i], grouping << " column " << i);
+            }
+            f.Lower();
         }
+    }
+
+    Y_UNIT_TEST(MinMaxByUnsupportedVariantsRequestFallback) {
+        for (const TString sql : {"SELECT MIN_BY(value, id, 2) FROM t;", "SELECT MAX_BY(DISTINCT id, value) FROM t;"}) {
+            TFixture f;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(sql), TNewYqlParserFallback, "MIN_BY/MAX_BY with limit or DISTINCT");
+        }
+        TFixture f;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run("SELECT MIN_BY(value, id) OVER () FROM t;"), TNewYqlParserFallback, "window function");
     }
 
     Y_UNIT_TEST(SetPresentationHintsFollowOuterSort) {

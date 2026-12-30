@@ -1569,6 +1569,49 @@ Y_UNIT_TEST(StatsProfile) {
     }
 }
 
+void CheckQueryMemoryHistory(const NJson::TJsonValue& plan, bool channelTracking) {
+    bool hasTaskMemory = false;
+    bool hasChannelMemory = false;
+    for (const auto& phase : plan["Plan"]["Plans"].GetArraySafe()) {
+        const auto* memory = phase.GetValueByPath("QueryMemoryUsageMB");
+        if (!memory) {
+            continue;
+        }
+        const auto& times = (*memory)["TimeMs"].GetArraySafe();
+        UNIT_ASSERT(!times.empty());
+        for (const auto* name : {"TaskMemoryMB", "ExtraMemoryMB", "ChannelMemoryMB", "ArrowMemoryMB"}) {
+            UNIT_ASSERT_VALUES_EQUAL((*memory)[name].GetArraySafe().size(), times.size());
+        }
+        for (const auto& mb : (*memory)["TaskMemoryMB"].GetArraySafe()) {
+            hasTaskMemory |= mb.GetUIntegerSafe() > 0;
+        }
+        for (const auto& mb : (*memory)["ChannelMemoryMB"].GetArraySafe()) {
+            hasChannelMemory |= mb.GetUIntegerSafe() > 0;
+        }
+    }
+    UNIT_ASSERT_C(hasTaskMemory, plan);
+    UNIT_ASSERT_VALUES_EQUAL_C(hasChannelMemory, channelTracking, plan);
+}
+
+Y_UNIT_TEST_TWIN(QueryMemoryFullWithoutChannelTracking, EnableComputeSchedulerMemory) {
+    NKikimrConfig::TAppConfig app;
+    app.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(EnableComputeSchedulerMemory);
+    app.MutableTableServiceConfig()->SetEnableChannelMemoryTracking(false);
+    TKikimrRunner kikimr{TKikimrSettings(app)};
+
+    const TString query = "SELECT COUNT(*) FROM `/Root/EightShard`;";
+    auto it = GetScanStreamIterator(kikimr, ECollectQueryStatsMode::Full, query);
+    const auto res = CollectStreamResult(it);
+    UNIT_ASSERT(res.PlanJson);
+    NJson::TJsonValue plan;
+    NJson::ReadJsonTree(*res.PlanJson, &plan, true);
+    CheckQueryMemoryHistory(plan, false);
+    UNIT_ASSERT(!res.PlanJson->Contains("GlobalMemoryUsageMB"));
+
+    auto basic = GetScanStreamIterator(kikimr, ECollectQueryStatsMode::Basic, query);
+    UNIT_ASSERT(!CollectStreamResult(basic).PlanJson);
+}
+
 // The per node memory history of a profiled query carries what the query holds on the node (Memory + ExternalMemory
 // via the compute scheduler or, without FeatureFlags.EnableComputeSchedulerMemory, the resource manager), reported by
 // the query quota manager of the node service: at least the start prepay of the tasks and the channels. A scan query
@@ -1587,6 +1630,7 @@ Y_UNIT_TEST_TWIN(NodeMemQueryAllocatedProfile, EnableComputeSchedulerMemory) {
 
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(*res.PlanJson, &plan, true);
+    CheckQueryMemoryHistory(plan, true);
 
     ui32 histories = 0;
     std::function<void(const NJson::TJsonValue&)> check = [&](const NJson::TJsonValue& value) {

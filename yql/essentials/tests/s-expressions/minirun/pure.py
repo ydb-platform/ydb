@@ -84,6 +84,7 @@ def run_test(suite, case, cfg, tmpdir, what, yql_http_file_server):
         opt_res, opt_tables_res = execute(
             yqlrun,
             program=res.opt if is_on_opt else query_sql,
+            attrs=yql_utils.get_langver_attrs(config),
             run_sql=False,
             files=files,
             urls=http_files_urls,

@@ -149,6 +149,14 @@ TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, c
     return {};
 }
 
+bool HasUserChangefeeds(const NYdb::NTable::TTableDescription& description) {
+    return AnyOf(description.GetChangefeedDescriptions(), [](const auto& stream) {
+        Ydb::Table::ChangefeedDescription feed;
+        stream.SerializeTo(feed);
+        return TTargetCdcTopic::IsUserStream(feed);
+    });
+}
+
 bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
         const NYdb::NTable::TTableDescription& description)
 {
@@ -299,9 +307,14 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Describe table succeeded",
                 {"path", path.first});
 
-            auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
+            const auto& description = result.GetTableDescription();
+            if (CdcOwner && Config.GetConsistencySettings().HasGlobal() && HasUserChangefeeds(description)) {
+                return RejectTarget(ev->Cookie, "CDC replication supports row consistency only");
+            }
+
+            auto targets = ExpandTableTargets(path.first, path.second, description);
             if (CanMirrorChangefeeds()) {
-                if (!CollectChangefeeds(targets.front(), result.GetTableDescription())) {
+                if (!CollectChangefeeds(targets.front(), description)) {
                     return RetryDescribe(*it, ScanBackoff);
                 }
             }
@@ -350,7 +363,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription())) {
+                const bool row = Config.GetConsistencySettings().GetLevelCase()
+                    == NKikimrReplication::TConsistencySettings::kRow;
+                if (auto error = CheckTopic(row, result.GetTopicDescription())) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 if (TopicMirrorError) {
@@ -383,13 +398,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    bool AllowsTopicMirroring() const {
-        const auto& consistency = Config.GetConsistencySettings();
-        return consistency.HasRow() || (consistency.HasGlobal() && Config.GetAllowRowConsistencyForTopics());
-    }
-
     bool CanMirrorChangefeeds() const {
-        return CdcOwner && AllowsTopicMirroring() && !Config.GetSrcConnectionParams().GetEndpoint().empty();
+        return CdcOwner && Config.GetConsistencySettings().HasRow()
+            && !Config.GetSrcConnectionParams().GetEndpoint().empty();
     }
 
     void AddFailure(const TString& src, const TString& error) {

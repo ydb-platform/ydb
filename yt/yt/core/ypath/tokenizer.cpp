@@ -61,6 +61,8 @@ void TBasicTokenizer<StoreLiteralValues>::Reset(TYPathBuf path)
 template <bool StoreLiteralValues>
 ETokenType TBasicTokenizer<StoreLiteralValues>::Advance()
 {
+    PreviousType_ = Type_;
+
     // Replace Input_ with suffix.
     Input_ = TStringBuf(Input_.begin() + Token_.length(), Input_.end());
     if constexpr (StoreLiteralValues) {
@@ -70,19 +72,19 @@ ETokenType TBasicTokenizer<StoreLiteralValues>::Advance()
     // Check for EndOfStream.
     const char* current = Input_.begin();
     if (current == Input_.end()) {
-        SetType(ETokenType::EndOfStream);
+        Type_ = ETokenType::EndOfStream;
         Token_ = TStringBuf();
         return Type_;
     }
 
-    SetType(ETokenType::Literal);
+    Type_ = ETokenType::Literal;
     bool proceed = true;
     while (proceed && current != Input_.end()) {
         switch (*current) {
             case '[':
             case '{':
                 if (current == Input_.begin()) {
-                    SetType(ETokenType::Range);
+                    Type_ = ETokenType::Range;
                     current = Input_.end();
                 }
                 proceed = false;
@@ -95,10 +97,10 @@ ETokenType TBasicTokenizer<StoreLiteralValues>::Advance()
                 if (current == Input_.begin()) {
                     Token_ = TStringBuf(current, current + 1);
                     switch (*current) {
-                        case '/': SetType(ETokenType::Slash);     break;
-                        case '@': SetType(ETokenType::At);        break;
-                        case '&': SetType(ETokenType::Ampersand); break;
-                        case '*': SetType(ETokenType::Asterisk);  break;
+                        case '/': Type_ = ETokenType::Slash;     break;
+                        case '@': Type_ = ETokenType::At;        break;
+                        case '&': Type_ = ETokenType::Ampersand; break;
+                        case '*': Type_ = ETokenType::Asterisk;  break;
                         default:  YT_ABORT();
                     }
                     return Type_;
@@ -121,13 +123,6 @@ ETokenType TBasicTokenizer<StoreLiteralValues>::Advance()
 
     Token_ = TStringBuf(Input_.begin(), current);
     return Type_;
-}
-
-template <bool StoreLiteralValues>
-void TBasicTokenizer<StoreLiteralValues>::SetType(ETokenType type)
-{
-    PreviousType_ = Type_;
-    Type_ = type;
 }
 
 template <bool StoreLiteralValues>

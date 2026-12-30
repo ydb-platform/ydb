@@ -212,9 +212,6 @@ message TReplicationConfig {
     // Immutable after CREATE.
     optional string ConsumerName = 14;
 
-    // Mirror topic data and consumer offsets independently of global table commits.
-    optional bool AllowRowConsistencyForTopics = 18 [default = false];
-
     reserved 6; // InitialSync
 }
 
@@ -372,7 +369,6 @@ message TEvDescribeReplicationResult {
     optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
     // 10 and 11 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSyncState SchemaSync = 12;
-    optional bool AllowRowConsistencyForTopics = 13;
 }
 
 message TSchemaSyncState {

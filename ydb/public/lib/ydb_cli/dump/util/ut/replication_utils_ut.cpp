@@ -40,28 +40,6 @@ Y_UNIT_TEST_SUITE(ReplicationDump) {
         UNIT_ASSERT_STRING_CONTAINS(query, "grpcs://source.example:2135/?database=/Source");
     }
 
-    Y_UNIT_TEST(TopicMirroringOptIn) {
-        Ydb::Replication::DescribeReplicationResult proto;
-        proto.mutable_connection_params()->set_endpoint("source.example:2135");
-        proto.mutable_connection_params()->set_database("/Source");
-        proto.mutable_global_consistency()->mutable_commit_interval()->set_seconds(10);
-        auto* topic = proto.add_items();
-        topic->set_source_path("/Source/topic");
-        topic->set_destination_path("/Root/topic");
-        UNIT_ASSERT(!Query(proto).Contains("ALLOW_ROW_CONSISTENCY_FOR_TOPICS"));
-
-        proto.set_allow_row_consistency_for_topics(true);
-        auto query = BuildCreateReplicationQuery("/Root", "/Root", "mirror", NReplication::TReplicationDescription(proto));
-        NYql::TIssues issues;
-        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQuery(query, "/Recovery", "/Recovery/mirror", issues),
-            issues.ToString());
-        UNIT_ASSERT_STRING_CONTAINS(query, "`/Source/topic` AS `/Recovery/topic`");
-        UNIT_ASSERT_STRING_CONTAINS(query, "ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE");
-
-        proto.mutable_row_consistency();
-        UNIT_ASSERT_STRING_CONTAINS(Query(proto), "ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE");
-    }
-
     Y_UNIT_TEST(AvailabilityPeriodUnlimited) {
         Ydb::Replication::DescribeReplicationResult proto;
         proto.mutable_availability_period()->mutable_unlimited();

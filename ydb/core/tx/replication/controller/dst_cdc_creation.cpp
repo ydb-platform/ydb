@@ -253,8 +253,8 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
     }
 
     const auto incompatible = [&](const char* reason) {
-        // An enabled feed still publishes locally. FORCE and DROP can leave it untouched.
-        if (NeedsDisable) {
+        // The feed still publishes locally or should stay disabled after promotion.
+        if (Switchover && (NeedsDisable || !ActivateOnDetach)) {
             failure = ECdcCreateFailure::IncompatibleStream;
         }
         error = reason;

@@ -16,6 +16,7 @@ SRCS(
     bulk_upsert_serverless_ut.cpp
     bulk_upsert_ut.cpp
     classifier_representation_ut.cpp
+    compaction_serverless_ut.cpp
     gateway_ut.cpp
     has_app_name_ut.cpp
     has_full_scan_matcher_ut.cpp

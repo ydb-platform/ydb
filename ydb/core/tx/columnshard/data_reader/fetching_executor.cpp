@@ -4,9 +4,20 @@
 #include <ydb/library/actors/prof/tag.h>
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <util/generic/scope.h>
+#include <util/system/datetime.h>
+
 namespace NKikimr::NOlap::NDataFetcher {
 
 void TFetchingExecutor::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
+    // Hold the permit until this step has reported its CPU: the fetcher drops its own reference when it finishes.
+    const auto compactionCpu = Fetcher->GetCompactionCpu();
+    const ui64 start = compactionCpu ? ThreadCPUTime() : 0;
+    Y_DEFER {
+        if (compactionCpu) {
+            compactionCpu->AddCpuTime(ThreadCPUTime() - start);
+        }
+    };
     TMemoryProfileGuard mpg("CS::FETCHER::" + Fetcher->MutableScript().GetScriptClassName());
     YDB_LOG_CREATE_CONTEXT(
         {"event", "on_execution"},

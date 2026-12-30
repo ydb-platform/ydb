@@ -52,7 +52,8 @@ void TPortionsDataFetcher::StartColumnsFetching(TRequestInput&& input, const std
 }
 
 void TPortionsDataFetcher::StartFullPortionsFetching(TRequestInput&& input, std::shared_ptr<IFetchCallback>&& callback,
-    const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory) {
+    const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory,
+    std::shared_ptr<TCompactionCpu> compactionCpu) {
     static const std::shared_ptr<TScript> script = [&]() {
         std::vector<std::shared_ptr<IFetchingStep>> steps;
         steps.emplace_back(std::make_shared<TAskAccessorResourcesStep>());
@@ -63,11 +64,13 @@ void TPortionsDataFetcher::StartFullPortionsFetching(TRequestInput&& input, std:
         return std::make_shared<TScript>(std::move(steps), "FULL_PORTIONS_FETCHING::" + ::ToString(input.GetConsumer()));
     }();
     auto fetcher = std::make_shared<TPortionsDataFetcher>(std::move(input), std::move(callback), environment, script, conveyorCategory);
+    fetcher->CompactionCpu = std::move(compactionCpu);
     fetcher->Resume(fetcher);
 }
 
 void TPortionsDataFetcher::StartAccessorPortionsFetching(TRequestInput&& input, std::shared_ptr<IFetchCallback>&& callback,
-    const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory) {
+    const std::shared_ptr<TEnvironment>& environment, const NConveyorComposite::ESpecialTaskCategory conveyorCategory,
+    std::shared_ptr<TCompactionCpu> compactionCpu) {
     static const std::shared_ptr<TScript> script = [&]() {
         std::vector<std::shared_ptr<IFetchingStep>> steps;
         steps.emplace_back(std::make_shared<TAskAccessorResourcesStep>());
@@ -76,6 +79,7 @@ void TPortionsDataFetcher::StartAccessorPortionsFetching(TRequestInput&& input, 
         return std::make_shared<TScript>(std::move(steps), "ACCESSOR_PORTIONS_FETCHING::" + ::ToString(input.GetConsumer()));
     }();
     auto fetcher = std::make_shared<TPortionsDataFetcher>(std::move(input), std::move(callback), environment, script, conveyorCategory);
+    fetcher->CompactionCpu = std::move(compactionCpu);
     fetcher->Resume(fetcher);
 }
 

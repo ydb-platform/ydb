@@ -41,6 +41,14 @@ public:
     /// TODO: Remove this method once automatic pool discovery is implemented.
     virtual void TrackPool(const TString& databaseId, const TString& poolId) = 0;
 
+    /// Tells whether resource pools are enabled for the database, following the current configuration.
+    /// The registry tracks no pools of a database while they are disabled for it.
+    /// An empty `databaseId` is checked against the global switch only.
+    /// Returns false until the workload manager has published its state.
+    virtual bool IsResourcePoolsEnabled(const TString& /*databaseId*/) const {
+        return false;
+    }
+
     /// Creates a classifier for queries.
     /// Returns nullptr when:
     ///  - the workload manager has not published its state yet (still initializing),

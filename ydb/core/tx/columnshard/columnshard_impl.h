@@ -536,6 +536,13 @@ private:
     THashMap<ui64, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactionsByTxId;   // TxId -> BackupTransaction
     ui64 StatsReportRound = 0;
     TString OwnerPath;
+    // The database of the tablet as the workload manager identifies it, empty until the subdomain is resolved.
+    TString DatabaseId;
+    // The pool of DatabaseId which the resource pool registry has been asked to track.
+    TString TrackedCompactionPool;
+    // The CPU slot the next compaction waits for, see GetCompactionPool.
+    std::shared_ptr<NOlap::TCompactionCpu> PendingCompactionCpu;
+    bool CompactionCpuRequestQueued = false;
 
     const TDuration PeriodicWakeupActivationPeriod;
     TDuration FailActivationDelay = TDuration::Seconds(1);
@@ -649,11 +656,14 @@ private:
     void SetupCompaction(const std::set<TInternalPathId>& pathIds);
     void TryScheduleCompaction(const std::set<TInternalPathId>& pathIds);
     void RecheckForcedCompactions(const TActorContext& ctx);
-    void StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
+    void StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, const std::shared_ptr<NOlap::TCompactionCpu>& cpu);
     void StartCompactionTasksUpToLimit();
-    void StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges);
+    void StartCompactionDataFetching(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
+        std::shared_ptr<NOlap::TCompactionCpu> cpu = {});
+    // The resource pool which gives CPU to general compaction, empty if it runs outside resource pools.
+    TString GetCompactionPool();
     void StartOneCompactionTask(const std::shared_ptr<NOlap::NCompaction::TGeneralCompactColumnEngineChanges>& indexChanges,
-        const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard);
+        const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& guard, std::shared_ptr<NOlap::TCompactionCpu> cpu = {});
 
     void Handle(TEvMoveData::TEvBatch::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvMoveData::TEvCheckLocalDbVacuumCompletion::TPtr&, const TActorContext& ctx);

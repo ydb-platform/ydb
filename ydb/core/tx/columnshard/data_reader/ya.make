@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     actor.cpp
+    compaction_cpu.cpp
     fetcher.cpp
     fetching_executor.cpp
     fetching_steps.cpp
@@ -11,6 +12,8 @@ SRCS(
 PEERDIR(
     ydb/core/base
     ydb/core/kqp/common/events
+    ydb/core/kqp/runtime/scheduler
+    ydb/core/resource_pools
     ydb/core/tx/columnshard/blobs_action/abstract
     ydb/core/tx/columnshard/engines/writer
     ydb/library/actors/core

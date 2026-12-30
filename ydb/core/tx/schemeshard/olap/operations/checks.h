@@ -1,8 +1,10 @@
 #pragma once
 
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
+#include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/tx/schemeshard/olap/store/store.h>
 
 #include <util/string/builder.h>
@@ -11,6 +13,20 @@
 #include <ranges>
 
 namespace NKikimr::NSchemeShard::NOlap {
+    inline TConclusionStatus CheckCompactionResourcePool(const NKikimrSchemeOp::TColumnTableRequestedOptions& options,
+            const TPath& path, TSchemeShard* ss) {
+        const auto& name = options.GetCompactionResourcePool();
+        // The workload manager creates the built-in default pool on demand.
+        if (!options.HasCompactionResourcePool() || name == NResourcePool::DEFAULT_POOL_ID) {
+            return TConclusionStatus::Success();
+        }
+        const auto pool = TPath::Init(path.GetPathIdForDomain(), ss).Dive(".metadata").Dive("workload_manager").Dive("pools").Dive(name);
+        if (!pool.IsResolved() || !pool->IsResourcePool() || !pool->IsCreateFinished() || pool->Dropped() || pool->PlannedToDrop()) {
+            return TConclusionStatus::Fail("Unknown compaction resource pool '" + name + "'");
+        }
+        return TConclusionStatus::Success();
+    }
+
     inline bool CheckLimits(const TSchemeLimits& limits, TOlapStoreInfo::TPtr alterData, TString& errStr) {
         for (auto& [_, preset]: alterData->SchemaPresets) {
             ui64 columnCount = preset.GetColumns().GetColumns().size();

@@ -497,6 +497,13 @@ public:
             }
         }
 
+        for (const auto& preset : alter.GetAlterSchemaPresets()) {
+            if (auto check = NKikimr::NSchemeShard::NOlap::CheckCompactionResourcePool(preset.GetAlterSchema().GetOptions(), path, context.SS); !check) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, check.GetErrorMessage());
+                return result;
+            }
+        }
+
         Y_ABORT_UNLESS(context.SS->OlapStores.contains(path->PathId));
         TOlapStoreInfo::TPtr storeInfo = context.SS->OlapStores.at(path->PathId);
 

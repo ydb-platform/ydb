@@ -43,6 +43,7 @@ public:
     }
 
     void TrackPool(const TString& databaseId, const TString& poolId) override;
+    bool IsResourcePoolsEnabled(const TString& databaseId) const override;
     IQueryClassifierPtr TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context) override;
     IClassifierPtr TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context) override;
 

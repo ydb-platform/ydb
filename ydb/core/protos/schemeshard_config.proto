@@ -71,4 +71,8 @@ message TSchemeShardConfig {
 
     // Limit unconfirmed proposals for a backup CopyTable part. Zero means unlimited.
     optional uint32 MaxBackupCopyProposalsInFlight = 19 [default = 0];
+
+    // Maximum DataShards per coordinator plan when dropping an internal export copy.
+    // Zero disables grouped drops. In-flight operations keep their persisted plan.
+    optional uint32 MaxExportDropShardsPerPlan = 20 [default = 0];
 }

@@ -17,6 +17,7 @@
 #include <ydb/core/metering/metering.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/s3_settings.pb.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
@@ -33,6 +34,7 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/mon_helpers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/ut_backup_restore_common.h>
+#include <ydb/core/tx/tx.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
@@ -484,16 +486,16 @@ namespace {
             return request;
         }
 
-        ui64 StartCompletionMarkerExport(bool autoDropping = true) {
+        ui64 StartCompletionMarkerExport(bool autoDropping = true, ui32 partitions = 2) {
             Env();
             Runtime().GetAppData().FeatureFlags.SetEnableExportAutoDropping(autoDropping);
-            TestCreateTable(Runtime(), 100, "/MyRoot", R"(
+            TestCreateTable(Runtime(), 100, "/MyRoot", Sprintf(R"(
                 Name: "Table"
                 Columns { Name: "key" Type: "Uint32" }
                 Columns { Name: "value" Type: "Utf8" }
                 KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )");
+                UniformPartitionsCount: %u
+            )", partitions));
             Env().TestWaitNotification(Runtime(), 100);
             TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
                 ExportToS3Settings {
@@ -6750,6 +6752,307 @@ state: STATE_ENABLED
             fixture.TearDown(context);
         };
         fixture.EncryptedExport(TableChecksum);
+    }
+
+    Y_UNIT_TEST(GroupedExportDropBatchesChildReplies) {
+        Env();
+        auto& runtime = Runtime();
+        auto& config = runtime.GetAppData().SchemeShardConfig;
+        config.SetMaxExportDropShardsPerPlan(2);
+
+        // Start measuring after the export and its own copy have completed.
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> requests(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        const ui64 exportId = StartCompletionMarkerExport(true, 4);
+        runtime.WaitFor("automatic DROP", [&]{ return !requests.empty(); });
+        const auto parentId = requests.front()->Get()->Record.GetTxId();
+        config.SetBackupPreparedBatchSize(2);
+        config.SetBackupSchemaChangedBatchSize(2);
+
+        auto preparedCount = [&] {
+            return NKikimr::GetTabletTxCompleted(runtime, TTestTxConfig::SchemeShard, "SchemeShard/TxDataShardProposeResult");
+        };
+        auto changedCount = [&] {
+            return NKikimr::GetTabletTxCompleted(runtime, TTestTxConfig::SchemeShard, "SchemeShard/TxDataShardSchemaChanged");
+        };
+        const ui64 beforePrepared = preparedCount();
+        const ui64 beforeChanged = changedCount();
+
+        // Hold the mailbox flush so timing cannot split two replies. Full
+        // batches must drain on their own, including across child tx ids.
+        TBlockEvents<NKikimr::NSchemeShard::TEvPrivate::TEvFlushBackupReplies> flush(runtime);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime);
+        requests.Stop().Unblock();
+        runtime.WaitFor("logical DROP", [&]{ return !plans.empty(); });
+        const auto& parent = plans.front()->Get()->Record.GetTransaction();
+        UNIT_ASSERT_VALUES_EQUAL(parent.GetTxId(), parentId);
+        UNIT_ASSERT_VALUES_EQUAL(parent.AffectedSetSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(parent.GetAffectedSet(0).GetTabletId(), TTestTxConfig::SchemeShard);
+        // Measure before COMPLETE can contribute to the proposal result counter.
+        UNIT_ASSERT_VALUES_EQUAL(preparedCount() - beforePrepared, 2u);
+        UNIT_ASSERT(!flush.empty());
+
+        TSet<ui64> tablets;
+        auto childPlan = [&] {
+            runtime.WaitFor("physical DROP group", [&]{ return !plans.empty(); });
+            const auto& child = plans.front()->Get()->Record.GetTransaction();
+            UNIT_ASSERT_UNEQUAL(child.GetTxId(), parentId);
+            UNIT_ASSERT_VALUES_EQUAL(child.AffectedSetSize(), 2);
+            for (const auto& tablet : child.GetAffectedSet()) {
+                UNIT_ASSERT_UNEQUAL(tablet.GetTabletId(), TTestTxConfig::SchemeShard);
+                UNIT_ASSERT(tablets.insert(tablet.GetTabletId()).second);
+            }
+            return child.GetTxId();
+        };
+        TBlockEvents<TEvDataShard::TEvSchemaChangedResult> acks(runtime);
+        plans.Unblock(1);
+        const ui64 first = childPlan();
+        plans.Unblock(1);
+        const ui64 second = childPlan();
+        UNIT_ASSERT_UNEQUAL(first, second);
+        UNIT_ASSERT_VALUES_EQUAL(changedCount() - beforeChanged, 1u);
+        UNIT_ASSERT(acks.empty());
+
+        plans.Stop().Unblock();
+        runtime.WaitFor("all four child ACKs", [&]{ return acks.size() >= 4; });
+        UNIT_ASSERT_VALUES_EQUAL(changedCount() - beforeChanged, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(acks.size(), 4u);
+        THashMap<ui64, ui32> counts;
+        for (const auto& ack : acks) {
+            ++counts[ack->Get()->Record.GetTxId()];
+        }
+        UNIT_ASSERT_VALUES_EQUAL(counts[first], 2u);
+        UNIT_ASSERT_VALUES_EQUAL(counts[second], 2u);
+        flush.Stop().Unblock();
+        acks.Stop().Unblock();
+        Env().TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        Env().TestWaitTabletDeletion(runtime, tablets);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_TWIN(GroupedExportDrop, Reboot) {
+        Env();
+        auto& runtime = Runtime();
+        runtime.GetAppData().SchemeShardConfig.SetMaxExportDropShardsPerPlan(1);
+        auto incompatibleLevel = [&] {
+            const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "SysParams",
+                {"Id"}, {"Id", "Value"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            for (const auto& row : rows.GetList()) {
+                // Use the on-disk id and plain ui64 as read by previous versions.
+                if (row.GetStruct(0).GetOptional().GetUint64() == 11) {
+                    return FromString<ui64>(row.GetStruct(1).GetOptional().GetText());
+                }
+            }
+            return ui64(0);
+        };
+        const auto initialLevel = incompatibleLevel();
+
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> drops(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                return false;
+            }
+            NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+            return tx.HasDropTable();
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> requests(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        runtime.WaitFor("automatic DROP", [&] { return !requests.empty(); });
+        requests.Stop();
+        if (!Reboot) {
+            // Reject a copy of the exact proposal after building the local
+            // commit. The original request must still install the first fence.
+            TControlWrapper limit;
+            TControlBoard::RegisterSharedControl(limit, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+            limit.Reset(200, 1, 4096);
+            limit = 1;
+            auto retry = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+            retry->Record = requests.front()->Get()->Record;
+            const auto txId = retry->Record.GetTxId();
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, retry.Release());
+            TestModificationResults(runtime, txId,
+                {{NKikimrScheme::StatusSchemeError, "local tx commit redo size generated by IgniteOperation()"}});
+            limit = 200;
+            UNIT_ASSERT(drops.empty());
+            UNIT_ASSERT_VALUES_EQUAL(incompatibleLevel(), initialLevel);
+        }
+        requests.Unblock();
+        runtime.WaitFor("first DROP prepare", [&] { return !drops.empty(); });
+        const auto firstId = drops.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime);
+
+        // Only one prepare may be outstanding. A restarted SchemeShard must
+        // select the same ids even if the feature is disabled in the meantime.
+        Env().SimulateSleep(runtime, TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(drops.size(), 1);
+        UNIT_ASSERT(plans.empty());
+        UNIT_ASSERT_VALUES_EQUAL(incompatibleLevel(), initialLevel | (ui64(1) << 63));
+        if (Reboot) {
+            runtime.GetAppData().SchemeShardConfig.SetMaxExportDropShardsPerPlan(0);
+            drops.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            runtime.WaitFor("replayed DROP prepare", [&] { return !drops.empty(); });
+            UNIT_ASSERT_VALUES_EQUAL(drops.front()->Get()->Record.GetTxId(), firstId);
+        }
+
+        drops.Unblock(1);
+        runtime.WaitFor("second DROP prepare", [&] { return !drops.empty(); });
+        const auto secondId = drops.front()->Get()->Record.GetTxId();
+        UNIT_ASSERT_UNEQUAL(firstId, secondId);
+        UNIT_ASSERT(plans.empty());
+        drops.Stop().Unblock();
+
+        auto nextTablet = [&](ui64 expectedId) {
+            runtime.WaitFor("DROP coordinator proposal", [&] { return !plans.empty(); });
+            const auto& proposal = plans.front()->Get()->Record.GetTransaction();
+            UNIT_ASSERT_VALUES_EQUAL(proposal.AffectedSetSize(), 1);
+            if (expectedId) {
+                UNIT_ASSERT_VALUES_EQUAL(proposal.GetTxId(), expectedId);
+            } else {
+                UNIT_ASSERT_UNEQUAL(proposal.GetTxId(), firstId);
+                UNIT_ASSERT_UNEQUAL(proposal.GetTxId(), secondId);
+            }
+            return proposal.GetAffectedSet(0).GetTabletId();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(nextTablet(0), TTestTxConfig::SchemeShard);
+        plans.Unblock(1);
+        const auto firstTablet = nextTablet(firstId);
+        UNIT_ASSERT_UNEQUAL(firstTablet, TTestTxConfig::SchemeShard);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101/0"), {NLs::PathNotExist});
+
+        THashSet<ui64> acknowledged;
+        auto observeAcks = runtime.template AddObserver<TEvDataShard::TEvSchemaChangedResult>([&](auto& ev) {
+            const auto id = ev->Get()->Record.GetTxId();
+            if (id == firstId || id == secondId) {
+                acknowledged.insert(id);
+            }
+        });
+        plans.Unblock(1);
+        const auto secondTablet = nextTablet(secondId);
+        UNIT_ASSERT_UNEQUAL(secondTablet, firstTablet);
+        UNIT_ASSERT_UNEQUAL(secondTablet, TTestTxConfig::SchemeShard);
+        UNIT_ASSERT(acknowledged.empty());
+        if (Reboot) {
+            // The first group's completion is durable but has not been ACKed.
+            // Lose the second proposal and require replay from the saved cursor.
+            plans.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            UNIT_ASSERT_VALUES_EQUAL(nextTablet(secondId), secondTablet);
+            RebootTablet(runtime, firstTablet, runtime.AllocateEdgeActor());
+            UNIT_ASSERT(acknowledged.empty());
+        }
+        plans.Stop().Unblock();
+        Env().TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("both DROP acknowledgements", [&] { return acknowledged.size() == 2; });
+        Env().TestWaitTabletDeletion(runtime, {firstTablet, secondTablet});
+        UNIT_ASSERT_VALUES_EQUAL(incompatibleLevel(), initialLevel);
+
+        // Even with the feature enabled, a user table retains the single
+        // atomic coordinator plan including all participants.
+        runtime.GetAppData().SchemeShardConfig.SetMaxExportDropShardsPerPlan(1);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> userPlan(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction().GetTxId() == 102;
+        });
+        TestDropTable(runtime, 102, "/MyRoot", "Table");
+        runtime.WaitFor("user DROP plan", [&] { return !userPlan.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(userPlan.front()->Get()->Record.GetTransaction().AffectedSetSize(), 3);
+        userPlan.Stop().Unblock();
+        Env().TestWaitNotification(runtime, 102);
+    }
+
+    Y_UNIT_TEST(GroupedExportDropRefillsTxIdsBetweenExports) {
+        EnvOptions().EnableRealSystemViewPaths(false);
+        Env();
+        auto& runtime = Runtime();
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        runtime.GetAppData().SchemeShardConfig.SetMaxExportDropShardsPerPlan(1);
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 64
+        )");
+        Env().TestWaitNotification(runtime, 100);
+
+        size_t refills = 0;
+        auto allocations = runtime.AddObserver<TEvTxAllocatorClient::TEvAllocate>([&](const auto& ev) {
+            if (ev->Cookie == 0 && ev->Get()->Count == 100) {
+                ++refills;
+            }
+        });
+        THashSet<ui64> dropIds;
+        auto drops = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                if (tx.HasDropTable()) {
+                    dropIds.insert(record.GetTxId());
+                }
+            }
+        });
+
+        // The first reservation leaves 36 ids, above the single-id refill
+        // threshold of 33. The third crosses it, but needs only one refill.
+        for (ui32 i = 0; i < 3; ++i) {
+            const ui64 exportId = 101 + i;
+            TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
+                ExportToS3Settings {
+                    endpoint: "localhost:%d"
+                    scheme: HTTP
+                    items { source_path: "/MyRoot/Table" destination_prefix: "backup%u" }
+                }
+            )", S3Port(), i));
+            Env().TestWaitNotification(runtime, exportId);
+            TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(dropIds.size(), 64 * (i + 1));
+            UNIT_ASSERT_VALUES_EQUAL(refills, i == 2 ? 2 : 1);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(GroupedExportDropOnForget, Enabled) {
+        using namespace NKikimr::NWrappers::NExternalStorage;
+        Env();
+        auto& runtime = Runtime();
+        if (Enabled) {
+            runtime.GetAppData().SchemeShardConfig.SetMaxExportDropShardsPerPlan(1);
+        }
+        TBlockEvents<TEvPutObjectRequest> markers(runtime, [](const auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith("data_complete.json");
+        });
+        const ui64 exportId = StartCompletionMarkerExport(false);
+        runtime.WaitFor("table marker upload", [&] { return !markers.empty(); });
+        TestCancelExport(runtime, 102, "/MyRoot", exportId);
+        Env().TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        markers.Stop().Unblock();
+
+        THashSet<ui64> dropIds;
+        auto observe = runtime.template AddObserver<TEvDataShard::TEvProposeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME) {
+                NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                if (tx.HasDropTable()) {
+                    dropIds.insert(record.GetTxId());
+                }
+            }
+        });
+        TestForgetExport(runtime, 103, "/MyRoot", exportId);
+        Env().TestWaitNotification(runtime, exportId);
+        TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(dropIds.size(), Enabled ? 2 : 1);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/export-101"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST(AutoDropping) {

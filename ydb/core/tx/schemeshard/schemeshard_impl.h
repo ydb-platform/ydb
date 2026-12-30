@@ -415,6 +415,7 @@ public:
 
     static constexpr ui32 InitiateCachedTxIdsCount = 100;
     TDeque<TTxId> CachedTxIds;
+    bool CachedTxIdsRequested = false;
     TActorId TxAllocatorClient;
 
     TAutoPtr<NTabletPipe::IClientCache> PipeClientCache;
@@ -637,6 +638,7 @@ public:
        return next;
     }
 
+    void RequestCachedTxIds(const TActorContext& ctx);
     TTxId GetCachedTxId(const TActorContext& ctx);
     void ReturnTxIdToCache(const TTxId txId);
 

@@ -494,6 +494,65 @@ public:
 
 };
 
+void TryGroupExportDrop(TOperationId opId, const TPath& path, const TTableInfo& table,
+                        TTxState& tx, TProposeContext& context)
+{
+    const ui32 width = AppData()->SchemeShardConfig.GetMaxExportDropShardsPerPlan();
+    if (!width || tx.Shards.size() <= width || opId.GetSubTxId() != FirstSubTxId ||
+        !table.IsBackup || !table.GetSplitOpsInFlight().empty() || path.Base()->GetAliveChildren()) {
+        return;
+    }
+
+    // Only the export state machine may request grouped cleanup. An internal
+    // DROP of a backup table (or a matching directory name) is insufficient.
+    auto& ss = *context.SS;
+    const auto* ref = ss.TxIdToExport.FindPtr(opId.GetTxId());
+    if (!ref) {
+        return;
+    }
+    const auto* info = ss.Exports.FindPtr(ref->first);
+    if (!info) {
+        return;
+    }
+    const auto& exportInfo = **info;
+    const ui32 index = ref->second;
+    using EState = TExportInfo::EState;
+    if (exportInfo.Kind != TExportInfo::EKind::S3 ||
+        (exportInfo.State != EState::AutoDropping && exportInfo.State != EState::Dropping) ||
+        exportInfo.ExportPathId != path.Base()->ParentPathId || index >= exportInfo.Items.size() ||
+        path.Base()->Name != ToString(index)) {
+        return;
+    }
+    const auto& item = exportInfo.Items[index];
+    if (item.State != EState::Dropping || item.ParentIdx != Max<ui32>() ||
+        item.SourcePathType != NKikimrSchemeOp::EPathTypeTable) {
+        return;
+    }
+
+    // Reserve all transaction ids before contacting the first DataShard.
+    // Avoid a dependency on allocator availability once DROP has started.
+    constexpr size_t MaxGroups = 64;
+    const size_t count = 1 + (tx.Shards.size() - 1) / width;
+    if (count > MaxGroups) {
+        return;
+    }
+    // A group reservation can leave too few ids for the next export
+    // without crossing the low watermark used for single allocations.
+    if (ss.CachedTxIds.size() < 2 * count) {
+        ss.RequestCachedTxIds(context.Ctx);
+    }
+    if (count > ss.CachedTxIds.size()) {
+        return;
+    }
+
+    auto plan = std::make_shared<NKikimrScheme::TExportDropPlan>();
+    plan->SetShardsPerPlan(width);
+    for (size_t i = 0; i < count; ++i) {
+        plan->AddTxIds(ui64(ss.GetCachedTxId(context.Ctx)));
+    }
+    tx.ExportDropPlan = std::move(plan);
+}
+
 class TDropTable: public TSubOperation {
     virtual const char* Name() const override final { return "TDropTable"; }
 
@@ -657,6 +716,10 @@ public:
             txState.Shards.emplace_back(shardIdx, context.SS->ShardInfos[shardIdx].TabletType, TTxState::DropParts);
 
             context.SS->ShardInfos[shardIdx].CurrentTxId = OperationId.GetTxId();
+        }
+
+        if (Transaction.GetInternal()) {
+            TryGroupExportDrop(OperationId, path, *table, txState, context);
         }
 
         path.Base()->PathState = TPathElement::EPathState::EPathStateDrop;

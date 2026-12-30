@@ -4778,6 +4778,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TTestEnv env(runtime, options);
         // Start with flag=false: no scheme objects created
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        runtime.GetAppData().FeatureFlags.SetEnableRealSystemViewPaths(false);
 
         // Increase MaxTableIndices limit to allow many indexes (default is 20)
         NSchemeShard::TSchemeLimits limits;
@@ -4786,9 +4787,9 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
 
         ui64 txId = 100;
 
-        // Create multiple tables with many local indexes each
-        // Total: 4 tables * 30 indexes = 120 indexes (above InitiateCachedTxIdsCount of 100)
-        for (int tableNum = 0; tableNum < 4; ++tableNum) {
+        // The migrator needs two consecutive cache refills (100 ids each).
+        constexpr int tableCount = 7;
+        for (int tableNum = 0; tableNum < tableCount; ++tableNum) {
             TString tableName = Sprintf("ManyIndexesTable%d", tableNum);
             TString tableSchema = Sprintf(R"(
                 Name: "%s"
@@ -4842,7 +4843,6 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
 
         // The migrator runs schema operations asynchronously; allow time for
         // TxId allocation and schema operations to complete.
-        // With 120 indexes across 4 tables, the migrator will process them as TxIds become available.
         // This will trigger TxId exhaustion (cache has 100 TxIds initially), which can be seen in logs.
         runtime.SimulateSleep(TDuration::Seconds(60));
 
@@ -4850,7 +4850,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         UNIT_ASSERT_C(sawTxIdExhaustion, "Expected to see TxId exhaustion (TEvWakeup events) during migration");
 
         // After migration: all indexes should appear as scheme objects
-        for (int tableNum = 0; tableNum < 4; ++tableNum) {
+        for (int tableNum = 0; tableNum < tableCount; ++tableNum) {
             TString tableName = Sprintf("ManyIndexesTable%d", tableNum);
             {
                 auto descr = DescribePath(runtime, Sprintf("/MyRoot/%s", tableName.c_str()));
@@ -4887,7 +4887,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
         runtime.SimulateSleep(TDuration::Seconds(30));
 
-        for (int tableNum = 0; tableNum < 4; ++tableNum) {
+        for (int tableNum = 0; tableNum < tableCount; ++tableNum) {
             TString tableName = Sprintf("ManyIndexesTable%d", tableNum);
             auto descr = DescribePath(runtime, Sprintf("/MyRoot/%s", tableName.c_str()));
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(30)});

@@ -456,7 +456,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
 
     StartStopShred();
 
-    ctx.Send(TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
+    RequestCachedTxIds(ctx);
 
     // Start local index migration if feature flag is enabled
     // This ensures migration starts even if we don't receive a new TEvAllocateResult
@@ -664,6 +664,15 @@ THolder<::NActors::IEventBase> TSchemeShard::MakeShardProposal(
     }
 }
 
+void TSchemeShard::RequestCachedTxIds(const TActorContext& ctx) {
+    if (!CachedTxIdsRequested) {
+        // GetCachedTxId can also run in the local index migrator's context.
+        // Its allocation result goes back to the migrator, not this tablet.
+        CachedTxIdsRequested = ctx.SelfID == SelfId();
+        ctx.Send(TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
+    }
+}
+
 TTxId TSchemeShard::GetCachedTxId(const TActorContext &ctx) {
     TTxId txId = InvalidTxId;
     if (CachedTxIds) {
@@ -672,7 +681,7 @@ TTxId TSchemeShard::GetCachedTxId(const TActorContext &ctx) {
     }
 
     if (CachedTxIds.size() == InitiateCachedTxIdsCount / 3) {
-        ctx.Send(TxAllocatorClient, NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(InitiateCachedTxIdsCount));
+        RequestCachedTxIds(ctx);
     }
 
     return txId;
@@ -8420,6 +8429,7 @@ void TSchemeShard::Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, con
 
     const ui64 id = ev->Cookie;
     if (0 == id) {
+        CachedTxIdsRequested = false;
         for (auto txId: ev->Get()->TxIds) {
             CachedTxIds.push_back(TTxId(txId));
         }

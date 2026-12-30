@@ -32,6 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       ydbd: ${{ steps.refs.outputs.ydbd_git_ref }}
+      ydbd_version: ${{ steps.refs.outputs.ydbd_version }}
       cli: ${{ steps.refs.outputs.cli_git_ref }}
       local_ydb: ${{ steps.refs.outputs.local_ydb_git_ref }}
       dockerfile: ${{ steps.refs.outputs.dockerfile_branch }}
@@ -43,7 +44,14 @@ jobs:
           script: |
             const revisions = new Map()
             for (const input of ['ydbd_git_ref', 'cli_git_ref', 'local_ydb_git_ref', 'dockerfile_branch']) {
-              const ref = context.payload.inputs?.[input] || context.sha
+              const ref = context.payload.inputs?.[input] || context.ref
+              if (ref === context.ref || ref === process.env.GITHUB_REF_NAME) {
+                core.setOutput(input, context.sha)
+                if (input === 'ydbd_git_ref') {
+                  core.setOutput('ydbd_version', context.ref.split('/').pop())
+                }
+                continue
+              }
               if (!revisions.has(ref)) {
                 const { data } = await github.rest.repos.getCommit({ ...context.repo, ref })
                 revisions.set(ref, data.sha)
@@ -78,7 +86,8 @@ jobs:
       - name: Checkout repository for build ydbd
         uses: actions/checkout@v5
         with:
-          ref: ${{ needs.resolve.outputs.ydbd }}
+          # An empty ref lets checkout fetch the event SHA under its branch or tag for ya make.
+          ref: ${{ !needs.resolve.outputs.ydbd_version && needs.resolve.outputs.ydbd || '' }}
           path: ydbd
           persist-credentials: false
 
@@ -196,6 +205,7 @@ jobs:
 
       - name: Run Docker acceptance tests
         env:
+          EXPECTED_YDBD_VERSION: ${{ needs.resolve.outputs.ydbd_version }}
           ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/local-ydb-acceptance
         run: bash workflow/.github/docker/tests/run_acceptance_tests.sh
 

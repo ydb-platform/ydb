@@ -2022,9 +2022,6 @@ value {
         TTestEnv env(runtime, TTestEnvOptions().EnableParameterizedDecimal(true));
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableEncryptedExport(true);
-        // Both flags are inert for CSV.
-        runtime.GetAppData().FeatureFlags.SetEnableExportInParquet(true);
-        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(true);
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"_(
@@ -5025,6 +5022,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     Y_UNIT_TEST(ShouldFailWhenParquetImportIsDisabled) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions());
+        runtime.GetAppData().FeatureFlags.SetEnableImportInParquet(false);
 
         const auto data = GenerateParquetTestData({{"k", "v"}});
         const ui64 id = Run(runtime, env,

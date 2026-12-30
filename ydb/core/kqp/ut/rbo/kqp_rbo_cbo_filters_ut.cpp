@@ -82,6 +82,29 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
         }
     }
 
+    Y_UNIT_TEST(ComputeRepeatedShuffleArgumentOnce) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id("a"), x = f.Id("x"), b = f.Id("b"), c = f.Id("c");
+        TCBOExpressions expressions;
+        expressions.KeyDefinitions.Add(x, f.Column(a));
+
+        // Matching B's (b, c) partition requires hashing A on (x, x).
+        const auto key = MakeCBOColumn("A", x);
+        auto plan = std::make_shared<TJoinOptimizerNode>(
+            std::make_shared<NOpt::TRBORelOptimizerNode>(TVector<TString>{"A"}, TOptimizerStatistics{}, f.Read({a})),
+            std::make_shared<NOpt::TRBORelOptimizerNode>(TVector<TString>{"B"}, TOptimizerStatistics{}, f.Read({b, c})),
+            TVector<TJoinColumn>{key, key}, TVector<TJoinColumn>{MakeCBOColumn("B", b), MakeCBOColumn("B", c)},
+            EJoinKind::InnerJoin, EJoinAlgoType::GraceJoin, false, false);
+        plan->ShuffleLeftSideBy = {key, key};
+
+        auto converted = ConvertOptimizedTree(plan, expressions, f.Pos, f.ExprCtx, f.Props);
+        const auto join = CastOperator<TOpJoin>(converted);
+        const auto map = CastOperator<TOpMap>(join->GetLeftInput());
+        UNIT_ASSERT(map->GetMapElements().Keys() == TUnorderedIUs{x});
+        UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().size(), 2);
+        UNIT_ASSERT(join->LeftShuffleBy == (TOrderedIUs<>{x, x}));
+    }
+
     Y_UNIT_TEST(RebuildPostJoinConditionsAsFilters) {
         for (bool equalNulls : {false, true}) {
             for (bool multiple : {false, true}) {

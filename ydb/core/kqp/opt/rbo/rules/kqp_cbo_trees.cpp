@@ -312,7 +312,9 @@ TIntrusivePtr<IOperator> MaterializeExpressionKeys(TIntrusivePtr<IOperator> inpu
     TMapIUs computed;
     for (const auto& key : keys) {
         const auto id = GetCBOColumnId(key);
-        if (const auto* definition = definitions.Find(id)) {
+        // A hash tuple can repeat an argument. Define its column once
+        // while keeping both positions in the physical shuffle request.
+        if (const auto* definition = definitions.Find(id); definition && !computed.Keys().Contains(id)) {
             computed.Add(id, *definition);
         }
     }

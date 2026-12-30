@@ -198,7 +198,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
                     const ui32 realm = disk % 3;
                     const ui32 ordinary = info.GetPartsToResurrect(0, parts, disk);
                     const bool forgotten = readable && !(mask & (1u << disk)) && copies[realm] < 2
-                        && IsIncluded(state.FailRealmStates[subgroup[disk].FailRealm]) && !checker->CheckEnsuredLayout(parts, none);
+                        && IsReadable(state.FailRealmStates[subgroup[disk].FailRealm]) && !checker->CheckEnsuredLayout(parts, none);
                     UNIT_ASSERT_VALUES_EQUAL_C(info.GetPartsToResurrect(0, parts, disk, false, true),
                         forgotten ? 1u << realm : ordinary, "state# " << TState::EState_Name(state.State)
                         << " mask# " << mask << " disk# " << disk);

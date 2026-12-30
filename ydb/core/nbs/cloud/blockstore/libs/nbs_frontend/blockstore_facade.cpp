@@ -272,8 +272,9 @@ TNbsBlockStoreFacade::ExecuteMountVolume(
             LogRequestError<TMethod>(Log, request, error);
             return ErrorResponse<NCompatProto::TMountVolumeResponse>(error);
         }
-        mounted =
-            registration.Control->Mount(request.GetHeaders().GetClientId());
+        mounted = registration.Control->Mount(
+            request.GetHeaders().GetClientId(),
+            request.GetMountSeqNumber());
     }
     return mounted.Apply(
         [session = std::move(session)](const auto& future)

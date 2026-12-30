@@ -50,7 +50,7 @@ TProgramFactory::TProgramFactory(const TProgramFactoryOptions& options, TArrayRe
 
     NUserData::TUserData::UserDataToLibraries(Options_.UserData, Modules_);
 
-    UserData_ = GetYqlModuleResolver(ExprContext_, ModuleResolver_, ResolveResources(Options_.UserData, resources), {}, {});
+    UserData_ = GetYqlModuleResolver(ExprContext_, ModuleResolver_, ResolveResources(Options_.UserData, resources), {}, {}, /*optimizeLibraries=*/false);
 
     if (!ModuleResolver_) {
         auto issues = ExprContext_.IssueManager.GetIssues();

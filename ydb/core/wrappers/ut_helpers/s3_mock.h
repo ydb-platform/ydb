@@ -5,6 +5,10 @@
 #include <library/cpp/http/server/http.h>
 #include <library/cpp/cgiparam/cgiparam.h>
 
+#include <util/stream/str.h>
+#include <util/system/guard.h>
+#include <util/system/mutex.h>
+
 #include <atomic>
 #include <functional>
 
@@ -25,6 +29,8 @@ public:
         TString PartialReadPath;
         ui32 PartialReadFailures;
         std::function<TString(TStringBuf method, TStringBuf path)> ErrorResponse;
+        // As ErrorResponse, with the request headers (for example, to tell credentials apart).
+        std::function<TString(TStringBuf method, TStringBuf path, const THttpHeaders& headers)> ErrorResponseWithHeaders;
 
         TSettings();
         explicit TSettings(ui16 port);
@@ -38,6 +44,20 @@ public:
 
 private:
     class TRequest: public TRequestReplier {
+        // Built under the lock and written to the socket after it is released.
+        struct TMockReply {
+            const THttpInput& Input;
+            TString Body;
+            TString Data;
+            TStringOutput Output{Data};
+            bool Close = false;
+
+            explicit TMockReply(const THttpInput& input)
+                : Input(input)
+            {
+            }
+        };
+
         enum class EMethod {
             NotImplemented,
             Head,
@@ -51,14 +71,15 @@ private:
         static EMethod ParseMethod(const char* str);
         static bool TryParseRange(TStringBuf str, std::pair<ui32, ui32>& range);
 
-        bool HttpBadRequest(const TReplyParams& params, const TString& error = {});
-        bool HttpNotFound(const TReplyParams& params, const TString& errorCode = {});
-        bool HttpNotImplemented(const TReplyParams& params);
+        bool HttpBadRequest(TMockReply& params, const TString& error = {});
+        bool HttpNotFound(TMockReply& params, const TString& errorCode = {});
+        bool HttpNotImplemented(TMockReply& params);
         void MaybeContinue(const TReplyParams& params);
-        bool HttpServeRead(const TReplyParams& params, EMethod method, const TStringBuf path);
-        bool HttpServeList(const TReplyParams& params, TStringBuf bucketName, const TString& prefix);
-        bool HttpServeWrite(const TReplyParams& params, TStringBuf path, const TCgiParameters& queryParams);
-        bool HttpServeAction(const TReplyParams& params, EMethod method, TStringBuf path, const TCgiParameters& queryParams);
+        bool HttpServeRead(TMockReply& params, EMethod method, const TStringBuf path);
+        bool HttpServeList(TMockReply& params, TStringBuf bucketName, const TString& prefix);
+        bool HttpServeWrite(TMockReply& params, TStringBuf path, const TCgiParameters& queryParams);
+        bool HttpServeAction(TMockReply& params, EMethod method, TStringBuf path, const TCgiParameters& queryParams);
+        bool Serve(TMockReply& params, EMethod method, TStringBuf path, const TCgiParameters& queryParams);
 
     public:
         explicit TRequest(TS3Mock* parent);
@@ -89,6 +110,7 @@ private:
     bool ShouldFailPartialRead(TStringBuf path);
 
     const TSettings Settings;
+    TMutex Lock;
     THashMap<TString, TString> Data;
 
     std::atomic<ui32> PartialReadFailuresLeft;

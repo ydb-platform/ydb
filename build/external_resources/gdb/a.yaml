@@ -110,6 +110,6 @@ ci:
           needs: update-mapping
           input:
             <<: *base-input
-            revision: ${flow-vars.revision}
+            revision: ${tasks.build.output_params.resolved_revision}
             pr_id: ${tasks.build.output_params.pr_id}
             built_resources: ${tasks.build.output_params.built_resources}

@@ -671,6 +671,27 @@ namespace NKikimr {
         TEvInterpilePutResult() = default;
     };
 
+    struct TEvInterpileAssimilate
+        : TEventPB<TEvInterpileAssimilate, NKikimrBlobStorage::TEvInterpileAssimilate, TEvBlobStorage::EvInterpileAssimilate>
+    {
+        TEvInterpileAssimilate() = default;
+        TEvInterpileAssimilate(const TBlobStorageGroupInfo& info, std::optional<ui64> skipBlocksUpTo,
+            std::optional<std::tuple<ui64, ui8>> skipBarriersUpTo, std::optional<TLogoBlobID> skipBlobsUpTo,
+            bool ignoreDecommitState, bool reverse);
+
+        std::unique_ptr<TEvBlobStorage::TEvAssimilate> MakeRequest() const;
+    };
+
+    struct TEvInterpileAssimilateResult
+        : TEventPB<TEvInterpileAssimilateResult, NKikimrBlobStorage::TEvInterpileAssimilateResult, TEvBlobStorage::EvInterpileAssimilateResult>
+    {
+        TEvInterpileAssimilateResult() = default;
+        TEvInterpileAssimilateResult(const TEvBlobStorage::TEvAssimilateResult& result, bool reverse);
+
+        // reverse has to be the same as in the request
+        std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> MakeResult(bool reverse) const;
+    };
+
     struct TEvNodeWardenListLocalDDisks
         : TEventLocal<TEvNodeWardenListLocalDDisks, TEvBlobStorage::EvNodeWardenListLocalDDisks>
     {

@@ -10,7 +10,7 @@ namespace NKikimr::NBlobDepot {
             using TBlobStorageQuery::TBlobStorageQuery;
 
             void Initiate() override {
-                if (!Agent.ManagedBridgeChild || Request.IncludePartPlacement || !Request.IgnoreDecommitState) {
+                if (!Agent.ManagedBridgeChild || !Request.IgnoreDecommitState) {
                     return EndWithError(NKikimrProto::ERROR, "no physical group to assimilate");
                 }
                 NKikimrBlobDepot::TEvBridgeScan scan;

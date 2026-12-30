@@ -230,13 +230,13 @@ TRuntimeNode TBlockHelper::MaterializeBlockStream(TProgramBuilder& pgmBuilder, T
     return pgmBuilder.Unwrap(pgmBuilder.Head(single), message, __FILE__, __LINE__, 0);
 }
 
-TVector<ui64> TBlockHelper::MakeWideStreamColumnsFuzzers(TMultiType* multiType) {
+TVector<ui64> TBlockHelper::MakeWideStreamColumnsFuzzers(TMultiType* multiType, bool chunked) {
     const ui32 width = multiType->GetElementsCount();
     TVector<ui64> fuzzIds(width);
     for (ui32 i = 0; i + 1 < width; ++i) {
         fuzzIds[i] = FuzzerHolder_.ReserveFuzzer();
         FuzzerHolder_.CreateFuzzers(fuzzIds[i], multiType->GetElementType(i), Pb_.GetTypeEnvironment(),
-                                    Setup_.RuntimeSettings->DatumValidation.Get(), /*chunked=*/true);
+                                    Setup_.RuntimeSettings->DatumValidation.Get(), chunked);
     }
     fuzzIds[width - 1] = TFuzzerHolder::EmptyFuzzerId;
     return fuzzIds;
@@ -251,7 +251,7 @@ TRuntimeNode TBlockHelper::BuildScalarOnlyWideBlockStream() {
     return Pb_.FromFlow(wideFlow);
 }
 
-TRuntimeNode TBlockHelper::BuildFuzzedWideStream(const TVector<TRuntimeNode>& vectorLists) {
+TRuntimeNode TBlockHelper::BuildFuzzedWideStream(const TVector<TRuntimeNode>& vectorLists, bool chunked) {
     if (vectorLists.empty()) {
         return BuildScalarOnlyWideBlockStream();
     }
@@ -266,7 +266,7 @@ TRuntimeNode TBlockHelper::BuildFuzzedWideStream(const TVector<TRuntimeNode>& ve
     });
     auto wideBlocks = Pb_.WideToBlocks(Pb_.FromFlow(wideFlow));
     auto multiType = AS_TYPE(TMultiType, AS_TYPE(TStreamType, wideBlocks.GetStaticType())->GetItemType());
-    return WideFuzzStream(Pb_, wideBlocks, MakeWideStreamColumnsFuzzers(multiType), TStreamFuzzOptions{.InsertYields = true});
+    return WideFuzzStream(Pb_, wideBlocks, MakeWideStreamColumnsFuzzers(multiType, chunked), TStreamFuzzOptions{.InsertYields = chunked});
 }
 
 TRuntimeNode TBlockHelper::ReadSingleWideStreamColumn(TRuntimeNode wideBlocks) {
@@ -278,62 +278,12 @@ TRuntimeNode TBlockHelper::ReadSingleWideStreamColumn(TRuntimeNode wideBlocks) {
     return Pb_.FromFlow(narrow);
 }
 
-TString TBlockHelper::DatumToString(arrow::Datum datum) {
-    if (datum.is_array()) {
-        return datum.make_array()->ToString();
-    } else if (datum.is_scalar()) {
-        return datum.scalar()->ToString();
-    } else if (datum.is_arraylike()) {
-        return "Chunked array (Detailed printing is not supported yet).";
-    } else {
-        MKQL_ENSURE(0, "Dont know what to do with " << datum.ToString() << " datum type.");
-    }
-}
-
-void TBlockHelper::CompareDatums(arrow::Datum expected, arrow::Datum got) {
-    auto typeToString = [](std::shared_ptr<arrow::DataType> type) -> TString {
-        if (!type) {
-            return "nullptr";
-        }
-        return type->ToString();
-    };
-
-    if (expected != got) {
-        TStringBuilder message;
-        message << "Datum comparison failed:\n";
-        message << "Expected : " << DatumToString(expected) << "\n but got : " << DatumToString(got) << "\n";
-        message << "Expected type : " << typeToString(expected.type()) << "\n but got type : " << typeToString(got.type()) << "\n";
-        UNIT_FAIL(TString(message));
-    }
-}
-
 TString TBlockHelper::TypeToString(TType* type) {
     auto typeHelper = TTypeInfoHelper();
     NYql::NUdf::TTypePrinter printer(typeHelper, type);
     TStringStream out;
     printer.Out(out);
     return out.Str();
-}
-
-arrow::Datum ConvertDatumToArrowFormat(arrow::Datum datum, arrow::MemoryPool& pool) {
-    if (datum.is_scalar()) {
-        return datum;
-    }
-    MKQL_ENSURE(datum.is_array(), "Chunked array is not supported yet.");
-    auto result = datum.array()->Copy();
-    if (result->type->id() == arrow::Type::STRUCT) {
-        if (result->buffers[0]) {
-            result->buffers[0] = MakeDenseBitmapCopy(result->buffers[0]->data(), result->length, result->offset, &pool);
-        }
-        result->offset = 0;
-    }
-
-    std::vector<std::shared_ptr<arrow::ArrayData>> children;
-    for (const auto& child : result->child_data) {
-        children.push_back(ConvertDatumToArrowFormat(*child, pool).array());
-    }
-    result->child_data = children;
-    return result;
 }
 
 } // namespace NKikimr::NMiniKQL

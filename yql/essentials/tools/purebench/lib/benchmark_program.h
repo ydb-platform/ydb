@@ -22,7 +22,7 @@ enum class ESyntax {
 };
 
 struct TBenchmarkProgramOptions {
-    ui64 GeneratorInputRows = 1000000;
+    ui64 GeneratorInputRows = 100000;
     TString GenerationQuery = "select index from Input";
     TString MeasuredQuery = "select count(*) as count from Input";
     ESyntax GenerationSyntax = ESyntax::SQL;

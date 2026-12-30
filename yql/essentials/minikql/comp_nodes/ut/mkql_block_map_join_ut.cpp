@@ -95,27 +95,24 @@ void RunMapJoinTest(const std::tuple<TVector<TExpected>...>& expected, const std
                     TBuildRightList&& buildRightList, const TVector<ui32>& rightKeyColumns,
                     const TVector<ui32>& rightKeyDrops, bool rightAny = false,
                     size_t iterations = TBlockHelper::ManyIterations) {
-    TBlockHelper helper;
-    helper.WithScopedFuzzers([&] {
-        helper.RunWideStreamNode(
-            expected,
-            [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
-                TProgramBuilder& pb = *setup.PgmBuilder;
-                auto rightList = buildRightList(pb);
+    TBlockHelper().TestBlockStreamOperation(
+        {.Iterations = iterations, .Unordered = true},
+        expected,
+        [&](TSetup<false>& setup, TRuntimeNode fuzzedWideStream) {
+            TProgramBuilder& pb = *setup.PgmBuilder;
+            auto rightList = buildRightList(pb);
 
-                TType* rightBlockListItemType = nullptr;
-                TRuntimeNode rightBlockIndex = (joinKind == EJoinKind::Cross)
-                                                   ? BuildRightBlockStorage(pb, rightList, rightBlockListItemType)
-                                                   : BuildRightBlockIndex(pb, rightList, rightKeyColumns, rightAny, rightBlockListItemType);
+            TType* rightBlockListItemType = nullptr;
+            TRuntimeNode rightBlockIndex = (joinKind == EJoinKind::Cross)
+                                               ? BuildRightBlockStorage(pb, rightList, rightBlockListItemType)
+                                               : BuildRightBlockIndex(pb, rightList, rightKeyColumns, rightAny, rightBlockListItemType);
 
-                auto joinReturnType = MakeJoinType(pb, joinKind, fuzzedWideStream.GetStaticType(), leftKeyDrops,
-                                                   pb.NewListType(rightBlockListItemType), rightKeyDrops);
-                return pb.BlockMapJoinCore(fuzzedWideStream, rightBlockIndex, rightBlockListItemType, joinKind,
-                                           leftKeyColumns, leftKeyDrops, rightKeyColumns, rightKeyDrops, joinReturnType);
-            },
-            /*unordered=*/true,
-            leftInputs);
-    }, iterations);
+            auto joinReturnType = MakeJoinType(pb, joinKind, fuzzedWideStream.GetStaticType(), leftKeyDrops,
+                                               pb.NewListType(rightBlockListItemType), rightKeyDrops);
+            return pb.BlockMapJoinCore(fuzzedWideStream, rightBlockIndex, rightBlockListItemType, joinKind,
+                                       leftKeyColumns, leftKeyDrops, rightKeyColumns, rightKeyDrops, joinReturnType);
+        },
+        leftInputs);
 }
 
 } // namespace

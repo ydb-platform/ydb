@@ -1,9 +1,13 @@
 #pragma once
 
 #include <yql/essentials/minikql/udf_value_test_support/dynumber.h>
+#include <yql/essentials/minikql/udf_value_test_support/pg_int.h>
+#include <yql/essentials/minikql/udf_value_test_support/singular_null.h>
 #include <yql/essentials/minikql/udf_value_test_support/singular_void.h>
 #include <yql/essentials/minikql/udf_value_test_support/stream_view.h>
 #include <yql/essentials/minikql/udf_value_test_support/struct_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/struct_variant_type.h>
+#include <yql/essentials/minikql/udf_value_test_support/tagged.h>
 
 #include <util/generic/maybe.h>
 #include <util/generic/vector.h>
@@ -19,6 +23,44 @@ namespace NYql::NUdf {
 
 template <typename T>
 struct TTestTypeEqualTo: public TEqualTo<T> {
+};
+
+template <typename T, NTest::ETag Tag>
+struct TTestTypeEqualTo<NTest::TTagged<T, Tag>> {
+    template <typename TOther>
+    bool operator()(const NTest::TTagged<T, Tag>& expected, const NTest::TTagged<TOther, Tag>& actual) const {
+        return TTestTypeEqualTo<T>{}(expected.Value(), actual.Value());
+    }
+};
+
+template <typename... TMembers>
+struct TTestTypeEqualTo<NTest::TStructVariant<TMembers...>> {
+    template <typename... TOtherMembers>
+    bool operator()(const NTest::TStructVariant<TMembers...>& expected,
+                    const NTest::TStructVariant<TOtherMembers...>& actual) const {
+        if (expected.Name() != actual.Name()) {
+            return false;
+        }
+        auto compare = [&]<NTest::TStructMemberName Name, typename T>(std::type_identity<NTest::TStructMember<Name, T>>) {
+            return expected.Name() == TStringBuf(Name) &&
+                   TTestTypeEqualTo<T>{}(expected.template Value<Name>(), actual.template Value<Name>());
+        };
+        return (compare(std::type_identity<TMembers>{}) || ...);
+    }
+};
+
+template <>
+struct TTestTypeEqualTo<NTest::TPgInt> {
+    bool operator()(const NTest::TPgInt& expected, const NTest::TPgInt& actual) const {
+        return expected.Value() == actual.Value();
+    }
+};
+
+template <>
+struct TTestTypeEqualTo<NTest::TSingularNull> {
+    bool operator()(NTest::TSingularNull, NTest::TSingularNull) const {
+        return true;
+    }
 };
 
 template <typename T>
@@ -126,12 +168,14 @@ private:
 template <>
 struct TTestTypeEqualTo<NTest::TTestDyNumber> {
     bool operator()(const NTest::TTestDyNumber& lhs, const NTest::TTestDyNumber& rhs) const {
-        const auto lhsBytes = NKikimr::NDyNumber::ParseDyNumberString(lhs.Value);
-        const auto rhsBytes = NKikimr::NDyNumber::ParseDyNumberString(rhs.Value);
-        Y_ENSURE(lhsBytes, "Invalid DyNumber string: " << lhs.Value);
-        Y_ENSURE(rhsBytes, "Invalid DyNumber string: " << rhs.Value);
-        return *lhsBytes == *rhsBytes;
+        return lhs.ToBytes() == rhs.ToBytes();
     }
+
+    bool operator()(const NTest::TTestDyNumber& expected, const TString& actualBytes) const {
+        return expected.ToBytes() == actualBytes;
+    }
+
+    using is_transparent = void;
 };
 
 template <>

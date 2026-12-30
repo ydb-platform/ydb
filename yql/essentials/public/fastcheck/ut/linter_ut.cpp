@@ -1,4 +1,5 @@
 #include <yql/essentials/public/fastcheck/linter.h>
+#include <yql/essentials/public/abi_impl/test_langver.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/builder.h>
 
@@ -9,7 +10,7 @@ namespace {
 
 TChecksRequest MakeCheckRequest() {
     return TChecksRequest{
-        .LangVer = GetMaxReleasedLangVersion()};
+        .LangVer = TestLangVersion};
 }
 
 void CheckStatementKindResult(const TChecksRequest& request, const TSet<EStatementKind>& expectedKinds) {

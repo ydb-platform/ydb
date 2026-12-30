@@ -202,6 +202,7 @@ namespace NLWTrace {
     void TLogShuttle<TDepot>::Clear() {
         TrackLog.Clear();
         AtomicSet(ForkFailed, 0);
+        ResetSpan(Executor->NewSpanId());
     }
 
     template <class TDepot>

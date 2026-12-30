@@ -20,9 +20,12 @@ constexpr size_t LargeStringLength = MaxBlockSizeInBytes / 10;
 
 template <typename TInputData, typename TExpectedData>
 void TestBlockVariantItem(const TVector<TInputData>& data, const TVector<TExpectedData>& expected) {
-    TBlockHelper().TestKernelFuzzied(data, expected, [](TSetup<false>& setup, TRuntimeNode variantValue) {
-        return setup.PgmBuilder->BlockVariantItem(variantValue);
-    });
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [](TSetup<false>& setup, TRuntimeNode variantValue) {
+            return setup.PgmBuilder->BlockVariantItem(variantValue);
+        },
+        data);
 }
 
 template <typename... Ts>
@@ -310,9 +313,7 @@ Y_UNIT_TEST(TupleVariant_Ui32_Fuzzied) {
 Y_UNIT_TEST(TupleVariant_LargeString_ChunkedOutput) {
     using TVariant = std::variant<TString, TString>;
     auto rng = CreateDeterministicRandomProvider(201);
-    TBlockHelper helper;
-
-    helper.WithScopedFuzzers([&]() {
+    auto generate = [&] {
         const NYql::TGeneratorSettings<TVariant> settings{
             .Weights = {1.0, 1.0},
             .InnerSettings = {
@@ -320,16 +321,17 @@ Y_UNIT_TEST(TupleVariant_LargeString_ChunkedOutput) {
                 NYql::TGeneratorSettings<TString>{.MinSize = 0, .MaxSize = LargeStringLength},
             },
         };
-        const TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, settings, 50);
-        const TVector<TString> expected = ExtractCommonAlternatives(data);
+        TVector<TVariant> data = NYql::GenerateRandomData<TVariant>(rng, settings, 50);
+        TVector<TString> expected = ExtractCommonAlternatives(data);
+        return std::make_tuple(std::move(expected), std::move(data));
+    };
 
-        helper.RunNodeOverWideStream(
-            expected,
-            [](TSetup<false>& setup, TRuntimeNode variantBlock) {
-                return setup.PgmBuilder->BlockVariantItem(variantBlock);
-            },
-            data);
-    });
+    TBlockHelper().TestBlockOperation(
+        {.CheckWholeBlocksAndScalars = false},
+        generate,
+        [](TSetup<false>& setup, TRuntimeNode variantBlock) {
+            return setup.PgmBuilder->BlockVariantItem(variantBlock);
+        });
 }
 
 } // Y_UNIT_TEST_SUITE(TMiniKQLBlockVariantItemTest)

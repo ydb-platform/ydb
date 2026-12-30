@@ -3,6 +3,7 @@ LIBRARY()
 SRCS(
     external_data_source_utils.cpp
     external_table_utils.cpp
+    query_references.cpp
     query_utils.cpp
     replication_utils.cpp
     streaming_query_utils.cpp

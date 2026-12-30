@@ -1,3 +1,4 @@
+#include <ydb/public/lib/ydb_cli/dump/util/query_references.h>
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/streaming_query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
@@ -10,6 +11,190 @@
 #include <yql/essentials/sql/v1/translation/sql_query.h>
 
 namespace NYdb::NDump {
+
+Y_UNIT_TEST_SUITE(QueryReferences) {
+    using namespace NQueryReferences;
+
+    Y_UNIT_TEST(CollectLocalTablesAndExternalCluster) {
+        const TString sql = R"(
+            $rows = SELECT * FROM `src/\x69n`;
+            PRAGMA TablePathPrefix('db', '/db/src');
+            USE `src/ds`;
+            SELECT * FROM `/db/src/remote`;
+            INSERT INTO db.`src/out` SELECT * FROM $rows;
+        )";
+        NSQLv1Generated::TRule_sql_query ast;
+        NYql::TIssues issues;
+        TQueryTokens query;
+        UNIT_ASSERT_C(query.Parse(sql, ast, issues), issues.ToString());
+
+        const auto refs = CollectReferences(query, ast, /* collectPaths */ true, "query", issues);
+        UNIT_ASSERT_C(refs && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(refs->Tables.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(refs->Tables[0].Path, "src/in");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens.at(refs->Tables[0].TokenIndex).Content, R"(`src/\x69n`)");
+        UNIT_ASSERT_VALUES_EQUAL(refs->Tables[1].Path, "src/out");
+        UNIT_ASSERT(!refs->HasComputedTable);
+        UNIT_ASSERT(refs->UsesExternalCluster);
+        UNIT_ASSERT_VALUES_EQUAL(refs->Clusters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(refs->Clusters.front().Path, "src/ds");
+        UNIT_ASSERT_VALUES_EQUAL(refs->Prefixes.size(), 1);
+        UNIT_ASSERT(refs->Prefixes.front().Scope == EPrefixScope::Cluster);
+        UNIT_ASSERT_VALUES_EQUAL(refs->Prefixes.front().Path, "/db/src");
+    }
+
+    Y_UNIT_TEST(BackupChecksComputedReferencesWithoutCollectingPaths) {
+        const TString sql = "$path = 'src/in'; SELECT * FROM $path; USE `src/ds`; SELECT * FROM db.`src/t`;";
+        NSQLv1Generated::TRule_sql_query ast;
+        NYql::TIssues issues;
+        TQueryTokens query;
+        UNIT_ASSERT_C(query.Parse(sql, ast, issues), issues.ToString());
+
+        const auto refs = CollectReferences(query, ast, /* collectPaths */ false, "query", issues);
+        UNIT_ASSERT_C(refs, issues.ToString());
+        UNIT_ASSERT(refs->HasComputedTable);
+        UNIT_ASSERT(refs->UsesExternalCluster);
+        UNIT_ASSERT(refs->Tables.empty());
+        UNIT_ASSERT(refs->Clusters.empty());
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT(issues.back().Severity == NYql::TSeverityIds::S_WARNING);
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Check computed reference \"$path\"");
+    }
+
+    Y_UNIT_TEST(CollectCteScopePerPhysicalTable) {
+        const TString sql = R"(
+            WITH `dst/t` AS (SELECT * FROM `src/t`)
+            SELECT * FROM `dst/t` JOIN `src/t` ON true;
+            SELECT * FROM `src/t`;
+        )";
+        NSQLv1Generated::TRule_sql_query ast;
+        NYql::TIssues issues;
+        TQueryTokens query;
+        UNIT_ASSERT_C(query.Parse(sql, ast, issues), issues.ToString());
+
+        const auto refs = CollectReferences(query, ast, /* collectPaths */ true, "query", issues);
+        UNIT_ASSERT_C(refs && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(refs->Tables.size(), 3);
+        UNIT_ASSERT(!refs->IsVisibleCte(refs->Tables[0].VisibleCte, "dst/t"));
+        UNIT_ASSERT(refs->IsVisibleCte(refs->Tables[1].VisibleCte, "dst/t"));
+        UNIT_ASSERT(!refs->IsVisibleCte(refs->Tables[2].VisibleCte, "dst/t"));
+    }
+
+    Y_UNIT_TEST(QualifyOnlyRelocatedNamesThatCollideWithCtes) {
+        TQueryReferences refs;
+        refs.CteBindings = { { "dst/t", std::nullopt } };
+        refs.Tables = { { 1, "src/t", 0 }, { 2, "src/t", std::nullopt } };
+        NYql::TIssues issues;
+        const auto edits = RelocateReferences(refs, "/db", "/db/src", "/db", "/db/dst", "query", issues);
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT(!edits.ImplicitPrefix);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Identifiers.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Identifiers[0].TokenIndex, 1);
+        UNIT_ASSERT(edits.Identifiers[0].Path == "dst/t");
+        UNIT_ASSERT(edits.Identifiers[0].QualifyWithDb);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Identifiers[1].TokenIndex, 2);
+        UNIT_ASSERT(edits.Identifiers[1].Path == "dst/t");
+        UNIT_ASSERT(!edits.Identifiers[1].QualifyWithDb);
+    }
+
+    Y_UNIT_TEST(ChoosePrefixFromAllReferences) {
+        TQueryReferences refs;
+        refs.Tables = { { 1, "input", std::nullopt }, { 2, "nested/output", std::nullopt } };
+        NYql::TIssues issues;
+        const auto relocate = [&] {
+            return RelocateReferences(refs, "/db", "/db", "/new", "/new/copy", "query", issues);
+        };
+
+        const auto literals = relocate();
+        UNIT_ASSERT(literals.Identifiers.empty());
+        UNIT_ASSERT(literals.ImplicitPrefix);
+        UNIT_ASSERT(literals.ImplicitPrefix->Scope == EPrefixScope::Cluster);
+        UNIT_ASSERT_VALUES_EQUAL(literals.ImplicitPrefix->Path, "/new/copy");
+
+        refs.HasComputedPrefix = true;
+        const auto dynamicPrefix = relocate();
+        UNIT_ASSERT(!dynamicPrefix.ImplicitPrefix);
+        UNIT_ASSERT_VALUES_EQUAL(dynamicPrefix.Identifiers.size(), 2);
+        UNIT_ASSERT(dynamicPrefix.Identifiers[0].Path == "copy/input");
+        UNIT_ASSERT(dynamicPrefix.Identifiers[1].Path == "copy/nested/output");
+
+        refs.HasComputedPrefix = false;
+        refs.HasComputedTable = true;
+        const auto dynamicTable = relocate();
+        UNIT_ASSERT(dynamicTable.Identifiers.empty());
+        UNIT_ASSERT(dynamicTable.ImplicitPrefix);
+        UNIT_ASSERT(dynamicTable.ImplicitPrefix->Scope == EPrefixScope::Global);
+        UNIT_ASSERT_VALUES_EQUAL(dynamicTable.ImplicitPrefix->Path, "/new/copy");
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+    }
+
+    Y_UNIT_TEST(ComputedTableUsesProviderPrefixAfterClusterReset) {
+        TQueryReferences refs;
+        refs.HasComputedTable = true;
+        refs.Prefixes = {
+            { EPrefixScope::Global, 1, "", std::nullopt },
+            { EPrefixScope::Provider, 2, "/db/src/provider", std::nullopt },
+            { EPrefixScope::Cluster, 3, "/db/src/old", std::nullopt },
+            { EPrefixScope::Cluster, 4, "", std::nullopt },
+        };
+        NYql::TIssues issues;
+        const auto edits = RelocateReferences(refs, "/db", "/db/src", "/new", "/new/dst", "query", issues);
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT(!edits.ImplicitPrefix);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Prefixes.size(), 4);
+        UNIT_ASSERT(edits.Prefixes[0].Path.empty());
+        UNIT_ASSERT_VALUES_EQUAL(edits.Prefixes[1].Path, "/new/dst/provider");
+        UNIT_ASSERT_VALUES_EQUAL(edits.Prefixes[2].Path, "/new/dst/old");
+        UNIT_ASSERT(edits.Prefixes[3].Path.empty());
+    }
+
+    Y_UNIT_TEST(ComputedTableReusesGlobalResetForLiteralPaths) {
+        TQueryReferences refs;
+        refs.HasComputedTable = true;
+        refs.Prefixes = { { EPrefixScope::Global, 1, "", std::nullopt } };
+        refs.Tables = { { 2, "db/src/input", std::nullopt } };
+        NYql::TIssues issues;
+        const auto edits = RelocateReferences(refs, "/db", "/db/src", "/new", "/new/dst", "query", issues);
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT(!edits.ImplicitPrefix);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Prefixes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(edits.Prefixes.front().Path, "/new/dst");
+        UNIT_ASSERT_VALUES_EQUAL(edits.Identifiers.size(), 1);
+        UNIT_ASSERT(edits.Identifiers.front().Path == "input");
+    }
+
+    Y_UNIT_TEST(ApplyReplacementsPreservesTriviaAndIdentifierSpelling) {
+        TQueryTokens query;
+        query.AnsiLexer = true;
+        query.Tokens = { { "ID_PLAIN", "RelativePathPrefix" }, { "COMMENT", "/* keep */" }, { "STRING_VALUE", "'src'" },
+            { "ID_QUOTED", R"(`\x69n`)" }, { "ID_PLAIN", "output" } };
+        TReferenceReplacements edits;
+        edits.Prefixes = { { EPrefixScope::Global, 2, "/new/o'ne", 0 } };
+        edits.Identifiers = { { 3, std::nullopt, true }, { 4, "out`put", true } };
+        UNIT_ASSERT(ApplyReplacements(query, edits).empty());
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens[0].Content, "TablePathPrefix");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens[1].Content, "/* keep */");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens[2].Content, "'/new/o''ne'");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens[3].Content, R"(db.`\x69n`)");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens[4].Content, "db.`out``put`");
+    }
+
+    Y_UNIT_TEST(FailedCollectionDoesNotChangeEarlierTokens) {
+        const TString sql = R"(PRAGMA RelativePathPrefix = 'src'; SELECT * FROM `src/ds`.`remote/topic` JOIN db.`bad\xzz` ON true;)";
+        NSQLv1Generated::TRule_sql_query ast;
+        NYql::TIssues issues;
+        TQueryTokens query;
+        UNIT_ASSERT_C(query.Parse(sql, ast, issues), issues.ToString());
+        const auto original = query.Tokens;
+        UNIT_ASSERT(!RewriteQueryReferences(query, ast, "/db", "/db/src", "/new", "/new/dst", "query", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Invalid quoted identifier");
+        UNIT_ASSERT_VALUES_EQUAL(query.Tokens.size(), original.size());
+
+        for (size_t i = 0; i < original.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(query.Tokens[i].Content, original[i].Content);
+        }
+    }
+}
 
 Y_UNIT_TEST_SUITE(StreamingQueryDump) {
     TString Archive(const TString& body, NYql::TIssues& issues) {

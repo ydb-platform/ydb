@@ -1,11 +1,8 @@
+#include "query_references.h"
 #include "query_utils.h"
 
-#include <ydb/library/sql_identifier/ansi_quoted.h>
-#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/lib/ydb_cli/common/ydb_path.h>
 
-#include <yql/essentials/ast/yql_ast_escaping.h>
-#include <yql/essentials/core/sql_types/normalize_name.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -14,30 +11,21 @@
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
-#include <yql/essentials/sql/v1/proto_parser/parse_tree.h>
 #include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
-#include <yql/essentials/sql/v1/proto_parser/token.h>
-
-#include <library/cpp/protobuf/util/simple_reflection.h>
 
 #include <re2/re2.h>
 
 #include <util/folder/pathsplit.h>
-#include <util/generic/hash_set.h>
+#include <util/generic/algorithm.h>
 #include <util/stream/str.h>
-#include <util/string/ascii.h>
 #include <util/string/builder.h>
-#include <util/string/escape.h>
 #include <util/string/strip.h>
-#include <util/string/subst.h>
 
-#include <deque>
 #include <format>
-#include <functional>
-#include <optional>
 
 namespace NYdb::NDump {
 
+using namespace NQueryReferences;
 using namespace NSQLv1Generated;
 using namespace NSQLTranslationV1;
 
@@ -171,6 +159,260 @@ private:
     NYql::TIssues& Issues;
 };
 
+struct TRelocatedTable {
+    const TTableReference& Table;
+    TString RelocatedPath;
+};
+
+class TPathRewriter final: public TAbsolutePathRewriter {
+public:
+    using TAbsolutePathRewriter::TAbsolutePathRewriter;
+
+    void SetPathPrefix(const TString& backupPathPrefix, const TString& restorePathPrefix) {
+        BackupPathPrefix = backupPathPrefix ? backupPathPrefix : BackupDatabase;
+        RestorePathPrefix = restorePathPrefix ? restorePathPrefix : RestoreDatabase;
+        BackupPathPrefixSplit = CanonizePrefix(BackupPathPrefix);
+        RestorePathPrefixSplit = CanonizePrefix(RestorePathPrefix);
+    }
+
+    TString Relocate(const TString& path) {
+        if (path.StartsWith('/')) {
+            return RelocateAbsolute(path);
+        }
+
+        return RelocateRelativePath(path);
+    }
+
+    TString CommonTablePrefix(const TVector<TRelocatedTable>& tables) const {
+        TStringBuf relativePrefix;
+        for (const auto& [table, relocated] : tables) {
+            if (table.Path.StartsWith('/') || table.Path == relocated) {
+                continue;
+            }
+
+            TStringBuf prefix(relocated);
+            const TPathSplitUnix path(table.Path);
+            if (!path.empty() && prefix.ChopSuffix(path.Reconstruct()) && prefix.ChopSuffix("/") && prefix) {
+                relativePrefix = prefix;
+                // A leading ".." leaves the prefix ambiguous until we see a path below it.
+                if (path.front() != "..") {
+                    break;
+                }
+            }
+        }
+
+        if (!relativePrefix) {
+            return {};
+        }
+
+        const auto common = TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relativePrefix);
+        for (const auto& [table, relocated] : tables) {
+            if (!table.Path.StartsWith('/') &&
+                TPathSplitUnix(common).ParsePart(table.Path) != TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relocated)) {
+                return {};
+            }
+        }
+
+        return common.Reconstruct();
+    }
+
+private:
+    static TPathSplitUnix CanonizePrefix(TStringBuf prefix) {
+        TPathSplitUnix split(prefix);
+        split.IsAbsolute = !prefix.empty();
+        return split;
+    }
+
+    TString RelocateRelativePath(const TString& path) {
+        if (SameBackupRoots && BackupPathPrefixSplit.IsAbsolute == RestorePathPrefixSplit.IsAbsolute &&
+            BackupPathPrefixSplit == RestorePathPrefixSplit) {
+            return path;
+        }
+
+        const TPathSplitUnix pathSplit(path);
+        const auto absolutePath = TPathSplitUnix(BackupPathPrefixSplit).AppendMany(pathSplit.begin(), pathSplit.end()).Reconstruct();
+        const auto& relocatedPath = RelocateAbsolutePath(absolutePath, /* pathCanonized */ true);
+        if (!relocatedPath) {
+            return path;
+        }
+
+        return AbsolutePathToRelative(TPathSplitUnix(*relocatedPath), RestorePathPrefixSplit).first.Reconstruct();
+    }
+
+    TPathSplitUnix BackupPathPrefixSplit;
+    TPathSplitUnix RestorePathPrefixSplit;
+    TString BackupPathPrefix;
+    TString RestorePathPrefix;
+};
+
+class TReferenceRelocator {
+public:
+    TReferenceRelocator(const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot,
+        TStringBuf objectDescription, NYql::TIssues& issues)
+        : Paths(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues)
+        , BackupDatabase(backupDatabase)
+        , RestoreDatabase(restoreDatabase)
+        , RestoreRoot(restoreRoot)
+        , ObjectDescription(objectDescription)
+        , Issues(issues)
+    {
+    }
+
+    TReferenceReplacements Relocate(const TQueryReferences& references) {
+        Replacements.Identifiers.reserve(references.Clusters.size() + references.Tables.size());
+        RelocatePrefixes(references.Prefixes);
+
+        for (const auto& cluster : references.Clusters) {
+            auto path = Paths.RelocateAbsolute(AbsolutePath(cluster.Path, BackupDatabase));
+            if (path != cluster.Path) {
+                Replacements.Identifiers.push_back({ cluster.TokenIndex, std::move(path) });
+            }
+        }
+
+        RelocateTables(references);
+        return std::move(Replacements);
+    }
+
+private:
+    struct TPathPrefix {
+        TString Backup;
+        std::optional<size_t> PragmaIndex;
+    };
+
+    static TString AbsolutePath(TStringBuf path, TStringBuf prefix) {
+        if (path.StartsWith('/')) {
+            return TString(path);
+        }
+
+        TPathSplitUnix split(prefix);
+        const TPathSplitUnix relative(path);
+        split.AppendMany(relative.begin(), relative.end());
+        return split.Reconstruct();
+    }
+
+    const TPathPrefix& LocalPrefix() const {
+        if (ClusterPrefix.Backup) {
+            return ClusterPrefix;
+        }
+
+        return ProviderPrefix.Backup ? ProviderPrefix : GlobalPrefix;
+    }
+
+    void RelocatePrefixes(const TVector<TPrefixPragma>& prefixes) {
+        Replacements.Prefixes = prefixes;
+        for (size_t i = 0; i < prefixes.size(); ++i) {
+            auto& pragma = Replacements.Prefixes[i];
+            const TStringBuf base = pragma.RelativeNameToken ? BackupDatabase : TStringBuf("/");
+            TPathPrefix prefix;
+            prefix.PragmaIndex = i;
+
+            if (pragma.RelativeNameToken || pragma.Path) {
+                prefix.Backup = TPathSplitUnix(base).ParsePart(pragma.Path).Reconstruct();
+                pragma.Path = prefix.Backup ? Paths.RelocateAbsolute(prefix.Backup) : TString();
+            }
+
+            // Every pragma is relocated, but only the last one per scope affects table lookup.
+            switch (pragma.Scope) {
+                case EPrefixScope::Global:
+                    GlobalPrefix = std::move(prefix);
+                    break;
+                case EPrefixScope::Provider:
+                    ProviderPrefix = std::move(prefix);
+                    break;
+                case EPrefixScope::Cluster:
+                    ClusterPrefix = std::move(prefix);
+                    break;
+            }
+        }
+    }
+
+    void SetPrefix(const TPathPrefix& prefix, EPrefixScope scope, const TString& path) {
+        // A later pragma, even an empty one, overrides a prepended prefix.
+        if (prefix.PragmaIndex) {
+            Replacements.Prefixes[*prefix.PragmaIndex].Path = path;
+        } else {
+            Replacements.ImplicitPrefix = TImplicitPrefix{ scope, path };
+        }
+    }
+
+    bool NeedsImplicitPrefix(const TQueryReferences& references) const {
+        if (RestoreRoot == RestoreDatabase || LocalPrefix().Backup) {
+            return false;
+        }
+
+        if (references.HasComputedTable) {
+            return true;
+        }
+
+        return (!BackupDatabase || !RestoreDatabase) && AnyOf(references.Tables, [](const auto& table) {
+            return !table.Path.StartsWith('/');
+        });
+    }
+
+    void RelocateTables(const TQueryReferences& references) {
+        const bool needsPrefix = NeedsImplicitPrefix(references);
+        if (needsPrefix) {
+            SetPrefix(GlobalPrefix, EPrefixScope::Global, TString(RestoreRoot));
+        }
+
+        if (references.Tables.empty()) {
+            return;
+        }
+
+        const auto& prefix = LocalPrefix();
+        if (prefix.Backup) {
+            Paths.SetPathPrefix(prefix.Backup, Replacements.Prefixes[*prefix.PragmaIndex].Path);
+        } else {
+            // Clearing the global prefix makes YDB look up names from the schema root.
+            const TString base = GlobalPrefix.PragmaIndex ? "/" : "";
+            Paths.SetPathPrefix(base, needsPrefix ? TString(RestoreRoot) : base);
+        }
+
+        TVector<TRelocatedTable> tables;
+        tables.reserve(references.Tables.size());
+        for (const auto& table : references.Tables) {
+            if (!BackupDatabase && !prefix.Backup && !table.Path.StartsWith('/')) {
+                Issues.AddIssue(TStringBuilder() << "The backup does not specify the source database for " << ObjectDescription
+                                                 << ". Check that relative path " << table.Path.Quote() << " resolves under "
+                                                 << TString(RestoreRoot).Quote());
+                Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
+                continue;
+            }
+
+            tables.push_back({ table, Paths.Relocate(table.Path) });
+        }
+
+        // A shared prefix preserves the implicit aliases of relative table names.
+        TString commonPrefix;
+        if (!references.HasComputedTable && !references.HasComputedPrefix && !needsPrefix && RestoreDatabase) {
+            commonPrefix = Paths.CommonTablePrefix(tables);
+            if (commonPrefix) {
+                SetPrefix(ClusterPrefix, EPrefixScope::Cluster, commonPrefix);
+            }
+        }
+
+        for (const auto& [table, relocated] : tables) {
+            const auto& path = commonPrefix && !table.Path.StartsWith('/') ? table.Path : relocated;
+            const bool changed = path != table.Path;
+            const bool qualify = references.IsVisibleCte(table.VisibleCte, path);
+            if (changed || qualify) {
+                Replacements.Identifiers.push_back({ table.TokenIndex, changed ? std::optional(path) : std::nullopt, qualify });
+            }
+        }
+    }
+
+    TPathRewriter Paths;
+    const TStringBuf BackupDatabase;
+    const TStringBuf RestoreDatabase;
+    const TStringBuf RestoreRoot;
+    const TStringBuf ObjectDescription;
+    NYql::TIssues& Issues;
+    TPathPrefix GlobalPrefix;
+    TPathPrefix ProviderPrefix;
+    TPathPrefix ClusterPrefix;
+    TReferenceReplacements Replacements;
+};
+
 TString GetToken(TStringInput query, TStringBuf pattern) {
     TString line;
     while (query.ReadLine(line)) {
@@ -184,680 +426,30 @@ TString GetToken(TStringInput query, TStringBuf pattern) {
     return "";
 }
 
-class TReferenceRewriter {
-public:
-    TReferenceRewriter(TQueryTokens& query, const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase,
-        TStringBuf restoreRoot, TStringBuf objectDescription, NYql::TIssues& issues)
-        : Paths(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues)
-        , Tokens(query.Tokens)
-        , AnsiLexer(query.AnsiLexer)
-        , BackupDatabase(backupDatabase)
-        , RestoreRoot(restoreRoot)
-        , RestoreDatabase(restoreDatabase)
-        , ObjectDescription(objectDescription)
-        , Issues(issues)
-    {
-    }
-
-    std::optional<TReferenceRewriteResult> Rewrite(const NProtoBuf::Message& root) {
-        VisitQueryFields(root, [&](const NProtoBuf::Message& message) {
-            const auto* stmt = dynamic_cast<const TRule_sql_stmt_core*>(&message);
-            if (!stmt) {
-                return true;
-            }
-
-            if (stmt->HasAlt_sql_stmt_core1()) {
-                RewritePragma(stmt->GetAlt_sql_stmt_core1().GetRule_pragma_stmt1());
-            }
-
-            return false;
-        });
-
-        VisitReferences(root);
-        RewriteTables();
-
-        if (Failed) {
-            return std::nullopt;
-        }
-
-        return TReferenceRewriteResult{ .ImplicitPrefixPragma = ImplicitPrefixPragma(), .UsesExternalCluster = ExternalCluster };
-    }
-
-private:
-    struct TPathPrefix {
-        TString Backup;
-        TString Restore;
-    };
-
-    struct TCteBinding {
-        TString Name;
-        const TCteBinding* Outer = nullptr;
-    };
-
-    struct TTableReference {
-        ui32 TokenIndex = 0;
-        TString Path;
-        const TCteBinding* VisibleCte = nullptr;
-        TString RelocatedPath;
-    };
-
-    class TPathRewriter final: public TAbsolutePathRewriter {
-    public:
-        using TAbsolutePathRewriter::TAbsolutePathRewriter;
-
-        void SetPathPrefix(const TString& backupPathPrefix, const TString& restorePathPrefix) {
-            BackupPathPrefix = backupPathPrefix ? backupPathPrefix : BackupDatabase;
-            RestorePathPrefix = restorePathPrefix ? restorePathPrefix : RestoreDatabase;
-            BackupPathPrefixSplit = CanonizePrefix(BackupPathPrefix);
-            RestorePathPrefixSplit = CanonizePrefix(RestorePathPrefix);
-        }
-
-        TString Relocate(const TString& path) {
-            if (path.StartsWith('/')) {
-                return RelocateAbsolute(path);
-            }
-
-            return RelocateRelativePath(path);
-        }
-
-        TString CommonTablePrefix(const TVector<TTableReference>& tables) const {
-            TStringBuf relativePrefix;
-            for (const auto& table : tables) {
-                if (table.Path.StartsWith('/') || table.Path == table.RelocatedPath) {
-                    continue;
-                }
-
-                TStringBuf prefix(table.RelocatedPath);
-                const TPathSplitUnix path(table.Path);
-                if (!path.empty() && prefix.ChopSuffix(path.Reconstruct()) && prefix.ChopSuffix("/") && prefix) {
-                    relativePrefix = prefix;
-                    // A leading ".." leaves the prefix ambiguous until we see a path below it.
-                    if (path.front() != "..") {
-                        break;
-                    }
-                }
-            }
-
-            if (!relativePrefix) {
-                return {};
-            }
-
-            const auto common = TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relativePrefix);
-            for (const auto& table : tables) {
-                if (!table.Path.StartsWith('/') &&
-                    TPathSplitUnix(common).ParsePart(table.Path) != TPathSplitUnix(RestorePathPrefixSplit).ParsePart(table.RelocatedPath)) {
-                    return {};
-                }
-            }
-
-            return common.Reconstruct();
-        }
-
-    private:
-        static TPathSplitUnix CanonizePrefix(TStringBuf prefix) {
-            TPathSplitUnix split(prefix);
-            split.IsAbsolute = !prefix.empty();
-            return split;
-        }
-
-        TString RelocateRelativePath(const TString& path) {
-            if (SameBackupRoots && BackupPathPrefixSplit.IsAbsolute == RestorePathPrefixSplit.IsAbsolute &&
-                BackupPathPrefixSplit == RestorePathPrefixSplit) {
-                return path;
-            }
-
-            const TPathSplitUnix pathSplit(path);
-            const auto absolutePath = TPathSplitUnix(BackupPathPrefixSplit).AppendMany(pathSplit.begin(), pathSplit.end()).Reconstruct();
-            const auto& relocatedPath = RelocateAbsolutePath(absolutePath, /* pathCanonized */ true);
-            if (!relocatedPath) {
-                return path;
-            }
-
-            return AbsolutePathToRelative(TPathSplitUnix(*relocatedPath), RestorePathPrefixSplit).first.Reconstruct();
-        }
-
-        TPathSplitUnix BackupPathPrefixSplit;
-        TPathSplitUnix RestorePathPrefixSplit;
-        TString BackupPathPrefix;
-        TString RestorePathPrefix;
-    };
-
-    static void VisitQueryFields(const NProtoBuf::Message& msg, const std::function<bool(const NProtoBuf::Message&)>& callback) {
-        const auto* md = msg.GetDescriptor();
-        for (int i = 0; i < md->field_count(); ++i) {
-            const auto* fd = md->field(i);
-            NProtoBuf::TConstField field(msg, fd);
-            if (field.IsMessage()) {
-                for (size_t j = 0; j < field.Size(); ++j) {
-                    const auto& message = *field.Get<NProtoBuf::Message>(j);
-                    if (callback(message)) {
-                        VisitQueryFields(message, callback);
-                    }
-                }
-            }
-        }
-    }
-
-    static TString AbsolutePath(TStringBuf path, TStringBuf prefix) {
-        if (path.StartsWith('/')) {
-            return TString(path);
-        }
-
-        TPathSplitUnix split(prefix);
-        const TPathSplitUnix relative(path);
-        split.AppendMany(relative.begin(), relative.end());
-        return split.Reconstruct();
-    }
-
-    void BindCte(TString name) {
-        // Queued table references keep their lexical scope until their paths are rewritten.
-        VisibleCte = &CteBindings.emplace_back(TCteBinding{ std::move(name), VisibleCte });
-    }
-
-    static bool IsVisibleCte(const TCteBinding* binding, const TString& name) {
-        for (; binding; binding = binding->Outer) {
-            if (binding->Name == name) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    TString BindingName(const TRule_bind_parameter& binding) {
-        return IdentifierValue(Tokens.at(binding.GetEndTokenIndex()).Content);
-    }
-
-    bool IsSourceExpression(const TRule_expr& expr) {
-        auto range = GetTokenIndexRange(expr);
-        bool isSource = false;
-        VisitQueryFields(expr, [&](const NProtoBuf::Message& message) {
-            if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
-                if (GetTokenIndexRange(*binding) == range) {
-                    isSource = NamedSources.contains(BindingName(*binding));
-                }
-
-                return false;
-            }
-
-            if (const auto* parens = dynamic_cast<const TRule_smart_parenthesis*>(&message)) {
-                if (GetTokenIndexRange(*parens) != range || !parens->GetBlock2().HasAlt1()) {
-                    return false;
-                }
-
-                const auto* tuple = GetTupleOrExpr(*parens);
-                if (!tuple || !IsOnlySubExpr(parens->GetBlock2().GetAlt1().GetRule_select_subexpr1())) {
-                    isSource = true;
-                    return false;
-                }
-
-                if (tuple->HasBlock2() || !tuple->GetBlock3().empty() || tuple->HasBlock4()) {
-                    return false;
-                }
-
-                // Parentheses around a single expression preserve its binding.
-                range = GetTokenIndexRange(tuple->GetRule_expr1());
-            }
-
-            return !isSource;
-        });
-        return isSource;
-    }
-
-    void VisitAssignment(const TRule_named_nodes_stmt& stmt) {
-        const auto& rhs = stmt.GetBlock3();
-        const bool isSource = rhs.HasAlt2() || IsSourceExpression(rhs.GetAlt1().GetRule_expr1());
-        VisitReferences(rhs);
-
-        // The right-hand side can read the previous binding of the same name.
-        VisitQueryFields(stmt.GetRule_bind_parameter_list1(), [&](const NProtoBuf::Message& message) {
-            if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
-                auto name = BindingName(*binding);
-                if (isSource && name != "_") {
-                    NamedSources.insert(std::move(name));
-                } else {
-                    NamedSources.erase(name);
-                }
-
-                return false;
-            }
-
-            return true;
-        });
-    }
-
-    void VisitScopedReferences(const NProtoBuf::Message& root, const NProtoBuf::Message* parameters = nullptr) {
-        auto outerSources = NamedSources;
-        const bool outerCluster = ExternalCluster;
-
-        if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(parameters)) {
-            NamedSources.erase(BindingName(*binding));
-        } else if (parameters) {
-            VisitQueryFields(*parameters, [&](const NProtoBuf::Message& message) {
-                if (const auto* binding = dynamic_cast<const TRule_bind_parameter*>(&message)) {
-                    NamedSources.erase(BindingName(*binding));
-                    return false;
-                }
-
-                return true;
-            });
-        }
-
-        VisitReferences(root);
-        NamedSources.swap(outerSources);
-        ExternalCluster = outerCluster;
-    }
-
-    void VisitReferences(const NProtoBuf::Message& root) {
-        VisitQueryFields(root, [&](const NProtoBuf::Message& message) {
-            if (const auto* stmt = dynamic_cast<const TRule_named_nodes_stmt*>(&message)) {
-                VisitAssignment(*stmt);
-            } else if (const auto* def = dynamic_cast<const TRule_define_action_or_subquery_stmt*>(&message)) {
-                VisitScopedReferences(def->GetRule_define_action_or_subquery_body8(), def->HasBlock5() ? &def->GetBlock5() : nullptr);
-                NamedSources.erase(BindingName(def->GetRule_bind_parameter3()));
-            } else if (const auto* body = dynamic_cast<const TRule_define_action_or_subquery_body*>(&message)) {
-                VisitScopedReferences(*body);
-            } else if (const auto* lambda = dynamic_cast<const TRule_lambda*>(&message); lambda && lambda->HasBlock2()) {
-                VisitScopedReferences(lambda->GetBlock2(), &lambda->GetRule_smart_parenthesis1());
-            } else if (const auto* loop = dynamic_cast<const TRule_for_stmt*>(&message)) {
-                VisitReferences(loop->GetRule_expr6());
-                VisitScopedReferences(loop->GetRule_do_stmt7(), &loop->GetRule_bind_parameter4());
-
-                if (loop->HasBlock8()) {
-                    VisitReferences(loop->GetBlock8());
-                }
-            } else if (const auto* decl = dynamic_cast<const TRule_declare_stmt*>(&message)) {
-                NamedSources.erase(BindingName(decl->GetRule_bind_parameter2()));
-            } else if (const auto* imported = dynamic_cast<const TRule_named_bind_parameter*>(&message)) {
-                NamedSources.erase(
-                    BindingName(imported->HasBlock2() ? imported->GetBlock2().GetRule_bind_parameter2() : imported->GetRule_bind_parameter1()));
-            } else if (const auto* materialize = dynamic_cast<const TRule_materialize_stmt*>(&message)) {
-                VisitReferences(*materialize);
-                NamedSources.insert(BindingName(materialize->GetRule_bind_parameter4()));
-            } else if (const auto* use = dynamic_cast<const TRule_use_stmt*>(&message)) {
-                ExternalCluster = RewriteCluster(use->GetRule_cluster_expr2(), /* allowBinding */ false);
-            } else if (dynamic_cast<const TRule_select_stmt*>(&message) || dynamic_cast<const TRule_select_subexpr*>(&message) ||
-                       dynamic_cast<const TRule_select_unparenthesized_stmt*>(&message)) {
-                const auto* outerCte = VisibleCte;
-                VisitReferences(message);
-                VisibleCte = outerCte;
-            } else if (const auto* binding = dynamic_cast<const TRule_cte_binding*>(&message)) {
-                const auto& key = binding->GetRule_cte_key2().GetRule_id_table_or_type1();
-                auto name = IdentifierValue(Tokens.at(key.GetStartTokenIndex()).Content);
-
-                // A recursive binding can reference itself. Other bindings become visible after their SELECT.
-                if (binding->HasBlock1()) {
-                    BindCte(std::move(name));
-                }
-
-                VisitReferences(binding->GetRule_cte_value5());
-
-                if (!binding->HasBlock1()) {
-                    BindCte(std::move(name));
-                }
-            } else if (const auto* read = dynamic_cast<const TRule_table_ref*>(&message)) {
-                if (VisibleCte) {
-                    const auto* name = GetCTERef(*read);
-                    if (name && IsVisibleCte(VisibleCte, IdentifierValue(Tokens.at(name->GetStartTokenIndex()).Content))) {
-                        return false;
-                    }
-                }
-
-                const auto* cluster = read->HasBlock1() ? &read->GetBlock1().GetRule_cluster_expr1() : nullptr;
-                const auto& key = read->GetBlock3();
-                if (!cluster && key.HasAlt2()) {
-                    const auto& call = key.GetAlt2();
-                    auto name = NKikimr::DecodeYqlIdentifier(Tokens.at(call.GetRule_an_id_expr1().GetStartTokenIndex()).Content);
-                    if (call.HasBlock3() && call.GetBlock3().GetBlock2().empty() && name && !NYql::NormalizeName({}, *name) &&
-                        *name == "astable") {
-                        return true;   // AS_TABLE takes a row expression, which can contain nested reads.
-                    }
-                }
-
-                if (key.HasAlt3() && !read->HasBlock2() && !key.GetAlt3().HasBlock2() && !key.GetAlt3().HasBlock3() &&
-                    NamedSources.contains(BindingName(key.GetAlt3().GetRule_bind_parameter1()))) {
-                    return false;
-                }
-
-                const auto* table = key.HasAlt1() ? &key.GetAlt1().GetRule_table_key1().GetRule_id_table_or_type1() : nullptr;
-                VisitTable(
-                    cluster, read->HasBlock2(), table ? std::optional(table->GetStartTokenIndex()) : std::nullopt, GetTokenIndexRange(*read));
-                return !table;   // Table function arguments can contain subqueries.
-            } else if (const auto* write = dynamic_cast<const TRule_simple_table_ref*>(&message)) {
-                // CREATE VIEW uses the bare simple_table_ref_core for its destination.
-                VisitWriteTarget(write->GetRule_simple_table_ref_core1());
-                return write->HasBlock2();   // Table hints can contain subqueries.
-            } else {
-                return true;
-            }
-
-            return false;
-        });
-    }
-
-    void UseImplicitPrefix() {
-        if (!RestoreRoot || RestoreRoot == RestoreDatabase) {
-            return;
-        }
-
-        NeedsImplicitPrefix = true;
-    }
-
-    TString ImplicitPrefixPragma() const {
-        if (LiteralTablePrefix && !ClusterPrefixToken) {
-            return TStringBuilder() << "PRAGMA TablePathPrefix('db', " << QuotePrefix(LiteralTablePrefix) << ");";
-        }
-
-        if (NeedsImplicitPrefix && !GlobalPrefixReset) {
-            return TStringBuilder() << "PRAGMA TablePathPrefix = " << QuotePrefix(RestoreRoot) << ';';
-        }
-
-        return {};
-    }
-
-    TString QuotePrefix(TStringBuf path) const {
-        if (AnsiLexer) {
-            return NKikimr::QuoteAnsiStringLiteral(path);
-        }
-
-        return TStringBuilder() << '"' << EscapeC(path) << '"';
-    }
-
-    TString PragmaStringValue(TStringBuf token) {
-        if (token.StartsWith("@@") && token.EndsWith("@@") && token.size() >= 4) {
-            TString value(token.SubStr(/* beg */ 2, token.size() - 4));
-            SubstGlobal(value, "@@@@", "@@");
-            return value;
-        }
-
-        if (!token.StartsWith('\'') && !token.StartsWith('"')) {
-            return TString(token);
-        }
-
-        if (AnsiLexer) {
-            return NKikimr::UnescapeAnsiQuoted(token);
-        }
-
-        TString value;
-        TStringOutput out(value);
-        size_t consumed = 0;
-        const auto quoted = token.SubStr(1);
-        if (NYql::UnescapeArbitraryAtom(quoted, token.front(), &out, &consumed) != NYql::EUnescapeResult::OK || consumed != quoted.size()) {
-            Issues.AddIssue(TStringBuilder() << "Invalid path prefix literal in " << ObjectDescription << ": " << token);
-            Failed = true;
-            return {};
-        }
-
-        return value;
-    }
-
-    TString IdentifierValue(TStringBuf token) {
-        if (auto name = NKikimr::DecodeYqlIdentifier(token)) {
-            return std::move(*name);
-        }
-
-        Issues.AddIssue(TStringBuilder() << "Invalid quoted identifier in " << ObjectDescription << ": " << token);
-        Failed = true;
-        return {};
-    }
-
-    const TPathPrefix& LocalPrefix() const {
-        if (ClusterPrefix.Backup) {
-            return ClusterPrefix;
-        }
-
-        return ProviderPrefix.Backup ? ProviderPrefix : GlobalPrefix;
-    }
-
-    void Warn(const TTokenIndexRange& range) {
-        Issues.AddIssue(TStringBuilder() << "Check computed reference " << QueryText(Tokens, range).Quote() << " in " << ObjectDescription
-                                         << " before restoring to a different directory");
-        Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
-    }
-
-    void VisitWriteTarget(const TRule_simple_table_ref_core& target) {
-        if (target.HasAlt_simple_table_ref_core1()) {
-            const auto& ref = target.GetAlt_simple_table_ref_core1().GetRule_object_ref1();
-            const auto& key = ref.GetRule_id_or_at2();
-            VisitTable(ref.HasBlock1() ? &ref.GetBlock1().GetRule_cluster_expr1() : nullptr, key.HasBlock1(),
-                key.GetRule_an_id_or_type2().GetStartTokenIndex(), GetTokenIndexRange(target));
-        } else {
-            const auto& ref = target.GetAlt_simple_table_ref_core2();
-            VisitTable(
-                ref.HasBlock1() ? &ref.GetBlock1().GetRule_cluster_expr1() : nullptr, ref.HasBlock2(), std::nullopt, GetTokenIndexRange(target));
-        }
-    }
-
-    void VisitTable(const TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken, const TTokenIndexRange& range) {
-        const bool external = cluster ? RewriteCluster(*cluster, /* allowBinding */ !temporary) : ExternalCluster;
-
-        if (temporary) {
-            return;
-        }
-
-        if (!pathToken) {
-            Warn(range);
-
-            if (!external) {
-                HasComputedPath = true;
-
-                if (!LocalPrefix().Backup) {
-                    UseImplicitPrefix();
-                }
-            }
-
-            return;
-        }
-
-        if (external || !RestoreRoot) {
-            return;
-        }
-
-        auto path = IdentifierValue(Tokens.at(*pathToken).Content);
-        if (!path.StartsWith('/') && !LocalPrefix().Backup && (!BackupDatabase || !RestoreDatabase)) {
-            UseImplicitPrefix();
-
-            if (!BackupDatabase) {
-                Issues.AddIssue(TStringBuilder() << "The backup does not specify the source database for " << ObjectDescription
-                                                 << ". Check that relative path " << path.Quote() << " resolves under "
-                                                 << TString(RestoreRoot).Quote());
-                Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
-                return;
-            }
-        }
-
-        Tables.push_back({ *pathToken, std::move(path), cluster ? nullptr : VisibleCte, {} });
-    }
-
-    void RewriteTables() {
-        if (NeedsImplicitPrefix && GlobalPrefixReset) {
-            Tokens.at(*GlobalPrefixReset).Content = QuotePrefix(RestoreRoot);
-        }
-
-        if (Tables.empty()) {
-            return;
-        }
-
-        // A computed reference can require a query-wide prefix even after an earlier literal.
-        const auto& prefix = LocalPrefix();
-        if (prefix.Backup) {
-            Paths.SetPathPrefix(prefix.Backup, prefix.Restore);
-        } else {
-            // Clearing the global prefix makes YDB look up names from the schema root.
-            const TString base = GlobalPrefixReset ? "/" : "";
-            Paths.SetPathPrefix(base, NeedsImplicitPrefix ? TString(RestoreRoot) : base);
-        }
-
-        for (auto& table : Tables) {
-            table.RelocatedPath = Paths.Relocate(table.Path);
-        }
-
-        if (!HasComputedPath && !NeedsImplicitPrefix && RestoreDatabase) {
-            // A later db pragma, even an empty one, overrides a prepended prefix. Reuse its final value.
-            LiteralTablePrefix = Paths.CommonTablePrefix(Tables);
-            if (LiteralTablePrefix && ClusterPrefixToken) {
-                Tokens.at(*ClusterPrefixToken).Content = QuotePrefix(LiteralTablePrefix);
-            }
-        }
-
-        for (const auto& table : Tables) {
-            auto& token = Tokens.at(table.TokenIndex).Content;
-            const auto& relocated = LiteralTablePrefix && !table.Path.StartsWith('/') ? table.Path : table.RelocatedPath;
-            if (relocated != table.Path) {
-                token = NKikimr::QuoteYqlIdentifier(relocated);
-            }
-
-            if (IsVisibleCte(table.VisibleCte, relocated)) {
-                // Relocation can give a physical table the same name as a visible CTE.
-                token.prepend("db.");
-            }
-        }
-    }
-
-    bool RewriteCluster(const TRule_cluster_expr& cluster, bool allowBinding) {
-        const auto& key = cluster.GetBlock2();
-        if (!key.HasAlt1()) {
-            Warn(GetTokenIndexRange(cluster));
-            return true;
-        }
-
-        const auto& nameNode = key.GetAlt1().GetRule_pure_column_or_named1();
-        if (!nameNode.HasAlt_pure_column_or_named2()) {
-            Warn(GetTokenIndexRange(cluster));
-            return true;
-        }
-
-        if (cluster.HasBlock1()) {
-            const auto& provider = cluster.GetBlock1().GetRule_an_id1();
-            if (!AsciiEqualsIgnoreCase(IdentifierValue(Tokens.at(provider.GetStartTokenIndex()).Content), "kikimr")) {
-                return true;
-            }
-        }
-
-        auto& token = Tokens.at(nameNode.GetStartTokenIndex()).Content;
-        const auto name = IdentifierValue(token);
-        if (allowBinding && !cluster.HasBlock1() && AsciiEqualsIgnoreCase(name, "bindings")) {
-            return ExternalCluster;
-        }
-
-        if (name == "db") {
-            return false;
-        }
-
-        if (AsciiEqualsIgnoreCase(name, "pg_catalog") || AsciiEqualsIgnoreCase(name, "information_schema")) {
-            return true;
-        }
-
-        if (name == "*") {
-            Warn(GetTokenIndexRange(cluster));
-        } else if (RestoreRoot) {
-            const auto relocated = Paths.RelocateAbsolute(AbsolutePath(name, BackupDatabase));
-            if (relocated != name) {
-                token = NKikimr::QuoteYqlIdentifier(relocated);
-            }
-        }
-
-        return true;
-    }
-
-    void RewritePragma(const TRule_pragma_stmt& stmt) {
-        if (stmt.GetRule_opt_id_prefix_or_type2().HasBlock1()) {
-            return;
-        }
-
-        auto& pragma = Tokens.at(stmt.GetRule_an_id3().GetStartTokenIndex()).Content;
-        auto name = IdentifierValue(pragma);
-        if (NYql::NormalizeName({}, name)) {
-            return;
-        }
-
-        const bool relative = name == "relativepathprefix";
-        if (!relative && name != "tablepathprefix") {
-            return;
-        }
-
-        if (!stmt.HasBlock4()) {
-            HasComputedPath = true;
-            Warn(GetTokenIndexRange(stmt));
-            return;
-        }
-
-        const auto& args = stmt.GetBlock4();
-        const auto* value = args.HasAlt1() ? &args.GetAlt1().GetRule_pragma_value2() : &args.GetAlt2().GetRule_pragma_value2();
-        auto* prefix = &GlobalPrefix;
-
-        if (args.HasAlt2() && !args.GetAlt2().GetBlock3().empty()) {
-            const auto scope = PragmaStringValue(Tokens.at(value->GetStartTokenIndex()).Content);
-            if (scope == "db") {
-                prefix = &ClusterPrefix;
-            } else if (scope == "kikimr") {
-                prefix = &ProviderPrefix;
-            } else {
-                return;
-            }
-
-            value = &args.GetAlt2().GetBlock3(0).GetRule_pragma_value2();
-        }
-
-        if (!value->HasAlt_pragma_value3()) {
-            HasComputedPath = true;
-            Warn(GetTokenIndexRange(stmt));
-            return;
-        }
-
-        auto& token = Tokens.at(value->GetStartTokenIndex()).Content;
-        const auto path = PragmaStringValue(token);
-        const TStringBuf base = relative ? TStringBuf(BackupDatabase) : TStringBuf("/");
-        prefix->Backup = relative || path ? TPathSplitUnix(base).ParsePart(path).Reconstruct() : TString();
-
-        if (relative && RestoreRoot) {
-            // The relocated prefix can be outside the target database. TablePathPrefix accepts an absolute path.
-            pragma = "TablePathPrefix";
-        }
-
-        if (prefix == &GlobalPrefix) {
-            GlobalPrefixReset = prefix->Backup ? std::nullopt : std::optional(value->GetStartTokenIndex());
-        } else if (prefix == &ClusterPrefix) {
-            ClusterPrefixToken = value->GetStartTokenIndex();
-        }
-
-        if (RestoreRoot && prefix->Backup) {
-            prefix->Restore = Paths.RelocateAbsolute(prefix->Backup);
-            token = QuotePrefix(prefix->Restore);
-        } else {
-            prefix->Restore.clear();
-        }
-    }
-
-    TPathPrefix GlobalPrefix;
-    TPathPrefix ProviderPrefix;
-    TPathPrefix ClusterPrefix;
-    std::optional<ui32> GlobalPrefixReset;
-    std::optional<ui32> ClusterPrefixToken;
-    bool ExternalCluster = false;
-    THashSet<TString> NamedSources;
-    std::deque<TCteBinding> CteBindings;
-    const TCteBinding* VisibleCte = nullptr;
-    TVector<TTableReference> Tables;
-    TPathRewriter Paths;
-    NSQLTranslation::TParsedTokenList& Tokens;
-    bool AnsiLexer;
-    TString BackupDatabase;
-    TStringBuf RestoreRoot;
-    TString RestoreDatabase;
-    TStringBuf ObjectDescription;
-    NYql::TIssues& Issues;
-    bool Failed = false;
-    bool NeedsImplicitPrefix = false;
-    bool HasComputedPath = false;
-    TString LiteralTablePrefix;
-};
-
 }   // namespace
+
+TReferenceReplacements NQueryReferences::RelocateReferences(const TQueryReferences& references, const TString& backupDatabase,
+    TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf objectDescription, NYql::TIssues& issues) {
+    return TReferenceRelocator(backupDatabase, backupRoot, restoreDatabase, restoreRoot, objectDescription, issues).Relocate(references);
+}
 
 std::optional<TReferenceRewriteResult> RewriteQueryReferences(TQueryTokens& query, const NProtoBuf::Message& root, const TString& backupDatabase,
     TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf objectDescription, NYql::TIssues& issues) {
-    return TReferenceRewriter(query, backupDatabase, backupRoot, restoreDatabase, restoreRoot, objectDescription, issues).Rewrite(root);
+    const auto references = CollectReferences(query, root, /* collectPaths */ !restoreRoot.empty(), objectDescription, issues);
+    if (!references) {
+        return std::nullopt;
+    }
+
+    TReferenceRewriteResult result;
+    result.UsesExternalCluster = references->UsesExternalCluster;
+
+    if (restoreRoot) {
+        const auto replacements =
+            RelocateReferences(*references, backupDatabase, backupRoot, restoreDatabase, restoreRoot, objectDescription, issues);
+        result.ImplicitPrefixPragma = ApplyReplacements(query, replacements);
+    }
+
+    return result;
 }
 
 TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase,

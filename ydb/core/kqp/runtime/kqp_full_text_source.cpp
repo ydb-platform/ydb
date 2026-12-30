@@ -3400,7 +3400,8 @@ private:
             MergeAlgo = std::make_unique<TDisjointAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams), std::move(branches), MainTableReader->GetKeyColumnTypes());
         } else if (strictAnd) {
-            const bool allowProbe = !MainTableReader->GetWithRelevance() && Settings->GetAllowProbe() && Words.size() > 1;
+            const bool allowProbe = !MainTableReader->GetWithRelevance() && Settings->GetAllowProbe() &&
+                Words.size() > 1;
             if (allowProbe) {
                 InitialPostingReadBytes = InitialProbePostingReadBytes;
             }

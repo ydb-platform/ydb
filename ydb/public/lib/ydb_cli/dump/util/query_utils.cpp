@@ -171,98 +171,6 @@ private:
     NYql::TIssues& Issues;
 };
 
-struct TCteBinding {
-    TString Name;
-    const TCteBinding* Outer = nullptr;
-};
-
-struct TTableReference {
-    ui32 TokenIndex = 0;
-    TString Path;
-    const TCteBinding* VisibleCte = nullptr;
-    TString RelocatedPath;
-};
-
-class TPathRewriter final: public TAbsolutePathRewriter {
-public:
-    using TAbsolutePathRewriter::TAbsolutePathRewriter;
-
-    void SetPathPrefix(const TString& backupPathPrefix, const TString& restorePathPrefix) {
-        BackupPathPrefix = backupPathPrefix ? backupPathPrefix : BackupDatabase;
-        RestorePathPrefix = restorePathPrefix ? restorePathPrefix : RestoreDatabase;
-        BackupPathPrefixSplit = CanonizePrefix(BackupPathPrefix);
-        RestorePathPrefixSplit = CanonizePrefix(RestorePathPrefix);
-    }
-
-    TString Relocate(const TString& path) {
-        if (path.StartsWith('/')) {
-            return RelocateAbsolute(path);
-        }
-
-        return RelocateRelativePath(path);
-    }
-
-    TString CommonTablePrefix(const TVector<TTableReference>& tables) const {
-        TStringBuf relativePrefix;
-        for (const auto& table : tables) {
-            if (table.Path.StartsWith('/') || table.Path == table.RelocatedPath) {
-                continue;
-            }
-
-            TStringBuf prefix(table.RelocatedPath);
-            const TPathSplitUnix path(table.Path);
-            if (!path.empty() && prefix.ChopSuffix(path.Reconstruct()) && prefix.ChopSuffix("/") && prefix) {
-                relativePrefix = prefix;
-                // A leading ".." leaves the prefix ambiguous until we see a path below it.
-                if (path.front() != "..") {
-                    break;
-                }
-            }
-        }
-
-        if (!relativePrefix) {
-            return {};
-        }
-
-        const auto common = TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relativePrefix);
-        for (const auto& table : tables) {
-            if (!table.Path.StartsWith('/') &&
-                TPathSplitUnix(common).ParsePart(table.Path) != TPathSplitUnix(RestorePathPrefixSplit).ParsePart(table.RelocatedPath)) {
-                return {};
-            }
-        }
-
-        return common.Reconstruct();
-    }
-
-private:
-    static TPathSplitUnix CanonizePrefix(TStringBuf prefix) {
-        TPathSplitUnix split(prefix);
-        split.IsAbsolute = !prefix.empty();
-        return split;
-    }
-
-    TString RelocateRelativePath(const TString& path) {
-        if (SameBackupRoots && BackupPathPrefixSplit.IsAbsolute == RestorePathPrefixSplit.IsAbsolute && BackupPathPrefixSplit == RestorePathPrefixSplit) {
-            return path;
-        }
-
-        const TPathSplitUnix pathSplit(path);
-        const auto absolutePath = TPathSplitUnix(BackupPathPrefixSplit).AppendMany(pathSplit.begin(), pathSplit.end()).Reconstruct();
-        const auto& relocatedPath = RelocateAbsolutePath(absolutePath, /* pathCanonized */ true);
-        if (!relocatedPath) {
-            return path;
-        }
-
-        return AbsolutePathToRelative(TPathSplitUnix(*relocatedPath), RestorePathPrefixSplit).first.Reconstruct();
-    }
-
-    TPathSplitUnix BackupPathPrefixSplit;
-    TPathSplitUnix RestorePathPrefixSplit;
-    TString BackupPathPrefix;
-    TString RestorePathPrefix;
-};
-
 std::optional<TString> DecodeIdentifier(TStringBuf token) {
     if (token.StartsWith('`')) {
         return NKikimr::UnquoteYqlIdentifier(token);
@@ -347,6 +255,99 @@ private:
     struct TPathPrefix {
         TString Backup;
         TString Restore;
+    };
+
+    struct TCteBinding {
+        TString Name;
+        const TCteBinding* Outer = nullptr;
+    };
+
+    struct TTableReference {
+        ui32 TokenIndex = 0;
+        TString Path;
+        const TCteBinding* VisibleCte = nullptr;
+        TString RelocatedPath;
+    };
+
+    class TPathRewriter final: public TAbsolutePathRewriter {
+    public:
+        using TAbsolutePathRewriter::TAbsolutePathRewriter;
+
+        void SetPathPrefix(const TString& backupPathPrefix, const TString& restorePathPrefix) {
+            BackupPathPrefix = backupPathPrefix ? backupPathPrefix : BackupDatabase;
+            RestorePathPrefix = restorePathPrefix ? restorePathPrefix : RestoreDatabase;
+            BackupPathPrefixSplit = CanonizePrefix(BackupPathPrefix);
+            RestorePathPrefixSplit = CanonizePrefix(RestorePathPrefix);
+        }
+
+        TString Relocate(const TString& path) {
+            if (path.StartsWith('/')) {
+                return RelocateAbsolute(path);
+            }
+
+            return RelocateRelativePath(path);
+        }
+
+        TString CommonTablePrefix(const TVector<TTableReference>& tables) const {
+            TStringBuf relativePrefix;
+            for (const auto& table : tables) {
+                if (table.Path.StartsWith('/') || table.Path == table.RelocatedPath) {
+                    continue;
+                }
+
+                TStringBuf prefix(table.RelocatedPath);
+                const TPathSplitUnix path(table.Path);
+                if (!path.empty() && prefix.ChopSuffix(path.Reconstruct()) && prefix.ChopSuffix("/") && prefix) {
+                    relativePrefix = prefix;
+                    // A leading ".." leaves the prefix ambiguous until we see a path below it.
+                    if (path.front() != "..") {
+                        break;
+                    }
+                }
+            }
+
+            if (!relativePrefix) {
+                return {};
+            }
+
+            const auto common = TPathSplitUnix(RestorePathPrefixSplit).ParsePart(relativePrefix);
+            for (const auto& table : tables) {
+                if (!table.Path.StartsWith('/') &&
+                    TPathSplitUnix(common).ParsePart(table.Path) != TPathSplitUnix(RestorePathPrefixSplit).ParsePart(table.RelocatedPath)) {
+                    return {};
+                }
+            }
+
+            return common.Reconstruct();
+        }
+
+    private:
+        static TPathSplitUnix CanonizePrefix(TStringBuf prefix) {
+            TPathSplitUnix split(prefix);
+            split.IsAbsolute = !prefix.empty();
+            return split;
+        }
+
+        TString RelocateRelativePath(const TString& path) {
+            if (SameBackupRoots && BackupPathPrefixSplit.IsAbsolute == RestorePathPrefixSplit.IsAbsolute &&
+                BackupPathPrefixSplit == RestorePathPrefixSplit) {
+                return path;
+            }
+
+            const TPathSplitUnix pathSplit(path);
+            const auto absolutePath = TPathSplitUnix(BackupPathPrefixSplit).AppendMany(pathSplit.begin(), pathSplit.end()).Reconstruct();
+            const auto& relocatedPath = RelocateAbsolutePath(absolutePath, /* pathCanonized */ true);
+            if (!relocatedPath) {
+                return path;
+            }
+
+            return AbsolutePathToRelative(TPathSplitUnix(*relocatedPath), RestorePathPrefixSplit).first.Reconstruct();
+        }
+
+        TPathSplitUnix BackupPathPrefixSplit;
+        TPathSplitUnix RestorePathPrefixSplit;
+        TString BackupPathPrefix;
+        TString RestorePathPrefix;
     };
 
     static TString AbsolutePath(TStringBuf path, TStringBuf prefix) {

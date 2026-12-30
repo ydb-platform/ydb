@@ -453,6 +453,13 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
             if (target.Kind == TReplication::ETargetKind::Topic && !topicSources.insert(src).second) {
                 AddFailure(src, "A source topic cannot be replicated to multiple destinations");
             }
+
+            for (const auto& stream : target.CdcStreams) {
+                const TString feed = TStringBuilder() << src << '/' << stream.GetName();
+                if (!topicSources.insert(feed).second) {
+                    AddFailure(feed, "A source changefeed cannot be replicated to multiple destinations");
+                }
+            }
             return false;
         });
 

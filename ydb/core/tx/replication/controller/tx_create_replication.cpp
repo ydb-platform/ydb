@@ -54,12 +54,13 @@ public:
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();
 
+        const bool initialLoad = config.GetInitialScan();
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
         config.SetReplicateChangefeeds(config.HasSpecific()
             && cdcEnabled
             && supportsMirroring
-            && config.GetInitialScan());
+            && initialLoad);
 
         const auto initialState = InitialReplicationState(config);
 

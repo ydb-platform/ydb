@@ -208,7 +208,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId
+    if (!AttachExisting && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {
         error = "CDC stream was not created by the saved creation request";
@@ -263,16 +263,25 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
-    if (InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
+    if (!AttachExisting && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
     }
     NeedsTopicSetup = config.GetReplicationSourceConsumer().empty();
-    if (NeedsTopicSetup) {
+    if (!AttachExisting && NeedsTopicSetup) {
         if (self.GetVersion().GetPQVersion() != 1 || config.ConsumersSize()) {
             error = "CDC destination changed before initial topic setup";
             return false;
         }
+        return true;
+    }
+
+    if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
+        error = "CDC destination topic storage limit changed";
+        return false;
+    }
+
+    if (AttachExisting) {
         return true;
     }
 
@@ -281,11 +290,6 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         || self.GetVersion().GetPQVersion() < 2)
     {
         error = "CDC destination registration changed or was not applied";
-        return false;
-    }
-
-    if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
-        error = "CDC destination topic storage limit changed";
         return false;
     }
 
@@ -305,7 +309,9 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     config = record.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     config.ClearPartitionKeySchema();
     config.SetReplicationSourceConsumer(Settings.Consumer);
-    CopyTopicSetup(Topic, config);
+    if (!AttachExisting) {
+        CopyTopicSetup(Topic, config);
+    }
 
     AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
     AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);

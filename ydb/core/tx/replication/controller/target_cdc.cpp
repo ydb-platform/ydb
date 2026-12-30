@@ -61,7 +61,9 @@ bool TTargetCdcTopic::ActivateOnDetach() const {
 void TTargetCdcTopic::SaveCreateIntent(const TCdc& prepared) {
     *Cdc->MutableTablePathId() = prepared.GetTablePathId();
     Cdc->SetActivateOnDetach(prepared.GetActivateOnDetach());
-    Cdc->SetInitialCreateTxId(prepared.GetInitialCreateTxId());
+    // Older controllers recover a present id but reject zero before issuing CREATE.
+    const bool attachOnly = !GetReplication()->GetConfig().GetInitialScan();
+    Cdc->SetInitialCreateTxId(attachOnly ? 0 : prepared.GetInitialCreateTxId());
     *Cdc->MutableDefinition() = prepared.GetDefinition();
     *Cdc->MutableTopicSetup() = prepared.GetTopicSetup();
 }
@@ -113,7 +115,9 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
         return false;
     }
 
-    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade;
+    // DROP must not restart an attachment before the mirror has started.
+    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
+        && GetReplication()->GetConfig().GetInitialScan();
     const bool removeSource = !abandonSource && !GetStreamName().empty();
     const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
     const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;

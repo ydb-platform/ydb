@@ -729,17 +729,17 @@ TString FormatValue(const Ydb::Value& value) {
         case Ydb::Value::kBoolValue:
             return value.bool_value() ? "TRUE" : "FALSE";
         case Ydb::Value::kInt32Value:
-            return ToString(value.int32_value());
+            return TStringBuilder() << value.int32_value();
         case Ydb::Value::kUint32Value:
-            return ToString(value.uint32_value());
+            return TStringBuilder() << value.uint32_value() << "u";
         case Ydb::Value::kInt64Value:
-            return ToString(value.int64_value());
+            return TStringBuilder() << value.int64_value() << "l";
         case Ydb::Value::kUint64Value:
-            return ToString(value.uint64_value());
+            return TStringBuilder() << value.uint64_value() << "ul";
         case Ydb::Value::kFloatValue:
-            return ToString(value.float_value());
+            return TStringBuilder() << value.float_value() << "f";
         case Ydb::Value::kDoubleValue:
-            return ToString(value.double_value());
+            return TStringBuilder() << value.double_value();
         case Ydb::Value::kBytesValue:
             return NFq::EncloseAndEscapeString(value.bytes_value(), '"');
         case Ydb::Value::kTextValue:

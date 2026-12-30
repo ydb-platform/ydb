@@ -250,6 +250,7 @@ public:
         }
         Resume(env);
 
+        WaitForMirror(env, DestinationTopic);
         WaitForRow(env, 1, 10);
     }
 

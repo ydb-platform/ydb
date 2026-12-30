@@ -93,7 +93,7 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
 
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
     TCBOExpressions expressions;
-    auto joinTree = ConvertJoinTree(cboTree, ctx.TypeCtx, props, rels, leaves, expressions);
+    auto joinTree = ConvertJoinTree(*cboTree, ctx.TypeCtx, props, rels, leaves, expressions);
 
     TCBOSettings settings{
         .CBOTimeout = Config->CBOTimeout.Get().GetOrElse(NKikimr::NKqp::TCBOSettings{}.CBOTimeout),

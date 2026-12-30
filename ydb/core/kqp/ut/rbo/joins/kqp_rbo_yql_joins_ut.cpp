@@ -777,6 +777,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             )", 2, "JoinOrder((l r) m)");
             UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(lifted).GetStringRobust(), R"([["t1","t1"],"t2"])", lifted);
 
+            // The two t1 slots need distinct column bindings. The only
+            // match has (l.a, m.a, r.a) = (4, 3, 2), with m.c NULL.
+            constexpr TStringBuf selfJoin = R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a + 1
+                JOIN `/Root/t1` AS r ON m.a = r.a + 1 AND l.a = r.a + 2
+                WHERE m.c IS NULL AND r.c IS NOT NULL
+            )";
+            run(selfJoin, 1, "JoinOrder(l (m r))");
+            run(selfJoin, 1, "JoinOrder((r l) m)");
+
             // A predicate at the root of two packed trees must survive
             // concatenating their postorders.
             run(R"(

@@ -95,13 +95,11 @@ TString MakeSyntheticRelationName(ui32& syntheticId, THashSet<TString>& usedName
 // _kqp_rbo_cbo_leaf_N names. Columns are the leaf's output IDs.
 TCBOLeaf BuildCBOLeaf(
     TIntrusivePtr<IOperator> op,
-    TCBOBoundaryEdge edge,
     THashSet<TString>& usedRelationNames,
     ui32& syntheticRelationId)
 {
     TCBOLeaf leaf = {
         .Op = op,
-        .Edge = edge,
     };
 
     if (auto read = FindReadThroughMapFilter(op.Get())) {
@@ -328,29 +326,12 @@ TIntrusivePtr<IOperator> MaterializeExpressionKeys(TIntrusivePtr<IOperator> inpu
 
 TVector<TCBOLeaf> BuildCBOLeaves(const TOpCBOTree& cboTree) {
     TVector<TCBOLeaf> leaves;
-
-    THashSet<IOperator*> treeNodeSet;
-    for (const auto& node : cboTree.TreeNodes) {
-        treeNodeSet.insert(node.Get());
-    }
-
+    leaves.reserve(cboTree.GetChildCount());
     THashSet<TString> usedRelationNames;
     ui32 syntheticRelationId = 0;
-    for (const auto& node : cboTree.TreeNodes) {
-        for (ui32 childIndex = 0; childIndex < node->GetChildCount(); ++childIndex) {
-            auto child = node->GetChild(childIndex);
-            if (treeNodeSet.contains(child.Get())) {
-                continue;
-            }
-
-            leaves.push_back(BuildCBOLeaf(
-                child,
-                TCBOBoundaryEdge{node.Get(), childIndex},
-                usedRelationNames,
-                syntheticRelationId));
-        }
+    for (size_t i = 0; i < cboTree.GetChildCount(); ++i) {
+        leaves.push_back(BuildCBOLeaf(cboTree.GetChild(i), usedRelationNames, syntheticRelationId));
     }
-
     return leaves;
 }
 
@@ -451,36 +432,36 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
 }
 
 std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
-    TIntrusivePtr<TOpCBOTree>& cboTree,
+    const TOpCBOTree& cboTree,
     NYql::TTypeAnnotationContext& typeCtx,
     TPlanProps& props,
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     const TVector<TCBOLeaf>& leaves,
     TCBOExpressions& expressions)
 {
-    THashMap<TCBOBoundaryEdge, std::shared_ptr<IBaseOptimizerNode>, TCBOBoundaryEdge::THashFunction> leafNodeMap;
     THashMap<IOperator*, std::shared_ptr<TJoinOptimizerNode>> nodeMap;
 
-    // Build one CBO relation per boundary input.
+    rels.reserve(leaves.size());
     for (const auto& leaf : leaves) {
         auto stats = BuildLeafOptimizerStatistics(leaf, props.ColumnLineage, typeCtx);
         auto relNode = std::make_shared<NOpt::TRBORelOptimizerNode>(
             TVector<TString>{leaf.RelationName}, stats, leaf.Op);
         relNode->InputType = leaf.Op->GetTypeAnn();
-        rels.push_back(relNode);
-        leafNodeMap.insert({leaf.Edge, relNode});
+        rels.push_back(std::move(relNode));
     }
 
-    auto resolveChildNode = [&](TOpJoin* join, ui32 childIndex) -> std::shared_ptr<IBaseOptimizerNode> {
-        auto* child = join->GetChild(childIndex).Get();
+    // Visit inputs in the same postorder as TOpCBOTree::RebuildChildren.
+    // Two occurrences of the same read are distinct boundary slots.
+    size_t nextLeaf = 0;
+    auto resolveChild = [&](IOperator* child) -> std::shared_ptr<IBaseOptimizerNode> {
         if (const auto it = nodeMap.find(child); it != nodeMap.end()) {
             return it->second;
         }
-        return leafNodeMap.at(TCBOBoundaryEdge{join, childIndex});
+        return rels.at(nextLeaf++);
     };
 
     TJoinPredicateBuilder predicates(leaves, props, expressions);
-    for (const auto& node : cboTree->TreeNodes) {
+    for (const auto& node : cboTree.TreeNodes) {
         if (node->Kind == EOperator::Filter) {
             const auto& filter = CastOperator<TOpFilter>(*node);
             auto& input = CastOperator<TOpJoin>(*filter.GetInput());
@@ -490,8 +471,8 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
             continue;
         }
         auto join = CastOperator<TOpJoin>(node);
-        auto leftNode = resolveChildNode(join.Get(), 0);
-        auto rightNode = resolveChildNode(join.Get(), 1);
+        auto leftNode = resolveChild(join->GetLeftInput().Get());
+        auto rightNode = resolveChild(join->GetRightInput().Get());
         TVector<TJoinColumn> leftKeys;
         TVector<TJoinColumn> rightKeys;
 
@@ -516,7 +497,8 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
         nodeMap.emplace(join.Get(), std::move(result));
     }
 
-    return nodeMap.at(cboTree->TreeRoot.Get());
+    Y_ASSERT(nextLeaf == rels.size());
+    return nodeMap.at(cboTree.TreeRoot.Get());
 }
 
 TIntrusivePtr<IOperator> ConvertOptimizedTree(

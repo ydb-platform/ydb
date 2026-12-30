@@ -1,7 +1,9 @@
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from ydb.tests.fq.streaming_common import common
+from ydb.tests.tools.datastreams_helpers import data_plane
 
 
 class TestMessageAcceptor(unittest.TestCase):
@@ -96,3 +98,38 @@ class TestMessageAcceptor(unittest.TestCase):
             common.read_and_check_data(None, '/query', acceptor, 'endpoint', '/Root', 'consumer', 'topic')
         self.assertEqual([call.kwargs['messages_count'] for call in reader.call_args_list], [1, 2, 1])
         self.assertEqual(len(acceptor), 0)
+
+    def test_node_exit_during_output_wait(self):
+        node = Mock(pid=456)
+        node.is_alive.return_value = True
+        node.daemon.returncode = -9
+        context = SimpleNamespace(cluster=SimpleNamespace(nodes={7: node}))
+        acceptor = common.MessageAcceptor()
+        acceptor.accept(['first', 'second'])
+
+        def messages():
+            yield SimpleNamespace(data=b'first')
+            node.is_alive.return_value = False
+            yield TimeoutError()
+            yield SimpleNamespace(data=b'second')
+
+        with patch.object(data_plane.ydb, 'Driver') as driver:
+            reader = driver.return_value.topic_client.reader.return_value.__enter__.return_value
+            reader.receive_message.side_effect = messages()
+            with self.assertRaisesRegex(RuntimeError, r'/query.*node 7.*456.*-9'):
+                common.read_and_check_data(context, '/query', acceptor, 'endpoint', '/Root', 'consumer', 'topic')
+        self.assertEqual(len(acceptor), 1)
+
+    def test_idle_reader_keeps_session_while_nodes_are_alive(self):
+        node = Mock()
+        node.is_alive.return_value = True
+        context = SimpleNamespace(cluster=SimpleNamespace(nodes={1: node}))
+        acceptor = common.MessageAcceptor()
+        acceptor.accept(['first'])
+        with patch.object(data_plane.ydb, 'Driver') as driver:
+            reader = driver.return_value.topic_client.reader.return_value.__enter__.return_value
+            reader.receive_message.side_effect = [TimeoutError(), SimpleNamespace(data=b'first')]
+            common.read_and_check_data(context, '/query', acceptor, 'endpoint', '/Root', 'consumer', 'topic')
+        self.assertEqual(len(acceptor), 0)
+        driver.return_value.topic_client.reader.assert_called_once()
+        self.assertLessEqual(reader.receive_message.call_args_list[0].kwargs['timeout'], 5)

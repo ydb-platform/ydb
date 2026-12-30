@@ -138,6 +138,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncImport) {
 
         auto flags = TSchemaSyncEnv::DefaultFlags();
         flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        // A join between the restore and the index build sees the index later: under ROW it is left out without this flag.
+        flags.FeatureFlags.SetEnableAsyncReplicationRowSyncIndex(join == EJoin::Concurrent);
         TSchemaSyncEnv env(true, flags);
         env.Source.GetRuntime().GetAppData().DataShardExportFactory = &exportFactory;
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");

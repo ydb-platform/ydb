@@ -318,7 +318,7 @@ void TSchemeExecutionActor::HandleResponse(TResponse::TPtr& ev) {
         if (retryableError) {
             RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retryable error in scheme execution result: " << response.Record);
         } else {
-            RLOG_SQS_ERROR("Error in scheme execution"
+            RLOG_SQS_ERROR("Error in scheme execution",
                 {"requestType", GetRequestType()},
                 {"queue", TLogQueueName(QueuePath_)},
                 {"result", response.Record});

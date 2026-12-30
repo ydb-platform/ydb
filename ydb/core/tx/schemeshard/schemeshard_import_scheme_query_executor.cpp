@@ -133,7 +133,7 @@ class TSchemeQueryExecutor: public TActorBootstrapped<TSchemeQueryExecutor> {
                     {"preparedQuery", value.ShortDebugString().Quote()},
                 );
             }
-            Send(ReplyTo, new TEvPrivate::TEvImportSchemeQueryResult(ImportId, ItemIdx, status, std::move(value)));
+            Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvImportSchemeQueryResult>(ImportId, ItemIdx, status, std::move(value)));
         }, result);
 
         PassAway();

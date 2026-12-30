@@ -333,6 +333,7 @@ Y_UNIT_TEST(Create) {
         {.Kind = Keyword, .Content = "BACKUP COLLECTION"},
         {.Kind = Keyword, .Content = "EXTERNAL"},
         {.Kind = Keyword, .Content = "GROUP"},
+        {.Kind = Keyword, .Content = "MODULE"},
         {.Kind = Keyword, .Content = "OBJECT"},
         {.Kind = Keyword, .Content = "OR REPLACE"},
         {.Kind = Keyword, .Content = "RESOURCE POOL"},
@@ -351,6 +352,15 @@ Y_UNIT_TEST(Create) {
 
     auto engine = MakeSqlCompletionEngineUT();
     UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE "), expected);
+}
+
+Y_UNIT_TEST(CreateModule) {
+    auto engine = MakeSqlCompletionEngineUT();
+    const TVector<TCandidate> from = {{.Kind = Keyword, .Content = "FROM"}};
+    const TVector<TCandidate> with = {{.Kind = Keyword, .Content = "WITH ()", .CursorShift = 1}};
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo "), from);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM packages "), with);
+    UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "CREATE MODULE geo FROM storage.`geo.tar` "), with);
 }
 
 Y_UNIT_TEST(CreateTable) {
@@ -391,6 +401,7 @@ Y_UNIT_TEST(Drop) {
         {.Kind = Keyword, .Content = "BACKUP COLLECTION"},
         {.Kind = Keyword, .Content = "EXTERNAL"},
         {.Kind = Keyword, .Content = "GROUP"},
+        {.Kind = Keyword, .Content = "MODULE"},
         {.Kind = Keyword, .Content = "OBJECT"},
         {.Kind = Keyword, .Content = "RESOURCE POOL"},
         {.Kind = Keyword, .Content = "SECRET"},
@@ -607,13 +618,13 @@ Y_UNIT_TEST(Select) {
         {.Kind = TypeName, .Content = "Dict<>", .CursorShift = 1},
         {.Kind = TypeName, .Content = "DynamicLinear<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "EMPTY_ACTION"},
-        {.Kind = Keyword, .Content = "EXISTS()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "EXISTS ()", .CursorShift = 1},
         {.Kind = TypeName, .Content = "Enum<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "FALSE"},
         {.Kind = TypeName, .Content = "Flow<>", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_EXISTS()", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_QUERY()", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_VALUE()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_EXISTS ()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_QUERY ()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_VALUE ()", .CursorShift = 1},
         {.Kind = TypeName, .Content = "Linear<>", .CursorShift = 1},
         {.Kind = TypeName, .Content = "List<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "NOT"},
@@ -872,13 +883,13 @@ Y_UNIT_TEST(SelectWhere) {
         {.Kind = TypeName, .Content = "Dict<>", .CursorShift = 1},
         {.Kind = TypeName, .Content = "DynamicLinear<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "EMPTY_ACTION"},
-        {.Kind = Keyword, .Content = "EXISTS()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "EXISTS ()", .CursorShift = 1},
         {.Kind = TypeName, .Content = "Enum<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "FALSE"},
         {.Kind = TypeName, .Content = "Flow<>", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_EXISTS()", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_QUERY()", .CursorShift = 1},
-        {.Kind = Keyword, .Content = "JSON_VALUE()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_EXISTS ()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_QUERY ()", .CursorShift = 1},
+        {.Kind = Keyword, .Content = "JSON_VALUE ()", .CursorShift = 1},
         {.Kind = TypeName, .Content = "Linear<>", .CursorShift = 1},
         {.Kind = TypeName, .Content = "List<>", .CursorShift = 1},
         {.Kind = Keyword, .Content = "NOT"},
@@ -899,6 +910,17 @@ Y_UNIT_TEST(SelectWhere) {
 
     auto engine = MakeSqlCompletionEngineUT();
     UNIT_ASSERT_VALUES_EQUAL(Complete(engine, "SELECT * FROM a WHERE "), expected);
+}
+
+Y_UNIT_TEST(SelectGroupBy) {
+    auto engine = MakeSqlCompletionEngineUT();
+    const auto check = [&](TString query, TString content) {
+        const TVector<TCandidate> expected = {{.Kind = Keyword, .Content = content, .CursorShift = 1}};
+        UNIT_ASSERT_VALUES_EQUAL_C(Complete(engine, query), expected, query);
+    };
+    check("SELECT x FROM t GROUP BY rollu#", "ROLLUP ()");
+    check("SELECT x FROM t GROUP BY cub#", "CUBE ()");
+    check("SELECT x FROM t GROUP BY hop#", "HOP ()");
 }
 
 Y_UNIT_TEST(SelectSubquery) {

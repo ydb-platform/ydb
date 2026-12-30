@@ -34,6 +34,11 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         }
     }
 
+    // All the target disks are considered ready. The depot can finish copying before that.
+    bool IsTargetReady(const NKikimrBlobStorage::TBaseConfig::TGroup& group) {
+        return group.GetOperatingStatus() == NKikimrBlobStorage::TGroupStatus::FULL;
+    }
+
     void CheckMixedMultiPut(TRecommissionFixture& f) {
         const auto info = f.Env.GetGroupInfo(f.Group);
         const TLogoBlobID id(f.Tablet, 3, 1, 0, 16, 0, 1);
@@ -45,7 +50,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             TWriteSource::BlobDepotRestore);
         request->AddVPut(TLogoBlobID(f.Tablet, 3, 1, 0, 17, 0, 1), TRcBuf(TString(17, 'b')), nullptr, false, true,
             false, nullptr, {}, false, TWriteSource::BlobDepotPut);
-        f.Env.Runtime->Send(IEventHandle::Create(actor, edge, request.release()), edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::New(actor, edge, request.release()), edge.NodeId());
         const auto result = f.Env.WaitForEdgeActorEvent<BS::TEvVMultiPutResult>(edge, true,
             f.Env.Runtime->GetClock() + TDuration::Seconds(30));
         UNIT_ASSERT(result);
@@ -221,7 +226,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             return true;
         };
         f.Recommission();
-        f.WaitFor([&](const auto&) { return !!held; });
+        f.WaitFor([&](const auto& group) { return held && IsTargetReady(group); });
         return depot;
     }
 
@@ -253,7 +258,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         runtime.FilterFunction = {};
         runtime.Send(held.release(), heldNode);
         // The physical proxy may complete the two requests in either order.
-        runtime.Schedule(until, IEventHandle::Create(writer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, writer.NodeId());
+        runtime.Schedule(until, IEventHandle::New(writer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, writer.NodeId());
         auto put = runtime.WaitForEdgeActorEvent({writer, reader});
         UNIT_ASSERT(put->GetTypeRewrite() != TEvents::TSystem::Wakeup);
         auto get = runtime.WaitForEdgeActorEvent({writer, reader});
@@ -373,7 +378,21 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         }
         runtime.FilterFunction = {};
         runtime.Send(held.release(), heldNode);
-        if (!sealed) {
+        if (sealed) {
+            // No slot is ready for the restarted controller yet. It must wait for them without asking the depot repeatedly.
+            ui32 numRequests = 0;
+            runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                numRequests += ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfig;
+                return true;
+            };
+            f.Env.Sim(TDuration::Seconds(1));
+            runtime.FilterFunction = {};
+            const auto target = f.Describe();
+            UNIT_ASSERT_C(target.GetOperatingStatus() == NKikimrBlobStorage::TGroupStatus::DISINTEGRATED &&
+                target.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::RECOMMISSIONING,
+                target.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(numRequests, 0);
+        } else {
             f.Env.Sim(TDuration::Seconds(1));
             auto& blob = f.Blobs.emplace_back(f.Test.DataGen(128), f.Tablet, 3, 3);
             VerifiedPut(f.Env, 1, f.Group, blob, f.State);
@@ -415,7 +434,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             return true;
         };
         f.Recommission();
-        f.WaitFor([&](const auto&) { return first.has_value(); });
+        f.WaitFor([&](const auto& group) { return first && IsTargetReady(group); });
         NKikimrBlobStorage::TConfigRequest request;
         auto* reassign = request.AddCommand()->MutableReassignGroupDisk();
         reassign->SetGroupId(f.Group);
@@ -428,6 +447,89 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
         f.Env.Runtime->FilterFunction = {};
         UNIT_ASSERT(replacement && *replacement > *first);
+        f.CheckReads();
+    }
+
+    void ReplaceTargetDisks(TRecommissionFixture& f, const std::vector<TVDiskID>& disks) {
+        const ui32 generation = f.Describe().GetGroupGeneration();
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        request.SetIgnoreDegradedGroupsChecks(true);
+        request.SetIgnoreDisintegratedGroupsChecks(true);
+        for (const auto& disk : disks) {
+            auto* reassign = request.AddCommand()->MutableReassignGroupDisk();
+            reassign->SetGroupId(f.Group);
+            reassign->SetGroupGeneration(generation);
+            reassign->SetFailRealmIdx(disk.FailRealm);
+            reassign->SetFailDomainIdx(disk.FailDomain);
+            reassign->SetVDiskIdx(disk.VDisk);
+            reassign->SetSuppressDonorMode(true);
+        }
+        const auto result = f.Env.Invoke(request);
+        UNIT_ASSERT_C(result.GetSuccess(), result.ShortDebugString());
+    }
+
+    // The target disks having the parts of a copied blob are replaced one by one, and none of the new ones gets its part before
+    // the next one is replaced. They can't get ready without the blob, so the depot has to copy it again while the target is
+    // still DISINTEGRATED.
+    Y_UNIT_TEST(RecommissionRestoresDisintegratedTarget) {
+        TRecommissionFixture f(false, 11, TBlobStorageGroupType::Erasure4Plus2Block);
+        auto& runtime = *f.Env.Runtime;
+        f.Decommit();
+        const TBlobInfo& blob = f.Blobs.front();
+
+        bool copied = false, hold = false;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> held;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            const ui32 type = ev->GetTypeRewrite();
+            if (type == TEvBlobDepot::EvApplyConfigResult &&
+                    ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record.GetRecommissionSealToken()) {
+                copied = true;
+                return false; // keep the depot open
+            } else if (hold && (type == BS::EvQueryReplToken || (type == BS::EvPut &&
+                    ev->Get<BS::TEvPut>()->WriteSource == TWriteSource::BlobDepotRestore))) {
+                held.emplace_back(node, std::move(ev));
+                return false;
+            }
+            return true;
+        };
+        f.Recommission();
+        f.WaitFor([&](const auto& group) { return copied && IsTargetReady(group); });
+
+        hold = true;
+        const auto info = f.Env.GetGroupInfo(f.Group);
+        for (ui32 idx = 0; idx < 3; ++idx) {
+            ReplaceTargetDisks(f, {info->GetVDiskInSubgroup(idx, blob.Id.Hash())});
+            f.Env.Sim(TDuration::Minutes(1)); // the new disk gets the metadata
+        }
+        const auto target = f.Describe();
+        UNIT_ASSERT_C(target.GetOperatingStatus() == NKikimrBlobStorage::TGroupStatus::DISINTEGRATED, target.ShortDebugString());
+
+        runtime.FilterFunction = {};
+        for (auto& [node, ev] : held) {
+            runtime.Send(ev.release(), node);
+        }
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
+    // The target loses too many disks at once after the depot has been sealed for it. The new disks can't even recover their
+    // metadata then, so the depot has to serve the group again until the restore is cancelled.
+    Y_UNIT_TEST(RecommissionReopensWhenTargetIsLost) {
+        std::unique_ptr<IEventHandle> held;
+        ui32 heldNode = 0;
+        TRecommissionFixture f(false, 11, TBlobStorageGroupType::Erasure4Plus2Block);
+        HoldRecommissionReply(f, true, held, heldNode);
+        f.Env.Runtime->FilterFunction = {};
+
+        const auto info = f.Env.GetGroupInfo(f.Group);
+        ReplaceTargetDisks(f, {info->GetVDiskId(0), info->GetVDiskId(1), info->GetVDiskId(2)});
+        f.Env.Sim(TDuration::Seconds(1)); // the depot restarts with the new generation
+        CheckRead(f, 2, f.Blobs.back());
+
+        f.Recommission(true);
+        f.WaitFor([](const auto& group) { return group.GetVirtualGroupInfo().GetRecommissionPhase() == "decommitted"; });
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
         f.CheckReads();
     }
 

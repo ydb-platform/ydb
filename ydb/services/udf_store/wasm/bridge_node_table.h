@@ -3,6 +3,7 @@
 #include "bridge_resident.h"
 #include "bridge_types.h"
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
 #include <util/generic/hash.h>
 #include <util/generic/noncopyable.h>
 #include <util/generic/vector.h>
@@ -159,7 +160,7 @@ private:
     //! Handles owed an Unref, innermost Run scope last. Holding a handle per
     //! node created in a row costs one ui64 per node, but bounds the sweep to
     //! the nodes this row actually made instead of every live node.
-    TVector<TVector<ui64>> RunScopes_;
+    TVector<NYT::TCompactVector<ui64, 8>> RunScopes_;
     const NYql::NUdf::IValueBuilder* ValueBuilder_ = nullptr;
     NYql::NUdf::ITypeInfoHelper::TPtr TypeInfoHelper_;
 };

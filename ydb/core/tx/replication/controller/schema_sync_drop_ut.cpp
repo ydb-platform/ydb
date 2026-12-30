@@ -277,7 +277,7 @@ void HoldSchemaRounds(TSchemaSyncEnv& env) {
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
     // A round timer or result is pending whenever no round applies: once one is held, none applies.
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30)));
@@ -643,6 +643,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
         env.WaitRound();
         const auto walk = LastWalkTime(env.WaitRound());
+        // A held recheck left from a hold that a round has since released.
+        ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+            NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true, true));
         for (int i = 0; i < 3; ++i) {
             const auto round = env.WaitRound();
             UNIT_ASSERT_VALUES_EQUAL_C(LastWalkTime(round), walk, round.ShortDebugString());

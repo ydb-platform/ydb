@@ -69,7 +69,6 @@ private:
     TStringBuf Input_;
     Y_NO_UNIQUE_ADDRESS std::conditional_t<StoreLiteralValues, std::string, std::monostate> LiteralValue_;
 
-    void SetType(ETokenType type);
     const char* AdvanceEscaped(const char* current);
 };
 

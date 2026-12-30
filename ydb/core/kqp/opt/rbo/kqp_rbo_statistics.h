@@ -31,6 +31,9 @@ public:
 
     // Keep source-key order for ordered consumers; membership uses Unordered().
     TOrderedIUs<> KeyColumns;
+    // Alternative names for the same key are useful for estimation only.
+    // Logical rewrites still use KeyColumns as their uniqueness proof.
+    TIntrusivePtr<TOptimizerStatistics::TKeyColumns> KeyWithEquivalents;
     // Output columns allowed to reuse source-table column statistics.
     TUnorderedIUs SourceStatsColumns;
     // Hint relation at this boundary. Aggregate replaces the relation even for

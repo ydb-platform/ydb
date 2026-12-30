@@ -26,7 +26,7 @@ Y_UNIT_TEST_SUITE(PDiskStatusFlags) {
             ui32 flags = 0;
             env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
                 const TActorId edge = env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-                env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVStatus(vdiskId)), queueId.NodeId());
+                env.Runtime->Send(IEventHandle::New(queueId, edge, new TEvBlobStorage::TEvVStatus(vdiskId)), queueId.NodeId());
                 auto r = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
                 flags = r->Get()->Record.GetStatusFlags();
             });

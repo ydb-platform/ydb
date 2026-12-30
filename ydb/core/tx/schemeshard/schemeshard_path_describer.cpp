@@ -224,6 +224,8 @@ TPathElement::EPathSubType TPathDescriber::CalcPathSubType(const TPath& path) {
             case NKikimrSchemeOp::EIndexTypeGlobalJson:
             case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
                 return TPathElement::EPathSubType::EPathSubTypeJsonIndexImplTable;
+            case NKikimrSchemeOp::EIndexTypeInvalid:
+                return TPathElement::EPathSubType::EPathSubTypeEmpty;
             default:
                 Y_DEBUG_ABORT_S(NTableIndex::InvalidIndexType(indexInfo->Type));
                 return TPathElement::EPathSubType::EPathSubTypeEmpty;

@@ -38,6 +38,9 @@ NKikimr::TConclusionStatus TIndexConstructor::DoDeserializeFromJson(const NJson:
     if (!jsonInfo["column_name"].GetString(&ColumnName)) {
         return TConclusionStatus::Fail("column_name must be present in min_max index features as string");
     }
+    if (ColumnName.empty()) {
+        return TConclusionStatus::Fail("min_max column_name cannot be empty");
+    }
     return TConclusionStatus::Success();
 }
 
@@ -50,6 +53,9 @@ NKikimr::TConclusionStatus TIndexConstructor::DoDeserializeFromProto(const NKiki
     }
     auto& bIndex = proto.GetMinMaxIndex();
     ColumnName = bIndex.GetColumnName();
+    if (ColumnName.empty()) {
+        return TConclusionStatus::Fail("min_max column_name cannot be empty");
+    }
     if (!DataExtractor.DeserializeFromProto(bIndex.GetDataExtractor())) {
         return TConclusionStatus::Fail("cannot parse data extractor: " + bIndex.GetDataExtractor().DebugString());
     }

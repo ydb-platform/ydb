@@ -14,6 +14,9 @@ void CollectPredicates(TExprContext& ctx, const NNodes::TExprBase& predicate, TP
 [[nodiscard]] bool TestExprForPushdown(
     TExprContext& ctx, const NNodes::TExprBase& lambdaArg, const NNodes::TExprBase& lambdaBody, const TSettings& settings);
 
+// Match the forms produced by type annotation of ListHead for plain and optional lists.
+NNodes::TMaybeNode<NNodes::TExprBase> ExtractListHeadInput(const NNodes::TExprBase& node);
+
 struct TLikeSettings {
     bool CaseSensitive = true;
     TExprNodePtr Haystack;

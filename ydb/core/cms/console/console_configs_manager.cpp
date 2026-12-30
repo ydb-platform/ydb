@@ -63,6 +63,9 @@ void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool forc
     try {
         if (!force) {
             auto metadata = NYamlConfig::GetMainMetadata(config);
+            if (metadata.Version && *metadata.Version >= Max<ui32>()) {
+                ythrow yexception() << "Main YAML version is too large";
+            }
             opCtx.Cluster = metadata.Cluster.value_or(ClusterName);
             opCtx.Version = metadata.Version.value_or(0);
         } else {
@@ -102,6 +105,9 @@ void BuildYamlConfigUnknownFields(
 }
 
 void TConfigsManager::ValidateMainConfig(TUpdateConfigOpContext& opCtx) {
+    if (opCtx.Error) {
+        return;
+    }
     try {
         // Re-applying an unchanged body with the same version is silently accepted
         // (idempotent fast path)
@@ -1328,7 +1334,7 @@ void TConfigsManager::ScheduleSubscriptionsCleanup(const TActorContext &ctx)
     auto *event = NActors::NewEvent<TConfigsManager::TEvPrivate::TEvCleanupSubscriptions>();
     SubscriptionsCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(5),
-                    IEventHandle::Create(SelfId(), SelfId(), event),
+                    IEventHandle::New(SelfId(), SelfId(), event),
                     AppData(ctx)->SystemPoolId,
                     SubscriptionsCleanupTimerCookieHolder.Get());
 }
@@ -1342,7 +1348,7 @@ void TConfigsManager::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(15),
-                    IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
+                    IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }

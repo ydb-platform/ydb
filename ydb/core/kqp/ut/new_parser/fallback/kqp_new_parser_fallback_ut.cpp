@@ -1,11 +1,12 @@
-#include <ydb/core/kqp/counters/kqp_counters.h>
-#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
+#include "kqp_frontend_observer.h"
 
+#include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
 namespace NKikimr::NKqp {
 namespace {
 
+using namespace NFrontendTests;
 using namespace NYdb;
 using namespace NYqlTests;
 
@@ -26,20 +27,15 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableNewRBO(true);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackToYqlOptimizer(false);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(app).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto logStart = logs.Snapshot().size();
-        const auto result = session.ExecuteQuery(R"(
+        TKikimrRunner kikimr(TKikimrSettings(app).SetUseRealThreads(false));
+        auto session = CreateQuerySession(kikimr);
+        const auto [result, frontend] = ExecuteObserved(kikimr, session, R"(
             PRAGMA OrderedColumns = 'true';
             $todecimal = ($x, $p, $s) -> { return cast(cast($x as string?) as decimal($p,$s)); };
             SELECT $todecimal(Key, '22', '9') = CAST(Key AS Decimal(22,9)) AS z,
                 $todecimal('12.34', '12', '2') = Decimal('12.34', 12, 2) AS a
             FROM `/Root/TwoShard` ORDER BY Key LIMIT 1;
-        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        )", NQuery::TTxControl::BeginTx().CommitTx());
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[[%true];[%true]]]");
         const auto& columns = result.GetResultSet(0).GetColumnsMeta();
@@ -47,17 +43,40 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         UNIT_ASSERT_VALUES_EQUAL(columns[0].Name, "z");
         UNIT_ASSERT_VALUES_EQUAL(columns[1].Name, "a");
         if (NativeParser) {
-            const auto evidence = logs.Snapshot().substr(logStart);
-            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
-            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+            frontend.AssertNative();
+        }
+    }
+
+    Y_UNIT_TEST(TableRowUsesNativeInputColumns) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto session = CreateQuerySession(kikimr);
+        const auto check = [&](const TString& sql, const TString& expected) {
+            const auto [result, frontend] = ExecuteObserved(kikimr, session, sql, NQuery::TTxControl::BeginTx().CommitTx());
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), expected);
+            frontend.AssertNative();
+        };
+        check("SELECT TableRow() FROM (SELECT 1 AS x) AS a JOIN (SELECT 2 AS y) AS b ON a.x < b.y;", "[[[1;2]]]");
+        check("SELECT TableRow().x FROM (SELECT 3 AS x) AS a;", "[[3]]");
+        check("SELECT TableRow() FROM (SELECT 1 AS k) AS a JOIN (SELECT 1 AS k) AS b ON a.k = b.k;", "[[[1]]]");
+
+        for (const auto* sql : {"SELECT TableRow();", "SELECT TableRow(x) FROM (SELECT 1 AS x) AS a;"}) {
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            });
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "TableRow requires");
         }
     }
 
     Y_UNIT_TEST_TWIN(KeylessJoins, BlockHashJoin) {
         NKikimrConfig::TAppConfig app;
-        auto* yqlLog = app.MutableLogConfig()->AddEntry();
-        yqlLog->SetComponent("KQP_YQL");
-        yqlLog->SetLevel(NActors::NLog::PRI_INFO);
         auto* config = app.MutableTableServiceConfig();
         config->SetEnableNewYqlParser(true);
         config->SetEnableNewRBO(true);
@@ -68,23 +87,25 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableInlineJoinFiltersAfterCBO(false);
         config->SetUseBlockHashJoin(BlockHashJoin);
         config->SetCompileQueryCacheSize(0);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        const auto schema = tableSession.ExecuteSchemeQuery(R"(
-            CREATE TABLE `/Root/a` (id Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(id));
-            CREATE TABLE `/Root/b` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
-            CREATE TABLE `/Root/empty` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
-        )").GetValueSync();
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto tableSession = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        const auto schema = kikimr.RunCall([&] {
+            return tableSession.ExecuteSchemeQuery(R"(
+                CREATE TABLE `/Root/a` (id Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(id));
+                CREATE TABLE `/Root/b` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+                CREATE TABLE `/Root/empty` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+            )").GetValueSync();
+        });
         UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto inserted = session.ExecuteQuery(R"(
-            UPSERT INTO `/Root/a` (id, v) VALUES (1l, 1l), (2l, 1l);
-            UPSERT INTO `/Root/b` (id, v) VALUES (1l, 5l), (2l, 20l), (3l, 20l), (4l, NULL);
-        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        auto session = CreateQuerySession(kikimr);
+        const auto inserted = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                UPSERT INTO `/Root/a` (id, v) VALUES (1l, 1l), (2l, 1l);
+                UPSERT INTO `/Root/b` (id, v) VALUES (1l, 5l), (2l, 20l), (3l, 20l), (4l, NULL);
+            )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
 
         TVector<std::pair<TString, TString>> queries = {
@@ -145,8 +166,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
         const TString pragmas = "PRAGMA ydb.HashJoinMode = 'grace'; "
             "PRAGMA ydb.CostBasedOptimizationLevel = '4'; ";
-        const auto explain = session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
-            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        const auto explain = kikimr.RunCall([&] {
+            return session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        });
         UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
         const TString ast{*explain.GetStats()->GetAst()};
         UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), BlockHashJoin, ast);
@@ -157,13 +180,10 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             UNIT_ASSERT_C(ast.Contains("GraceJoinCore") || ast.Contains("MapJoinCore"), ast);
         }
         for (const auto& [sql, expected] : queries) {
-            const auto logStart = logs.Snapshot().size();
-            const auto result = session.ExecuteQuery(pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto [result, frontend] = ExecuteObserved(kikimr, session, pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx());
             UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
             CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
-            const auto evidence = logs.Snapshot().substr(logStart);
-            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
-            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+            frontend.AssertNative();
         }
     }
 
@@ -178,27 +198,26 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableNewRBOPhysicalStagePeephole(false);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto table = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        const auto created = table.ExecuteSchemeQuery(
-            "CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));").GetValueSync();
+        // Dispatch compile events through the test runtime so the observer can attach to this request.
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto session = CreateQuerySession(kikimr);
+        const auto created = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
-            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        const auto inserted = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
         for (const bool sharedQuery : {true, false}) {
             const auto before = GetNewRBOCompileCounters(kikimr);
-            const auto logStart = logs.Snapshot().size();
             const TString sql = sharedQuery
                 ? "$q = SELECT id, CAST(RandomUuid(id) AS Utf8) AS value FROM `/Root/t`; "
                     "$alias = $q; SELECT * FROM $q ORDER BY id; SELECT * FROM $alias ORDER BY id;"
                 : "$x = RandomUuid(1); SELECT CAST($x AS Utf8) AS a, CAST($x AS Utf8) AS b;";
-            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto [result, frontend] = ExecuteObserved(kikimr, session, sql, NQuery::TTxControl::BeginTx().CommitTx());
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             if (sharedQuery) {
                 UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
@@ -218,14 +237,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
             UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
             const TString reason = sharedQuery ? "Native multi-result named query sharing" : "shared scalar value bindings";
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            while (!logs.Snapshot().substr(logStart).Contains(reason) && TInstant::Now() < deadline) {
-                Sleep(TDuration::MilliSeconds(10));
-            }
-            const auto evidence = logs.Snapshot().substr(logStart);
-            UNIT_ASSERT_C(evidence.Contains(reason), evidence);
-            UNIT_ASSERT_C(evidence.Contains("Legacy YQL graph compilation started"), evidence);
-            UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
+            frontend.AssertFallback(reason);
         }
     }
 
@@ -240,18 +252,20 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             config->SetEnableFallbackOnMultipleStatements(false);
             config->SetEnableFallbackToYqlOptimizer(false);
             config->SetCompileQueryCacheSize(0);
-            TCapturedLog logs(true);
-            auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
-            settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-            settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-            TKikimrRunner kikimr(settings);
-            auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-            auto schema = tableSession.ExecuteSchemeQuery(
-                "CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(k));").GetValueSync();
+            TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+            auto tableSession = kikimr.RunCall([&] {
+                return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            });
+            auto schema = kikimr.RunCall([&] {
+                return tableSession.ExecuteSchemeQuery(
+                    "CREATE TABLE `/Root/t` (k Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(k));").GetValueSync();
+            });
             UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
-            auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-            auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 5l), (2l, 20l);",
-                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            auto session = CreateQuerySession(kikimr);
+            auto inserted = kikimr.RunCall([&] {
+                return session.ExecuteQuery("UPSERT INTO `/Root/t` (k, v) VALUES (1l, 5l), (2l, 20l);",
+                    NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            });
             UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
             const TString total = "COALESCE(SUM(SUM(v)) OVER (), 0l) AS total";
             TVector<std::pair<TString, TString>> queries{
@@ -272,14 +286,11 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
                     " FROM `/Root/t` GROUP BY k HAVING s > 10 ORDER BY k;", "[[2;21;20]]");
             }
             for (const auto& [sql, expected] : queries) {
-                const auto logStart = logs.Snapshot().size();
-                const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+                const auto [result, frontend] = ExecuteObserved(kikimr, session, sql, NQuery::TTxControl::BeginTx().CommitTx());
                 UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
                 CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
                 if (native) {
-                    const auto evidence = logs.Snapshot().substr(logStart);
-                    UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
-                    UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+                    frontend.AssertNative();
                 }
             }
         }
@@ -482,103 +493,127 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableFallbackOnDML(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableFallbackOnMultipleStatements(false);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(appConfig).SetWithSampleTables(false).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        auto scheme = tableSession.ExecuteSchemeQuery(
-            "CREATE TABLE `/Root/a` (id Int64 NOT NULL, value String, PRIMARY KEY(id));"
-            "CREATE TABLE `/Root/b` (id Int64 NOT NULL, PRIMARY KEY(id));").GetValueSync();
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto tableSession = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        });
+        auto scheme = kikimr.RunCall([&] {
+            return tableSession.ExecuteSchemeQuery(
+                "CREATE TABLE `/Root/a` (id Int64 NOT NULL, value String, PRIMARY KEY(id));"
+                "CREATE TABLE `/Root/b` (id Int64 NOT NULL, PRIMARY KEY(id));").GetValueSync();
+        });
         UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto session = CreateQuerySession(kikimr);
         auto rows = TValueBuilder().BeginList()
             .AddListItem().BeginStruct().AddMember("id").Int64(1).AddMember("value").OptionalString("one").EndStruct()
             .AddListItem().BeginStruct().AddMember("id").Int64(2).AddMember("value").OptionalString("two").EndStruct()
             .EndList().Build();
-        auto write = kikimr.GetTableClient().BulkUpsert("/Root/a", std::move(rows)).GetValueSync();
+        auto write = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().BulkUpsert("/Root/a", std::move(rows)).GetValueSync();
+        });
         UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
         auto keys = TValueBuilder().BeginList().AddListItem().BeginStruct().AddMember("id").Int64(2).EndStruct().EndList().Build();
-        auto writeKeys = kikimr.GetTableClient().BulkUpsert("/Root/b", std::move(keys)).GetValueSync();
+        auto writeKeys = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().BulkUpsert("/Root/b", std::move(keys)).GetValueSync();
+        });
         UNIT_ASSERT_C(writeKeys.IsSuccess(), writeKeys.GetIssues().ToString());
 
-        const auto start = logs.Snapshot().size();
-        auto joined = session.ExecuteQuery(
+        const auto [joined, joinFrontend] = ExecuteObserved(kikimr, session,
             "PRAGMA TablePathPrefix = '/Root'; WITH c AS (SELECT id FROM b) "
             "SELECT a.id AS id, a.value AS value FROM a JOIN c ON a.id = c.id ORDER BY a.id;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+            NQuery::TTxControl::NoTx());
         UNIT_ASSERT_C(joined.IsSuccess(), joined.GetIssues().ToString());
+        joinFrontend.AssertNative();
         CompareYson(FormatResultSetYson(joined.GetResultSet(0)), R"([[2;["two"]]])");
         UNIT_ASSERT_VALUES_EQUAL(joined.GetResultSet(0).GetColumnsMeta()[0].Name, "id");
         UNIT_ASSERT_VALUES_EQUAL(joined.GetResultSet(0).GetColumnsMeta()[1].Name, "value");
         // Qualified stars are supported natively even though the legacy
         // forced-YqlSelect translator cannot supply a comparison result.
-        auto mixedStar = session.ExecuteQuery("SELECT 1 AS z, a.* FROM `/Root/a` AS a ORDER BY id;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+        const auto [mixedStar, mixedFrontend] = ExecuteObserved(kikimr, session, "SELECT 1 AS z, a.* FROM `/Root/a` AS a ORDER BY id;",
+            NQuery::TTxControl::NoTx());
         UNIT_ASSERT_C(mixedStar.IsSuccess(), mixedStar.GetIssues().ToString());
+        mixedFrontend.AssertNative();
         CompareYson(FormatResultSetYson(mixedStar.GetResultSet(0)), R"([[1;1;["one"]];[1;2;["two"]]])");
-        auto qualifiedStar = session.ExecuteQuery(
+        const auto [qualifiedStar, starFrontend] = ExecuteObserved(kikimr, session,
             "SELECT a.* FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.id = b.id ORDER BY a.id;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+            NQuery::TTxControl::NoTx());
         UNIT_ASSERT_C(qualifiedStar.IsSuccess(), qualifiedStar.GetIssues().ToString());
+        starFrontend.AssertNative();
         CompareYson(FormatResultSetYson(qualifiedStar.GetResultSet(0)), R"([[2;["two"]]])");
-        auto scan = kikimr.GetTableClient().StreamExecuteScanQuery(
-            "SELECT id FROM `/Root/b` ORDER BY id;").GetValueSync();
-        UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
-        CompareYson(StreamResultToYson(scan), "[[2]]");
-        auto grouped = session.ExecuteQuery(
+        // Opening a stream can precede compilation. Observe through the last result part.
+        const auto [scanRows, scanFrontend] = ObserveFrontend(kikimr, [&](const TString& traceId) {
+            auto scan = kikimr.GetTableClient().StreamExecuteScanQuery("SELECT id FROM `/Root/b` ORDER BY id;",
+                NYdb::NTable::TStreamExecScanQuerySettings().TraceId(traceId)).GetValueSync();
+            UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+            return StreamResultToYson(scan);
+        });
+        CompareYson(scanRows, "[[2]]");
+        scanFrontend.AssertNative();
+        const auto [grouped, groupFrontend] = ExecuteObserved(kikimr, session,
             "SELECT key, COUNT(*) AS n FROM `/Root/a` GROUP BY id % 2 AS key ORDER BY key;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+            NQuery::TTxControl::NoTx());
         UNIT_ASSERT_C(grouped.IsSuccess(), grouped.GetIssues().ToString());
+        groupFrontend.AssertNative();
         CompareYson(FormatResultSetYson(grouped.GetResultSet(0)), "[[[0];1u];[[1];1u]]");
-        const auto nativeLogs = logs.Snapshot().substr(start);
-        UNIT_ASSERT_C(nativeLogs.Contains("New YQL native execution contract built"), nativeLogs);
-        UNIT_ASSERT_C(!nativeLogs.Contains("Legacy YQL graph compilation started"), nativeLogs);
 
         // Table information in the native contract must invalidate cached plans
         // after a schema change, including their cached result column metadata.
         const TString star = "SELECT * FROM `/Root/a` ORDER BY id;";
         for (size_t count : {2, 2, 3}) {
             if (count == 3) {
-                auto alter = tableSession.ExecuteSchemeQuery("ALTER TABLE `/Root/a` ADD COLUMN extra String;").GetValueSync();
+                auto alter = kikimr.RunCall([&] {
+                    return tableSession.ExecuteSchemeQuery("ALTER TABLE `/Root/a` ADD COLUMN extra String;").GetValueSync();
+                });
                 UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
             }
-            auto result = session.ExecuteQuery(star, NQuery::TTxControl::NoTx()).GetValueSync();
+            auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(star, NQuery::TTxControl::NoTx()).GetValueSync();
+            });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).GetColumnsMeta().size(), count);
         }
 
         // Unsupported scalar semantics discovered after catalog loading must
         // restart legacy compilation without losing the loaded table metadata.
-        const auto fallbackStart = logs.Snapshot().size();
-        auto fallback = session.ExecuteQuery("SELECT TablePath() AS path FROM `/Root/b`;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+        const auto [fallback, fallbackFrontend] = ExecuteObserved(kikimr, session, "SELECT TablePath() AS path FROM `/Root/b`;",
+            NQuery::TTxControl::NoTx());
         UNIT_ASSERT(!fallback.IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(fallback.GetIssues().ToString(), "YqlSelect unsupported: TablePath");
-        UNIT_ASSERT_C(logs.Snapshot().substr(fallbackStart).Contains("Legacy YQL graph compilation started"), logs.Snapshot());
-        auto structured = session.ExecuteQuery("SELECT (AsStruct(id AS k)).k AS id FROM `/Root/b`;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+        fallbackFrontend.AssertFallback("does not support this SQL function");
+        auto structured = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT (AsStruct(id AS k)).k AS id FROM `/Root/b`;",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(structured.IsSuccess(), structured.GetIssues().ToString());
         CompareYson(FormatResultSetYson(structured.GetResultSet(0)), "[[2]]");
-        auto multipleScan = kikimr.GetTableClient().StreamExecuteScanQuery("SELECT 1; SELECT 2;").GetValueSync();
+        auto multipleScan = kikimr.RunCall([&] {
+            return kikimr.GetTableClient().StreamExecuteScanQuery("SELECT 1; SELECT 2;").GetValueSync();
+        });
         TString scanIssues;
         if (multipleScan.IsSuccess()) {
-            auto part = multipleScan.ReadNext().GetValueSync();
+            auto part = kikimr.RunCall([&] { return multipleScan.ReadNext().GetValueSync(); });
             UNIT_ASSERT(!part.IsSuccess());
             scanIssues = part.GetIssues().ToString();
         } else {
             scanIssues = multipleScan.GetIssues().ToString();
         }
         UNIT_ASSERT_STRING_CONTAINS(scanIssues, "single result set");
-        auto duplicate = session.ExecuteQuery("SELECT 1 AS x, 2 AS x;", NQuery::TTxControl::NoTx()).GetValueSync();
+        auto duplicate = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT 1 AS x, 2 AS x;", NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT(!duplicate.IsSuccess());
-        auto invalid = session.ExecuteQuery("PRAGMA YqlSelect = 'invalid'; SELECT id FROM `/Root/a`;",
-            NQuery::TTxControl::NoTx()).GetValueSync();
+        auto invalid = kikimr.RunCall([&] {
+            return session.ExecuteQuery("PRAGMA YqlSelect = 'invalid'; SELECT id FROM `/Root/a`;",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT(!invalid.IsSuccess());
-        auto missing = session.ExecuteQuery("SELECT id FROM `/Root/absent`;", NQuery::TTxControl::NoTx()).GetValueSync();
+        auto missing = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT id FROM `/Root/absent`;", NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT(!missing.IsSuccess());
-        auto next = session.ExecuteQuery("SELECT id FROM `/Root/b` WHERE id = 2;", NQuery::TTxControl::NoTx()).GetValueSync();
+        auto next = kikimr.RunCall([&] {
+            return session.ExecuteQuery("SELECT id FROM `/Root/b` WHERE id = 2;", NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(next.IsSuccess(), next.GetIssues().ToString());
         CompareYson(FormatResultSetYson(next.GetResultSet(0)), "[[2]]");
     }

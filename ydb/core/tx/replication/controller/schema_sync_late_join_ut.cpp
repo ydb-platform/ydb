@@ -6,6 +6,7 @@
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/library/actors/core/executor_pool_base.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 
 #include <util/system/mutex.h>
 
@@ -128,23 +129,6 @@ private:
     std::shared_ptr<TStreamLimiterLog> Log;
 };
 
-class TRegisterGateInstaller: public TActorRunnableItem::TImpl<TRegisterGateInstaller> {
-public:
-    explicit TRegisterGateInstaller(THolder<IActor> installer)
-        : Installer(std::move(installer))
-    {}
-
-    void DoRun(IActor* controller) noexcept {
-        const std::unique_ptr<TRegisterGateInstaller> self(this);
-        if (controller) {
-            TActivationContext::RegisterWithSameMailbox(Installer.Release(), controller->SelfId());
-        }
-    }
-
-private:
-    THolder<IActor> Installer;
-};
-
 // Drops schema round results until the reboot: a round commits in-memory NextTargetId and object rows over injected ones.
 class TRoundResultDropGate: public TDecorator {
 public:
@@ -154,24 +138,6 @@ public:
         return ev->GetTypeRewrite() != TEvPrivate::TEvSchemaRoundResult::EventType;
     }
 };
-
-// Wraps the controller actor on its own mailbox; real threads leave runtime observers blind to it.
-TActorId InstallControllerGate(TSchemaSyncEnv& env, std::function<IActor*(THolder<IActor>)> makeGate) {
-    auto& runtime = env.Destination.GetRuntime();
-    const TActorId controller = ResolveTablet(runtime, env.ControllerId);
-    const TActorId installed = runtime.AllocateEdgeActor();
-    THolder<IActor> installer(new TFunctorActor([controller, makeGate] {
-        TMailbox& mailbox = TActivationContext::AsActorContext().Mailbox;
-        THolder<IActor> gate(makeGate(THolder<IActor>(mailbox.DetachActor(controller.LocalId()))));
-        DoActorInit(TActivationContext::ActorSystem(), gate.Get(), controller, {});
-        mailbox.AttachActor(controller.LocalId(), gate.Release());
-    }, installed));
-    auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
-    request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
-    UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
-    return controller;
-}
 
 TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLimiterLog> log) {
     return InstallControllerGate(env, [log](THolder<IActor> controller) -> IActor* {
@@ -191,7 +157,7 @@ void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::share
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
 }
 
@@ -1358,10 +1324,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
                 "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
@@ -1396,7 +1362,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         }
 
         void Release() {
-            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+            Env.Source.GetRuntime().Send(IEventHandle::New(NResourceBroker::MakeResourceBrokerID(), Edge,
                 NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
@@ -1512,7 +1478,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+            env.Destination.GetRuntime().Send(IEventHandle::New(controller, env.Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.
@@ -1652,6 +1618,60 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     Y_UNIT_TEST(ForbiddenTableDoesNotBlockReplicatedNeighbour) {
         ForbiddenTableDoesNotBlockNeighbour(EForbiddenOrder::ForbiddenAfterNeighbour);
+    }
+
+    // KIKIMR-28273: t3 is listed but not describable; t4 still joins, and t3 joins once the right is granted.
+    Y_UNIT_TEST(UndescribableTableDoesNotBlockNeighbour) {
+        const TString user = "replicator@builtin";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
+            "CREATE TABLE `/Root/src/t1` (key Uint32, value Utf8, PRIMARY KEY (key));",
+            TStringBuilder() << "GRANT 'ydb.database.connect' ON `/Root` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.list' ON `/Root/src` TO `" << user << "`;",
+            TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t1` TO `" << user << "`;",
+        }, "/Root/src", {}, {}, user);
+        env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "a"u);)");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["a"]]])"; }, "t1 replicated");
+
+        const auto createTable = [&](const TString& name, bool describable) {
+            const TString path = "/Root/src/" + name;
+            env.Exec(env.Source, TStringBuilder() << "CREATE TABLE `" << path << "` (key Uint32, value Utf8, PRIMARY KEY (key));");
+            if (describable) {
+                env.Exec(env.Source, TStringBuilder() << "GRANT 'ydb.generic.full' ON `" << path << "` TO `" << user << "`;");
+            } else {
+                // Without inheritance the list right on /Root/src does not reach the table.
+                NYdb::NScheme::TSchemeClient client(env.Source.GetDriver());
+                const auto status = client.ModifyPermissions(path,
+                    NYdb::NScheme::TModifyPermissionsSettings().AddInterruptInheritance(true)).GetValueSync();
+                UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+            }
+            env.ExecData(env.Source, TStringBuilder() << "UPSERT INTO `" << path << "` (key, value) VALUES (1u, \"a\"u);");
+        };
+        const auto notReplicated = [&](const TString& path) {
+            const auto desc = env.Describe();
+            for (const auto& item : desc.GetSchemaSync().GetNotReplicatedObjects()) {
+                if (item.GetSrcPath() == path) {
+                    return std::optional<TString>(item.GetReason());
+                }
+            }
+            return std::optional<TString>();
+        };
+
+        createTable("t3", false);
+        env.WaitFor([&] { return notReplicated("/Root/src/t3").has_value(); }, "t3 not replicated");
+        UNIT_ASSERT_STRING_CONTAINS(*notReplicated("/Root/src/t3"), "Cannot describe table: UNAUTHORIZED");
+        createTable("t4", true);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t4") == R"([[[1u];["a"]]])"; }, "t4 replicated");
+        {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            UNIT_ASSERT_C(desc.GetSchemaSync().GetRoundIssue().empty(), desc.ShortDebugString());
+            UNIT_ASSERT(notReplicated("/Root/src/t3"));
+        }
+
+        env.Exec(env.Source, TStringBuilder() << "GRANT 'ydb.generic.full' ON `/Root/src/t3` TO `" << user << "`;");
+        createTable("t5", true); // a new child: the next round walks
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t3") == R"([[[1u];["a"]]])"; }, "t3 replicated");
+        env.WaitFor([&] { return !notReplicated("/Root/src/t3"); }, "t3 replicated row gone");
     }
 }
 

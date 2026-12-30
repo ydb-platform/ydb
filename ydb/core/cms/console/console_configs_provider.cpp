@@ -96,7 +96,7 @@ public:
         TimeoutTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         auto event = NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription);
         CreateLongTimer(ctx, TDuration::Minutes(10),
-                        IEventHandle::Create(SelfId(), SelfId(), event),
+                        IEventHandle::New(SelfId(), SelfId(), event),
                         AppData(ctx)->SystemPoolId,
                         TimeoutTimerCookieHolder.Get());
     }
@@ -218,7 +218,7 @@ public:
         TimeoutTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
         auto event = NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvNotificationTimeout>(Subscription);
         CreateLongTimer(ctx, TDuration::Minutes(10),
-                        IEventHandle::Create(SelfId(), SelfId(), event),
+                        IEventHandle::New(SelfId(), SelfId(), event),
                         AppData(ctx)->SystemPoolId,
                         TimeoutTimerCookieHolder.Get());
     }

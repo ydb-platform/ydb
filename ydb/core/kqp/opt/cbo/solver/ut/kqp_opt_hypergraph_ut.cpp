@@ -6,8 +6,9 @@
 #include <util/string/split.h>
 
 #include "kqp_opt_make_join_hypergraph.h"
-#include "kqp_opt_join_condition_completion.h"
+#include "kqp_opt_join_cut.h"
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_tree_builder.h"
 
 #include <memory>
 #include <map>
@@ -42,8 +43,8 @@ struct TTestContext : public TBaseProviderContext {
     bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& ,
         const std::shared_ptr<IBaseOptimizerNode>& ,
-        const TVector<TJoinColumn>& ,
-        const TVector<TJoinColumn>& ,
+        const TJoinKeyList& ,
+        const TJoinKeyList& ,
         EJoinAlgoType ,
         EJoinKind
     ) override {
@@ -52,7 +53,7 @@ struct TTestContext : public TBaseProviderContext {
 };
 
 template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
+std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = true) {
     auto ctx = TProviderContext();
     NYql::TExprContext dummyCtx;
 
@@ -115,6 +116,23 @@ bool HasAllConditions(const std::shared_ptr<IBaseOptimizerNode>& actual, const s
     return std::includes(actualConditions.begin(), actualConditions.end(), expectedConditions.begin(), expectedConditions.end());
 }
 
+// Two inner join trees can enforce the same equalities using different
+// spanning trees. Compare the smallest member of each column's class.
+std::map<TJoinColumn, TJoinColumn> InnerEqualityClasses(const TJoinPlan& node) {
+    std::map<TJoinColumn, TJoinColumn> classes;
+    for (const auto& [left, right, nullSafe] : CollectConditions(node)) {
+        UNIT_ASSERT(!nullSafe);
+        const auto a = classes.try_emplace(left, left).first->second;
+        const auto b = classes.try_emplace(right, right).first->second;
+        for (auto& [column, representative] : classes) {
+            if (representative == std::max(a, b)) {
+                representative = std::min(a, b);
+            }
+        }
+    }
+    return classes;
+}
+
 // Small bag-semantics interpreter for checking predicate placement independently
 // of the enumerator. Absent columns denote null-extended values.
 using TTestRow = std::map<TString, std::optional<int>>;
@@ -166,6 +184,21 @@ TTestBag EvaluateJoin(const std::shared_ptr<IBaseOptimizerNode>& node, const TTe
 Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     using TNodeSet64 = std::bitset<64>;
     using TNodeSet128 = std::bitset<256>;
+
+    // Keep the candidate's order and operators. Reconstruct the conditions
+    // from the graph just as we do for the winner of the search.
+    std::shared_ptr<TJoinOptimizerNode> MaterializeOrder(const TJoinHypergraph<TNodeSet64>& graph, const TJoinPlan& root) {
+        auto order = [&](auto& self, const TJoinPlan& node) -> TJoinPlan {
+            if (node->Kind == RelNodeType) {
+                return node;
+            }
+            const auto& join = static_cast<const TJoinOptimizerNode&>(*node);
+            return std::make_shared<TJoinOptimizerNodeInternal>(TOptimizerStatistics{},
+                self(self, join.LeftArg), self(self, join.RightArg), join.JoinType,
+                join.JoinAlgo, join.LeftAny, join.RightAny);
+        };
+        return MaterializeJoinTree(graph, std::static_pointer_cast<TJoinOptimizerNodeInternal>(order(order, root)));
+    }
 
     void CheckClique(const TJoinHypergraph<TNodeSet64>& graph) {
         size_t nodeCount = graph.GetNodes().size();
@@ -544,7 +577,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     Y_UNIT_TEST(PostJoinFilterCanBeDelayedAcrossInnerJoins) {
         auto original = Join(Join(LeftJoin("A", "B", "A.id=B.a"), "C", "A.c=C.a,B.x=C.x"),
             "D", "A.d=D.a");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         UNIT_ASSERT_VALUES_EQUAL(std::static_pointer_cast<TJoinOptimizerNode>(optimized)->PostJoinConditions.size(), 1);
@@ -555,7 +588,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         auto source = std::static_pointer_cast<TJoinOptimizerNode>(abc);
         source->LeftJoinKeys.back().EqualNulls = source->RightJoinKeys.back().EqualNulls = true;
         auto original = LeftJoin(abc, "D", "A.d=D.a");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         auto root = std::static_pointer_cast<TJoinOptimizerNode>(optimized);
@@ -577,7 +610,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         auto source = std::static_pointer_cast<TJoinOptimizerNode>(abc);
         source->LeftJoinKeys.front().EqualNulls = source->RightJoinKeys.front().EqualNulls = true;
         auto original = Join(abc, "D", "A.d=D.a,C.d=D.c");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A D) C) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A D) C) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         auto root = std::static_pointer_cast<TJoinOptimizerNode>(optimized);
@@ -648,9 +681,9 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
             join->RightAny = any;
             join->IsReorderable = any;
             auto graph = MakeJoinHypergraph<TNodeSet64>(original);
-            auto candidate = LeftJoin(Join("A", "C", "A.c=C.a"), "B", "A.id=B.a");
-            UNIT_ASSERT_EXCEPTION_CONTAINS(AddMissingConditions(graph, candidate), yexception, "Cannot place");
-            UNIT_ASSERT(std::static_pointer_cast<TJoinOptimizerNode>(candidate)->PostJoinConditions.empty());
+            const TJoinCut cut(graph, graph.GetNodesByRelNames({"A", "C"}), graph.GetNodesByRelNames({"B"}));
+            UNIT_ASSERT(!cut.IsValid());
+            UNIT_ASSERT_EXCEPTION_CONTAINS(cut.AsGiven(), yexception, "Cannot place");
         }
     }
 
@@ -678,29 +711,55 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     Y_UNIT_TEST(ConditionCompletionDoesNotDeduplicateDifferentRightKeys) {
         auto original = LeftJoin("A", "B", "A.k=B.x,A.k=B.y");
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
-        auto candidate = LeftJoin("A", "B", "A.k=B.x");
-        AddMissingConditions(graph, candidate);
-
-        auto join = std::static_pointer_cast<TJoinOptimizerNode>(candidate);
+        auto join = MaterializeOrder(graph, LeftJoin("A", "B", "A.k=B.x"));
         UNIT_ASSERT_VALUES_EQUAL(join->LeftJoinKeys.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(join->RightJoinKeys.size(), 2);
-        UNIT_ASSERT(HasAllConditions(candidate, original));
+        UNIT_ASSERT(HasAllConditions(join, original));
         UNIT_ASSERT(join->PostJoinConditions.empty());
     }
 
-    Y_UNIT_TEST(ConditionCompletionPreservesTransitiveReordering) {
-        for (bool shuffleElimination : {false, true}) {
-            auto join = Join(Join("A", "B", "A.k=B.k"), "C", "B.k=C.k");
+    Y_UNIT_TEST(TransitiveReorderingNeedsOnlyOneKeyPerJoin) {
+        const TTestTables tables{
+            {"A", {{{"A.k", 1}}, {{"A.k", 1}}, {{"A.k", 2}}, {{"A.k", std::nullopt}}}},
+            {"B", {{{"B.k", 1}}, {{"B.k", 3}}, {{"B.k", std::nullopt}}}},
+            {"C", {{{"C.k", 1}}, {{"C.k", 2}}, {{"C.k", std::nullopt}}}}
+        };
+        for (bool shuffle : {false, true}) {
+            auto original = Join(Join("A", "B", "A.k=B.k"), "C", "B.k=C.k");
+            const auto expected = EvaluateJoin(original, tables);
+            UNIT_ASSERT_VALUES_EQUAL(expected.size(), 2);
 
-            // A-C is inferred. Completion keeps the reordered tree and
-            // explicitly restores both original equalities.
-            auto optimized = Enumerate(join,
-                TOptimizerHints::Parse("JoinOrder((A C) B)"), shuffleElimination);
-            UNIT_ASSERT(optimized != join);
-            UNIT_ASSERT(HasAllConditions(optimized, join));
-            auto root = std::static_pointer_cast<TJoinOptimizerNode>(optimized);
-            UNIT_ASSERT_VALUES_EQUAL(root->LeftArg->Labels().size(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(root->RightArg->Labels().front(), "B");
+            // A-C is inferred. Once it is enforced, either original comparison
+            // with B suffices, in either orientation of the root.
+            for (const auto* hint : {"JoinOrder((A C) B)", "JoinOrder(B (A C))"}) {
+                auto optimized = Enumerate(original, TOptimizerHints::Parse(hint), shuffle);
+                UNIT_ASSERT(optimized != original);
+                const auto& root = static_cast<const TJoinOptimizerNode&>(*optimized);
+                const bool flipped = root.LeftArg->Kind == RelNodeType;
+                const auto& ac = flipped ? root.RightArg : root.LeftArg;
+                UNIT_ASSERT_VALUES_EQUAL((flipped ? root.LeftArg : root.RightArg)->Labels().front(), "B");
+                UNIT_ASSERT_VALUES_EQUAL(ac->Labels().size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(root.LeftJoinKeys.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(CollectConditions(optimized).size(), 2);
+                UNIT_ASSERT(EvaluateJoin(optimized, tables) == expected);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(OnlyChildEqualitiesCanCollapseCompositeKeys) {
+        // A.x and A.y are distinct until A meets B or C. If BC is built
+        // first we must test both columns at the root. With AB first we
+        // need only one comparison with C.
+        auto original = Join(Join("A", "B", "A.x=B.id,A.y=B.id"), "C", "A.x=C.id,A.y=C.id");
+        for (bool shuffle : {false, true}) {
+            for (const auto& [order, count] : {std::pair{"JoinOrder((B C) A)", 2}, {"JoinOrder((A B) C)", 1}}) {
+                auto tree = Enumerate(original, TOptimizerHints::Parse(order), shuffle);
+                UNIT_ASSERT(tree != original);
+                const auto& root = static_cast<const TJoinOptimizerNode&>(*tree);
+                UNIT_ASSERT_VALUES_EQUAL(root.LeftJoinKeys.size(), count);
+                UNIT_ASSERT_VALUES_EQUAL(CollectConditions(tree).size(), 3);
+                UNIT_ASSERT(InnerEqualityClasses(tree) == InnerEqualityClasses(original));
+            }
         }
     }
 
@@ -727,14 +786,13 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         }
     }
 
-    Y_UNIT_TEST(ConditionCompletionIncludesInferredEqualities) {
+    Y_UNIT_TEST(InferredEdgeRemainsAvailableWithoutAnExtraComparison) {
         auto original = Join(Join("A", "B", "A.x=B.x"), "C", "B.x=C.x");
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
         UNIT_ASSERT(graph.FindEdgeBetween(graph.GetNodesByRelNames({"A"}), graph.GetNodesByRelNames({"C"})));
 
-        // Completion also restores the inferred A.x=C.x from the live graph.
-        AddMissingConditions(graph, original);
-        UNIT_ASSERT_VALUES_EQUAL(CollectConditions(original).size(), 3);
+        // At AB | C, the direct B.x=C.x already implies A.x=C.x.
+        UNIT_ASSERT(CollectConditions(MaterializeOrder(graph, original)) == CollectConditions(original));
     }
 
     Y_UNIT_TEST(ConditionCompletionRestoresMissingColumnPair) {
@@ -744,8 +802,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
 
         // Every column occurs, but B.x=C.y is absent.
         UNIT_ASSERT(!HasAllConditions(incomplete, original));
-        AddMissingConditions(graph, incomplete);
-        UNIT_ASSERT(HasAllConditions(incomplete, original));
+        UNIT_ASSERT(HasAllConditions(MaterializeOrder(graph, incomplete), original));
     }
 
     Y_UNIT_TEST(ConditionCompletionDistinguishesNullSafeEquality) {
@@ -754,15 +811,14 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         source->LeftJoinKeys.back().EqualNulls = source->RightJoinKeys.back().EqualNulls = true;
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
         auto candidate = Join("A", "B", "A.x=B.x");
-        AddMissingConditions(graph, candidate);
-        UNIT_ASSERT(HasAllConditions(candidate, original));
+        UNIT_ASSERT(HasAllConditions(MaterializeOrder(graph, candidate), original));
     }
 
     Y_UNIT_TEST(ConditionCompletionRejectsMissingOuterJoin) {
         auto original = LeftJoin("A", "B", "A.x=B.x");
         auto graph = MakeJoinHypergraph<TNodeSet64>(original);
         auto candidate = Join("A", "B", "A.x=B.x");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(AddMissingConditions(graph, candidate), yexception, "Cannot place");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(MaterializeOrder(graph, candidate), yexception, "Cannot place");
     }
 
     Y_UNIT_TEST(ConditionCompletionRestoresNullSafePredicatesSharingAColumn) {
@@ -947,7 +1003,8 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         UNIT_ASSERT(graph.FindEdgeBetween(A, C));
 
         auto optimizedJoin = Enumerate(join);
-        UNIT_ASSERT(HasAllConditions(optimizedJoin, join));
+        UNIT_ASSERT(InnerEqualityClasses(optimizedJoin) == InnerEqualityClasses(join));
+        UNIT_ASSERT_VALUES_EQUAL(CollectConditions(optimizedJoin).size(), 4);
     }
 
     Y_UNIT_TEST(CondsThatMayCauseATransitiveClosureButTheyMustNot) {
@@ -973,13 +1030,18 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         auto C = graph.GetNodesByRelNames({"C"});
         UNIT_ASSERT(graph.FindEdgeBetween(B, C));
 
-        {
-            auto optimizedJoin = Enumerate(join, TOptimizerHints::Parse("Rows(B C # 0)"));
-            UNIT_ASSERT(HasAllConditions(optimizedJoin, join));
-        }
-        {
-            auto optimizedJoin = Enumerate(join, TOptimizerHints::Parse("JoinOrder((A B) C)"));
-            UNIT_ASSERT(HasAllConditions(optimizedJoin, join));
+        const auto& original = static_cast<const TJoinOptimizerNode&>(*join);
+        for (const auto* hint : {"Rows(B C # 0)", "JoinOrder((A B) C)"}) {
+            auto optimized = Enumerate(join, TOptimizerHints::Parse(hint));
+            const auto& root = static_cast<const TJoinOptimizerNode&>(*optimized);
+            UNIT_ASSERT_VALUES_EQUAL(root.JoinType, EJoinKind::OuterJoin);
+            const bool flipped = root.LeftArg->Kind == RelNodeType;
+            const auto& inner = flipped ? root.RightArg : root.LeftArg;
+            UNIT_ASSERT(InnerEqualityClasses(inner) == InnerEqualityClasses(original.LeftArg));
+            UNIT_ASSERT_VALUES_EQUAL(CollectConditions(inner).size(), 4);
+            UNIT_ASSERT_VALUES_EQUAL(root.LeftJoinKeys.size(), 1);
+            UNIT_ASSERT(root.LeftJoinKeys.front() == TJoinColumn(flipped ? "D" : "A", "ID"));
+            UNIT_ASSERT(root.RightJoinKeys.front() == TJoinColumn(flipped ? "A" : "D", "ID"));
         }
     }
 
@@ -995,7 +1057,8 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
 
         {
             auto optimizedJoin = Enumerate(join, TOptimizerHints::Parse("Rows(B C # 0)"));
-            UNIT_ASSERT(HasAllConditions(optimizedJoin, join));
+            UNIT_ASSERT(InnerEqualityClasses(optimizedJoin) == InnerEqualityClasses(join));
+            UNIT_ASSERT_VALUES_EQUAL(CollectConditions(optimizedJoin).size(), 4);
         }
     }
 

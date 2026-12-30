@@ -1310,12 +1310,15 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         if (!tablet->CanParticipateInReassign()
                 && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
         {
-            Send(ev->Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
+            Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvRestartCancelled>(tablet->GetFullTabletId()));
             return;
         }
         const auto& record(ev->Get()->Record);
-        if (record.ForcedGroupIDsSize() && RequiresForcedReassignValidation(*tablet)) {
-            return StartForcedReassign(*tablet, ev);
+        if (record.ForcedGroupIDsSize()) {
+            if (RequiresForcedReassignValidation(*tablet)) {
+                return StartForcedReassign(*tablet, ev);
+            }
+            return Execute(CreateUpdateTabletGroups(tablet->Id, ev));
         }
         tablet->ChannelProfileReassignReason = ev->Get()->Record.GetReassignReason();
         std::bitset<MAX_TABLET_CHANNELS> channelProfileNewGroup;
@@ -1326,31 +1329,7 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
             }
             channelProfileNewGroup.set(channel);
         }
-        auto forcedGroupsSize = record.ForcedGroupIDsSize();
-        if (forcedGroupsSize > 0) {
-            TVector<NKikimrBlobStorage::TGroupMetrics::TGroupParameters> groups;
-            tablet->ChannelProfileNewGroup = channelProfileNewGroup;
-            groups.resize(forcedGroupsSize);
-            for (ui32 i = 0; i < forcedGroupsSize; ++i) {
-                ui32 channel = record.GetChannels(i);
-                Y_ABORT_UNLESS(channel < channels);
-                auto parameters = BuildGroupParametersForChannel(*tablet, channel);
-                const auto& groupParameters = parameters->GroupParameters;
-                if (groupParameters.HasStoragePoolSpecifier()) {
-                    groups[i].SetStoragePoolName(groupParameters.GetStoragePoolSpecifier().GetName());
-                }
-                if (groupParameters.HasErasureSpecies()) {
-                    groups[i].SetErasureSpecies(groupParameters.GetErasureSpecies());
-                }
-                groups[i].SetGroupID(record.GetForcedGroupIDs(i));
-            }
-            if (!std::exchange(tablet->IsMarkedForReassign, true)) {
-                UpdateCounterTabletsReassigning(+1);
-            }
-            Execute(CreateUpdateTabletGroups(tablet->Id, std::move(groups)));
-        } else {
-            Execute(CreateReassignGroups(tablet->Id, ev.Get()->Sender, channelProfileNewGroup, ev->Get()->Record.GetAsync()));
-        }
+        Execute(CreateReassignGroups(tablet->Id, ev->Sender, channelProfileNewGroup, record.GetAsync()));
     }
 }
 
@@ -4370,7 +4349,7 @@ void THive::Handle(TEvPrivate::TEvProcessIncomingEvent::TPtr&) {
 
 void THive::EnqueueForcedReassign(TForcedReassign reassign) {
     // Apply earlier pool replies before submitting the checked transaction.
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
+    TAutoPtr<IEventHandle> ev = IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
     EnqueueIncomingEvent(ev);
 }
 

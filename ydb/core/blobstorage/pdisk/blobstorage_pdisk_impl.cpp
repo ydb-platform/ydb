@@ -854,7 +854,7 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                                 << " Send CutLog to# " << data.CutLogId.ToString().data()
                                 << " ownerId#" << ui32(chunkOwner)
                                 << " cutLog# " << cutLog->ToString());
-                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
+                        PCtx->ActorSystem->Send(IEventHandle::New(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
                                     IEventHandle::FlagTrackDelivery, 0));
                         data.AskedFreeUpToLsn = lsn;
                         data.AskedToCutLogAt = now;
@@ -913,7 +913,7 @@ ui32 TPDisk::AskVDisksToCutLogs(TOwner ownerFilter, bool doForce) {
                                 << " cutLog# " << cutLog->ToString()
                                 << " LogChunks# " << str.Str());
                     }
-                    PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
+                    PCtx->ActorSystem->Send(IEventHandle::New(data.CutLogId, PCtx->PDiskActor, cutLog.release(),
                                 IEventHandle::FlagTrackDelivery, 0));
                     data.AskedFreeUpToLsn = lsn;
                     data.AskedToCutLogAt = now;
@@ -1979,6 +1979,13 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
             vdiskMetrics->MutableVDiskId()->ClearGroupGeneration();
             vdiskMetrics->SetAvailableSize(ownerFree);
             vdiskMetrics->SetAllocatedSize(ownerAllocated);
+            const ui32 lightYellowChunks = Keeper.ColorFlagLimit(owner, NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW);
+            // ColorFlagLimit returns an unsigned difference. A tiny quota can be smaller than the reserve.
+            if (lightYellowChunks <= Keeper.GetOwnerHardLimit(owner)) {
+                vdiskMetrics->SetLightYellowLimitBytes(static_cast<ui64>(lightYellowChunks) * Format.ChunkSize);
+            } else {
+                vdiskMetrics->SetLightYellowLimitBytes(0);
+            }
             double occupancy;
             NPDisk::TStatusFlags statusFlags = Keeper.GetSpaceStatusFlags(owner, &occupancy);
             NKikimrBlobStorage::TPDiskSpaceColor::E spaceColor = StatusFlagToSpaceColor(statusFlags);
@@ -2161,7 +2168,7 @@ void TPDisk::SendCompactionArbiterOutbox(TCompactionArbiter::TOutbox& out) {
             {"marker", "BPD100"},
             {"recipient", msg.Recipient},
             {"event", msg.Event->ToString()});
-        PCtx->ActorSystem->Send(IEventHandle::Create(msg.Recipient, PCtx->PDiskActor, msg.Event.release(),
+        PCtx->ActorSystem->Send(IEventHandle::New(msg.Recipient, PCtx->PDiskActor, msg.Event.release(),
             IEventHandle::FlagTrackDelivery, 0));
     }
     out.clear();
@@ -2871,7 +2878,7 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
 
     if (ContinueShredsInFlight == 0) {
         ContinueShredsInFlight++;
-        PCtx->ActorSystem->Send(IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
+        PCtx->ActorSystem->Send(IEventHandle::New(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
     }
 }
 
@@ -5396,7 +5403,7 @@ void TPDisk::ProgressShredState() {
                             {"toVDisk", data.VDiskId},
                             {"ownerId", ownerId},
                             {"request", compactRequest->ToString()});
-                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, compactRequest.release()));
+                        PCtx->ActorSystem->Send(IEventHandle::New(data.CutLogId, PCtx->PDiskActor, compactRequest.release()));
                         data.LastShredGeneration = ShredGeneration;
                         data.ShredState = TOwnerData::VDISK_SHRED_STATE_COMPACT_REQUESTED;
                     }
@@ -5523,7 +5530,7 @@ void TPDisk::ProgressShredState() {
                                 {"toVDisk", data.VDiskId},
                                 {"ownerId", ownerId},
                                 {"request", shredRequest->ToString()});
-                        PCtx->ActorSystem->Send(IEventHandle::Create(data.CutLogId, PCtx->PDiskActor, shredRequest.release()));
+                        PCtx->ActorSystem->Send(IEventHandle::New(data.CutLogId, PCtx->PDiskActor, shredRequest.release()));
                         data.ShredState = TOwnerData::VDISK_SHRED_STATE_SHRED_REQUESTED;
                         data.LastShredGeneration = ShredGeneration;
                     } else {
@@ -5602,7 +5609,7 @@ void TPDisk::ProgressShredState() {
                     // No unused chunks released, try to continue
                     if (ContinueShredsInFlight == 0) {
                         ContinueShredsInFlight++;
-                        PCtx->ActorSystem->Send(IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
+                        PCtx->ActorSystem->Send(IEventHandle::New(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
                     }
                 }
                 return;
@@ -5641,7 +5648,7 @@ void TPDisk::ProgressShredState() {
                         {"shredGeneration", ShredGeneration});
                     ContinueShredsInFlight++;
                     PCtx->ActorSystem->Schedule(TDuration::MilliSeconds(50),
-                            IEventHandle::Create(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
+                            IEventHandle::New(PCtx->PDiskActor, PCtx->PDiskActor, NActors::NewEvent<TEvContinueShred>(), 0, 0));
                     return;
                 }
             }
@@ -5659,7 +5666,7 @@ void TPDisk::ProgressShredState() {
             {"atPDisk", PCtx->PDiskId},
             {"shredGeneration", ShredGeneration});
         for (auto& [requester, cookie] : ShredRequesters) {
-            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+            PCtx->ActorSystem->Send(IEventHandle::New(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::OK, ShredGeneration, ""), 0, cookie));
         }
         ShredRequesters.clear();
@@ -5685,7 +5692,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     TGuard<TMutex> guard(StateMutex);
     if (request.ShredGeneration < ShredGeneration) {
         guard.Release();
-        PCtx->ActorSystem->Send(IEventHandle::Create(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+        PCtx->ActorSystem->Send(IEventHandle::New(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
             NKikimrProto::RACE, request.ShredGeneration, "A shred request with a higher generation is already in progress"),
             0, request.Cookie));
         return;
@@ -5693,7 +5700,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     if (request.ShredGeneration == ShredGeneration) {
         if (ShredState != EShredStateFailed) {
             if (ShredState == EShredStateFinished) {
-                PCtx->ActorSystem->Send(IEventHandle::Create(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+                PCtx->ActorSystem->Send(IEventHandle::New(request.Sender, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                     NKikimrProto::OK, request.ShredGeneration, "A shred request with this generation is already complete"), 0,
                     request.Cookie));
             }
@@ -5714,7 +5721,7 @@ void TPDisk::ProcessShredPDisk(TShredPDisk& request) {
     // ShredGeneration > request.ShredGeneration
     if (ShredRequesters.size() > 0) {
         for (auto& [requester, cookie] : ShredRequesters) {
-            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+            PCtx->ActorSystem->Send(IEventHandle::New(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::RACE, request.ShredGeneration, "A shred request with a higher generation is received"), 0,
                 cookie));
         }
@@ -5779,7 +5786,7 @@ void TPDisk::ProcessPreShredCompactVDiskResult(TPreShredCompactVDiskResult& requ
                 << " replied with PreShredCompactVDiskResult status# " << request.Status
                 << " and ErrorReason# " << request.ErrorReason;
             YDB_LOG_ERROR_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, str.Str());
-            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+            PCtx->ActorSystem->Send(IEventHandle::New(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::ERROR, request.ShredGeneration, str.Str()), 0, cookie));
         }
         ShredRequesters.clear();
@@ -5838,7 +5845,7 @@ void TPDisk::ProcessShredVDiskResult(TShredVDiskResult& request) {
                 << " replied with status# " << request.Status
                 << " and ErrorReason# " << request.ErrorReason;
             YDB_LOG_ERROR_CTX_COMP(*PCtx->ActorSystem, NKikimrServices::BS_PDISK_SHRED, str.Str());
-            PCtx->ActorSystem->Send(IEventHandle::Create(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
+            PCtx->ActorSystem->Send(IEventHandle::New(requester, PCtx->PDiskActor, NActors::NewEvent<TEvShredPDiskResult>(
                 NKikimrProto::ERROR, request.ShredGeneration, str.Str()), 0, cookie));
         }
         ShredRequesters.clear();

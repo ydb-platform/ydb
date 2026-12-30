@@ -30,6 +30,7 @@ namespace NKikimr {
 
         public:
             TIntrusivePtr<TBarriersEssence> CreateEssence(const THullCtxPtr &hullCtx) const;
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return MemViewSnap.GetGroupInfo(); }
             TMemViewSnap GetMemViewSnap() const { return MemViewSnap; }
 
         private:
@@ -66,6 +67,10 @@ namespace NKikimr {
             TBarriersDsSnapshot GetSnapshot(TActorSystem *as);
             TBarriersDsSnapshot GetIndexSnapshot();
             TMemViewSnap GetMemViewSnapshot();
+            const TBlobStorageGroupInfo& GetGroupInfo() const { return MemView->GetGroupInfo(); }
+            void UpdateGroupInfo(const TIntrusivePtr<TBlobStorageGroupInfo>& info, const TMemView::TOnAdvance& onAdvance) {
+                MemView->UpdateGroupInfo(info, onAdvance);
+            }
 
         private:
             TString VDiskLogPrefix;

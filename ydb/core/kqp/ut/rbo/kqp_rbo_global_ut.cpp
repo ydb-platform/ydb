@@ -106,6 +106,17 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
         UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == read->GetOutputIUs());
     }
 
+    Y_UNIT_TEST(EliminateLeftJoinMatchesOnlyLeftJoins) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TEliminateLeftJoinRule rule;
+        UNIT_ASSERT(!rule.QuickMatch(f.Read({a})));
+        for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {
+            auto join = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, kind, TJoinIUs{});
+            UNIT_ASSERT_VALUES_EQUAL_C(rule.QuickMatch(join), kind == "Left", kind);
+        }
+    }
+
     Y_UNIT_TEST(KeylessInnerJoinBecomesCrossOnce) {
         TIdTestContext f;
         f.Config->SetUseBlockHashJoin(true);

@@ -64,9 +64,13 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
         kikimr.CreateDatabase("physical", "hdd", {});
 
         const TString endpoint = kikimr.GetEndpoint();
-        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root/physical").SetAuthToken("root@builtin"));
+        // Async discovery lets session retries refresh an empty endpoint list while the new tenant starts.
+        NYdb::TDriver driver(NYdb::TDriverConfig()
+                                 .SetEndpoint(endpoint)
+                                 .SetDatabase("/Root/physical")
+                                 .SetAuthToken("root@builtin")
+                                 .SetDiscoveryMode(NYdb::EDiscoveryMode::Async));
         NYdb::NQuery::TQueryClient queryClient(driver);
-        // Tenant creation can finish before its endpoints are published by discovery.
         std::optional<NYdb::NQuery::TSession> session;
         const auto sessionStatus = queryClient.RetryQuerySync([&session](NYdb::NQuery::TSession readySession) {
             session.emplace(std::move(readySession));

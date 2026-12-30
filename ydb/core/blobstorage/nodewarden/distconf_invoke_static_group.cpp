@@ -389,7 +389,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::IssueVStatusQuery(TActorId actorId, TVDiskID vdiskId) {
         if (PendingVDiskIds.empty()) {
-            TActivationContext::Schedule(TDuration::Seconds(30), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
+            TActivationContext::Schedule(TDuration::Seconds(30), IEventHandle::New(TEvents::TSystem::Wakeup, 0,
                 SelfId(), {}, nullptr, VStatusTimeoutCookie));
         }
         ActorToVDisk.emplace(actorId, vdiskId);
@@ -419,7 +419,7 @@ namespace NKikimr::NStorage {
             {"VDiskId", vdiskId},
             {"actorId", actorId});
 
-        auto ev = IEventHandle::CreateUnique(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
+        auto ev = IEventHandle::MakeUnique(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
         if (sessionId) {
             ev->Rewrite(TEvInterconnect::EvForward, sessionId);
         }

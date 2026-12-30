@@ -102,11 +102,12 @@ class TBlobStorageController::TTxMigrate : public TTransactionBase<TBlobStorageC
                 auto componentId = NKikimrConfig::TCompatibilityRule::BlobStorageController;
                 bool success = CompatibilityInfo.MakeStored(componentId).SerializeToString(&currentCompatibilityInfo);
                 Y_ABORT_UNLESS(success);
-                // Enable database space hysteresis only for new clusters; existing ones keep GREEN defaults.
+                // Enable database space hysteresis and separate error reporting only for new clusters.
                 NIceDb::TNiceDb(txc.DB).Table<Schema::State>().Key(true).Update<Schema::State::CompatibilityInfo,
-                    Schema::State::DatabaseSpaceBlockColor, Schema::State::DatabaseSpaceUnblockColor>(
+                    Schema::State::DatabaseSpaceBlockColor, Schema::State::DatabaseSpaceUnblockColor,
+                    Schema::State::EnableSeparateDatabaseSpaceErrors>(
                         currentCompatibilityInfo, NKikimrBlobStorage::TPDiskSpaceColor::YELLOW,
-                        NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW);
+                        NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW, true);
             }
             NIceDb::TNiceDb(txc.DB).Table<Schema::State>().Key(true).Update<Schema::State::SchemaVersion>(Schema::CurrentSchemaVersion);
             return true;

@@ -8,8 +8,6 @@
 
 #include <yt/yt/core/logging/log.h>
 
-#include <yt/yt/core/crypto/crypto.h>
-
 #include <util/folder/path.h>
 
 #include <util/system/file_lock.h>
@@ -28,11 +26,6 @@ constexpr TStringBuf SharedFileName = "shared.v1";
 constexpr TStringBuf BucketsDirName = "buckets.v1";
 
 ////////////////////////////////////////////////////////////////////////////////
-
-std::string PathToShmPath(const std::string& path)
-{
-    return std::string("/dev/shm/") +  NCrypto::GetSha256HexDigestLowerCase(path);
-}
 
 std::unique_ptr<TFile> TryOpenFile(const std::string& path)
 {
@@ -56,37 +49,15 @@ template <class T>
 class TSharedMemoryRegion
 {
 public:
-    TSharedMemoryRegion(
-        std::string path,
-        bool useShmem)
+    explicit TSharedMemoryRegion(std::string path)
         : Path_(std::move(path))
     {
         // Just create but don't lock yet.
         // TODO(babenko): migrate to std::string
         TFile lockFile(TString(GetLockPath()), OpenAlways | RdWr);
 
-        if (useShmem) {
-            auto shmPath = PathToShmPath(Path_);
-            while (true) {
-                DataFile_ = TryOpenFile(Path_);
-                if (DataFile_) {
-                    break;
-                }
-                ShmDataFile_ = std::make_unique<TFile>(shmPath, OpenAlways | RdWr);
-                try {
-                    NFS::MakeSymbolicLink(shmPath, Path_);
-                } catch (...) {
-                    if (LastSystemError() != EEXIST) {
-                        throw;
-                    }
-                    // This could be a race; retry.
-                    ShmDataFile_.reset();
-                }
-            }
-        } else {
-            // TODO(babenko): migrate to std::string
-            DataFile_ = std::make_unique<TFile>(TString(Path_), OpenAlways | RdWr);
-        }
+        // TODO(babenko): migrate to std::string
+        DataFile_ = std::make_unique<TFile>(TString(Path_), OpenAlways | RdWr);
 
         DataFile_->Resize(sizeof(T));
         Map_ = std::make_unique<TFileMap>(*DataFile_, TMemoryMapCommon::oRdWr);
@@ -134,7 +105,6 @@ private:
     const std::string Path_;
 
     std::unique_ptr<TFile> DataFile_;
-    std::unique_ptr<TFile> ShmDataFile_;
     std::unique_ptr<TFileMap> Map_;
 
     std::unique_ptr<TFile> LockedDataFile_;
@@ -178,17 +148,6 @@ bool TryRemoveOrphanedMemoryRegion(const std::string& path)
 
     auto dataRemovalResult = tryLockAndRemove(path);
 
-#ifdef __linux__
-    if (lockRemovalResult == EResult::Removed) {
-        auto shmPath = PathToShmPath(path);
-        try {
-            NFS::Remove(shmPath);
-        } catch (...) {
-            // Ignore.
-        }
-    }
-#endif
-
     return
         lockRemovalResult == EResult::Removed ||
         dataRemovalResult == EResult::Removed;
@@ -202,9 +161,8 @@ class TFairThrottlerFileIpcBucket
 public:
     TFairThrottlerFileIpcBucket(
         const std::string& path,
-        bool create,
-        bool useShmem)
-        : Region_(path, useShmem)
+        bool create)
+        : Region_(path)
     {
         if (create) {
             Region_.Lock();
@@ -228,10 +186,8 @@ class TFairThrottlerFileIpc
 public:
     TFairThrottlerFileIpc(
         const std::string& rootPath,
-        bool useShmem,
         NLogging::TLogger logger)
         : RootPath_(rootPath)
-        , UseShmem_(useShmem)
         , Logger(std::move(logger))
     {
         NFS::MakeDirRecursive(RootPath_);
@@ -240,8 +196,7 @@ public:
         Lock_ = std::make_unique<TFileLock>(RootPath_ + "/" + LockFileName);
 
         Region_ = std::make_unique<TSharedMemoryRegion<TSharedState>>(
-            RootPath_ + "/" + SharedFileName,
-            UseShmem_);
+            RootPath_ + "/" + SharedFileName);
     }
 
     bool TryLock() override
@@ -283,14 +238,12 @@ public:
 
         return New<TFairThrottlerFileIpcBucket>(
             bucketPath,
-            /*create*/ true,
-            UseShmem_);
+            /*create*/ true);
     }
 
 private:
     // TODO(babenko): migrate to std::string
     const TString RootPath_;
-    const bool UseShmem_;
     const NLogging::TLogger Logger;
 
     std::unique_ptr<TFileLock> Lock_;
@@ -332,8 +285,7 @@ private:
 
                 auto bucket = New<TFairThrottlerFileIpcBucket>(
                     bucketPath,
-                    /*create*/ false,
-                    UseShmem_);
+                    /*create*/ false);
                 EmplaceOrCrash(OpenBuckets_, fileName, bucket);
             } catch (const std::exception& ex) {
                 YT_TLOG_DEBUG("Error reloading throttler IPC; ignored")
@@ -355,12 +307,10 @@ private:
 
 IFairThrottlerIpcPtr CreateFairThrottlerFileIpc(
     const std::string& rootPath,
-    bool useShmem,
     NLogging::TLogger logger)
 {
     return New<TFairThrottlerFileIpc>(
         rootPath,
-        useShmem,
         std::move(logger));
 }
 

@@ -736,12 +736,12 @@ bool TTxStoreTableStats::PersistSingleStats(const TPathId& pathId,
             }
             return true;
         }
-    } else if (table->GetPartitions().size() >= table->GetMaxPartitionsCount()) {
+    } else if (table->GetPartitions().size() >= table->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault)) {
         // We cannot split as there are max partitions already
         YDB_LOG_DEBUG_CTX(ctx, "Do not want to split tablet by load: table already has max partitions",
             {"datashard", datashardId},
             {"currentPartitions", table->GetPartitions().size()},
-            {"maxPartitions", table->GetMaxPartitionsCount()},
+            {"maxPartitions", table->GetMaxPartitionsCount(forceShardSplitSettings.MaxPartitionsCountDefault)},
         );
         return true;
     } else if (table->CheckSplitByLoad(Self->SplitSettings, shardIdx, newStats.GetSplitCpuUsage(), mainTableForIndex, splitReason)) {
@@ -933,7 +933,7 @@ public:
 private:
     void Handle(TEvDataShard::TEvPeriodicTableStats::TPtr& ev, const TActorContext& ctx) {
         ev->Get();
-        ctx.Send(SelfActorId, new TEvPrivate::TEvPeriodicTableStatsParsed(std::move(ev)));
+        ctx.Send(SelfActorId, NActors::NewEvent<TEvPrivate::TEvPeriodicTableStatsParsed>(std::move(ev)));
     }
 
     const TActorId SelfActorId;
@@ -1041,7 +1041,7 @@ void TSchemeShard::ScheduleTableStatsBatch(const TActorContext& ctx) {
             {"tableStatsQueueSize", TableStatsQueue.Size()},
         );
 
-        ctx.Schedule(delay, new TEvPrivate::TEvPersistTableStats());
+        ctx.Schedule(delay, NActors::NewEvent<TEvPrivate::TEvPersistTableStats>());
         TableStatsBatchScheduled = true;
     }
 }
@@ -1271,7 +1271,7 @@ void TSchemeShard::ScheduleSplitMergeRevisit(const TActorContext& ctx) {
         return;
     }
     SplitMergeRevisitScheduled = true;
-    ctx.Send(SelfId(), new TEvPrivate::TEvRevisitSplitMerge());
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRevisitSplitMerge>());
 }
 
 class TTxRevisitSplitMerge: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {

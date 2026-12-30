@@ -110,7 +110,7 @@ namespace NActors {
                 if (Y_LIKELY(!DestructorQueueSize ||
                         DestructorQueueSize->fetch_add(ev->Bytes, std::memory_order_relaxed) + ev->Bytes <=
                             MaxDestructorQueueSize)) {
-                    Send(IEventHandle::CreateUnique(
+                    Send(IEventHandle::MakeUnique(
                         DestructorActorId,
                         TActorId(),
                         ev.release()));

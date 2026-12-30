@@ -163,6 +163,50 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }
     }
 
+    // A VDisk that has lost its data adds the copy it may have forgotten until the known ones are enough for a confirmed blob.
+    Y_UNIT_TEST(OsirisRestoresForgottenCopies) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        const auto included = TDataCenterState::INCLUDED;
+        const auto excluded = TDataCenterState::EXCLUDED;
+        const TMirror3dcGroupState states[] = {
+            {TState::NORMAL, {included, included, included}},
+            {TState::DC_FAILURE, {included, included, TDataCenterState::LEAVING}},
+            {TState::DC_FAILURE_INV1, {included, included, excluded}},
+            {TState::DC_FAILURE_INV2, {included, included, excluded}},
+            {TState::DC_RECOVERY_INV1, {included, included, TDataCenterState::RECOVERING}},
+            {TState::DC_SOLO_INV2, {included, excluded, excluded}},
+        };
+        for (const TMirror3dcGroupState& state : states) {
+            const TBlobStorageGroupInfo info = MakeInfo(state);
+            const auto checker = TryCreateChecker(info, 0);
+            UNIT_ASSERT(checker);
+            TBlobStorageGroupInfo::TVDiskIds subgroup;
+            info.PickSubgroup(0, &subgroup, nullptr);
+            const TBlobStorageGroupInfo::TSubgroupVDisks none(&info.GetTopology());
+            for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+                TSubgroupPartLayout parts;
+                TCopies copies{};
+                bool readable = false;
+                for (ui32 disk = 0; disk < 9; ++disk) {
+                    if (mask & (1u << disk)) {
+                        parts.AddItem(disk, disk % 3, info.Type);
+                        ++copies[disk % 3];
+                        readable |= IsReadable(state.FailRealmStates[subgroup[disk].FailRealm]);
+                    }
+                }
+                for (ui32 disk = 0; disk < 9; ++disk) {
+                    const ui32 realm = disk % 3;
+                    const ui32 ordinary = info.GetPartsToResurrect(0, parts, disk);
+                    const bool forgotten = readable && !(mask & (1u << disk)) && copies[realm] < 2
+                        && IsReadable(state.FailRealmStates[subgroup[disk].FailRealm]) && !checker->CheckEnsuredLayout(parts, none);
+                    UNIT_ASSERT_VALUES_EQUAL_C(info.GetPartsToResurrect(0, parts, disk, false, true),
+                        forgotten ? 1u << realm : ordinary, "state# " << TState::EState_Name(state.State)
+                        << " mask# " << mask << " disk# " << disk);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(OsirisRestoresDurabilityInsteadOfWriteQuorum) {
 
         const TBlobStorageGroupType type(TBlobStorageGroupType::ErasureMirror3dc);

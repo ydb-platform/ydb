@@ -97,6 +97,7 @@ struct Schema: NIceDb::Schema {
         LastCommittedNoTxId = 27,
         LastInternalCommitStep = 28,
         LastInternalCommitTxId = 29,
+        SubDomainStorageSpaceExhausted = 31,
     };
 
     enum class EInsertTableIds: ui8 {

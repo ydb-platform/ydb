@@ -589,7 +589,7 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt);
         Counters.Interface.Write.Reply(ok, write.Selector.Size,
             HPMilliSecondsFloat(HPNow() - write.StartTs));
-        auto h = IEventHandle::CreateUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto h = IEventHandle::MakeUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);
@@ -977,7 +977,7 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt,
             ok ? std::move(data) : TRope{}, ok ? TConstArrayRef<ui64>(result.Checksums) : TConstArrayRef<ui64>{});
         Counters.Interface.Read.Reply(ok, result.TotalSize, HPMilliSecondsFloat(HPNow() - read.StartTs));
-        auto handle = IEventHandle::CreateUnique(read.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto handle = IEventHandle::MakeUnique(read.Reply.OriginalRequester, SelfId(), reply.release(),
             0, read.Reply.Cookie, nullptr, read.Span.GetTraceId());
         if (read.Reply.InterconnectSession) {
             handle->Rewrite(TEvInterconnect::EvForward, read.Reply.InterconnectSession);

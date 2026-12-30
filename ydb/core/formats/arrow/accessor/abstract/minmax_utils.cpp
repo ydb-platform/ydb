@@ -66,19 +66,15 @@ TMinMax TMinMax::Compute(std::shared_ptr<arrow::ChunkedArray> arr) {
 }
 
 using TSizeType = ui32;
-constexpr char NullTMinMaxFlag = '0';
-// Older binaries stored this single byte as the index payload when the indexed column was absent from the data
-// being indexed (TIndexByColumns::DoBuildIndexOptional). Such a column holds no values, i.e. the min/max is null.
-constexpr char LegacyAbsentColumnFlag = '\0';
 
 TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<arrow::DataType>& fieldType) {
     YDB_LOG_VERIFY_OR_THROW(!data.empty(),
         {"details", "empty binary minmax payload"});
-    if (data[0] == NullTMinMaxFlag) {
+    if (data[0] == static_cast<char>(ESerializationHeader::AllNulls)) {
         YDB_LOG_VERIFY_OR_THROW(data.size() == 1);
         return MakeNull(fieldType);
     }
-    if (data.size() == 1 && data[0] == LegacyAbsentColumnFlag) {
+    if (data.size() == 1 && data[0] == static_cast<char>(ESerializationHeader::LegacyAllNulls)) {
         return MakeNull(fieldType);
     }
     std::vector<std::shared_ptr<arrow::Scalar>> fields;
@@ -106,10 +102,10 @@ TMinMax TMinMax::FromBinaryString(std::string_view data, const std::shared_ptr<a
 
 TString TMinMax::ToBinaryString() const {
     if (IsNull()) {
-        return std::string{ NullTMinMaxFlag };
+        return std::string{ static_cast<char>(ESerializationHeader::AllNulls) };
     }
     TString res;
-    res.push_back(NullTMinMaxFlag + 1);
+    res.push_back(static_cast<char>(ESerializationHeader::MinMaxWithoutFlags));
     TString minSerialized = NArrow::NScalar::TSerializer::SerializePayloadToString(Min()).DetachResult();
     TString maxSerialized = NArrow::NScalar::TSerializer::SerializePayloadToString(Max()).DetachResult();
     auto writeNext = [&](TStringBuf data) {

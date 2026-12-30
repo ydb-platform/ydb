@@ -32,9 +32,6 @@ void TFairThrottlerConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("ipc_path", &TThis::IpcPath)
         .Default();
-
-    registrar.Parameter("use_shmem", &TThis::UseShmem)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -528,7 +525,7 @@ public:
         , UpdateInvoker_(std::move(updateInvoker))
         , Config_(std::move(config))
         , Ipc_(Config_->IpcPath
-            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Config_->UseShmem, Logger)
+            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Logger)
             : nullptr)
         , SharedBucket_(New<TSharedBucket>(
             Config_->GlobalAccumulationTicks,
@@ -561,12 +558,12 @@ public:
         const THashMap<std::string, TFairThrottlerBucketConfigPtr>& buckets) final
     {
         auto guard = Guard(Lock_);
-        bool ipcChanged = Config_->IpcPath != config->IpcPath || Config_->UseShmem != config->UseShmem;
+        bool ipcChanged = Config_->IpcPath != config->IpcPath;
         auto ipc = Ipc_;
         auto sharedBucket = SharedBucket_;
         if (ipcChanged) {
             ipc = config->IpcPath
-                ? CreateFairThrottlerFileIpc(*config->IpcPath, config->UseShmem, Logger)
+                ? CreateFairThrottlerFileIpc(*config->IpcPath, Logger)
                 : nullptr;
             sharedBucket = New<TSharedBucket>(
                 config->GlobalAccumulationTicks,
@@ -587,8 +584,7 @@ public:
         if (ipcChanged) {
             IsLeader_ = !Ipc_;
             YT_TLOG_INFO("Fair throttler IPC reconfigured")
-                .With("IpcPath", config->IpcPath)
-                .With("UseShmem", config->UseShmem);
+                .With("IpcPath", config->IpcPath);
         }
         Config_ = std::move(config);
     }

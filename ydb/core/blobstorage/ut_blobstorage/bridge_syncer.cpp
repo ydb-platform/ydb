@@ -165,9 +165,9 @@ void TestLateSyncerCompletion(ECompletionRace race) {
                 reconciler->SetReconcile(true);
             }
         }
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender, update.release()), 1);
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), sender, update.release()), 1);
         // A reply from this mailbox fences processing of the assignment above.
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), sender,
             new TEvNodeWardenQueryGroupInfo(groupId)), 1);
         UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(sender, false,
             runtime->GetClock() + TDuration::Seconds(5)));
@@ -212,7 +212,7 @@ void TestLateSyncerCompletion(ECompletionRace race) {
         // Ignore background registrations captured before the reconnect being tested.
         registrations.clear();
         // Reconnect before the new group configuration arrives. Registration includes syncer state.
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), sender,
             NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(env.TabletId, NActors::TActorId{}, NActors::TActorId{})), 1);
         const auto deadline = runtime->GetClock() + TDuration::Seconds(5);
         while (registrations.empty() && runtime->GetClock() < deadline) {
@@ -349,7 +349,7 @@ void TestSyncerQuotaDelay(EDelayedCopy outcome) {
     UNIT_ASSERT(!completion);
     UNIT_ASSERT_VALUES_EQUAL_C(sourceReads, 0, "the read must wait for its quota");
     if (outcome == EDelayedCopy::Stop) {
-        env.Runtime->Send(IEventHandle::Create(syncer, edge, new TEvents::TEvPoison), 1);
+        env.Runtime->Send(IEventHandle::New(syncer, edge, new TEvents::TEvPoison), 1);
         env.Sim(TDuration::Minutes(5));
         UNIT_ASSERT_VALUES_EQUAL_C(sourceReads, 0, "a stopped syncer must not dispatch its delayed request");
         UNIT_ASSERT(!completion);
@@ -374,13 +374,6 @@ void TestSyncerQuotaDelay(EDelayedCopy outcome) {
     UNIT_ASSERT_LT(ReadDataStageCounter(env, 1, "SyncScanMicrosec", "target"), scanDelay.MicroSeconds());
     UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanItems", "source"), 1);
     UNIT_ASSERT_VALUES_EQUAL(ReadDataStageCounter(env, 1, "SyncScanItems", "target"), 0);
-}
-
-void SetBridgeSyncTotalRate(TEnvironmentSetup& env, ui64 total) {
-    NKikimrBlobStorage::TConfigRequest request;
-    request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncTotalRateBytesPerSecond(total);
-    const auto response = env.Invoke(request);
-    UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
 }
 
 struct TSyncerRead {
@@ -504,8 +497,8 @@ void TestShareAfterRegistration(bool keepShare) {
     for (ui32 nodeId : nodes) {
         auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
         update->Record.SetBridgeSyncNodeRateBytesPerSecond(share);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender,
             NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(env.TabletId, NActors::TActorId{}, NActors::TActorId{})), nodeId);
     }
     WaitUntil(env, [&] { return registeredNodes.size() == nodes.size(); }, "registration of the nodes", TDuration::Seconds(1));
@@ -565,7 +558,7 @@ struct THeldSyncersEnv {
             }
             return true;
         };
-        SetBridgeSyncTotalRate(Env, TotalRate);
+        NBridgeTest::SetBridgeSyncTotalRate(Env, TotalRate);
         Env.Sim(TDuration::Seconds(5));
         NBridgeTest::SwitchBridgePileState(Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         NBridgeTest::WaitForPileState(Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
@@ -728,7 +721,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
             std::make_shared<NGroupSyncer::TSyncerDataStats>(), quoter), 1);
         WaitUntil(env, [&] { return numReads != 0; }, "first read", TDuration::Seconds(1), 60);
         const auto edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Runtime->Send(IEventHandle::Create(syncer, edge, new TEvents::TEvPoison), 1);
+        env.Runtime->Send(IEventHandle::New(syncer, edge, new TEvents::TEvPoison), 1);
         env.Sim(TDuration::Seconds(1));
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(numReads, 1);
@@ -773,29 +766,23 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
             }
         }
 
-        constexpr ui64 rate = 1000;
+        constexpr ui64 rate = 100;
         auto quoter = std::make_shared<TReplQuoter>(rate);
         const TActorId sourceProxy = MakeBlobStorageProxyID(source->GroupID.GetRawId());
         TActorId syncer;
-        std::vector<ui64> sourcePageBytes; // as VDisks have sent them, for each request to the source group
+        std::vector<ui64> sourcePageBytes; // as the node of the source pile has sent them, for each request to the group
         TInstant lastSourceRequest;
         std::multiset<ui64> resultBytes;
         ui32 sourceReads = 0;
         std::unique_ptr<IEventHandle> completion;
-        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             const ui32 type = ev->GetTypeRewrite();
             if (type == TEvBlobStorage::EvAssimilate && ev->Sender == syncer && ev->Recipient == sourceProxy) {
                 sourcePageBytes.push_back(0);
                 lastSourceRequest = env.Runtime->GetClock();
-            } else if (type == TEvBlobStorage::EvVAssimilateResult) {
-                // the reply gets here from the VDisk and from the queue, and only the latter goes to the request actor
-                const IActor *recipient = env.Runtime->GetActor(ev->GetRecipientRewrite());
-                const auto& record = ev->Get<TEvBlobStorage::TEvVAssimilateResult>()->Record;
-                if (recipient && TypeName(*recipient).Contains("AssimilateRequest") &&
-                        VDiskIDFromVDiskID(record.GetVDiskID()).GroupID == source->GroupID) {
-                    UNIT_ASSERT(!sourcePageBytes.empty());
-                    sourcePageBytes.back() += record.ByteSizeLong();
-                }
+            } else if (type == TEvBlobStorage::EvInterpileAssimilateResult && nodeId == 1) {
+                UNIT_ASSERT(!sourcePageBytes.empty());
+                sourcePageBytes.back() += ev->Get<TEvInterpileAssimilateResult>()->Record.ByteSizeLong();
             } else if (type == TEvBlobStorage::EvAssimilateResult && ev->Recipient == syncer) {
                 resultBytes.insert(ev->Get<TEvBlobStorage::TEvAssimilateResult>()->ReplyBytes);
             } else if (type == TEvBlobStorage::EvGet && ev->Sender == syncer && ev->Recipient == sourceProxy) {
@@ -1162,7 +1149,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
             return fixtureFilter(nodeId, ev);
         };
 
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(registering), sender,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(registering), sender,
             NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(env.TabletId, NActors::TActorId{}, NActors::TActorId{})), registering);
         NBridgeTest::WaitUntil(env, [&] { return !heldCommits.empty(); }, "commit of the registration", TDuration::MilliSeconds(100));
         env.Sim(TDuration::Seconds(1));
@@ -1218,7 +1205,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
                     auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
                     update->Record.SetControllerGeneration(generation - 1);
                     update->Record.SetBridgeSyncNodeRateBytesPerSecond(share);
-                    env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
+                    env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
                 }
             }
             return true;
@@ -1239,7 +1226,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerQuota) {
         THeldSyncersEnv test;
         auto& env = test.Env;
         test.DropRates = true;
-        SetBridgeSyncTotalRate(env, 0);
+        NBridgeTest::SetBridgeSyncTotalRate(env, 0);
         env.Sim(TDuration::Seconds(5));
         test.CheckRates(THeldSyncersEnv::TotalRate);
 
@@ -1515,7 +1502,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
                 }
             }
         };
-        SetBridgeSyncTotalRate(env, totalRate);
+        NBridgeTest::SetBridgeSyncTotalRate(env, totalRate);
         env.Sim(TDuration::Seconds(5));
         checkRates(2);
 
@@ -1600,7 +1587,6 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         request.AddCommand()->MutableDeleteSpecificGroups()->AddGroupIds(*it);
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
-        tracker.Release(env, vertical); // the node learns that the group is gone when it reports the syncer
         env.Sim(TDuration::Seconds(5));
 
         UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
@@ -1608,6 +1594,64 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         UNIT_ASSERT_VALUES_UNEQUAL(next, vertical);
         UNIT_ASSERT(test.Finish(next) == std::vector<ui32>{next});
         test.FinishSync(1);
+    }
+
+    // The syncer of the deleted group keeps its slot until BSC has committed the deletion and tells the node to stop it, even if
+    // it finishes in the meantime. The deleted groups waiting for slots don't get them.
+    Y_UNIT_TEST_TWIN(DeletedGroupKeepsSlotWhileCommitting, finishes) {
+        constexpr ui32 limit = 2;
+        TLimitedSyncersEnv test(limit);
+        auto& env = test.Env;
+        auto& tracker = test.Tracker;
+        const auto running = test.GetRunning();
+        const ui32 deleted = *running.begin();
+        const ui32 other = *running.rbegin();
+        NBridgeTest::WaitUntil(env, [&] { return tracker.FindHeld(deleted) && tracker.FindHeld(other); }, "syncers finished",
+            TDuration::Seconds(1));
+
+        // delete all the groups but the other running one and the last one in the queue, which is behind the deleted ones
+        std::map<ui32, ui32> targets; // target -> group
+        for (const ui32 groupId : env.GetGroups()) {
+            targets.emplace(NBridgeTest::GetGroupInfo(env, groupId).GetBridgeGroupState().GetPile(1).GetGroupId(), groupId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(targets.size(), test.NumGroups);
+        const ui32 last = targets.rbegin()->first;
+        UNIT_ASSERT(!running.contains(last));
+        NKikimrBlobStorage::TConfigRequest request;
+        auto *cmd = request.AddCommand()->MutableDeleteSpecificGroups();
+        for (const auto& [target, groupId] : targets) {
+            if (target != other && target != last) {
+                cmd->AddGroupIds(groupId);
+            }
+        }
+
+        NBridgeTest::TFilterChain chain(env);
+        chain.Add([&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return tracker.OnEvent(nodeId, ev); });
+        std::optional<NKikimrBlobStorage::TConfigResponse> response;
+        auto& commits = NBridgeTest::InvokeWithHeldCommit(env, chain, request, response);
+        env.Sim(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(commits.HasHeld());
+        const size_t numStarted = tracker.Started.size();
+        if (finishes) {
+            tracker.Release(env, deleted);
+            env.Sim(TDuration::MilliSeconds(100));
+            UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted);
+        }
+        tracker.Release(env, other);
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(!response);
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted + 1); // the slot of the other group is taken only
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, last);
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRunning().contains(deleted), !finishes);
+
+        commits.Release();
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_C(response->GetSuccess(), response->GetErrorDescription());
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.size(), numStarted + 2); // the slot of the deleted group is taken too
+        UNIT_ASSERT_VALUES_EQUAL(tracker.Started.back().second, other);
+        UNIT_ASSERT(test.GetRunning() == (std::set<ui32>{other, last}));
+        test.FinishSync(limit);
     }
 
     // The first group to finish a stage after the pile has got back anew is the vertical one, whatever it was before.
@@ -2241,6 +2285,504 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
     }
 }
 
+Y_UNIT_TEST_SUITE(BridgeSyncerDataCheck) {
+    // The scan of the target tells which blobs have all their parts there. Only the others are checked with index queries,
+    // and flags are synced for all of them.
+    void CheckOnlyIncompleteBlobsQueried(TBlobStorageGroupType::EErasureSpecies erasure, bool reconcile) {
+        using namespace NBridgeTest;
+        const bool mirror = erasure == TBlobStorageGroupType::ErasureMirror3dc;
+        const ui32 nodesPerPile = mirror ? 9 : 8;
+        TEnvironmentSetup env{{
+            .NodeCount = 2 * nodesPerPile,
+            .Erasure = erasure,
+            .LocationGenerator = [=](ui32 nodeId) {
+                if (!mirror) {
+                    return GetBridgedLocation(nodeId);
+                }
+                NActorsInterconnect::TNodeLocation location;
+                location.SetBridgePileName(TStringBuilder() << "pile_" << (nodeId - 1) / nodesPerPile + 1);
+                location.SetDataCenter(TStringBuilder() << "dc_" << (nodeId - 1) / 3 + 1);
+                location.SetRack(TStringBuilder() << "rack_" << nodeId);
+                location.SetUnit(TStringBuilder() << "unit_" << nodeId);
+                return TNodeLocation(location);
+            },
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        auto group = GetGroupInfo(env, CreatePoolAndGetGroup(env));
+        auto *state = group.MutableBridgeGroupState();
+        const ui32 sourceGroup = state->GetPile(0).GetGroupId();
+        const ui32 targetGroup = state->GetPile(1).GetGroupId();
+        const ui32 targetNode = nodesPerPile + 1;
+        if (!reconcile) {
+            state->MutablePile(1)->SetStage(NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA);
+        }
+        const auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+        UNIT_ASSERT(info);
+
+        constexpr ui64 tabletId = 100500;
+        const TString data(1000, 'x');
+        auto makeId = [&](ui32 step) { return TLogoBlobID(tabletId, 1, step, 0, data.size(), 0); };
+        const TLogoBlobID complete = makeId(1);
+        const TLogoBlobID kept = makeId(2); // only the source has the Keep flag
+        const TLogoBlobID released = makeId(3); // only the source has the DoNotKeep flag
+        const TLogoBlobID incomplete = makeId(4); // the target lacks some parts
+        const TLogoBlobID missing = makeId(5); // the source only has it
+        const std::set<TLogoBlobID> all{complete, kept, released, incomplete, missing};
+        for (const auto& id : all) {
+            PutToPileGroup(env, sourceGroup, 1, id, data);
+        }
+        for (const auto& id : {complete, kept, released}) {
+            PutToPileGroup(env, targetGroup, targetNode, id, data);
+        }
+        const auto target = env.GetGroupInfo(targetGroup);
+        TDataPartSet parts;
+        target->Type.SplitData(static_cast<TBlobStorageGroupType::ECrcMode>(incomplete.CrcMode()), data, parts);
+        for (ui32 part = 0; part < target->Type.MinimalRestorablePartCount(); ++part) {
+            env.PutBlob(target->GetVDiskInSubgroup(part, incomplete.Hash()), TLogoBlobID(incomplete, part + 1),
+                parts.Parts[part].OwnedString.ConvertToString());
+        }
+
+        auto collect = [&](ui32 groupId, ui32 nodeId, ui32 counter, std::vector<TLogoBlobID> keep,
+                std::vector<TLogoBlobID> doNotKeep) {
+            const auto res = QueryPileGroup<TEvBlobStorage::TEvCollectGarbageResult>(env, groupId, nodeId,
+                NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, 1, counter, 0, false, 0, 0,
+                    new TVector<TLogoBlobID>(keep.begin(), keep.end()),
+                    new TVector<TLogoBlobID>(doNotKeep.begin(), doNotKeep.end()), TInstant::Max(), false));
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+        };
+        collect(sourceGroup, 1, 1, {kept, released}, {});
+        collect(sourceGroup, 1, 2, {}, {released});
+        collect(targetGroup, targetNode, 1, {released}, {});
+
+        auto scanTarget = [&] {
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(ui64(0), std::make_tuple(ui64(0), ui8(0)),
+                std::nullopt, true, true);
+            request->IncludePartPlacement = true;
+            const auto res = QueryPileGroup<TEvBlobStorage::TEvAssimilateResult>(env, targetGroup, targetNode, request.release());
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+            std::map<TLogoBlobID, TEvBlobStorage::TEvAssimilateResult::TBlob> blobs;
+            for (const auto& blob : res->Blobs) {
+                blobs.emplace(blob.Id, blob);
+            }
+            return blobs;
+        };
+        const auto before = scanTarget();
+        UNIT_ASSERT_VALUES_EQUAL(before.size(), 4);
+        UNIT_ASSERT(before.at(incomplete).HasData);
+        for (const auto& [id, blob] : before) {
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Complete, id != incomplete, id);
+        }
+        UNIT_ASSERT(!before.at(kept).Keep);
+        UNIT_ASSERT(!before.at(released).DoNotKeep);
+
+        TActorId syncer;
+        std::set<TLogoBlobID> queried;
+        std::unique_ptr<IEventHandle> completion;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender == syncer && ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                const auto *msg = ev->Get<TEvBlobStorage::TEvGet>();
+                for (ui32 i = 0; msg->IsIndexOnly && i < msg->QuerySize; ++i) {
+                    queried.insert(msg->Queries[i].Id);
+                }
+            } else if (ev->Sender == syncer && ev->GetTypeRewrite() == NStorage::TEvNodeWardenNotifySyncerFinished::EventType) {
+                completion = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        const auto stats = std::make_shared<NGroupSyncer::TSyncerDataStats>();
+        syncer = env.Runtime->Register(NGroupSyncer::CreateSyncerActor(info, TGroupId::FromValue(sourceGroup),
+            TGroupId::FromValue(targetGroup), stats, nullptr, reconcile, /*thorough=*/ reconcile), targetNode);
+        WaitUntil(env, [&] { return bool(completion); }, "sync completion", TDuration::Seconds(1), 60);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(!completion->Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->ErrorReason);
+
+        UNIT_ASSERT_VALUES_EQUAL(queried.size(), 2);
+        UNIT_ASSERT(queried.contains(incomplete));
+        UNIT_ASSERT(queried.contains(missing));
+        UNIT_ASSERT_VALUES_EQUAL(stats->BlobsTotal.load(), all.size());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BlobsDone.load(), all.size());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesTotal.load(), stats->BytesDone.load());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesToCopy.load(), missing.BlobSize());
+        UNIT_ASSERT_VALUES_EQUAL(stats->BytesCopied.load(), missing.BlobSize());
+
+        const auto after = scanTarget();
+        UNIT_ASSERT_VALUES_EQUAL(after.size(), all.size());
+        for (const auto& [id, blob] : after) {
+            UNIT_ASSERT_C(blob.Complete, id);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.Keep, id == kept || id == released, id);
+            UNIT_ASSERT_VALUES_EQUAL_C(blob.DoNotKeep, id == released, id);
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, targetGroup, targetNode, id, data), NKikimrProto::OK);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(OnlyIncompleteBlobsQueried, mirror) {
+        CheckOnlyIncompleteBlobsQueried(mirror ? TBlobStorageGroupType::ErasureMirror3dc
+            : TBlobStorageGroupType::Erasure4Plus2Block, false);
+    }
+
+    Y_UNIT_TEST(OnlyIncompleteBlobsQueriedByThoroughReconciliation) {
+        CheckOnlyIncompleteBlobsQueried(TBlobStorageGroupType::Erasure4Plus2Block, true);
+    }
+}
+
+Y_UNIT_TEST_SUITE(BridgeSyncerReadAhead) {
+    // A syncer comparing blobs that exist only in the pages the test answers its scan requests with. The blob ids differ in
+    // steps only and go from the greatest one to 1, and the source has one blob more, which is the first of all.
+    struct TScanEnv {
+        static constexpr ui32 NumTargetBlobs = 30'000;
+        static constexpr ui32 NumBlobs[2] = {NumTargetBlobs + 1, NumTargetBlobs}; // indexed by toTargetGroup
+        static constexpr ui32 BlobSize = 100;
+
+        const ui32 PageSize;
+        TEnvironmentSetup Env{{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        std::shared_ptr<NGroupSyncer::TSyncerDataStats> Stats = std::make_shared<NGroupSyncer::TSyncerDataStats>();
+        TActorId Syncer;
+        std::unique_ptr<IEventHandle> Requests[2]; // the ones waiting for a page
+        std::unique_ptr<IEventHandle> Completion;
+
+        TScanEnv(ui32 pageSize)
+            : PageSize(pageSize)
+        {
+            using namespace NBridgeTest;
+            auto group = GetGroupInfo(Env, CreatePoolAndGetGroup(Env));
+            auto *state = group.MutableBridgeGroupState();
+            const TGroupId source = TGroupId::FromValue(state->GetPile(0).GetGroupId());
+            const TGroupId target = TGroupId::FromValue(state->GetPile(1).GetGroupId());
+            state->MutablePile(1)->SetStage(NKikimrBridge::TGroupState::WRITE_KEEP);
+            const auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
+            UNIT_ASSERT(info);
+            const TActorId sourceProxy = MakeBlobStorageProxyID(source);
+            const TActorId targetProxy = MakeBlobStorageProxyID(target);
+            Env.Runtime->FilterFunction = [this, sourceProxy, targetProxy](ui32, std::unique_ptr<IEventHandle>& ev) {
+                if (!Syncer || ev->Sender != Syncer) {
+                    return true;
+                }
+                // a request to a proxy that hasn't started on this node yet comes to NodeWarden first
+                if (ev->GetTypeRewrite() == TEvBlobStorage::EvAssimilate &&
+                        (ev->Recipient == sourceProxy || ev->Recipient == targetProxy)) {
+                    auto& request = Requests[ev->Recipient == targetProxy];
+                    UNIT_ASSERT(!request); // there is one request to a side at a time
+                    request = std::move(ev);
+                    return false;
+                } else if (ev->GetTypeRewrite() == NStorage::TEvNodeWardenNotifySyncerFinished::EventType) {
+                    Completion = std::move(ev);
+                    return false;
+                }
+                return true;
+            };
+            Syncer = Env.Runtime->Register(NGroupSyncer::CreateSyncerActor(info, source, target, Stats, nullptr), 1);
+            WaitUntil(Env, [&] { return Requests[0] && Requests[1]; }, "the first requests");
+        }
+
+        ~TScanEnv() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        void Wait() {
+            Env.Sim(TDuration::Seconds(1));
+        }
+
+        // returns false when this page is the last one of the side
+        bool Answer(bool toTargetGroup) {
+            const auto request = std::exchange(Requests[toTargetGroup], nullptr);
+            UNIT_ASSERT(request);
+            const auto& skipUpTo = request->Get<TEvBlobStorage::TEvAssimilate>()->SkipBlobsUpTo;
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::OK);
+            for (ui32 step = skipUpTo ? skipUpTo->Step() - 1 : NumBlobs[toTargetGroup];
+                    step && result->Blobs.size() < PageSize; --step) {
+                result->Blobs.push_back({.Id = TLogoBlobID(100500, 1, step, 0, BlobSize, 0)});
+            }
+            const bool more = !result->Blobs.empty();
+            Env.Runtime->Send(IEventHandle::New(request->Sender, request->Recipient, result.release(), 0, request->Cookie), 1);
+            return more;
+        }
+
+        void CheckCompletion() {
+            UNIT_ASSERT(!Requests[0] && !Requests[1]);
+            UNIT_ASSERT(Completion);
+            UNIT_ASSERT(!Completion->Get<NStorage::TEvNodeWardenNotifySyncerFinished>()->ErrorReason);
+            UNIT_ASSERT(Stats->ScanFinished.load());
+            UNIT_ASSERT_VALUES_EQUAL(Stats->ScannedItems.load(), NumBlobs[0]);
+            UNIT_ASSERT_VALUES_EQUAL(Stats->BytesToCopy.load(), BlobSize); // the only blob the target doesn't have
+        }
+    };
+
+    // A blob missing in the target shifts its pages against the ones of the source, but both sides go on loading pages at
+    // the same time.
+    Y_UNIT_TEST(DifferentSidesReadTogether) {
+        TScanEnv test(10'000);
+        bool more[2] = {true, true};
+        ui32 rounds = 0;
+        for (; more[0] || more[1]; ++rounds) {
+            for (const bool toTargetGroup : {false, true}) {
+                UNIT_ASSERT_VALUES_EQUAL_C(bool(test.Requests[toTargetGroup]), more[toTargetGroup],
+                    "round# " << rounds << " toTargetGroup# " << toTargetGroup);
+            }
+            for (const bool toTargetGroup : {false, true}) {
+                if (more[toTargetGroup]) {
+                    more[toTargetGroup] = test.Answer(toTargetGroup);
+                }
+            }
+            test.Wait();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rounds, 5); // four pages of the source and the empty one
+        test.CheckCompletion();
+    }
+
+    // The side that gets its pages faster waits for the other one having about two pages at most.
+    void CheckFastSideWaits(bool fast, ui32 pageSize, ui32 numPagesAhead) {
+        TScanEnv test(pageSize);
+        bool more = true;
+        auto answerFast = [&] {
+            ui32 numPages = 0;
+            for (; test.Requests[fast]; ++numPages) {
+                UNIT_ASSERT(more);
+                more = test.Answer(fast);
+                test.Wait();
+            }
+            return numPages;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(answerFast(), numPagesAhead);
+        while (test.Requests[!fast]) {
+            test.Answer(!fast);
+            test.Wait();
+            UNIT_ASSERT_LE(answerFast(), 2);
+        }
+        UNIT_ASSERT(!more);
+        test.CheckCompletion();
+    }
+
+    Y_UNIT_TEST_TWIN(FastSideWaitsWithFullPages, fastTarget) {
+        CheckFastSideWaits(fastTarget, 10'000, 1);
+    }
+
+    Y_UNIT_TEST_TWIN(FastSideWaitsWithSmallPages, fastTarget) {
+        CheckFastSideWaits(fastTarget, 6'000, 2);
+    }
+}
+
+Y_UNIT_TEST_SUITE(BridgeSyncerMergedScan) {
+    enum class EFailure {
+        None,
+        OldNode, // NodeWarden doesn't know the request
+        Disconnect, // the connection breaks before the page comes
+        OtherGeneration, // the node has another generation of the group
+    };
+
+    struct TMergedScanEnv {
+        static constexpr ui32 FirstTargetNode = 9;
+        static constexpr ui64 TabletId = 100500;
+
+        TEnvironmentSetup Env{{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        const ui32 GroupId = NBridgeTest::CreatePoolAndGetGroup(Env);
+        const NKikimrBridge::TGroupState State = NBridgeTest::GetGroupInfo(Env, GroupId).GetBridgeGroupState();
+        const ui32 SourceGroup = State.GetPile(0).GetGroupId();
+        const ui32 TargetGroup = State.GetPile(1).GetGroupId();
+        const TString Data = TString(100, 'x');
+
+        EFailure Failure = EFailure::None;
+        ui32 MergedPages = 0; // the ones that have come to the target pile
+        ui32 VDiskPages = 0; // the ones that have come to the target pile from VDisks of the source group
+        std::set<ui32> ScanningNodes; // the ones asked for merged pages
+
+        TMergedScanEnv() {
+            Env.Runtime->FilterFunction = [this](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                return Filter(nodeId, ev);
+            };
+        }
+
+        ~TMergedScanEnv() {
+            Env.Runtime->FilterFunction = {};
+        }
+
+        bool Filter(ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            const bool inTargetPile = nodeId >= FirstTargetNode;
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvInterpileAssimilate:
+                    if (!inTargetPile) {
+                        ScanningNodes.insert(nodeId);
+                        if (Failure == EFailure::OldNode) {
+                            ev->Rewrite(TEvBlobStorage::EvEnd, ev->GetRecipientRewrite());
+                        } else if (Failure == EFailure::OtherGeneration) {
+                            auto& record = ev->Get<TEvInterpileAssimilate>()->Record;
+                            record.SetGroupGeneration(record.GetGroupGeneration() + 1);
+                        }
+                    }
+                    break;
+
+                case TEvBlobStorage::EvInterpileAssimilateResult:
+                    if (inTargetPile && Failure == EFailure::Disconnect) {
+                        Env.Runtime->Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
+                            Env.Runtime->GetNode(nodeId)->ActorSystem->InterconnectProxy(ev->Sender.NodeId()), {}, nullptr, 0),
+                            nodeId);
+                        return false;
+                    }
+                    MergedPages += inTargetPile &&
+                        ev->Get<TEvInterpileAssimilateResult>()->Record.GetStatus() == NKikimrProto::OK;
+                    break;
+
+                case TEvBlobStorage::EvVAssimilateResult:
+                    VDiskPages += inTargetPile && ev->Get<TEvBlobStorage::TEvVAssimilateResult>()->Record.GetVDiskID()
+                        .GetGroupID() == SourceGroup;
+                    break;
+            }
+            return true;
+        }
+
+        TLogoBlobID MakeId(ui32 step) const {
+            return TLogoBlobID(TabletId, 1, step, 0, Data.size(), 0);
+        }
+
+        void Collect(ui32 counter, bool hard, ui32 collectStep, TVector<TLogoBlobID> keep, TVector<TLogoBlobID> doNotKeep) {
+            const auto res = NBridgeTest::QueryPileGroup<TEvBlobStorage::TEvCollectGarbageResult>(Env, SourceGroup, 1,
+                NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(TabletId, 1, counter, 0, bool(collectStep), bool(collectStep),
+                    collectStep, new TVector<TLogoBlobID>(std::move(keep)), new TVector<TLogoBlobID>(std::move(doNotKeep)),
+                    TInstant::Max(), false, hard));
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+        }
+
+        std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> Scan(bool merged, bool reverse,
+                std::optional<ui64> skipBlocksUpTo = {}, std::optional<std::tuple<ui64, ui8>> skipBarriersUpTo = {},
+                std::optional<TLogoBlobID> skipBlobsUpTo = {}) {
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(skipBlocksUpTo, skipBarriersUpTo,
+                skipBlobsUpTo, true, reverse);
+            request->ReduceInterpileTraffic = merged;
+            // the target pile has nothing of the source group, so its nodes don't know the generation in advance
+            request->ForceGroupGeneration = NBridgeTest::GetNodeGroupGeneration(Env, SourceGroup, 1);
+            const TActorId edge = Env.Runtime->AllocateEdgeActor(FirstTargetNode, __FILE__, __LINE__);
+            Env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, SourceGroup, request.release());
+            });
+            auto ev = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvAssimilateResult>(edge, true,
+                Env.Runtime->GetClock() + TDuration::Minutes(1));
+            UNIT_ASSERT(ev);
+            std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> res(ev->Release().Release());
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+            return res;
+        }
+    };
+
+    void CheckMergedPage(EFailure failure) {
+        using namespace NBridgeTest;
+        TMergedScanEnv test;
+        for (ui32 step = 11; step <= 20; ++step) {
+            PutToPileGroup(test.Env, test.SourceGroup, 1, test.MakeId(step), test.Data);
+        }
+        test.Collect(1, true, 5, {}, {});
+        test.Collect(2, false, 10, {test.MakeId(12), test.MakeId(13), test.MakeId(21)}, {}); // the last one has no data
+        test.Collect(3, false, 0, {}, {test.MakeId(13)});
+        for (const ui64 tabletId : {test.TabletId, test.TabletId + 1}) {
+            const auto res = QueryPileGroup<TEvBlobStorage::TEvBlockResult>(test.Env, test.SourceGroup, 1,
+                NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, 5, TInstant::Max()));
+            UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ErrorReason);
+        }
+        test.Env.Sim(TDuration::Seconds(10));
+
+        const auto direct = test.Scan(false, true);
+        UNIT_ASSERT_VALUES_EQUAL(direct->Blocks.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(direct->Barriers.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(direct->Blobs.size(), 11);
+        UNIT_ASSERT(!direct->Blobs.front().HasData);
+        UNIT_ASSERT_VALUES_EQUAL(test.MergedPages, 0);
+        UNIT_ASSERT(test.ScanningNodes.empty());
+        UNIT_ASSERT(test.VDiskPages);
+
+        test.VDiskPages = 0;
+        test.Failure = failure;
+        const auto merged = test.Scan(true, true);
+        UNIT_ASSERT_VALUES_EQUAL(merged->Print(true), direct->Print(true));
+        UNIT_ASSERT_VALUES_EQUAL(test.ScanningNodes.size(), 1);
+        if (failure != EFailure::None) {
+            UNIT_ASSERT_VALUES_EQUAL(test.MergedPages, 0);
+            UNIT_ASSERT(test.VDiskPages);
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(test.MergedPages, 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.VDiskPages, 0);
+        UNIT_ASSERT_LT(merged->ReplyBytes * 4, direct->ReplyBytes);
+
+        for (const bool reverse : {false, true}) {
+            UNIT_ASSERT_VALUES_EQUAL(test.Scan(true, reverse)->Print(true), test.Scan(false, reverse)->Print(true));
+
+            // continue from the middle of blocks
+            const ui64 block = reverse ? test.TabletId + 1 : test.TabletId;
+            const auto afterBlock = test.Scan(true, reverse, block);
+            UNIT_ASSERT_VALUES_EQUAL(afterBlock->Print(true), test.Scan(false, reverse, block)->Print(true));
+            UNIT_ASSERT_VALUES_EQUAL(afterBlock->Blocks.size(), 1);
+
+            // continue from the middle of blobs
+            const ui64 last = reverse ? 0 : Max<ui64>();
+            const auto barrier = std::make_tuple(last, ui8(0));
+            const auto afterBlob = test.Scan(true, reverse, last, barrier, test.MakeId(15));
+            UNIT_ASSERT_VALUES_EQUAL(afterBlob->Print(true),
+                test.Scan(false, reverse, last, barrier, test.MakeId(15))->Print(true));
+            UNIT_ASSERT_VALUES_EQUAL(afterBlob->Blocks.size() + afterBlob->Barriers.size(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(afterBlob->Blobs.size(), reverse ? 4 : 6);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(test.MergedPages, 7);
+        UNIT_ASSERT_VALUES_EQUAL(test.ScanningNodes.size(), 1); // every page has come through the same node
+    }
+
+    Y_UNIT_TEST(MergedPageIsTheSame) {
+        CheckMergedPage(EFailure::None);
+    }
+
+    Y_UNIT_TEST(OldNodeMakesProxyScanVDisks) {
+        CheckMergedPage(EFailure::OldNode);
+    }
+
+    Y_UNIT_TEST(DisconnectMakesProxyScanVDisks) {
+        CheckMergedPage(EFailure::Disconnect);
+    }
+
+    Y_UNIT_TEST(OtherGenerationMakesProxyScanVDisks) {
+        CheckMergedPage(EFailure::OtherGeneration);
+    }
+
+    // The returning pile gets merged pages of its source only, unless nodes of the source run the old version.
+    Y_UNIT_TEST_TWIN(ReturningPile, oldNodes) {
+        using namespace NBridgeTest;
+        TMergedScanEnv test;
+        SwitchBridgePileState(test.Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(test.Env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        for (ui32 step = 1; step <= 20; ++step) {
+            PutToPileGroup(test.Env, test.SourceGroup, 1, test.MakeId(step), test.Data);
+        }
+
+        test.VDiskPages = 0;
+        test.Failure = oldNodes ? EFailure::OldNode : EFailure::None;
+        SwitchBridgePileState(test.Env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitUntil(test.Env, [&] {
+            return GetPileState(test.Env, 1) == NKikimrBridge::TClusterState::SYNCHRONIZED;
+        }, "synchronized", TDuration::Seconds(1), 600);
+
+        UNIT_ASSERT(!test.ScanningNodes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(bool(test.MergedPages), !oldNodes);
+        UNIT_ASSERT_VALUES_EQUAL(bool(test.VDiskPages), oldNodes);
+        for (ui32 step = 1; step <= 20; ++step) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(test.Env, test.TargetGroup, test.FirstTargetNode, test.MakeId(step),
+                test.Data), NKikimrProto::OK);
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(BridgeSyncerCopyEstimate) {
     Y_UNIT_TEST_TWIN(KeepWithoutDataDoesNotIncreaseEstimate, withBarriers) {
         using namespace NBridgeTest;
@@ -2426,7 +2968,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
                 item->SetBlobsDone(copiedMiB);
                 item->SetScannedItems(copiedMiB);
             }
-            auto ev = IEventHandle::CreateUnique(progressRecipient, progressSender, update.release());
+            auto ev = IEventHandle::MakeUnique(progressRecipient, progressSender, update.release());
             injected = ev.get();
             runtime->Send(ev.release(), env.Settings.ControllerNodeId);
         };
@@ -2546,7 +3088,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
         }
         const TActorId sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         for (ui32 nodeId = firstNodeOfPile2; nodeId <= 24; ++nodeId) { // the nodes repeat what they couldn't report
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender,
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender,
                 NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(env.TabletId, NActors::TActorId{}, NActors::TActorId{})), nodeId);
         }
         for (ui32 pile : {1, 2}) {
@@ -2585,7 +3127,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>();
             update->Record.SetControllerGeneration(generation - 1);
             update->Record.SetUpdateSyncers(true);
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender, update.release()), nodeId);
         }
         env.Sim(TDuration::Seconds(1));
 

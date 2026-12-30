@@ -42,7 +42,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         };
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         request->Record.MutableConvertToBridge();
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
         WaitUntil(env, [&] { return bool(result); }, "capability refusal", TDuration::Seconds(1), 30);
         UNIT_ASSERT(!gathers.empty());
         const auto& response = result->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record;
@@ -339,7 +339,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             SendToBSProxy(edge, groupId, put.release());
         });
         // Poison is already queued when the proxy handles the PUT and schedules its batch flush.
-        env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), 1);
+        env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), 1);
         const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT_C(res, "physical proxy stopped without answering the buffered PUT");
@@ -467,7 +467,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         UNIT_ASSERT(env.Runtime->WrapInActorContext(edge, [&](IActor*) {
             for (const ui32 peer : nodes) {
                 if (peer != partitionedNodeId) {
-                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                 }
             }
@@ -489,7 +489,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
             }
         }
         // the node's own configuration is checked, as distconf queries are answered by the root
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(partitionedNodeId), edge,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(partitionedNodeId), edge,
             NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), partitionedNodeId);
         const auto deadline = env.Runtime->GetClock() + TDuration::Minutes(1);
         for (;;) {
@@ -500,7 +500,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
                 break;
             }
         }
-        env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+        env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(partitionedNodeId), edge, nullptr, 0), partitionedNodeId);
         checker.Write(groupId, partitionedNodeId);
         checker.CheckAll(partitionedNodeId);
@@ -907,7 +907,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         auto result = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
         result->Record.SetErrorReason("injected failure");
-        env.Runtime->Send(IEventHandle::Create(held->Sender, held->Recipient, result.release(), 0, held->Cookie),
+        env.Runtime->Send(IEventHandle::New(held->Sender, held->Recipient, result.release(), 0, held->Cookie),
             held->Sender.NodeId());
 
         env.Sim(TDuration::Minutes(1));

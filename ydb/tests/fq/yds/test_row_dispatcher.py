@@ -629,6 +629,8 @@ class TestPqRowDispatcher(TestYdsBase):
                 '(CAST(data AS Utf8) REGEXP ".*hello2.*") IS NOT DISTINCT FROM true',
                 '((IF((CAST(`data` AS Utf8?) IS NOT NULL), CAST(CAST(`data` AS Utf8?) AS String), NULL) REGEXP ".*hello2.*") IS NOT DISTINCT FROM TRUE)',
             ),
+            # YQ-5990
+            ('4294967295u + CAST(time AS Uint32) = 101u', '(4294967295u + CAST(`time` AS Uint32?)) = 101u'),
         ]
         self.run_filters_and_check(io, schema, data, expected, filters)
 

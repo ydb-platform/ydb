@@ -229,6 +229,7 @@ public:
     TDistribution ByRoom;
     TDistribution ByRack;
     TDistribution ByPile;
+    THashMap<TString, ui32> AlreadyFaultyByPile;
     THashMap<TString, TNodeIDSet> NodeByRack;
     TDistribution BadByNode;
 

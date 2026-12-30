@@ -843,6 +843,107 @@ Y_UNIT_TEST_SUITE(TSentinelTests) {
         env.SetPDiskState(pdisks, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::ACTIVE);
     }
 
+    NKikimrCms::TPDiskInfo GetPileDriveInfo(TTestEnv& env, const TPDiskID& id) {
+        const auto edge = env.AllocateEdgeActor();
+        auto request = MakeHolder<TEvCms::TEvGetSentinelStateRequest>();
+        request->Record.SetShow(NKikimrCms::TGetSentinelStateRequest::ALL);
+        auto* range = request->Record.AddRanges();
+        range->SetBegin(id.NodeId);
+        range->SetEnd(id.NodeId);
+        env.Send(new IEventHandle(env.GetSentinelActor(), edge, request.Release()));
+        auto response = env.GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(edge);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.PDisksSize(), 1);
+        return record.GetPDisks(0).GetInfo();
+    }
+
+    Y_UNIT_TEST(PDiskPileGuardSuccessiveFailures) {
+        NKikimrCms::TCmsConfig config;
+        config.MutableSentinelConfig()->SetDefaultStateLimit(1);
+        config.MutableSentinelConfig()->SetEvictVDisksStatus(NKikimrCms::TCmsConfig::TSentinelConfig::FAULTY);
+        TTestEnv env(8, 1, config);
+        env.MockBridgeModePiles(2);
+        env.UpdateConfig();
+
+        // Even-indexed nodes form one pile. A forced drive does not count towards the 50% limit.
+        env.SetNodeFaulty(env.GetNodeId(6), true);
+        env.SetPDiskState({env.PDiskId(6)}, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::FAULTY);
+        env.SetPDiskState({env.PDiskId(0), env.PDiskId(2)}, FaultyStates[0], EPDiskStatus::FAULTY);
+
+        const auto next = env.PDiskId(4);
+        env.SetPDiskState({next}, FaultyStates[0]);
+        UNIT_ASSERT_VALUES_EQUAL(GetPileDriveInfo(env, next).GetIgnoreReason(), NKikimrCms::TPDiskInfo::RATIO_BY_PILE);
+
+        // Only confirmed recovery releases capacity. The first allowed check resets the counter.
+        env.SetPDiskState({env.PDiskId(0)}, NKikimrBlobStorage::TPDiskState::Normal, EPDiskStatus::ACTIVE);
+        env.SimulateSleep(TDuration::Seconds(1));
+        env.SetPDiskState({next}, FaultyStates[0]);
+        env.SetPDiskState({next}, FaultyStates[0], EPDiskStatus::FAULTY);
+    }
+
+    void CheckPileAfterRejectedFailure(ui32 retries) {
+        NKikimrCms::TCmsConfig config;
+        config.MutableSentinelConfig()->SetDefaultStateLimit(1);
+        config.MutableSentinelConfig()->SetChangeStatusRetries(retries);
+        TTestEnv env(8, 1, config);
+        env.MockBridgeModePiles(2);
+        env.UpdateConfig();
+
+        const auto first = env.PDiskId(0);
+        env.AddBSCFailures(first, {false});
+        env.SetPDiskState({first}, FaultyStates[0]);
+        env.SimulateSleep(TDuration::Seconds(1)); // before the ten-second retry
+        const auto info = GetPileDriveInfo(env, first);
+        UNIT_ASSERT(info.GetStatusChangeFailed());
+        UNIT_ASSERT_VALUES_EQUAL(info.GetStatus(), EPDiskStatus::ACTIVE);
+        UNIT_ASSERT_VALUES_EQUAL(info.GetDesiredStatus(), EPDiskStatus::FAULTY);
+
+        // Two more failures fit only if the first request has been abandoned.
+        const TSet<TPDiskID> next = {env.PDiskId(2), env.PDiskId(4)};
+        env.SetPDiskState(next, FaultyStates[0]);
+        env.SimulateSleep(TDuration::Seconds(1));
+        for (const auto& id : next) {
+            const auto drive = GetPileDriveInfo(env, id);
+            if (retries) {
+                UNIT_ASSERT_VALUES_EQUAL(drive.GetIgnoreReason(), NKikimrCms::TPDiskInfo::RATIO_BY_PILE);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(drive.GetStatus(), EPDiskStatus::FAULTY);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PDiskPileGuardRejectedFailure) {
+        CheckPileAfterRejectedFailure(0);
+    }
+
+    Y_UNIT_TEST(PDiskPileGuardPendingFailure) {
+        CheckPileAfterRejectedFailure(1);
+    }
+
+    Y_UNIT_TEST(PDiskPileGuardRejectedRecovery) {
+        NKikimrCms::TCmsConfig config;
+        config.MutableSentinelConfig()->SetDefaultStateLimit(1);
+        config.MutableSentinelConfig()->SetChangeStatusRetries(0);
+        TTestEnv env(8, 1, config);
+        env.MockBridgeModePiles(2);
+        env.UpdateConfig();
+
+        const auto first = env.PDiskId(0);
+        env.SetPDiskState({first, env.PDiskId(2)}, FaultyStates[0], EPDiskStatus::FAULTY);
+        env.SimulateSleep(TDuration::Seconds(1));
+        env.AddBSCFailures(first, {false});
+        env.SetPDiskState({first}, NKikimrBlobStorage::TPDiskState::Normal);
+        env.SimulateSleep(TDuration::Seconds(1));
+        const auto info = GetPileDriveInfo(env, first);
+        UNIT_ASSERT(info.GetStatusChangeFailed());
+        UNIT_ASSERT_VALUES_EQUAL(info.GetStatus(), EPDiskStatus::FAULTY);
+        UNIT_ASSERT_VALUES_EQUAL(info.GetDesiredStatus(), EPDiskStatus::ACTIVE);
+
+        const auto next = env.PDiskId(4);
+        env.SetPDiskState({next}, FaultyStates[0]);
+        UNIT_ASSERT_VALUES_EQUAL(GetPileDriveInfo(env, next).GetIgnoreReason(), NKikimrCms::TPDiskInfo::RATIO_BY_PILE);
+    }
+
     Y_UNIT_TEST(PDiskPileGuardFullPile) {
         TTestEnv env(8, 4);
         env.MockBridgeModePiles(2);

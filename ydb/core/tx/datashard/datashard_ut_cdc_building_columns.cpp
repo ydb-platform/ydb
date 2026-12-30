@@ -4,6 +4,7 @@
 
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -254,6 +255,51 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         table["columns"]["pending_flag"] = ParseJson(R"({"type":"Bool","family":"archive"})");
         table["columns"]["pending_score"] = ParseJson(R"({"type":"Double","family":"default"})");
         AssertJsonEqual(SerializeSchemaChange(schema), expected);
+    }
+
+    Y_UNIT_TEST(ColumnBuildOwnershipSelection) {
+        auto description = BuildingColumnsSchema();
+        for (auto& column : *description.MutableColumns()) {
+            if (column.GetId() == 6) {
+                column.SetBuildIndexId(200);
+            } else if (column.GetId() == 10) {
+                column.SetBuildIndexId(100);
+                column.MutableDefaultFromExpression()->SetStored(true);
+            }
+        }
+        auto* unowned = description.AddColumns();
+        unowned->SetId(16);
+        unowned->SetName("unowned_generated");
+        unowned->SetTypeId(NScheme::NTypeIds::Uint32);
+        unowned->SetIsBuildInProgress(true);
+        unowned->MutableDefaultFromExpression()->SetStored(true);
+
+        const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
+        UNIT_ASSERT(!table->PublishGeneratedColumn(6, 200));
+        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 101));
+        UNIT_ASSERT(table->FinishColumnBuilding());
+        UNIT_ASSERT(!table->FinishColumnBuilding());
+        UNIT_ASSERT(!table->Columns.at(6).IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(table->Columns.at(6).BuildIndexId, 0u);
+        UNIT_ASSERT(table->Columns.at(10).MatchesActiveBuild(100));
+        UNIT_ASSERT(table->PublishGeneratedColumn(10, 100));
+        UNIT_ASSERT(!table->PublishGeneratedColumn(10, 100));
+
+        table->GetSchema(description);
+        for (const auto& column : description.GetColumns()) {
+            if (column.GetId() == 6 || column.GetId() == 10) {
+                UNIT_ASSERT(!column.HasBuildIndexId());
+            }
+        }
+        const auto restored = MakeIntrusive<TUserTable>(1u, description, 0u);
+        UNIT_ASSERT(!restored->Columns.at(10).IsBuildInProgress);
+        UNIT_ASSERT(restored->Columns.at(16).IsBuildInProgress);
+
+        auto expected = ExpectedSchemaChange();
+        auto& columns = expected["tableChanges"][0]["table"]["columns"];
+        columns["pending_flag"] = ParseJson(R"({"type":"Bool","family":"archive"})");
+        columns["pending_score"] = ParseJson(R"({"type":"Double","family":"default"})");
+        AssertJsonEqual(SerializeSchemaChange(restored), expected);
     }
 
     Y_UNIT_TEST(SchemaChangeAfterBuildCancellation) {

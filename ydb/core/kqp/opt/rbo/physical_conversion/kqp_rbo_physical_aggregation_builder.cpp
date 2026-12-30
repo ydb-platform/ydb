@@ -667,6 +667,30 @@ TExprNode::TPtr TPhysicalAggregationBuilder::BuildSomeAggregationUpdateState(TEx
     // clang-format on
 }
 
+TExprNode::TPtr TPhysicalAggregationBuilder::BuildMinMaxByUpdateState(TExprNode::TPtr state, TExprNode::TPtr candidate,
+                                                                     bool isMin, bool isOptional) {
+    // Both rows and partial states contain the complete candidate. Compare
+    // only the keys, retaining the current payload on a tie.
+    const auto choose = [&](const TExprNode::TPtr& current, const TExprNode::TPtr& next) {
+        auto currentKey = Ctx.NewCallable(Pos, "Member", {current, Ctx.NewAtom(Pos, "key")});
+        auto nextKey = Ctx.NewCallable(Pos, "Member", {next, Ctx.NewAtom(Pos, "key")});
+        if (!isMin) {
+            std::swap(currentKey, nextKey);
+        }
+        auto better = Ctx.NewCallable(Pos, "AggrLess", {nextKey, currentKey});
+        return Ctx.NewCallable(Pos, "If", {better, next, current});
+    };
+    if (!isOptional) {
+        return choose(state, candidate);
+    }
+
+    auto current = Ctx.NewArgument(Pos, "current");
+    auto next = Ctx.NewArgument(Pos, "next");
+    auto merge = Ctx.NewLambda(Pos, Ctx.NewArguments(Pos, {current, next}),
+        Ctx.NewCallable(Pos, "Just", {choose(current, next)}));
+    return Ctx.NewCallable(Pos, "IfPresent", {state, candidate, merge, Ctx.NewCallable(Pos, "Coalesce", {state, candidate})});
+}
+
 TExprNode::TPtr TPhysicalAggregationBuilder::BuildSumAggregationUpdateState(TExprNode::TPtr lambdaArgState, TExprNode::TPtr lambdaArgField,
                                                                             const TTypeAnnotationNode* itemType) {
     // clang-format off
@@ -1004,6 +1028,8 @@ TExprNode::TPtr TPhysicalAggregationBuilder::BuildUpdateHandlerLambda(const TVec
             updateState = BuildSumAggregationUpdateState(lambdaArgState, lambdaArgField, aggTraits.InputItemType);
         } else if (aggFunction == "some") {
             updateState = BuildSomeAggregationUpdateState(lambdaArgState, lambdaArgField, isOptional);
+        } else if (aggFunction == "min_by" || aggFunction == "max_by") {
+            updateState = BuildMinMaxByUpdateState(lambdaArgState, lambdaArgField, aggFunction == "min_by", isOptional);
         } else if (aggFunction == "variance_1_1") {
             updateState = isOptional ? BuildVarianceAggregationUpdateStateOptionalType(lambdaArgState, lambdaArgField, aggTraits.InputItemType)
                                      : BuildVarianceAggregationUpdateState(lambdaArgState, lambdaArgField, aggTraits.InputItemType);

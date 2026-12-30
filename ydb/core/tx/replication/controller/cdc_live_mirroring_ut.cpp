@@ -280,9 +280,9 @@ public:
                 WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                     CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
         });
-        runtime.WaitFor("mirror start result", [&] { return bool(started); }, TDuration::Seconds(30));
+        WaitForReplication(env, [&] { return bool(started); }, "mirror start result");
         env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/other` ADD COLUMN extra Uint32;"); });
-        runtime.WaitFor("schema barrier on another table", [&] { return bool(altered); }, TDuration::Seconds(30));
+        WaitForReplication(env, [&] { return bool(altered); }, "schema barrier on another table");
 
         ForceDone(env);
         observer.Remove();

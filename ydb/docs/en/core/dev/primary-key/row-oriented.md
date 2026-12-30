@@ -105,7 +105,7 @@ Let's assume that the main scenario for working with table data is to read all e
 
 ## NULL value in a key column {#key-null}
 
-In {{ ydb-short-name }}, all columns, including key ones, may contain a NULL value. Using NULL as values in key columns isn't recommended. According to the SQL standard (ISO/IEC&nbsp;9075), you can't compare NULL with other values. Therefore, the use of concise SQL statements with simple comparison operators may lead, for example, to skipping rows containing NULL during filtering.
+In {{ ydb-short-name }}, all columns, including key ones, may contain a NULL value. Using NULL as values in key columns isn't recommended. According to the SQL standard (ISO/IEC&nbsp;9075), you can't compare NULL with other values. Therefore, the use of concise SQL statements with simple comparison operators may lead, for example, to skipping rows containing NULL during filtering. For how `NULL` is handled in key columns, see [{#T}](../../concepts/datamodel/table.md#nullable-primary-key).
 
 ## Row size limit {#limit-string}
 

@@ -25,6 +25,12 @@ struct TPushdownOptions {
         , StripAliasPrefixFromColName(stripAliasPrefixFromColName) {
     }
 
+    TPushdownOptions WithAllowOlapApply(bool allow) const {
+        TPushdownOptions copy = *this;
+        copy.AllowOlapApply = allow;
+        return copy;
+    }
+
     TPushdownOptions WithExternalArgs(const TNodeOnNodeOwnedMap* externalArgs) const {
         TPushdownOptions copy = *this;
         copy.ExternalArgs = externalArgs;
@@ -47,12 +53,7 @@ struct TPushdownOptions {
     bool AllowOlapApply{false};
     bool PushdownSubstring{false};
     bool StripAliasPrefixFromColName{false};
-<<<<<<< HEAD
-=======
-    bool PushdownRegexp{false};
-    bool FastAsciiIgnoreCaseContains{false};
     const TNodeOnNodeOwnedMap* ExternalArgs{nullptr};
->>>>>>> dd0796e0a46 (JsonValue has been supported as an argument in OlapApply (#52921))
 };
 
 extern THashMap<TString, TString> IgnoreCaseSubstringMatchFunctions;

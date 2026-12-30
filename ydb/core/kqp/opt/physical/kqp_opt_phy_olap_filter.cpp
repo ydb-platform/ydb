@@ -1220,11 +1220,7 @@ TExprBase KqpPushOlapFilter(TExprBase node, TExprContext& ctx, const TKqpOptimiz
             predicate = maybeIf.Cast().Predicate();
             TOLAPPredicateNode predicateTree;
             predicateTree.ExprNode = predicate.Ptr();
-<<<<<<< HEAD
-            CollectPredicates(predicate, predicateTree, &lArg, lArg.GetTypeAnn(), {true, pushdownOptions.PushdownSubstring});
-=======
             CollectPredicates(predicate, predicateTree, &lArg, lArg.GetTypeAnn(), applyPushdownOptions.WithAllowOlapApply(true));
->>>>>>> dd0796e0a46 (JsonValue has been supported as an argument in OlapApply (#52921))
 
             YQL_ENSURE(predicateTree.IsValid(), "Collected OLAP predicates are invalid");
             auto [pushable, remaining] = SplitForPartialPushdown(predicateTree, true);

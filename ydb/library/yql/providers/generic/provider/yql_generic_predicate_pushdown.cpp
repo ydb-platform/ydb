@@ -6,6 +6,8 @@
 #include <ydb/library/yql/providers/common/pushdown/collection.h>
 #include <ydb/library/yql/providers/generic/connector/api/service/protos/connector.pb.h>
 
+#include <cmath>
+
 #include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/system/byteorder.h>
@@ -736,10 +738,14 @@ TString FormatValue(const Ydb::Value& value) {
             return TStringBuilder() << value.int64_value() << "l";
         case Ydb::Value::kUint64Value:
             return TStringBuilder() << value.uint64_value() << "ul";
-        case Ydb::Value::kFloatValue:
-            return TStringBuilder() << value.float_value() << "f";
-        case Ydb::Value::kDoubleValue:
-            return TStringBuilder() << value.double_value();
+        case Ydb::Value::kFloatValue: {
+            const auto literal = FloatToString(value.float_value(), PREC_AUTO_KEEP_FLOAT);
+            return std::isfinite(value.float_value()) ? literal + "f" : "Float(\"" + literal + "\")";
+        }
+        case Ydb::Value::kDoubleValue: {
+            const auto literal = FloatToString(value.double_value(), PREC_AUTO_KEEP_FLOAT);
+            return std::isfinite(value.double_value()) ? literal : "Double(\"" + literal + "\")";
+        }
         case Ydb::Value::kBytesValue:
             return NFq::EncloseAndEscapeString(value.bytes_value(), '"');
         case Ydb::Value::kTextValue:
@@ -809,6 +815,13 @@ TString FormatTypedValue(const Ydb::TypedValue& typedValue) {
         case Ydb::Type::kTypeId: {
             const auto& typeId = type.type_id();
             switch (typeId) {
+                // Narrow integers share the 32-bit protobuf fields. FormatValue already supplies the unsigned prefix.
+                case Ydb::Type::INT8:
+                case Ydb::Type::UINT8:
+                    return FormatValue(typedValue.value()) + "t";
+                case Ydb::Type::INT16:
+                case Ydb::Type::UINT16:
+                    return FormatValue(typedValue.value()) + "s";
                 case Ydb::Type::UUID: {
                     const auto& value = typedValue.value();
                     switch (value.value_case()) {
@@ -873,7 +886,6 @@ TString FormatTypedValue(const Ydb::TypedValue& typedValue) {
             }
         }
         default:
-            // return TStringBuilder() << FormatType(typedValue.type()) << "(\"" << FormatValue(typedValue.value()) << "\")";
             return FormatValue(typedValue.value());
     }
 }

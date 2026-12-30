@@ -816,6 +816,7 @@ message TEvStartKqpTasksResponse {
     optional uint64 TxId = 1;
     repeated TStartedTask StartedTasks = 2;
     repeated TNotStartedTask NotStartedTasks = 3;
+    optional bool SupportsScanFinished = 4;
 }
 
 message TEvCancelKqpTasksRequest {

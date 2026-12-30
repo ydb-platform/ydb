@@ -199,6 +199,7 @@ public:
     public:
         ui64 TaskId = 0;
         TSerializedTableRange Range;
+        bool WaitingForRead = false;
 
         // shared with actor via TableReader
         TIntrusivePtr<IKqpTableReader> TableReader;
@@ -405,7 +406,7 @@ public:
     explicit TKqpScanComputeContext(NYql::NDqProto::EDqStatsMode statsMode)
         : StatsMode(statsMode) {}
 
-    TIntrusivePtr<IKqpTableReader> ReadTable(ui32 callableId) const;
+    TIntrusivePtr<IKqpTableReader> ReadTable(ui32 callableId);
 
     void AddTableScan(ui32 callableId, const TTableId& tableId, const TTableRange& range,
         const TSmallVec<TColumn>& columns, const TSmallVec<TColumn>& systemColumns, const TSmallVec<bool>& skipNullKeys);

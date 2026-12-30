@@ -77,6 +77,14 @@ public:
         return Proto->GetEnableShuffleElimination();
     }
 
+    NKqpProto::TPartialQueryExecution::EMode GetPartialQueryExecutionMode() const {
+        return Proto->GetEnablePartialQueryExecution();
+    }
+
+    NKqpProto::TStageParallelism::EMode GetStageParallelism() const {
+        return Proto->GetStageParallelism();
+    }
+
     ui32 DqChannelVersion() const {
         return Proto->GetDqChannelVersion();
     }

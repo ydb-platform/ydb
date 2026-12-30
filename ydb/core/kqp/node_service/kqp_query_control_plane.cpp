@@ -1103,6 +1103,7 @@ public:
 
         auto reply = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
         reply->Record.SetTxId(txId);
+        reply->Record.SetSupportsScanFinished(true);
 
         NComputeActor::TComputeStagesWithScan computesByStage;
 
@@ -1291,7 +1292,7 @@ public:
                     m.GetMeta(), {.StatsMode = runtimeSettings.GetStatsMode(), .ReportStatsSettings = reportStatsSettings},
                     msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
                     CaFactory_->GetShardsScanningPolicy(), Counters_, NWilson::TTraceId(m.TraceId), cpuLimits,
-                    msg.GetUseBatchPool()));
+                    msg.GetUseBatchPool(), m.CreateSuspended));
             }
         }
 

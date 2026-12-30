@@ -678,6 +678,18 @@ message TKqpPhyStage {
     map<string, TKqpControlPlaneSettings> StageControlPlaneActors = 18;
     // Per-stage WASM UDF module names (from TCoUdf)
     repeated string WasmUdfModules = 20;
+
+    enum EPipelineBreaker {
+        NONE = 0;
+        FINAL_AGGREGATION = 1;
+        JOIN_BUILD = 2;
+        UNSUPPORTED = 3;
+        // The build scan is local to the join. Its only input is the probe.
+        JOIN_SCAN_BUILD = 4;
+    }
+    EPipelineBreaker PipelineBreaker = 21;
+    // Independent build arguments, matching TKqpPhyConnection.InputIndex.
+    repeated uint32 BuildInputIndices = 22;
 }
 
 message TKqpPhyResult {
@@ -845,6 +857,8 @@ message TKqpPhyTx {
     uint32 DqChannelVersion = 11;
     bool HasPqSources = 12; // at least one stage has an external source of type "PqSource"
     optional TKqpPhyVectorExecution VectorExecution = 13;
+    TStageParallelism.EMode StageParallelism = 14;
+    TPartialQueryExecution.EMode EnablePartialQueryExecution = 15;
 }
 
 message TKqpTableInfo {

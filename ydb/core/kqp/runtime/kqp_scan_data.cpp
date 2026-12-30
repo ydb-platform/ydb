@@ -602,6 +602,7 @@ TKqpScanComputeContext::TScanData::TScanData(const TTableId& tableId, const TTab
 TKqpScanComputeContext::TScanData::TScanData(const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta,
     NYql::NDqProto::EDqStatsMode statsMode, const TTypeEnvironment* typeEnv)
     : TBase(meta)
+    , WaitingForRead(meta.GetDeferProbeScan())
 {
     switch(ReadTypeFromProto(meta.GetReadType())) {
         case TKqpScanComputeContext::TScanData::EReadType::Rows:
@@ -847,11 +848,14 @@ const TMap<ui32, TKqpScanComputeContext::TScanData>& TKqpScanComputeContext::Get
     return Scans;
 }
 
-TIntrusivePtr<IKqpTableReader> TKqpScanComputeContext::ReadTable(ui32) const {
+TIntrusivePtr<IKqpTableReader> TKqpScanComputeContext::ReadTable(ui32) {
     auto scanData = Scans.FindPtr(0);
     Y_ENSURE(scanData);
     Y_ENSURE(scanData->TableReader);
 
+    // Both wide and block scans acquire their reader on the first fetch.
+    // PollSources can grant scan credits when the task runner yields.
+    scanData->WaitingForRead = false;
     return scanData->TableReader;
 }
 

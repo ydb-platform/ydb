@@ -493,6 +493,28 @@ Y_UNIT_TEST_SUITE(TMaxTasksGraphTest) {
 
     // ==================== ScaleTasks: пропорциональное распределение ====================
 
+    Y_UNIT_TEST(ShrinkKeepsReadersOnSmallNodes) {
+        auto graph = InitGraph(9000, 3);
+        const auto scan = MakeStageId(0, 0);
+        const auto shuffle = MakeStageId(0, 1);
+        graph.AddStage(scan, TMaxTasksGraph::SHARDED, {});
+        graph.AddStage(shuffle, TMaxTasksGraph::ANY, {scan});
+        for (auto stage : {scan, shuffle}) {
+            AddTasks(graph, stage, 0, 1);
+            AddTasks(graph, stage, 1, 96);
+            AddTasks(graph, stage, 2, 96);
+        }
+        graph.Shrink();
+        UNIT_ASSERT_VALUES_EQUAL(graph.GetStageTasksCount(scan, 0), 1);
+        UNIT_ASSERT_LT(graph.GetStageTasksCount(scan), 193);
+        for (ui64 node = 0; node < 3; ++node) {
+            const auto readers = graph.GetStageTasksCount(scan, node);
+            UNIT_ASSERT_GE(readers, 1);
+            UNIT_ASSERT_LE(readers * graph.GetStageTasksCount(shuffle) +
+                graph.GetStageTasksCount(shuffle, node) * graph.GetStageTasksCount(scan), 9000);
+        }
+    }
+
     Y_UNIT_TEST(MultiNodeProportionalScaling) {
         // 2 узла, A -> B
         // A: node0=8, node1=2, total=10

@@ -8,6 +8,7 @@ SRCS(
     kqp_locks_helper.cpp
     kqp_partition_helper.cpp
     kqp_partitioned_executer.cpp
+    kqp_pipeline_scheduler.cpp
     kqp_planner.cpp
     kqp_planner_strategy.cpp
     kqp_publish_checksum_executer.cpp

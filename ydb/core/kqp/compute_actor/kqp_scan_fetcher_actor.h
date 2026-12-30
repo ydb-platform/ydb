@@ -64,6 +64,7 @@ private:
     const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
     const TCPULimits CPULimits;
     const bool UseBatchPool;
+    bool WaitingForCompute;
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -77,7 +78,7 @@ public:
         const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
         const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TShardsScanningPolicy& shardsScanningPolicy,
         TIntrusivePtr<TKqpCounters> counters, NWilson::TTraceId traceId, const TCPULimits& cpuLimits,
-        bool useBatchPool = false);
+        bool useBatchPool, bool createSuspended);
 
     static TVector<TSerializedTableRange> BuildSerializedTableRanges(
         const NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta::TReadOpMeta& readData);

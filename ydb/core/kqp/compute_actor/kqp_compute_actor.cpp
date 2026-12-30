@@ -329,10 +329,10 @@ IActor* CreateKqpScanFetcher(const TActorId& executerId, ui32 stageId,
     const ui64 txId, TMaybe<ui64> lockTxId, ui32 lockNodeId,
     TMaybe<NKikimrDataEvents::ELockMode> lockMode, const TShardsScanningPolicy& shardsScanningPolicy,
     TIntrusivePtr<TKqpCounters> counters, NWilson::TTraceId traceId, const TCPULimits& cpuLimits,
-    bool useBatchPool) {
+    bool useBatchPool, bool createSuspended) {
     return new NScanPrivate::TKqpScanFetcherActor(executerId, stageId, snapshot, settings, std::move(computeActors),
         txId, lockTxId, lockNodeId, lockMode, databasePath, schedulerPool, meta, shardsScanningPolicy, counters,
-        std::move(traceId), cpuLimits, useBatchPool);
+        std::move(traceId), cpuLimits, useBatchPool, createSuspended);
 }
 
 } // namespace NKikimr::NKqp

@@ -233,6 +233,12 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvRegisterFetcher::TPtr& ev)
     YDB_LOG_DEBUG_COMP(NKikimrServices::KQP_COMPUTE, "Received TEvRegisterFetcher",
         {"sender", ev->Sender});
     Y_ABORT_UNLESS(Fetchers.emplace(ev->Sender).second);
+    if (State == NDqProto::COMPUTE_STATE_UNKNOWN || ScanData->WaitingForRead) {
+        // Confirm registration without starting the fetcher. PollSources grants
+        // space after the task resumes and the probe is ready to read.
+        Send(ev->Sender, new TEvScanExchange::TEvAckData(0));
+        return;
+    }
     Send(ev->Sender, new TEvScanExchange::TEvAckData(CalculateFreeSpace()));
     ++AcksSent;
     ScanDataInFlight = true;
@@ -244,12 +250,21 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
     Y_ABORT_UNLESS(Fetchers.erase(ev->Sender) == 1);
     if (Fetchers.size() == 0) {
         ScanData->Finish();
+        if (Meta.GetNotifyScanFinished()) {
+            // Report the end of the build input even when the join is still
+            // draining buffered batches. Its probe may be suspended until now.
+            auto state = MakeHolder<TEvDqCompute::TEvState>();
+            state->Record.SetTaskId(GetTask().GetId());
+            state->Record.SetState(NDqProto::COMPUTE_STATE_EXECUTING);
+            state->Record.SetScanFinished(true);
+            Send(ExecuterId, state.Release(), IEventHandle::FlagTrackDelivery);
+        }
         DoExecute();
     }
 }
 
 void TKqpScanComputeActor::PollSources(ui64 prevFreeSpace) {
-    if (!ScanData || ScanData->IsFinished()) {
+    if (!ScanData || ScanData->WaitingForRead || ScanData->IsFinished() || Fetchers.empty()) {
         return;
     }
     if (ScanDataInFlight) {

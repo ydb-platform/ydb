@@ -4,7 +4,7 @@
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/rm_service/kqp_resource_estimation.h>
-#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>

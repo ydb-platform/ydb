@@ -16,7 +16,7 @@ SRCS(
 PEERDIR(
     library/cpp/getopt
 
-    ydb/core/kqp/runtime
+    ydb/core/kqp/arrow_memory_pool
     ydb/core/protos
     ydb/library/testlib/common
     ydb/library/yql/providers/pq/gateway/dummy

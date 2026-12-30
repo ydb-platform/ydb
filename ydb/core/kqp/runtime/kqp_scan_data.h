@@ -1,9 +1,9 @@
 #pragma once
 
-#include "kqp_arrow_memory_pool.h"
 #include "kqp_compute.h"
 #include "kqp_scan_data_meta.h"
 
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>

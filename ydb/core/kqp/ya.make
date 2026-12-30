@@ -55,6 +55,7 @@ RESOURCE(
 END()
 
 RECURSE(
+    arrow_memory_pool
     common
     compile_service
     compute_actor

@@ -1,5 +1,5 @@
 #include <ydb/core/blob_depot/mon_main.h>
-#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/core/protos/alloc.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
 

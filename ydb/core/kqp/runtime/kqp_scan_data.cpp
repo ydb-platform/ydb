@@ -1,6 +1,6 @@
 #include "kqp_scan_data.h"
 
-#include "kqp_arrow_memory_pool.h"
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/protos/tx_datashard.pb.h>

@@ -404,6 +404,121 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(renewed)->ClientId, renewedClient);
     }
 
+    Y_UNIT_TEST(PoolRefreshKeepsServingWhenAllSlotsHaveSubscribers) {
+        TPoolFixture f;
+        THashSet<TActorId> connected;
+        const auto connections = f.Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == f.Cache && ev->Get()->Status == NKikimrProto::OK) {
+                connected.insert(ev->Get()->ClientId);
+            }
+        });
+        THashMap<TActorId, TVector<TActorId>> peersByClient;
+        const auto subscribe = [&] {
+            const auto peer = f.Subscribe();
+            auto reply = f.Runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(peer, TDuration::Seconds(2));
+            UNIT_ASSERT(reply);
+            peersByClient[reply->Get()->ClientId].push_back(peer);
+            return reply->Get()->ClientId;
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            f.AddReplica();
+            subscribe();
+        }
+        f.Runtime.WaitFor("three connected pipes", [&] { return connected.size() == 3; }, TDuration::Seconds(5));
+        for (size_t i = 0; i < 3; ++i) {
+            subscribe();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(peersByClient.size(), 3u);
+
+        f.Endpoints.clear();
+        const auto preferred = f.AddReplica();
+        TActorId replacement;
+        const auto connects = f.Runtime.AddObserver<TEvTabletPipe::TEvConnect>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == preferred.Tablet) {
+                replacement = ev->Sender;
+            }
+        });
+        f.Runtime.SimulateSleep(TDuration::Seconds(3));
+        subscribe(); // Trigger refresh.
+        f.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        const auto fallback = subscribe();
+        UNIT_ASSERT(connected.contains(fallback));
+        UNIT_ASSERT(!replacement);
+
+        const auto retired = FindIf(peersByClient, [&](const auto& item) { return item.first != fallback; });
+        UNIT_ASSERT(retired != peersByClient.end());
+        for (const auto& peer : retired->second) {
+            f.Unlink(peer);
+        }
+        f.Runtime.WaitFor("preferred pipe to connect", [&] {
+            return replacement && connected.contains(replacement);
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(subscribe(), replacement);
+    }
+
+    Y_UNIT_TEST(PoolRetriesUnsentRequestsWhenSelectedFollowerIsPromoted) {
+        TPoolFixture f;
+        // The resolver still advertises this replica as a follower, but the
+        // tablet has become leader by the time the client completes its connect.
+        const auto promoted = f.AddReplica(true);
+        f.Endpoints.back().Leader = false;
+        const auto healthy = f.AddReplica();
+        TBlockEvents<TEvTabletPipe::TEvConnect> connects(f.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == promoted.Tablet;
+        });
+        const auto peer = f.Subscribe(42);
+        f.Runtime.WaitFor("first follower connect", [&] { return connects.size() == 1; }, TDuration::Seconds(5));
+        const auto firstClient = connects.front()->Sender;
+        const auto joinedPeer = f.Runtime.AllocateEdgeActor();
+        f.Send(joinedPeer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+            {.AutoConnect = false, .Subscribe = true}));
+        f.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        bool connectFailed = false;
+        const auto failures = f.Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](const auto& ev) {
+            if (ev->Get()->ClientId == firstClient) {
+                UNIT_ASSERT_UNEQUAL(ev->Get()->Status, NKikimrProto::OK);
+                connectFailed = true;
+            }
+        });
+        TBlockEvents<TEvPipeCache::TEvDeliveryProblem> deliveryProblems(f.Runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == peer || ev->GetRecipientRewrite() == joinedPeer;
+        });
+        f.Endpoints.erase(f.Endpoints.begin());
+        connects.Stop().Unblock();
+
+        auto reply = f.Runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(peer, TDuration::Seconds(2));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT(connectFailed);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Replica, healthy.Tablet);
+        auto joinedReply = f.Runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(joinedPeer, TDuration::Seconds(2));
+        UNIT_ASSERT(joinedReply);
+        UNIT_ASSERT_VALUES_EQUAL(joinedReply->Get()->ClientId, reply->Get()->ClientId);
+        UNIT_ASSERT(deliveryProblems.empty());
+
+        f.Send(peer, new TEvPipeCache::TEvForward(new TEvCustomTablet::TEvHelloRequest, f.Tablet,
+            {.AutoConnect = false, .Subscribe = false}));
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(peer)->ClientId, reply->Get()->ClientId);
+    }
+
+    Y_UNIT_TEST(PoolStopsRetryingAfterConnectionBudgetIsExhausted) {
+        TPoolFixture f;
+        const auto promoted = f.AddReplica(true);
+        f.Endpoints.back().Leader = false;
+        size_t connectAttempts = 0;
+        const auto connects = f.Runtime.AddObserver<TEvTabletPipe::TEvConnect>([&](const auto& ev) {
+            if (ev->GetRecipientRewrite() == promoted.Tablet) {
+                ++connectAttempts;
+            }
+        });
+        const auto peer = f.Subscribe(42);
+        const auto failure = f.Runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(peer, TDuration::Seconds(2));
+        UNIT_ASSERT(failure);
+        UNIT_ASSERT_VALUES_EQUAL(failure->Cookie, 42u);
+        UNIT_ASSERT(failure->Get()->NotDelivered);
+        UNIT_ASSERT(!failure->Get()->Connected);
+        UNIT_ASSERT_VALUES_EQUAL(connectAttempts, 1 + TPipePerNodeCacheConfig::DefaultPipeConfig().RetryPolicy.RetryLimitCount);
+    }
+
     Y_UNIT_TEST(PoolExpiresConnectingPipeAfterUnlink) {
         TPoolFixture f;
         const auto replica = f.AddReplica();

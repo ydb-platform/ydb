@@ -720,7 +720,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
 
-    if (topic.has_partitioning_settings()) {
+    if (topic.has_partitioning_settings() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
         const auto& settings = topic.partitioning_settings();
         const bool topicAutoPartitioning = settings.has_auto_partitioning_settings()
             && settings.auto_partitioning_settings().strategy() != Ydb::Topic::AUTO_PARTITIONING_STRATEGY_DISABLED;

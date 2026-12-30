@@ -2273,6 +2273,26 @@ Y_UNIT_TEST(TableChangefeedSettingsRoundTrip) {
     )");
 }
 
+Y_UNIT_TEST(ShouldRecreateKeyRangeChangefeedFromShowCreateTable) {
+    TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
+    env.GetServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+    TShowCreateChecker checker(env);
+
+    checker.CheckChangefeedRoundTrip(R"(
+        CREATE TABLE show_create_key_range (
+            Key Uint64,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        ALTER TABLE show_create_key_range
+            ADD CHANGEFEED `feed` WITH (
+                MODE = 'UPDATES',
+                FORMAT = 'JSON',
+                TOPIC_MAX_ACTIVE_PARTITIONS = 4
+            );
+    )", "show_create_key_range", "feed");
+}
+
 Y_UNIT_TEST(TableChangefeedStringKeyPartitionSettingsRoundTrip) {
     TTestEnv env(1, 4, {.StoragePools = 3, .ShowCreateTable = true});
     TShowCreateChecker checker(env);

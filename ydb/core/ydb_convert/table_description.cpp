@@ -959,17 +959,21 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
             op->SetTopicPartitions(minActivePartitions);
 
-            if (add.topic_partitioning_settings().has_auto_partitioning_settings()) {
+            const bool hasAutoPartitioning = add.topic_partitioning_settings().has_auto_partitioning_settings();
+            if (hasAutoPartitioning) {
                 auto& partitioningSettings = add.topic_partitioning_settings().auto_partitioning_settings();
                 op->SetTopicAutoPartitioning(partitioningSettings.strategy() != ::Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+            }
 
+            const bool keyRangeEnabled = AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
+            if (hasAutoPartitioning || keyRangeEnabled) {
                 i64 maxActivePartitions =
                     add.topic_partitioning_settings().max_active_partitions();
                 if (maxActivePartitions < 0) {
                     code = Ydb::StatusIds::BAD_REQUEST;
                     error = "Topic max active partitions count must be positive";
                     return false;
-                } else if (maxActivePartitions == 0) {
+                } else if (maxActivePartitions == 0 && !keyRangeEnabled) {
                     // Unset max keeps the historical ceiling of 50, but never
                     // below the requested min. The effective value is
                     // materialized on the wire so older schemeshards keep
@@ -982,7 +986,9 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
                     error = TStringBuilder() << "max_active_partitions must not exceed " << Max<ui32>();
                     return false;
                 }
-                op->SetMaxPartitionCount(maxActivePartitions);
+                if (maxActivePartitions > 0) {
+                    op->SetMaxPartitionCount(maxActivePartitions);
+                }
             }
         }
 

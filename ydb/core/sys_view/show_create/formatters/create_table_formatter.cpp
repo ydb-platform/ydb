@@ -1553,7 +1553,8 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
         }
     }();
 
-    if (canFormatExplicitPartitionCount && (autoPartitioning || persQueue.HasTotalGroupCount())) {
+    const bool keyRangePartitioning = pqConfig.GetSplitByPartitionKey();
+    if (canFormatExplicitPartitionCount && !keyRangePartitioning && (autoPartitioning || persQueue.HasTotalGroupCount())) {
         Stream << del << "TOPIC_MIN_ACTIVE_PARTITIONS = ";
         Stream << (autoPartitioning ? partitionStrategy.GetMinPartitionCount() : persQueue.GetTotalGroupCount());
         del = ", ";
@@ -1576,8 +1577,11 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
 
         Stream << "ALTER TOPIC ";
         EscapeName(JoinPath({tablePath, cdcStream.GetName()}), Stream);
-        Stream << " SET (min_active_partitions = " << partitionStrategy.GetMinPartitionCount();
-        Stream << ", max_active_partitions = " << partitionStrategy.GetMaxPartitionCount();
+        Stream << " SET (";
+        if (!keyRangePartitioning) {
+            Stream << "min_active_partitions = " << partitionStrategy.GetMinPartitionCount() << ", ";
+        }
+        Stream << "max_active_partitions = " << partitionStrategy.GetMaxPartitionCount();
         Stream << ", auto_partitioning_strategy = ";
         EscapeString(autoPartitioningStrategy, Stream);
         Stream << ", auto_partitioning_stabilization_window = INTERVAL(";

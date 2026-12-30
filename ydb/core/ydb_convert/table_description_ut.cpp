@@ -305,6 +305,61 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
         UNIT_ASSERT_STRING_CONTAINS(error, "must not exceed");
     }
 
+    Y_UNIT_TEST_TWIN(ShouldPassOnlyRequestedTopicMaxWhenKeyRangeEnabled, MaxRequested) {
+        // given
+        TActorSystemStub actorSystem;
+        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        auto& settings = *changefeed.mutable_topic_partitioning_settings();
+        if (MaxRequested) {
+            settings.set_max_active_partitions(10);
+        }
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT_C(accepted, error);
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT(!stream.HasTopicAutoPartitioning());
+        UNIT_ASSERT_VALUES_EQUAL(stream.HasMaxPartitionCount(), MaxRequested);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetMaxPartitionCount(), MaxRequested ? 10 : 0);
+    }
+
+    Y_UNIT_TEST(ShouldPassDisabledTopicAutoPartitioningWhenKeyRangeEnabled) {
+        // given
+        TActorSystemStub actorSystem;
+        AppData()->FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/Table");
+        auto& changefeed = *request.add_add_changefeeds();
+        changefeed.set_name("feed");
+        changefeed.set_mode(Ydb::Table::ChangefeedMode::MODE_NEW_AND_OLD_IMAGES);
+        changefeed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        changefeed.mutable_topic_partitioning_settings()->mutable_auto_partitioning_settings()->set_strategy(
+            Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_DISABLED);
+
+        // when
+        NKikimrSchemeOp::TModifyScheme result;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        const bool accepted = BuildAlterTableModifyScheme(&request, &result, TTableProfiles{}, TPathId{}, status, error);
+
+        // then
+        UNIT_ASSERT_C(accepted, error);
+        const auto& stream = result.GetCreateCdcStream();
+        UNIT_ASSERT(stream.HasTopicAutoPartitioning());
+        UNIT_ASSERT(!stream.GetTopicAutoPartitioning());
+    }
+
     Y_UNIT_TEST(InternalGeneratedColumnPreservesExpression) {
         TActorSystemStub actorSystem;
         for (const bool stored : {false, true}) {

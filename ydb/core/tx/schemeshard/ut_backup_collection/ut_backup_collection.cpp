@@ -2222,6 +2222,55 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             "CDC stream name should have X.509 timestamp format (YYYYMMDDHHMMSSZ_continuousBackupImpl)");
     }
 
+    Y_UNIT_TEST(ShouldKeepHashPartitioningForTableAndIndexWhenKeyRangeEnabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableBackupService(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        SetupLogging(runtime);
+        PrepareDirs(runtime, env, txId);
+        TestCreateBackupCollection(runtime, ++txId, "/MyRoot/.backups/collections/", DefaultIncrementalCollectionSettings());
+        env.TestWaitNotification(runtime, txId);
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table1"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+                Name: "ValueIndex"
+                KeyColumnNames: ["value"]
+                Type: EIndexTypeGlobal
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestBackupBackupCollection(runtime, ++txId, "/MyRoot",
+            R"(Name: ".backups/collections/)" DEFAULT_NAME_1 R"(")");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto checkStream = [&](const TString& tablePath) {
+            const auto table = DescribePrivatePath(runtime, tablePath, true, true);
+            const auto& tableDesc = table.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL_C(tableDesc.CdcStreamsSize(), 1, tablePath);
+            const TString streamPath = tablePath + "/" + tableDesc.GetCdcStreams(0).GetName();
+            TestDescribeResult(DescribePrivatePath(runtime, streamPath), {
+                NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            });
+            const auto topic = DescribePrivatePath(runtime, streamPath + "/streamImpl");
+            const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+            UNIT_ASSERT_C(!config.GetSplitByPartitionKey(), streamPath);
+            UNIT_ASSERT_C(config.GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED, streamPath);
+        };
+        checkStream("/MyRoot/Table1");
+        checkStream("/MyRoot/Table1/ValueIndex/indexImplTable");
+    }
+
     Y_UNIT_TEST(SingleTableWithMultipleGlobalSyncIndexes) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));

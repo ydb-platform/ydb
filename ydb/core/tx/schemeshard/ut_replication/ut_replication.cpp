@@ -1527,6 +1527,19 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     };
 
+    Y_UNIT_TEST(ShouldCreateFixedCdcMirrorWhenKeyRangeEnabled) {
+        // when
+        TCdcAttachmentFixture test;
+
+        // then
+        TestDescribeResult(DescribePrivatePath(test.Runtime, "/MyRoot/Table/Feed"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        const auto& config = test.Topic.GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetSplitByPartitionKey());
+        UNIT_ASSERT(config.GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED);
+    }
+
     Y_UNIT_TEST(CdcCreationRequiresInternalDisabledStreamAndOwner) {
         TCdcAttachmentFixture test;
         const NKikimr::TPathId other(test.SchemeShard, test.Owner.LocalPathId + 1);

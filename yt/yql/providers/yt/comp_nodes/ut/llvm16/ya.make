@@ -9,7 +9,15 @@ PEERDIR(
 INCLUDE(../ya.make.inc)
 
 IF (LINUX)
-    SRCS(../dq_yt_rpc_helpers_ut.cpp)
+    INCLUDE(${ARCADIA_ROOT}/yql/essentials/minikql/computation/header.ya.make.inc)
+    COPY(
+        WITH_CONTEXT
+        AUTO
+        FROM ${ORIG_SRC_DIR}
+        dq_yt_rpc_helpers_ut.cpp
+        OUTPUT_INCLUDES
+            ${BINDIR}/yql/essentials/minikql/computation/mkql_computation_node_codegen.h
+    )
     PEERDIR(
         library/cpp/testing/common
         yt/yt/client

@@ -18,9 +18,7 @@ namespace NYql::NDqs {
 
 using namespace NKikimr::NMiniKQL;
 
-namespace {
 TStatKey RPCReaderAwaitingStallTime("Job_RPCReaderAwaitingStallTime", true);
-}
 #ifdef RPC_PRINT_TIME
 int cnt = 0;
 auto beg = std::chrono::steady_clock::now();

@@ -40,7 +40,10 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
     }
 
     if (func.GetFunctionType() == NKikimrSSA::TProgram::EFunctionType::TProgram_EFunctionType_YQL_KERNEL) {
-        const std::optional<ui32> rightTypeId = func.HasRightTypeId() ? std::make_optional(func.GetRightTypeId()) : std::nullopt;
+        std::optional<ui32> rightTypeId;
+        if (func.ArgumentsSize() > 1 && func.GetArguments()[1].HasYqlDataTypeId()) {
+            rightTypeId = func.GetArguments()[1].GetYqlDataTypeId();
+        }
         if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Equals) {
             kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals, rightTypeId);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::StringContains) {

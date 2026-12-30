@@ -127,15 +127,16 @@
                                                                                         "Function": {
                                                                                             "Arguments": [
                                                                                                 {
-                                                                                                    "Id": 40
+                                                                                                    "Id": 40,
+                                                                                                    "YqlDataTypeId": 4608
                                                                                                 },
                                                                                                 {
-                                                                                                    "Id": 106
+                                                                                                    "Id": 106,
+                                                                                                    "YqlDataTypeId": 4097
                                                                                                 }
                                                                                             ],
                                                                                             "FunctionType": 2,
                                                                                             "KernelIdx": 0,
-                                                                                            "RightTypeId": 4097,
                                                                                             "YqlOperationId": 12
                                                                                         }
                                                                                     }

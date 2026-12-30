@@ -161,15 +161,16 @@
                                                                                                         "Function": {
                                                                                                             "Arguments": [
                                                                                                                 {
-                                                                                                                    "Id": 16
+                                                                                                                    "Id": 16,
+                                                                                                                    "YqlDataTypeId": 8
                                                                                                                 },
                                                                                                                 {
-                                                                                                                    "Id": 106
+                                                                                                                    "Id": 106,
+                                                                                                                    "YqlDataTypeId": 1
                                                                                                                 }
                                                                                                             ],
                                                                                                             "FunctionType": 2,
                                                                                                             "KernelIdx": 0,
-                                                                                                            "RightTypeId": 1,
                                                                                                             "YqlOperationId": 11
                                                                                                         }
                                                                                                     }
@@ -192,15 +193,16 @@
                                                                                                         "Function": {
                                                                                                             "Arguments": [
                                                                                                                 {
-                                                                                                                    "Id": 53
+                                                                                                                    "Id": 53,
+                                                                                                                    "YqlDataTypeId": 8
                                                                                                                 },
                                                                                                                 {
-                                                                                                                    "Id": 108
+                                                                                                                    "Id": 108,
+                                                                                                                    "YqlDataTypeId": 1
                                                                                                                 }
                                                                                                             ],
                                                                                                             "FunctionType": 2,
                                                                                                             "KernelIdx": 1,
-                                                                                                            "RightTypeId": 1,
                                                                                                             "YqlOperationId": 12
                                                                                                         }
                                                                                                     }
@@ -223,15 +225,16 @@
                                                                                                         "Function": {
                                                                                                             "Arguments": [
                                                                                                                 {
-                                                                                                                    "Id": 54
+                                                                                                                    "Id": 54,
+                                                                                                                    "YqlDataTypeId": 8
                                                                                                                 },
                                                                                                                 {
-                                                                                                                    "Id": 110
+                                                                                                                    "Id": 110,
+                                                                                                                    "YqlDataTypeId": 1
                                                                                                                 }
                                                                                                             ],
                                                                                                             "FunctionType": 2,
                                                                                                             "KernelIdx": 2,
-                                                                                                            "RightTypeId": 1,
                                                                                                             "YqlOperationId": 11
                                                                                                         }
                                                                                                     }
@@ -244,10 +247,12 @@
                                                                                                         "Function": {
                                                                                                             "Arguments": [
                                                                                                                 {
-                                                                                                                    "Id": 109
+                                                                                                                    "Id": 109,
+                                                                                                                    "YqlDataTypeId": 6
                                                                                                                 },
                                                                                                                 {
-                                                                                                                    "Id": 111
+                                                                                                                    "Id": 111,
+                                                                                                                    "YqlDataTypeId": 6
                                                                                                                 }
                                                                                                             ],
                                                                                                             "FunctionType": 2,
@@ -264,10 +269,12 @@
                                                                                                         "Function": {
                                                                                                             "Arguments": [
                                                                                                                 {
-                                                                                                                    "Id": 107
+                                                                                                                    "Id": 107,
+                                                                                                                    "YqlDataTypeId": 6
                                                                                                                 },
                                                                                                                 {
-                                                                                                                    "Id": 112
+                                                                                                                    "Id": 112,
+                                                                                                                    "YqlDataTypeId": 6
                                                                                                                 }
                                                                                                             ],
                                                                                                             "FunctionType": 2,

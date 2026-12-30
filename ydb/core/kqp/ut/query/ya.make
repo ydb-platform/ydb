@@ -27,6 +27,7 @@ PEERDIR(
     ydb/library/yql/udfs/statistics_internal
     ydb/public/sdk/cpp/src/client/proto
     ydb/public/sdk/cpp/src/client/operation
+    ydb/public/lib/scheme_types
     ydb/core/kqp
     ydb/core/kqp/ut/common
     yql/essentials/sql/pg_dummy

@@ -1,10 +1,12 @@
 #include <cmath>
 #include <functional>
+#include <vector>
 
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_olap_plan_helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/lib/scheme_types/scheme_type_id.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 
@@ -92,6 +94,39 @@ void CheckSharedKeyValueScan(const NJson::TJsonValue& plan, ui32 references) {
     const auto& name = names.front().GetStringSafe();
     UNIT_ASSERT_C(name.StartsWith("CTE "), name);
     UNIT_ASSERT_VALUES_EQUAL(CountPlanNodesByKv(plan, "CTE Name", name.substr(4)), references);
+}
+
+std::vector<NJson::TJsonValue> ExplainOlapSsaFunctions(const TString& query) {
+    NKikimrConfig::TAppConfig app;
+    app.MutableTableServiceConfig()->SetEnableNewRBO(false);
+    TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
+    auto db = kikimr.GetTableClient();
+    auto session = db.CreateSession().GetValueSync().GetSession();
+
+    auto create = session.ExecuteSchemeQuery(R"(
+        CREATE TABLE `/Root/OlapTable` (Key Int32 NOT NULL, Value Timestamp, PRIMARY KEY (Key))
+        PARTITION BY HASH(Key) WITH (STORE = COLUMN);
+    )").GetValueSync();
+    UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+    TStreamExecScanQuerySettings settings;
+    settings.Explain(true);
+    auto explain = db.StreamExecuteScanQuery(query, settings).GetValueSync();
+    UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+    const auto result = CollectStreamResult(explain);
+    UNIT_ASSERT(result.PlanJson);
+    NJson::TJsonValue plan;
+    UNIT_ASSERT(NJson::ReadJsonTree(*result.PlanJson, &plan, true));
+
+    std::vector<NJson::TJsonValue> functions;
+    for (const auto& program : FindPlanNodes(plan, "SsaProgram")) {
+        NJson::TJsonValue ssa;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(program.GetStringRobust(), &ssa, true), program);
+        const auto nodes = FindPlanNodes(ssa, "Function");
+        functions.insert(functions.end(), nodes.begin(), nodes.end());
+    }
+    UNIT_ASSERT_C(!functions.empty(), plan);
+    return functions;
 }
 
 }
@@ -1014,6 +1049,70 @@ Y_UNIT_TEST_SUITE(KqpExplain) {
                 UNIT_ASSERT(op.GetMapSafe().at("SsaProgram").IsDefined());
             }
         }
+    }
+
+    Y_UNIT_TEST(SsaBinaryKernelArgumentTypes) {
+        const auto functions = ExplainOlapSsaFunctions(
+            R"(SELECT Key FROM `/Root/OlapTable` WHERE Value < Date("2025-01-01");)");
+        bool found = false;
+        for (const auto& function : functions) {
+            if (!function.Has("Arguments")) {
+                continue;
+            }
+            const auto& arguments = function["Arguments"].GetArraySafe();
+            if (arguments.size() != 2 || !arguments[1].Has("YqlDataTypeId")
+                || arguments[1]["YqlDataTypeId"].GetUIntegerRobust() != NScheme::NTypeIds::Date) {
+                continue;
+            }
+            UNIT_ASSERT_C(arguments[0].Has("YqlDataTypeId"), function);
+            UNIT_ASSERT_VALUES_EQUAL(arguments[0]["YqlDataTypeId"].GetUIntegerRobust(), NScheme::NTypeIds::Timestamp);
+            found = true;
+        }
+        UNIT_ASSERT_C(found, "Timestamp < Date comparison not found in SSA program");
+    }
+
+    Y_UNIT_TEST(SsaTernaryKernelArgumentTypes) {
+        const auto functions = ExplainOlapSsaFunctions(R"(
+            SELECT Key FROM `/Root/OlapTable`
+            WHERE IF(Value < Date("2025-01-01"),
+                Value > Timestamp("2024-01-01T00:00:00Z"),
+                Value = Timestamp("2026-01-01T00:00:00Z"));
+        )");
+        bool found = false;
+        for (const auto& function : functions) {
+            if (!function.Has("Arguments")) {
+                continue;
+            }
+            const auto& arguments = function["Arguments"].GetArraySafe();
+            if (arguments.size() != 3) {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(arguments[0]["YqlDataTypeId"].GetUIntegerRobust(), NScheme::NTypeIds::Bool, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(arguments[1]["YqlDataTypeId"].GetUIntegerRobust(), NScheme::NTypeIds::Bool, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(arguments[2]["YqlDataTypeId"].GetUIntegerRobust(), NScheme::NTypeIds::Bool, function);
+            found = true;
+        }
+        UNIT_ASSERT_C(found, "IF function not found in SSA program");
+    }
+
+    Y_UNIT_TEST(SsaUnaryKernelArgumentType) {
+        const auto functions = ExplainOlapSsaFunctions(R"(
+            SELECT Key FROM `/Root/OlapTable`
+            WHERE NOT (Value < Date("2025-01-01") AND Value > Timestamp("2024-01-01T00:00:00Z"));
+        )");
+        bool found = false;
+        for (const auto& function : functions) {
+            if (!function.Has("KernelIdx") || !function.Has("Arguments")) {
+                continue;
+            }
+            const auto& arguments = function["Arguments"].GetArraySafe();
+            if (arguments.size() != 1) {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(arguments[0]["YqlDataTypeId"].GetUIntegerRobust(), NScheme::NTypeIds::Bool, function);
+            found = true;
+        }
+        UNIT_ASSERT_C(found, "unary YQL kernel not found in SSA program");
     }
 
     Y_UNIT_TEST(IdxFullscan) {

@@ -227,8 +227,8 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
                 UNIT_ASSERT(legacy.Min()->Equals(oldBounds.Min()));
                 UNIT_ASSERT(legacy.Max()->Equals(oldBounds.Max()));
                 for (const auto op : { EOp::Equals, EOp::Less, EOp::LessOrEqual, EOp::Greater, EOp::GreaterOrEqual }) {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        TIndexMeta::Skip(restored.GetComparableBounds(), std::make_shared<TScalar>(0), { op, true }), !hasComparableValues);
+                    UNIT_ASSERT_VALUES_EQUAL(TIndexMeta::Skip(restored.GetComparableBounds(), std::make_shared<TScalar>(0),
+                                                 { op, true, std::nullopt }), !hasComparableValues);
                 }
             }
         };
@@ -345,7 +345,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
         UNIT_ASSERT(data.HasNaNs() == true);
         UNIT_ASSERT(data.HasComparableValues());
         for (const auto op : { EOp::Equals, EOp::Less, EOp::LessOrEqual, EOp::Greater, EOp::GreaterOrEqual }) {
-            UNIT_ASSERT(!TIndexMeta::Skip(data.GetComparableBounds(), std::make_shared<arrow::DoubleScalar>(0), { op, true }));
+            UNIT_ASSERT(!TIndexMeta::Skip(data.GetComparableBounds(), std::make_shared<arrow::DoubleScalar>(0), { op, true, std::nullopt }));
         }
     }
 

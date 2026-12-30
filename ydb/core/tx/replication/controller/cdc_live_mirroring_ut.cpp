@@ -1,9 +1,12 @@
 #include "private_events.h"
 #include "public_events.h"
 
+#include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 
@@ -16,6 +19,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/string/printf.h>
 
 namespace NKikimr::NReplication::NController {
@@ -146,9 +150,10 @@ class TLiveCdcMirror {
         }, "destination data and consumer offsets");
     }
 
-    static void SeedTable(TEnv<>& env, const char* path) {
-        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key));", path));
-        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');", path));
+    static void SeedTable(TEnv<>& env, const char* path, const char* options = "") {
+        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key))%s;", path, options));
+        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH "
+            "(FORMAT = 'JSON', MODE = 'UPDATES', TOPIC_MIN_ACTIVE_PARTITIONS = 1);", path));
         Execute(env, Sprintf("UPSERT INTO `%s` (key, value) VALUES (1u, 10u);", path));
     }
 
@@ -307,6 +312,97 @@ public:
 
         RebootController(env);
         WaitForMirror(env, DestinationTopic);
+    }
+
+    static void SplitWithPendingCdc(TEnv<>& env, ui64 shard) {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        SetSplitMergePartCountLimit(&env.GetRuntime(), -1);
+        const auto ss = env.GetSchemeshardId("/Root/replica");
+        auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(100500, ss);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
+        auto& split = *tx.MutableSplitMergeTablePartitions();
+        split.SetTablePath("/Root/replica");
+        split.AddSourceTabletId(shard);
+        split.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(10);
+
+        const auto result = env.Send<TEvSS::TEvModifySchemeTransactionResult>(ss, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.GetReason());
+
+        // The parent cannot acknowledge the split until it delivers its queued record.
+        THashSet<ui64> children;
+        auto observer = env.GetRuntime().AddObserver<TEvDataShard::TEvGetTableStatsResult>([&](const auto& ev) {
+            const auto& stats = ev->Get()->Record;
+            if (stats.HasCdcStreamDrained() && stats.GetDatashardId() != shard) {
+                UNIT_ASSERT(!stats.GetCdcStreamDrained());
+                children.insert(stats.GetDatashardId());
+            }
+        });
+        WaitForReplication(env, [&] { return children.size() == 2; }, "CDC probes of both split children");
+    }
+
+    static void SwitchoverWaitsForCdcDelivery(bool split) {
+        TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
+        RegisterReplicationService(env);
+        env.RunCall([&] {
+            constexpr auto options = " WITH (UNIFORM_PARTITIONS = 2)";
+            SeedTable(env, "/Root/source", options);
+            SeedTable(env, "/Root/replica", options);
+        });
+
+        const auto stream = env.GetPathId(DestinationFeed);
+        auto& runtime = env.GetRuntime();
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blocked(runtime, [&](const auto& ev) {
+            return AnyOf(ev->Get()->Records, [&](const auto& record) { return record.PathId == stream; });
+        });
+        ui32 pending = 0;
+        ui32 drained = 0;
+        ui64 pendingShard = 0;
+        TBlockEvents<TEvDataShard::TEvGetTableStatsResult> delayed(runtime, [&](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (!result.HasCdcStreamDrained()) {
+                return false;
+            }
+            if (!result.GetCdcStreamDrained()) {
+                pendingShard = result.GetDatashardId();
+                ++pending;
+                return false;
+            }
+            if (result.GetDatashardId() == pendingShard) {
+                return true;
+            }
+            ++drained;
+            return false;
+        });
+
+        env.RunCall([&] {
+            Execute(env, "UPSERT INTO `/Root/replica` (key, value) VALUES (2u, 20u);");
+            Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
+            CreateSwitchover(env, env.GetEndpoint());
+        });
+        WaitForReplication(env, [&] { return !blocked.empty() && pending >= 2; }, "pending CDC delivery");
+        if (split) {
+            delayed.Stop();
+            SplitWithPendingCdc(env, pendingShard);
+        }
+        const auto topic = env.GetDescription(DestinationTopic).GetPathDescription();
+        UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+
+        blocked.Stop().Unblock();
+        if (!split) {
+            // Return only the first confirmation after the controller has retried the slow shard.
+            WaitForReplication(env, [&] { return delayed.size() >= 2; }, "CDC delivery retry");
+            delayed.Unblock(1);
+        }
+        WaitForMirror(env, DestinationTopic);
+        UNIT_ASSERT_VALUES_EQUAL(drained, 1);
+        env.RunCall([&] { Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (3u, 30u);"); });
+        const auto records = ReadTopic(env, DestinationFeed, 3);
+        UNIT_ASSERT_VALUES_EQUAL(records[1].Data, R"({"update":{"value":20},"key":[2]})");
+        UNIT_ASSERT(!records[1].Producer.empty());
+        UNIT_ASSERT_VALUES_EQUAL(records[2].Data, R"({"update":{"value":30},"key":[3]})");
+        UNIT_ASSERT(records[2].Producer.empty());
     }
 
     static void DropBeforeSwitchoverDisable() {
@@ -797,6 +893,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST_TWIN(ResumeAttachedSwitchover, DisabledSource) {
         TLiveCdcMirror::ResumeAttachedSwitchover(DisabledSource);
+    }
+
+    Y_UNIT_TEST_TWIN(SwitchoverWaitsForCdcDelivery, Split) {
+        TLiveCdcMirror::SwitchoverWaitsForCdcDelivery(Split);
     }
 
     Y_UNIT_TEST(DropBeforeSwitchoverDisable) {

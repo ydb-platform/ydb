@@ -15,12 +15,11 @@ std::shared_ptr<const TRboTraceRequest> TCompileCapture::Start(const TAppData* a
         TStringBuf query, TRboTraceRequest request) {
     const bool withTypes = query.StartsWith(TypeMarker);
     const bool preview = (withTypes || query.StartsWith(Marker)) && Allowed(app, token);
-    if (!preview && !request.Enabled()) {
-        return {};
-    }
-    if (IsQueryWithSensitiveInfo(query)) {
-        // Suppress the standalone file fallback too. Do not retain the SQL.
-        return std::make_shared<const TRboTraceRequest>();
+    if ((!preview && !request.Enabled()) || IsQueryWithSensitiveInfo(query)) {
+        // The actor already resolved the destination. Only standalone
+        // transforms may consult the environment later. Keep no SQL here.
+        static const auto disabled = std::make_shared<const TRboTraceRequest>();
+        return disabled;
     }
     if (preview) {
         Preview = std::make_shared<TCapture>();

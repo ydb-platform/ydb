@@ -120,22 +120,13 @@ void TTraceBuildState::FinishSnapshot() {
     }
 }
 
-TRuleTraceAttempt::TRuleTraceAttempt(TRBOContext& ctx, TStringBuf ruleName)
-    : Ctx(ctx)
-{
-    Ctx.TraceLog.BeginRule(ruleName);
-}
-
-TRuleTraceAttempt::~TRuleTraceAttempt() {
-    Ctx.TraceLog.EndRule();
-}
-
-void TRuleTraceAttempt::Submit(TOpRoot& root, TStringBuf stageName, bool applied) {
-    auto* tile = Ctx.TraceLog.CurrentRuleTile();
+void TRuleTraceAttempt::SubmitActive(TOpRoot& root, TStringBuf stageName, bool applied) {
+    auto& log = Ctx->TraceLog;
+    auto* tile = log.CurrentRuleTile();
     if (!tile || (!applied && (!tile->info || tile->info->tabs.empty()))) return;
-    PreparePlanTrace(root, Ctx, stageName);
-    Ctx.TraceLog.Capture([&] {
-        Ctx.TraceLog.SubmitPlan(BuildPlanTile(std::move(*tile), root, Ctx, true));
+    PreparePlanTrace(root, *Ctx, stageName);
+    log.Capture([&] {
+        log.SubmitPlan(BuildPlanTile(std::move(*tile), root, *Ctx, true));
     });
 }
 

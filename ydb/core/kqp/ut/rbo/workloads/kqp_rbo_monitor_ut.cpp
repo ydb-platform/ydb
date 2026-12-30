@@ -85,6 +85,14 @@ Y_UNIT_TEST_SUITE(KqpRboMonitor) {
         UNIT_ASSERT(fetch(TString(id), admin).StartsWith("HTTP/1.1 200 OK"));
     }
 
+    Y_UNIT_TEST(DisabledCompilationHasAnExplicitDestination) {
+        NRboMonitor::TCompileCapture capture;
+        auto request = capture.Start(nullptr, nullptr, "SELECT 1", {});
+        UNIT_ASSERT(request && !request->Enabled());
+        UNIT_ASSERT(request->Query.empty() && !request->ForceTypes);
+        UNIT_ASSERT(!capture.Finish(true));
+    }
+
     Y_UNIT_TEST(FileOnlyDoesNotPublishToKqpNode) {
         NRboMonitor::TCompileCapture capture;
         auto request = capture.Start(nullptr, nullptr, "SQL", {.File = "trace.html"});

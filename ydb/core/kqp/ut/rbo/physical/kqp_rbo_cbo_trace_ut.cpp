@@ -258,7 +258,9 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
     Y_UNIT_TEST(DisabledLoggingIsOnePointerAndSkipsAllWork) {
         static_assert(sizeof(TRBOTraceLog) == sizeof(void*));
         TRBOTraceLog log;
-        log.Capture([] { UNIT_FAIL("Disabled tracing constructed a payload"); });
+        bool built = false;
+        log.Capture([&] { built = true; });
+        UNIT_ASSERT(!built);
         UNIT_ASSERT(!log.ForceTypes());
         UNIT_ASSERT(!log.CurrentRuleTile());
     }
@@ -288,14 +290,14 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         using optimizer_trace::TraceEvent;
         NTests::TIdTestContext f;
         auto root = f.Root(f.Read({f.Id("key")}), {});
-        auto request = std::make_shared<TRboTraceRequest>();
+        TRboTraceRequest request;
         TVector<TraceEvent> markers;
-        request->Observer = [&](TraceEvent event, std::string_view) {
+        request.Observer = [&](TraceEvent event, std::string_view) {
             if (event != TraceEvent::Record) markers.push_back(event);
             return true;
         };
         {
-            TRBOTraceOutput output(f.RboCtx, request);
+            TRBOTraceOutput output(f.RboCtx, &request);
             SubmitInitialPlanTrace(*root, f.RboCtx, 0);
             TRuleTraceAttempt attempt(f.RboCtx, "Fail");
             f.RboCtx.TraceLog.AddPostBuildEnricher([](auto&, auto&) { throw yexception() << "Broken extension"; });
@@ -327,6 +329,36 @@ Y_UNIT_TEST_SUITE(KqpRboCboTrace) {
         log.StartPlan(1);
         auto state = log.BuildState(root->PlanProps.InfoUnitRegistry);
         UNIT_ASSERT(state.OperatorIds.Visible.empty());
+    }
+
+    Y_UNIT_TEST(ReadOnlyColumnsAgreeWithTheOptimizersComputedProperties) {
+        // The observer also runs between property passes. Cross-check its
+        // projection on a fully bound plan using the ordinary operator API.
+        for (const TString& kind : {TString("Inner"), TString("LeftOnly"), TString("RightSemi")}) {
+            NTests::TIdTestContext f;
+            const auto a = f.Id("a"), b = f.Id("b"), key = f.Id("key"), mapped = f.Id("mapped");
+            auto rows = f.Union(f.Read({a}), f.Read({b}), {{key, a, b}});
+            auto map = f.Copies(rows, {{mapped, key}});
+            auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, f.Column(mapped));
+            auto hub = TReplicate::Create(filter, f.Pos, f.Props.InfoUnitRegistry);
+            auto first = hub->AddOutput();
+            auto second = hub->AddOutput();
+            const auto other = *second->GetRebindings().Find(mapped);
+            auto join = MakeIntrusive<TOpJoin>(first, second, f.Pos, kind, TJoinIUs{{mapped, other}});
+            const auto order = kind == "RightSemi" ? other : mapped;
+            auto sort = MakeIntrusive<TOpSort>(join, f.Pos, TSortIUs{{order, {true, true}}});
+            auto limit = MakeIntrusive<TOpLimit>(sort, f.Pos, f.Constant(), EOpPhase::Undefined);
+            auto root = f.Root(limit, {});
+
+            TTraceColumns snapshot;
+            for (const auto& item : *root) {
+                auto& op = *item.Current;
+                const auto& outputs = snapshot.Outputs(op);
+                const auto used = TTraceColumns::UsedBy(op, root->PlanProps);
+                UNIT_ASSERT_C(outputs == op.GetOutputIUs(), op.GetExplainName() << " " << kind);
+                UNIT_ASSERT_C(used == op.GetUsedIUs(root->PlanProps), op.GetExplainName() << " " << kind);
+            }
+        }
     }
 
     Y_UNIT_TEST(TraceDoesNotRefreshReplicateOrBindPlanExpressions) {

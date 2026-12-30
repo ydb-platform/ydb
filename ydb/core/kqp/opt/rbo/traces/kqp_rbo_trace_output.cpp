@@ -48,11 +48,11 @@ optimizer_trace::TraceOutputOptions MakeRboTraceOutputOptions(const TString& out
 
 } // anonymous namespace
 
-bool TRBOTraceOutput::Requested(const std::shared_ptr<const TRboTraceRequest>& request) {
+bool TRBOTraceOutput::Requested(const TRboTraceRequest* request) {
     return request ? request->Enabled() : TRboTraceRequest::FromEnvironment().Enabled();
 }
 
-TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx, const std::shared_ptr<const TRboTraceRequest>& request) {
+TRBOTraceOutput::TRBOTraceOutput(TRBOContext& ctx, const TRboTraceRequest* request) {
     const auto fallback = request ? TRboTraceRequest{} : TRboTraceRequest::FromEnvironment();
     const auto& destination = request ? *request : fallback;
     if (!destination.Enabled()) return;

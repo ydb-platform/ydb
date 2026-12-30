@@ -14,8 +14,8 @@ class TRBOTraceLog;
 
 class TRBOTraceOutput {
 public:
-    static bool Requested(const std::shared_ptr<const TRboTraceRequest>& request);
-    TRBOTraceOutput(TRBOContext& ctx, const std::shared_ptr<const TRboTraceRequest>& request);
+    static bool Requested(const TRboTraceRequest* request);
+    TRBOTraceOutput(TRBOContext& ctx, const TRboTraceRequest* request);
     ~TRBOTraceOutput();
 
     TRBOTraceOutput(const TRBOTraceOutput&) = delete;

@@ -206,7 +206,7 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
 
     TOptimizeExprSettings settings(&TypeCtx);
     const auto& transform = RboTransformer.TransformCtx;
-    const bool needTraceAst = TRBOTraceOutput::Requested(transform ? transform->RboTrace : nullptr);
+    const bool needTraceAst = TRBOTraceOutput::Requested(transform ? transform->RboTrace.get() : nullptr);
     if (needTraceAst) {
         if (!RboTraceRewriteSelectStarted) {
             KqpCtx.RboTraceAstBeforeRewriteSelect = input;
@@ -809,7 +809,7 @@ bool TKqpNewRBOTransformer::IsSuitableToRequestStatistics() {
 IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNode::TPtr input, TExprNode::TPtr& output, TExprContext& ctx) try {
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
-    TRBOTraceOutput traceOutput(rboCtx, TransformCtx ? TransformCtx->RboTrace : nullptr);
+    TRBOTraceOutput traceOutput(rboCtx, TransformCtx ? TransformCtx->RboTrace.get() : nullptr);
     SubmitQueryInputTrace(rboCtx, input);
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;

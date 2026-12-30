@@ -8,17 +8,27 @@ namespace NKikimr::NKqp {
 
 class TRuleTraceAttempt {
 public:
-    TRuleTraceAttempt(TRBOContext& ctx, TStringBuf ruleName);
+    TRuleTraceAttempt(TRBOContext& ctx, TStringBuf ruleName)
+        : Ctx(ctx.NeedToLog() ? &ctx : nullptr)
+    {
+        if (Ctx) Ctx->TraceLog.BeginRule(ruleName);
+    }
 
-    ~TRuleTraceAttempt();
+    ~TRuleTraceAttempt() {
+        if (Ctx) Ctx->TraceLog.EndRule();
+    }
 
     TRuleTraceAttempt(const TRuleTraceAttempt&) = delete;
     TRuleTraceAttempt& operator=(const TRuleTraceAttempt&) = delete;
 
-    void Submit(TOpRoot& root, TStringBuf stageName, bool applied);
+    void Submit(TOpRoot& root, TStringBuf stageName, bool applied) {
+        if (Ctx) SubmitActive(root, stageName, applied);
+    }
 
 private:
-    TRBOContext& Ctx;
+    void SubmitActive(TOpRoot& root, TStringBuf stageName, bool applied);
+
+    TRBOContext* const Ctx;
 };
 
 void SubmitQueryInputTrace(TRBOContext& ctx, const NYql::TExprNode::TPtr& input);

@@ -38,7 +38,6 @@ class TestWatermarks(TestYdsBase):
         ts = "CAST(ts AS Timestamp)" if shared_reading else '__ydb_write_time'
 
         sql = Rf'''
-            PRAGMA pq.Consumer="{CONSUMER}";
             PRAGMA ydb.OptValidateStreamingCheckpoints="FALSE";
             -- Cannot guarantee writing to a specific partition
             PRAGMA ydb.MaxTasksPerStage="1";
@@ -50,6 +49,7 @@ class TestWatermarks(TestYdsBase):
                     {ts} as hopTime
                 FROM {io.input}
                 WITH(
+                    CONSUMER="{CONSUMER}",
                     FORMAT=json_each_row,
                     SCHEMA(
                         ts String NOT NULL,
@@ -106,7 +106,6 @@ class TestWatermarks(TestYdsBase):
         ts = "CAST(ts AS Timestamp)" if shared_reading else '__ydb_write_time'
 
         sql = Rf'''
-            PRAGMA pq.Consumer="{CONSUMER}";
             PRAGMA ydb.OptValidateStreamingCheckpoints="FALSE";
             -- Cannot guarantee writing to a specific partition
             PRAGMA ydb.MaxTasksPerStage="{tasks}";
@@ -118,6 +117,7 @@ class TestWatermarks(TestYdsBase):
                     {ts} as hopTime
                 FROM {io.input}
                 WITH(
+                    CONSUMER="{CONSUMER}",
                     FORMAT=json_each_row,
                     SCHEMA(
                         ts String NOT NULL,

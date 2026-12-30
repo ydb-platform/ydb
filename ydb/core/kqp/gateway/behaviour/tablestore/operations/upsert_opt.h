@@ -15,6 +15,7 @@ private:
     bool SchemeNeedActualization = false;
     std::optional<bool> TieringNeedActualization;
     std::optional<TString> ScanReaderPolicyName;
+    std::optional<TString> CompactionResourcePool;
     std::optional<bool> DeduplicationEnabled;
     std::optional<bool> CacheBlobsAfterWrite;
     std::optional<bool> InsertOptionsBuildIndexesEnabled;

@@ -22,6 +22,7 @@ class IApplyAction;
 
 namespace NKikimr::NOlap {
 class IBlobsWritingAction;
+class TCompactionCpu;
 class TPortionInfo;
 class TPortionInfoConstructor;
 }   // namespace NKikimr::NOlap
@@ -202,8 +203,11 @@ struct TEvPrivate {
         YDB_READONLY_DEF(std::shared_ptr<NPrioritiesQueue::TAllocationGuard>, Guard);
 
     public:
-        TEvStartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& g)
+        const std::shared_ptr<NOlap::TCompactionCpu> Cpu;
+
+        TEvStartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllocationGuard>& g, std::shared_ptr<NOlap::TCompactionCpu> cpu = {})
             : Guard(g)
+            , Cpu(std::move(cpu))
         {
         }
     };

@@ -31,7 +31,8 @@ public:
     // TODO: hand out an RAII guard instead of a bare pair,
     //       so that skipping the release becomes impossible to express.
     std::optional<TDuration> TryStartExecution(TMonotonic now);
-    void StopExecution();
+    // A caller which holds its permit across asynchronous I/O can report the measured worker CPU.
+    void StopExecution(std::optional<TDuration> cpuTime = std::nullopt);
     void NotifyResumed(bool byScheduler);
     void RegisterForResume(const NActors::TActorId& actorId);
     void RegisterForResume(std::function<void()> resume);

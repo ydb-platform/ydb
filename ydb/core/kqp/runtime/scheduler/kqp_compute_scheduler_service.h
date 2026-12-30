@@ -51,9 +51,10 @@ public:
 
     NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
         const NHdrf::TQueryId& queryId);
+    // With requireConfiguredPool, a pool which is not configured as a leaf gives an empty result instead of an exception.
     std::pair<NHdrf::NDynamic::TQueryPtr, TSchedulableMemoryPtr> AddOrUpdateQuery(
         const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
-        const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand);
+        const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand, bool requireConfiguredPool = false);
     NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     bool RemoveQuery(const NHdrf::TQueryId& queryId, bool isForceRemove = false);
 

@@ -117,6 +117,8 @@ public:
         Events.emplace_back(std::move(container));
     }
 
+    bool HasReadLockForTable(TSchemeShardLocalPathId pathId) const;
+
     void SetBroken() {
         SharingInfo->SetBroken();
     }
@@ -262,6 +264,7 @@ public:
     void BreakConflictingTxs(const TLockFeatures& lock);
     void BreakConflictingTxs(const ui64 lockId);
 
+    void BreakReadLocksForTable(TSchemeShardLocalPathId pathId);
     void BreakUnplannedLocksForTable(TColumnShard& owner, const TSchemeShardLocalPathId pathId);
 
     std::optional<ui64> GetLockForTx(const ui64 txId) const;

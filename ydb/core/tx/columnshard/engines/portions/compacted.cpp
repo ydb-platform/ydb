@@ -8,9 +8,9 @@ namespace NKikimr::NOlap {
 
 void TCompactedPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::SPLIT_COMPACTED);
-    AFL_VERIFY(GetAppeared().Valid());
+    AFL_VERIFY(GetAppearanceSnapshotVerified().Valid());
     auto* compactedProto = metaProto.MutableCompactedPortion();
-    GetAppeared().SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
+    GetAppearanceSnapshotVerified().SerializeToProto(*compactedProto->MutableAppearanceSnapshot());
     using IndexPortions = NColumnShard::Schema::IndexPortions;
     const auto removeSnapshot = GetRemoveSnapshotOptional();
     db.Table<IndexPortions>()

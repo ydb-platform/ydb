@@ -170,6 +170,12 @@ void TGranuleMeta::UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& port
         AFL_VERIFY(!Portions.contains(portion->GetPortionId()));
         AddInsertedPortion(std::static_pointer_cast<TWrittenPortionInfo>(portion), /*onLoad=*/true);
     } else {
+        if (!Truncates.empty() && !portion->HasRemoveSnapshot()) {
+            const auto truncate = Truncates.lower_bound(portion->GetAppearanceSnapshotVerified());
+            if (truncate != Truncates.end()) {
+                portion->SetRemoveSnapshot(*truncate);
+            }
+        }
         auto portionId = portion->GetPortionId();
         AFL_VERIFY(Portions.emplace(portionId, portion).second);
         if (IntervalTree) {

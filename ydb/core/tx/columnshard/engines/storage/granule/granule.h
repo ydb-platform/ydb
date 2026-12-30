@@ -18,6 +18,8 @@
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
+#include <set>
+
 namespace NKikimr::NOlap {
 
 namespace NLoading {
@@ -32,6 +34,7 @@ class TColumnEngineForLogs;
 class TGranuleMeta: TNonCopyable {
 private:
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
+    std::set<TSnapshot> Truncates;
     // LocalDB metadata is erased, but the portion stays in memory until Complete.
     THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
@@ -243,7 +246,7 @@ public:
     }
 
     bool IsErasable() const {
-        return Portions.empty() && InsertedPortions.empty() && LoadedKeyRanges.CoversAll();
+        return Portions.empty() && InsertedPortions.empty() && Truncates.empty() && LoadedKeyRanges.CoversAll();
     }
 
     void OnCompactionStarted();
@@ -264,6 +267,26 @@ public:
 
     bool LoadsChunksAtStart() const {
         return MetadataMemoryManager->LoadsChunksAtStart();
+    }
+
+    void AddTruncate(const TSnapshot& snapshot) {
+        AFL_ENSURE(snapshot.Valid());
+        AFL_ENSURE(Truncates.emplace(snapshot).second);
+    }
+
+    void EraseTruncate(const TSnapshot& snapshot) {
+        AFL_ENSURE(Truncates.erase(snapshot));
+    }
+
+    const std::set<TSnapshot>& GetTruncates() const {
+        return Truncates;
+    }
+
+    std::optional<TSnapshot> GetLastTruncate() const {
+        if (Truncates.empty()) {
+            return std::nullopt;
+        }
+        return *Truncates.rbegin();
     }
 
     void UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion);

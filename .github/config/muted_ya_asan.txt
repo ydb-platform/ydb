@@ -12,6 +12,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestRandomized
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadSomeAliveInactiveMirror3dcMemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs unittest.[*/*] chunk
 ydb/core/fq/libs/wasm_services/ut TFqWasmModuleTest.ProfileJsonStackHandlesLongStringsWithinResponseLimit
+ydb/core/health_check/ut THealthCheckTest.BridgeConvertedGroupWithDisconnectedPile
 ydb/core/health_check/ut unittest.[*/*] chunk
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery07
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery08
@@ -47,6 +48,7 @@ ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFold-ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTime+ColumnStore
+ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeFromColumn-ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer+ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer-ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeWithRandom-ColumnStore
@@ -78,6 +80,7 @@ ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSnapshotRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSnapshotRW
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStaleRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationStrictSerializableRW
+ydb/core/kqp/ut/tx KqpTxCommitTimestampCdc.SingleShardWrite
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.MissingTableMatchesDelete+UseQueryService
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.SystemViewRejected+UseQueryService+RealSystemViewPaths
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.UpdateAfterUnsafeTruncateInTransaction+UseQueryService-UseBatch
@@ -104,6 +107,7 @@ ydb/core/tx/columnshard/ut_rw unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanEnqueuesZeroRecords
 ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.WriteSeqNumsAncestorContinuationAfterCurrentShardRejected
+ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.WriteSeqNumsMergedAncestorChainsInterleaved
 ydb/core/tx/datashard/ut_locks_transfer unittest.sole chunk
 ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldRejectReplicationChangesWhenChangesQueueItemsLimitIsLoweredAtRuntime
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
@@ -131,6 +135,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.CreateCompletionKeepsFailedSiblingBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootDropsOwnDstOfPathlessAlter
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootFinishesDstCreate
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionDropsOwnDstOfPathlessAlter
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForIndexStreamCreateOfParkedTable
@@ -285,6 +290,7 @@ ydb/tests/functional/audit test_canonical_records.py.test_dstool_evict_vdisk_grp
 ydb/tests/functional/audit test_heartbeat.py.TestHeartbeat.test_dynamic_node
 ydb/tests/functional/dstool py3test.sole chunk
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_capacity_metrics
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[unhealthy]
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_legacy_api
 ydb/tests/functional/hive py3test.[*/*] chunk

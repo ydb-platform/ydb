@@ -11,6 +11,7 @@ TEST_SRCS(
     test_min_max_index.py
     test_nullable_pk.py
     test_rename_table.py
+    test_truncate_table.py
     test_compression.py
     test_cut_history.py
     test_move_data.py

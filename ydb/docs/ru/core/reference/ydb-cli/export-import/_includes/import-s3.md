@@ -14,9 +14,7 @@
 
 ## Восстановление резервной копии в формате Apache Parquet {#parquet}
 
-{% include [parquet-import-experimental-warning](../../../../_includes/parquet-import-experimental-warning.md) %}
-
-Для восстановления [резервной копии в формате Parquet, созданной командой `export s3`](../export-s3.md#parquet), на кластере назначения требуется сервер {{ ydb-short-name }} версии 26.4 или выше. [Проверьте, что флаг `enable_import_in_parquet` включён](../../../configuration/feature_flags.md#check-availability) на этом кластере.
+Для восстановления [резервной копии в формате Parquet, созданной командой `export s3`](../export-s3.md#parquet), на кластере назначения требуется сервер {{ ydb-short-name }} версии 26.4 или выше.
 
 Укажите префикс резервной копии в S3. Сервер автоматически определит [формат данных таблиц](../file-structure.md#datafiles). Команда `import s3` использует схему и метаданные таблицы из резервной копии и не принимает параметр `--file-format`.
 

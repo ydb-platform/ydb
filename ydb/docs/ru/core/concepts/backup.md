@@ -35,6 +35,10 @@
 
 Команды [`{{ ydb-cli }} export s3`](../reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} import s3`](../reference/ydb-cli/export-import/import-s3.md) позволяют выгружать и загружать данные во внешнее S3-совместимое хранилище.
 
+Экспорт и импорт в формате Apache Parquet включены по умолчанию. Команда `export s3` сохраняет данные таблиц в формате CSV. Чтобы выбрать Parquet, укажите параметр [`--file-format parquet`](../reference/ydb-cli/export-import/export-s3.md#parquet). При [восстановлении резервной копии](../reference/ydb-cli/export-import/import-s3.md#parquet) команда `import s3` определяет формат автоматически.
+
+Если формат Parquet недоступен, [проверьте значения флагов](../reference/configuration/feature_flags.md#check-availability) `enable_export_in_parquet` на исходном кластере и `enable_import_in_parquet` на кластере назначения.
+
 Подходит для:
 
 - аварийного восстановления (данные хранятся вне кластера);

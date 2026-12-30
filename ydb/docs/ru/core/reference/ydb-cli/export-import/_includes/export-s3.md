@@ -55,9 +55,7 @@
 
 #### Apache Parquet {#parquet}
 
-{% include [parquet-export-experimental-warning](../../../../_includes/parquet-export-experimental-warning.md) %}
-
-Чтобы выгрузить данные таблиц в [формате Apache Parquet](../file-structure.md#parquet), укажите `--file-format parquet`. Для этого требуются [{{ ydb-short-name }} CLI версии 2.36.0](../../../../changelog-cli.md#2-36-0) или выше и сервер {{ ydb-short-name }} версии 26.3 или выше. [Проверьте, что флаг `enable_export_in_parquet` включён](../../../configuration/feature_flags.md#check-availability) на исходном кластере.
+Чтобы выгрузить данные таблиц в [формате Apache Parquet](../file-structure.md#parquet), укажите `--file-format parquet`. Для этого требуются [{{ ydb-short-name }} CLI версии 2.36.0](../../../../changelog-cli.md#2-36-0) или выше и сервер {{ ydb-short-name }} версии 26.3 или выше.
 
 Параметр `--parquet-row-group-size ROWS` задаёт максимальное число строк в одной группе Parquet. Он доступен только с `--file-format parquet` и принимает целые значения от `1` до `10000000` (по умолчанию `10000`). Сервер начинает новую группу раньше, если размер группы при добавлении следующей строки превысит лимит (по умолчанию 32 МиБ).
 

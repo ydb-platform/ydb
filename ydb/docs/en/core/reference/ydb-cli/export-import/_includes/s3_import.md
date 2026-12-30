@@ -14,9 +14,7 @@ To load additional data into existing tables from an uncompressed CSV backup in 
 
 ## Restoring a backup in Apache Parquet format {#parquet}
 
-{% include [parquet-import-experimental-warning](../../../../_includes/parquet-import-experimental-warning.md) %}
-
-To restore a [Parquet backup created with `export s3`](../export-s3.md#parquet), use {{ ydb-short-name }} server 26.4 or later on the destination cluster. [Check that the `enable_import_in_parquet` flag is enabled](../../../configuration/feature_flags.md#check-availability) on that cluster.
+To restore a [Parquet backup created with `export s3`](../export-s3.md#parquet), use {{ ydb-short-name }} server 26.4 or later on the destination cluster.
 
 Specify the S3 prefix of the backup. The server detects the [table data format](../file-structure.md#datafiles) automatically. The `import s3` command reads the table schema and metadata from the backup and takes no `--file-format` parameter.
 

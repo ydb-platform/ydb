@@ -92,8 +92,6 @@ Each line contains one table row. The files have no header row. String values ar
 
 ### Apache Parquet {#parquet}
 
-{% include [parquet-export-experimental-warning](../../../../_includes/parquet-export-experimental-warning.md) %}
-
 With [`export s3 --file-format parquet`](../export-s3.md#parquet), {{ ydb-short-name }} writes table data to `data_00.parquet`, `data_01.parquet`, and so on. Each file stores data by column within groups of rows. The table schema and metadata remain in `scheme.pb` and `metadata.json`.
 
 Zstandard compression applies inside the Parquet file, so the extension remains `.parquet`. To verify the [file checksum](#file-checksums), use the file as exported.

@@ -57,9 +57,7 @@ An alternative way to specify the list of objects is supported:
 
 #### Apache Parquet {#parquet}
 
-{% include [parquet-export-experimental-warning](../../../../_includes/parquet-export-experimental-warning.md) %}
-
-To export table data in [Apache Parquet format](../file-structure.md#parquet), specify `--file-format parquet`. This option requires [{{ ydb-short-name }} CLI 2.36.0](../../../../changelog-cli.md#2-36-0) or later and {{ ydb-short-name }} server 26.3 or later. [Check that the `enable_export_in_parquet` flag is enabled](../../../configuration/feature_flags.md#check-availability) on the source cluster.
+To export table data in [Apache Parquet format](../file-structure.md#parquet), specify `--file-format parquet`. This option requires [{{ ydb-short-name }} CLI 2.36.0](../../../../changelog-cli.md#2-36-0) or later and {{ ydb-short-name }} server 26.3 or later.
 
 `--parquet-row-group-size ROWS` sets the maximum number of rows in a Parquet row group. This option is available only with `--file-format parquet` and accepts integers from `1` to `10000000` (default `10000`). The server starts a new group earlier if adding another row would exceed the size limit (32 MiB by default).
 

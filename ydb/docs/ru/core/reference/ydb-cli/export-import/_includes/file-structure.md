@@ -127,8 +127,6 @@
 
 ### Apache Parquet {#parquet}
 
-{% include [parquet-export-experimental-warning](../../../../_includes/parquet-export-experimental-warning.md) %}
-
 При выгрузке командой [`export s3 --file-format parquet`](../export-s3.md#parquet) {{ ydb-short-name }} записывает данные таблицы в файлы `data_00.parquet`, `data_01.parquet` и так далее. Внутри каждой группы строк данные хранятся по столбцам. Схема и метаданные таблицы по-прежнему хранятся в файлах `scheme.pb` и `metadata.json`.
 
 Сжатие Zstandard применяется внутри файла Parquet, поэтому расширение `.parquet` сохраняется. Для проверки [контрольной суммы файла](#file-checksums) используйте файл в том виде, в котором он был выгружен.

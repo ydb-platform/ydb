@@ -1,0 +1,1 @@
+Fixed `ydb tools restore` moving view references outside the destination database when restoring into a shallower directory. The CLI warns when it skips parent path segments to stay inside the database.

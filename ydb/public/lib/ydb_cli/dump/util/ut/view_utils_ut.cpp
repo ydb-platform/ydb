@@ -1,10 +1,46 @@
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
 
 #include <library/cpp/testing/unittest/registar.h>
-
 #include <yql/essentials/public/issue/yql_issue.h>
 
 namespace NYdb::NDump {
+
+Y_UNIT_TEST_SUITE(AbsolutePathRewrite) {
+    Y_UNIT_TEST(KeepRelativePosition) {
+        UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/src/sub/t", "/src", "/dst"), "/dst/sub/t");
+        UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/src/shared/t", "/src/a", "/dst/b"), "/dst/shared/t");
+        UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/src", "/src", "/"), "/");
+        UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/src/t", "/", "/dst"), "/dst/src/t");
+        UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/src//t", "/src/", "/src"), "/src//t");
+    }
+
+    Y_UNIT_TEST(NormalizeSlashesAndLegacyBackupRoot) {
+        NYql::TIssues issues;
+        const auto path = RewriteAbsolutePath("/old//src/t", "old/src", "/new//copy/", "/old/", "/new", &issues);
+        UNIT_ASSERT_VALUES_EQUAL(path, "/new/copy/t");
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+    }
+
+    Y_UNIT_TEST(KeepPathsOutsideSourceDatabaseAndPathsWithDotSegments) {
+        for (const auto* path : { "/old2/src/t", "/old/../t", "/old/src/./t", "/old/src/../t" }) {
+            NYql::TIssues issues;
+            UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath(path, "/old/src", "/new/dst", "/old", "/new", &issues), path);
+            UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+            UNIT_ASSERT(issues.back().Severity == NYql::TSeverityIds::S_WARNING);
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), path);
+        }
+    }
+
+    Y_UNIT_TEST(InvalidRootsLeaveReferenceUnchanged) {
+        for (const auto* root : { "/new2/dst", "/new/../dst", "/new/a/./dst" }) {
+            NYql::TIssues issues;
+            UNIT_ASSERT_VALUES_EQUAL(RewriteAbsolutePath("/old/src/t", "/old/src", root, "/old", "/new", &issues), "/old/src/t");
+            UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "restore root");
+        }
+    }
+}
 
 Y_UNIT_TEST_SUITE(ViewDump) {
     Y_UNIT_TEST(ComputedTablePathNeedsManualReviewBeforeMovingTheView) {
@@ -43,6 +79,29 @@ Y_UNIT_TEST_SUITE(ViewDump) {
         UNIT_ASSERT_STRING_CONTAINS(query, "`../orders`");
         UNIT_ASSERT_STRING_CONTAINS(query, "`/Root/copy/returns`");
         UNIT_ASSERT(!query.Contains("/Root/shop/"));
+    }
+
+    Y_UNIT_TEST(RestoreViewIntoShallowerDirectory) {
+        NYql::TIssues issues;
+        auto query = BuildCreateViewQuery("v", "/old/a/b/v", "SELECT * FROM `/old/shared/t`", "/old", "/old/a/b", issues);
+        UNIT_ASSERT_C(!query.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(query, "/new", "/new/copy", "/new/copy/v", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(query, "`/new/shared/t`");
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), 1);
+        UNIT_ASSERT(issues.back().Severity == NYql::TSeverityIds::S_WARNING);
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "skipped 1 path segment");
+    }
+
+    Y_UNIT_TEST(RestoreViewPrefixAtDatabaseRoot) {
+        NYql::TIssues issues;
+        auto query = BuildCreateViewQuery("v", "/old/a/b/v", R"(
+            PRAGMA TablePathPrefix = '/old/shared';
+            SELECT * FROM `t`;
+        )", "/old", "/old/a/b", issues);
+        UNIT_ASSERT_C(!query.empty() && issues.Empty(), issues.ToString());
+        UNIT_ASSERT_C(RewriteCreateViewQuery(query, "/new", /* restoreRootIsDatabase */ true, "/new/v", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(query, "TablePathPrefix = '/new/shared'");
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "skipped 2 path segments");
     }
 }
 

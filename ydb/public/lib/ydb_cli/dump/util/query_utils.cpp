@@ -1,141 +1,198 @@
 #include "query_utils.h"
 
-#include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
-#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
-#include <yql/essentials/sql/settings/translation_settings.h>
-#include <yql/essentials/sql/v1/format/sql_format.h>
-#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
-#include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
-#include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
-#include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
-#include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
-#include <yql/essentials/public/issue/yql_issue.h>
+#include <ydb/public/lib/ydb_cli/common/ydb_path.h>
 
 #include <library/cpp/protobuf/util/simple_reflection.h>
-
+#include <re2/re2.h>
 #include <util/folder/pathsplit.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/strip.h>
-
-#include <re2/re2.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/sql/settings/translation_settings.h>
+#include <yql/essentials/sql/v1/format/sql_format.h>
+#include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
+#include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
+#include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
+#include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/sql/v1/proto_parser/proto_parser.h>
 
 #include <format>
+#include <optional>
 
 namespace NYdb::NDump {
 
 using namespace NSQLv1Generated;
 
-
-TPathSplitUnix RewriteAbsolutePath(const TPathSplitUnix& pathSplit, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    TPathSplitUnix backupRootSplit(backupRoot);
-
-    size_t matchedParts = 0;
-    while (matchedParts < pathSplit.size() && matchedParts < backupRootSplit.size()
-        && pathSplit[matchedParts] == backupRootSplit[matchedParts]
-    ) {
-        ++matchedParts;
-    }
-
-    TPathSplitUnix restoreRootSplit(restoreRoot);
-    for (size_t unmatchedParts = matchedParts + 1; unmatchedParts <= backupRootSplit.size(); ++unmatchedParts) {
-        restoreRootSplit.AppendComponent("..");
-    }
-
-    return restoreRootSplit.AppendMany(pathSplit.begin() + matchedParts, pathSplit.end());
-}
-
-TString RewriteAbsolutePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    if (backupRoot == restoreRoot) {
-        return TString(path);
-    }
-
-    TPathSplitUnix pathSplit(path);
-    return RewriteAbsolutePath(pathSplit, backupRoot, restoreRoot).Reconstruct();
-}
-
 namespace {
 
-struct TPathRewriter {
-    const TString Database;
-    const TStringBuf BackupRoot;
-    const TStringBuf RestoreRoot;
-    const TStringBuf BackupPathPrefix;
-    const TStringBuf RestorePathPrefix;
-
-    static TString BuildDatabaseToken(TStringBuf database) {
-        if (database) {
-            return TStringBuilder() << "`" << database << "/";
-        } else {
-            return "";
-        }
-    }
-
-    static bool IsAbsolutePath(TStringBuf path) {
-        return path.StartsWith("`/") && path.EndsWith('`');
-    }
-
-    bool IsInDatabase(TStringBuf path) const {
-        return path.StartsWith(Database);
-    }
-
-    TString RewriteAbsolutePath(TStringBuf path) const {
-        if (BackupRoot == RestoreRoot) {
-            return TString(path);
-        }
-
-        return TStringBuilder() << '`' << NDump::RewriteAbsolutePath(path.Skip(1).Chop(1), BackupRoot, RestoreRoot) << '`';
-    }
-
-    TPathSplitUnix BuildAbsolutePath(TStringBuf path) const {
-        Y_DEBUG_ABORT_UNLESS(!IsAbsolutePath(path));
-        if (path.StartsWith('`')) {
-            Y_DEBUG_ABORT_UNLESS(path.EndsWith('`'));
-            path.Skip(1).Chop(1);
-        }
-        TPathSplitUnix prefixSplit(BackupPathPrefix);
-        TPathSplitUnix pathSplit(path);
-        prefixSplit.AppendMany(pathSplit.begin(), pathSplit.end());
-        return prefixSplit;
-    }
-
-    TString BuildRelativePath(const TPathSplitUnix& absoluteSplit) const {
-        Y_DEBUG_ABORT_UNLESS(absoluteSplit.IsAbsolute);
-        TPathSplitUnix relativeSplit;
-        TPathSplitUnix prefixSplit(RestorePathPrefix);
-        size_t matchedParts = 0;
-        while (matchedParts < size(absoluteSplit) && matchedParts < size(prefixSplit) && absoluteSplit[matchedParts] == prefixSplit[matchedParts]) {
-            // skip equal path components
-            ++matchedParts;
-        }
-        for (size_t unmatchedParts = matchedParts; unmatchedParts < size(prefixSplit); ++unmatchedParts) {
-            relativeSplit.AppendComponent("..");
-        }
-        relativeSplit.AppendMany(absoluteSplit.begin() + matchedParts, absoluteSplit.end());
-        return relativeSplit.Reconstruct();
-    }
-
+class TAbsolutePathRewriter {
 public:
-    explicit TPathRewriter(TStringBuf database, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix)
-        : Database(BuildDatabaseToken(database))
+    TAbsolutePathRewriter(
+        const TString& backupDatabase, const TString& restoreDatabase, TStringBuf backupRoot, TStringBuf restoreRoot, NYql::TIssues& issues)
+        : BackupDatabase(NConsoleClient::CanonizeYdbPath(backupDatabase))
+        , RestoreDatabase(NConsoleClient::CanonizeYdbPath(restoreDatabase))
         , BackupRoot(backupRoot)
         , RestoreRoot(restoreRoot)
+        , Issues(issues)
+    {
+        // Older dumps can omit the leading slash of an absolute backup root.
+        if (BackupRoot && !BackupRoot.StartsWith('/')) {
+            BackupRoot.prepend('/');
+        }
+
+        SetupRootPath(BackupRoot, BackupDatabase, "backup", BackupRootSplit);
+        SetupRootPath(RestoreRoot, RestoreDatabase, "restore", RestoreRootSplit);
+    }
+
+    TString RelocateAbsolute(const TString& path) const {
+        return RelocateAbsolutePath(path).value_or(path);
+    }
+
+protected:
+    static std::pair<TPathSplitUnix, size_t> AbsolutePathToRelative(const TPathSplitUnix& absolutePath, const TPathSplitUnix& relativeToPath) {
+        size_t matchedParts = 0;
+        while (matchedParts < absolutePath.size() && matchedParts < relativeToPath.size() &&
+               absolutePath[matchedParts] == relativeToPath[matchedParts]) {
+            ++matchedParts;
+        }
+
+        TPathSplitUnix relativePathSplit;
+        for (size_t i = matchedParts; i < relativeToPath.size(); ++i) {
+            relativePathSplit.AppendComponent("..");
+        }
+
+        relativePathSplit.AppendMany(absolutePath.begin() + matchedParts, absolutePath.end());
+        return { relativePathSplit, relativeToPath.size() - matchedParts };
+    }
+
+    std::optional<TString> RelocateAbsolutePath(const TString& path) const {
+        if (InvalidPathsReason) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << ": " << InvalidPathsReason);
+            return std::nullopt;
+        }
+
+        if (BackupRoot == RestoreRoot) {
+            return path;
+        }
+
+        const auto canonizedPath = NConsoleClient::CanonizeYdbPath(path);
+        TStringBuf pathBuf(canonizedPath);
+        if (!pathBuf.SkipPrefix(BackupDatabase) || (pathBuf && !pathBuf.StartsWith('/'))) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << " outside backup database " << BackupDatabase.Quote());
+            return std::nullopt;
+        }
+
+        const TPathSplitUnix pathSplit(pathBuf);
+        if (!IsPathCanonized(pathBuf, pathSplit)) {
+            Warn(TStringBuilder() << "Skipping path " << path.Quote() << " that contains dot segments");
+            return std::nullopt;
+        }
+
+        auto [relativePath, unmatchedParts] = AbsolutePathToRelative(pathSplit, BackupRootSplit);
+        if (unmatchedParts > RestoreRootSplit.size()) {
+            unmatchedParts -= RestoreRootSplit.size();
+            Warn(TStringBuilder() << "Path " << path.Quote() << " resolves outside restore database "
+                                  << (RestoreDatabase ? RestoreDatabase.Quote() : "\"/\"") << " from restore folder " << RestoreRoot.Quote()
+                                  << ", skipped " << unmatchedParts << (unmatchedParts == 1 ? " path segment" : " path segments"));
+        } else {
+            unmatchedParts = 0;
+        }
+
+        return JoinPathWithDatabase(
+            RestoreDatabase, TPathSplitUnix(RestoreRootSplit).AppendMany(relativePath.begin() + unmatchedParts, relativePath.end()));
+    }
+
+private:
+    void Warn(const TString& message) const {
+        Issues.AddIssue(message);
+        Issues.back().Severity = NYql::TSeverityIds::S_WARNING;
+    }
+
+    static TString JoinPathWithDatabase(const TString& database, const TPathSplitUnix& path) {
+        const auto joined = NConsoleClient::CanonizeYdbPath(NConsoleClient::JoinYdbPath({ database, path.Reconstruct() }));
+        return joined.empty() ? TString("/") : joined;
+    }
+
+    static bool IsPathCanonized(TStringBuf path, const TPathSplitUnix& pathSplit) {
+        return path == pathSplit.Reconstruct() && (pathSplit.empty() || pathSplit.front() != "..");
+    }
+
+    void SetupRootPath(TString& path, const TString& database, TStringBuf name, TPathSplitUnix& destination) {
+        if (path && !path.StartsWith('/') && !database) {
+            InvalidPathsReason = TStringBuilder() << "cannot resolve relative " << name << " root " << path.Quote() << " without a database";
+            return;
+        }
+
+        path = NConsoleClient::CanonizeYdbPath(path);
+
+        TStringBuf pathBuf(path);
+        if (!pathBuf.SkipPrefix(database) || (pathBuf && !pathBuf.StartsWith('/'))) {
+            InvalidPathsReason = TStringBuilder()
+                                 << name << " root " << path.Quote() << " is outside " << name << " database " << database.Quote();
+            return;
+        }
+
+        if (pathBuf) {
+            destination = TPathSplitUnix(pathBuf);
+            if (!IsPathCanonized(pathBuf, destination)) {
+                InvalidPathsReason = TStringBuilder() << name << " root " << path.Quote() << " contains dot segments";
+                return;
+            }
+        }
+    }
+
+    const TString BackupDatabase;
+    const TString RestoreDatabase;
+    // The path splits hold views into these strings.
+    TString BackupRoot;
+    TString RestoreRoot;
+    TPathSplitUnix BackupRootSplit;
+    TPathSplitUnix RestoreRootSplit;
+    TString InvalidPathsReason;
+    NYql::TIssues& Issues;
+};
+
+class TPathRewriter final: public TAbsolutePathRewriter {
+public:
+    TPathRewriter(const TString& backupDatabase, const TString& restoreDatabase, TStringBuf backupRoot, TStringBuf restoreRoot,
+        TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues)
+        : TAbsolutePathRewriter(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues)
         , BackupPathPrefix(backupPathPrefix)
         , RestorePathPrefix(restorePathPrefix)
     {
     }
 
-    TString operator()(const TString& path) const {
-        if (IsAbsolutePath(path)) {
-            if (!Database || IsInDatabase(path)) {
-                return RewriteAbsolutePath(path);
+    TString operator()(const TString& token) const {
+        TStringBuf path(token);
+        if (path.StartsWith('`') && path.EndsWith('`')) {
+            path.Skip(1).Chop(1);
+            if (path.StartsWith('/')) {
+                return TStringBuilder() << '`' << RelocateAbsolute(TString(path)) << '`';
             }
-        } else if (!BackupPathPrefix.empty() && !RestorePathPrefix.empty()) {
-            return TStringBuilder() << '`' << BuildRelativePath(NDump::RewriteAbsolutePath(BuildAbsolutePath(path), BackupRoot, RestoreRoot)) << '`';
         }
 
-        return path;
+        if (!BackupPathPrefix || !RestorePathPrefix) {
+            return token;
+        }
+
+        TPathSplitUnix prefix(BackupPathPrefix);
+        prefix.IsAbsolute = true;
+        const auto absolute = prefix.ParsePart(path).Reconstruct();
+        const auto relocated = RelocateAbsolutePath(absolute);
+        if (!relocated) {
+            return token;
+        }
+
+        const auto relative = AbsolutePathToRelative(TPathSplitUnix(*relocated), TPathSplitUnix(RestorePathPrefix)).first.Reconstruct();
+        return TStringBuilder() << '`' << relative << '`';
     }
+
+private:
+    const TStringBuf BackupPathPrefix;
+    const TStringBuf RestorePathPrefix;
 };
 
 struct TTokenCollector {
@@ -247,7 +304,7 @@ TString GetToken(TStringInput query, TStringBuf pattern) {
     return "";
 }
 
-} // anonymous
+}   // namespace
 
 TString GetBackupRoot(const TString& query) {
     return GetToken(query, R"(-- backup root: ")");
@@ -341,31 +398,31 @@ bool ValidateTableRefs(const TRule_sql_query& query, NYql::TIssues& issues) {
     return tableRefValidator.Issues.Empty();
 }
 
-template <typename TRef>
-TString RewriteRefs(const TRule_sql_query& query, TStringBuf db, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix) {
-    TTokenCollector tokenCollector(TPathRewriter(db, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix));
-    VisitAllFields<TRef>(query, tokenCollector);
-    return tokenCollector.Tokens;
+TString RewriteAbsolutePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase,
+    const TString& restoreDatabase, NYql::TIssues* issues) {
+    NYql::TIssues ignored;
+    return TAbsolutePathRewriter(backupDatabase, restoreDatabase, backupRoot, restoreRoot, issues ? *issues : ignored)
+        .RelocateAbsolute(TString(path));
 }
 
 template <typename TRef>
-bool RewriteRefs(TString& queryStr, TStringBuf db, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues) {
+bool RewriteRefs(TString& queryStr, const TString& backupDatabase, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix,
+    TStringBuf restorePathPrefix, NYql::TIssues& issues, const TString& restoreDatabase = {}) {
     TRule_sql_query queryProto;
     if (!SqlToProtoAst(queryStr, queryProto, issues)) {
         return false;
     }
 
-    const auto rewrittenQuery = RewriteRefs<TRef>(queryProto, db, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix);
-    // formatting here is necessary for the view to have pretty text inside it after the creation
-    if (!Format(rewrittenQuery, queryStr, issues)) {
-        return false;
-    }
-
-    return true;
+    const TPathRewriter paths(backupDatabase, restoreDatabase, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues);
+    TTokenCollector tokenCollector(std::cref(paths));
+    VisitAllFields<TRef>(queryProto, tokenCollector);
+    return Format(tokenCollector.Tokens, queryStr, issues);
 }
 
-bool RewriteTableRefs(TString& query, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues) {
-    return RewriteRefs<TRule_an_id_table>(query, "", backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues);
+bool RewriteTableRefs(TString& query, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix,
+    NYql::TIssues& issues, const TString& backupDatabase, const TString& restoreDatabase) {
+    return RewriteRefs<TRule_an_id_table>(
+        query, backupDatabase, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues, restoreDatabase);
 }
 
 bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& issues) {

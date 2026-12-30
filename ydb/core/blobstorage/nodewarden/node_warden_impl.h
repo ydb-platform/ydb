@@ -646,6 +646,7 @@ namespace NKikimr::NStorage {
             ui64 ScrubCookieForController = 0; // cookie used to communicate with BS_CONTROLLER
 
             std::optional<NKikimrBlobStorage::TVDiskMetrics> VDiskMetrics;
+            TInstant DiskResourceDeadline = TInstant::Zero();
             ui64 LastSpaceSequence = 0; // VDiskSpaceSequence of the last applied space color report of the VDisk
 
             // this flag is only used to cooperate between PDisk and VDisk code while processing service set update;

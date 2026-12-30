@@ -75,6 +75,7 @@ ui64 TBsCostTracker::GetBucketCapacity() const {
 
 void TBsCostTracker::CountRequest(ui64 cost) {
     Bucket.Take(cost, GetBucketCapacity());
+    PendingDiskCostNs.fetch_add(cost, std::memory_order_relaxed);
 }
 
 void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCount) {
@@ -82,20 +83,56 @@ void TBsCostTracker::UpdatePDiskParameters(ui32 numOwners, ui32 expectedSlotCoun
     const ui64 diskTimeAvailable = totalTime / numOwners;
     Bucket.SetReplenishmentRate(diskTimeAvailable);
     MonGroup->DiskTimeAvailableCtr() = static_cast<i64>(diskTimeAvailable);
+    ui64 available = diskTimeAvailable;
     if (expectedSlotCount > 0) {
-        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(totalTime / expectedSlotCount);
+        available = totalTime / expectedSlotCount;
+        MonGroup->DiskTimeFairShareNs() = static_cast<i64>(available);
     }
+    DiskResourceAvailable.store(available, std::memory_order_relaxed);
 }
 
-void TBsCostTracker::PublishBurstCounters() {
+std::optional<ui64> TBsCostTracker::GetDiskResourceAvailable() const {
+    const ui64 available = DiskResourceAvailable.load(std::memory_order_relaxed);
+    if (available == UnknownDiskResourceAvailable) {
+        return std::nullopt;
+    }
+    return available;
+}
+
+void TBsCostTracker::PublishDiskResourceValues(const TVDiskResourceValues& values) {
+    PublishedDiskResourceAvailable.store(values.DiskResourceAvailable, std::memory_order_relaxed);
+    PublishedDiskResourceConsumed.store(values.DiskResourceConsumed, std::memory_order_relaxed);
+    PublishedBurstDurationRatio.store(values.BurstDurationRatio, std::memory_order_relaxed);
+    // Publishing the time last makes the gauges visible before readers see a fresh timestamp.
+    PublishedObservationTimeUs.store(values.ObservedAtUs, std::memory_order_release);
+}
+
+std::optional<TVDiskResourceValues> TBsCostTracker::GetPublishedDiskResourceValues() const {
+    const ui64 observedAtUs = PublishedObservationTimeUs.load(std::memory_order_acquire);
+    if (!observedAtUs) {
+        return std::nullopt;
+    }
+    return TVDiskResourceValues{
+        .DiskResourceAvailable = PublishedDiskResourceAvailable.load(std::memory_order_relaxed),
+        .DiskResourceConsumed = PublishedDiskResourceConsumed.load(std::memory_order_relaxed),
+        .BurstDurationRatio = PublishedBurstDurationRatio.load(std::memory_order_relaxed),
+        .ObservedAtUs = observedAtUs,
+    };
+}
+
+TBsCostTracker::TResourceCounters TBsCostTracker::TakeResourceCounters() {
     Bucket.SetCapacity(GetBucketCapacity());
-    const auto [greenNs, redNs] = Bucket.OverflowStats();
-    const ui64 greenMs = greenNs / 1'000'000;
-    const ui64 redMs = redNs / 1'000'000;
-    MonGroup->BurstDetector_greenMs() += static_cast<i64>(greenMs - PublishedGreenMs);
-    MonGroup->BurstDetector_redMs() += static_cast<i64>(redMs - PublishedRedMs);
-    PublishedGreenMs = greenMs;
-    PublishedRedMs = redMs;
+    const auto [greenNs, redNs] = Bucket.TakeOverflowStats();
+    // Producers only add counts. The single publisher can drain each counter independently.
+    const ui64 costNs = PendingDiskCostNs.exchange(0, std::memory_order_relaxed);
+
+    GreenRemainderNs += greenNs;
+    RedRemainderNs += redNs;
+    MonGroup->BurstDetector_greenMs() += static_cast<i64>(GreenRemainderNs / 1'000'000);
+    MonGroup->BurstDetector_redMs() += static_cast<i64>(RedRemainderNs / 1'000'000);
+    GreenRemainderNs %= 1'000'000;
+    RedRemainderNs %= 1'000'000;
+    return {costNs, greenNs, redNs};
 }
 
 ui64 TBsCostModelBase::GetCost(const NPDisk::TEvChunkRead& ev) const {

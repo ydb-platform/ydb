@@ -69,6 +69,15 @@ void TBlobStorageController::RecomputePDiskNumActiveDynamicSlots(TPDiskInfo *pdi
     });
 }
 
+void TBlobStorageController::ClearVDiskResourceMetrics(NKikimrBlobStorage::TVDiskMetrics& metrics) {
+    // Rolling gauges and their source time belong only to the live VDisk report.
+    metrics.ClearDiskResourceAvailable();
+    metrics.ClearDiskResourceConsumed();
+    metrics.ClearBurstDurationRatio();
+    metrics.ClearDiskResourceTimestampUs();
+    metrics.ClearDiskResourceValid();
+}
+
 void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr &ev) {
     TabletCounters->Cumulative()[NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_COUNT].Increment(1);
     TRequestCounter counter(TabletCounters, NBlobStorageController::COUNTER_UPDATE_DISK_METRICS_USEC);
@@ -88,26 +97,30 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
     std::set<const TGroupInfo*> dirtyGroups;
     for (const auto& m : record.GetVDisksMetrics()) {
         const TVDiskID vdiskId = VDiskIDFromVDiskID(m.GetVDiskId());
-        if (const auto *slot = FindVSlot(vdiskId)) {
-            if (slot->VSlotId.NodeId != nodeId) {
-                continue;
-            }
-            // incoming events are processed by priority, so a newer report may have overtaken this one
+        // Incoming events are processed by priority, so a newer report may have overtaken this one.
+        const auto acceptMetrics = [&](ui64& lastSequence) {
             if (const ui64 sequence = record.GetMetricsSequence()) {
-                if (sequence < slot->LastMetricsSequence) {
+                if (sequence < lastSequence) {
                     YDB_LOG_DEBUG("Ignoring outdated VDisk metrics",
                         {"marker", "BSCTXUDM04"},
                         {"VDiskId", vdiskId},
                         {"sequence", sequence},
-                        {"lastSequence", slot->LastMetricsSequence});
-                    continue;
+                        {"lastSequence", lastSequence});
+                    return false;
                 }
-                slot->LastMetricsSequence = sequence;
+                lastSequence = sequence;
+            }
+            return true;
+        };
+        if (const TVSlotInfo* slot = FindVSlot(vdiskId)) {
+            if (slot->VSlotId.NodeId != nodeId || !acceptMetrics(slot->LastMetricsSequence)) {
+                continue;
             }
 
             // process persistent metrics
             NKikimrBlobStorage::TVDiskMetrics newMetrics(slot->PersistedMetrics);
             newMetrics.MergeFrom(m);
+            ClearVDiskResourceMetrics(newMetrics);
             newMetrics.DiscardUnknownFields();
             if (CompareMetrics(slot->PersistedMetrics, newMetrics, slot->MetricsCommitted)) {
                 newMetrics.Swap(&slot->PersistedMetrics);
@@ -119,6 +132,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
             i64 allocatedSizeIncrement;
             bool statusFlagsChanged;
             slot->UpdateVDiskMetrics(m, &allocatedSizeIncrement, &statusFlagsChanged);
+            if (m.HasDiskResourceValid() && !m.GetDiskResourceValid()) {
+                ClearVDiskResourceMetrics(slot->Metrics);
+            }
             if (statusFlagsChanged && slot->Group) {
                 dirtyGroups.insert(slot->Group);
             }
@@ -139,12 +155,16 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 continue;
             }
             TStaticVSlotInfo& info = StaticVSlots.at(it->second);
+            if (!acceptMetrics(info.LastMetricsSequence)) {
+                continue;
+            }
 
             NKikimrBlobStorage::TVDiskMetrics metrics;
             if (info.PersistedVDiskMetrics) {
                 metrics.CopyFrom(*info.PersistedVDiskMetrics);
             }
             metrics.MergeFrom(m);
+            ClearVDiskResourceMetrics(metrics);
             metrics.DiscardUnknownFields();
             if (!info.PersistedVDiskMetrics || CompareMetrics(*info.PersistedVDiskMetrics, metrics, info.MetricsCommitted)) {
                 info.PersistedVDiskMetrics = std::move(metrics);
@@ -158,6 +178,9 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
                 info.VDiskMetrics->MergeFrom(m);
             }
             info.VDiskMetrics->DiscardUnknownFields();
+            if (m.HasDiskResourceValid() && !m.GetDiskResourceValid()) {
+                ClearVDiskResourceMetrics(*info.VDiskMetrics);
+            }
 
             SysViewChangedVSlots.insert(it->second);
             SysViewChangedGroups.insert(vdiskId.GroupID);

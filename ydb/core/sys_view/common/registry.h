@@ -407,6 +407,11 @@ struct Schema : NIceDb::Schema {
         struct BestSpaceColor          : Column<13, NScheme::NTypeIds::Utf8> {};
         struct WorstSpaceColor         : Column<14, NScheme::NTypeIds::Utf8> {};
         struct SpaceExhausted          : Column<15, NScheme::NTypeIds::Bool> {};
+        struct DiskResourceAvailable   : Column<16, NScheme::NTypeIds::Uint64> {};
+        struct DiskResourceConsumed    : Column<17, NScheme::NTypeIds::Uint64> {};
+        struct BurstDurationRatio      : Column<18, NScheme::NTypeIds::Uint64> {};
+        struct ExpectedVDiskCount      : Column<19, NScheme::NTypeIds::Uint32> {};
+        struct ReportingVDiskCount     : Column<20, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
         using TColumns = TableColumns<
@@ -424,7 +429,12 @@ struct Schema : NIceDb::Schema {
             DefaultGroupSizeInUnits,
             BestSpaceColor,
             WorstSpaceColor,
-            SpaceExhausted>;
+            SpaceExhausted,
+            DiskResourceAvailable,
+            DiskResourceConsumed,
+            BurstDurationRatio,
+            ExpectedVDiskCount,
+            ReportingVDiskCount>;
     };
 
     struct Tablets : Table<8> {

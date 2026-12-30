@@ -621,6 +621,9 @@ void TBlobStorageController::OnWardenConnected(TNodeId nodeId, TActorId serverId
     for (auto it = VSlots.lower_bound(startingId); it != VSlots.end() && it->first.NodeId == nodeId; ++it) {
         it->second->LastMetricsSequence = 0;
     }
+    for (auto it = StaticVSlots.lower_bound(startingId); it != StaticVSlots.end() && it->first.NodeId == nodeId; ++it) {
+        it->second.LastMetricsSequence = 0;
+    }
 
     node.LastConnectTimestamp = TInstant::Now();
     node.DisconnectedTimestampMono = TMonotonic::Max();
@@ -655,6 +658,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     const TVSlotId startingId(nodeId, Min<Schema::VSlot::PDiskID::Type>(), Min<Schema::VSlot::VSlotID::Type>());
     std::vector<TEvControllerUpdateSelfHealInfo::TVDiskStatusUpdate> updates;
     for (auto it = VSlots.lower_bound(startingId); it != VSlots.end() && it->first.NodeId == nodeId; ++it) {
+        ClearVDiskResourceMetrics(it->second->Metrics);
         if (it->second->Group) {
             if (it->second->IsReady) {
                 NotReadyVSlotIds.insert(it->second->VSlotId);
@@ -673,6 +677,9 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
     }
     for (auto it = StaticVSlots.lower_bound(startingId); it != StaticVSlots.end() && it->first.NodeId == nodeId; ++it) {
         auto& slot = it->second;
+        if (slot.VDiskMetrics) {
+            ClearVDiskResourceMetrics(*slot.VDiskMetrics);
+        }
         slot.ReadySince = TMonotonic::Max();
         slot.VDiskStatus = NKikimrBlobStorage::EVDiskStatus::ERROR;
         slot.OnlyPhantomsRemain = false;

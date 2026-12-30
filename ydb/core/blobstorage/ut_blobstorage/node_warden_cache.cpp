@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/mind/bscontroller/sys_view.h>
 #include <ydb/library/actors/core/invoke.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -319,12 +320,26 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             env.Sim(TDuration::Seconds(30));
         }
 
+        const bool checkResources = !stopController && delayedUpdate == EDelayedControllerUpdate::None;
+        if (checkResources) {
+            const auto base = env.FetchBaseConfig();
+            UNIT_ASSERT_VALUES_EQUAL(base.VSlotSize(), 1);
+            UNIT_ASSERT(base.GetVSlot(0).GetVDiskMetrics().GetDiskResourceValid());
+        }
+        bool coverageCleared = false;
+
         // BSC's first-free allocator can reuse this ID after host removal. The mock aborts on
         // an unexpected media GUID; model the real PDisk's CORRUPTED response instead.
         ui32 rejectedInitializations = 0;
         ui32 restartRequests = 0;
         ui32 restartReports = 0;
         env.Runtime->FilterFunction = [&](ui32 recipientNodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (checkResources && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerUpdateSystemViews) {
+                for (const auto& [poolId, pool] : ev->Get<NBsController::TEvControllerUpdateSystemViews>()->State.StoragePools) {
+                    coverageCleared = pool.GetExpectedVDiskCount() == 1 && pool.GetReportingVDiskCount() == 0 &&
+                        !pool.HasDiskResourceAvailable() && !pool.HasDiskResourceConsumed() && !pool.HasBurstDurationRatio();
+                }
+            }
             if (recipientNodeId == nodeId
                     && ev->GetTypeRewrite() == TEvBlobStorage::TEvAskWardenRestartPDiskResult::EventType
                     && ev->Get<TEvBlobStorage::TEvAskWardenRestartPDiskResult>()->PDiskId == old.GetPDiskID()) {
@@ -361,6 +376,9 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             env.Runtime->Send(delayedCacheResult.release(), nodeId);
         }
         env.Sim(TDuration::Seconds(30)); // includes late cache replay in the static-first case
+        if (checkResources) {
+            UNIT_ASSERT(coverageCleared);
+        }
         if (delayedUpdate == EDelayedControllerUpdate::PDiskRestart) {
             UNIT_ASSERT_VALUES_EQUAL(restartRequests, 0);
             UNIT_ASSERT_VALUES_EQUAL(restartReports, 0);

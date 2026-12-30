@@ -61,7 +61,9 @@ You can also view what tablets use a particular group and, vice versa, what grou
 
 On the Hive home page, click **Shrink Pool**.
 
-Under **Storage pools being shrunk**, find the pool by name. Its summary shows the inactive groups, how many tablets still reference them, and how many channel history entries remain. The table lists each tablet by ID and type, with the channel and starting generation for each remaining entry.
+Under **Storage pools being shrunk**, find the pool by name. The summary lists the inactive groups. The **remaining entries** counter shows how many channel history entries still reference those groups, and **tablets** shows how many tablets have such entries. To track progress, refresh the page periodically and compare both counts for the same pool. A decrease in either count shows that removal is progressing.
+
+The table lists each tablet by ID and type, with the channel and starting generation for each remaining entry.
 
 {% note info %}
 

@@ -22,7 +22,7 @@ Storage groups are allocated to a database in *storage units*: one storage unit 
 
 {% note info %}
 
-The database stays fully available during the whole process: users can read and write data as usual. However, moving the data creates additional load on the database and on the storage system: tablets compact and rewrite all their data stored in the removed groups.
+The database remains available for reads and writes during removal. Affected tablets restart when their channels are reassigned and after they finish moving data. Requests to a restarting tablet may be briefly delayed. Compacting and rewriting data from the groups being removed also increases load on the database and storage system.
 
 {% endnote %}
 
@@ -47,7 +47,7 @@ Check the database state and the number of requested and allocated storage units
 {{ ydb-cli }} -p prod-root admin database status --database-path /Root/db1 --format json
 ```
 
-For example, suppose the database is `RUNNING` and both `required_resources.storage_units` and `allocated_resources.storage_units` show eight groups of kind `ssd`.
+For example, suppose you want to remove three of the database's eight SSD groups, leaving five. The database is `RUNNING`, and both `required_resources.storage_units` and `allocated_resources.storage_units` show eight groups of kind `ssd`.
 
 **Estimate disk usage.** On the database page in {{ ydb-short-name }} UI, open **Info → Storage** and check **VDisk Raw Usage** and **Capacity Alert** for the groups in `/Root/db1:ssd`. For eight equally sized groups with evenly distributed data, reducing the count to five multiplies average usage by `8 / 5`. For example, 40% becomes about 64%. Individual VDisks can fill unevenly. Check the fullest VDisks and leave headroom for compaction and new writes. The [storage capacity planning guide](../../devops/concepts/capacity-planning.md#hardware-estimation) uses 85% VDisk Raw Usage for sizing.
 
@@ -79,14 +79,32 @@ If removal stalls, check the issues reported by `admin database status`.
 
 ### Change or cancel a removal in progress
 
-To keep one of the three groups scheduled for removal, add one storage unit back with `storage-units add`. To cancel the entire reduction from eight to five, add back all three in a single command.
+Suppose you requested removal of three of the eight SSD groups and removal is still in progress. The requested count is now five. Choose one of the following options.
+
+**Full cancellation.** To restore the original count of eight, add three groups:
 
 ```bash
 {{ ydb-cli }} -p prod-root admin database storage-units add --database-path /Root/db1 ssd:3
 ```
 
+**Partial cancellation.** To keep six of the original eight groups, add one group to the requested five:
+
+```bash
+{{ ydb-cli }} -p prod-root admin database storage-units add --database-path /Root/db1 ssd:1
+```
+
+After running the chosen command, check the result:
+
+```bash
+{{ ydb-cli }} -p prod-root admin database status --database-path /Root/db1 --format json
+```
+
+In `required_resources.storage_units`, find the entry with `unit_kind` set to `ssd`. Its `count` should be eight for full cancellation or six for partial cancellation. When the change is complete, `allocated_resources.storage_units` will show the same SSD group count.
+
 Groups that are still present can become active again. Data that has already moved stays in its new groups. To extend the removal instead, run `storage-units remove` with the additional number of groups to remove.
 
 ### Use the commands in scripts
 
-For both `storage-units remove` and `storage-units add`, place `--assume-yes` before `admin` to skip interactive confirmation. To guard against concurrent changes, pass the `generation` from the status check as `--expected-generation N`. The CLI generates an idempotency key and reuses it on network retries. If a script needs to retry the same change after restarting, supply an explicit `--idempotency-key KEY` on the first attempt and reuse it with the original generation on each retry.
+For both `storage-units remove` and `storage-units add`, place `--assume-yes` before `admin` to skip interactive confirmation. To guard against concurrent changes, pass the `generation` from the status check as `--expected-generation N`.
+
+If the command times out or the connection drops, run `admin database status` before retrying. Check `count` for the affected `unit_kind` in `required_resources.storage_units`. If it already matches your target, skip the retry even if the allocated count is still catching up. Otherwise, use the difference between the requested count and your target to determine how many groups to add or remove.

@@ -592,6 +592,7 @@ RECURSE_FOR_TESTS(
     ut_reassign
     ut_replication
     ut_rs
+    ut_scheme_tx_counters
     ut_sequence
     ut_snapshot
     ut_snapshot_isolation

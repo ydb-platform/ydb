@@ -165,6 +165,7 @@ enum ECumulativeCounters {
     COUNTER_PREPARE_DATABASE_STORAGE_SPACE_EXHAUSTED = 118 [(CounterOpts) = {Name: "PrepareDatabaseStorageSpaceExhausted"}];
     COUNTER_WRITE_DATABASE_STORAGE_SPACE_EXHAUSTED = 119  [(CounterOpts) = {Name: "WriteDatabaseStorageSpaceExhausted"}];
     COUNTER_DATABASE_SPACE_REJECTED = 120                 [(CounterOpts) = {Name: "DatabaseSpaceRejected"}];
+    COUNTER_SCHEME_TX_COMPLETE = 121                      [(CounterOpts) = {Name: "SchemeTxComplete"}];
 }
 
 enum EPercentileCounters {
@@ -445,6 +446,86 @@ enum EPercentileCounters {
         Ranges: { Value: 250      Name: "250"},
         Ranges: { Value: 500      Name: "500"},
         Ranges: { Value: 1000     Name: "1000"},
+    }];
+
+    COUNTER_SCHEME_TX_WAIT_LATENCY_MS = 24 [(CounterOpts) = {
+        Name: "SchemeTxWaitLatencyMs"
+        Ranges: { Value: 0        Name: "0"},
+        Ranges: { Value: 1        Name: "1"},
+        Ranges: { Value: 2        Name: "2"},
+        Ranges: { Value: 5        Name: "5"},
+        Ranges: { Value: 10       Name: "10"},
+        Ranges: { Value: 25       Name: "25"},
+        Ranges: { Value: 50       Name: "50"},
+        Ranges: { Value: 125      Name: "125"},
+        Ranges: { Value: 250      Name: "250"},
+        Ranges: { Value: 500      Name: "500"},
+        Ranges: { Value: 1000     Name: "1000"},
+        Ranges: { Value: 2000     Name: "2000"},
+        Ranges: { Value: 5000     Name: "5000"},
+        Ranges: { Value: 10000    Name: "10000"},
+        Ranges: { Value: 15000    Name: "15000"},
+        Ranges: { Value: 30000    Name: "30000"}
+    }];
+
+    COUNTER_SCHEME_TX_DEP_WAIT_LATENCY_MS = 25 [(CounterOpts) = {
+        Name: "SchemeTxDepWaitLatencyMs"
+        Ranges: { Value: 0        Name: "0"},
+        Ranges: { Value: 1        Name: "1"},
+        Ranges: { Value: 2        Name: "2"},
+        Ranges: { Value: 5        Name: "5"},
+        Ranges: { Value: 10       Name: "10"},
+        Ranges: { Value: 25       Name: "25"},
+        Ranges: { Value: 50       Name: "50"},
+        Ranges: { Value: 125      Name: "125"},
+        Ranges: { Value: 250      Name: "250"},
+        Ranges: { Value: 500      Name: "500"},
+        Ranges: { Value: 1000     Name: "1000"},
+        Ranges: { Value: 2000     Name: "2000"},
+        Ranges: { Value: 5000     Name: "5000"},
+        Ranges: { Value: 10000    Name: "10000"},
+        Ranges: { Value: 15000    Name: "15000"},
+        Ranges: { Value: 30000    Name: "30000"}
+    }];
+
+    COUNTER_SCHEME_TX_EXEC_LATENCY_MS = 26 [(CounterOpts) = {
+        Name: "SchemeTxExecLatencyMs"
+        Ranges: { Value: 0        Name: "0"},
+        Ranges: { Value: 1        Name: "1"},
+        Ranges: { Value: 2        Name: "2"},
+        Ranges: { Value: 5        Name: "5"},
+        Ranges: { Value: 10       Name: "10"},
+        Ranges: { Value: 25       Name: "25"},
+        Ranges: { Value: 50       Name: "50"},
+        Ranges: { Value: 125      Name: "125"},
+        Ranges: { Value: 250      Name: "250"},
+        Ranges: { Value: 500      Name: "500"},
+        Ranges: { Value: 1000     Name: "1000"},
+        Ranges: { Value: 2000     Name: "2000"},
+        Ranges: { Value: 5000     Name: "5000"},
+        Ranges: { Value: 10000    Name: "10000"},
+        Ranges: { Value: 15000    Name: "15000"},
+        Ranges: { Value: 30000    Name: "30000"}
+    }];
+
+    COUNTER_SCHEME_TX_TOTAL_LATENCY_MS = 27 [(CounterOpts) = {
+        Name: "SchemeTxTotalLatencyMs"
+        Ranges: { Value: 0        Name: "0"},
+        Ranges: { Value: 1        Name: "1"},
+        Ranges: { Value: 2        Name: "2"},
+        Ranges: { Value: 5        Name: "5"},
+        Ranges: { Value: 10       Name: "10"},
+        Ranges: { Value: 25       Name: "25"},
+        Ranges: { Value: 50       Name: "50"},
+        Ranges: { Value: 125      Name: "125"},
+        Ranges: { Value: 250      Name: "250"},
+        Ranges: { Value: 500      Name: "500"},
+        Ranges: { Value: 1000     Name: "1000"},
+        Ranges: { Value: 2000     Name: "2000"},
+        Ranges: { Value: 5000     Name: "5000"},
+        Ranges: { Value: 10000    Name: "10000"},
+        Ranges: { Value: 15000    Name: "15000"},
+        Ranges: { Value: 30000    Name: "30000"}
     }];
 }
 

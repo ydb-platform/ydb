@@ -101,6 +101,10 @@ EExecutionStatus TPlanQueueUnit::Execute(TOperation::TPtr op,
                                          TTransactionContext &,
                                          const TActorContext &)
 {
+    if (op->IsSchemeTx()) {
+        DataShard.IncCounter(COUNTER_SCHEME_TX_WAIT_LATENCY_MS,
+            TAppData::TimeProvider->Now() - op->GetReceivedAt());
+    }
     DataShard.IncCounter(COUNTER_PLAN_QUEUE_LATENCY_MS, op->GetCurrentElapsedAndReset().MilliSeconds());
     return EExecutionStatus::Executed;
 }

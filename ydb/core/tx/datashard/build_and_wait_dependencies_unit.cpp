@@ -123,7 +123,11 @@ EExecutionStatus TBuildAndWaitDependenciesUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::Continue;
     }
 
-    DataShard.IncCounter(COUNTER_WAIT_DEPENDENCIES_LATENCY_MS, op->GetCurrentElapsedAndReset().MilliSeconds());
+    TDuration depWait = op->GetCurrentElapsedAndReset();
+    DataShard.IncCounter(COUNTER_WAIT_DEPENDENCIES_LATENCY_MS, depWait.MilliSeconds());
+    if (op->IsSchemeTx()) {
+        DataShard.IncCounter(COUNTER_SCHEME_TX_DEP_WAIT_LATENCY_MS, depWait);
+    }
 
     op->ResetWaitingDependenciesFlag();
     op->MarkAsExecuting();

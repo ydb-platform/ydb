@@ -257,6 +257,7 @@ public:
         }
         Resume(env);
 
+        WaitForMirror(env, DestinationTopic);
         WaitForRow(env, 1, 10);
     }
 
@@ -492,6 +493,7 @@ public:
                 return row.GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Removing);
             });
         }, "skipped feed cleanup");
+        WaitForRow(Destination, 1, 10);
 
         Pause(Destination);
         limits.SetInflightDropStreamLimit(1);
@@ -503,7 +505,8 @@ public:
         CheckSourceConsumers();
 
         Resume(Destination);
-        WaitForRow(Destination, 1, 10);
+        Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
+        WaitForRow(Destination, 2, 20);
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
         Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");

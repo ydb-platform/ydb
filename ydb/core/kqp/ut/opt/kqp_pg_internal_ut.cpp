@@ -125,6 +125,81 @@ Y_UNIT_TEST_SUITE(KqpPgInternalCalls) {
         });
         UNIT_ASSERT(ValidateUserPgInternalCalls(traits, ctx));
     }
+
+    Y_UNIT_TEST(RejectsInternalPgConstAndCastInEmbeddedAst) {
+        TKikimrRunner kikimr(PgEnabledSettings());
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto txControl = TTxControl::BeginTx().CommitTx();
+
+        AssertRejected(
+            session.ExecuteDataQuery(Q1_(R"(
+                SELECT YQL::@@(block '(
+                    (let v (PgConst '"0" (PgType 'internal)))
+                    (return (FormatType (TypeOf v))))
+                ))@@;
+            )"), txControl).ExtractValueSync(),
+            "PostgreSQL internal state cannot be constructed directly");
+
+        AssertRejected(
+            session.ExecuteDataQuery(Q1_(R"(
+                SELECT YQL::@@(block '(
+                    (let v (PgCast (PgConst '"0" (PgType 'cstring)) (PgType 'internal)))
+                    (return (FormatType (TypeOf v))))
+                ))@@;
+            )"), txControl).ExtractValueSync(),
+            "PostgreSQL type internal cannot be used in a cast");
+
+        AssertRejected(
+            session.ExecuteDataQuery(Q1_(R"(
+                SELECT YQL::@@(block '(
+                    (let v (PgCall 'internal '() (PgConst '"0" (PgType 'cstring))))
+                    (return (FormatType (TypeOf v))))
+                ))@@;
+            )"), txControl).ExtractValueSync(),
+            "PostgreSQL type internal cannot be used in a cast");
+    }
+
+    Y_UNIT_TEST(RejectsInternalHelperInDefaultExpression) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableDefaultFromExpression(true);
+        appConfig.MutableFeatureFlags()->SetDisablePgCompatibility(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetQueryClient();
+        auto session = db.GetSession().ExtractValueSync().GetSession();
+
+        auto rejected = session.ExecuteQuery(R"(
+            CREATE TABLE InternalDefault (
+                k Int32 NOT NULL,
+                v Int32 DEFAULT CAST(Pg::internal_in("0") IS NOT NULL AS Int32),
+                PRIMARY KEY (k)
+            );
+        )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(!rejected.IsSuccess(), "DEFAULT with an internal-state PostgreSQL function must be rejected");
+        UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(),
+            "PostgreSQL function internal_in cannot be called directly");
+
+        auto allowed = session.ExecuteQuery(R"(
+            CREATE TABLE PgDefault (
+                k Int32 NOT NULL,
+                v Int32 DEFAULT COALESCE(FromPg(Pg::abs(ToPg(-42))), 0),
+                PRIMARY KEY (k)
+            );
+        )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(allowed.GetStatus(), EStatus::SUCCESS, allowed.GetIssues().ToString());
+
+        auto inserted = session.ExecuteQuery("INSERT INTO PgDefault (k) VALUES (1);",
+            NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(inserted.GetStatus(), EStatus::SUCCESS, inserted.GetIssues().ToString());
+
+        auto selected = session.ExecuteQuery("SELECT k, v FROM PgDefault;",
+            NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(selected.GetStatus(), EStatus::SUCCESS, selected.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(selected.GetResultSets().size(), 1u);
+        auto parser = NYdb::TResultSetParser(selected.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("v").GetOptionalInt32().value_or(0), 42);
+    }
+
 }
 
 } // namespace NKqp

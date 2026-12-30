@@ -198,9 +198,6 @@ TMaybe<TStringBuf> GetPgCallName(const NYql::TExprNode& node) {
     if (head.IsAtom()) {
         return head.Content();
     }
-    if (head.IsCallable("PgConst") && head.ChildrenSize() && head.Head().IsAtom()) {
-        return head.Head().Content();
-    }
     return {};
 }
 
@@ -212,6 +209,12 @@ bool IsInternalPgTypeNode(const NYql::TExprNode& node) {
         return AsciiEqualsIgnoreCase(node.Content(), "internal");
     }
     return false;
+}
+
+bool IsInternalPgTypeName(TStringBuf name) {
+    const TString typeName(name);
+    return NYql::NPg::HasType(typeName)
+        && NYql::NPg::LookupType(typeName).TypeId == NYql::NPg::LookupType("internal").TypeId;
 }
 
 bool PgCastUsesInternal(const NYql::TExprNode& node) {
@@ -239,6 +242,10 @@ bool ValidateUserPgInternalCalls(const NYql::TExprNode::TPtr& root, NYql::TExprC
                 AddUserPgInternalIssue(*current, ctx, "PostgreSQL type internal cannot be used in a cast");
                 return true;
             }
+            if (current->IsCallable("PgConst") && current->ChildrenSize() >= 2 && IsInternalPgTypeNode(*current->Child(1))) {
+                AddUserPgInternalIssue(*current, ctx, "PostgreSQL internal state cannot be constructed directly");
+                return true;
+            }
             if (!IsPgCallNode(*current)) {
                 return false;
             }
@@ -251,6 +258,10 @@ bool ValidateUserPgInternalCalls(const NYql::TExprNode::TPtr& root, NYql::TExprC
             if (InternalPgProcNames().contains(to_lower(TString(*name)))) {
                 AddUserPgInternalIssue(*current, ctx,
                     TStringBuilder() << "PostgreSQL function " << *name << " cannot be called directly");
+                return true;
+            }
+            if (IsInternalPgTypeName(*name)) {
+                AddUserPgInternalIssue(*current, ctx, "PostgreSQL type internal cannot be used in a cast");
                 return true;
             }
             return false;

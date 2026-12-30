@@ -689,6 +689,10 @@ TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersi
         return nullptr;
     }
 
+    if (!NKikimr::NKqp::ValidateUserPgInternalCalls(lambda, ctx)) {
+        return nullptr;
+    }
+
     return lambda;
 }
 
@@ -828,6 +832,9 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TStrin
 
     for (size_t i = 0; i < lambdas->size(); ++i) {
         if (!ValidateDefaultColumnReferences(*(*lambdas)[i], columnNames[i], sql.Settings.ExtraSystemColumnPrefixes, ctx)) {
+            return Nothing();
+        }
+        if (!NKikimr::NKqp::ValidateUserPgInternalCalls((*lambdas)[i], ctx)) {
             return Nothing();
         }
     }

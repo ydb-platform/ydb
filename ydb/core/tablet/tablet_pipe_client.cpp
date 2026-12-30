@@ -46,7 +46,7 @@ namespace NTabletPipe {
             if (Config.ConnectToUserTablet ? Config.HintTabletActor : Config.HintTablet) {
                 LastKnownLeaderTablet = Config.HintTabletActor;
                 LastKnownLeader = Config.HintTablet;
-                LastCacheEpoch = 0; // avoid unnecessary cache invalidation
+                LastCacheEpoch = Config.HintCacheEpoch;
                 return Resolved(ctx);
             }
 
@@ -70,6 +70,7 @@ namespace NTabletPipe {
         void StateConnectNode(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
                 HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
+                HFunc(TEvTabletPipe::TEvClientUpdateCacheEpoch, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -83,6 +84,7 @@ namespace NTabletPipe {
         void StateConnect(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
                 HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
+                HFunc(TEvTabletPipe::TEvClientUpdateCacheEpoch, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSendQueued);
                 FFunc(TEvTabletPipe::EvMessage, HandleSendQueued);
                 HFunc(TEvTabletPipe::TEvShutdown, HandleConnect);
@@ -123,6 +125,7 @@ namespace NTabletPipe {
         void StateWork(STFUNC_SIG) {
             switch (ev->GetTypeRewrite()) {
                 HFunc(TEvTabletPipe::TEvClientUpdateGeneration, Handle);
+                HFunc(TEvTabletPipe::TEvClientUpdateCacheEpoch, Handle);
                 FFunc(TEvTabletPipe::EvSend, HandleSend);
                 FFunc(TEvTabletPipe::EvMessage, HandleSend);
                 HFunc(TEvTabletPipe::TEvShutdown, Handle);
@@ -164,6 +167,9 @@ namespace NTabletPipe {
             ui32 features = 0;
             // Note: we want to be notified on graceful shutdown for cache invalidation
             features |= NKikimrTabletPipe::FEATURE_GRACEFUL_SHUTDOWN;
+            if (!Config.WaitForTabletActivation) {
+                features |= NKikimrTabletPipe::FEATURE_IMMEDIATE_CONNECT;
+            }
             return features;
         }
 
@@ -364,6 +370,9 @@ namespace NTabletPipe {
                 {"selfId", ctx.SelfID});
 
             if (!ServerId) {
+                if (!Config.WaitForTabletActivation && !Config.RetryPolicy && record.GetStatus() == NKikimrProto::NOTREADY) {
+                    return NotifyConnectFail(ctx, NKikimrProto::NOTREADY);
+                }
                 return ReportTabletProblemAndRetry(ctx);
             }
 
@@ -579,6 +588,13 @@ namespace NTabletPipe {
             }
         }
 
+        void Handle(TEvTabletPipe::TEvClientUpdateCacheEpoch::TPtr& ev, const TActorContext&) {
+            const auto& route = *ev->Get();
+            if (ev->Sender == Owner && route.Tablet == LastKnownLeader && route.TabletActor == LastKnownLeaderTablet) {
+                LastCacheEpoch = Max(LastCacheEpoch, route.CacheEpoch);
+            }
+        }
+
         void RequestHiveInfo(ui64 hiveTabletId) {
             static TClientConfig clientConfig{
                 .RetryPolicy = {
@@ -647,7 +663,7 @@ namespace NTabletPipe {
             return Die(ctx);
         }
 
-        void NotifyConnectFail(const TActorContext &ctx) {
+        void NotifyConnectFail(const TActorContext &ctx, NKikimrProto::EReplyStatus status = NKikimrProto::ERROR) {
             UnsubscribeNetworkSession(ctx);
             if (Config.CheckAliveness && !IsReservedTabletId(TabletId)) {
                 YDB_LOG_DEBUG_CTX(ctx, "Connect failed, check aliveness",
@@ -664,7 +680,7 @@ namespace NTabletPipe {
                 YDB_LOG_DEBUG_CTX(ctx, "Connect failed",
                     {"tabletId", TabletId},
                     {"selfId", ctx.SelfID});
-                ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, NKikimrProto::ERROR, SelfId(), TActorId(), Leader, false, Generation));
+                ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(TabletId, status, SelfId(), TActorId(), Leader, false, Generation));
                 return Die(ctx);
             }
         }

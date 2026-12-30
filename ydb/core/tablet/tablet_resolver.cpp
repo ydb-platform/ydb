@@ -982,15 +982,15 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         ui32 disallowed = 0; // do not save (prio == 0), just count
 
-        ui32 winnersPrio = 0;
+        std::pair<bool, ui32> winnersPrio;
         TStackVec<TCandidate, 8> winners;
 
         auto considerCandidate = [&](TCandidate candidate, bool needsVerification) {
             if (!needsVerification) {
                 info.Count(candidate.IsLocal, candidate.IsLocalDc);
             }
-            const ui32 prio = info.ResFlags.GetTabletPriority(candidate.IsLocal, candidate.IsLocalDc, !candidate.IsLeader);
-            if (!prio) {
+            const ui32 priority = info.ResFlags.GetTabletPriority(candidate.IsLocal, candidate.IsLocalDc, !candidate.IsLeader);
+            if (!priority) {
                 ++disallowed;
                 return;
             }
@@ -998,6 +998,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 info.PendingVerification = true;
                 return;
             }
+            const auto prio = std::pair{!IsIn(request.AvoidTablets, candidate.KnownLeader), priority};
             if (winnersPrio < prio) {
                 winnersPrio = prio;
                 winners.clear();

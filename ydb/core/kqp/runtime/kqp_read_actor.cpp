@@ -325,6 +325,7 @@ public:
         ui64 LastSeqNo;
         bool SamplingCheckpoint = false;
         TMaybe<TString> SerializedContinuationToken;
+        TActorId DisconnectedTablet;
 
         void RegisterMessage(const TEvDataShard::TEvReadResult& result) {
             LastSeqNo = result.Record.GetSeqNo();
@@ -351,14 +352,14 @@ public:
 
     struct TEvRetryShard: public TEventLocal<TEvRetryShard, EvRetryShard> {
     public:
-        explicit TEvRetryShard(const ui64 readId, const ui64 maxSeqNo)
+        TEvRetryShard(ui64 readId, std::optional<ui64> maxSeqNo)
             : ReadId(readId)
             , MaxSeqNo(maxSeqNo)
         {
         }
     public:
-        ui64 ReadId = 0;
-        ui64 MaxSeqNo = 0;
+        const ui64 ReadId;
+        const std::optional<ui64> MaxSeqNo;
     };
 
 public:
@@ -874,9 +875,9 @@ public:
     }
 
     void HandleRetry(TEvRetryShard::TPtr& ev) {
-        auto& read = Reads[ev->Get()->ReadId];
-        if (read.LastSeqNo <= ev->Get()->MaxSeqNo) {
-            DoRetryRead(ev->Get()->ReadId);
+        const auto& request = *ev->Get();
+        if (!request.MaxSeqNo || Reads[request.ReadId].LastSeqNo <= *request.MaxSeqNo) {
+            DoRetryRead(request.ReadId);
         }
     }
 
@@ -931,7 +932,9 @@ public:
             {"logPrefix", this->LogPrefix},
             {"readId", id},
             {"delay", delay});
-        TlsActivationContext->Schedule(delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
+        // Buffered results can advance the sequence while a disconnected read waits to retry.
+        const auto maxSeqNo = Reads[id].DisconnectedTablet ? std::nullopt : std::make_optional(Reads[id].LastSeqNo);
+        TlsActivationContext->Schedule(delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, maxSeqNo)));
     }
 
     void DoRetryRead(ui64 id) {
@@ -1340,6 +1343,9 @@ public:
         for (auto read : reads) {
             if (Reads[read]) {
                 Counters->IteratorDeliveryProblems->Inc();
+                if (msg.TabletActor && !Reads[read].DisconnectedTablet) {
+                    Reads[read].DisconnectedTablet = msg.TabletActor;
+                }
             }
             RetryRead(read);
         }
@@ -1356,7 +1362,11 @@ public:
             auto* state = Reads[id].Shard;
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(id);
-            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
+            if (const auto& tablet = Reads[id].DisconnectedTablet) {
+                Send(tablet, cancel.Release());
+            } else {
+                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
+            }
 
             Reads[id].Reset();
             ResetReads++;
@@ -1678,7 +1688,8 @@ public:
             size_t rowCount = result.ReadResult.Get()->Get()->GetRowsCount();
             if (rowCount == result.ProcessedRows) {
                 auto& record = msg.Record;
-                if (!Reads[id].Finished && (!Settings->HasSampling() || !Reads[id].SamplingCheckpoint)) {
+                if (!Reads[id].Finished && !Reads[id].DisconnectedTablet
+                        && (!Settings->HasSampling() || !Reads[id].SamplingCheckpoint)) {
                     TMaybe<ui64> limit;
                     if (Settings->GetItemsLimit()) {
                         limit = Settings->GetItemsLimit() - Min(Settings->GetItemsLimit(), ReceivedRowCount);

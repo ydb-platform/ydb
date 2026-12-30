@@ -33,6 +33,7 @@ namespace NKikimr {
             EvClientShuttingDown,
             EvMessage, // replacement for EvSend
             EvClientUpdateGeneration,
+            EvClientUpdateCacheEpoch,
 
             EvEnd
         };
@@ -280,6 +281,18 @@ namespace NKikimr {
             const TActorId TabletActor;
         };
 
+        struct TEvClientUpdateCacheEpoch : public TEventLocal<TEvClientUpdateCacheEpoch, EvClientUpdateCacheEpoch> {
+            TEvClientUpdateCacheEpoch(TActorId tablet, TActorId tabletActor, ui64 cacheEpoch)
+                : Tablet(tablet)
+                , TabletActor(tabletActor)
+                , CacheEpoch(cacheEpoch)
+            {}
+
+            const TActorId Tablet;
+            const TActorId TabletActor;
+            const ui64 CacheEpoch;
+        };
+
         struct TEvClientCheckDelay : public TEventLocal<TEvClientCheckDelay, EvClientCheckDelay> {
             TEvClientCheckDelay() {}
         };
@@ -421,6 +434,7 @@ namespace NKikimr {
             bool PreferLocal = false;
             bool CheckAliveness = false;
             bool ExpectShutdown = false;
+            bool WaitForTabletActivation = true;
 
             // The default client config policy is without retries
             // The default-constructed policy itself uses retries however
@@ -430,6 +444,7 @@ namespace NKikimr {
             // Useful when tablet is already resolved externally
             TActorId HintTablet{}; // e.g. TEvInfo::CurrentLeader
             TActorId HintTabletActor{}; // e.g. TEvInfo::CurrentLeaderTablet
+            ui64 HintCacheEpoch = 0; // Resolver epoch of the hinted tablet route, if known.
 
             /**
              * The specific follower ID to connect to.

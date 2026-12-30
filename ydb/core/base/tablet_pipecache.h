@@ -77,12 +77,15 @@ struct TEvPipeCache {
         const bool Connected;
         const bool NotDelivered;
         const bool IsDeleted;
+        // User tablet actor used by the failed pipe, when known.
+        const TActorId TabletActor;
 
-        TEvDeliveryProblem(ui64 tabletId, bool connected, bool notDelivered, bool isDeleted)
+        TEvDeliveryProblem(ui64 tabletId, bool connected, bool notDelivered, bool isDeleted, TActorId tabletActor = {})
             : TabletId(tabletId)
             , Connected(connected)
             , NotDelivered(notDelivered)
             , IsDeleted(isDeleted)
+            , TabletActor(tabletActor)
         {}
 
         // For compatibility with existing tests

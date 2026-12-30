@@ -149,6 +149,8 @@ struct TEvTabletResolver {
         // priority group. Prefer these existing pipes within that group.
         ui32 MaxEndpoints = 1;
         TVector<TActorId> PreferredTablets;
+        // Prefer other eligible system tablet actors if a handshake timed out.
+        TVector<TActorId> AvoidTablets;
 
         TEvForward(ui64 tabletId, IEventHandle *ev, TResolveFlags flags = TResolveFlags(), EActor actor = EActor::Tablet)
             : TabletID(tabletId)

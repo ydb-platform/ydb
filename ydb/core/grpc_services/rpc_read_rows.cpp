@@ -46,6 +46,7 @@ struct TShardReadState {
     size_t AttemptStart = 0;
     size_t FirstUnprocessedQuery = 0;
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
+    TActorId DisconnectedTablet;
 };
 
 }
@@ -757,7 +758,12 @@ public:
             auto request = std::make_unique<TEvDataShard::TEvReadCancel>();
             auto& record = request->Record;
             record.SetReadId(shardId); // shardId is also a readId
-            Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+            if (state.DisconnectedTablet) {
+                Send(state.DisconnectedTablet, request.release(), 0, 0, Span.GetTraceId());
+            } else {
+                Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId,
+                    {.Subscribe = false}), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+            }
             ss << shardId << ", ";
             hasActiveReads = true;
         }
@@ -828,7 +834,11 @@ public:
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Failed to connect to shard " << ev->Get()->TabletId);
+        const auto& problem = *ev->Get();
+        if (const auto it = ShardIdToReadState.find(problem.TabletId); it != ShardIdToReadState.end()) {
+            it->second.DisconnectedTablet = problem.TabletActor;
+        }
+        return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Failed to connect to shard " << problem.TabletId);
     }
 
     void PassAway() override {

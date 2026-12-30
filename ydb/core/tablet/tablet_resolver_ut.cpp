@@ -146,12 +146,13 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         runtime.Send(new IEventHandle(watch->Sender, leader, update.Release(), 0, watch->Cookie), 1, true);
         runtime.WaitFor("followers registered at the resolver", [&] { return watched.size() == 100; }, TDuration::Seconds(5));
 
-        auto resolve = [&](TVector<TActorId> preferred) {
+        auto resolve = [&](TVector<TActorId> preferred, TVector<TActorId> avoid = {}) {
             const auto sender = runtime.AllocateEdgeActor();
             auto request = MakeHolder<TEvTabletResolver::TEvForward>(tablet, nullptr);
             request->ResolveFlags.SetAllowFollower(true);
             request->MaxEndpoints = 3;
             request->PreferredTablets = std::move(preferred);
+            request->AvoidTablets = std::move(avoid);
             runtime.Send(new IEventHandle(MakeTabletResolverID(), sender, request.Release()), 0, true);
             auto reply = runtime.GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
@@ -170,6 +171,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         const auto endpoints = resolve({local.back(), remote.back()});
         checkFollowers(endpoints, runtime.GetNodeId(0));
         UNIT_ASSERT_VALUES_EQUAL(endpoints.front().Tablet, local.back());
+        checkFollowers(resolve({}, local), runtime.GetNodeId(1));
 
         auto retire = [&](const auto& replicas) {
             for (const auto& replica : replicas) {

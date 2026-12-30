@@ -6,6 +6,7 @@ option java_package = "ru.yandex.kikimr.proto";
 
 enum EFeature {
     FEATURE_GRACEFUL_SHUTDOWN = 1;
+    FEATURE_IMMEDIATE_CONNECT = 2;
 }
 
 message TEvConnect {

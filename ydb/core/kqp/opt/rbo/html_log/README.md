@@ -264,20 +264,29 @@ Keep operator and rule code independent of HTML and the wire format.
 - For a rule-specific tab, register `AddPostBuildEnricher` while a rule is
   active. Resolve operator targets after the tree exists, as in
   [the CBO adapter](../rules/traces/kqp_cbo_trace.cpp). Never put optimizer
-  work in `Capture`. If a diagnostic fails it closes the sink and preserves
-  the most recent checkpoint as incomplete.
+  work in `Capture`. A snapshot failure closes the sink and preserves
+  the most recent checkpoint as incomplete. A failed join graph capture
+  leaves the search running and reports the missing graph in **Joins**.
 
 ## Refresh the viewer
 
-Build and check `new-rbo-log` with `npm ci`, `npm run build` and `npm run check`.
-From its `build/release`, copy `js/` and `cpp/optimizer_trace.{h,cpp}` into
-this directory. Also copy `cpp/optimizer_trace_assets.h` and install
-`build/embedded/optimizer-trace.cjs` from the viewer checkout as
-`tools/optimizer-trace.cjs` here. The CLI is a development tool outside
-the YDB binary. Keep the YDB resource adapter in `cpp/optimizer_trace_assets.cpp` and the archive writer in
-`cpp/optimizer_trace_output.cpp`. Check the assets
-against `manifest.json`, update the source digest in `ya.make` from
-`source.sha256`, and keep the resource paths in sync.
+In `new-rbo-log`, run `npm ci`, `npm run build` and `npm run check`.
+From the YDB root, set `build` to that checkout's `build` directory.
+The default check lists differences without changing the tree (exit 1).
+Use `--write` to refresh the listed files, then check again.
+
+```bash
+sync_viewer=ydb/core/kqp/opt/rbo/html_log/tools/sync_viewer.py
+python3 "$sync_viewer" "$build"
+python3 "$sync_viewer" "$build" --write
+python3 "$sync_viewer" "$build"
+```
+
+[The sync tool](tools/sync_viewer.py) checks sizes and SHA-256 digests
+against `embedded/manifest.json` before updating the writer, viewer, CLI
+and source digest in `ya.make`. A changed file set requires review of the
+resource paths. YDB owns `cpp/optimizer_trace_assets.cpp` and
+`cpp/optimizer_trace_output.cpp`. The CLI stays outside the binary.
 
 YDB supplies the plan labels, column bindings, pinned fields and linked
 panels in [traces](../traces) and [CBO traces](../rules/traces).

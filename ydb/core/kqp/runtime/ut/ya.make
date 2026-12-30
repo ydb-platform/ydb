@@ -22,7 +22,6 @@ PEERDIR(
     ydb/core/kqp/ut/common
     ydb/core/testlib/basics/pg
     ydb/library/yql/dq/actors/compute
-    yql/essentials/ast
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/v1/lexer/antlr4

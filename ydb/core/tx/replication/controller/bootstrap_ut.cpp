@@ -82,7 +82,7 @@ void ConfigureSourceFeed(NTestHelpers::TEnv<>& env) {
     Ydb::Topic::AlterTopicRequest request;
     request.set_path("/Root/source/updates");
     request.set_set_retention_storage_mb(100);
-    request.set_set_partition_write_speed_bytes_per_second(9000);
+    request.set_set_partition_write_speed_bytes_per_second(50000);
     request.set_set_partition_write_burst_bytes(100500);
     request.set_set_partition_total_read_speed_bytes_per_second(200000);
     request.set_set_partition_total_read_speed_messages_per_second(100);
@@ -145,7 +145,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     auto& runtime = env.GetRuntime();
     runtime.GetAppData().DataShardExportFactory = &exportFactory;
     if (mirrorCdc) {
-        runtime.GetAppData().PQConfig.MutableQuotingConfig()->SetPartitionReadQuotaIsTwiceWriteQuota(!changeDuringImport);
+        auto& quoting = *runtime.GetAppData().PQConfig.MutableQuotingConfig();
+        quoting.SetPartitionReadQuotaIsTwiceWriteQuota(!changeDuringImport);
+        quoting.SetMaxParallelConsumersPerPartition(2);
     }
     const auto service = runtime.Register(CreateReplicationService());
     runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
@@ -319,7 +321,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
             if (mirrorCdc) {
                 const auto& config = NYdb::TProtoAccessor::GetProto(topic.GetTopicDescription());
                 UNIT_ASSERT_VALUES_EQUAL(config.retention_storage_mb(), 100);
-                UNIT_ASSERT_VALUES_EQUAL(config.partition_write_speed_bytes_per_second(), 9000);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_write_speed_bytes_per_second(), 50000);
                 UNIT_ASSERT_VALUES_EQUAL(config.partition_write_burst_bytes(), 100500);
                 UNIT_ASSERT_VALUES_EQUAL(config.partition_total_read_speed_bytes_per_second(), 200000);
                 UNIT_ASSERT_VALUES_EQUAL(config.partition_total_read_speed_messages_per_second(), 100);
@@ -339,6 +341,15 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     };
     if (mirrorCdc) {
         checkDisabled();
+
+        // The configured 200000 equals the derived total (50000 * 2 * 2).
+        const auto hasReadQuota = [&](const TString& path) {
+            const auto desc = env.GetDescription(path);
+            const auto& topic = desc.GetPathDescription().GetPersQueueGroup();
+            return topic.GetPQTabletConfig().GetPartitionConfig().HasReadSpeedInBytesPerSecond();
+        };
+        UNIT_ASSERT(hasReadQuota("/Root/replica/updates/streamImpl"));
+        UNIT_ASSERT(!hasReadQuota("/Root/replica/disabled/streamImpl"));
     }
     const auto restoredTopic = mirrorCdc ? env.GetPathId("/Root/replica/updates/streamImpl") : TPathId{};
 

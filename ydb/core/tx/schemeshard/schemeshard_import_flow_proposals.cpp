@@ -879,7 +879,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
             partition.SetBurstSizeInMessages(topic.partition_write_burst_messages());
         }
 
-        // DescribeTopic can report an explicit total alongside a derived per-consumer rate.
+        // Older CDC backups contain effective rates, without an explicit quota marker.
         const auto total = topic.partition_total_read_speed_bytes_per_second();
         const auto perConsumer = topic.partition_consumer_read_speed_bytes_per_second();
         const auto parallel = pqConfig.GetQuotingConfig().GetMaxParallelConsumersPerPartition();

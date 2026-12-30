@@ -223,9 +223,12 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
     Y_UNIT_TEST(Mirror3dcRecoveringRedDoesNotBlockWritesOrAllowPromotion) {
         using R = NKikimrBlobStorage::TDataCenterState;
         using S = NKikimrBlobStorage::TGroupState;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
         TTestContext ctx(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         }, /*groupCount=*/1);
         auto& env = ctx.Env;
         ctx.SetThresholds(TColor::RED, TColor::RED);

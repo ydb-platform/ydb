@@ -8,6 +8,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_context.h>
 #include <ydb/core/blobstorage/vdisk/anubis_osiris/blobstorage_anubisrunner.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/interconnect_channels.h>
 #include <ydb/library/actors/core/interconnect.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -161,7 +162,7 @@ namespace NKikimr {
                     request->Record.SetSessionAttempt(++FullSyncAttempt);
                     request->Record.SetSessionAction(NKikimrBlobStorage::FullSyncOpen);
                     request->Record.SetLostDataRecovery(LostDataRecovery);
-                    if (CommitterId) {
+                    if (CommitterId && AppData()->FeatureFlags.GetEnableVDiskFullSyncReadAfter()) {
                         request->Record.SetSupportsReadAfter(true);
                     }
                     OpeningRequest = request->Record;
@@ -285,7 +286,7 @@ namespace NKikimr {
 
         void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
                 const TActorContext& ctx) {
-            if (Task->MarkGenerationSynced(reply, applied)) {
+            if (AppData(ctx)->FeatureFlags.GetEnableVDiskGroupConfigPersistence() && Task->MarkGenerationSynced(reply, applied)) {
                 const bool hasSnapshot = Task->GetCurrent().HasSnapshot(Task->VDiskId.GroupGeneration, applied.Guid);
                 ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(
                     Task->VDiskId, hasSnapshot, reply.HasGenerationStartLsn()));

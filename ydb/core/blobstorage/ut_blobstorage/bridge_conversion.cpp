@@ -1488,6 +1488,8 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
         using TRealmState = NKikimrBlobStorage::TDataCenterState;
         using TEvPropose = NGroupSyncer::TEvGroupState::TEvPropose;
 
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
         TEnvironmentSetup env({
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
             .LocationGenerator = [](ui32 nodeId) {
@@ -1497,6 +1499,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
                 location.SetUnit(TStringBuilder() << "unit_" << nodeId);
                 return TNodeLocation(location);
             },
+            .FeatureFlags = flags,
             .TrackSharedQuotaInPDiskMock = true, // returning VDisks must report valid space before promotion
             .SelfManagementConfig = true,
             .AutomaticBootstrap = true,

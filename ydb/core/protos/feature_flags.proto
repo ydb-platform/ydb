@@ -589,10 +589,14 @@ message TFeatureFlags {
     // in partitions instead of plain round-robin.
     optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
 
-    // Persist the accepted 3x3 mirror-3-dc configuration and the metadata sync checkpoint.
+    // Enable generation sync, soft barrier deferral and Osiris rechecks for 3x3 mirror-3-dc.
+    // Persist the group configuration and metadata sync checkpoint before voting on DC transitions.
     optional bool EnableVDiskGroupConfigPersistence = 448 [default = false, (RequireRestart) = true];
 
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+
+    // Read the SyncLog tail during FullSync only if both endpoints opt in at session open.
+    optional bool EnableVDiskFullSyncReadAfter = 450 [default = false];
 }

@@ -58,9 +58,12 @@ Y_UNIT_TEST_SUITE(RecoverLostDataGeneration) {
     }
 
     Y_UNIT_TEST_TWIN(GenerationChangeDuringSchedulerHandoff, beforeHandoff) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(true);
         TEnvironmentSetup env({
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .FeatureFlags = flags,
             .EnablePhantomFlagStorage = true,
         });
         env.CreateBoxAndPool(1, 1);

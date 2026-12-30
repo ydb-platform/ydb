@@ -194,9 +194,13 @@ enum class ERecoveryPeer { Serial, ReturningRealm };
 
 void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
     const bool returning = mode == ERecoveryPeer::ReturningRealm;
+    TFeatureFlags flags;
+    flags.SetEnableVDiskFullSyncReadAfter(returning);
+    flags.SetEnableVDiskGroupConfigPersistence(returning);
     TEnvironmentSetup env({
         .NodeCount = returning ? 9u : 8u,
         .Erasure = returning ? TBlobStorageGroupType::ErasureMirror3dc : TBlobStorageGroupType::Erasure4Plus2Block,
+        .FeatureFlags = flags,
         .EnablePhantomFlagStorage = returning,
     });
     env.CreateBoxAndPool(1, 1);
@@ -349,9 +353,12 @@ void TestSchedulerAdoptsRecoveredCursor(ERecoveryPeer mode) {
 
 Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
     Y_UNIT_TEST(QuorumWaitYieldsBrokerAndPausesSpeculativeReads) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(true);
         TEnvironmentSetup env({
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .FeatureFlags = flags,
             .EnablePhantomFlagStorage = true,
         });
         env.CreateBoxAndPool(1, 2);
@@ -441,9 +448,12 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
     }
 
     Y_UNIT_TEST(OsirisWaitsForUnselectedWriteAndDiscardsItsStagedBarrier) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(true);
         TEnvironmentSetup env({
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .FeatureFlags = flags,
             .EnablePhantomFlagStorage = true,
         });
         env.CreateBoxAndPool(1, 1);
@@ -583,9 +593,12 @@ Y_UNIT_TEST_SUITE(RecoverLostDataRestart) {
     }
 
     Y_UNIT_TEST(HealthyPeersFinishRecoveryDespiteFlappingQuorumMember) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(true);
         TEnvironmentSetup env({
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .FeatureFlags = flags,
             .EnablePhantomFlagStorage = true,
         });
         env.CreateBoxAndPool(1, 1);

@@ -8,6 +8,9 @@ TEST_SRCS(
 
 SIZE(MEDIUM)
 REQUIREMENTS(ram:20 cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:20 cpu:4)
+ENDIF()
 
 PEERDIR(
     ydb/tests/library

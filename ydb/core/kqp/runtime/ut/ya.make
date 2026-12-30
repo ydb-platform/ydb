@@ -4,6 +4,9 @@ FORK_SUBTESTS()
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:4)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 SRCS(
     kqp_arrow_memory_pool_ut.cpp

@@ -1,6 +1,9 @@
 UNITTEST_FOR(ydb/core/tx/replication/controller)
 
 FORK_SUBTESTS()
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(12)
+ENDIF()
 
 SIZE(MEDIUM)
 

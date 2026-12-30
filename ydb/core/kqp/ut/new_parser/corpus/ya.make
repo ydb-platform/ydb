@@ -3,9 +3,16 @@ UNITTEST_FOR(ydb/core/kqp)
 FORK_SUBTESTS()
 # Each fixture compiles through two independent frontends. Keep cumulative
 # workload-fixture time below the medium shard limit.
-SPLIT_FACTOR(128)
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(209)
+ELSE()
+    SPLIT_FACTOR(128)
+ENDIF()
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 SRCS(
     kqp_parser_corpus_ut.cpp

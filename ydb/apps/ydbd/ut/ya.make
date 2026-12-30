@@ -1,5 +1,9 @@
 PY3TEST()
 
+IF (SANITIZER_TYPE == "address")
+    SIZE(MEDIUM)
+ENDIF()
+
 TEST_SRCS(
     test_client.py
 )

@@ -9,10 +9,17 @@ TEST_SRCS(
     test_settings.py
 )
 
-SPLIT_FACTOR(8)
+IF (SANITIZER_TYPE)
+    SPLIT_FACTOR(22)
+ELSE()
+    SPLIT_FACTOR(8)
+ENDIF()
 
 IF (SANITIZER_TYPE)
     REQUIREMENTS(ram:16 cpu:2)
+ENDIF()
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:16 cpu:4)
 ENDIF()
 
 IF (SANITIZER_TYPE == "thread")

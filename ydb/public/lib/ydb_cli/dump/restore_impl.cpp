@@ -261,6 +261,10 @@ TStatus CreateRateLimiter(
     return result;
 }
 
+bool ShouldRetry(const TStatus& result, ESchemeEntryType type) {
+    return type == ESchemeEntryType::View && result.GetStatus() == EStatus::SCHEME_ERROR;
+}
+
 } // anonymous
 
 namespace NPrivate {
@@ -377,21 +381,13 @@ TRestoreResult TDelayedRestoreManager::Restore(const TDelayedRestoreCall& call) 
     }
 }
 
-bool TDelayedRestoreManager::ShouldRetry(const TRestoreResult& result, ESchemeEntryType type) {
-    switch (type) {
-        case ESchemeEntryType::View:
-            return result.GetStatus() == EStatus::SCHEME_ERROR;
-        default:
-            return false;
-    }
-}
-
 TRestoreResult TDelayedRestoreManager::RestoreWithRetries(TVector<TDelayedRestoreCall>&& callsToRetry) {
     bool stopRetries = false;
     TVector<TDelayedRestoreCall> nextRound;
     while (!callsToRetry.empty()) {
         nextRound.clear();
         for (const auto& call : callsToRetry) {
+            LOG_IMPL(Client->Log, ELogPriority::TLOG_INFO, "Retrying restore of " << call.Type << " from " << call.FsPath.GetPath().Quote());
             auto result = Restore(call);
             if (!result.IsSuccess()) {
                 if (stopRetries || !ShouldRetry(result, call.Type)) {
@@ -1477,12 +1473,8 @@ TRestoreResult TRestoreClient::RestoreView(
         return RestorePermissions(fsPath, dbPath, settings, ExistingEntries.contains(dbPath), false);
     }
 
-    if (result.GetStatus() == EStatus::SCHEME_ERROR) {
-        LOG_I("Failed to create " << dbPath.Quote() << ". Will retry.");
-    } else {
-        LOG_E("Failed to create " << dbPath.Quote());
-    }
-
+    const auto level = ShouldRetry(result, ESchemeEntryType::View) ? ELogPriority::TLOG_INFO : ELogPriority::TLOG_ERR;
+    LOG_IMPL(Log, level, "Failed to create " << dbPath.Quote());
     return Result<TRestoreResult>(dbPath, std::move(result));
 }
 

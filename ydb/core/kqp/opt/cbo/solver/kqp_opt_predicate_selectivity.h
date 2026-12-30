@@ -31,6 +31,7 @@ struct TTreeNode {
     // For Leaf
     TString Column;
     TString ColumnType;
+    bool CanProbeDecimalSketch = false;
     TMaybe<TString> TableAlias;
     double Selectivity = 0.0;
     TPredicateRange Range;
@@ -164,7 +165,8 @@ protected:
 
     double ReComputeEstimation(
         TString attributeName,
-        TPredicateRange& mergedRange
+        TPredicateRange& mergedRange,
+        bool canProbeDecimalSketch
     );
 
 private:

@@ -6,6 +6,8 @@
 #include "kqp_opt_join_cost_based.h"
 #include "kqp_opt_join.h"
 #include "kqp_opt_stat.h"
+#include "kqp_opt_predicate_selectivity.h"
+#include <yql/essentials/public/decimal/yql_decimal.h>
 
 using namespace NKikimr::NKqp;
 using namespace NYql::NNodes;
@@ -37,6 +39,34 @@ NYql::TExprNode::TPtr MakeLabel(NYql::TExprContext& ctx, const std::vector<TStri
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpCBO) {
+    Y_UNIT_TEST(DecimalSketchUsesStoredScale) {
+        auto stats = std::make_shared<TKqpOptimizerStatistics>();
+        stats->Nrows = 10;
+        stats->ColumnStatistics = MakeIntrusive<TKqpOptimizerStatistics::TColumnStatMap>();
+        auto& column = stats->ColumnStatistics->Data["price"];
+        column.Type = "Decimal(10,2)";
+        column.CountMinSketch.reset(NKikimr::TCountMinSketch::Create());
+        const NYql::NDecimal::TInt128 stored = 1230;
+        for (int i = 0; i < 3; ++i) {
+            column.CountMinSketch->Count(reinterpret_cast<const char*>(&stored), sizeof(stored));
+        }
+
+        NYql::TExprContext ctx;
+        auto pos = ctx.AppendPosition(NYql::TPosition());
+        auto member = ctx.NewCallable(pos, "Member", {ctx.NewArgument(pos, "row"), ctx.NewAtom(pos, "price")});
+        member->SetTypeAnn(ctx.MakeType<NYql::TDataExprParamsType>(NYql::EDataSlot::Decimal, "10", "2"));
+        const auto estimate = [&](TStringBuf text, TStringBuf scale) {
+            auto literal = ctx.NewCallable(pos, "Decimal", {ctx.NewAtom(pos, text), ctx.NewAtom(pos, "12"), ctx.NewAtom(pos, scale)});
+            literal->SetTypeAnn(ctx.MakeType<NYql::TDataExprParamsType>(NYql::EDataSlot::Decimal, "12", TString(scale)));
+            auto equal = ctx.NewCallable(pos, "==", {member, literal});
+            return TPredicateSelectivityComputer(stats).Compute(TExprBase(equal));
+        };
+        UNIT_ASSERT_DOUBLES_EQUAL(estimate("12.3", "1"), 0.3, 1e-10);
+        UNIT_ASSERT_DOUBLES_EQUAL(estimate("12.300", "3"), 0.3, 1e-10);
+        UNIT_ASSERT_DOUBLES_EQUAL(estimate("12.301", "3"), 0.0, 1e-10);
+    }
+
+
 
 Y_UNIT_TEST(Empty) {
     TBaseProviderContext pctx;

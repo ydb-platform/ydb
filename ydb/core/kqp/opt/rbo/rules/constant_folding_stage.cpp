@@ -33,21 +33,27 @@ bool IsSuitableToExtractExpr(const TExprNode::TPtr &input) {
     return true;
 }
 
-/**
-    * Traverse a lambda and extract a list of constant expressions
-    */
-void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>>& exprs, TExprContext& ctx, bool foldUdfs = true) {
-    if (!IsSuitableToExtractExpr(input)) {
-        return;
+// Cache whether each subtree contains a foldable expression. A second operator
+// sharing the subtree still needs the replacement, but we only extract it once.
+bool ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>>& exprs,
+                          TExprContext& ctx, bool foldUdfs, TNodeMap<bool>& visited) {
+    auto [it, inserted] = visited.try_emplace(input.Get(), false);
+    bool& affected = it->second;
+    if (!inserted || !IsSuitableToExtractExpr(input)) {
+        return affected;
     }
 
+    auto extract = [&](const TExprNode::TPtr& child) {
+        affected |= ExtractConstantExprs(child, exprs, ctx, foldUdfs, visited);
+    };
+
     if (TCoLambda::Match(input.Get())) {
-        auto lambda = TExprBase(input).Cast<TCoLambda>();
-        return ExtractConstantExprs(lambda.Body().Ptr(), exprs, ctx);
+        extract(TExprBase(input).Cast<TCoLambda>().Body().Ptr());
+        return affected;
     }
 
     if (IsDataOrOptionalOfData(input->GetTypeAnn()) && !NKikimr::NKqp::NeedCalc(TExprBase(input))) {
-        return;
+        return false;
     }
 
     // EvaluateExpr must serialize its result. A constant UDF can return a
@@ -55,26 +61,25 @@ void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprN
     if (NKikimr::NKqp::IsConstantExpr(input, foldUdfs) && input->IsPersistable() && !input->IsCallable("PgConst")) {
         TNodeOnNodeOwnedMap deepClones;
         auto inputClone = ctx.DeepCopy(*input, ctx, deepClones, false, true, true);
-        exprs.push_back(std::make_pair(input, inputClone));
-        return;
+        exprs.emplace_back(input, inputClone);
+        affected = true;
+        return true;
     }
 
     if (TCoAsStruct::Match(input.Get())) {
         for (auto child : TExprBase(input).Cast<TCoAsStruct>()) {
-            ExtractConstantExprs(child.Item(1).Ptr(), exprs, ctx);
+            extract(child.Item(1).Ptr());
         }
-        return;
+        return affected;
     }
 
-    if (input->IsCallable() && input->Content() != "EvaluateExpr") {
-        if (input->ChildrenSize() >= 1) {
-            for (size_t i = 0; i < input->ChildrenSize(); i++) {
-                ExtractConstantExprs(input->Child(i), exprs, ctx);
-            }
+    if (input->IsCallable() && !input->IsCallable("EvaluateExpr")) {
+        for (const auto& child : input->Children()) {
+            extract(child);
         }
     }
 
-    return;
+    return affected;
 }
 
 } // anonymous namespace
@@ -84,35 +89,19 @@ TConstantFoldingStage::TConstantFoldingStage() : IRBOStage("Constant folding sta
 }
 
 void TConstantFoldingStage::RunStage(TOpRoot &root, TRBOContext &ctx) {
-    TVector<TExprNode::TPtr> lambdasWithConstExpr;
-    bool foldUdfs = ctx.KqpCtx.Config->GetEnableFoldUdfs();
-
-    // Iterate through all operators that contain lambdas with potential constant expression
-
-    // Internal map for remap operation
-    TNodeOnNodeOwnedMap replaces;
-
-    // Actual map used in the optimizer
+    const bool foldUdfs = ctx.KqpCtx.Config->GetEnableFoldUdfs();
+    TNodeMap<bool> visited;
     TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>> globalExtractedExprs;
     TVector<IOperator*> affectedOps;
 
     for (const auto& it : root) {
-        if (!it.Current->GetExpressions().empty()) {
-            auto expressions = it.Current->GetExpressions();
-            bool affected = false;
-            for (auto e : expressions) {
-                auto lambda = TCoLambda(e.get().Node);
-                TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>> extractedExprs;
-                ExtractConstantExprs(lambda.Body().Ptr(), extractedExprs, ctx.ExprCtx, foldUdfs);
-                if (!extractedExprs.empty()) {
-                    affected = true;
-                    globalExtractedExprs.insert(globalExtractedExprs.end(), extractedExprs.begin(), extractedExprs.end());
-                }
-            }
-
-            if (affected) {
-                affectedOps.push_back(it.Current);
-            }
+        bool affected = false;
+        for (auto e : it.Current->GetExpressions()) {
+            auto lambda = TCoLambda(e.get().Node);
+            affected |= ExtractConstantExprs(lambda.Body().Ptr(), globalExtractedExprs, ctx.ExprCtx, foldUdfs, visited);
+        }
+        if (affected) {
+            affectedOps.push_back(it.Current);
         }
     }
 
@@ -148,6 +137,7 @@ void TConstantFoldingStage::RunStage(TOpRoot &root, TRBOContext &ctx) {
         "RBO constant evaluation failed");
 
     // Iterate over affected operators and modify their expressions with folded expressions
+    TNodeOnNodeOwnedMap replaces;
     for (size_t i = 0; i < lambdaList.size(); i++) {
         replaces[lambdaList[i].Get()] = evalList->Child(i);
     }

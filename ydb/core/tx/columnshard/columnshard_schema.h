@@ -97,7 +97,6 @@ struct Schema: NIceDb::Schema {
         LastCommittedNoTxId = 27,
         LastInternalCommitStep = 28,
         LastInternalCommitTxId = 29,
-        SubDomainDiskQuotaExceeded = 30,
         SubDomainStorageSpaceExhausted = 31,
     };
 

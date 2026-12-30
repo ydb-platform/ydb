@@ -146,8 +146,7 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         return true;
     };
     auto& watcher = *Self->SpaceWatcher;
-    if (!loadFlag(Schema::EValueIds::SubDomainOutOfSpace, watcher.SubDomainOutOfSpace) ||
-        !loadFlag(Schema::EValueIds::SubDomainDiskQuotaExceeded, watcher.SubDomainDiskQuotaExceeded) ||
+    if (!loadFlag(Schema::EValueIds::SubDomainOutOfSpace, watcher.SubDomainDiskQuotaExceeded) ||
         !loadFlag(Schema::EValueIds::SubDomainStorageSpaceExhausted, watcher.SubDomainStorageSpaceExhausted) ||
         !loadFlag(Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, watcher.SubDomainSmallBlobsQuotaExceeded)) {
         return false;

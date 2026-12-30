@@ -261,6 +261,9 @@ bool TLeaderTabletInfo::ReleaseAllocationUnit(ui32 channelId) {
 }
 
 const NKikimrBlobStorage::TGroupMetrics::TGroupParameters* TLeaderTabletInfo::FindFreeAllocationUnit(ui32 channelId) {
+    if (auto target = ForcedGroupTargets.find(channelId); target != ForcedGroupTargets.end()) {
+        return &target->second;
+    }
     TStoragePoolInfo* storagePool = Hive.FindStoragePool(GetChannelStoragePoolName(channelId));
     if (storagePool != nullptr) {
         auto params = Hive.BuildGroupParametersForChannel(*this, channelId);

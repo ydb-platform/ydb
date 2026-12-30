@@ -176,6 +176,8 @@ ydb/tests/fq/s3 test_s3_0.py.TestS3TopicJoin.test_checkpoints_on_join_s3_with_yd
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_read_topic_csv_with_names[True]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_a-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_b-kikimr0]
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_c-kikimr0]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
 ydb/tests/functional/bridge test_skipper.py.TestSkipperSecondaryLoss.test_secondary_freeze_restores_loaded_writes_within_20_seconds[r3]

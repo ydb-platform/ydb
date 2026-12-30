@@ -159,6 +159,7 @@ ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_export unittest.sole chunk
 ydb/core/tx/datashard/ut_import_s3_engine unittest.sole chunk
 ydb/core/tx/datashard/ut_replication DataShardReplication.ApplyAdvancesSmallSerialSequence
+ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldKeepGroupWholeWhenReplicationStopsBeforeItsCommitIsPlanned-PlanLost
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/datashard/ut_truncate unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_validate_row_condition unittest.sole chunk
@@ -214,11 +215,13 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForbiddenTa
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForeignTableAtDestinationBlocksJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ForeignTableBlocksJoinOfIndexedTableThenPathFreed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.IndexTargetMovedToAlterIsStoppedWhenJoinFails
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ParkedTableTargetSurvivesRestart
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StoppedIndexCreatorIsNotAFailedTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StreamOnlyCleanupResetsRemovalBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.CatalogWithoutIdentityStoresItFromItsWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ConnectionAlterAcceptsRecreatedRoot
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ExternalDdlWalkIsThrottled
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAfterPauseAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackFailsHeldWorkerError
@@ -233,6 +236,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacySharedD
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacySkippedIndexesComeFromDestination+IndexReplicatedBefore
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacySkippedIndexesComeFromDestination-IndexReplicatedBefore
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyStreamCreatedDuringRoundIsAdopted
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTargetOfRecreatedSourceIsDetached+UnknownCapability+DoneWhileDeferred
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTargetWaitsForUndescribedSource
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicAdoptedWithTopicReplicationDisabled
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyTopicPartitionGrowthFollowedOnAdoption

@@ -27,8 +27,8 @@ _NEMESIS_STOP_TIMEOUT = 90
 _NEMESIS_STOP_RETRY_INTERVAL = 5
 
 # Boundary-scheduler profile for a bridge (2dc) cluster, posted as
-# POST /api/scheduler/start {"enabled": ...}. Pile faults and tablet kills are
-# GuardMode.BYPASS: they do not draw the erasure-domain budget. Node, disk and
+# POST /api/scheduler/start {"enabled": ...}. Pile faults require bridge
+# readiness and a failure budget. Tablet kills bypass the budget. Node, disk and
 # datacenter faults (and KickTabletsFromNodeNemesis, which is FULL) stay out so
 # a pile outage is not stacked on top of reserved fail domains.
 _BRIDGE_CLUSTER_SCHEDULER_TYPES = (
@@ -504,6 +504,16 @@ class StressUtilDeployer:
                         f"Schedules {'enabled' if enabled else 'disabled'} successfully: {body}"
                     )
                     logging.info(f"Nemesis schedules response: {body}")
+                    stats = body["scheduler"].get("injection_statistics")
+                    if not enabled and stats is not None:
+                        try:
+                            allure.attach(
+                                json.dumps(stats, indent=2, sort_keys=True),
+                                "Nemesis Injection Statistics",
+                                attachment_type=allure.attachment_type.JSON,
+                            )
+                        except Exception:
+                            logging.exception("Could not attach Nemesis injection statistics")
                     return True
                 nemesis_log.append(f"Unexpected scheduler response: {body}")
                 logging.warning(f"Unexpected {url} response: {body}")

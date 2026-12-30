@@ -32,6 +32,19 @@ EVENT_FAULT_ENDED = "fault.ended"
 EVENT_FAULT_STUCK = "fault.stuck"
 EVENT_FAULT_DISPATCH_FAILED = "fault.dispatch_failed"
 
+# Stable, bounded reason labels. Never put error strings or operation IDs in sensors.
+_INJECTION_COUNTERS = {
+    "selected": ("Selected", None),
+    "admission": ("Rejected", "admission"),
+    "recovery_unavailable": ("Rejected", "recovery_unavailable"),
+    "bridge_not_ready": ("Rejected", "bridge_not_ready"),
+    "started": ("Started", None),
+    "succeeded": ("Succeeded", None),
+    "planning": ("Failed", "planning"),
+    "dispatch": ("Failed", "dispatch"),
+    "agent": ("Failed", "agent"),
+}
+
 DEFAULT_EVENT_LIMIT = 200
 
 
@@ -140,6 +153,8 @@ class NemesisMetrics:
         self._stuck_count = 0
         self._gauge_cache: dict[tuple, Any] = {}
         self._counter_cache: dict[tuple, Any] = {}
+        self._injection_baseline = {}
+        self._pending_injections = {}
 
         base = {"component": "nemesis_orchestrator"}
         self._impaired_racks = self._mon.int_gauge("NemesisBudgetImpairedRacks", base)
@@ -161,6 +176,69 @@ class NemesisMetrics:
         with self._lock:
             items = list(self._events)
         return items[-n:][::-1]
+
+    # -- logical injections (one per operation, including BYPASS) -------------
+
+    def _injection_sensors(self, name, source):
+        labels = {"component": "nemesis_orchestrator", "nemesis": name, "source": source}
+        sensors = {
+            field: self._counter("NemesisInjection" + suffix, dict(labels, reason=reason) if reason else labels)
+            for field, (suffix, reason) in _INJECTION_COUNTERS.items()
+        }
+        sensors["pending"] = self._gauge("NemesisInjectionPending", labels)
+        return sensors
+
+    def _baseline(self, name):
+        if name not in self._injection_baseline:
+            sensors = self._injection_sensors(name, "boundary")
+            self._injection_baseline[name] = {k: v.get() for k, v in sensors.items()}
+        return self._injection_baseline[name]
+
+    def begin_scheduler_run(self, enabled):
+        # Monium counters are cumulative over the process lifetime.
+        with self._lock:
+            self._injection_baseline.clear()
+            for name in enabled:
+                self._baseline(name)
+
+    def injection_statistics(self, enabled):
+        """Read the very same monlib sensors exposed on /sensors, relative to start."""
+        with self._lock:
+            result = {}
+            for name in sorted(set(enabled).union(self._injection_baseline)):
+                baseline = self._baseline(name)
+                sensors = self._injection_sensors(name, "boundary")
+                delta = {k: v.get() - baseline[k] for k, v in sensors.items()}
+                delta["recovery_unavailable"] += delta["bridge_not_ready"]
+                delta["rejected"] = delta.pop("admission") + delta["recovery_unavailable"]
+                delta["failed"] = delta.pop("planning") + delta.pop("dispatch") + delta.pop("agent")
+                result[name] = delta
+            return result
+
+    def injection_event(self, name, source, field, operation_id=None):
+        """Record one decision or execution transition. Only the first terminal result wins."""
+        with self._lock:
+            if source == "boundary" and field == "selected":
+                self._baseline(name)
+            baseline = self._injection_baseline.get(name) if source == "boundary" else None
+            sensors = self._injection_sensors(name, source)
+            if field == "started":
+                self._pending_injections[operation_id] = baseline
+                sensors["pending"].inc()
+            elif field in ("succeeded", "dispatch", "agent"):
+                if operation_id not in self._pending_injections:
+                    return
+                owner = self._pending_injections.pop(operation_id)
+                sensors["pending"].dec()
+                if baseline is not None and owner is not baseline:
+                    # A receipt from a previous run updates Monium, but both
+                    # changes must also move the current run's starting point.
+                    baseline["pending"] -= 1
+                    baseline[field] += 1
+            sensors[field].inc()
+        suffix, reason = _INJECTION_COUNTERS[field]
+        self._emit("injection." + suffix.lower(),
+                   nemesis_type=name, source=source, lease_id=operation_id, reason=reason)
 
     # -- budget ---------------------------------------------------------------
 
@@ -452,12 +530,15 @@ class NemesisMetrics:
         return (name, tuple(sorted(labels.items())))
 
     def _set_gauge(self, name: str, labels: dict[str, str], value: int) -> None:
+        self._gauge(name, labels).set(int(value))
+
+    def _gauge(self, name, labels):
         key = self._gauge_key(name, labels)
         g = self._gauge_cache.get(key)
         if g is None:
             g = self._mon.int_gauge(name, labels)
             self._gauge_cache[key] = g
-        g.set(int(value))
+        return g
 
     def _inc_counter(self, name: str, labels: dict[str, str], delta: int = 1) -> None:
         self._add_counter(name, labels, delta)
@@ -465,6 +546,13 @@ class NemesisMetrics:
     def _add_counter(self, name: str, labels: dict[str, str], delta: int) -> None:
         if delta <= 0:
             return
+        c = self._counter(name, labels)
+        if delta == 1:
+            c.inc()
+        else:
+            c.add(int(delta))
+
+    def _counter(self, name, labels):
         full = dict(labels)
         full.setdefault("component", "nemesis_orchestrator")
         key = self._gauge_key(name, full)
@@ -472,10 +560,7 @@ class NemesisMetrics:
         if c is None:
             c = self._mon.counter(name, full)
             self._counter_cache[key] = c
-        if delta == 1:
-            c.inc()
-        else:
-            c.add(int(delta))
+        return c
 
     def _apply_budget_snapshot(self, snapshot: dict[str, Any]) -> None:
         racks = snapshot.get("impaired_racks") or []
@@ -574,6 +659,15 @@ class NullNemesisMetrics:
 
     def recent_events(self, n: int = 50) -> list[dict[str, Any]]:
         return []
+
+    def begin_scheduler_run(self, enabled):
+        pass
+
+    def injection_statistics(self, enabled):
+        return {}
+
+    def injection_event(self, name, source, field, operation_id=None):
+        pass
 
     def budget_acquired(self, **kwargs: Any) -> None:
         return None

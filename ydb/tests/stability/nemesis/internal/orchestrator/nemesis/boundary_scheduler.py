@@ -139,6 +139,7 @@ class BoundaryNemesisScheduler:
         out: dict = {
             "running": self.running(),
             "enabled_types": enabled,
+            "injection_statistics": self._engine.metrics.injection_statistics(enabled),
             "base_interval": base,
             "jitter": jitter,
             "max_per_tick": cap,
@@ -267,6 +268,8 @@ class BoundaryNemesisScheduler:
                     f"previous scheduler thread is still shutting down after "
                     f"{self._restart_join_sec:.0f}s; not starting a second one"
                 )
+        with self._cfg_lock:
+            self._engine.metrics.begin_scheduler_run(self._enabled)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()

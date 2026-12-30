@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -30,14 +31,21 @@ from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.hc_model import (
     hc_predicate_for,
     needs_baseline,
 )
+from ydb.tests.stability.nemesis.internal.orchestrator.nemesis.metrics import NullNemesisMetrics
 
 
 class FaultRejected(RuntimeError):
     status_code = 409
+    reason = "admission"
 
 
 class RecoveryUnavailable(FaultRejected):
     status_code = 503
+    reason = "recovery_unavailable"
+
+
+class BridgeNotReady(RecoveryUnavailable):
+    reason = "bridge_not_ready"
 
 
 class DispatchFailed(RuntimeError):
@@ -67,7 +75,7 @@ class FaultEngine:
                  mode_for=guard_mode_for, recovery_sec_for=recovery_sec_for,
                  recovery_mode_for=catalog_recovery_mode_for,
                  stuck_timeout_for=stuck_timeout_for, confirm_timeout_for=confirm_timeout_for,
-                 predicate_for=hc_predicate_for, admission=None, bridge_ready=None):
+                 predicate_for=hc_predicate_for, admission=None, bridge_ready=None, metrics=None):
         self._guard = guard
         self._inventory = inventory
         self._plan_inject = plan_inject
@@ -90,8 +98,21 @@ class FaultEngine:
         self._operations_lock = threading.Lock()
         self._operations = {}
         self._receipts = {}
+        self.metrics = metrics if metrics is not None else NullNemesisMetrics()
         self._poll_stop = threading.Event()
         self._poll_thread = None
+
+    @contextmanager
+    def _selection(self, name, source):
+        self.metrics.injection_event(name, source, "selected")
+        try:
+            yield
+        except Exception as error:
+            # Delivery failures already have an operation and are handled below.
+            if not hasattr(error, "operation_id"):
+                reason = error.reason if isinstance(error, FaultRejected) else "planning"
+                self.metrics.injection_event(name, source, reason)
+            raise
 
     @property
     def can_restore(self):
@@ -132,11 +153,18 @@ class FaultEngine:
                             command["status"] = "not_sent"
                 self._execution_summary(row)
 
-    @staticmethod
-    def _execution_summary(row):
+    def _execution_summary(self, row):
         statuses = {c["status"] for c in row["commands"]}
         status = next((s for s in ("failed", "unknown", "running", "pending", "not_sent") if s in statuses), "succeeded")
         row["execution"] = {"status": status}
+
+        if row["delivery"] == "failed":
+            outcome = "dispatch"
+        elif row["delivery"] == "accepted" and status in ("succeeded", "failed"):
+            outcome = "agent" if status == "failed" else "succeeded"
+        else:
+            return
+        self.metrics.injection_event(row["type"], row["source"], outcome, row["operation_id"])
 
     def _execution_result(self, operation_id, execution_id, result):
         with self._operations_lock:
@@ -148,6 +176,11 @@ class FaultEngine:
             command.update(status={"finished": "succeeded", "error": "failed"}.get(status, status),
                            ret_code=result.get("ret_code"), error=result.get("error"))
             self._execution_summary(row)
+
+    def _send_injections(self, plan, commands, operation_id):
+        self.metrics.injection_event(plan.nemesis_type, plan.source, "started", operation_id)
+        for cmd in commands:
+            self._send_inject(cmd, operation_id)
 
     def _send_inject(self, cmd, operation_id):
         self._execution_result(operation_id, cmd.execution_id, {"status": "running"})
@@ -263,7 +296,7 @@ class FaultEngine:
 
     def inject(self, nemesis_type, target, *, source="boundary", hold_sec=None):
         # Serializes manual/scheduler admission and dispatch across the shared engine.
-        with self._lock:
+        with self._lock, self._selection(nemesis_type, source):
             if self._stopping.is_set():
                 raise FaultRejected("Nemesis is stopping")
             self.check_topology()
@@ -311,7 +344,7 @@ class FaultEngine:
                 if not view.fits(footprint):
                     raise FaultRejected("Rejected by failure model")
                 if footprint.whole_piles and not (self._bridge_ready and self._bridge_ready()):
-                    raise RecoveryUnavailable("Bridge synchronization is not confirmed")
+                    raise BridgeNotReady("Bridge synchronization is not confirmed")
                 if footprint.slots_by_pile:
                     baseline = self._recovery_probe.pile_compute_baseline(counts)
                     if baseline is None:
@@ -328,8 +361,7 @@ class FaultEngine:
                 self._record_operation(operation_id, plan, tracked=False, restorable=False)
                 commands = [replace(c, lease_id=operation_id) for c in commands]
                 try:
-                    for cmd in commands:
-                        self._send_inject(cmd, operation_id)
+                    self._send_injections(plan, commands, operation_id)
                 except Exception as error:
                     self._update_operation(operation_id, state="delivery_failed", delivery="failed", error=str(error))
                     error.operation_id = operation_id
@@ -370,8 +402,7 @@ class FaultEngine:
                                     nemesis_type=nemesis_type, source=source)
                 raise
             try:
-                for cmd in commands:
-                    self._send_inject(cmd, lease)
+                self._send_injections(plan, commands, lease)
                 self._update_operation(lease, state="recovering", delivery="accepted")
             except Exception as error:
                 self._update_operation(lease, state="recovering", delivery="failed", error=str(error))

@@ -43,7 +43,7 @@ public:
 
     using TBase::Handle;
 
-    void HandleResponse(typename TResponse::TPtr &ev, const TActorContext &ctx) {
+    void HandleResponse(typename TResponse::TPtr &ev, const TActorContext &ctx) override {
         auto& response = ev->Get()->Record;
         auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(response.GetStatus());
 
@@ -54,20 +54,12 @@ public:
 
         switch (status) {
             case TEvTxUserProxy::TResultStatus::ExecInProgress: {
-                ui64 schemeShardTabletId = response.GetSchemeShardTabletId();
-                IActor* pipeActor = NTabletPipe::CreateClient(ctx.SelfID, schemeShardTabletId);
-                Y_ABORT_UNLESS(pipeActor);
-                ShemePipeActorId = ctx.Register(pipeActor);
-
-                auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion>();
-                request->Record.SetTxId(response.GetTxId());
+                TxId = response.GetTxId();
+                SchemeShardTabletId = response.GetSchemeShardTabletId();
                 if (response.HasSchemeShardOperationId()) {
                     OperationId = response.GetSchemeShardOperationId();
                 }
-                NTabletPipe::SendData(ctx, ShemePipeActorId, request.Release(), 0, NWilson::TTraceId(this->TraceId));
-
-                YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_GATEWAY, "Sent TEvNotifyTxCompletion request",
-                    {"txId", response.GetTxId()});
+                OpenPipeAndWaitCompletion(ctx);
 
                 return;
             }
@@ -223,6 +215,9 @@ public:
 
     void Handle(NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev, const TActorContext& ctx) {
         auto& response = ev->Get()->Record;
+        if (response.GetTxId() != TxId) {
+            return;
+        }
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_GATEWAY, "Received TEvNotifyTxCompletionResult for scheme request",
             {"txId", response.GetTxId()});
@@ -236,11 +231,39 @@ public:
             result.OperationId = OperationId;
         }
         Promise.SetValue(std::move(result));
-        NTabletPipe::CloseClient(ctx, ShemePipeActorId);
         this->Die(ctx);
     }
 
     void Handle(NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionRegistered::TPtr&, const TActorContext&) {}
+
+    void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->ClientId != SchemePipeActorId || ev->Get()->Status == NKikimrProto::OK) {
+            return;
+        }
+
+        // The transaction has already been accepted. Returning UNAVAILABLE would
+        // allow a client to replay a non-idempotent scheme operation.
+        Promise.SetValue(NYql::NCommon::ResultFromIssues<TResult>(NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN,
+            "Cannot determine the result of the accepted scheme transaction: SchemeShard is not available.", {}));
+        this->Die(ctx);
+    }
+
+    void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->ClientId != SchemePipeActorId) {
+            return;
+        }
+
+        SchemePipeActorId = {};
+        // Only repeat the completion subscription, never the accepted proposal.
+        OpenPipeAndWaitCompletion(ctx);
+    }
+
+    void PassAway() override {
+        if (SchemePipeActorId) {
+            NTabletPipe::CloseClient(this->SelfId(), SchemePipeActorId);
+        }
+        TBase::PassAway();
+    }
 
     STFUNC(AwaitState) {
         switch (ev->GetTypeRewrite()) {
@@ -255,7 +278,23 @@ public:
     }
 
 private:
-    TActorId ShemePipeActorId;
+    void OpenPipeAndWaitCompletion(const TActorContext& ctx) {
+        SchemePipeActorId = ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, SchemeShardTabletId,
+            NTabletPipe::TClientRetryPolicy{
+                .RetryLimitCount = 10,
+                .MaxRetryTime = TDuration::Seconds(5),
+            }));
+        NTabletPipe::SendData(ctx, SchemePipeActorId, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(TxId),
+            0, NWilson::TTraceId(this->TraceId));
+
+        YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::KQP_GATEWAY, "Sent TEvNotifyTxCompletion request",
+            {"txId", TxId},
+            {"schemeShardTabletId", SchemeShardTabletId});
+    }
+
+    TActorId SchemePipeActorId;
+    ui64 TxId = 0;
+    ui64 SchemeShardTabletId = 0;
     TString OperationId;
     bool FailedOnAlreadyExists = false;
     bool SuccessOnNotExist = false;

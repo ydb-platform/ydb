@@ -93,7 +93,7 @@ Y_UNIT_TEST_QUAD(GraceJoin, EnabledLogs, NewRbo) {
         order by t1.Value
     )";
 
-    RunTestForQuery(query, NewRbo ? "[BlockHashJoin]" : "[GraceJoin]", EnabledLogs, RowTablePlanConfig(NewRbo));
+    RunTestForQuery(query, NewRbo ? "[BlockHashJoin]" : "[GraceJoin]", EnabledLogs, RowTableJoinPlanConfig(NewRbo));
 }
 
 Y_UNIT_TEST(ReadDecimalWithTraceLogs) {

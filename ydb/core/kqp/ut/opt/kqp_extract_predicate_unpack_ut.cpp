@@ -165,6 +165,7 @@ TDataQueryResult Test(
     bool newRbo)
 {
     TKikimrSettings settings(RowTablePlanConfig(newRbo));
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(newRbo);
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
     settings.SetDisablePgCompatibility(!withPgTypes);
     settings.SetWithSampleTables(false);

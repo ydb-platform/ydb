@@ -5,6 +5,7 @@
 #include <ydb/core/tx/tx.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/test_client.h>
@@ -546,11 +547,36 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
             return SendStep(queue, TCoordinatorIndex(0), gen, step, std::move(txs));
         }
 
-        ui64 AddTargetTablet() {
+        TActorId StartCopyBucket(const TActorId& queue) {
+            auto& runtime = GetRuntime();
+            Sync(queue, 1);
+            TBlockEvents<TEvTxMediator::TEvStepPlanComplete> complete(runtime);
+            SendStep(queue, 1, 1000);
+            runtime.WaitFor("bucket", [&]{ return !complete.empty(); });
+            const auto bucket = complete.front()->GetRecipientRewrite();
+            runtime.EnableScheduleForActor(bucket);
+            complete.Stop().Unblock();
+            runtime.WaitFor("initial step", [&]{ return WatcherState->SafeStep == 1000; });
+            return bucket;
+        }
+
+        void SendPrewarm(const TActorId& queue, const std::vector<ui64>& tablets) {
+            auto hint = std::make_unique<TEvMediatorTimecast::TEvWatch>();
+            for (ui64 tablet : tablets) {
+                hint->Record.AddPrewarmTabletIds(tablet);
+            }
+            GetRuntime().SendToPipe(QueuePipeClient(queue), queue, hint.release());
+        }
+
+        ui64 AddTargetTablet(bool fromHive = false) {
             auto& runtime = GetRuntime();
 
             size_t index = TargetTabletIds.size();
             ui64 tabletId = ChangeStateStorage(TTestTxConfig::TxTablet1 + index, Server->GetSettings().Domain);
+
+            if (fromHive) {
+                tabletId = MakeTabletID(true, UniqPartFromTabletID(tabletId));
+            }
 
             TargetTabletIds.push_back(tabletId);
             TargetBootstrappers.push_back(
@@ -687,6 +713,192 @@ Y_UNIT_TEST_SUITE(MediatorTest) {
             TGranularUpdate(1010, {}, {tabletId}),
             TWatchUpdate(1010)));
         WatcherState->Updates.clear();
+    }
+
+    Y_UNIT_TEST_F(PrewarmBeforePlanAndReuse, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        const ui64 tablet = AddTargetTablet(true);
+        const ui64 other = AddTargetTablet(true);
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime);
+
+        SendPrewarm(queue, std::vector<ui64>(TEvMediatorTimecast::TEvWatch::MaxPrewarmTabletIds + 1, other));
+        SendPrewarm(queue, {0, MakeDefaultHiveID(), MakeTabletID(true, TABLET_ID_BLACKHOLE_BEGIN), tablet, tablet});
+        runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->TabletId, tablet);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->Status, NKikimrProto::OK);
+        connections.Unblock();
+        SendPrewarm(queue, {tablet});
+        runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        UNIT_ASSERT(plans.empty());
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->LatestStep, 1000u);
+        SendStep(queue, 1, 1010, {{1, {tablet}}});
+        runtime.WaitFor("plan over warm pipe", [&]{ return !plans.empty(); });
+        UNIT_ASSERT(connections.empty());
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        plans.Stop().Unblock();
+        runtime.WaitFor("step 1010", [&]{ return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PrewarmBoundsConcurrentAttempts, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        std::vector<ui64> tablets;
+        for (ui64 i = 0; i < TEvMediatorTimecast::TEvWatch::MaxPrewarmTabletIds; ++i) {
+            tablets.push_back(MakeTabletID(true, 0xa00000 + i));
+        }
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+        SendPrewarm(queue, tablets);
+        runtime.WaitFor("first 64 attempts", [&]{ return connections.size() >= 64; });
+        runtime.SimulateSleep(TDuration::MilliSeconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 64u);
+        connections.Unblock();
+        runtime.WaitFor("remaining attempts", [&]{ return connections.size() >= 64; });
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 64u);
+        connections.Unblock();
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(connections.empty());
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+    }
+
+    Y_UNIT_TEST_F(PrewarmExpiryReconnectsOnlyForPlan, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        const ui64 tablet = AddTargetTablet(true);
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+        TBlockEvents<TEvTabletPipe::TEvClientDestroyed> destroyed(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+
+        SendPrewarm(queue, {tablet});
+        runtime.WaitFor("preconnect", [&]{ return !connections.empty(); });
+        connections.Unblock();
+        runtime.WaitFor("idle pipe expiration", [&]{ return !destroyed.empty(); });
+        destroyed.Stop().Unblock();
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(connections.empty());
+        SendStep(queue, 1, 1010, {{1, {tablet}}});
+        runtime.WaitFor("regular connection", [&]{ return !connections.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        connections.Stop().Unblock();
+        runtime.WaitFor("step 1010", [&]{ return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PrewarmStaggeredDeadlines, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        const auto queue = runtime.AllocateEdgeActor();
+        const auto bucket = StartCopyBucket(queue);
+        const ui64 earlier = AddTargetTablet(true);
+        const ui64 later = AddTargetTablet(true);
+        TBlockEvents<TEvTabletPipe::TEvConnectResult> handshake(runtime,
+            [&](const auto& ev) {
+                const auto tablet = ev->Get()->Record.GetTabletId();
+                return tablet == earlier || tablet == later;
+            });
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == bucket; });
+
+        SendPrewarm(queue, {earlier});
+        runtime.WaitFor("first stalled preconnect", [&] { return handshake.size() == 1; });
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        SendPrewarm(queue, {later});
+        runtime.WaitFor("second stalled preconnect", [&] { return handshake.size() == 2; });
+        handshake.Stop();
+        SendStep(queue, 1, 1010, {{1, {later}}});
+        runtime.WaitFor("plan registered", [&] { return WatcherState->LatestStep == 1010; });
+
+        // Each attempt has five seconds from its own start. Checking the
+        // second only at the next periodic tick would hold SafeStep until 10s.
+        runtime.SimulateSleep(TDuration::MilliSeconds(4500));
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->TabletId, earlier);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(connections.back()->Get()->TabletId, later);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        connections.Stop().Unblock();
+        handshake.Unblock();
+        runtime.WaitFor("regular pipe delivers plan", [&] { return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PrewarmTimeoutRetriesPendingPlan, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        const auto queue = runtime.AllocateEdgeActor();
+        const auto bucket = StartCopyBucket(queue);
+        const ui64 tablet = AddTargetTablet(true);
+        TBlockEvents<TEvTabletPipe::TEvConnectResult> handshake(runtime,
+            [&](const auto& ev) { return ev->Get()->Record.GetTabletId() == tablet; });
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev) { return ev->GetRecipientRewrite() == bucket && ev->Get()->TabletId == tablet; });
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plans(runtime,
+            [&](const auto& ev) { return ev->Get()->Record.GetTabletID() == tablet; });
+
+        SendPrewarm(queue, {tablet});
+        runtime.WaitFor("stalled preconnect", [&] { return !handshake.empty(); });
+        handshake.Stop();
+        const auto speculativeClient = handshake.front()->GetRecipientRewrite();
+        UNIT_ASSERT_VALUES_EQUAL(handshake.front()->Get()->Record.GetStatus(), NKikimrProto::OK);
+        SendStep(queue, 1, 1010, {{1, {tablet}}});
+        runtime.WaitFor("plan registered", [&] { return WatcherState->LatestStep == 1010; });
+        runtime.SimulateSleep(TDuration::Seconds(4));
+        UNIT_ASSERT(connections.empty());
+
+        // The outstanding connection must expire even without any idle pipes.
+        runtime.SimulateSleep(TDuration::Seconds(7));
+        UNIT_ASSERT_VALUES_EQUAL(connections.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->ClientId, speculativeClient);
+        UNIT_ASSERT(connections.front()->Get()->Status != NKikimrProto::OK);
+        UNIT_ASSERT(!connections.front()->Get()->Dead);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        UNIT_ASSERT(plans.empty());
+        connections.Unblock();
+        handshake.Unblock();
+
+        runtime.WaitFor("new connection", [&] { return !connections.empty(); });
+        UNIT_ASSERT(connections.front()->Get()->ClientId != speculativeClient);
+        UNIT_ASSERT_VALUES_EQUAL(connections.front()->Get()->Status, NKikimrProto::OK);
+        connections.Stop().Unblock();
+        runtime.WaitFor("plan sent on the replacement pipe", [&] { return !plans.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTabletID(), tablet);
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetStep(), 1010u);
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.TransactionsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(plans.front()->Get()->Record.GetTransactions(0).GetTxId(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        plans.Stop().Unblock();
+        runtime.WaitFor("step accepted", [&] { return WatcherState->SafeStep == 1010; });
+    }
+
+    Y_UNIT_TEST_F(PrewarmFailureFallsBackToRealPipe, TMediatorTestWithWatcher) {
+        auto& runtime = GetRuntime();
+        auto queue = runtime.AllocateEdgeActor();
+        auto bucket = StartCopyBucket(queue);
+        const ui64 tablet = AddTargetTablet(true);
+        StopTargetTablet(tablet);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        TBlockEvents<TEvTabletPipe::TEvClientConnected> connections(runtime,
+            [&](const auto& ev){ return ev->GetRecipientRewrite() == bucket; });
+        SendPrewarm(queue, {tablet});
+        runtime.WaitFor("failed preconnect", [&]{ return !connections.empty(); });
+        UNIT_ASSERT(connections.front()->Get()->Status != NKikimrProto::OK);
+        UNIT_ASSERT(!connections.front()->Get()->Dead);
+
+        // A plan races the failed attempt. Only the normal pipe with its
+        // liveness check may acknowledge a transaction for a dead tablet.
+        SendStep(queue, 1, 1010, {{1, {tablet}}});
+        runtime.WaitFor("plan registered", [&]{ return WatcherState->LatestStep == 1010; });
+        connections.Unblock();
+        runtime.WaitFor("regular connection", [&]{ return !connections.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(WatcherState->SafeStep, 1000u);
+        UNIT_ASSERT(connections.front()->Get()->Dead);
+        connections.Stop().Unblock();
+        runtime.WaitFor("step 1010", [&]{ return WatcherState->SafeStep == 1010; });
     }
 
     Y_UNIT_TEST_F(MultipleTablets, TMediatorTestWithWatcher) {

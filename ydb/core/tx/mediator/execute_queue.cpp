@@ -1,6 +1,7 @@
 #include "mediator_impl.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/core/tx/time_cast/time_cast.h>
@@ -189,6 +190,29 @@ namespace NTxMediator {
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_MEDIATOR_EXEC_QUEUE, "HANDLE TEvWatch",
                 {"actor", ctx.SelfID},
                 {"mediatorId", MediatorId});
+
+            if (record.PrewarmTabletIdsSize()) {
+                // Older mediators see an empty watch and do nothing.
+                if (record.BucketSize() || record.PrewarmTabletIdsSize() > TEvMediatorTimecast::TEvWatch::MaxPrewarmTabletIds) {
+                    return;
+                }
+                THashMap<ui32, std::unique_ptr<TEvMediatorTimecast::TEvWatch>> hints;
+                for (ui64 tablet : record.GetPrewarmTabletIds()) {
+                    if (!HiveUidFromTabletID(tablet) || IsReservedTabletId(tablet)
+                            || tablet >= BridgeGroupFenceTabletId || tablet == MediatorId) {
+                        continue;
+                    }
+                    auto& hint = hints[BucketSelector.Select(tablet)];
+                    if (!hint) {
+                        hint = std::make_unique<TEvMediatorTimecast::TEvWatch>();
+                    }
+                    hint->Record.AddPrewarmTabletIds(tablet);
+                }
+                for (auto& [bucket, hint] : hints) {
+                    ctx.Send(Buckets[bucket].ActiveActor, hint.release());
+                }
+                return;
+            }
 
             for (ui32 bucketIdx : record.GetBucket()) {
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_MEDIATOR_EXEC_QUEUE, "SEND TEvWatchBucket to bucket.ActiveActor",

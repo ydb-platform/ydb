@@ -15,6 +15,7 @@
 
 #include <util/string/builder.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/set.h>
 
 namespace NKikimr {
 namespace NTxMediator {
@@ -22,6 +23,26 @@ namespace NTxMediator {
 class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
     struct TEvFlushUnfreezes final
         : TEventLocal<TEvFlushUnfreezes, EventSpaceBegin(TEvents::ES_PRIVATE) + 12> {};
+    struct TEvRunPrewarm : TEventLocal<TEvRunPrewarm, EventSpaceBegin(TEvents::ES_PRIVATE) + 10> {};
+    struct TEvExpirePrewarm : TEventLocal<TEvExpirePrewarm, EventSpaceBegin(TEvents::ES_PRIVATE) + 11> {};
+
+    struct TPrewarmPipe {
+        TActorId Client;
+        TMonotonic Expires;
+    };
+
+    // Use the ordinary cache so a successful connection can be reused by
+    // SendToTablet. A hint alone must never start retries or a Hive dead check.
+    struct TPipeFactory final : NTabletPipe::IClientFactory {
+        THashMap<TTabletId, TPrewarmPipe> Prewarming;
+
+        TActorId CreateClient(const TActorContext& ctx, ui64 tablet, const NTabletPipe::TClientConfig& config) override {
+            if (Prewarming.contains(tablet)) {
+                return ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, tablet));
+            }
+            return ctx.Register(NTabletPipe::CreateClient(ctx.SelfID, tablet, config));
+        }
+    };
 
     struct TStepEntry;
     struct TGranularWatcher;
@@ -188,6 +209,97 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         }
     }
 
+    void Handle(TEvMediatorTimecast::TEvWatch::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Sender != Owner) {
+            return;
+        }
+
+        // Bound memory even when copies are cancelled or hints arrive faster
+        // than a bucket can open connections.
+        constexpr size_t MaxSpeculative = 8192;
+        for (ui64 id : ev->Get()->Record.GetPrewarmTabletIds()) {
+            if (PendingPrewarm.size() + PipeFactory->Prewarming.size() + IdlePipes.size() >= MaxSpeculative) {
+                break;
+            }
+            const auto* entry = Tablets.FindPtr(id);
+            if (!entry || (entry->State == TTabletEntry::EState::Init && entry->Queue.empty())) {
+                PendingPrewarm.insert(id);
+            }
+        }
+        SchedulePrewarm(ctx);
+    }
+
+    void SchedulePrewarm(const TActorContext& ctx) {
+        if (!PendingPrewarm.empty() && !PrewarmScheduled && PipeFactory->Prewarming.size() < MaxPrewarmInFlight) {
+            ctx.Schedule(TDuration::MilliSeconds(2), NActors::NewEvent<TEvRunPrewarm>());
+            PrewarmScheduled = true;
+        }
+    }
+
+    void RunPrewarm(const TActorContext& ctx) {
+        PrewarmScheduled = false;
+        constexpr size_t AttemptsPerTick = 32;
+        for (size_t i = 0; i < AttemptsPerTick && !PendingPrewarm.empty()
+                && PipeFactory->Prewarming.size() < MaxPrewarmInFlight; ++i) {
+            const auto id = *PendingPrewarm.begin();
+            PendingPrewarm.erase(PendingPrewarm.begin());
+            auto* entry = EnsureTablet(id);
+            if (entry->State != TTabletEntry::EState::Init || !entry->Queue.empty()) {
+                continue;
+            }
+
+            auto& attempt = PipeFactory->Prewarming[id];
+            attempt.Expires = ctx.Monotonic() + PrewarmConnectTimeout;
+            entry->State = TTabletEntry::EState::Connecting;
+            attempt.Client = Pipes->Prepare(ctx, id);
+        }
+        ScheduleExpiry(ctx);
+        SchedulePrewarm(ctx);
+    }
+
+    void ScheduleExpiry(const TActorContext& ctx) {
+        if (ExpiryScheduled) {
+            return;
+        }
+
+        // A plan may be waiting for a stalled connection. Wake up at the
+        // earliest outstanding deadline, even when the previous tick was
+        // just before it. A new attempt cannot expire before this timer.
+        auto next = IdlePipes.empty() ? TMonotonic::Max() : ctx.Monotonic() + PrewarmConnectTimeout;
+        for (const auto& [_, attempt] : PipeFactory->Prewarming) {
+            if (attempt.Client && attempt.Expires < next) {
+                next = attempt.Expires;
+            }
+        }
+        if (next != TMonotonic::Max()) {
+            ctx.Schedule(next, NActors::NewEvent<TEvExpirePrewarm>());
+            ExpiryScheduled = true;
+        }
+    }
+
+    void ExpirePrewarm(const TActorContext& ctx) {
+        ExpiryScheduled = false;
+        const auto now = ctx.Monotonic();
+        for (auto& [_, attempt] : PipeFactory->Prewarming) {
+            if (attempt.Expires <= now) {
+                // Keep the marker until ClientConnected releases the slot.
+                // If a plan arrived, a failed attempt will reopen a normal pipe.
+                NTabletPipe::CloseAndForgetClient(SelfId(), attempt.Client);
+            }
+        }
+        for (auto it = IdlePipes.begin(); it != IdlePipes.end();) {
+            if (it->second.Expires <= now) {
+                // Keep the connection in the cache until ClientDestroyed.
+                // A concurrent plan is then replayed by the usual reconnect path.
+                NTabletPipe::CloseClient(ctx, it->second.Client);
+                IdlePipes.erase(it++);
+            } else {
+                ++it;
+            }
+        }
+        ScheduleExpiry(ctx);
+    }
+
     void Handle(TEvTxMediator::TEvCommitTabletStep::TPtr& ev, const TActorContext& ctx) {
         TEvTxMediator::TEvCommitTabletStep* msg = ev->Get();
         const TStepId step = msg->Step;
@@ -211,6 +323,8 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
     }
 
     void EnqueueTabletStep(TStepId step, TTabletId tabletId, TVector<TTx>& transactions, const TActorContext& ctx) {
+        PendingPrewarm.erase(tabletId);
+        IdlePipes.erase(tabletId);
         TTabletEntry* tabletEntry = EnsureTablet(tabletId);
         if (!ActiveStep) {
             Y_ABORT_UNLESS(AcceptedStep < step);
@@ -283,7 +397,24 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         TTabletEntry* tabletEntry = Tablets.FindPtr(tabletId);
         Y_ABORT_UNLESS(tabletEntry && tabletEntry->State == TTabletEntry::EState::Connecting);
 
+        const bool prewarm = PipeFactory->Prewarming.erase(tabletId);
+        if (prewarm) {
+            SchedulePrewarm(ctx);
+        }
         if (!Pipes->OnConnect(ev)) {
+            if (prewarm) {
+                // A speculative failure says nothing about a transaction that
+                // arrived during the attempt. Retry with the normal policy.
+                if (!tabletEntry->Queue.empty()) {
+                    Pipes->Prepare(ctx, tabletId);
+                } else {
+                    tabletEntry->State = TTabletEntry::EState::Init;
+                    if (tabletEntry->Redundant()) {
+                        Tablets.erase(tabletId);
+                    }
+                }
+                return;
+            }
             if (msg->Dead) {
                 YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::TX_MEDIATOR_TABLETQUEUE, "HANDLE TEvClientConnected(Dead=true)",
                     {"actor", ctx.SelfID},
@@ -315,6 +446,10 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         }
 
         tabletEntry->State = TTabletEntry::EState::Connected;
+        if (prewarm && tabletEntry->Queue.empty()) {
+            IdlePipes.emplace(tabletId, TPrewarmPipe{msg->ClientId, ctx.Monotonic() + TDuration::Minutes(5)});
+            ScheduleExpiry(ctx);
+        }
         for (auto& pr : tabletEntry->Queue) {
             TTabletEntry::TStep* sx = &pr.second;
             SendToTablet(sx, tabletId, ctx);
@@ -329,6 +464,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             {"mediator", Mediator},
             {"msg", msg->ToString()});
 
+        IdlePipes.erase(tabletId);
         Pipes->OnDisconnect(ev);
 
         TTabletEntry* tabletEntry = Tablets.FindPtr(tabletId);
@@ -805,7 +941,8 @@ public:
         , Mediator(mediator)
         , HashRange(hashRange)
         , HashBucket(hashBucket)
-        , Pipes(NTabletPipe::CreateUnboundedClientCache(GetPipeClientConfig()))
+        , PipeFactory(MakeIntrusive<TPipeFactory>())
+        , Pipes(NTabletPipe::CreateUnboundedClientCache(GetPipeClientConfig(), PipeFactory))
     {
        Y_UNUSED(HashRange);
     }
@@ -819,6 +956,9 @@ public:
             HFunc(TEvTxMediator::TEvStepPlanComplete, Handle);
             HFunc(TEvTxMediator::TEvOoOTabletStep, Handle);
             HFunc(TEvTxMediator::TEvWatchBucket, Handle);
+            HFunc(TEvMediatorTimecast::TEvWatch, Handle);
+            CFunc(TEvRunPrewarm::EventType, RunPrewarm);
+            CFunc(TEvExpirePrewarm::EventType, ExpirePrewarm);
             HFunc(TEvTabletPipe::TEvClientConnected, Handle);
             HFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
@@ -835,7 +975,14 @@ private:
     const ui64 HashRange;
     const ui64 HashBucket;
 
+    static constexpr size_t MaxPrewarmInFlight = 64;
+    static constexpr TDuration PrewarmConnectTimeout = TDuration::Seconds(5);
+    TIntrusivePtr<TPipeFactory> PipeFactory;
     std::unique_ptr<NTabletPipe::IClientCache> Pipes;
+    TSet<TTabletId> PendingPrewarm;
+    THashMap<TTabletId, TPrewarmPipe> IdlePipes;
+    bool PrewarmScheduled = false;
+    bool ExpiryScheduled = false;
 
     TList<TStepEntry> Steps;
     THashMap<TTabletId, TTabletEntry> Tablets;

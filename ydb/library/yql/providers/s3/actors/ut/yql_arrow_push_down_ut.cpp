@@ -243,6 +243,8 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         auto predicate = BuildPredicate(TStringBuilder() << "comparison { operation: EQ left_value { column: \"id\" }"
                                                          << " right_value { typed_value { type { type_id: UUID } value { "
                                                          << UuidValueField(literal) << " } } } }");
+        // In the default YQL order the literal is above hi, so the group can be skipped.
+        UNIT_ASSERT(NDq::MatchedRowGroups(metadata, predicate).empty());
         UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate, NDq::EParquetUuidByteOrder::Rfc4122), (TVector<ui64>{ 0 }));
     }
 

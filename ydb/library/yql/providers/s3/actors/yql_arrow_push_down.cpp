@@ -6,7 +6,7 @@
 #include <parquet/statistics.h>
 #include <util/generic/vector.h>
 
-#include <cstring>
+#include <utility>
 
 namespace {
 
@@ -121,22 +121,26 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
                     break;
                 }
                 const auto stats = std::static_pointer_cast<parquet::FLBAStatistics>(columnChunkMetadata->statistics());
-                // The byte permutation does not preserve order. Only a single value can be
-                // converted directly to both bounds expected by the YQL predicate matcher.
-                if (std::memcmp(stats->min().ptr, stats->max().ptr, 16) != 0) {
+                TString lowValue(reinterpret_cast<const char*>(stats->min().ptr), 16);
+                TString highValue(reinterpret_cast<const char*>(stats->max().ptr), 16);
+                if (lowValue > highValue) {
                     break;
                 }
-                TString value(reinterpret_cast<const char*>(stats->min().ptr), 16);
                 if (uuidByteOrder == EParquetUuidByteOrder::Rfc4122) {
-                    NYql::NDq::ParquetUuidToYql(value.begin());
+                    // Converting RFC 4122 bytes to YQL does not preserve the order of distinct values.
+                    if (lowValue != highValue) {
+                        break;
+                    }
+                    NYql::NDq::ParquetUuidToYql(lowValue.begin());
+                    highValue = lowValue;
                 }
                 const TString columnName{ column->name() };
                 NYql::NGenericPushDown::TColumnStatistics columnStatistics;
                 columnStatistics.ColumnName = columnName;
                 columnStatistics.ColumnType.set_type_id(::Ydb::Type::UUID);
                 columnStatistics.UuidStats.ConstructInPlace();
-                columnStatistics.UuidStats->lowValue = value;
-                columnStatistics.UuidStats->highValue = value;
+                columnStatistics.UuidStats->lowValue = std::move(lowValue);
+                columnStatistics.UuidStats->highValue = std::move(highValue);
                 columns[columnName] = columnStatistics;
             } break;
             case parquet::LogicalType::Type::type::DATE: {

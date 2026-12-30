@@ -372,6 +372,13 @@ public:
     THashMap<TTxId, TOperation::TPtr> Operations;
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
+    // Retain the on-disk fence until all child ids have been loaded.
+    bool RecoveringExportDrops = false;
+    THashMap<TTxId, TOperationId> ExportDropParents;
+    void RegisterExportDrop(TOperationId opId, TTxState& txState);
+    void UnregisterExportDrop(const TTxState& txState);
+    TOperationId FindExportDropParent(TTxId txId, TTabletId tabletId);
+    void PersistIncompatibleChanges(NIceDb::TNiceDb& db);
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.

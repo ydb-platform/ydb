@@ -2960,6 +2960,11 @@ struct Schema : NIceDb::Schema {
     // List of incompatible changes:
     // * Change 1: store migrated shards of local tables (e.g. after a rename) as a migrated record
     static constexpr ui64 MaxIncompatibleChangeSupported = 1;
+
+    // An older reader would acknowledge the child tx ids as unknown and
+    // prematurely retire shards. Keep the permanent level in the lower bits.
+    static constexpr ui64 ExportDropInProgress = ui64(1) << 63;
+    static_assert(MaxIncompatibleChangeSupported < ExportDropInProgress);
 };
 
 }

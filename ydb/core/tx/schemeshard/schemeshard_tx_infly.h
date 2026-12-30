@@ -23,6 +23,10 @@ namespace NKikimrSchemeOp {
     class TBuildIndexOutcome;
 }
 
+namespace NKikimrScheme {
+    class TExportDropPlan;
+}
+
 namespace NKikimrTxDataShard {
     class TSplitMergeDescription;
 }
@@ -102,6 +106,12 @@ struct TTxState {
     TMaybe<NKikimrSchemeOp::EPathState> TargetPathTargetState;
     // Persisted in TxInFlightV2::ExtraBytes for DROP replay.
     NKikimrReplication::ESourceCleanupPolicy ReplicationSourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
+
+    // A grouped export DROP is a single operation in SchemeShard. Each group
+    // of DataShards uses its own globally unique id for prepare / plan / ack.
+    std::shared_ptr<NKikimrScheme::TExportDropPlan> ExportDropPlan;
+    void SortExportDropShards();
+    TTxId ExportDropTxId(TShardIdx shard) const;
 
     // persist - TxShards:
     TVector<TShardOperation> Shards; // shards + operations on them

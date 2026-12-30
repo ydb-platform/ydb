@@ -19,6 +19,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
 
@@ -45,10 +46,11 @@ class TPersistentBufferWriterLoadTestActor : public TActorBootstrapped<TPersiste
         ui32 Size;
         TInstant StartTime;
         EType Type;
+        ui64 EraseBoundaryBytes = 0;
     };
 
     struct TRequestStat {
-        ui64 BytesWrittenTotal;
+        ui64 BytesBefore;
         ui32 Size;
         TDuration Latency;
     };
@@ -62,7 +64,9 @@ class TPersistentBufferWriterLoadTestActor : public TActorBootstrapped<TPersiste
     TControlWrapper MaxInFlight;
     ui32 InFlight = 0;
     TInstant NextErrorLog = TInstant::Zero();
-    std::optional<ui64> BytesThisInterval;
+    ui64 BytesThisInterval = 0;
+    ui64 EraseSubmittedBytes = 0;
+    ui64 EraseAcknowledgedBytes = 0;
     ui32 FillRatio = 0;
     double ReadRatio = 0;
     double EraseRatio = 0;
@@ -316,6 +320,7 @@ public:
             return;
         }
         Finished = true;
+        FlushCompletedSeconds(TAppData::TimeProvider->Now());
         switch(MeasureType) {
             case NKikimr::TEvLoadTestRequest::TPersistentBufferWriteLoad::WRITE:
                 Report->Size /= Max<ui64>(1, Write_RequestsSent);
@@ -366,11 +371,20 @@ public:
         ctx.Schedule(TDuration::MilliSeconds(MonitoringUpdateCycleMs), new TEvUpdateMonitoring);
         ResponseTimes.Update();
 
-        if (BytesThisInterval) {
-            // Include intervals with only refusals as zero throughput.
-            Report->RwSpeedBps.push_back(*BytesThisInterval /
-                TDuration::MilliSeconds(MonitoringUpdateCycleMs).SecondsFloat());
-            BytesThisInterval.reset();
+        FlushCompletedSeconds(TAppData::TimeProvider->Now());
+    }
+
+    // Report samples have equal weight. Close whole seconds from the measurement
+    // start, even if registration and monitoring are out of phase or a tick is late.
+    void FlushCompletedSeconds(TInstant now) {
+        if (!TestStarted || now <= MeasurementStartTime) {
+            return;
+        }
+        const auto end = Min(now, TestStartTime + TDuration::Seconds(DurationSeconds));
+        const auto elapsed = (end - MeasurementStartTime).Seconds();
+        if (elapsed > Report->RwSpeedBps.size()) {
+            Report->RwSpeedBps.push_back(std::exchange(BytesThisInterval, 0));
+            Report->RwSpeedBps.resize(elapsed, 0);
         }
     }
 
@@ -438,7 +452,8 @@ public:
                 }
                 Y_ABORT_UNLESS(lsn != Max<ui64>());
                 Report->Size += eraseSize;
-                const ui64 requestIdx = NewTRequestInfo(eraseSize, TRequestInfo::ERASE);
+                EraseSubmittedBytes += eraseSize;
+                const ui64 requestIdx = NewTRequestInfo(eraseSize, TRequestInfo::ERASE, EraseSubmittedBytes);
 
                 auto ev = std::make_unique<NDDisk::TEvErasePersistentBuffer>(Credentials, lsn);
                 SendRequest(ctx, std::move(ev), requestIdx);
@@ -531,9 +546,9 @@ public:
         CheckDie(ctx);
     }
 
-    ui64 NewTRequestInfo(ui32 size, TRequestInfo::EType type) {
+    ui64 NewTRequestInfo(ui32 size, TRequestInfo::EType type, ui64 eraseBoundaryBytes = 0) {
         const ui64 requestIdx = NextRequestIdx++;
-        RequestInfo.emplace(requestIdx, TRequestInfo{size, TAppData::TimeProvider->Now(), type});
+        RequestInfo.emplace(requestIdx, TRequestInfo{size, TAppData::TimeProvider->Now(), type, eraseBoundaryBytes});
         return requestIdx;
     }
 
@@ -547,10 +562,16 @@ public:
 
         using TLoad = TEvLoadTestRequest::TPersistentBufferWriteLoad;
         bool measured = false;
+        ui64 processed = request.Size;
         switch (request.Type) {
         case TRequestInfo::ERASE:
             if (ok) {
                 ++Erase_OK;
+                // An erase covers every LSN through its boundary. Credit a refused
+                // prefix on recovery, but never credit a late reply twice.
+                const ui64 boundary = Max(EraseAcknowledgedBytes, request.EraseBoundaryBytes);
+                processed = boundary - EraseAcknowledgedBytes;
+                EraseAcknowledgedBytes = boundary;
             } else {
                 ++Erase_Error;
             }
@@ -582,22 +603,23 @@ public:
             measured = MeasureType == TLoad::READ;
             break;
         }
-        if (measured && now > MeasurementStartTime) {
-            BytesThisInterval = BytesThisInterval.value_or(0) + (ok ? request.Size : 0);
-        }
         if (ok && measured) {
             const auto latency = now - request.StartTime;
-            *BytesWritten += request.Size;
-            if (now > MeasurementStartTime) {
+            TimeSeries.emplace(now, TRequestStat{static_cast<ui64>(*BytesWritten), request.Size, latency});
+            *BytesWritten += processed;
+            if (now >= MeasurementStartTime) {
+                FlushCompletedSeconds(now);
+                BytesThisInterval += processed;
                 Report->LatencyUs.Increment(latency.MicroSeconds());
             }
-            TimeSeries.emplace(now, TRequestStat{static_cast<ui64>(*BytesWritten), request.Size, latency});
             ResponseTimes.Increment(latency.MicroSeconds());
         }
 
         // cut time series to 60 seconds
-        auto pos = TimeSeries.upper_bound(now - TDuration::Seconds(60));
-        TimeSeries.erase(TimeSeries.begin(), pos);
+        if (now - TestStartTime > TDuration::Seconds(60)) {
+            auto pos = TimeSeries.upper_bound(now - TDuration::Seconds(60));
+            TimeSeries.erase(TimeSeries.begin(), pos);
+        }
         --InFlight;
         RequestInfo.erase(it);
 
@@ -645,20 +667,16 @@ public:
                     PARAM("DDiskId", Sprintf("%" PRIu32 ":%" PRIu32 ":%" PRIu32, DDiskNodeId, DDiskPDiskId, DDiskSlotId));
                     PARAM("Sequential", SequentialInfo);
 
-                    for (ui32 dt : {5, 10, 15, 20, 60}) {
-                        TInstant now = TAppData::TimeProvider->Now();
-                        auto it = TimeSeries.upper_bound(now - TDuration::Seconds(dt));
-                        if (it != TimeSeries.begin()) {
-                            --it;
-                        }
-                        if (it != TimeSeries.end()) {
-                            auto end = std::prev(TimeSeries.end());
-                            if (end != it) {
-                                double seconds = (end->first - it->first).GetValue() * 1e-6;
-                                double speed = (end->second.BytesWrittenTotal - it->second.BytesWrittenTotal) / seconds;
-                                speed /= 1e6;
-                                PARAM("Average write speed at last " << dt << " seconds, MB/s", Sprintf("%.3f", speed));
-                            }
+                    const auto now = TAppData::TimeProvider->Now();
+                    if (TestStarted && now > TestStartTime) {
+                        for (ui32 dt : {5, 10, 15, 20, 60}) {
+                            const auto window = Min(TDuration::Seconds(dt), now - TestStartTime);
+                            const auto first = now - TestStartTime <= window
+                                ? TimeSeries.begin() : TimeSeries.upper_bound(now - window);
+                            const ui64 bytes = first == TimeSeries.end() ? 0
+                                : static_cast<ui64>(*BytesWritten) - first->second.BytesBefore;
+                            const double speed = bytes / window.SecondsFloat() / 1e6;
+                            PARAM("Average write speed at last " << dt << " seconds, MB/s", Sprintf("%.3f", speed));
                         }
                     }
 

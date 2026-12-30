@@ -11,6 +11,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/kqp/ut/common
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/core/tx/time_cast
     yql/essentials/sql/pg
     yql/essentials/parser/pg_wrapper
 )

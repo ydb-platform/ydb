@@ -4,6 +4,10 @@ option java_package = "ru.yandex.kikimr.proto";
 // set watch from local timecast stub on mediator (for counted buckets)
 message TEvWatch {
     repeated uint32 Bucket = 1;
+
+    // Best-effort connection hints only when Bucket is empty. Such a watch
+    // creates no subscription and is a no-op on older mediators.
+    repeated fixed64 PrewarmTabletIds = 2 [packed = true];
 }
 
 // update for bucket

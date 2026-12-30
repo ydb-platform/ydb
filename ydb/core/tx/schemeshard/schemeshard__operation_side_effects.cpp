@@ -4,6 +4,8 @@
 #include "schemeshard__operation_memory_changes.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/base/tx_processing.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
 #include <ydb/core/tx/tx_processing.h>
 
 #include <util/generic/algorithm.h>
@@ -232,6 +234,9 @@ void TSideEffects::ApplyOnComplete(TSchemeShard* ss, const TActorContext& ctx) {
     DoCoordinatorAck(ss, ctx);
     DoMediatorsAck(ss, ctx);
 
+    if (!PendingActivateShardCreated.empty() && AppData(ctx)->SchemeShardConfig.GetEnableBackupPipePrewarm()) {
+        DoPrewarmBackupPipes(ss, ctx);
+    }
     DoActivateOps(ss, ctx);
 
     DoWaitPublication(ss, ctx);
@@ -253,6 +258,48 @@ void TSideEffects::ApplyOnComplete(TSchemeShard* ss, const TActorContext& ctx) {
     DoFireFullBackupItemDone(ss, ctx);
 
     ResumeLongOps(ss, ctx);
+}
+
+void TSideEffects::DoPrewarmBackupPipes(TSchemeShard* ss, const TActorContext& ctx) {
+    // The mapping is committed, and the next phase of CopyTable has not been
+    // activated yet. Hints have no transaction binding or delivery guarantee.
+    using THint = TEvMediatorTimecast::TEvWatch;
+    THashMap<ui64, std::unique_ptr<THint>> hints;
+    TPathId lastPath = InvalidPathId;
+    TMediators::TPtr mediators;
+    for (const auto& [shardIdx, txId] : PendingActivateShardCreated) {
+        const auto* shard = ss->ShardInfos.FindPtr(shardIdx);
+        if (!shard || shard->TabletType != TTabletTypes::DataShard || shard->TabletID == InvalidTabletId
+                || shard->CurrentTxId != txId || !ss->IsBackupTable(shard->PathId)) {
+            continue;
+        }
+        const auto* path = ss->PathsById.FindPtr(shard->PathId);
+        if (!path || !*path || (*path)->CreateTxId != txId) {
+            continue;
+        }
+        if (!mediators || lastPath != shard->PathId) {
+            lastPath = shard->PathId;
+            mediators = MakeIntrusive<TMediators>(ss->SelectProcessingParams(*path));
+        }
+        if (mediators->List().empty()) {
+            continue;
+        }
+        const ui64 tablet = ui64(shard->TabletID);
+        const ui64 mediator = mediators->Select(tablet);
+        auto& hint = hints[mediator];
+        if (!hint) {
+            hint = std::make_unique<THint>();
+        }
+        hint->Record.AddPrewarmTabletIds(tablet);
+        if (hint->Record.PrewarmTabletIdsSize() == THint::MaxPrewarmTabletIds) {
+            ss->PipeClientCache->Send(ctx, mediator, hint.release());
+        }
+    }
+    for (auto& [mediator, hint] : hints) {
+        if (hint) {
+            ss->PipeClientCache->Send(ctx, mediator, hint.release());
+        }
+    }
 }
 
 void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {

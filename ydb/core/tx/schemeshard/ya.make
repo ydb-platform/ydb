@@ -429,6 +429,7 @@ PEERDIR(
     ydb/core/tx/schemeshard/olap
     ydb/core/tx/schemeshard/sql_backup
     ydb/core/tx/scheme_board
+    ydb/core/tx/time_cast
     ydb/core/tx/tx_allocator_client
     ydb/core/util
     ydb/core/wrappers

@@ -296,6 +296,8 @@ struct TEvMediatorTimecast {
     };
 
     struct TEvWatch : public TEventPB<TEvWatch, NKikimrTxMediatorTimecast::TEvWatch, EvWatch> {
+        static constexpr int MaxPrewarmTabletIds = 128;
+
         TEvWatch()
         {}
 

@@ -7,6 +7,8 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/time_cast/time_cast.h>
+#include <ydb/core/protos/schemeshard_config.pb.h>
 
 using namespace NSchemeShardUT_Private;
 using namespace NKikimr;
@@ -651,6 +653,64 @@ Y_UNIT_TEST_SUITE(TSchemeShardConsistentCopyTablesTest) {
         }
         UNIT_ASSERT_C(foundIndexCdc,
                      "Index impl table should have CDC stream for incremental backup");
+    }
+
+    Y_UNIT_TEST(BackupPipePrewarmTargetsOnlyNewBackupShards) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
+        TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(
+            Name: "Tenant"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot/Tenant", R"(
+            Name: "Source"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+            UniformPartitionsCount: 3
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        auto copy = [&](const char* name, bool isBackup, bool expectHints) {
+            THashSet<ui64> hinted;
+            auto observer = runtime.AddObserver<TEvMediatorTimecast::TEvWatch>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.PrewarmTabletIdsSize()) {
+                    UNIT_ASSERT_VALUES_EQUAL(record.BucketSize(), 0);
+                    for (ui64 tablet : record.GetPrewarmTabletIds()) {
+                        hinted.insert(tablet);
+                    }
+                }
+            });
+            TestConsistentCopyTables(runtime, ++txId, "/MyRoot/Tenant", Sprintf(R"(
+                CopyTableDescriptions {
+                    SrcPath: "/MyRoot/Tenant/Source"
+                    DstPath: "/MyRoot/Tenant/%s"
+                    IsBackup: %s
+                }
+            )", name, isBackup ? "true" : "false"));
+            env.TestWaitNotification(runtime, txId);
+            if (!expectHints) {
+                UNIT_ASSERT(hinted.empty());
+                return;
+            }
+            const auto dst = DescribePath(runtime, Sprintf("/MyRoot/Tenant/%s", name), true, true);
+            UNIT_ASSERT_VALUES_EQUAL(hinted.size(), 3u);
+            for (const auto& partition : dst.GetPathDescription().GetTablePartitions()) {
+                UNIT_ASSERT(hinted.erase(partition.GetDatashardId()));
+            }
+            UNIT_ASSERT(hinted.empty());
+        };
+
+        copy("Disabled", true, false);
+        runtime.GetAppData().SchemeShardConfig.SetEnableBackupPipePrewarm(true);
+        copy("Regular", false, false);
+        copy("Backup", true, true);
     }
 
     // Priority 2 Test 1: Multiple indexes

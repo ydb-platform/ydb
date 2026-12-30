@@ -1041,6 +1041,39 @@ message ColumnFamily {
     CacheMode cache_mode = 6;
 }
 
+message Tier {
+    enum Compression {
+        COMPRESSION_UNSPECIFIED = 0;
+        COMPRESSION_NONE = 1;
+        COMPRESSION_LZ4 = 2;
+        COMPRESSION_ZSTD = 3;
+    }
+
+    enum CacheMode {
+        CACHE_MODE_UNSPECIFIED = 0;
+        CACHE_MODE_REGULAR = 1;
+        CACHE_MODE_IN_MEMORY = 2;
+    }
+
+    // Name of the tier. Use "default" for the tier containing ordinary column families.
+    string name = 1;
+    // For named tiers, sets the same storage pool for page collections and external blobs.
+    // For "default", sets only the data pool of the default column family and leaves
+    // its external blob pool unchanged.
+    StoragePool data = 2;
+    Compression compression = 3;
+    // Only supported for ZSTD compression. Valid levels range from 0 to 22 inclusive.
+    optional int32 compression_level = 4;
+    CacheMode cache_mode = 5;
+
+    // Index placement defaults to true for a new cold tier. Omitted flags preserve
+    // their current values on ALTER. Both flags must be false for the default tier.
+    // Store the primary key index in the descriptor instead of the tier's data channel.
+    optional bool key_index_in_descriptor = 6;
+    // Store group indexes in the descriptor instead of their data channels.
+    optional bool group_indexes_in_descriptor = 7;
+}
+
 message PartitioningSettings {
     // List of columns to partition by
     repeated string partition_by = 1;
@@ -1180,6 +1213,8 @@ message CreateTableRequest {
     optional MetricsSettings metrics_settings = 21;
     // List of multi-column table statistics
     repeated TableMultiColumnStatistics statistics = 22;
+    // Named storage tiers for a row table.
+    repeated Tier tiers = 23;
 }
 
 message CreateTableResponse {
@@ -1320,6 +1355,12 @@ message AlterTableRequest {
     repeated TableMultiColumnStatistics add_statistics = 28;
     // Remove multi-column table statistics (by its names)
     repeated string drop_statistics = 29;
+    // Upsert row table tiers by name. If a tier already exists, update only the
+    // specified settings. Otherwise, create it.
+    repeated Tier add_tiers = 30;
+    // Upsert row table tiers by name after applying add_tiers. If a tier is missing,
+    // create it. Otherwise, update only the specified settings.
+    repeated Tier alter_tiers = 31;
 }
 
 message AlterTableResponse {

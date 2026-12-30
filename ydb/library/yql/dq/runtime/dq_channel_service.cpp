@@ -130,8 +130,7 @@ EDqFillLevel TLocalBuffer::GetFillLevel() const {
 
 TLocalBuffer::~TLocalBuffer() {
     if (QuotaManager) {
-        // InflightBytes are always allocated in the QuotaManager, release quota for the chunks which were never popped
-        QuotaManager->FreeQuota(InflightBytes.load());
+        QuotaManager->FreeQuota(InflightQuotaBytes);
     }
     *Registry->LocalBufferInflightBytes -= InflightBytes.load();
     Registry->DeleteLocalBufferInfo(Info);
@@ -157,6 +156,19 @@ void TLocalBuffer::Push(TDataChunk&& data) {
     }
 }
 
+// Under Mutex. Count the reservation even before the peer supplies a quota manager.
+bool TLocalBuffer::ReserveInflight(ui64 bytes) {
+    const auto quota = Info.QuotaBytes(bytes);
+    if (QuotaManager && !QuotaManager->AllocateQuota(quota, /* isOptional = */ false)) {
+        AbortChannelByMemoryLimit(quota);
+        return false;
+    }
+    InflightQuotaBytes += quota;
+    InflightBytes += bytes;
+    *Registry->LocalBufferInflightBytes += bytes;
+    return true;
+}
+
 void TLocalBuffer::PushDataChunk(TDataChunk&& data) {
     std::lock_guard lock(Mutex);
 
@@ -172,34 +184,20 @@ void TLocalBuffer::PushDataChunk(TDataChunk&& data) {
     RefreshMemoryPressure();
     auto maxInflightBytes = GetMaxInflightBytes();
 
-    if (Storage) {
-        if ((SpilledBytes.load() > 0) || InflightBytes.load() >= maxInflightBytes) {
-            // if there is something spilled and not loaded yet, continue to spill to avoid reordering
-            SpilledChunkBytes.push(data.Bytes);
-            SpilledBytes += data.Bytes;
-            Storage->Put(++HeadBlobId, DataToBuffer(std::move(data)));
-            // and always report soft/hard limit even if we have small inflight
-            fillLevel = Storage->IsFull() ? EDqFillLevel::HardLimit : EDqFillLevel::SoftLimit;
-        } else {
-            // allocate quota before the chunk is counted as inflight to keep InflightBytes always allocated
-            if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-                AbortChannelByMemoryLimit(data.Bytes);
-                return;
-            }
-            InflightBytes += data.Bytes;
-            *Registry->LocalBufferInflightBytes += data.Bytes;
-            Queue.push(std::move(data));
-            fillLevel = InflightBytes.load() >= maxInflightBytes ? EDqFillLevel::SoftLimit : EDqFillLevel::NoLimit;
-        }
+    if (Storage && (SpilledBytes.load() > 0 || InflightBytes.load() >= maxInflightBytes)) {
+        // Continue spilling until earlier chunks have been loaded to preserve order.
+        SpilledChunkBytes.push(data.Bytes);
+        SpilledBytes += data.Bytes;
+        Storage->Put(++HeadBlobId, DataToBuffer(std::move(data)));
+        fillLevel = Storage->IsFull() ? EDqFillLevel::HardLimit : EDqFillLevel::SoftLimit;
     } else {
-        if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-            AbortChannelByMemoryLimit(data.Bytes);
+        if (!ReserveInflight(data.Bytes)) {
             return;
         }
-        InflightBytes += data.Bytes;
-        *Registry->LocalBufferInflightBytes += data.Bytes;
         Queue.push(std::move(data));
-        fillLevel = InflightBytes.load() >= maxInflightBytes ? EDqFillLevel::HardLimit : EDqFillLevel::NoLimit;
+        fillLevel = InflightBytes.load() >= maxInflightBytes
+            ? (Storage ? EDqFillLevel::SoftLimit : EDqFillLevel::HardLimit)
+            : EDqFillLevel::NoLimit;
     }
 
     if (FillLevel != fillLevel) {
@@ -256,8 +254,10 @@ bool TLocalBuffer::Pop(TDataChunk& data) {
     data = std::move(Queue.front());
     Queue.pop();
 
+    const auto quota = Info.QuotaBytes(data.Bytes);
+    InflightQuotaBytes -= quota;
     if (QuotaManager) {
-        QuotaManager->FreeQuota(data.Bytes);
+        QuotaManager->FreeQuota(quota);
     }
 
     if (PopStats.CollectBasic()) {
@@ -289,13 +289,10 @@ bool TLocalBuffer::Pop(TDataChunk& data) {
             auto bytes = SpilledChunkBytes.front();
             // quota for a spilled chunk is allocated as soon as it is counted as inflight (and released on pop),
             // no matter whether it is loaded right here or via LoadingQueue
-            if (QuotaManager && !QuotaManager->AllocateQuota(bytes, /* isOptional = */ false)) {
-                AbortChannelByMemoryLimit(bytes);
+            if (!ReserveInflight(bytes)) {
                 break;
             }
             SpilledChunkBytes.pop();
-            InflightBytes += bytes;
-            *Registry->LocalBufferInflightBytes += bytes;
             Y_ENSURE(TailBlobId < HeadBlobId);
 
             TLoadingInfo info(++TailBlobId, bytes);
@@ -437,7 +434,7 @@ void TLocalBuffer::BindStorage(std::shared_ptr<TLocalBuffer>& self, IDqChannelSt
 void TLocalBuffer::NotifyInput(bool force) {
     if (NeedToNotifyInput.exchange(false) || force) {
         NActors::TActivationContext::Send<NActors::ESendingType::Tail>(
-            new NActors::IEventHandle(Info.InputActorId, NActors::TActorId{}, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback})
+            NActors::IEventHandle::Create(Info.InputActorId, NActors::TActorId{}, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback))
         );
         LastInputNotificationTime.store(TInstant::Now());
     }
@@ -446,7 +443,7 @@ void TLocalBuffer::NotifyInput(bool force) {
 void TLocalBuffer::NotifyOutput(bool force) {
     if (NeedToNotifyOutput.exchange(false) || force) {
         NActors::TActivationContext::Send<NActors::ESendingType::Tail>(
-            new NActors::IEventHandle(Info.OutputActorId, NActors::TActorId{}, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback})
+            NActors::IEventHandle::Create(Info.OutputActorId, NActors::TActorId{}, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback))
         );
         LastOutputNotificationTime.store(TInstant::Now());
     }
@@ -482,8 +479,7 @@ TOutputDescriptor::~TOutputDescriptor() {
     }
     if (IsQuotaAssigned()) {
         // no concurrency here, all TOutputItems hold a reference to the descriptor and are already destroyed
-        auto waitQueueBytes = WaitQueueBytes.load();
-        FreeQuota(waitQueueBytes - std::min(waitQueueBytes, UnquotedWaitBytes));
+        QuotaManager->FreeQuota(WaitQueueQuotaBytes);
     }
 }
 
@@ -579,7 +575,7 @@ void TOutputDescriptor::OnFinishConfirmed() {
     if (FinishEpoch) {
         (*FinishEpoch)++;
     }
-    ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+    ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
 }
 
 bool TOutputDescriptor::IsStorageEmpty() const {
@@ -759,7 +755,7 @@ void TOutputDescriptor::UpdatePopBytes(ui64 bytes, TNodeState* nodeState, std::s
     }
 
     if (notifyOutput) {
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 }
 
@@ -847,7 +843,7 @@ void TOutputDescriptor::UpdateMemoryPressure(bool memoryPressure, TNodeState* no
     }
 
     if (wakeup) {
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 }
 
@@ -914,7 +910,7 @@ void TOutputDescriptor::StorageWakeupHandler(TNodeState* nodeState, std::shared_
         }
         FillLevel = EDqFillLevel::SoftLimit;
         NeedToNotifyOutput.store(false);
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 
     DrainLoadingQueue(nodeState, self);
@@ -925,7 +921,7 @@ void TOutputDescriptor::StorageWakeupHandler(TNodeState* nodeState, std::shared_
 
 TOutputItem::~TOutputItem() {
     if (IsQuoted && Data.Bytes) {
-        Descriptor->FreeQuota(Data.Bytes);
+        Descriptor->FreeChunkQuota(Data.Bytes);
     }
 }
 
@@ -983,8 +979,7 @@ void TOutputBuffer::ExportPopStats(TDqAsyncStats& stats) {
 
 TInputDescriptor::~TInputDescriptor() {
     if (QuotaManager) {
-        // QueueBytes are always allocated in the QuotaManager, release quota for the chunks which were never popped
-        QuotaManager->FreeQuota(QueueBytes.load());
+        QuotaManager->FreeQuota(GetQueueQuotaBytes());
     }
     *InputBufferInflightBytes -= InflightBytes.load();
 }
@@ -1031,7 +1026,7 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
                 std::lock_guard lock(QueueMutex);
                 ReadyHook.Mark();
             }
-            ActorSystem->Send(Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            ActorSystem->Send(Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
 
         // Checkpoints may be generated after channel finish
@@ -1044,8 +1039,9 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
 
     RefreshMemoryPressure();
 
-    if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-        AbortChannelByMemoryLimit(data.Bytes);
+    const auto quota = Info.QuotaBytes(data.Bytes);
+    if (QuotaManager && !QuotaManager->AllocateQuota(quota, /* isOptional = */ false)) {
+        AbortChannelByMemoryLimit(quota);
         return false;
     }
 
@@ -1058,11 +1054,13 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
             std::queue<TInputItem> tmpQueue;
             Queue.swap(tmpQueue);
             QueueSize.store(0);
+            const auto quotaBytes = GetQueueQuotaBytes() + quota;
+            QueueBlockQuotaBytes = 0;
             auto queueBytes = QueueBytes.exchange(0) + data.Bytes;
 
             PopStats.Bytes += queueBytes;
             if (QuotaManager) {
-                QuotaManager->FreeQuota(queueBytes);
+                QuotaManager->FreeQuota(quotaBytes);
             }
             InflightBytes -= queueBytes;
             *InputBufferInflightBytes -= queueBytes;
@@ -1072,12 +1070,13 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
         }
     }
 
+    QueueBlockQuotaBytes += TChannelFullInfo::BlockQuotaBytes(data.Bytes);
     QueueBytes += data.Bytes;
     QueueSize++;
     Queue.emplace(std::move(data));
     ReadyHook.Mark();
     if (NeedToNotifyInput.exchange(false)) {
-        ActorSystem->Send(Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 
     return false;
@@ -1118,6 +1117,7 @@ bool TInputDescriptor::PopDataChunk(TDataChunk& data) {
         PopStats.Bytes += data.Bytes;
         Queue.pop();
         QueueSize--;
+        QueueBlockQuotaBytes -= TChannelFullInfo::BlockQuotaBytes(data.Bytes);
         QueueBytes -= data.Bytes;
         if (data.Finished) {
             Finishing.store(true);
@@ -1125,7 +1125,7 @@ bool TInputDescriptor::PopDataChunk(TDataChunk& data) {
         InflightBytes -= data.Bytes;
         *InputBufferInflightBytes -= data.Bytes;
         if (QuotaManager) {
-            QuotaManager->FreeQuota(data.Bytes);
+            QuotaManager->FreeQuota(Info.QuotaBytes(data.Bytes));
         }
         return true;
     }
@@ -1138,10 +1138,12 @@ bool TInputDescriptor::EarlyFinish() {
             std::queue<TInputItem> tmpQueue;
             Queue.swap(tmpQueue);
             QueueSize.store(0);
+            const auto quotaBytes = GetQueueQuotaBytes();
+            QueueBlockQuotaBytes = 0;
             auto queueBytes = QueueBytes.exchange(0);
             PopStats.Bytes += queueBytes;
             if (QuotaManager) {
-                QuotaManager->FreeQuota(queueBytes);
+                QuotaManager->FreeQuota(quotaBytes);
             }
             InflightBytes -= queueBytes;
             *InputBufferInflightBytes -= queueBytes;
@@ -1241,10 +1243,13 @@ std::shared_ptr<TLocalBuffer> TLocalBufferRegistry::GetOrCreateLocalBuffer(const
                 result->Info.DstStageId = info.DstStageId;
             }
             // Planner-local producers can push without a quota manager before the consumer binds.
-            // Account their queued data before publishing the manager: Pop and the destructor
-            // release every inflight byte through it, including chunks already being loaded.
+            // Include pending reloads. The executor can create an empty buffer before
+            // the producer supplies the row type.
             if (!result->QuotaManager && quotaManager) {
-                const auto bytes = result->InflightBytes.load();
+                if (!result->InflightBytes.load()) {
+                    result->Info.UseBlockMetadataQuota = info.UseBlockMetadataQuota;
+                }
+                const auto bytes = result->InflightQuotaBytes;
                 if (!bytes || quotaManager->AllocateQuota(bytes, /* isOptional = */ false)) {
                     result->QuotaManager = std::move(quotaManager);
                 } else if (!result->Aborted.exchange(true)) {
@@ -1308,8 +1313,8 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
 
     // hot path is lock free, the chunk is not tracked by the quota if QuotaManager is not assigned yet
     bool quoted = descriptor->IsQuotaAssigned();
-    if (quoted && !descriptor->AllocateQuota(bytes)) {
-        descriptor->AbortChannelByMemoryLimit(bytes);
+    if (quoted && !descriptor->AllocateChunkQuota(bytes)) {
+        descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
         return;
     }
 
@@ -1321,14 +1326,14 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
         if (descriptor->Aborted.load()) {
             // never to be sent, see DrainAbortedWaiter
             if (quoted) {
-                descriptor->FreeQuota(bytes);
+                descriptor->FreeChunkQuota(bytes);
             }
             return;
         }
         if (!descriptor->WaitQueue.empty()) {
 
             if (!descriptor->PrepareWaitQuota(quoted, bytes)) {
-                descriptor->AbortChannelByMemoryLimit(bytes);
+                descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
                 return;
             }
 
@@ -1390,13 +1395,13 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
     // left WaitersQueue for good in SendFromWaiters, or will do so there, see DrainAbortedWaiter
     if (descriptor->Aborted.load()) {
         if (quoted) {
-            descriptor->FreeQuota(bytes);
+            descriptor->FreeChunkQuota(bytes);
         }
         return;
     }
 
     if (!descriptor->PrepareWaitQuota(quoted, bytes)) {
-        descriptor->AbortChannelByMemoryLimit(bytes);
+        descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
         return;
     }
 
@@ -1421,7 +1426,7 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
         WaitersQueueSize++;
         (*OutputBufferWaiterCount)++;
         if (forceSendWaiters) {
-            ActorSystem->Send(NodeActorId, new TEvPrivate::TEvSendWaiters());
+            ActorSystem->Send(NodeActorId, NActors::NewEvent<TEvPrivate::TEvSendWaiters>());
         }
     }
 }
@@ -2036,20 +2041,20 @@ void TNodeState::SendFromWaiters(std::shared_ptr<TOutputDescriptor> waiter) {
                 bytes = data.Bytes;
 
                 // unquoted chunks always precede quoted ones in the WaitQueue, see TOutputDescriptor::PrepareWaitQuota
-                bool quoted = true;
-                if (waiter->UnquotedWaitBytes) {
-                    quoted = false;
+                const bool quoted = !waiter->UnquotedWaitBytes;
+                // built off Mutex, the WaitQueueMutex held keeps the rest of the channel behind this chunk meanwhile
+                auto ev = BuildDataEvent(data, *waiter);
+                auto item = std::make_shared<TOutputItem>(std::move(data), waiter, quoted);
+                if (!quoted) {
                     Y_DEBUG_ABORT_UNLESS(waiter->UnquotedWaitBytes >= bytes,
                         "UnquotedWaitBytes underflow: %" PRIu64 " < %" PRIu64, waiter->UnquotedWaitBytes, bytes);
                     // clamped on purpose: an underflow here would make UnquotedWaitBytes wrap and every
                     // subsequent chunk of the descriptor would be treated as unquoted, leaking the quota
                     waiter->UnquotedWaitBytes -= std::min(waiter->UnquotedWaitBytes, bytes);
+                } else if (bytes) {
+                    waiter->WaitQueueQuotaBytes -= waiter->Info.QuotaBytes(bytes);
                 }
-
-                waiter->AddPopChunk(data.Bytes, data.Rows);
-                // built off Mutex, the WaitQueueMutex held keeps the rest of the channel behind this chunk meanwhile
-                auto ev = BuildDataEvent(data, *waiter);
-                auto item = std::make_shared<TOutputItem>(std::move(data), waiter, quoted);
+                waiter->AddPopChunk(bytes, item->Data.Rows);
                 waiter->WaitQueue.pop();
                 waiter->WaitQueueBytes -= bytes;
                 OnWaiterDequeued();
@@ -2108,12 +2113,12 @@ void TNodeState::DrainAbortedWaiter(const std::shared_ptr<TOutputDescriptor>& de
         drained.swap(descriptor->WaitQueue);
         bytes = descriptor->WaitQueueBytes.exchange(0);
         size = descriptor->WaitQueueSize.exchange(0);
-        quotedBytes = bytes - std::min(bytes, descriptor->UnquotedWaitBytes);
+        quotedBytes = std::exchange(descriptor->WaitQueueQuotaBytes, 0);
         descriptor->UnquotedWaitBytes = 0;
     }
     // a quoted chunk means the QuotaManager is assigned, see TOutputDescriptor::PrepareWaitQuota
     if (quotedBytes) {
-        descriptor->FreeQuota(quotedBytes);
+        descriptor->GetQuotaManager()->FreeQuota(quotedBytes);
     }
     WaiterBytes -= bytes;
     WaiterMessages -= size;
@@ -2481,8 +2486,8 @@ std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const
             result->IsBound = true;
             result->Info.SrcStageId = info.SrcStageId;
             result->Info.DstStageId = info.DstStageId;
-            result->SetQuotaManager(std::move(quotaManager));
-            ActorSystem->Send(result->Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            result->SetQuotaManager(std::move(quotaManager), info.UseBlockMetadataQuota);
+            ActorSystem->Send(result->Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
         return result;
     }
@@ -2529,15 +2534,17 @@ std::shared_ptr<TInputDescriptor> TNodeState::GetOrCreateInputDescriptor(const T
             result->Info.SrcStageId = info.SrcStageId;
             result->Info.DstStageId = info.DstStageId;
             if (result->QuotaManager) {
-                result->QuotaManager->FreeQuota(result->QueueBytes);
+                result->QuotaManager->FreeQuota(result->GetQueueQuotaBytes());
             }
-            if (quotaManager && !quotaManager->AllocateQuota(result->QueueBytes, /* isOptional = */ false)) {
-                result->AbortChannelByMemoryLimit(result->QueueBytes, quotaManager);
+            result->Info.UseBlockMetadataQuota = info.UseBlockMetadataQuota;
+            const auto quotaBytes = result->GetQueueQuotaBytes();
+            if (quotaManager && !quotaManager->AllocateQuota(quotaBytes, /* isOptional = */ false)) {
+                result->AbortChannelByMemoryLimit(quotaBytes, quotaManager);
                 quotaManager = nullptr;
             }
             result->QuotaManager = quotaManager;
             result->RefreshMemoryPressure();
-            ActorSystem->Send(result->Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            ActorSystem->Send(result->Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
         return result;
     }
@@ -2596,8 +2603,8 @@ void TNodeState::TerminateOutputDescriptor(const std::shared_ptr<TOutputDescript
     }
     if (Limits.IdleDestroyPeriod == TDuration::Zero() && InputDescriptors.empty() && OutputDescriptors.empty()) {
         Terminating.store(true);
-        ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-            new TEvPrivate::TEvFreeNodeSession(NodeId)));
+        ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+            NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
     }
 }
 
@@ -2622,8 +2629,8 @@ void TNodeState::TerminateInputDescriptor(const std::shared_ptr<TInputDescriptor
     }
     if (Limits.IdleDestroyPeriod == TDuration::Zero() && InputDescriptors.empty() && OutputDescriptors.empty()) {
         Terminating.store(true);
-        ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-            new TEvPrivate::TEvFreeNodeSession(NodeId)));
+        ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+            NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
     }
 }
 
@@ -2685,8 +2692,8 @@ void TNodeState::HandleCleanup() {
         // is the session still in use: a question about the peer, which its traffic answers
         if (idlePeriod > Limits.IdleDestroyPeriod) {
             Terminating.store(true);
-            ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-                new TEvPrivate::TEvFreeNodeSession(NodeId)));
+            ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+                NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
         }
     } else if (queueStuck || idlePeriod > Limits.IdlePingPeriod) {
         // With nothing stuck it is the 1st question again: a peer which freed its session with the link up
@@ -2779,8 +2786,8 @@ void TNodeState::DoReconciliation(char logSymbol) {
             Terminating.store(true);
             FailDescriptors(TStringBuilder() << "Node session terminated, the peer has not answered "
                 << ReconciliationCount << " discoveries in a row");
-            ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-                new TEvPrivate::TEvFreeNodeSession(NodeId)));
+            ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+                NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
             return;
         }
     }
@@ -2847,7 +2854,7 @@ void TNodeState::DoReconciliation(char logSymbol) {
     SendDiscovery();
     ReconSent.store(TInstant::Now());
     ActorSystem->Schedule(reconciliationTimeout,
-        new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvReconciliation(GenMajor, GenMinor, ReconciliationCount)));
+        NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvReconciliation>(GenMajor, GenMinor, ReconciliationCount)));
 }
 
 void TNodeState::SendDiscovery() {
@@ -2915,8 +2922,8 @@ void TDebugNodeState::OnWaiterDequeued() {
 }
 
 void TDebugNodeState::StartSession() {
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId,
-        new TEvPrivate::TEvReconciliation(GenMajor, GenMinor, ReconciliationCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId,
+        NActors::NewEvent<TEvPrivate::TEvReconciliation>(GenMajor, GenMinor, ReconciliationCount)));
 }
 
 void TDebugNodeState::PauseChannelData() {
@@ -2925,7 +2932,7 @@ void TDebugNodeState::PauseChannelData() {
 
 void TDebugNodeState::ResumeChannelData() {
     ChannelDataPaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::PauseChannelAck() {
@@ -2934,7 +2941,7 @@ void TDebugNodeState::PauseChannelAck() {
 
 void TDebugNodeState::ResumeChannelAck() {
     ChannelAckPaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::PauseChannelUpdate() {
@@ -2943,7 +2950,7 @@ void TDebugNodeState::PauseChannelUpdate() {
 
 void TDebugNodeState::ResumeChannelUpdate() {
     ChannelUpdatePaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::SetLossProbability(double dataLossProbability, ui64 dataLossCount, double ackLossProbability, ui64 ackLossCount) {
@@ -2978,7 +2985,7 @@ bool TDebugNodeState::ShouldLooseAck() {
 }
 
 void TDebugNodeState::ProcessPending(ui32 maxCount) {
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(maxCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(maxCount)));
 }
 
 void TDebugNodeState::SetNullMode() {
@@ -3007,9 +3014,9 @@ std::shared_ptr<TNodeState> TDqChannelService::GetOrCreateNodeState(ui32 nodeId)
     YDB_LOG_DEBUG_CTX(*ActorSystem, "CREATED",
         {"#_nodeState->LogPrefix", nodeState->LogPrefix},
         {"nodeActorId", nodeState->NodeActorId});
-    ActorSystem->Send(new NActors::IEventHandle(nodeState->NodeActorId, nodeState->NodeActorId, new TEvPrivate::TEvReconciliation(nodeState->GenMajor, nodeState->GenMinor, nodeState->ReconciliationCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(nodeState->NodeActorId, nodeState->NodeActorId, NActors::NewEvent<TEvPrivate::TEvReconciliation>(nodeState->GenMajor, nodeState->GenMinor, nodeState->ReconciliationCount)));
     if (!CleanupScheduled.exchange(true)) { // we need no cleanup until very first node session
-        ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+        ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     }
     return nodeState;
 }
@@ -3029,7 +3036,7 @@ std::shared_ptr<TDebugNodeState> TDqChannelService::CreateDebugNodeState(ui32 no
     // Discovering here would make the service of the peer create a session of its own, failing the
     // Y_ENSURE above for a test which means to register a debug session there too.
     if (!CleanupScheduled.exchange(true)) { // as GetOrCreateNodeState does, or this session gets no cleanup
-        ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+        ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     }
     return nodeState;
 }
@@ -3065,8 +3072,8 @@ void TNodeState::HandlePoison() {
     // resubscribe; an update which has taken the flag holds SubscribeMutex until it is sent
     std::lock_guard subscribeLock(SubscribeMutex);
     if (Subscribed.exchange(true)) {
-        ActorSystem->Send(new NActors::IEventHandle(ActorSystem->InterconnectProxy(NodeId), NodeActorId,
-            new NActors::TEvents::TEvUnsubscribe()));
+        ActorSystem->Send(NActors::IEventHandle::Create(ActorSystem->InterconnectProxy(NodeId), NodeActorId,
+            NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>()));
     }
 }
 
@@ -3135,23 +3142,21 @@ std::shared_ptr<IChannelBuffer> TDqChannelService::GetLocalBuffer(const TChannel
 // unbinded channels
 
 IDqOutputChannel::TPtr TDqChannelService::GetOutputChannel(const TDqChannelSettings& settings) {
-    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings.ChannelId, {}, {}, settings.SrcStageId, settings.DstStageId, settings.Level));
+    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings));
     return new TFastDqOutputChannel(Self, settings, buffer, false);
 }
 
 IDqInputChannel::TPtr TDqChannelService::GetInputChannel(const TDqChannelSettings& settings) {
-    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings.ChannelId, {}, {}, settings.SrcStageId, settings.DstStageId, settings.Level));
+    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings));
     return new TFastDqInputChannel(Self, settings, buffer);
 }
 
 void TDqChannelService::NotifyCleanup() {
-#if !defined(NDEBUG)
     YDB_LOG_TRACE_CTX(*ActorSystem, "CLEANUP");
-#endif
-    ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+    ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     std::lock_guard lock(Mutex);
     for (auto& [_, nodeState] : NodeStates) {
-        ActorSystem->Send(nodeState->NodeActorId, new TEvPrivate::TEvCleanup());
+        ActorSystem->Send(nodeState->NodeActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>());
     }
 }
 
@@ -3255,7 +3260,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
                 if (auto it = ChannelService->NodeStates.find(nodeId); it != ChannelService->NodeStates.end()) {
                     if (failure == "destroy") {
                         it->second->Terminating.store(true);
-                        Send(new NActors::IEventHandle(SelfId(), it->second->NodeActorId, new TEvPrivate::TEvFreeNodeSession(nodeId)));
+                        Send(NActors::IEventHandle::Create(SelfId(), it->second->NodeActorId, NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(nodeId)));
 #if !defined(NDEBUG)
                     } else if (failure == "loss") {
                         it->second->FailureLossSend++;
@@ -3273,7 +3278,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
                 response << "Location: /node/" << nodeId << "/actors/kqp_channels" << "\r\n";
                 response << "Connection: Keep-Alive\r\n";
                 response << "\r\n";
-                Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(response.Str(), 0, NActors::NMon::IEvHttpInfoRes::EContentType::Custom));
+                Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(response.Str(), 0, NActors::NMon::IEvHttpInfoRes::EContentType::Custom));
                 return;
             }
         }
@@ -3657,7 +3662,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
             }
         }
     }
-    Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+    Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
 }
 
 void TNodeSessionActor::Handle(NActors::TEvents::TEvPoison::TPtr&) {

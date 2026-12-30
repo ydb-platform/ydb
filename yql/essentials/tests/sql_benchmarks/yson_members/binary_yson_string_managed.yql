@@ -1,0 +1,5 @@
+SELECT
+    FromYsonSimpleType(operand, AsAtom('Yson')) AS result
+FROM
+    Input
+;

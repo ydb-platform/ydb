@@ -250,6 +250,8 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         if (name == TKqpReadTableFullTextIndexSettings::ItemsLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.ItemsLimit = tuple.Value().Cast().Ptr();
+        } else if (name == TKqpReadTableSettings::SortedSettingName) {
+            settings.SetSorting(ERequestSorting::ASC);
         } else if (name == TKqpReadTableFullTextIndexSettings::SkipLimitSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.SkipLimit = tuple.Value().Cast().Ptr();
@@ -271,6 +273,10 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
         } else if (name == TKqpReadTableFullTextIndexSettings::TokensSettingName) {
             YQL_ENSURE(tuple.Value().IsValid());
             settings.Tokens = tuple.Value().Cast().Ptr();
+        } else if (name == TKqpReadTableFullTextIndexSettings::AllowProbeSettingName) {
+            // Internal valueless marker from the optimizer, not a user option.
+            YQL_ENSURE(tuple.Ref().ChildrenSize() == 1, "AllowProbe setting must not have a value");
+            settings.AllowProbe = true;
         } else if (name == TKqpReadTableFullTextIndexSettings::PrefixColumnSettingName) {
             // Value is a 2-element list: [Atom(columnName), valueExpr].
             YQL_ENSURE(tuple.Value().IsValid());
@@ -287,7 +293,11 @@ TKqpReadTableFullTextIndexSettings TKqpReadTableFullTextIndexSettings::Parse(con
 
 NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExprContext& ctx, TPositionHandle pos) const {
     TVector<TCoNameValueTuple> settings;
-    settings.reserve(2);
+    settings.reserve(9 + PrefixColumns.size()); // Up to nine scalar settings and one tuple per prefix column.
+
+    if (IsSorted()) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(TKqpReadTableSettings::SortedSettingName).Done());
+    }
 
     if (ItemsLimit) {
         settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
@@ -343,6 +353,10 @@ NNodes::TCoNameValueTupleList TKqpReadTableFullTextIndexSettings::BuildNode(TExp
             .Name().Build(TokensSettingName)
             .Value(Tokens)
             .Done());
+    }
+
+    if (AllowProbe) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(AllowProbeSettingName).Done());
     }
 
     for (const auto& [name, value] : PrefixColumns) {
@@ -882,6 +896,19 @@ NNodes::TCoNameValueTupleList TKqpStreamLookupSettings::BuildNode(TExprContext& 
             .Done());
     }
 
+    if (KeepRowsOrder) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(KeepRowsOrderSettingName)
+            .Done());
+    }
+
+    if (MaxRowsProcessing) {
+        settings.emplace_back(Build<TCoNameValueTuple>(ctx, pos)
+            .Name().Build(MaxRowsProcessingSettingName)
+            .Value<TCoAtom>().Build(ToString(*MaxRowsProcessing))
+            .Done());
+    }
+
     if (AllowNullKeysPrefixSize) {
         settings.emplace_back(
             Build<TCoNameValueTuple>(ctx, pos)
@@ -979,6 +1006,11 @@ TKqpStreamLookupSettings TKqpStreamLookupSettings::Parse(const NNodes::TCoNameVa
             settings.Strategy = getLookupStrategyType(tuple.Value().Cast<TCoAtom>().Value());
         } else if (name == "LookupJoinUniqueKeys") {
             settings.LookupJoinUniqueKeys = FromString<bool>(tuple.Value().Cast<TCoAtom>().Value());
+        } else if (name == KeepRowsOrderSettingName) {
+            settings.KeepRowsOrder = true;
+        } else if (name == MaxRowsProcessingSettingName) {
+            YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
+            settings.MaxRowsProcessing = FromString<ui64>(tuple.Value().Cast<TCoAtom>().Value());
         } else if (name == AllowNullKeysSettingName) {
             YQL_ENSURE(tuple.Value().Maybe<TCoAtom>());
             settings.AllowNullKeysPrefixSize = FromString<ui32>(tuple.Value().Cast<TCoAtom>().Value());

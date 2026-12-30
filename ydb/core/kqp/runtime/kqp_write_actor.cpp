@@ -789,7 +789,7 @@ public:
             {"nextAttemptDelay", CalculateNextAttemptDelay(MessageSettings, ResolveAttempts)});
         TlsActivationContext->Schedule(
             CalculateNextAttemptDelay(MessageSettings, ResolveAttempts),
-            new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvResolveRequestPlanned{}, 0, 0));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvResolveRequestPlanned>(), 0, 0));
     }
 
     void Handle(TEvPrivate::TEvResolveRequestPlanned::TPtr&) {
@@ -827,7 +827,7 @@ public:
         entry.ShowPrivatePath = true;
         request->ResultSet.emplace_back(entry);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, TableWriteActorSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request), 0, 0, TableWriteActorSpan.GetTraceId());
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -888,7 +888,7 @@ public:
         request->DatabaseName = Database;
         request->ResultSet.emplace_back(std::move(keyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         Send(MakeSchemeCacheID(), resolveReq.Release(), 0, 0, TableWriteActorSpan.GetTraceId());
     }
 
@@ -1138,8 +1138,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"tablePath", TablePath},
                 {"shardID", ev->Get()->Record.GetOrigin()},
@@ -1149,8 +1151,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             RuntimeError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. Table `"
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". Table `"
                     << TablePath << "`.",
                 getIssues());
             return;
@@ -1719,7 +1721,7 @@ public:
             {"delay", CalculateNextAttemptDelay(MessageSettings, metadata->SendAttempts)});
 
         Schedule(CalculateNextAttemptDelay(MessageSettings, metadata->SendAttempts),
-            new TEvPrivate::TEvShardRetry(shardId, metadata->Cookie));
+            NActors::NewEvent<TEvPrivate::TEvShardRetry>(shardId, metadata->Cookie));
     }
 
     void Handle(TEvPrivate::TEvShardRetry::TPtr& ev) {
@@ -1797,14 +1799,14 @@ public:
 
         if ((state == IKqpTransactionManager::PREPARED
                     || state == IKqpTransactionManager::EXECUTING)
-                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            // Disconnected while waiting for other shards to prepare
+                && TxId
+                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
                 {"logPrefix", this->LogPrefix},
                 {"tabletId", ev->Get()->TabletId},
                 {"reattachDelay", reattachState.ReattachInfo.Delay});
 
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+            Schedule(reattachState.ReattachInfo.Delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(ev->Get()->TabletId));
         } else if (state == IKqpTransactionManager::EXECUTING && (!ev->Get()->NotDelivered || reattachState.Cookie != 0)) {
             TxManager->SetError(ev->Get()->TabletId);
             RuntimeError(
@@ -1882,7 +1884,7 @@ public:
         const ui64 tabletId = ev->Get()->TabletId;
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
@@ -1891,7 +1893,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, ++state.Cookie, NWilson::TTraceId(ParentTraceId));
+            tabletId, /* subscribe */ true), 0, state.Cookie, NWilson::TTraceId(ParentTraceId));
     }
 
     // Callers may flush only after accepting the resolve. A retry defers
@@ -2060,7 +2062,7 @@ public:
 
     void Unlink() {
         if (LinkedPipeCache) {
-            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             LinkedPipeCache = false;
         }
     }
@@ -2935,9 +2937,18 @@ private:
                 auto collector = MakeUniqueKeyCollector(lookupInfo);
                 std::vector<TOwnedCellVec> extractedRows;
                 lookupInfo.Lookup->ExtractResult(Cookie, [&](TConstArrayRef<TCell> cells) {
+                    if (IsError()) {
+                        return;
+                    }
                     extractedRows.emplace_back(cells);
-                    YDB_LOG_ENSURE(collector.AddSecondaryTableRow(extractedRows.back()));
+                    // An online UNIQUE index can expose duplicate keys before validation finishes.
+                    if (!collector.AddSecondaryTableRow(extractedRows.back())) {
+                        Error = ConflictWithExistingKeyErrorText;
+                    }
                 });
+                if (IsError()) {
+                    return false;
+                }
 
                 for (const auto& write : Writes) {
                     for (const auto& row : GetRows(write.Batch)) {
@@ -4822,7 +4833,7 @@ public:
             NextSeqCookie++;
             SeqCookies[NextSeqCookie] = std::make_pair(cookie, pathId);
             Send(NSequenceProxy::MakeSequenceProxyServiceID(),
-                new NSequenceProxy::TEvSequenceProxy::TEvNextVal(task.GetDatabase(), seqPath),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextVal>(task.GetDatabase(), seqPath),
                 0, NextSeqCookie);
         }
     }
@@ -4879,7 +4890,7 @@ public:
                 if (auto& returning = writeTask.GetReturningInfo()) {
                     const bool isFinal = writeTask.IsFinished() && returning->ClosingAckSent;
                     if (isFinal || !returning->Rows.empty()) {
-                        auto result = std::make_unique<TEvBufferWriteResult>();
+                        auto result = NActors::MakeEventUnique<TEvBufferWriteResult>();
                         result->Token = {writeTask.GetPathId(), cookie};
                         result->IsFinal = isFinal;
                         result->Data.swap(returning->Rows);
@@ -4931,7 +4942,7 @@ public:
         }
         while (!AckQueue.empty()) {
             const auto& item = AckQueue.front();
-            auto result = std::make_unique<TEvBufferWriteResult>();
+            auto result = NActors::MakeEventUnique<TEvBufferWriteResult>();
             result->Token = item.Token;
             result->Ack = true;
             if (item.Close) {
@@ -5506,7 +5517,7 @@ public:
 
         Clear();
 
-        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(0));
+        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         TActorBootstrapped<TKqpBufferWriteActor>::PassAway();
     }
 
@@ -5765,7 +5776,7 @@ public:
         const ui64 tabletId = ev->Get()->TabletId;
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
@@ -5774,7 +5785,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, ++state.Cookie, BufferWriteActorStateSpan.GetTraceId());
+            tabletId, /* subscribe */ true), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
@@ -5790,20 +5801,28 @@ public:
             {});
     }
 
+    bool TryReattach(const TEvPipeCache::TEvDeliveryProblem& problem) {
+        const auto tabletId = problem.TabletId;
+        if (!TxId || IsImmediateCommit
+                || !TxManager->ShouldReattach(tabletId, TlsActivationContext->Now(), problem.NotDelivered)) {
+            return false;
+        }
+        const auto delay = TxManager->GetReattachState(tabletId).ReattachInfo.Delay;
+        YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
+            {"logPrefix", this->LogPrefix},
+            {"tabletId", tabletId},
+            {"reattachDelay", delay});
+
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(tabletId));
+        return true;
+    }
+
     void HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         YDB_LOG_WARN("TEvDeliveryProblem was received",
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
 
-        const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::PREPARED && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (TxManager->GetState(ev->Get()->TabletId) == IKqpTransactionManager::PREPARED && TryReattach(*ev->Get())) {
             return;
         }
 
@@ -5850,14 +5869,10 @@ public:
         }
 
         const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::EXECUTING && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (state == IKqpTransactionManager::FINISHED || state == IKqpTransactionManager::ERROR) {
+            return;
+        }
+        if (state == IKqpTransactionManager::EXECUTING && TryReattach(*ev->Get())) {
             return;
         }
 
@@ -6124,8 +6139,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received external EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received external EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", ev->Get()->Record.GetOrigin()},
                 {"sink", this->SelfId()},
@@ -6133,8 +6150,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             ReplyError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
                 getIssues());
             return;
         }
@@ -6428,10 +6445,10 @@ public:
             OnOperationFinished(Counters->BufferActorCommitLatencyHistogram);
             CommitPhase.End(Ydb::StatusIds::SUCCESS);
             EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
-            Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+            Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
                 BuildStats(),
                 std::move(CommitTimestamp)
-            });
+            ));
             ExecuterActorId = {};
             YDB_LOG_ENSURE(GetTotalMemory() == 0);
             PassAway();
@@ -6458,9 +6475,9 @@ public:
             {"txId", TxId.value_or(0)});
         OnOperationFinished(Counters->BufferActorRollbackLatencyHistogram);
         EndQueryTraceSpan(BufferWriteActorStateSpan, Ydb::StatusIds::SUCCESS);
-        Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
             BuildStats()
-        });
+        ));
         ExecuterActorId = {};
         PassAway();
     }
@@ -6534,9 +6551,9 @@ public:
         YDB_LOG_ENSURE(TasksPlanner.IsEmpty());
         Become(&TKqpBufferWriteActor::StateWrite);
 
-        Send<ESendingType::Tail>(ExecuterActorId, new TEvKqpBuffer::TEvResult{
+        Send<ESendingType::Tail>(ExecuterActorId, NActors::NewEvent<TEvKqpBuffer::TEvResult>(
             BuildStats(/*onlySinceLastFlush=*/true)
-        });
+        ));
         WritersSinceLastFlush = {};
         LockActorsSinceLastFlush = {};
         LookupActorsSinceLastFlush = {};
@@ -6766,11 +6783,11 @@ public:
         CancelProposal();
         Become(&TKqpBufferWriteActor::StateError);
 
-        Send<ESendingType::Tail>(SessionActorId, new TEvKqpBuffer::TEvError{
+        Send<ESendingType::Tail>(SessionActorId, NActors::NewEvent<TEvKqpBuffer::TEvError>(
             statusCode,
             std::move(issues),
             BuildStats()
-        });
+        ));
 
         Clear();
     }
@@ -7195,7 +7212,7 @@ private:
 
     void WriteToBuffer() {
         InFlight = true;
-        auto ev = std::make_unique<TEvBufferWrite>();
+        auto ev = NActors::MakeEventUnique<TEvBufferWrite>();
 
         ev->Data = Batcher->Build();
         ev->Data->DetachAlloc();

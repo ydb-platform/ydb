@@ -1,0 +1,54 @@
+https://github.com/pytest-dev/pytest-asyncio/pull/1111
+
+--- contrib/python/pytest-asyncio/pytest-asyncio-0.21.1/pytest_asyncio/plugin.py
++++ contrib/python/pytest-asyncio/pytest-asyncio-0.21.1/pytest_asyncio/plugin.py
+@@ -160,6 +160,13 @@ def _is_coroutine_or_asyncgen(obj: Any) -> bool:
+     return _is_coroutine(obj) or inspect.isasyncgenfunction(obj)
+ 
+ 
++def _get_event_loop_policy() -> asyncio.AbstractEventLoopPolicy:
++    with warnings.catch_warnings():
++        # asyncio.get_event_loop_policy() is deprecated since Python 3.14
++        warnings.simplefilter("ignore", DeprecationWarning)
++        return asyncio.get_event_loop_policy()
++
++
+ def _get_asyncio_mode(config: Config) -> Mode:
+     val = config.getoption("asyncio_mode")
+     if val is None:
+@@ -396,7 +403,7 @@ def pytest_fixture_setup(
+         )
+         outcome = yield
+         loop = outcome.get_result()
+-        policy = asyncio.get_event_loop_policy()
++        policy = _get_event_loop_policy()
+         try:
+             with warnings.catch_warnings():
+                 warnings.simplefilter("ignore", DeprecationWarning)
+@@ -442,7 +449,7 @@ _UNCLOSED_EVENT_LOOP_WARNING = dedent(
+ 
+ 
+ def _close_event_loop() -> None:
+-    policy = asyncio.get_event_loop_policy()
++    policy = _get_event_loop_policy()
+     try:
+         loop = policy.get_event_loop()
+     except RuntimeError:
+@@ -463,7 +470,7 @@ def _provide_clean_event_loop() -> None:
+     # the current loop with a fresh one.
+     # Note that we cannot set the loop to None, because get_event_loop only creates
+     # a new loop, when set_event_loop has not been called.
+-    policy = asyncio.get_event_loop_policy()
++    policy = _get_event_loop_policy()
+     new_loop = policy.new_event_loop()
+     policy.set_event_loop(new_loop)
+ 
+@@ -565,7 +572,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
+ @pytest.fixture
+ def event_loop(request: FixtureRequest) -> Iterator[asyncio.AbstractEventLoop]:
+     """Create an instance of the default event loop for each test case."""
+-    loop = asyncio.get_event_loop_policy().new_event_loop()
++    loop = _get_event_loop_policy().new_event_loop()
+     yield loop
+     loop.close()
+ 

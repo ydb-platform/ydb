@@ -220,8 +220,9 @@ void TInitConfigStep::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorCon
         break;
 
     default:
-        YDB_LOG_ENSURE(false,
-            {"status", response.GetStatus()});
+        RestartTablet(TStringBuilder() << "read config failed. status: " << response.GetStatus()
+            << " message: " << response.GetMessage());
+        return;
     };
 
     // There should be no consumers in the configuration of the background partition. When creating a partition,
@@ -313,21 +314,24 @@ void TInitMetaStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
 
     auto& response = ev->Get()->Record;
     PQ_INIT_ENSURE(response.ReadResultSize() == 2);
-    LoadMeta(response);
+    if (!LoadMeta(response)) {
+        return;
+    }
     Done(ctx);
 }
 
-void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
+bool TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
     auto handleReadResult = [&](const NKikimrClient::TKeyValueResponse::TReadResult& response, auto&& action) {
         switch (response.GetStatus()) {
         case NKikimrProto::OK:
             action(response);
-            break;
+            return true;
         case NKikimrProto::NODATA:
-            break;
+            return true;
         default:
-            YDB_LOG_ENSURE(false,
-                {"status", response.GetStatus()});
+            RestartTablet(TStringBuilder() << "read meta failed. status: " << response.GetStatus()
+                << " message: " << response.GetMessage());
+            return false;
         };
     };
 
@@ -360,7 +364,21 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
             GetContext().EndOffset = meta.GetEndOffset();
         }
 
-        Partition()->SubDomainOutOfSpace = meta.GetSubDomainOutOfSpace();
+        const bool quota = meta.HasSubDomainDiskQuotaExceeded()
+            ? meta.GetSubDomainDiskQuotaExceeded() : meta.GetSubDomainOutOfSpace();
+        const bool storage = meta.GetSubDomainStorageSpaceExhausted();
+        if (Partition()->HasSubDomainSpaceStatus()) {
+            // Keep the current balancer notification and persist it with the next batch.
+            // A set quota bit without a storage field denotes a combined block.
+            Partition()->SubDomainSpaceStatusDirty = Partition()->SubDomainDiskQuotaExceeded != quota
+                || Partition()->SubDomainStorageSpaceExhausted != storage
+                || (quota && Partition()->SubDomainStorageSpaceKnown != meta.HasSubDomainStorageSpaceExhausted());
+        } else {
+            Partition()->SubDomainDiskQuotaExceeded = quota;
+            Partition()->SubDomainStorageSpaceExhausted = storage;
+            Partition()->SubDomainStorageSpaceKnown = meta.HasSubDomainStorageSpaceExhausted();
+            Partition()->SubDomainSpaceStatusDirty = false;
+        }
         Partition()->EndWriteTimestamp = TInstant::MilliSeconds(meta.GetEndWriteTimestamp());
         Partition()->PendingWriteTimestamp = Partition()->EndWriteTimestamp;
         Partition()->MessageIdDeduplicator.NextMessageIdDeduplicatorWAL = meta.GetNextMessageIdDeduplicatorWAL();
@@ -375,7 +393,9 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
             Partition()->MessageSize.SetValues(counterData.GetMessagesSizes());
         }
     };
-    handleReadResult(kvResponse.GetReadResult(0), loadMeta);
+    if (!handleReadResult(kvResponse.GetReadResult(0), loadMeta)) {
+        return false;
+    }
 
     auto loadTxMeta = [this](const NKikimrClient::TKeyValueResponse::TReadResult& response) {
         NKikimrPQ::TPartitionTxMeta meta;
@@ -389,7 +409,7 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
             Partition()->TxId = meta.GetTxId();
         }
     };
-    handleReadResult(kvResponse.GetReadResult(1), loadTxMeta);
+    return handleReadResult(kvResponse.GetReadResult(1), loadTxMeta);
 }
 
 
@@ -431,9 +451,11 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
                 const auto& pair = range.GetPair(i);
                 PQ_INIT_ENSURE(pair.HasStatus());
 
-                YDB_LOG_ENSURE(pair.GetStatus() == NKikimrProto::OK,
-                    {"status", pair.GetStatus()},
-                    {"key", pair.GetKey()});
+                if (pair.GetStatus() != NKikimrProto::OK) {
+                    RestartTablet(TStringBuilder() << "read info range pair failed. status: " << pair.GetStatus()
+                        << " key: " << pair.GetKey());
+                    return;
+                }
 
                 PQ_INIT_ENSURE(pair.HasKey());
                 PQ_INIT_ENSURE(pair.HasValue());
@@ -463,12 +485,14 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
             PostProcessing(ctx);
             break;
         default:
-            YDB_LOG_ENSURE(false,
-                {"status", range.GetStatus()});
+            RestartTablet(TStringBuilder() << "read info range failed. status: " << range.GetStatus());
+            return;
     };
 }
 
 void TInitInfoRangeStep::PostProcessing(const TActorContext& ctx) {
+    auto& sourceIdStorage = Partition()->SourceIdStorage;
+    sourceIdStorage.AdvanceSeqNoToReleasedSchemaChanges(sourceIdStorage.GetCommittedSchemaChangeVersion());
     Done(ctx);
 }
 
@@ -508,7 +532,9 @@ void TInitDataRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
                 return;
             }
 
-            FillBlobsMetaData(ctx);
+            if (!FillBlobsMetaData(ctx)) {
+                return;
+            }
             FormHeadAndProceed();
             Done(ctx);
             break;
@@ -520,8 +546,8 @@ void TInitDataRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
             Done(ctx);
             break;
         default:
-            YDB_LOG_ENSURE(false,
-                {"status", range.GetStatus()});
+            RestartTablet(TStringBuilder() << "read data range failed. status: " << range.GetStatus());
+            return;
     };
 }
 
@@ -533,9 +559,6 @@ THashSet<TString> FilterBlobsMetaData(const TVector<NKikimrClient::TKeyValueResp
     for (const auto& range : ranges) {
         for (ui32 i = 0; i < range.PairSize(); ++i) {
             const auto& pair = range.GetPair(i);
-            YDB_LOG_ENSURE(pair.GetStatus() == NKikimrProto::OK, //this is readrange without keys, only OK could be here
-                {"status", pair.GetStatus()},
-                {"key", pair.GetKey()});
             keys.push_back(pair.GetKey());
         }
     }
@@ -688,7 +711,7 @@ static void CheckKeysTimestampOrder(const std::deque<TDataKey>& keys) {
     }
 }
 
-void TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
+bool TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
     auto& endOffset = Partition()->BlobEncoder.EndOffset;
     auto& startOffset = Partition()->BlobEncoder.StartOffset;
     auto& head = Partition()->BlobEncoder.Head;
@@ -696,6 +719,18 @@ void TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
     auto& gapOffsets = Partition()->GapOffsets;
     auto& gapSize = Partition()->GapSize;
     auto& bodySize = Partition()->BlobEncoder.BodySize;
+
+    for (const auto& range : Ranges) {
+        for (ui32 i = 0; i < range.PairSize(); ++i) {
+            const auto& pair = range.GetPair(i);
+            if (!pair.HasStatus() || pair.GetStatus() != NKikimrProto::OK) {
+                RestartTablet(TStringBuilder() << "read data range pair failed. status: "
+                    << (pair.HasStatus() ? pair.GetStatus() : NKikimrProto::UNKNOWN)
+                    << " key: " << pair.GetKey());
+                return false;
+            }
+        }
+    }
 
     // If there are multiple keys for a message, then only the key that contains more messages remains.
     //
@@ -705,7 +740,6 @@ void TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
     for (const auto& range : Ranges) {
         for (ui32 i = 0; i < range.PairSize(); ++i) {
             const auto& pair = range.GetPair(i);
-            PQ_INIT_ENSURE(pair.GetStatus() == NKikimrProto::OK); //this is readrange without keys, only OK could be here
             LOG_D("Check key",
                 {"key", pair.GetKey()});
             const auto k = TKey::FromString(pair.GetKey(), PartitionId());
@@ -755,6 +789,7 @@ void TInitDataRangeStep::FillBlobsMetaData(const TActorContext&) {
     CheckKeysTimestampOrder(dataKeysBody);
 
     PQ_INIT_ENSURE(endOffset >= startOffset);
+    return true;
 }
 
 struct TKeyBoundaries {
@@ -992,6 +1027,15 @@ void TDeleteKeysStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorCon
         return;
     }
 
+    auto& response = ev->Get()->Record;
+    for (ui32 i = 0; i < response.DeleteRangeResultSize(); ++i) {
+        const auto& result = response.GetDeleteRangeResult(i);
+        if (result.GetStatus() != NKikimrProto::OK) {
+            RestartTablet(TStringBuilder() << "delete range failed. status: " << result.GetStatus());
+            return;
+        }
+    }
+
     Done(ctx);
 }
 
@@ -1029,6 +1073,13 @@ void TInitMessageDeduplicatorStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, co
         case NKikimrProto::OK:
         case NKikimrProto::OVERRUN:
             for (auto& w : range->GetPair()) {
+                if (!w.HasStatus() || w.GetStatus() != NKikimrProto::OK) {
+                    RestartTablet(TStringBuilder() << "read deduplicator range pair failed. status: "
+                        << (w.HasStatus() ? w.GetStatus() : NKikimrProto::UNKNOWN)
+                        << " key: " << w.GetKey());
+                    return;
+                }
+
                 NKikimrPQ::TMessageDeduplicationIdWAL wal;
                 auto r = wal.ParseFromString(w.GetValue());
                 YDB_LOG_ENSURE(r,
@@ -1050,8 +1101,8 @@ void TInitMessageDeduplicatorStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, co
             Done(ctx);
             break;
         default:
-            YDB_LOG_ENSURE(false && "bad status",
-                {"status", range->GetStatus()});
+            RestartTablet(TStringBuilder() << "read deduplicator range failed. status: " << range->GetStatus());
+            return;
     };
 }
 
@@ -1152,12 +1203,15 @@ void TInitDataStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActorConte
                 break;
                 }
             case NKikimrProto::ERROR:
-                YDB_LOG_ENSURE(false,
-                    {"m", read.GetMessage()},
-                    {"e", response.GetErrorReason()});
+                RestartTablet(TStringBuilder() << "read head blob failed. index: " << i
+                    << " message: " << read.GetMessage()
+                    << " errorReason: " << response.GetErrorReason());
+                return;
             default:
-                YDB_LOG_ENSURE(false,
-                    {"status", read.GetStatus()});
+                RestartTablet(TStringBuilder() << "unexpected read head blob status. index: " << i
+                    << " status: " << read.GetStatus()
+                    << " message: " << read.GetMessage());
+                return;
         };
     }
 
@@ -1276,10 +1330,6 @@ void TPartition::Bootstrap(const TActorContext& ctx) {
 }
 
 void TPartition::Initialize(const TActorContext& ctx) {
-    // SyncWriteTime was removed; mirrored partitions always use source write time
-    // and therefore never manage a local write-timestamp estimate.
-    ManageWriteTimestampEstimate = MirroringEnabled(Config) ? false : IsLocalDC;
-
     CreationTime = ctx.Now();
     WriteCycleStartTime = ctx.Now();
 
@@ -1299,7 +1349,7 @@ void TPartition::Initialize(const TActorContext& ctx) {
     TotalPartitionWriteSpeed = Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
     TotalPartitionWriteSpeedInMessages = Config.GetPartitionConfig().GetWriteSpeedInMessagesPerSecond();
     LastUsedStorageMeterTimestamp = ctx.Now();
-    WriteTimestampEstimate = ManageWriteTimestampEstimate ? ctx.Now() : TInstant::Zero();
+    WriteTimestampEstimate = ctx.Now();
 
     CloudId = Config.GetYcCloudId();
     DbId = Config.GetYdbDatabaseId();

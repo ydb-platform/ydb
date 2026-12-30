@@ -23,7 +23,7 @@ class TTestInit : public TBaseTest {
             VERBOSE_COUT(" Sending TEvInit");
             TVDiskID vDiskId2 = VDiskID;
             vDiskId2.GroupGeneration = GroupGeneration;
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, vDiskId2, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskId2, *PDiskGuid));
             break;
         }
         case 10:
@@ -125,20 +125,20 @@ class TTestWholeLogRead : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             Ctest << " Sending TEvInit" << Endl;
-            ctx.Send(Yard, new NPDisk::TEvYardInit(5, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(5, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             Ctest << " Sending TEvLogRead" << Endl;
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound));
             break;
         case 20:
             TEST_RESPONSE(EvReadLogResult, OK);
             if (!LastResponse.IsEndOfLog) {
                 TestStep -= 10;
-                ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound, LastResponse.NextPosition));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, LastResponse.NextPosition));
                 break;
             } else {
                 Ctest << "Done" << Endl;
@@ -171,26 +171,26 @@ class TTestLogWriteRead : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending TEvLog");
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, data, TLsnSeg(123, 123), (void*)456));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, data, TLsnSeg(123, 123), (void*)456));
             break;
         case 20:
             TEST_RESPONSE(EvLogResult, OK);
             VERBOSE_COUT(" Sending TEvInit 2");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(3, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(3, VDiskID, *PDiskGuid));
             break;
         case 30:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending TEvLogRead");
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}));
             break;
         case 40:
             TEST_RESPONSE(EvReadLogResult, OK);
@@ -226,14 +226,14 @@ class TTestLogWrite : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending TEvLog");
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, data, TLsnSeg(Lsn, Lsn), (void*)456));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, data, TLsnSeg(Lsn, Lsn), (void*)456));
             break;
         case 20:
             TEST_RESPONSE(EvLogResult, OK);
@@ -313,7 +313,7 @@ private:
         switch (TestStep) {
         case 0:
             Ctest << " Sending TEvInit" << Endl;
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -323,7 +323,7 @@ private:
             OwnerRound = ev->PDiskParams->OwnerRound;
             ChunkSize = ev->PDiskParams->ChunkSize;
             CheckOwnedChunks(ev->OwnedChunks);
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound));
             break;
         }
         case 20:
@@ -334,7 +334,7 @@ private:
             for (const auto& res : ev->Results) {
                 Lsn = Max(Lsn, res.Lsn + 1);
             }
-            ctx.Send(Yard, new NPDisk::TEvCheckSpace(Owner, OwnerRound));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvCheckSpace>(Owner, OwnerRound));
             Ctest << " Sending TEvLog" << Endl;
             break;
         }
@@ -359,7 +359,7 @@ private:
                 << " EvLogsToSend# " << EvLogsToSend << Endl;
 
             ChunksToReserve = ev->FreeChunks / 4;
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, ChunksToReserve));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, ChunksToReserve));
             break;
         }
         case 40:
@@ -381,7 +381,7 @@ private:
                 Ctest << "MyNum# " << MyNum << " try commit chunkIdx# " << ReservedChunks.back()
                     << " Lsn# " << Lsn << Endl;
             }
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, comRec, data, TLsnSeg(Lsn, Lsn), (void*)0));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, comRec, data, TLsnSeg(Lsn, Lsn), (void*)0));
             ++Lsn;
             break;
         }
@@ -412,9 +412,9 @@ private:
                     Ctest << "try commit chunkIdx# " << ReservedChunks.back() << " Lsn# " << Lsn << Endl;
                 }
                 comRec.IsStartingPoint = true;
-                ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, comRec, data, TLsnSeg(Lsn, Lsn), (void*)0));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, comRec, data, TLsnSeg(Lsn, Lsn), (void*)0));
             } else {
-                ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, data, TLsnSeg(Lsn, Lsn), (void*)0));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, data, TLsnSeg(Lsn, Lsn), (void*)0));
             }
             ++Lsn;
             break;
@@ -427,7 +427,7 @@ private:
             ASSERT_YTHROW(EvLogsReceived == EvLogsToSend, "PDUT-0001");
             Ctest << "MyNum# " << MyNum << " recieve event num# " << EvLogsReceived << Endl;
 
-            ctx.Send(Yard, new NPDisk::TEvYardInit(3, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(3, VDiskID, *PDiskGuid));
             break;
         }
         case 70:
@@ -436,7 +436,7 @@ private:
             ASSERT_YTHROW(ev->Status == NKikimrProto::OK, ev->ToString());
             Owner = ev->PDiskParams->Owner;
             OwnerRound = ev->PDiskParams->OwnerRound;
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound));
             break;
         }
         case 80:
@@ -511,7 +511,7 @@ class TTestLogWriteLsnConsistency : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
@@ -519,7 +519,7 @@ class TTestLogWriteLsnConsistency : public TBaseTest {
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending TEvLog");
             for (ui64 i = 0; i < LogRequests; ++i) {
-                ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, data, TLsnSeg(Lsn, Lsn), (void*)456));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, data, TLsnSeg(Lsn, Lsn), (void*)456));
                 ++Lsn;
             }
             break;
@@ -565,14 +565,14 @@ class TTestLog3Read : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending TEvLogRead");
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}, Size1+Size2+Size3));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}, Size1+Size2+Size3));
             break;
         case 20:
         {
@@ -616,16 +616,16 @@ class TTestLog3Write : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending 3 TEvLog messages");
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, data1, TLsnSeg(123, 123), (void*)456));
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, data2, TLsnSeg(124, 124), (void*)456));
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, data3, TLsnSeg(125, 125), (void*)456));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, data1, TLsnSeg(123, 123), (void*)456));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, data2, TLsnSeg(124, 124), (void*)456));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, data3, TLsnSeg(125, 125), (void*)456));
             RecordsRemaining = 3;
             break;
         case 20:
@@ -667,7 +667,7 @@ class TTestChunkReadRandomOffset : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -679,7 +679,7 @@ class TTestChunkReadRandomOffset : public TBaseTest {
                     << " readSize# " << StepSize * StepsCount << " chunkSize# " << chunkSize);
 
             VERBOSE_COUT(" Sending TEvChunkReserve");
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, 1));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, 1));
             TestStep = 15;
             return;
         }
@@ -695,7 +695,7 @@ class TTestChunkReadRandomOffset : public TBaseTest {
             ChunkWriteData = PrepareData(ReadSize + StepSize * StepsCount);
             ChunkWriteParts[0].Data = ChunkWriteData.data();
             ChunkWriteParts[0].Size = (ui32)ChunkWriteData.size();
-            ctx.Send(Yard, new NPDisk::TEvChunkWrite(Owner, OwnerRound, ChunkIdx, 0,
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, 0,
                 new NPDisk::TEvChunkWrite::TNonOwningParts(ChunkWriteParts.Get(), 1), nullptr, false, 1));
             TestStep = 20;
             return;
@@ -706,7 +706,7 @@ class TTestChunkReadRandomOffset : public TBaseTest {
             VERBOSE_COUT(" Sending TEvLog to commit");
             NPDisk::TCommitRecord commitRecord;
             commitRecord.CommitChunks.push_back(ChunkIdx);
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, commitRecord, TRcBuf(TString("")), TLsnSeg(1, 1), nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, commitRecord, TRcBuf(TString("")), TLsnSeg(1, 1), nullptr));
             break;
         }
         case 30:
@@ -714,7 +714,7 @@ class TTestChunkReadRandomOffset : public TBaseTest {
             VERBOSE_COUT(" Sending TEvChunkRead");
             for (ui32 i = 0; i < StepsCount; i++) {
                 ui64 offset = i * StepSize;
-                ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, offset, ReadSize, 1, (void*)offset));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, offset, ReadSize, 1, (void*)offset));
             }
             break;
         case 40:
@@ -760,7 +760,7 @@ class TTestChunkWriteRead : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -770,7 +770,7 @@ class TTestChunkWriteRead : public TBaseTest {
             BlockSize = LastResponse.AppendBlockSize;
 
             VERBOSE_COUT(" Sending TEvChunkReserve");
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, 1));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, 1));
             TestStep = 15;
             return;
         }
@@ -787,7 +787,7 @@ class TTestChunkWriteRead : public TBaseTest {
             ChunkWriteData = PrepareData((Size1 + BlockSize - 1) / BlockSize * BlockSize);
             ChunkWriteParts[0].Data = ChunkWriteData.data();
             ChunkWriteParts[0].Size = (ui32)ChunkWriteData.size();
-            ctx.Send(Yard, new NPDisk::TEvChunkWrite(Owner, OwnerRound, ChunkIdx, 0,
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, 0,
                 new NPDisk::TEvChunkWrite::TNonOwningParts(ChunkWriteParts.Get(), 1), (void*)42, false, 1));
             TestStep = 20;
             return;
@@ -799,13 +799,13 @@ class TTestChunkWriteRead : public TBaseTest {
             VERBOSE_COUT(" Sending TEvLog to commit");
             NPDisk::TCommitRecord commitRecord;
             commitRecord.CommitChunks.push_back(ChunkIdx);
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, commitRecord, data2, TLsnSeg(1, 1), (void*)43));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, commitRecord, data2, TLsnSeg(1, 1), (void*)43));
             break;
         }
         case 30:
             TEST_RESPONSE(EvLogResult, OK);
             VERBOSE_COUT(" Sending TEvChunkRead");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 0, 128, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 0, 128, 1, nullptr));
             break;
         case 40:
         {
@@ -814,7 +814,7 @@ class TTestChunkWriteRead : public TBaseTest {
             TEST_DATA_EQUALS(LastResponse.Data.ToString(), expectedData);
 
             VERBOSE_COUT(" Sending TEvChunkRead with offset");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 4 << 10, 127, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 4 << 10, 127, 1, nullptr));
             TestStep = 45;
             return;
         }
@@ -825,7 +825,7 @@ class TTestChunkWriteRead : public TBaseTest {
             TEST_DATA_EQUALS(LastResponse.Data.ToString(), expectedData);
 
             VERBOSE_COUT(" Sending TEvChunkRead with offset");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 127, ChunkWriteData.size() - 127, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 127, ChunkWriteData.size() - 127, 1, nullptr));
             TestStep = 46;
             return;
         }
@@ -836,7 +836,7 @@ class TTestChunkWriteRead : public TBaseTest {
             TEST_DATA_EQUALS(LastResponse.Data.ToString(), expectedData);
 
             VERBOSE_COUT(" Sending TEvChunkRead with offset");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 317, 128, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 317, 128, 1, nullptr));
             TestStep = 50;
             return;
         }
@@ -847,7 +847,7 @@ class TTestChunkWriteRead : public TBaseTest {
             TEST_DATA_EQUALS(LastResponse.Data.ToString(), expectedData);
 
             VERBOSE_COUT(" Sending TEvChunkRead with OOB offset");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, (ui32)-1, 128, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, (ui32)-1, 128, 1, nullptr));
             break;
         }
         case 60:
@@ -859,9 +859,9 @@ class TTestChunkWriteRead : public TBaseTest {
             ChunkWriteData = PrepareData(Size2 / BlockSize * BlockSize);
             ChunkWriteParts[0].Data = ChunkWriteData.data();
             ChunkWriteParts[0].Size = (ui32)ChunkWriteData.size();
-            ctx.Send(Yard, new NPDisk::TEvChunkWrite(Owner, OwnerRound, ChunkIdx, 0,
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, 0,
                 new NPDisk::TEvChunkWrite::TNonOwningParts(ChunkWriteParts.Get(), 1), (void*)42, false, 1));
-            ctx.Send(Yard, new NPDisk::TEvChunkWrite(Owner, OwnerRound, ChunkIdx, ChunkWriteData.size(),
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, ChunkWriteData.size(),
                 new NPDisk::TEvChunkWrite::TNonOwningParts(ChunkWriteParts.Get(), 1), (void*)42, false, 1));
             break;
         }
@@ -879,15 +879,15 @@ class TTestChunkWriteRead : public TBaseTest {
             VERBOSE_COUT(" Sending TEvLog to commit");
             NPDisk::TCommitRecord commitRecord;
             commitRecord.CommitChunks.push_back(ChunkIdx);
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, commitRecord, data2, TLsnSeg(2, 2), (void*)43));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, commitRecord, data2, TLsnSeg(2, 2), (void*)43));
             break;
         }
         case 90:
             TEST_RESPONSE(EvLogResult, OK);
 
             VERBOSE_COUT(" Sending TEvChunkRead");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 0, ChunkWriteData.size(), 1, nullptr));
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, ChunkWriteData.size(),
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 0, ChunkWriteData.size(), 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, ChunkWriteData.size(),
                         ChunkWriteData.size(), 1, nullptr));
             break;
         case 100:
@@ -1061,7 +1061,7 @@ class TTestChunk3WriteRead : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
@@ -1069,7 +1069,7 @@ class TTestChunk3WriteRead : public TBaseTest {
             OwnerRound = LastResponse.OwnerRound;
             BlockSize = LastResponse.AppendBlockSize;
             DataSize = (WishDataSize + BlockSize - 1) / BlockSize * BlockSize;
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, 1));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, 1));
             break;
         case 20:
             TEST_RESPONSE(EvChunkReserveResult, OK);
@@ -1090,7 +1090,7 @@ class TTestChunk3WriteRead : public TBaseTest {
             ChunkWriteData = PrepareData(DataSize);
             ChunkWriteParts[0].Data = ChunkWriteData.data();
             ChunkWriteParts[0].Size = (ui32)ChunkWriteData.size();
-            ctx.Send(Yard, new NPDisk::TEvChunkWrite(Owner, OwnerRound, ChunkIdx, DataSize * Iteration,
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, DataSize * Iteration,
                 new NPDisk::TEvChunkWrite::TNonOwningParts(ChunkWriteParts.Get(), 1), (void*)42, false, 1));
             ++Iteration;
             break;
@@ -1103,13 +1103,13 @@ class TTestChunk3WriteRead : public TBaseTest {
             NPDisk::TCommitRecord commitRecord;
             commitRecord.CommitChunks.push_back(LastResponse.ChunkIdx);
             TRcBuf data = TRcBuf(PrepareData(32));
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, commitRecord, data, TLsnSeg(1, 1), (void*)43));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, commitRecord, data, TLsnSeg(1, 1), (void*)43));
             break;
         }
         case 60:
             TEST_RESPONSE(EvLogResult, OK);
             VERBOSE_COUT(" Sending TEvChunkRead");
-            ctx.Send(Yard, new NPDisk::TEvChunkRead(Owner, OwnerRound, ChunkIdx, 0, DataSize*3, 1, nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkRead>(Owner, OwnerRound, ChunkIdx, 0, DataSize*3, 1, nullptr));
             break;
         case 70:
         {
@@ -1157,7 +1157,7 @@ class TTestLogMultipleWriteRead : public TBaseTest {
             Lsn = 1;
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             TestStep += 10;
         } else if (TestStep == 10) {
             if (IsFirstLog) {
@@ -1169,7 +1169,7 @@ class TTestLogMultipleWriteRead : public TBaseTest {
                 TEST_RESPONSE(EvLogResult, OK);
             }
             VERBOSE_COUT(" Sending TEvLog Lsn: " << Lsn);
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, TRcBuf(PrepareData(CurrentSize)), TLsnSeg(Lsn, Lsn),
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, TRcBuf(PrepareData(CurrentSize)), TLsnSeg(Lsn, Lsn),
                         (void*)456));
             ++Lsn;
             ++CurrentSize;
@@ -1181,7 +1181,7 @@ class TTestLogMultipleWriteRead : public TBaseTest {
             TEST_RESPONSE(EvLogResult, OK);
             Lsn = 1;
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(3, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(3, VDiskID, *PDiskGuid));
             TestStep += 10;
         } else if (TestStep == 30) {
             NPDisk::TLogPosition position{0, 0};
@@ -1214,7 +1214,7 @@ class TTestLogMultipleWriteRead : public TBaseTest {
                 TestStep += 10;
             } else {
                 VERBOSE_COUT(" Sending TEvLogRead");
-                ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound, position, ReadSizeLimit));
+                ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, position, ReadSizeLimit));
             }
         } else {
             ythrow TWithBackTrace<yexception>() << "Unexpected TestStep " << TestStep << Endl;
@@ -1499,14 +1499,14 @@ class TTestLogMoreSectors : public TBaseTest {
             Data = TRcBuf(PrepareData(Size));
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
             TEST_RESPONSE(EvYardInitResult, OK);
             Owner = LastResponse.Owner;
             OwnerRound = LastResponse.OwnerRound;
             VERBOSE_COUT(" Sending 1 TEvLog");
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 7, TRcBuf(Data), TLsnSeg((ui64)100500, (ui64)100500),
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 7, TRcBuf(Data), TLsnSeg((ui64)100500, (ui64)100500),
                         (void*)456));
             break;
         case 20:
@@ -1645,9 +1645,9 @@ private:
 
     void SendEvLog(const TActorContext& ctx, TMaybe<NPDisk::TCommitRecord> commit, TRcBuf data) {
         if (commit) {
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, *commit, data, GenLsnSeg(), nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, *commit, data, GenLsnSeg(), nullptr));
         } else {
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, data, GenLsnSeg(), nullptr));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, data, GenLsnSeg(), nullptr));
         }
     }
 
@@ -1657,7 +1657,7 @@ private:
         case 0:
             VERBOSE_COUT(" Sending TEvInit");
             VDiskID.GroupID = TGroupId::FromValue(MyNum);
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -1665,7 +1665,7 @@ private:
             ASSERT_YTHROW(ev->Status == NKikimrProto::OK, ev->ToString());
             Owner = ev->PDiskParams->Owner;
             OwnerRound = ev->PDiskParams->OwnerRound;
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, ChunksToReserve));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, ChunksToReserve));
             break;
         }
         case 20:
@@ -1799,7 +1799,7 @@ private:
         case 0:
             VERBOSE_COUT(" Sending TEvInit");
             VDiskID.GroupID = TGroupId::FromValue(MyNum);
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -1808,7 +1808,7 @@ private:
             Owner = ev->PDiskParams->Owner;
             OwnerRound = ev->PDiskParams->OwnerRound;
             OwnedChunks = ev->OwnedChunks;
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound, NPDisk::TLogPosition{0, 0}));
             break;
         }
         case 20:
@@ -1872,7 +1872,7 @@ class TTestCommitChunks : public TBaseTest {
         case 0:
             ASSERT_YTHROW(LastResponse.Status == NKikimrProto::OK, StatusToString(LastResponse.Status));
             VERBOSE_COUT(" Sending TEvInit");
-            ctx.Send(Yard, new NPDisk::TEvYardInit(2, VDiskID, *PDiskGuid));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskID, *PDiskGuid));
             break;
         case 10:
         {
@@ -1881,7 +1881,7 @@ class TTestCommitChunks : public TBaseTest {
             OwnerRound = LastResponse.OwnerRound;
 
             VERBOSE_COUT(" Sending TEvChunkReserve");
-            ctx.Send(Yard, new NPDisk::TEvChunkReserve(Owner, OwnerRound, Size));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvChunkReserve>(Owner, OwnerRound, Size));
             break;
         case 20:
             TEST_RESPONSE(EvChunkReserveResult, OK);
@@ -1894,7 +1894,7 @@ class TTestCommitChunks : public TBaseTest {
                 commitRecord.CommitChunks.push_back(LastResponse.ChunkIds[i]);
             }
             commitRecord.IsStartingPoint = true;
-            ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 0, commitRecord, TRcBuf(Commit1Data), TLsnSeg(1, 1),
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 0, commitRecord, TRcBuf(Commit1Data), TLsnSeg(1, 1),
                         (void*)43));
             break;
         }
@@ -2185,7 +2185,7 @@ public:
 
 class TActorTestSlayLogWriteRace final : public TCommonBaseTest {
     void HandleBoot(TEvTablet::TEvBoot::TPtr &, const TActorContext &ctx) {
-        ctx.Send(Yard, new NPDisk::TEvYardInit(3, VDiskID, *PDiskGuid));
+        ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(3, VDiskID, *PDiskGuid));
     }
 
     void Handle(NPDisk::TEvYardInitResult::TPtr &event, const TActorContext &ctx) {
@@ -2200,15 +2200,15 @@ class TActorTestSlayLogWriteRace final : public TCommonBaseTest {
         if (FirstRound) {
             for (size_t i = 0; i < LogWriteCount; ++i) {
                 if (i == LogWriteCount - 10) {
-                    ctx.Send(Yard, new NPDisk::TEvSlay(VDiskID, OwnerRound + 1, 1, 1));
+                    ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvSlay>(VDiskID, OwnerRound + 1, 1, 1));
                 }
                 TRcBuf data = TRcBuf(PrepareData(842));
                 if (i == 0) {
                     NPDisk::TCommitRecord commit;
                     commit.IsStartingPoint = true;
-                    ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 1, commit, data, TLsnSeg(i+1, i+1), nullptr));
+                    ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 1, commit, data, TLsnSeg(i+1, i+1), nullptr));
                 } else {
-                    ctx.Send(Yard, new NPDisk::TEvLog(Owner, OwnerRound, 1, data, TLsnSeg(i+1, i+1), nullptr));
+                    ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvLog>(Owner, OwnerRound, 1, data, TLsnSeg(i+1, i+1), nullptr));
                 }
             }
         } else {
@@ -2218,7 +2218,7 @@ class TActorTestSlayLogWriteRace final : public TCommonBaseTest {
             }
             // This sleep doesn't fix a problem with old VDisk's log enteries after slay
             // Sleep(TDuration::Seconds(5));
-            ctx.Send(Yard, new NPDisk::TEvReadLog(Owner, OwnerRound));
+            ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvReadLog>(Owner, OwnerRound));
         }
     }
 
@@ -2254,7 +2254,7 @@ class TActorTestSlayLogWriteRace final : public TCommonBaseTest {
         FirstRound = false;
         // This sleep prevents the problem
         // Sleep(TDuration::Seconds(5));
-        ctx.Send(Yard, new NPDisk::TEvYardInit(OwnerRound + 1, VDiskID, *PDiskGuid));
+        ctx.Send(Yard, NActors::NewEvent<NPDisk::TEvYardInit>(OwnerRound + 1, VDiskID, *PDiskGuid));
     }
 
 public:

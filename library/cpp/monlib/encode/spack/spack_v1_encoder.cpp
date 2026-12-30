@@ -3,10 +3,10 @@
 #include "varint.h"
 
 #include <library/cpp/monlib/encode/buffered/buffered_encoder_base.h>
+#include <library/cpp/monlib/encode/process_start_time.h>
 
 #include <util/generic/cast.h>
 #include <util/datetime/base.h>
-#include <util/datetime/process_uptime.h>
 #include <util/string/builder.h>
 
 #ifndef _little_endian_
@@ -15,17 +15,6 @@
 
 namespace NMonitoring {
     namespace {
-        ui32 DefaultStartTimeSeconds() noexcept {
-            static const ui32 startTimeSeconds = []() -> ui32 {
-                try {
-                    return static_cast<ui32>((TInstant::Now() - ProcessUptime()).Seconds());
-                } catch (...) {
-                    return 0;
-                }
-            }();
-            return startTimeSeconds;
-        }
-
         ///////////////////////////////////////////////////////////////////////
         // TEncoderSpackV1
         ///////////////////////////////////////////////////////////////////////
@@ -47,7 +36,7 @@ namespace NMonitoring {
             {
                 MetricsMergingMode_ = mergingMode;
                 if (Version_ == SV1_04) {
-                    CommonStartTimeSeconds_ = DefaultStartTimeSeconds();
+                    CommonStartTimeSeconds_ = GetProcessStartTimeSeconds();
                     PreserveInheritedRateStart_ = true;
                 }
 

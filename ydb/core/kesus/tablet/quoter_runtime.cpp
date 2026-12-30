@@ -302,7 +302,7 @@ void TKesusTablet::ScheduleQuoterTick() {
         const TInstant time = QuoterTickProcessorQueue.Top().Time;
         if (time < NextQuoterTickTime) {
             const TInstant now = TActivationContext::Now();
-            Schedule(time - now, new TEvents::TEvWakeup(QUOTER_TICK_PROCESSING_WAKEUP_TAG));
+            Schedule(time - now, NActors::NewEvent<TEvents::TEvWakeup>(QUOTER_TICK_PROCESSING_WAKEUP_TAG));
             QuoterTickProcessingIsScheduled = true;
             NextQuoterTickTime = time;
         }

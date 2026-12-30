@@ -63,7 +63,6 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
         }
     }
 
-    size_t plannedCount = 0;
     const ui64 lastPlannedStep = Self->SnapshotOrdering.GetLastPlannedSnapshot().GetPlanStep();
     if (step > lastPlannedStep) {
         ui64 lastTxId = 0;
@@ -89,17 +88,15 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
                         {"tabletId", Self->TabletID()});
                     break;
                 }
-                case TTxController::EPlanResult::Planned: {
-                    ++plannedCount;
+                case TTxController::EPlanResult::Planned:
                     break;
-                }
             }
             lastTxId = txId;
         }
         Self->SnapshotOrdering.SetLastPlannedSnapshot({ step, lastTxId });
         Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedStep, step);
         Schema::SaveSpecialValue(db, Schema::EValueIds::LastPlannedTxId, lastTxId);
-        Self->RescheduleWaitingReads();
+        Self->OnPlanStepAdvanced(ctx);
     } else {
         YDB_LOG_ERROR("Ignore old txIds for step with known last planned step",
             {"step", "plan"},
@@ -114,7 +111,7 @@ bool TTxPlanStep::Execute(TTransactionContext& txc, const TActorContext& ctx) {
 
     Self->Counters.GetTabletCounters()->IncCounter(COUNTER_PLAN_STEP_ACCEPTED);
 
-    if (plannedCount > 0 || Self->ProgressTxController->HaveOutdatedTxs()) {
+    if (Self->ProgressTxController->GetNextTxToExecute() || Self->ProgressTxController->HaveOutdatedTxs()) {
         Self->EnqueueProgressTx(ctx);
     }
     return true;

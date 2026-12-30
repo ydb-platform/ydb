@@ -60,11 +60,12 @@ void TActorYqlLogBackend::WriteData(const TLogRecord& rec) {
     std::visit([&](const auto* actorCtxOrSystem){
         Y_ABORT_UNLESS(actorCtxOrSystem);
         if (TraceId.empty()) {
-            LOG_LOG(*actorCtxOrSystem, GetActorLogPriority(rec.Priority), Component,
-                "SessionId: %s %.*s", SessionId.c_str(), (int)rec.Len, rec.Data);
+            YDB_LOG_CTX_COMP(*actorCtxOrSystem, GetActorLogPriority(rec.Priority), Component, TString(rec.Data, rec.Len),
+                {"sessionId", SessionId});
         } else {
-            LOG_LOG(*actorCtxOrSystem, GetActorLogPriority(rec.Priority), Component,
-                "TraceId: %s, SessionId: %s %.*s", TraceId.c_str(), SessionId.c_str(), (int)rec.Len, rec.Data);
+            YDB_LOG_CTX_COMP(*actorCtxOrSystem, GetActorLogPriority(rec.Priority), Component, TString(rec.Data, rec.Len),
+                {"sessionId", SessionId},
+                {"traceId", TraceId});
         }
     }, ActorCtxOrSystem);
 }

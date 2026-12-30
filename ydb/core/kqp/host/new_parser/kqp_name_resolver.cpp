@@ -1,6 +1,7 @@
 #include "kqp_name_resolver.h"
 #include "kqp_new_parser.h"
 #include "kqp_ast_visit.h"
+#include "kqp_string_literal.h"
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -13,6 +14,7 @@
 #include <util/string/cast.h>
 #include <yql/essentials/public/issue/yql_warning.h>
 
+#include <algorithm>
 #include <type_traits>
 
 namespace NKikimr::NKqp::NNewYql {
@@ -38,7 +40,12 @@ struct TScope {
     THashMap<TString, THashSet<TColumnId>> SameJoinKeys;
 };
 
-using TCtes = THashMap<TString, TVector<TColumnId>>;
+struct TCteBinding {
+    const TQuery* Query;
+    TVector<TColumnId> Columns;
+};
+
+using TCtes = THashMap<TString, TCteBinding>;
 using TWindows = THashMap<TString, const TWindowDefinition*>;
 
 class TResolver {
@@ -256,6 +263,9 @@ private:
     // Decode quoted spelling using the selected dialect without case folding.
     // Identifier case remains significant after escaping has been removed.
     TString Decode(const TString& text, const TSourceRange& range) const {
+        if (auto content = TryDecodeMultilineString(text)) {
+            return std::move(*content);
+        }
         if (text.empty() || (text[0] != '`' && text[0] != '\'' && text[0] != '"')) {
             return text;
         }
@@ -535,6 +545,20 @@ private:
                     // Scalar struct access is validated by shared type annotation.
                 }
             } else if constexpr (std::is_same_v<T, TCall>) {
+                if (IsCall(value, "tablerow")) {
+                    if (value.Over || value.Filter || value.Quantifier != ESetQuantifier::Default
+                        || value.NullTreatment != ENullTreatment::Default) {
+                        Unsupported(expression.Range, "TableRow with aggregate or window modifiers");
+                    }
+                    if (!value.Arguments.empty() || value.StarArgument) {
+                        Error(expression.Range, "TableRow requires exactly 0 arguments");
+                    }
+                    if (scope.Columns.empty()) {
+                        Error(expression.Range, "TableRow requires data source");
+                    }
+                    Result.TableRowColumns[&expression] = ExpandColumns(expression, scope, {});
+                    return;
+                }
                 if (const auto* name = std::get_if<TName>(&value.Callable->Value); name && !name->Module) {
                     static const THashSet<TString> typeConstructors = {"datatype", "optionaltype", "listtype",
                         "dicttype", "tupletype", "structtype", "varianttype", "callabletype", "resourcetype",
@@ -631,6 +655,74 @@ private:
                 }
             }
         }, expression.Value);
+    }
+
+    const TExpression& BoundValue(const TExpression& expression) const {
+        const auto* binding = Result.BindingReferences.FindPtr(&expression);
+        const auto* definition = binding ? Result.Definitions.FindPtr(*binding) : nullptr;
+        // Definitions only capture preceding bindings, so following these
+        // identities cannot introduce a cycle or observe a later reassignment.
+        return definition ? BoundValue(**definition) : expression;
+    }
+
+    bool IsCall(const TCall& call, TStringBuf name) const {
+        const auto* target = std::get_if<TName>(&call.Callable->Value);
+        if (!target || target->Module) { return false; }
+        auto spelling = Name(target->Name);
+        return !NYql::NormalizeName(NYql::TPosition(), spelling) && AsciiEqualsIgnoreCase(spelling, name);
+    }
+
+    TVector<TString> StructFields(const TExpression& expression) const {
+        const auto& value = BoundValue(expression);
+        const auto* call = std::get_if<TCall>(&value.Value);
+        if (!call || !IsCall(*call, "AsStruct")) {
+            Unsupported(value.Range, "AS_TABLE computed struct fields");
+        }
+        TVector<TString> fields;
+        THashSet<TString> seen;
+        for (const auto& member : call->Arguments) {
+            if (!member.Alias) { Error(value.Range, "AsStruct requires all arguments to be named"); }
+            auto name = Name(*member.Alias);
+            if (!seen.insert(name).second) { Error(member.Alias->Range, "Duplicate struct member '" + name + "'"); }
+            fields.push_back(std::move(name));
+        }
+        // AsStruct's annotated type orders its members by name. AS_TABLE
+        // column aliases and star expansion must use that same order.
+        std::sort(fields.begin(), fields.end());
+        return fields;
+    }
+
+    // Discover names only when constructors determine the complete row shape.
+    // The ordinary scalar annotator still validates the list, mapper and field
+    // types, including an empty mapped list. Never guess a schema from a value
+    // or from the columns referenced by the surrounding SELECT.
+    TVector<TString> ListFields(const TExpression& expression) const {
+        const auto& value = BoundValue(expression);
+        const auto* call = std::get_if<TCall>(&value.Value);
+        if (call && IsCall(*call, "ListMap") && call->Arguments.size() == 2) {
+            const auto& mapper = BoundValue(*call->Arguments[1].Expression);
+            if (const auto* lambda = std::get_if<TLambda>(&mapper.Value)) {
+                return StructFields(*lambda->Body);
+            }
+        }
+        TVector<TString> fields;
+        bool first = true;
+        const auto addRow = [&](const TExpression& row) {
+            auto names = StructFields(row);
+            if (first) {
+                fields = std::move(names);
+                first = false;
+            } else if (names != fields) {
+                Unsupported(value.Range, "AS_TABLE lists with different struct fields");
+            }
+        };
+        if (const auto* list = std::get_if<TList>(&value.Value)) {
+            for (const auto& row : list->Elements) { addRow(*row); }
+        } else if (call && (IsCall(*call, "AsList") || IsCall(*call, "AsListStrict"))) {
+            for (const auto& row : call->Arguments) { addRow(*row.Expression); }
+        }
+        if (first) { Unsupported(value.Range, "AS_TABLE schema inference without DECLARE"); }
+        return fields;
     }
 
     // Resolve both inputs before ON so the condition can reference either side.
@@ -737,7 +829,8 @@ private:
                 inputs = Result.QueryOutputs.at(*query);
                 qualifier = key.substr(1);
             } else if (!table->Cluster && cte != ctes.end()) {
-                inputs = cte->second;
+                Result.CteSources[&source] = cte->second.Query;
+                inputs = cte->second.Columns;
             } else {
                 const auto [cluster, path] = TablePath(*table);
                 // Path aliases and normalization must be resolved by the catalog.
@@ -759,11 +852,13 @@ private:
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             Expression(*expression->Expression, {}, ctes, {});
             const auto* parameter = std::get_if<TParameter>(&expression->Expression->Value);
-            if (!parameter || Result.BindingReferences.contains(expression->Expression.get())) {
-                Unsupported(source.Range, "AS_TABLE schema inference without DECLARE");
-            }
-            const auto parameterName = ParameterName(*parameter, expression->Expression->Range);
-            if (const auto* declared = DeclaredTypes.FindPtr(parameterName)) {
+            const bool computed = !parameter || Result.BindingReferences.contains(expression->Expression.get());
+            const auto parameterName = computed ? TString() : ParameterName(*parameter, expression->Expression->Range);
+            if (computed) {
+                for (const auto& name : ListFields(*expression->Expression)) {
+                    inputs.push_back(AddColumn({name, &source, {}, {}, nullptr, {}}));
+                }
+            } else if (const auto* declared = DeclaredTypes.FindPtr(parameterName)) {
                 if (!AsciiEqualsIgnoreCase((*declared)->Name.Spelling, "List")
                     || (*declared)->OptionalDepth || (*declared)->Arguments.size() != 1) {
                     Unsupported(source.Range, "AS_TABLE without a declared list type");
@@ -811,15 +906,26 @@ private:
         if (!qualifier.empty()) {
             scope.Relations.insert(qualifier);
         }
-        const size_t visibleColumns = std::count_if(inputs.begin(), inputs.end(), [&](auto id) { return !Result.Columns[id].System; });
-        if (!source.ColumnAliases.empty() && source.ColumnAliases.size() != visibleColumns) {
-            Error(source.Range, "Column alias count does not match source column count");
+        // A full list can rename stored columns, including an explicit row ID.
+        // For base tables also accept a list covering just the visible columns.
+        const size_t storedColumns = std::count_if(inputs.begin(), inputs.end(),
+            [&](auto id) { return !Result.Columns[id].System; });
+        const bool aliasAll = source.ColumnAliases.size() == storedColumns;
+        const auto takesAlias = [&](const TResolvedColumn& column) {
+            return (aliasAll || !column.Table) ? !column.System : !IsHiddenFromStar(column);
+        };
+        if (!source.ColumnAliases.empty() && !aliasAll) {
+            const size_t visibleColumns = std::count_if(inputs.begin(), inputs.end(),
+                [&](auto id) { return takesAlias(Result.Columns[id]); });
+            if (source.ColumnAliases.size() != visibleColumns) {
+                Error(source.Range, "Column alias count does not match source column count");
+            }
         }
         size_t aliasIndex = 0;
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto id = inputs[i];
             const auto& input = Result.Columns[id];
-            const TString name = source.ColumnAliases.empty() || input.System ? input.Name : Name(source.ColumnAliases[aliasIndex++]);
+            const TString name = source.ColumnAliases.empty() || !takesAlias(input) ? input.Name : Name(source.ColumnAliases[aliasIndex++]);
             // Each derived/CTE use gets fresh visible IDs. Keep Input provenance so
             // types and later RBO bindings can follow the rename without conflating
             // independent references to the same producer.
@@ -836,6 +942,42 @@ private:
             }
         }
         return scope;
+    }
+
+    // Stored columns such as __ydb_row_id keep their ordinary write and default
+    // semantics. The extra prefixes only affect implicit projection.
+    bool IsHiddenFromStar(const TResolvedColumn& column) const {
+        const auto& prefixes = Settings.ExtraSystemColumnPrefixes;
+        return column.System || std::any_of(prefixes.begin(), prefixes.end(),
+            [&](const TString& prefix) { return column.Name.StartsWith(prefix); });
+    }
+
+    TVector<TColumnId> ExpandColumns(const TExpression& expression, const TScope& scope, const TString& qualifier) {
+        TVector<TColumnId> expansion;
+        THashMap<TString, TVector<TColumnId>> byName;
+        for (const auto& column : scope.Columns) {
+            if (IsHiddenFromStar(Result.Columns[column.Id])) { continue; }
+            if ((qualifier.empty() && column.Unqualified) || (!qualifier.empty() && qualifier == column.Qualifier)) {
+                byName[Result.Columns[column.Id].Name].push_back(column.Id);
+            }
+        }
+        THashSet<TString> emitted;
+        for (const auto& column : scope.Columns) {
+            if (IsHiddenFromStar(Result.Columns[column.Id])) { continue; }
+            if (qualifier.empty() ? !column.Unqualified : qualifier != column.Qualifier) { continue; }
+            const auto& name = Result.Columns[column.Id].Name;
+            if (!emitted.insert(name).second) { continue; }
+            const auto& alternatives = byName.at(name);
+            if (alternatives.size() > 1 && qualifier.empty() && scope.Relations.size() > 1) {
+                const auto* same = scope.SameJoinKeys.FindPtr(name);
+                if (!same || !std::all_of(alternatives.begin(), alternatives.end(), [&](auto id) { return same->contains(id); })) {
+                    Error(expression.Range, TStringBuilder() << "Duplicate star column '" << name << "'");
+                }
+                Result.StarCoalesces[&expression][column.Id] = alternatives;
+            }
+            expansion.push_back(column.Id);
+        }
+        return expansion;
     }
 
     void Group(const TGroupingElement& group, TScope& scope, const TCtes& ctes) {
@@ -874,7 +1016,7 @@ private:
                     columns[i] = AddColumn({Name(cte.Columns[i]), nullptr, {}, {}, nullptr, columns[i]});
                 }
             }
-            ctes[name] = std::move(columns);
+            ctes[name] = {cte.Query.get(), std::move(columns)};
         }
         const auto* select = std::get_if<TSelect>(&query.Body);
         if (!select) {
@@ -941,32 +1083,12 @@ private:
                     Error(expression.Range, "SELECT * requires a source");
                 }
                 auto& expansion = Result.Stars[&expression];
-                THashMap<TString, TVector<TColumnId>> byName;
-                for (const auto& column : scope.Columns) {
-                    if (Result.Columns[column.Id].System) { continue; }
-                    if ((qualifier.empty() && column.Unqualified) || (!qualifier.empty() && qualifier == column.Qualifier)) {
-                        byName[Result.Columns[column.Id].Name].push_back(column.Id);
-                    }
-                }
-                THashSet<TString> emitted;
-                for (const auto& column : scope.Columns) {
-                    if (Result.Columns[column.Id].System) { continue; }
-                    if (qualifier.empty() ? !column.Unqualified : qualifier != column.Qualifier) { continue; }
-                    const auto& name = Result.Columns[column.Id].Name;
-                    if (!emitted.insert(name).second) { continue; }
-                    const auto& alternatives = byName.at(name);
-                    bool coalesced = false;
-                    if (alternatives.size() > 1 && !star->Qualifier && scope.Relations.size() > 1) {
-                        const auto* same = scope.SameJoinKeys.FindPtr(name);
-                        if (!same || !std::all_of(alternatives.begin(), alternatives.end(), [&](auto id) { return same->contains(id); })) {
-                            Error(expression.Range, TStringBuilder() << "Duplicate star column '" << name << "'");
-                        }
-                        Result.StarCoalesces[&expression][column.Id] = alternatives;
-                        coalesced = true;
-                    }
-                    expansion.push_back(column.Id);
-                    outputs.push_back(AddColumn({name, nullptr, {}, {}, &expression,
-                        coalesced ? std::nullopt : std::optional(column.Id)}));
+                expansion = ExpandColumns(expression, scope, qualifier);
+                const auto* coalesces = Result.StarCoalesces.FindPtr(&expression);
+                for (const auto id : expansion) {
+                    const bool coalesced = coalesces && coalesces->contains(id);
+                    outputs.push_back(AddColumn({Result.Columns[id].Name, nullptr, {}, {}, &expression,
+                        coalesced ? std::nullopt : std::optional(id)}));
                 }
             } else {
                 Expression(expression, scope, ctes, windows);

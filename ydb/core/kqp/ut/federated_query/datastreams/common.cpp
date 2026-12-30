@@ -380,7 +380,7 @@ std::shared_ptr<NYdb::NTopic::TDeferredPublishClient> TStreamingTestFixture::Get
         LocalDeferredPublishClient = std::make_shared<NYdb::NTopic::TDeferredPublishClient>(*GetInternalDriver(), settings);
     }
 
-    if (!DeferredPublishClient) {
+    if (!local && !DeferredPublishClient) {
         DeferredPublishClient = std::make_shared<NYdb::NTopic::TDeferredPublishClient>(
             *GetExternalDriver(), settings.DiscoveryEndpoint(YDB_ENDPOINT).Database(YDB_DATABASE));
     }
@@ -820,7 +820,7 @@ std::pair<std::string, TOperation::TOperationId> TStreamingTestFixture::ExecScri
     req.SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT);
     req.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE);
 
-    auto ev = std::make_unique<TEvKqp::TEvScriptRequest>();
+    auto ev = NActors::MakeEventUnique<TEvKqp::TEvScriptRequest>();
     ev->Record = queryProto;
     ev->ForgetAfter = settings.Timeout;
     ev->ResultsTtl = settings.Timeout;
@@ -912,7 +912,8 @@ std::function<void()> TStreamingTestFixture::BlockCheckpointCreation(std::option
 
     return [&runtime, blockers = std::move(blockers)] {
         for (const auto& blocker : blockers) {
-            runtime.Send(new IEventHandle(blocker, TActorId(), new TEvents::TEvWakeup()), blocker.NodeId() - runtime.GetFirstNodeId());
+            runtime.Send(
+                IEventHandle::Create(blocker, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()), blocker.NodeId() - runtime.GetFirstNodeId());
         }
     };
 }
@@ -1341,7 +1342,7 @@ TTestTopicLoader::TTestTopicLoader(
 
 void TTestTopicLoader::Bootstrap() {
     Become(&TTestTopicLoader::StateFunc);
-    Schedule(Timeout, new TEvents::TEvWakeup());
+    Schedule(Timeout, NActors::NewEvent<TEvents::TEvWakeup>());
     WriteMessages();
 }
 
@@ -1355,7 +1356,7 @@ void TTestTopicLoader::WriteMessages() {
     const auto event = WriteSession->GetEvent();
     if (!event) {
         WriteSession->WaitEvent().Subscribe([actorSystem = ActorContext().ActorSystem(), selfId = SelfId()](const auto&) {
-            actorSystem->Send(selfId, new TEvents::TEvWakeup());
+            actorSystem->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>());
         });
         return;
     }
@@ -1369,7 +1370,7 @@ void TTestTopicLoader::WriteMessages() {
         WriteSession->Write(std::move(std::get<NYdb::NTopic::TWriteSessionEvent::TReadyToAcceptEvent>(*event).ContinuationToken), Message);
     }
 
-    Schedule(TDuration::Zero(), new TEvents::TEvWakeup());
+    Schedule(TDuration::Zero(), NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 restartCount)
@@ -1382,13 +1383,13 @@ TTabletKiller::TTabletKiller(ui64 tabletId, TDuration killerInterval, ui32 resta
 
 void TTabletKiller::Bootstrap() {
     Become(&TThis::StateFunc);
-    Schedule(KillerInterval, new TEvents::TEvWakeup());
+    Schedule(KillerInterval, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 void TTabletKiller::KillTablet() {
     RestartTablet(*ActorContext().ActorSystem(), TabletId);
     if (--RemainingRestarts) {
-        Schedule(KillerInterval, new TEvents::TEvWakeup());
+        Schedule(KillerInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     } else {
         PassAway();
     }

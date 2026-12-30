@@ -960,10 +960,14 @@ class TableClientSettings(object):
 
 
 class ScanQueryResult(object):
-    def __init__(self, result, table_client_settings):
+    def __init__(self, result, table_client_settings, type_mapping=None):
         self._result = result
         self.query_stats = result.query_stats
-        self.result_set = convert.ResultSet.from_message(self._result.result_set, table_client_settings)
+        self.result_set = convert.ResultSet.from_message(
+            self._result.result_set,
+            table_client_settings,
+            type_mapping=type_mapping,
+        )
 
 
 @enum.unique
@@ -994,9 +998,9 @@ _SCAN_QUERY_DEPRECATION_MESSAGE = (
 )
 
 
-def _wrap_scan_query_response(response, table_client_settings):
+def _wrap_scan_query_response(response, table_client_settings, type_mapping=None):
     issues._process_response(response)
-    return ScanQueryResult(response.result, table_client_settings)
+    return ScanQueryResult(response.result, table_client_settings, type_mapping)
 
 
 def _scan_query_request_factory(query, parameters=None, settings=None):
@@ -1196,13 +1200,14 @@ class ITableClient(abc.ABC):
         pass
 
     @abstractmethod
-    def bulk_upsert(self, table_path, rows, column_types, settings=None):
+    def bulk_upsert(self, table_path, rows, column_types=None, settings=None, *, model=None):
         """
         Bulk upsert data
 
         :param table_path: A table path.
         :param rows: A list of structures.
         :param column_types: Bulk upsert column types.
+        :param model: Dataclass or Pydantic model used to infer column types, including for an empty rows list.
 
         """
         pass
@@ -1228,6 +1233,7 @@ class BaseTableClient(ITableClient, Generic[DriverT]):
     def __init__(self, driver: DriverT, table_client_settings: Optional[TableClientSettings] = None) -> None:
         self._driver = driver
         self._table_client_settings = TableClientSettings() if table_client_settings is None else table_client_settings
+        self._type_mapping = getattr(getattr(driver, "_driver_config", None), "type_mapping", None)
 
     def session(self):
         # type: () -> ydb.Session
@@ -1252,21 +1258,37 @@ class BaseTableClient(ITableClient, Generic[DriverT]):
         )
         return _utilities.SyncResponseIterator(
             stream_it,
-            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings),
+            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings, self._type_mapping),
         )
 
-    def bulk_upsert(self, table_path, rows, column_types, settings=None):
-        # type: (str, list, typing.Union[ydb.AbstractTypeBuilder, ydb.PrimitiveType], Optional[ydb.BaseRequestSettings]) -> Any
+    def _bulk_upsert_request(self, table_path, rows, column_types, model):
+        context = None
+        if column_types is not None:
+            if model is not None:
+                raise ValueError("model cannot be used together with explicit YDB types")
+        else:
+            if model is None:
+                if not rows:
+                    raise ValueError("Cannot infer model from an empty sequence; pass model=YourModel")
+                model = type(rows[0])
+                context = ydb.models.InferredModelSchema(self._type_mapping)
+            else:
+                context = convert._EXPLICIT_MODEL
+            column_types = ydb.models.get_model_adapter(model, self._type_mapping).struct_type
+        return _session_impl.bulk_upsert_request_factory(table_path, rows, column_types, model_context=context)
+
+    def bulk_upsert(self, table_path, rows, column_types=None, settings=None, *, model=None):
         """
         Bulk upsert data
 
         :param table_path: A table path.
         :param rows: A list of structures.
         :param column_types: Bulk upsert column types.
+        :param model: Dataclass or Pydantic model used to infer column types, including for an empty rows list.
 
         """
         return self._driver(
-            _session_impl.bulk_upsert_request_factory(table_path, rows, column_types),
+            self._bulk_upsert_request(table_path, rows, column_types, model),
             _apis.TableService.Stub,
             _apis.TableService.BulkUpsert,
             _session_impl.wrap_operation_bulk_upsert,
@@ -1293,7 +1315,7 @@ class BaseTableClient(ITableClient, Generic[DriverT]):
             _apis.TableService.ReadRows,
             _session_impl.wrap_read_rows_response,
             settings,
-            (self._table_client_settings,),
+            (self._table_client_settings, self._type_mapping),
         )
 
     def describe_system_view(self, path, settings=None):
@@ -1343,14 +1365,13 @@ class TableClient(BaseTableClient["SyncDriver"]):
         )
         return _utilities.AsyncResponseIterator(
             stream_it,
-            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings),
+            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings, self._type_mapping),
         )
 
     @_utilities.wrap_async_call_exceptions
-    def async_bulk_upsert(self, table_path, rows, column_types, settings=None):
-        # type: (str, list, typing.Union[ydb.AbstractTypeBuilder, ydb.PrimitiveType], Optional[ydb.BaseRequestSettings]) -> futures.Future[ydb.Operation]
+    def async_bulk_upsert(self, table_path, rows, column_types=None, settings=None, *, model=None):
         return self._driver.future(
-            _session_impl.bulk_upsert_request_factory(table_path, rows, column_types),
+            self._bulk_upsert_request(table_path, rows, column_types, model),
             _apis.TableService.Stub,
             _apis.TableService.BulkUpsert,
             _session_impl.wrap_operation_bulk_upsert,
@@ -1367,7 +1388,7 @@ class TableClient(BaseTableClient["SyncDriver"]):
             _apis.TableService.ReadRows,
             _session_impl.wrap_read_rows_response,
             settings,
-            (self._table_client_settings,),
+            (self._table_client_settings, self._type_mapping),
         )
 
     @_utilities.wrap_async_call_exceptions
@@ -1627,12 +1648,14 @@ class TableSchemeEntry(scheme.SchemeEntry):
         read_replicas_settings,
         storage_settings,
         *args,
-        **kwargs
+        store_type=_apis.ydb_table.STORE_TYPE_UNSPECIFIED,
+        **kwargs,
     ):
 
         super(TableSchemeEntry, self).__init__(
             name, owner, type, effective_permissions, permissions, size_bytes, *args, **kwargs
         )
+        self.store_type = store_type
         self.primary_key = [pk for pk in primary_key]
         self.columns = [Column(column.name, convert.type_to_native(column.type), column.family) for column in columns]
         self.indexes = [_make_index_description(index) for index in indexes]
@@ -1772,7 +1795,7 @@ class SystemViewSchemeEntry(scheme.SchemeEntry):
         primary_key,
         attributes,
         *args,
-        **kwargs
+        **kwargs,
     ):
         super(SystemViewSchemeEntry, self).__init__(
             name, owner, type, effective_permissions, permissions, size_bytes, *args, **kwargs
@@ -1806,7 +1829,8 @@ class RenameItem:
 class BaseSession(ISession):
     def __init__(self, driver, table_client_settings):
         self._driver = driver
-        self._state = _session_impl.SessionState(table_client_settings)
+        type_mapping = getattr(getattr(driver, "_driver_config", None), "type_mapping", None)
+        self._state = _session_impl.SessionState(table_client_settings, type_mapping)
 
     def __lt__(self, other):
         return self.session_id < other.session_id
@@ -1880,7 +1904,13 @@ class BaseSession(ISession):
             _apis.TableService.StreamReadTable,
             settings=settings,
         )
-        return _utilities.SyncResponseIterator(stream_it, _session_impl.wrap_read_table_response)
+        return _utilities.SyncResponseIterator(
+            stream_it,
+            lambda response: _session_impl.wrap_read_table_response(
+                response,
+                self._state.type_mapping,
+            ),
+        )
 
     def keep_alive(self, settings=None):
         return self._driver(
@@ -2144,7 +2174,13 @@ class Session(BaseSession):
             _apis.TableService.StreamReadTable,
             settings=settings,
         )
-        return _utilities.AsyncResponseIterator(stream_it, _session_impl.wrap_read_table_response)
+        return _utilities.AsyncResponseIterator(
+            stream_it,
+            lambda response: _session_impl.wrap_read_table_response(
+                response,
+                self._state.type_mapping,
+            ),
+        )
 
     @_utilities.wrap_async_call_exceptions
     def async_keep_alive(self, settings=None):

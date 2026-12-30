@@ -21,8 +21,9 @@ public:
     TStatsCollectingActor(
         ui32 intervalSec,
         const TActorSystemSetup& setup,
-        ::NMonitoring::TDynamicCounterPtr counters)
-        : NActors::TStatsCollectingActor(intervalSec, setup, GetServiceCounters(counters, "utils"))
+        ::NMonitoring::TDynamicCounterPtr counters,
+        bool excludeSpinFromUsage)
+        : NActors::TStatsCollectingActor(intervalSec, setup, GetServiceCounters(counters, "utils"), excludeSpinFromUsage)
     {
         MiniKQLPoolStats.Init(GetActorSystemCounters().Group.Get());
     }
@@ -82,9 +83,10 @@ private:
 
 IActor *CreateStatsCollector(ui32 intervalSec,
                              const TActorSystemSetup& setup,
-                             ::NMonitoring::TDynamicCounterPtr counters)
+                             ::NMonitoring::TDynamicCounterPtr counters,
+                             bool excludeSpinFromUsage)
 {
-    return new TStatsCollectingActor(intervalSec, setup, counters);
+    return new TStatsCollectingActor(intervalSec, setup, counters, excludeSpinFromUsage);
 }
 
 } // namespace NKikimr

@@ -6,3 +6,4 @@ TakeWrapper
 WatermarkGeneratorWrapper
 HybridRankBuiltinWrapper
 SqlRegexStarWrapper
+YqlColumnMapWrapper

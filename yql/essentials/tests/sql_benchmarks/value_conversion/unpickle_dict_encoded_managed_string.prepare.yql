@@ -1,0 +1,7 @@
+$payload = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    Pickle(ToDict(AsList(AsTuple(AsList(-1L, 0L), $payload), AsTuple(AsList(0L, 0L), $payload), AsTuple(AsList(1L, 0L), $payload)))) AS operand
+FROM
+    Input
+;

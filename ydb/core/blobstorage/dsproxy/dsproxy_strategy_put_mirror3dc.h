@@ -14,7 +14,7 @@ class TMirror3dcPutStrategy : public TStrategyBase {
     using TCounts = std::array<ui32, 3>;
 
     const TEvBlobStorage::TEvPut::ETactic Tactic;
-    const bool EnableRequestMod3x3ForMinLatency;
+    const TMirror3dcPutOptions Options;
     const bool Accelerate;
 
     struct TPlan {
@@ -101,13 +101,17 @@ class TMirror3dcPutStrategy : public TStrategyBase {
         return best;
     }
 
-    static TPlan SelectLatencyPlan(const TStackVec<TCounts, 7>& layouts, const TRealmPlans& realmPlans,
-            const TCounts& capacity) {
+    TPlan SelectLatencyPlan(const TStackVec<TCounts, 7>& layouts, const TRealmPlans& realmPlans,
+            const TCounts& capacity, const TBlobStorageGroupInfo& info) const {
         TCounts target{};
         for (const auto& layout : layouts) {
             for (ui32 realm = 0; realm < 3; ++realm) {
                 target[realm] = std::max(target[realm], layout[realm]);
             }
+        }
+        if (info.IsInNormalState() && CountRealms(target) == 2) {
+            // Only 2+2 remains. Optionally use the third disk in each surviving realm.
+            return MakePlan(Options.Enable3Plus3ForMinLatency ? capacity : target, realmPlans);
         }
         // If the union is itself a minimal quorum, add one available copy per participating realm.
         if (std::find(layouts.begin(), layouts.end(), target) != layouts.end()) {
@@ -121,10 +125,10 @@ class TMirror3dcPutStrategy : public TStrategyBase {
     }
 
 public:
-    TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::ETactic tactic, bool enableRequestMod3x3ForMinLatency,
+    TMirror3dcPutStrategy(TEvBlobStorage::TEvPut::ETactic tactic, TMirror3dcPutOptions options,
             bool accelerate = false)
         : Tactic(tactic)
-        , EnableRequestMod3x3ForMinLatency(enableRequestMod3x3ForMinLatency)
+        , Options(options)
         , Accelerate(accelerate)
     {}
 
@@ -164,19 +168,20 @@ public:
             return EStrategyOutcome::Error("Mirror-3-dc write quorum is no longer attainable");
         }
 
-        const ui32 slow = MakeSlowSubgroupDiskMask(state, blackboard, true, accelerationParams);
-        const ui32 fast = available & (~slow | present);
-        if (check(fast)) {
-            available = fast;
-        }
+        // Explicit 3x3 targets every writable disk, including slow ones.
         ui32 selectedDisks = available;
-        if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !EnableRequestMod3x3ForMinLatency) {
+        if (Tactic != TEvBlobStorage::TEvPut::TacticMinLatency || !Options.EnableRequestMod3x3ForMinLatency) {
+            const ui32 slow = MakeSlowSubgroupDiskMask(state, blackboard, true, accelerationParams);
+            const ui32 fast = available & (~slow | present);
+            if (check(fast)) {
+                available = fast;
+            }
             const auto capacity = CountRealmsDisks(available);
             const auto layouts = quorum->GetWriteQuorums(capacity);
             Y_ABORT_UNLESS(!layouts.empty()); // An attainable W has a minimal placement above.
             const auto realmPlans = PrepareRealmPlans(available, present, sent);
             const auto plan = Tactic == TEvBlobStorage::TEvPut::TacticMinLatency
-                ? SelectLatencyPlan(layouts, realmPlans, capacity)
+                ? SelectLatencyPlan(layouts, realmPlans, capacity, info)
                 : SelectThroughputPlan(layouts, realmPlans);
             selectedDisks = plan.Disks;
         }

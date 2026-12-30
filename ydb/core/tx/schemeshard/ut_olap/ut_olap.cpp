@@ -375,6 +375,9 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
     // small steps - instead of merging everything in a single task. That gradual descent, combined with the
     // wide soft..hard band, is what lets usage be observed inside the band on the way down (transition 3).
     appData.ColumnShardConfig.SetCompactionMemoryLimit(1);
+    // The test is built on that planner: the default one, tiling-s, counts this many overlapping portions with compaction
+    // off as an overload and holds the writes.
+    appData.ColumnShardConfig.SetDefaultCompactionPreset("tiling++");
 
     // Use the local scan-snapshot guard (not the registry one) so the cleanup floor is simply
     // GetOutdatedStep() - MaxReadStaleness, i.e. it tracks the plan step directly. The registry guard's
@@ -2480,7 +2483,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
             TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
                 Name: "ColumnTable"
                 AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" )" << options << R"( } }
-            )", {{NKikimrScheme::StatusSchemeError, reason}});
+            )", {{NKikimrScheme::StatusInvalidParameter, reason}});
             UNIT_ASSERT_VALUES_EQUAL(describeOptions().SerializeAsString(), optionsBeforeRejected);
         }
 
@@ -4425,6 +4428,116 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             UNIT_ASSERT_VALUES_EQUAL(schema.IndexesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetName(), "idx_c_int64_minmax");
         }
+    }
+
+    Y_UNIT_TEST(AlterColumnTableErrorStatus) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString invalidSubColumnIndex = R"(
+            Name: "Table"
+            AlterSchema {
+                UpsertIndexes {
+                    Name: "bloom_data"
+                    ClassName: "BLOOM_FILTER"
+                    BloomFilter {
+                        ColumnNames: ["data"]
+                        FalsePositiveProbability: 0.1
+                        DataExtractor {
+                            ClassName: "SUB_COLUMN"
+                            SubColumn { SubColumnName: "field" }
+                        }
+                    }
+                }
+            }
+        )";
+
+        for (const bool existingIndex : {false, true}) {
+            if (existingIndex) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                    AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.1));
+                env.TestWaitNotification(runtime, txId);
+            }
+
+            // Parsing and schema validation must both preserve StatusInvalidParameter.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.0),
+                {{NKikimrScheme::StatusInvalidParameter, "update parse error: Invalid index 'bloom_data': false_positive_probability"}});
+            env.TestWaitNotification(runtime, txId);
+
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", invalidSubColumnIndex,
+                {{NKikimrScheme::StatusInvalidParameter,
+                    "schema update error: Invalid index 'bloom_data': Sub-column indexes require a JsonDocument column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            // Errors without an explicit status must still be reported as scheme errors.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "missing_column", 0.1),
+                {{NKikimrScheme::StatusSchemeError, "no column with name missing_column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            // Explicit invalid parameters from columns and options propagate in mixed ALTER requests too.
+            const TVector<std::pair<TString, TString>> invalidSchemaChanges = {
+                {R"(DropColumns { Name: "data" } DropColumns { Name: "data" })", "Duplicated column for drop"},
+                {R"(Options { ResetOptions: "UNKNOWN" })", "unknown option 'UNKNOWN'"},
+            };
+            for (const auto& [change, reason] : invalidSchemaChanges) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                    Name: "Table"
+                    AlterSchema {
+                        UpsertIndexes {
+                            Name: "bloom_data"
+                            ClassName: "BLOOM_FILTER"
+                            BloomFilter {
+                                ColumnNames: ["data"]
+                                FalsePositiveProbability: 0.1
+                            }
+                        }
+                )" << change << "}", {{NKikimrScheme::StatusInvalidParameter, reason}});
+                env.TestWaitNotification(runtime, txId);
+            }
+
+            auto descr = DescribePath(runtime, "/MyRoot/Table");
+            const auto& schema = descr.GetPathDescription().GetColumnTableDescription().GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(schema.IndexesSize(), existingIndex ? 1 : 0);
+            if (existingIndex) {
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetName(), "bloom_data");
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetBloomFilter().GetFalsePositiveProbability(), 0.1);
+            }
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table")",
+            {{NKikimrScheme::StatusSchemeError, "no data for update"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // StatusAlreadyExists from parsing or applying an update must not turn a rejected ALTER into success.
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                AddColumns { Name: "extra" Type: "Utf8" }
+                AddColumns { Name: "extra" Type: "Utf8" }
+            }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'extra' duplication for add"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { AddColumns { Name: "data" Type: "Utf8" } }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'data' already exists"}});
+        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST(LocalIndexesWithoutSchemeObjects) {

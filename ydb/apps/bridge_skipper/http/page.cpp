@@ -188,7 +188,7 @@ constexpr TStringBuf Javascript = R"js(
 'use strict';
 (()=>{
     const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
-    let state=JSON.parse($('#initial-state').textContent), received=performance.now(), readBusy=false, readAgain=false, postBusy=0, readSequence=0, acceptedSequence=0;
+    let state=JSON.parse($('#initial-state').textContent), snapshotRequestStarted=performance.now(), readBusy=false, readAgain=false, postBusy=0, readSequence=0, acceptedSequence=0;
     // A cancelled preview may still receive a reply; only its own dialog generation can consume it.
     let review=null, reviewFocus=null, reviewPosting=false, reviewGeneration=0, zone='UTC', logCursor='', historyExpanded=false, logNew=0, logsBusy=false;
     const cards=new Map(), logs=new Map(), timeFormats=new Map();
@@ -206,7 +206,7 @@ constexpr TStringBuf Javascript = R"js(
         return n<60?n+' s ago':n<3600?Math.floor(n/60)+' min ago':Math.floor(n/3600)+' h ago'
     };
     let databaseExpiresAt=Infinity;
-    const elapsed=()=>Math.max(0,performance.now()-received);
+    const elapsed=()=>Math.max(0,performance.now()-snapshotRequestStarted);
     const jsonText=x=>JSON.stringify(x,null,2);
     const text=(el,value)=>{
         const v=value==null?'':String(value);
@@ -275,10 +275,12 @@ constexpr TStringBuf Javascript = R"js(
     function cardIncident(card){
         return !!card.incident||exclusionExpired(card)&&['FAILED','LOST'].includes(card.last_known_verdict);
     }
+    let displayedIncidentPiles=[];
     function refreshIncident(){
         const restored=(state.cards||[]).filter(card=>exclusionExpired(card)&&cardIncident(card));
         const active=!!state.incident?.active||restored.length>0;
         const piles=[...new Set([...(state.incident?.piles||[]),...restored.map(card=>card.name)])];
+        displayedIncidentPiles=active?piles:[];
         $('#incident-strip').classList.toggle('incident',active);
         text($('#incident-piles'),active?'Affected piles: '+piles.map(titleName).join(', '):'');
     }
@@ -364,12 +366,14 @@ constexpr TStringBuf Javascript = R"js(
                 available:false,reason:'Assessment unavailable'
             };
             // Rejoin uses current participant evidence, not the disconnected target's retained health.
-            const expired=a.available&&(evidenceExpired(card.state_evidence)
-                ||b.dataset.action!=='rejoin'&&evidenceExpired(e));
-            b.disabled=!a.available||expired;
+            const stateExpired=evidenceExpired(card.state_evidence);
+            const targetExpired=b.dataset.action!=='rejoin'&&evidenceExpired(e);
+            b.disabled=!a.available||stateExpired||targetExpired;
             text(b,a.label||'');
             const reason=b.parentNode.querySelector('.action-reason');
-            text(reason,b.disabled?(expired?'Fresh coherent observations required':a.reason):'');
+            const expiredReason=!stateExpired&&b.dataset.action==='switchover'
+                ?'Fresh target assessment required':'Fresh coherent observations required';
+            text(reason,b.disabled?(a.available?expiredReason:a.reason):'');
             b.parentNode.title=b.disabled?reason.textContent:'';
             if(b.disabled)b.parentNode.tabIndex=0;
             else b.parentNode.removeAttribute('tabindex')
@@ -423,7 +427,7 @@ constexpr TStringBuf Javascript = R"js(
         refreshFailoverAction();
         if(review?.plan&&review.expiresMs!=null&&performance.now()>=review.expiresMs){
             $('#review-execute').disabled=true;
-            text($('#review-status'),'This review expired. Refresh the plan before executing.')
+            text($('#review-status'),review.failure||'This review expired. Refresh the plan before executing.')
         }
     }
     function renderHistory(data){
@@ -692,7 +696,8 @@ constexpr TStringBuf Javascript = R"js(
             renderDatabases(next.database_status);
         }
         state=next;
-        // A slow response consumes part of the server's remaining evidence lifetime.
+        // Use the request start as a conservative bound on when the ages were sampled.
+        snapshotRequestStarted=requestStarted;
         databaseExpiresAt=next.database_expires_in_ms==null?Infinity:requestStarted+next.database_expires_in_ms;
         if(bootChanged){
             logWindow=null;
@@ -701,7 +706,6 @@ constexpr TStringBuf Javascript = R"js(
             ++historyGeneration;
             historyReadPending=historyExpanded;
         }
-        received=performance.now();
         $('#manual-mode').checked=state.mode==='manual';
         $('#auto-mode').checked=state.mode==='auto';
         text($('#effective-mode'),state.mode_text);
@@ -732,18 +736,39 @@ constexpr TStringBuf Javascript = R"js(
             text($('#review-status'),review.failure||'Relevant state changed. Refresh the plan before executing.')
         }
     }
+    const stateUrl=new URL('/api/state',location.href).href;
+    let stateTiming;
+    function recordStateTiming(entries){
+        for(const entry of entries){
+            if(entry.name===stateUrl&&entry.initiatorType==='fetch')stateTiming=entry;
+        }
+    }
+    // Observe new entries even after the resource timing buffer fills.
+    const stateTimingObserver=globalThis.PerformanceObserver?.supportedEntryTypes?.includes('resource')
+        ? new PerformanceObserver(list=>recordStateTiming(list.getEntries()))
+        : null;
+    stateTimingObserver?.observe({type:'resource'});
+
     async function readState(){
         if(readBusy){
             readAgain=true;
             return
         }readBusy=true;
+        stateTimingObserver?.takeRecords();
+        stateTiming=undefined;
         const seq=++readSequence, requestStarted=performance.now();
         try{
-            const r=await fetch('/api/state',{
+            const r=await fetch(stateUrl,{
                 cache:'no-store',headers:{'X-Skipper-Database-Revision':state.database_revision}
             });
             if(!r.ok)throw Error('State request failed ('+r.status+')');
-            apply(await r.json(),seq,requestStarted)
+            const next=await r.json();
+            if(stateTimingObserver)recordStateTiming(stateTimingObserver.takeRecords());
+            const sent=stateTiming?.requestStart;
+            const requestSent=!r.redirected&&r.url===stateUrl&&stateTiming?.startTime>=requestStarted
+                &&sent>0&&sent>=stateTiming.startTime&&sent<=stateTiming.responseEnd&&stateTiming.responseEnd>requestStarted
+                ? sent : requestStarted;
+            apply(next,seq,requestSent)
         }catch(e){
             text($('#controller-status'),'Connection unavailable: '+e.message)
         }finally{
@@ -982,9 +1007,13 @@ constexpr TStringBuf Javascript = R"js(
                     plan_id:executing.plan.plan_id,request_id:requestId(),
                     acknowledge_database_risk:!!$('#acknowledge-database-risk')?.checked
                 });
-                status('Submitted request '+data.operation_id+'.');
+                const operationId=data?.operation_id;
+                if(typeof operationId!=='string'||!operationId.trim()){
+                    throw Error('Command outcome is unknown. Check the current operation state before trying again.');
+                }
+                status('Submitted request '+operationId+'.');
                 if(stillCurrent()){
-                    text($('#review-status'),'Handed off as '+data.operation_id+'. This is not RPC success or observed completion.');
+                    text($('#review-status'),'Handed off as '+operationId+'. This is not RPC success or observed completion.');
                     ++reviewGeneration;
                     $('#review-dialog').close();
                     review=null;
@@ -1151,8 +1180,7 @@ constexpr TStringBuf Javascript = R"js(
     $('#review-failover').addEventListener('click',()=>createReview('failover'));
     $('#inspect-plan').addEventListener('click',inspectPlan);
     $('#view-evidence').addEventListener('click',()=>{
-        const names=state.incident?.piles||[];
-        const name=names.length?names[0]:(state.cards||[])[0]?.name;
+        const name=displayedIncidentPiles[0]??state.cards?.[0]?.name;
         if(name!=null)showDetails(name)
     });
     $('#copy-snapshot').addEventListener('click',()=>copyText(jsonText(state)));
@@ -1235,7 +1263,7 @@ constexpr TStringBuf Javascript = R"js(
     }theme($('#theme-select').value);
     for(const el of $$('time[datetime]'))if(el.dateTime)formatTime(el);
     appendLogs(state.logs,true);
-    apply(state,0,performance.getEntriesByType('navigation')[0]?.requestStart??received);
+    apply(state,0,performance.getEntriesByType('navigation')[0]?.requestStart??snapshotRequestStarted);
     setInterval(()=>{
         readState();
         fetchLogs();

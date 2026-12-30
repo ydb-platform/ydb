@@ -66,6 +66,7 @@ struct TNameResolutionSettings {
     // External parameter types belong to the caller's expression context and
     // names include '$'. SQL DECLARE takes precedence over these SDK types.
     THashMap<TString, const NYql::TTypeAnnotationNode*> Parameters = {};
+    TVector<TString> ExtraSystemColumnPrefixes = {};
 };
 
 // These IDs identify logical column occurrences, not catalog column numbers.
@@ -119,6 +120,9 @@ struct TResolvedNames {
     THashMap<const TSource*, TVector<TResolvedUsingColumn>> JoinUsing;
     THashMap<const TExpression*, TColumnId> ColumnReferences;
     THashMap<const TExpression*, TVector<TColumnId>> Stars;
+    // TableRow uses the same visible columns as an unqualified star, but
+    // produces a single struct instead of expanding the projection.
+    THashMap<const TExpression*, TVector<TColumnId>> TableRowColumns;
     // SimpleColumns merges same-named equijoin keys in an unqualified star.
     // The representative is a layout key; its alternatives remain distinct
     // source bindings and are coalesced when the projection is evaluated.
@@ -137,6 +141,8 @@ struct TResolvedNames {
     THashMap<const TParameter*, const TExpression*> Definitions;
     THashMap<const TParameter*, const TQuery*> NamedQueries;
     THashMap<const TSource*, const TQuery*> NamedSources;
+    // A CTE can produce rows even when its projection has no visible columns.
+    THashMap<const TSource*, const TQuery*> CteSources;
 };
 
 struct TNameResolutionResult {

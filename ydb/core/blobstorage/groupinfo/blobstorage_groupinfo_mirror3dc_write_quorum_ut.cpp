@@ -135,6 +135,78 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         }
     }
 
+    Y_UNIT_TEST(NormalOsirisLayouts) {
+        const TBlobStorageGroupInfo info = MakeInfo({NKikimrBlobStorage::TGroupState::NORMAL,
+            {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
+        // Enumerate all correctly placed copies, including both handoffs in each realm.
+        for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+            TSubgroupPartLayout parts;
+            TCopies copies{};
+            for (ui32 disk = 0; disk < 9; ++disk) {
+                if (mask & (1u << disk)) {
+                    parts.AddItem(disk, disk % 3, info.Type);
+                    ++copies[disk % 3];
+                }
+            }
+            const bool has111 = copies[0] && copies[1] && copies[2];
+            const bool has22 = std::count_if(copies.begin(), copies.end(), [](ui32 n) { return n >= 2; }) >= 2;
+            for (ui32 disk = 0; disk < 9; ++disk) {
+                const ui32 realm = disk % 3;
+                const bool missing = !(mask & (1u << disk));
+                const bool restore111 = mask && disk < 3 && !copies[realm];
+                const bool restore111Or22 = mask && !has111 && !has22 && missing && copies[realm] < 2;
+                UNIT_ASSERT_VALUES_EQUAL_C(info.GetPartsToResurrect(0, parts, disk), restore111 ? 1u << realm : 0,
+                    "mask# " << mask << " disk# " << disk);
+                UNIT_ASSERT_VALUES_EQUAL_C(info.GetPartsToResurrect(0, parts, disk, true), restore111Or22 ? 1u << realm : 0,
+                    "mask# " << mask << " disk# " << disk);
+            }
+        }
+    }
+
+    // A VDisk that has lost its data adds the copy it may have forgotten until the known ones are enough for a confirmed blob.
+    Y_UNIT_TEST(OsirisRestoresForgottenCopies) {
+        using TState = NKikimrBlobStorage::TGroupState;
+        const auto included = TDataCenterState::INCLUDED;
+        const auto excluded = TDataCenterState::EXCLUDED;
+        const TMirror3dcGroupState states[] = {
+            {TState::NORMAL, {included, included, included}},
+            {TState::DC_FAILURE, {included, included, TDataCenterState::LEAVING}},
+            {TState::DC_FAILURE_INV1, {included, included, excluded}},
+            {TState::DC_FAILURE_INV2, {included, included, excluded}},
+            {TState::DC_RECOVERY_INV1, {included, included, TDataCenterState::RECOVERING}},
+            {TState::DC_SOLO_INV2, {included, excluded, excluded}},
+        };
+        for (const TMirror3dcGroupState& state : states) {
+            const TBlobStorageGroupInfo info = MakeInfo(state);
+            const auto checker = TryCreateChecker(info, 0);
+            UNIT_ASSERT(checker);
+            TBlobStorageGroupInfo::TVDiskIds subgroup;
+            info.PickSubgroup(0, &subgroup, nullptr);
+            const TBlobStorageGroupInfo::TSubgroupVDisks none(&info.GetTopology());
+            for (ui32 mask = 0; mask < (1u << 9); ++mask) {
+                TSubgroupPartLayout parts;
+                TCopies copies{};
+                bool readable = false;
+                for (ui32 disk = 0; disk < 9; ++disk) {
+                    if (mask & (1u << disk)) {
+                        parts.AddItem(disk, disk % 3, info.Type);
+                        ++copies[disk % 3];
+                        readable |= IsReadable(state.FailRealmStates[subgroup[disk].FailRealm]);
+                    }
+                }
+                for (ui32 disk = 0; disk < 9; ++disk) {
+                    const ui32 realm = disk % 3;
+                    const ui32 ordinary = info.GetPartsToResurrect(0, parts, disk);
+                    const bool forgotten = readable && !(mask & (1u << disk)) && copies[realm] < 2
+                        && IsReadable(state.FailRealmStates[subgroup[disk].FailRealm]) && !checker->CheckEnsuredLayout(parts, none);
+                    UNIT_ASSERT_VALUES_EQUAL_C(info.GetPartsToResurrect(0, parts, disk, false, true),
+                        forgotten ? 1u << realm : ordinary, "state# " << TState::EState_Name(state.State)
+                        << " mask# " << mask << " disk# " << disk);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(OsirisRestoresDurabilityInsteadOfWriteQuorum) {
 
         const TBlobStorageGroupType type(TBlobStorageGroupType::ErasureMirror3dc);
@@ -149,6 +221,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcWriteQuorumTest) {
         parts.AddItem(4, 1, type);
         UNIT_ASSERT(checker->CheckQuorumForLayout(parts)); // W is satisfied by 2+2.
         UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 2), 1u << 2); // D requires 1+1+1.
+        UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 2, true), 1u << 2); // Outside NORMAL.
         parts.AddItem(2, 2, type);
         UNIT_ASSERT_VALUES_EQUAL(checker->GetPartsToResurrect(parts, 5), 0);
 

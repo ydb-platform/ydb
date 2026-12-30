@@ -402,6 +402,10 @@ struct IClient: public TThrRefBase {
         AbortUnimplemented(__FUNCTION__);
     }
 
+    virtual TAsyncGetOperationResult RemoveConsumer(const TString& /*path*/) const {
+        AbortUnimplemented(__FUNCTION__);
+    }
+
     // TODO: If you need other methods, add them.
 };
 

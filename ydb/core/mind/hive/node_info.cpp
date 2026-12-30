@@ -282,7 +282,7 @@ bool TNodeInfo::IsAllowedToRunTablet(const TTabletInfo& tablet, TTabletDebugStat
     return true;
 }
 
-i32 TNodeInfo::GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const {
+i32 TNodeInfo::GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriority& dcPriority, TInstant now) const {
     i32 priority = 0;
 
     auto it = TabletAvailability.find(tablet.GetTabletType());
@@ -295,7 +295,10 @@ i32 TNodeInfo::GetPriorityForTablet(const TTabletInfo& tablet, TDataCenterPriori
     }
 
     priority += dcPriority[GetDataCenter()];
-    if (GetRestartsPerPeriod() >= Hive.GetNodeRestartsForPenalty()) {
+    const auto& restarts = Statistics.GetRestartTimestamp();
+    if (!restarts.empty()
+        && now < TInstant::MilliSeconds(*restarts.rbegin()) + Hive.GetNodeRestartPenaltyCooldown()
+        && GetRestartsPerPeriod(now - Hive.GetNodeRestartWatchPeriod()) >= Hive.GetNodeRestartsForPenalty()) {
         --priority;
     }
 

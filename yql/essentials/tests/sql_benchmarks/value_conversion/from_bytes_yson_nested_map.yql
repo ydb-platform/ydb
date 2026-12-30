@@ -1,0 +1,5 @@
+SELECT
+    FromBytes(operand, Yson) AS result
+FROM
+    Input
+;

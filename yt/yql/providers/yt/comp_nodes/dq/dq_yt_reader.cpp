@@ -1,5 +1,7 @@
 #include "dq_yt_reader.h"
 
+#include <yt/cpp/mapreduce/interface/raw_io_interface/io.h>
+
 #include "dq_yt_reader_impl.h"
 #include "dq_yt_block_reader.h"
 #include "dq_yt_rpc_reader.h"

@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -70,8 +71,7 @@ using namespace NKikimr::NKqp::NYqlTests;
 void TestFilter(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -491,12 +491,15 @@ void TestConstantFolding(bool columnTables) {
     }
 }
 
-void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resultCount = 1, bool newRbo = true) {
+std::string TestUdfConstantFolding(bool columnStore, const TString& query, size_t resultCount = 1,
+                                   bool newRbo = true, bool foldUdfs = true) {
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(newRbo);
+    config->SetEnableFoldUdfs(foldUdfs);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackOnMultipleStatements(false);
     config->SetDefaultCostBasedOptimizationLevel(4);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
     auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -512,6 +515,7 @@ void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resul
     auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
         NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
     UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+    UNIT_ASSERT_C(explained.GetStats() && explained.GetStats()->GetAst(), "Missing final AST");
 
     auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -519,13 +523,13 @@ void TestUdfConstantFolding(bool columnStore, const TString& query, size_t resul
     for (const auto& resultSet : result.GetResultSets()) {
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 0);
     }
+    return *explained.GetStats()->GetAst();
 }
 
 void TestQueryClient(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
     appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1098,10 +1102,92 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )");
     }
 
+    Y_UNIT_TEST(UdfConstantFoldRunConfig) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFoldUdfs(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto created = session.ExecuteQuery("CREATE TABLE Patterns (id Uint64 NOT NULL, pattern String NOT NULL, PRIMARY KEY (id));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto seeded = session.ExecuteQuery("UPSERT INTO Patterns (id, pattern) VALUES (1ul, 'a.*'), (2ul, 'z.*');",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(seeded.IsSuccess(), seeded.GetIssues().ToString());
+
+        // The text is literal in every call. The pattern is stored on the callee.
+        const TString query = R"(
+            DECLARE $pattern AS String;
+            SELECT id FROM Patterns WHERE Re2::Match(pattern)("abc") AND Re2::Match($pattern)("abc");
+        )";
+        for (const auto& [pattern, expected] : TVector<std::pair<TString, TString>>{{"a.*", "[[1u]]"}, {"z.*", "[]"}}) {
+            const auto params = TParamsBuilder().AddParam("$pattern").String(pattern).Build().Build();
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(), params).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
+        }
+
+        auto explained = session.ExecuteQuery(R"(SELECT id FROM Patterns WHERE Re2::Match("a.*")("abc");)",
+            NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
+        const auto ast = *explained.GetStats()->GetAst();
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Re2.Match"), 0, ast);
+    }
+
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTime, ColumnStore) {
-        TestUdfConstantFolding(ColumnStore, R"(
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
             SELECT * FROM `/Root/R` AS R WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
         )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Udf"), 0, ast);
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithZoneOffset, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d %z')("2023-10-20 +0000"));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeFromColumn, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')(COALESCE(R.payload1, "")));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRowDependentShift, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT DateTime::MakeDate(DateTime::ShiftYears($date, id)) AS shifted FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DateTime2.Parse"), 0, ast);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.ShiftYears");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithRandom, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            $date = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"));
+            SELECT Yql::Map($date, ($d) -> (RandomNumber($d))) AS value FROM `/Root/R`;
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "RandomNumber");
+    }
+
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDisabled, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d')("2023-10-20"))
+                AND R.payload1 = String::HexDecode("54");
+        )", 1, /*newRbo=*/true, /*foldUdfs=*/false);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "String.HexDecode");
     }
 
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeLegacyOptimizer, ColumnStore) {

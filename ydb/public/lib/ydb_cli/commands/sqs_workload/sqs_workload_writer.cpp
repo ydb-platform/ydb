@@ -1,5 +1,6 @@
 #include "sqs_workload_writer.h"
 #include "consts.h"
+#include "utils.h"
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/AsyncCallerContext.h>
@@ -79,14 +80,8 @@ namespace NYdb::NConsoleClient {
             sendMessageBatchRequest.SetAdditionalCustomHeaderValue(
                 AMZ_TARGET_HEADER, SQS_TARGET_SEND_MESSAGE_BATCH);
 
-            {
-                std::unique_lock locker(*params.Mutex);
-                // WorkersCount tasks are running in parallel and also WorkersCount tasks are waiting in executor queue
-                while (*params.StartedCount >= params.WorkersCount * 2) {
-                    params.FinishedCond->wait(locker);
-                }
-
-                ++(*params.StartedCount);
+            if (!TryStartSqsRequest(params, endTime)) {
+                break;
             }
 
             params.StatsCollector->AddPushAsyncRequestTaskToQueueEvent(

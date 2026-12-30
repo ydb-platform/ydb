@@ -28,6 +28,8 @@
 
 #include <yql/essentials/public/issue/yql_issue.h>
 
+#include <algorithm>
+
 #include <util/generic/algorithm.h>
 #include <util/generic/maybe.h>
 #include <util/generic/ptr.h>
@@ -253,9 +255,6 @@ struct TSchemeShard::TImport::TTxCreate: public TSchemeShard::TXxport::TTxBase {
         }
 
         const TPath domainPath = TPath::Resolve(request.GetDatabaseName(), Self);
-        if (domainPath.IsResolved() && Self->IsDatabaseFreezeBlocking(domainPath.Base()->PathId)) {
-            return Reply(std::move(response), Ydb::StatusIds::PRECONDITION_FAILED, "Database is frozen for imports");
-        }
         {
             TPath::TChecker checks = domainPath.Check();
             checks
@@ -702,7 +701,7 @@ private:
         Self->RunningImportSchemeGetters.emplace(importInfo->SchemaMappingGetter);
     }
 
-    void DropPlaceholder(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db) {
+    bool TryDropPlaceholder(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db) {
         auto& item = importInfo.Items.at(itemIdx);
         Y_ABORT_UNLESS(item.ReplicationConfig);
         const auto path = TPath::Init(item.DstPathId, Self);
@@ -710,8 +709,7 @@ private:
             // The drop may have committed before its reply was persisted.
             item.State = EState::CreateSchemeObject;
             Self->PersistImportItemState(db, importInfo, itemIdx);
-            CreateTable(importInfo, itemIdx, txId);
-            return;
+            return false;
         }
 
         auto propose = MakeModifySchemeTransaction(Self, txId, importInfo);
@@ -723,6 +721,7 @@ private:
         tx.MutableDrop()->SetId(item.DstPathId.LocalPathId);
         item.SubState = ESubState::Proposed;
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     // An index of such a type built from the restored data may differ from the source one
@@ -1040,10 +1039,20 @@ private:
         }
     }
 
-    void CreateTable(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
-        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+    bool ProposeTableOperation(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, NIceDb::TNiceDb& db, TString& error) {
         auto& item = importInfo.Items.at(itemIdx);
         Y_ABORT_UNLESS(item.Table);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        // A previous version may have accepted the saved schema. Validate it before dropping a replica placeholder.
+        TVector<TString> indexesToBuild;
+        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx, error, indexesToBuild);
+        if (!propose) {
+            return false;
+        }
+        if (item.State == EState::DropPlaceholder && TryDropPlaceholder(importInfo, itemIdx, txId, db)) {
+            return true;
+        }
 
         item.SubState = ESubState::Proposed;
 
@@ -1053,12 +1062,8 @@ private:
             {"txId", txId},
         );
 
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-
-        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx);
-        Y_ABORT_UNLESS(propose);
-
         Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     void ProcessSysViewRestore(TTransactionContext& txc, TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
@@ -1678,7 +1683,7 @@ private:
         TTxId restoreTxId) const
     {
         const auto& expected = item.Metadata.GetTableChecksum();
-        if (!importInfo.ShouldValidateTableChecksum() || item.ParentIdx != Max<ui32>() || !expected) {
+        if (!importInfo.ShouldValidateTableChecksum() || !expected) {
             return {};
         }
         const auto* result = FindRestoreResult(item, restoreTxId);
@@ -1752,6 +1757,9 @@ private:
             output << "shard: " << shardId << ", error: " << status.Error;
         }
 
+        if (!output.empty() && item.ParentIdx != Max<ui32>()) {
+            return TStringBuilder() << item.DstPathName << ": " << output;
+        }
         return output;
     }
 
@@ -2075,7 +2083,28 @@ private:
                 Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
 
+            const bool rowTableWithBloom = !IsColumnTable(item)
+                && AnyOf(item.Table->indexes(), [](const auto& index) {
+                    return index.has_local_bloom_filter_index();
+                });
+
+            // Older versions convert all indexes when creating the table unless
+            // indexes are rebuilt later. With EnableLocalIndexAsSchemeObject enabled,
+            // the regular import path already performs this conversion.
+            const bool needsLegacyIndexConversion = !NeedToBuildIndexes(*importInfo, msg.ItemIdx)
+                && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+
             TString error;
+            // After a downgrade, an older SchemeShard must be able to convert
+            // the saved indexes when resuming the import.
+            if (rowTableWithBloom && needsLegacyIndexConversion) {
+                NKikimrSchemeOp::TIndexedTableCreationConfig legacy;
+                Ydb::StatusIds::StatusCode status;
+                if (!FillIndexDescription(legacy, *item.Table, Self->EnableCompactFulltextIndex, status, error)) {
+                    return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
+                }
+            }
+
             TVector<TString> indexesToBuild;
             if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
@@ -2085,7 +2114,7 @@ private:
                 THashSet<TString> warned;
                 THashSet<TString> toBuild(indexesToBuild.begin(), indexesToBuild.end());
                 for (auto it = item.MaterializedIndexes.begin(); it != item.MaterializedIndexes.end(); ) {
-                    const auto& prefix = it->first.ImplTablePrefix;
+                    const auto& prefix = it->Index.ImplTablePrefix;
                     const auto pos = prefix.find('/');
                     const TString indexName = pos == TString::npos ? prefix : prefix.substr(0, pos);
                     if (toBuild.contains(indexName)) {
@@ -2101,6 +2130,13 @@ private:
                     } else {
                         it++;
                     }
+                }
+            }
+            for (const auto& index : item.MaterializedIndexes) {
+                if (index.ChecksumIssue) {
+                    return CancelAndPersist(
+                        db, importInfo, msg.ItemIdx, index.ChecksumIssue,
+                        "cannot read index backup");
                 }
             }
         }
@@ -2134,7 +2170,7 @@ private:
         item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
         importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
 
-        for (auto& [indexMetadata, scheme] : materializedIndexes) {
+        for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
             auto dst = TStringBuilder() << parentDst << "/" << indexMetadata.ImplTablePrefix;
 
@@ -2147,6 +2183,8 @@ private:
             childItem.State = EState::Waiting;
             childItem.ParentIdx = msg.ItemIdx;
             childItem.Table = std::move(scheme);
+            childItem.ExportItemIV = indexMetadata.IV;
+            childItem.Metadata = std::move(metadata);
 
             Self->PersistNewImportItem(db, *importInfo, childIdx);
             Self->PersistImportItemScheme(db, *importInfo, childIdx);
@@ -2214,15 +2252,26 @@ private:
             }
         }
 
-        const ui32 itemsSizeBefore = importInfo->Items.size();
-        const TImportInfo::TFillItemsFromSchemaMappingResult fillResult = importInfo->FillItemsFromSchemaMapping(Self);
-        if (!fillResult.Success) {
-            return CancelAndPersist(db, importInfo, -1, fillResult.ErrorMessage, "invalid items in schema mapping");
+        auto mapping = importInfo->ResolveItemsFromSchemaMapping(Self);
+        if (!mapping.Success) {
+            return CancelAndPersist(db, importInfo, -1, mapping.ErrorMessage, "invalid items in schema mapping");
         }
 
+        PersistSchemaMappingImportFields(db, *importInfo, mapping.Items);
+        // Reserve 1 MiB for the final state update and executor bookkeeping.
+        const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+        const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+        if (redoBytes >= limitBytes && std::ranges::any_of(mapping.Items, &TItem::HasIndexMapping)) {
+            txc.DB.RollbackChanges();
+            return CancelAndPersist(db, importInfo, -1,
+                TStringBuilder() << "Index IVs in the import schema mapping exceed the maximum SchemeShard commit size: "
+                    << redoBytes << " bytes, limit " << limitBytes << " bytes",
+                "index IV mapping is too large");
+        }
+
+        importInfo->Items = std::move(mapping.Items);
         importInfo->State = EState::Waiting;
         PersistImportState(db, *importInfo);
-        PersistSchemaMappingImportFields(db, *importInfo, itemsSizeBefore);
         Resume(txc, ctx);
     }
 
@@ -2329,12 +2378,7 @@ private:
             }
 
             switch (item.State) {
-            case EState::DropPlaceholder: {
-                NIceDb::TNiceDb db(txc.DB);
-                DropPlaceholder(*importInfo, i, txId, db);
-                itemIdx = i;
-                break;
-            }
+            case EState::DropPlaceholder:
             case EState::CreateSchemeObject:
                 if (item.Kesus) {
                     TString error;
@@ -2378,7 +2422,11 @@ private:
                 if (!Self->TableProfilesLoaded) {
                     Self->WaitForTableProfiles(id, i);
                 } else if (item.Table) {
-                    CreateTable(*importInfo, i, txId);
+                    NIceDb::TNiceDb db(txc.DB);
+                    TString error;
+                    if (!ProposeTableOperation(*importInfo, i, txId, db, error)) {
+                        return CancelAndPersist(db, importInfo, i, error, "invalid table scheme");
+                    }
                     itemIdx = i;
                 }
                 break;

@@ -358,6 +358,16 @@ TEST_P(TYsonStructParseTest, MissingSubconfig)
     }
 }
 
+TEST(TYsonStructTest, CloneWithNestedUnrecognizedFields)
+{
+    auto config = ConvertTo<TTestConfigPtr>(TYsonStringBuf("{my_string=hello;sub={my_int=123;extra=[1;2]}}"));
+    auto clone = CloneYsonStruct(config);
+
+    EXPECT_NE(clone->Subconfig, config->Subconfig);
+    EXPECT_EQ(clone->Subconfig->MyInt, 123);
+    EXPECT_TRUE(AreNodesEqual(clone->GetRecursiveUnrecognized(), config->GetRecursiveUnrecognized()));
+}
+
 TEST_P(TYsonStructParseTest, UnrecognizedSimple)
 {
     auto configNode = BuildYsonNodeFluently()
@@ -2224,6 +2234,7 @@ struct TClassLevelPostprocessConfig
     : public TYsonStruct
 {
     int Value;
+    int PreprocessCount = 0;
 
     REGISTER_YSON_STRUCT(TClassLevelPostprocessConfig);
 
@@ -2231,11 +2242,28 @@ struct TClassLevelPostprocessConfig
     {
         registrar.Parameter("value", &TThis::Value)
             .Default();
+        registrar.Preprocessor([] (TClassLevelPostprocessConfig* config) {
+            ++config->PreprocessCount;
+        });
         registrar.Postprocessor([] (TClassLevelPostprocessConfig* config) {
             config->Value = 10;
         });
     }
 };
+
+TEST(TYsonStructTest, CloneLoadOptions)
+{
+    auto config = New<TClassLevelPostprocessConfig>();
+    config->Value = 1;
+
+    auto clone = CloneYsonStruct(config, /*postprocess*/ false);
+    EXPECT_EQ(clone->Value, 1);
+    EXPECT_EQ(clone->PreprocessCount, config->PreprocessCount + 1);
+
+    clone = CloneYsonStruct(config, /*postprocess*/ true, /*setDefaults*/ false);
+    EXPECT_EQ(clone->Value, 10);
+    EXPECT_EQ(clone->PreprocessCount, config->PreprocessCount);
+}
 
 TEST(TYsonStructTest, ClassLevelPostprocess)
 {
@@ -2595,6 +2623,54 @@ TEST(TYsonStructTest, OptionalNoInit)
     TTestOptionalNoInit x;
     EXPECT_EQ(0, x.FieldWithInit);
     EXPECT_EQ(1, x.FieldNoInit);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+struct TExternalWithNestedLite
+{
+    TTestConfigLite Nested;
+    struct
+    {
+        int Value = 0;
+    } Options;
+    int ProcessedValue = 0;
+};
+
+class TExternalWithNestedLiteSerializer
+    : public TExternalizedYsonStruct
+{
+    REGISTER_EXTERNALIZED_YSON_STRUCT(TExternalWithNestedLite, TExternalWithNestedLiteSerializer);
+
+    static void Register(TRegistrar registrar)
+    {
+        registrar.ExternalClassParameter("nested", &TThat::Nested);
+        registrar.ParameterWithUniversalAccessor<int>("value", [] (TExternalWithNestedLiteSerializer* serializer) -> int& {
+            return serializer->That_->Options.Value;
+        })
+            .Default(42);
+        registrar.ExternalPostprocessor([] (TThat* config) {
+            config->ProcessedValue = config->Options.Value;
+        });
+    }
+};
+
+ASSIGN_EXTERNAL_YSON_SERIALIZER(TExternalWithNestedLite, TExternalWithNestedLiteSerializer);
+
+TEST(TYsonStructTest, ExternalizedYsonStructWithNestedLite)
+{
+    auto config = ConvertTo<TExternalWithNestedLite>(TYsonString(TStringBuf("{nested={my_string=hello}}")));
+    EXPECT_EQ(config.Nested.MyString, "hello");
+    EXPECT_FALSE(config.Nested.NullableInt);
+
+    auto node = ConvertToNode(config)->AsMap();
+    EXPECT_EQ(node->GetChildCount(), 2);
+    EXPECT_EQ(config.ProcessedValue, 42);
+    EXPECT_EQ(ConvertTo<int>(node->GetChildOrThrow("value")), 42);
+    node->ReplaceChild(node->GetChildOrThrow("value"), ConvertToNode(7));
+    auto restored = ConvertTo<TExternalWithNestedLite>(node);
+    EXPECT_EQ(restored.Nested.MyString, "hello");
+    EXPECT_EQ(restored.ProcessedValue, 7);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

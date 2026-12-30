@@ -1,5 +1,6 @@
 #include "kqp_expr_lowering.h"
 #include "kqp_new_parser.h"
+#include "kqp_string_literal.h"
 
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/sql_types/normalize_name.h>
@@ -49,12 +50,13 @@ public:
         // ANSI quoted identifiers represented as literals and qualified members.
         if (Bindings.Names) {
             if (const auto* id = Bindings.Names->ColumnReferences.FindPtr(&expression)) {
-                const auto* binding = Bindings.Columns.FindPtr(*id);
-                if (binding && *binding) { return *binding; }
-                if (Bindings.ResolveColumn) {
-                    if (auto value = Bindings.ResolveColumn(*id)) { return value; }
-                }
-                Error(expression.Range, TStringBuilder() << "Missing expression binding for column " << *id);
+                return Column(*id, expression.Range);
+            }
+            if (const auto* columns = Bindings.Names->TableRowColumns.FindPtr(&expression)) {
+                return ExpandColumns(expression, *columns, /*asStruct=*/true);
+            }
+            if (const auto* columns = Bindings.Names->Stars.FindPtr(&expression)) {
+                return ExpandColumns(expression, *columns, /*asStruct=*/false);
             }
         }
         return std::visit([&](const auto& value) -> TNode {
@@ -236,6 +238,38 @@ private:
             << " at " << Script.File << ":" << range.Line << ":" << range.Column + 1;
     }
 
+    TNode Column(TColumnId id, const TSourceRange& range) {
+        const auto* binding = Bindings.Columns.FindPtr(id);
+        if (binding && *binding) { return *binding; }
+        if (Bindings.ResolveColumn) {
+            if (auto value = Bindings.ResolveColumn(id)) { return value; }
+        }
+        Error(range, TStringBuilder() << "Missing expression binding for column " << id);
+    }
+
+    TNode ExpandColumns(const TExpression& expression, const TVector<TColumnId>& columns, bool asStruct) {
+        const auto pos = Pos(expression.Range);
+        const auto* coalesces = Bindings.Names->StarCoalesces.FindPtr(&expression);
+        TExprNode::TListType items;
+        for (const auto id : columns) {
+            TNode value;
+            if (const auto* inputs = coalesces ? coalesces->FindPtr(id) : nullptr) {
+                TExprNode::TListType arguments;
+                for (const auto input : *inputs) {
+                    arguments.push_back(Column(input, expression.Range));
+                }
+                value = Call(pos, "Coalesce", std::move(arguments));
+            } else {
+                value = Column(id, expression.Range);
+            }
+            if (asStruct) {
+                value = Ctx.NewList(pos, {Atom(pos, Bindings.Names->Columns[id].Name), value});
+            }
+            items.push_back(std::move(value));
+        }
+        return asStruct ? Call(pos, "AsStruct", std::move(items)) : Ctx.NewList(pos, std::move(items));
+    }
+
     TNode Atom(TPositionHandle pos, TStringBuf value) { return Ctx.NewAtom(pos, value); }
     TNode Call(TPositionHandle pos, TStringBuf name, TExprNode::TListType args) {
         return Ctx.NewCallable(pos, name, std::move(args));
@@ -402,6 +436,9 @@ private:
     }
 
     TString Decode(const TString& text, const TSourceRange& range) {
+        if (auto content = TryDecodeMultilineString(text)) {
+            return std::move(*content);
+        }
         if (text.size() < 2 || text.front() != text.back()) {
             Error(range, "Invalid quoted value");
         }
@@ -501,14 +538,7 @@ private:
                 else if (lower.EndsWith('s')) { type = "String"; text.pop_back(); }
                 else if (lower.EndsWith('j')) { type = "Json"; text.pop_back(); }
                 else if (lower.EndsWith('y')) { type = "Yson"; text.pop_back(); }
-                TString content;
-                if (text.size() >= 4 && text.StartsWith("@@") && text.EndsWith("@@")) {
-                    content = text.substr(2, text.size() - 4);
-                    SubstGlobal(content, "@@@@", "@@");
-                } else {
-                    content = Decode(text, range);
-                }
-                return Call(pos, type, {Atom(pos, content)});
+                return Call(pos, type, {Atom(pos, Decode(text, range))});
             }
             case ELiteralKind::Blob: Unsupported(range, "blob literals");
         }
@@ -618,6 +648,25 @@ private:
         if (call.Over || call.Filter || call.StarArgument || call.Quantifier != ESetQuantifier::Default
             || call.NullTreatment != ENullTreatment::Default) {
             Unsupported(range, "aggregate and window call modifiers");
+        }
+        TString normalizedName;
+        if (const auto* name = std::get_if<TName>(&call.Callable->Value); name && !name->Module) {
+            normalizedName = Identifier(name->Name);
+            const auto* explicitBinding = Bindings.Callables.FindPtr(normalizedName);
+            if ((explicitBinding && *explicitBinding) || NormalizeName(Ctx.GetPosition(pos), normalizedName)) {
+                // Preserve explicit callable bindings and the generic path's
+                // diagnostics before recognizing a named-argument constructor.
+                normalizedName.clear();
+            }
+        }
+        if (normalizedName == "asstruct") {
+            TExprNode::TListType members;
+            for (const auto& arg : call.Arguments) {
+                if (!arg.Alias) { Error(range, "AsStruct requires all arguments to be named"); }
+                members.push_back(Ctx.NewList(Pos(arg.Alias->Range),
+                    {Atom(Pos(arg.Alias->Range), Identifier(*arg.Alias)), Expression(*arg.Expression)}));
+            }
+            return Call(pos, "AsStruct", std::move(members));
         }
         TExprNode::TListType args;
         for (const auto& arg : call.Arguments) {
@@ -744,6 +793,7 @@ private:
         }
         static const THashMap<TString, TString> builtins = {
             {"nothing", "Nothing"}, {"listfromrange", "ListFromRange"}, {"listconcat", "ListConcat"},
+            {"listmap", "ListMap"},
             {"optionaltype", "OptionalType"}, {"listtype", "ListType"}, {"dicttype", "DictType"},
             {"tupletype", "TupleType"}, {"structtype", "StructType"}, {"varianttype", "VariantType"},
             {"callabletype", "CallableType"}, {"taggedtype", "TaggedType"}, {"streamtype", "StreamType"},

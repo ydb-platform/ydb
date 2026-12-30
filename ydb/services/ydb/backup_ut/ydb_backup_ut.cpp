@@ -2,7 +2,10 @@
 
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 
@@ -2467,6 +2470,85 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
                     TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
             }
         }
+    }
+
+    Y_UNIT_TEST(DumpAbsoluteSourceWithUnsetDatabase) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        auto* alias = config.MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/orders");
+        alias->SetDst("/Root/renamed");
+        auto* domainAlias = config.MutableResourcePathPrefixMapping()->AddRules();
+        domainAlias->SetSrc("/virtual");
+        domainAlias->SetDst("/Root");
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TSchemeClient scheme(driver);
+        const auto directory = scheme.MakeDirectory("/Root/Root").ExtractValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+
+        TTableClient tables(driver);
+        auto session = tables.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/orders` (SourceKey Uint32, PRIMARY KEY (SourceKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/renamed` (AliasKey Uint32, PRIMARY KEY (AliasKey));");
+        const auto acl = scheme.ModifyPermissions("/Root/renamed",
+            TModifyPermissionsSettings().AddInterruptInheritance(true)).ExtractValueSync();
+        UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
+
+        NDump::TClient client(driver);
+        for (const TString& source : TVector<TString>{"/Root/orders", "/orders", "orders", "./orders"}) {
+            TTempDir dump;
+            const bool throughAlias = source == "/orders";
+            NDump::TDumpSettings settings;
+            if (source.StartsWith('/')) {
+                settings.ExclusionPatterns({TRegExMatch("^" + source + "$")});
+            } else {
+                settings.Database("/");
+            }
+            const auto result = client.Dump(source, dump.Path(), settings.SchemaOnly(true));
+            UNIT_ASSERT_C(result.IsSuccess(), source << ": " << result.GetIssues().ToString());
+
+            const auto table = dump.Path().Child("orders");
+            Ydb::Table::CreateTableRequest schema;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::TableScheme().FileName)).ReadAll(), &schema));
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), throughAlias ? "AliasKey" : "SourceKey");
+            Ydb::Scheme::ModifyPermissionsRequest permissions;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::Permissions().FileName)).ReadAll(), &permissions));
+            UNIT_ASSERT_VALUES_EQUAL(permissions.interrupt_inheritance(), throughAlias);
+        }
+
+        TTempDir excluded;
+        const auto excludedResult = client.Dump("/orders", excluded.Path(), NDump::TDumpSettings().Database("/")
+            .AvoidCopy(false).ExclusionPatterns({TRegExMatch("^orders$")}));
+        UNIT_ASSERT_C(excludedResult.IsSuccess(), excludedResult.GetIssues().ToString());
+        UNIT_ASSERT(!excluded.Path().Child("orders").Exists());
+
+        TTempDir direct;
+        NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
+        UNIT_ASSERT(!direct.Path().Child("orders").Exists());
+        TTempDir directRoot;
+        NBackup::BackupFolder(driver, "/", "/orders", directRoot.Path(), {TRegExMatch("^orders$")}, true, false);
+        UNIT_ASSERT(!directRoot.Path().Child("orders").Exists());
+
+        TTempDir dotted;
+        const auto result = client.Dump("/./", dotted.Path(), NDump::TDumpSettings().AvoidCopy(true)
+            .ExclusionPatterns({TRegExMatch(R"(^\./orders$)")}));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!dotted.Path().Child("orders").Exists());
+        UNIT_ASSERT((dotted.Path() / "Root" / "orders" / NDump::NFiles::TableScheme().FileName).Exists());
+        UNIT_ASSERT((dotted.Path() / "renamed" / NDump::NFiles::TableScheme().FileName).Exists());
+
+        auto virtualDriver = TDriver(driver.GetConfig().SetDatabase("/virtual"));
+        NDump::TClient virtualClient(virtualDriver);
+        TTempDir root;
+        const auto rootResult = virtualClient.Dump("/", root.Path(), NDump::TDumpSettings().SchemaOnly(true)
+            .ExclusionPatterns({TRegExMatch("^/virtual/")}));
+        UNIT_ASSERT_C(rootResult.IsSuccess(), rootResult.GetIssues().ToString());
+        UNIT_ASSERT((root.Path() / "virtual" / NDump::NFiles::Permissions().FileName).Exists());
     }
 
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
@@ -5009,6 +5091,101 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             recursiveExported |= key.Contains("recursive/kept_view/");
         }
         UNIT_ASSERT(recursiveExported);
+    }
+
+    void CreateTableWithVectorIndexMissingPostingTable(TS3TestEnv& env) {
+        // An in-place rebuild moves the vector index to NotReady before dropping its impl tables.
+        Tests::TClient client(*env.GetServer().ServerSettings);
+        NKikimrSchemeOp::TIndexedTableCreationConfig schema;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            TableDescription {
+                Name: "articles"
+                Columns { Name: "id" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: "id"
+            }
+            IndexDescription {
+                Name: "by_embedding"
+                Type: EIndexTypeGlobalVectorKmeansTree
+                State: EIndexStateNotReady
+                KeyColumnNames: "embedding"
+                VectorIndexKmeansTreeDescription {
+                    Settings {
+                        settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_FLOAT vector_dimension: 2 }
+                        levels: 1
+                        clusters: 2
+                    }
+                }
+            }
+        )", &schema));
+        UNIT_ASSERT_VALUES_EQUAL(client.CreateIndexedTable("/Root", schema), NMsgBusProxy::MSTATUS_OK);
+
+        auto& runtime = *env.GetServer().GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetInternal(true);
+        tx.SetWorkingDir("/Root/articles/by_embedding");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+        tx.MutableDrop()->SetName("indexImplPostingTable");
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+        using TStatus = TEvTxUserProxy::TEvProposeTransactionStatus;
+        const auto proposed = runtime.GrabEdgeEventRethrow<TStatus>(sender);
+        const auto& result = proposed->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), TStatus::EStatus::ExecInProgress, result.ShortDebugString());
+        runtime.SendToPipe(result.GetSchemeShardTabletId(), sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(result.GetTxId()));
+        runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(sender);
+
+        const auto description = client.Ls("/Root/articles");
+        const auto& table = description->Record.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateNotReady);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).IndexImplTableDescriptionsSize(), 1);
+    }
+
+    Y_UNIT_TEST(DescribeTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto table = GetTableDescription(env.GetTableSession(), "/Root/articles");
+        const auto& indexes = TProtoAccessor::GetProto(table).indexes();
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes[0].name(), "by_embedding");
+        UNIT_ASSERT(indexes[0].status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING);
+        const auto& vector = indexes[0].global_vector_kmeans_tree_index();
+        UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
+        UNIT_ASSERT(!vector.has_level_table_settings());
+        UNIT_ASSERT(!vector.has_posting_table_settings());
+    }
+
+    Y_UNIT_TEST(ShowCreateTableDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto ddl = FetchShowCreateTableDdl(env.GetQuerySession(), "/Root/articles");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "by_embedding");
+        UNIT_ASSERT_STRING_CONTAINS(ddl, "vector_kmeans_tree");
+    }
+
+    Y_UNIT_TEST(PlainTableBackupDuringVectorIndexRebuild) {
+        TS3TestEnv env;
+        CreateTableWithVectorIndexMissingPostingTable(env);
+        const auto settings = NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", env.GetS3Port()))
+            .Scheme(ES3Scheme::HTTP).Bucket("test_bucket").AccessKey("test_key").SecretKey("test_secret")
+            .IncludeIndexData(false)
+            .AppendItem({.Src = "/Root/articles", .Dst = "articles"});
+        NExport::TExportClient exporter(env.GetDriver());
+        const auto response = exporter.ExportToS3(settings).ExtractValueSync();
+        UNIT_ASSERT_C(response.Status().IsSuccess(), response.Status().GetIssues().ToString());
+        NOperation::TOperationClient operations(env.GetDriver());
+        UNIT_ASSERT(WaitForOperation<NExport::TExportToS3Response>(operations, response.Id()));
+
+        const auto* file = env.GetS3Mock().GetData().FindPtr("/test_bucket/articles/scheme.pb");
+        UNIT_ASSERT(file);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(*file, &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).name(), "by_embedding");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.indexes(0).global_vector_kmeans_tree_index().vector_settings().settings().vector_dimension(), 2);
     }
 
     Y_UNIT_TEST(RestoreIndexTablePartitioningSettings) {

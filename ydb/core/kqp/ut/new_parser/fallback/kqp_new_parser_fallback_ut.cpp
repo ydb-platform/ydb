@@ -1,7 +1,10 @@
+#include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/kqp/opt/rbo/kqp_plan_observer.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_query_helpers.h>
 
+#include <mutex>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -15,6 +18,28 @@ bool HasOptimizerFallbackIssue(const NYdb::NIssue::TIssues& issues) {
     }
     return false;
 }
+
+struct TFrontendObserver final : IRBOPlanObserver {
+    std::mutex Mutex;
+    TString FallbackReason;
+    bool LegacyStarted = false;
+    bool NativeSelected = false;
+
+    void OnFrontendSelected(bool native, TStringBuf reason) noexcept override {
+        std::lock_guard guard(Mutex);
+        // KQP reports the fallback reason first, then starts the legacy frontend.
+        if (native) {
+            NativeSelected = true;
+        } else if (reason.empty()) {
+            LegacyStarted = true;
+        } else {
+            FallbackReason = reason;
+        }
+    }
+
+    void OnPlanSerialized(const NKikimrKqpRbo::TPlanRoot&) noexcept override {}
+    void OnPlanSerializationFailed(TStringBuf) noexcept override {}
+};
 
 } // namespace
 
@@ -53,6 +78,153 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         }
     }
 
+    Y_UNIT_TEST(TableRowUsesNativeInputColumns) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TCapturedLog logs(true);
+        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](const TString& sql, const TString& expected) {
+            const auto start = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), expected);
+            const auto evidence = logs.Snapshot().substr(start);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+        };
+        check("SELECT TableRow() FROM (SELECT 1 AS x) AS a JOIN (SELECT 2 AS y) AS b ON a.x < b.y;", "[[[1;2]]]");
+        check("SELECT TableRow().x FROM (SELECT 3 AS x) AS a;", "[[3]]");
+        check("SELECT TableRow() FROM (SELECT 1 AS k) AS a JOIN (SELECT 1 AS k) AS b ON a.k = b.k;", "[[[1]]]");
+
+        for (const auto* sql : {"SELECT TableRow();", "SELECT TableRow(x) FROM (SELECT 1 AS x) AS a;"}) {
+            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "TableRow requires");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(KeylessJoins, BlockHashJoin) {
+        NKikimrConfig::TAppConfig app;
+        auto* yqlLog = app.MutableLogConfig()->AddEntry();
+        yqlLog->SetComponent("KQP_YQL");
+        yqlLog->SetLevel(NActors::NLog::PRI_INFO);
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(true);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableInlineJoinFiltersAfterCBO(false);
+        config->SetUseBlockHashJoin(BlockHashJoin);
+        config->SetCompileQueryCacheSize(0);
+        TCapturedLog logs(true);
+        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
+        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
+        TKikimrRunner kikimr(settings);
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/a` (id Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(id));
+            CREATE TABLE `/Root/b` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+            CREATE TABLE `/Root/empty` (id Int64 NOT NULL, v Int64, PRIMARY KEY(id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto inserted = session.ExecuteQuery(R"(
+            UPSERT INTO `/Root/a` (id, v) VALUES (1l, 1l), (2l, 1l);
+            UPSERT INTO `/Root/b` (id, v) VALUES (1l, 5l), (2l, 20l), (3l, 20l), (4l, NULL);
+        )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        TVector<std::pair<TString, TString>> queries = {
+            // COUNT(*) prunes all input columns. A constant ON predicate must still preserve unmatched rows.
+            {"SELECT COUNT(*) AS cnt FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON TRUE;", "[[8u]]"},
+            {"SELECT COUNT(*) AS cnt FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE AND b.v > 10;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/empty` AS b ON TRUE;", "[[2u]]"},
+            {"SELECT COUNT(*) FROM `/Root/empty` AS a FULL JOIN `/Root/b` AS b ON TRUE;", "[[4u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON 1 = 1;", "[[8u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON 1 = 0;", "[[6u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a INNER JOIN `/Root/b` AS b ON TRUE;", "[[8u]]"},
+            {"SELECT COUNT(*) FROM `/Root/a` AS a INNER JOIN `/Root/b` AS b ON FALSE;", "[[0u]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
+                "[[1;[1];[5]];[1;[2];[20]];[1;[3];[20]];[1;[4];#];"
+                "[2;[1];[5]];[2;[2];[20]];[2;[3];[20]];[2;[4];#]]"},
+            {"SELECT a.v, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON b.v > 10 ORDER BY a.v, b.v;",
+                "[[1;[20]];[1;[20]];[1;[20]];[1;[20]]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON b.v > 100 ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/a` AS a LEFT JOIN `/Root/b` AS b ON FALSE ORDER BY a.id;",
+                "[[1;#];[2;#]]"},
+            {"SELECT a.id, b.v FROM `/Root/empty` AS a LEFT JOIN `/Root/b` AS b ON TRUE;", "[]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON TRUE ORDER BY a.id, b.id;",
+                "[[[1];[1];[5]];[[1];[2];[20]];[[1];[3];[20]];[[1];[4];#];"
+                "[[2];[1];[5]];[[2];[2];[20]];[[2];[3];[20]];[[2];[4];#]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON FALSE ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[2];[20]];[#;[3];[20]];[#;[4];#];[[1];#;#];[[2];#;#]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON b.v > 10 ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[4];#];[[1];[2];[20]];[[1];[3];[20]];[[2];[2];[20]];[[2];[3];[20]]]"},
+            {"SELECT a.id, b.id, b.v FROM `/Root/a` AS a FULL JOIN `/Root/b` AS b ON b.v > a.id * 10 ORDER BY a.id, b.id;",
+                "[[#;[1];[5]];[#;[4];#];[[1];[2];[20]];[[1];[3];[20]];[[2];#;#]]"},
+            {"SELECT a.id, b.id FROM `/Root/a` AS a FULL JOIN `/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                "[[[1];#];[[2];#]]"},
+            {"SELECT a.id, b.id FROM `/Root/empty` AS a FULL JOIN `/Root/b` AS b ON TRUE ORDER BY b.id;",
+                "[[#;[1]];[#;[2]];[#;[3]];[#;[4]]]"},
+            {"SELECT a.id, b.id FROM `/Root/empty` AS a FULL JOIN `/Root/empty` AS b ON TRUE;", "[]"},
+        };
+        for (const bool only : {false, true}) {
+            const TString join = only ? " LEFT ONLY JOIN " : " LEFT SEMI JOIN ";
+            const TString prefix = "SELECT a.id FROM `/Root/a` AS a" + join + "`/Root/b` AS b ON ";
+            // Matching RHS duplicates must not multiply left rows. For LEFT ONLY,
+            // ON TRUE must exclude every left row when the RHS is nonempty.
+            queries.emplace_back(prefix + "TRUE ORDER BY a.id;", only ? "[]" : "[[1];[2]]");
+            queries.emplace_back(prefix + "FALSE ORDER BY a.id;", only ? "[[1];[2]]" : "[]");
+            queries.emplace_back(prefix + "b.v > 10 ORDER BY a.id;", only ? "[]" : "[[1];[2]]");
+            queries.emplace_back(prefix + "b.v > 100 ORDER BY a.id;", only ? "[[1];[2]]" : "[]");
+            queries.emplace_back(prefix + "a.id = 1 ORDER BY a.id;", only ? "[[2]]" : "[[1]]");
+            queries.emplace_back(prefix + "b.v > a.id * 10 ORDER BY a.id;", only ? "[[2]]" : "[[1]]");
+            queries.emplace_back("SELECT a.v FROM `/Root/a` AS a" + join + "`/Root/b` AS b ON " +
+                (only ? "FALSE" : "TRUE") + " ORDER BY a.v;", "[[1];[1]]");
+            queries.emplace_back("SELECT a.id FROM `/Root/a` AS a" + join + "`/Root/empty` AS b ON TRUE ORDER BY a.id;",
+                only ? "[[1];[2]]" : "[]");
+            queries.emplace_back("SELECT a.id FROM `/Root/empty` AS a" + join + "`/Root/b` AS b ON TRUE;", "[]");
+            queries.emplace_back("SELECT a.id FROM `/Root/empty` AS a" + join + "`/Root/empty` AS b ON TRUE;", "[]");
+        }
+        const TString pragmas = "PRAGMA ydb.HashJoinMode = 'grace'; "
+            "PRAGMA ydb.CostBasedOptimizationLevel = '4'; ";
+        const auto explain = session.ExecuteQuery(pragmas + queries.front().first, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        const TString ast{*explain.GetStats()->GetAst()};
+        UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("BlockHashJoinCore"), BlockHashJoin, ast);
+        UNIT_ASSERT_STRING_CONTAINS(ast, "left_join_key");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "right_join_key");
+        if (!BlockHashJoin) {
+            // CBO can choose a map join for these small inputs.
+            UNIT_ASSERT_C(ast.Contains("GraceJoinCore") || ast.Contains("MapJoinCore"), ast);
+        }
+        for (const auto& [sql, expected] : queries) {
+            const auto logStart = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(pragmas + sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), sql << ": " << result.GetIssues().ToString());
+            CompareYson(FormatResultSetYson(result.GetResultSet(0)), expected);
+            const auto evidence = logs.Snapshot().substr(logStart);
+            UNIT_ASSERT_C(evidence.Contains("New YQL native execution contract built"), evidence);
+            UNIT_ASSERT_C(!evidence.Contains("Legacy YQL graph compilation started"), evidence);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(SharedVolatileBindingsUseExplicitFrontendFallback, CompilerOptimizations) {
         NKikimrConfig::TAppConfig app;
         auto* config = app.MutableTableServiceConfig();
@@ -64,27 +236,38 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableNewRBOPhysicalStagePeephole(false);
-        TCapturedLog logs(true);
-        auto settings = TKikimrSettings(app).SetWithSampleTables(false).SetLogCapture(logs);
-        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_INFO);
-        settings.LogSettings->DefaultLogPriority = NActors::NLog::PRI_CRIT;
-        TKikimrRunner kikimr(settings);
-        auto table = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-        const auto created = table.ExecuteSchemeQuery(
-            "CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));").GetValueSync();
+        // Dispatch compile events through the test runtime so the observer can attach to this request.
+        TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto session = kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().GetSession(); });
+        const auto created = kikimr.RunCall([&] {
+            return session.ExecuteQuery("CREATE TABLE `/Root/t` (id Int64 NOT NULL, PRIMARY KEY(id));",
+                NQuery::TTxControl::NoTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
-        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto inserted = session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
-            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        const auto inserted = kikimr.RunCall([&] {
+            return session.ExecuteQuery("UPSERT INTO `/Root/t` (id) VALUES (1), (2);",
+                NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
         UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
         for (const bool sharedQuery : {true, false}) {
             const auto before = GetNewRBOCompileCounters(kikimr);
-            const auto logStart = logs.Snapshot().size();
+            const TString traceId = sharedQuery ? "fallback/shared-query" : "fallback/shared-scalar";
+            const auto frontend = std::make_shared<TFrontendObserver>();
+            auto observer = kikimr.GetTestServer().GetRuntime()->AddObserver<TEvKqp::TEvCompileRequest>(
+                [traceId, frontend](TEvKqp::TEvCompileRequest::TPtr& event) {
+                    const auto& context = event->Get()->UserRequestContext;
+                    if (context && context->TraceId == traceId) {
+                        context->RBOPlanObserver = frontend;
+                    }
+                });
             const TString sql = sharedQuery
                 ? "$q = SELECT id, CAST(RandomUuid(id) AS Utf8) AS value FROM `/Root/t`; "
                     "$alias = $q; SELECT * FROM $q ORDER BY id; SELECT * FROM $alias ORDER BY id;"
                 : "$x = RandomUuid(1); SELECT CAST($x AS Utf8) AS a, CAST($x AS Utf8) AS b;";
-            const auto result = session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                    NQuery::TExecuteQuerySettings().TraceId(traceId)).GetValueSync();
+            });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             if (sharedQuery) {
                 UNIT_ASSERT_VALUES_EQUAL(result.GetResultSets().size(), 2);
@@ -104,14 +287,11 @@ Y_UNIT_TEST_SUITE(KqpNewYqlParserFallback) {
             UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
             UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
             const TString reason = sharedQuery ? "Native multi-result named query sharing" : "shared scalar value bindings";
-            const auto deadline = TInstant::Now() + TDuration::Seconds(10);
-            while (!logs.Snapshot().substr(logStart).Contains(reason) && TInstant::Now() < deadline) {
-                Sleep(TDuration::MilliSeconds(10));
-            }
-            const auto evidence = logs.Snapshot().substr(logStart);
-            UNIT_ASSERT_C(evidence.Contains(reason), evidence);
-            UNIT_ASSERT_C(evidence.Contains("Legacy YQL graph compilation started"), evidence);
-            UNIT_ASSERT_C(!evidence.Contains("New YQL native execution contract built"), evidence);
+            std::lock_guard guard(frontend->Mutex);
+            UNIT_ASSERT_C(frontend->FallbackReason.Contains(reason), traceId << " expected " << reason
+                << ", got " << frontend->FallbackReason);
+            UNIT_ASSERT_C(frontend->LegacyStarted, traceId);
+            UNIT_ASSERT_C(!frontend->NativeSelected, traceId);
         }
     }
 

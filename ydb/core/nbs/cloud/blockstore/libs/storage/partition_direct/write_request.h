@@ -71,8 +71,8 @@ private:
     [[nodiscard]] THostMask GetRunningDirectWrites() const;
     // Returns hosts with no direct or indirect write request in flight.
     [[nodiscard]] THostMask GetFullyAnsweredHosts() const;
-    // Describes the given hosts as of now.
-    [[nodiscard]] TWriteHostsState DescribeHosts(THostMask hosts) const;
+    // Returns what is known about the hosts of the write as of now.
+    [[nodiscard]] TWriteHostsState GetHostsState() const;
 
     TString ExtendedDebugState() const;
     TString PrintHostAndNode(THostIndex host) const;

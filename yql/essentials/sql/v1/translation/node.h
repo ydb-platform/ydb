@@ -185,6 +185,7 @@ public:
     virtual const TString* GetLiteral(const TString& type) const;
     virtual const TString* GetColumnName() const;
     virtual bool IsPlainColumn() const;
+    virtual bool CanBeType() const;
     virtual bool IsTableRow() const;
     virtual void AssumeColumn();
     virtual const TString* GetSourceName() const;
@@ -304,6 +305,16 @@ using TNodePtr = INode::TPtr;
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes);
 
+template <typename T, typename TGetNode = std::identity>
+bool Init(TContext& ctx, ISource* src, const TVector<T>& nodes, TGetNode getNode = {}) {
+    for (const auto& node : nodes) {
+        if (!std::invoke(getNode, node)->Init(ctx, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 using TNodeResult = TSQLResult<TNonNull<TNodePtr>>;
 
 TNodeResult Wrap(TNodePtr node);
@@ -331,6 +342,7 @@ protected:
     const TString* GetLiteral(const TString& type) const override;
     const TString* GetColumnName() const override;
     bool IsPlainColumn() const override;
+    bool CanBeType() const override;
     bool IsTableRow() const override;
     void AssumeColumn() override;
     const TString* GetSourceName() const override;
@@ -949,7 +961,7 @@ public:
     bool IsReliable() const;
     bool IsUseSourceAsColumn() const;
     bool IsUseSource() const;
-    bool CanBeType() const;
+    bool CanBeType() const override;
 
 private:
     bool DoInit(TContext& ctx, ISource* src) override;

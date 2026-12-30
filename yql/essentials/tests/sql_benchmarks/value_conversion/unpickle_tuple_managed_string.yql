@@ -1,0 +1,5 @@
+SELECT
+    Unpickle(Tuple<Int64, String?, List<Int64>>, operand) AS result
+FROM
+    Input
+;

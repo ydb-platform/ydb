@@ -65,7 +65,7 @@ Y_UNIT_TEST_SUITE(TPDiskScheduler) {
 
         scheduler.AddCbs(ownerId, gateA, MakeCbs("A", 1, 10), ++timeNs);
         scheduler.AddCbs(ownerId, gateB, MakeCbs("B", 1, 10), ++timeNs);
-        scheduler.UpdateTotalWeight();
+        scheduler.UpdateTotalWeight(timeNs);
 
         THashSet<ui64> expected;
         AddJobs(scheduler, ownerId, gateA, 64, 10, timeNs, expected);
@@ -89,7 +89,7 @@ Y_UNIT_TEST_SUITE(TPDiskScheduler) {
 
         scheduler.AddCbs(ownerId, highGate, MakeCbs("High", 2, 100), ++timeNs);
         scheduler.AddCbs(ownerId, lowGate, MakeCbs("Low", 1, 100), ++timeNs);
-        scheduler.UpdateTotalWeight();
+        scheduler.UpdateTotalWeight(timeNs);
 
         NSchLab::TCbs* highCbs = scheduler.GetCbs(ownerId, highGate);
         NSchLab::TCbs* lowCbs = scheduler.GetCbs(ownerId, lowGate);
@@ -143,7 +143,7 @@ Y_UNIT_TEST_SUITE(TPDiskScheduler) {
 
             scheduler.AddCbs(ownerId, busyGate, MakeCbs("Busy", 1, 10), ++timeNs);
             scheduler.AddCbs(ownerId, secondGate, MakeCbs("Second", 1, secondMaxBudget), ++timeNs);
-            scheduler.UpdateTotalWeight();
+            scheduler.UpdateTotalWeight(timeNs);
 
             NSchLab::TCbs* busyCbs = scheduler.GetCbs(ownerId, busyGate);
             NSchLab::TCbs* secondCbs = scheduler.GetCbs(ownerId, secondGate);
@@ -216,7 +216,7 @@ Y_UNIT_TEST_SUITE(TPDiskScheduler) {
 
         scheduler.AddCbs(busyOwnerId, busyGate, MakeCbs("Busy", 1, 100), ++timeNs);
         scheduler.AddCbs(sparseOwnerId, sparseGate, MakeCbs("Sparse", 1, 100), ++timeNs);
-        scheduler.UpdateTotalWeight();
+        scheduler.UpdateTotalWeight(timeNs);
 
         NSchLab::TCbs* busyCbs = scheduler.GetCbs(busyOwnerId, busyGate);
         NSchLab::TCbs* sparseCbs = scheduler.GetCbs(sparseOwnerId, sparseGate);

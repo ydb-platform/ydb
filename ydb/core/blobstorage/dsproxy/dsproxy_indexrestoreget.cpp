@@ -3,6 +3,7 @@
 #include "dsproxy_quorum_tracker.h"
 #include "dsproxy_blob_tracker.h"
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
+#include <util/generic/bitmap.h>
 #include <util/generic/set.h>
 
 namespace NKikimr {
@@ -20,6 +21,13 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     const bool DoNotReportIndexRestoreGetMissingBlobs;
     const std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> ForceBlockTabletData;
 
+    struct TRequestInfo {
+        TVDiskIdShort VDisk;
+        ui64 QueueId;
+        ui32 FirstQuery;
+        TDynBitMap Pending;
+    };
+    TStackVec<TRequestInfo, TypicalDisksInGroup> RequestInfos;
     THashMap<ui64, TGroupQuorumTracker> QuorumTracker;
     TVector<TBlobStatusTracker> BlobStatus;
     struct TKeepFlagVotes {
@@ -68,6 +76,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     };
     TVector<TKeepFlagVotes> FlagVotes;
     ui32 VGetsInFlight;
+    ui32 NumMismatchesBeforeQuery = 0;
 
     NKikimrBlobStorage::EGetHandleClass GetHandleClass;
 
@@ -84,7 +93,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             << " Reply with status# " << NKikimrProto::EReplyStatus_Name(status)
             << " PendingResult# " << (PendingResult ? PendingResult->ToString().data() : "nullptr"));
         if (status != NKikimrProto::OK) {
-            PendingResult.reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+            PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
             for (ui32 i = 0; i < QuerySize; ++i) {
                 auto& item = PendingResult->Responses[i];
                 item.Status = status;
@@ -126,17 +135,34 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     }
 
     void Handle(TEvBlobStorage::TEvVGetResult::TPtr &ev) {
-        ProcessReplyFromQueue(ev->Get());
-
         const NKikimrBlobStorage::TEvVGetResult &record = ev->Get()->Record;
-
-        Y_ABORT_UNLESS(record.HasStatus());
-        NKikimrProto::EReplyStatus status = record.GetStatus();
-
-        Y_ABORT_UNLESS(record.HasVDiskID());
+        const auto status = record.GetStatus();
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie >= RequestInfos.size() || !TGroupQuorumTracker::IsValidStatus(status)) {
+            ErrorReason = "Unexpected TEvVGetResult in index query";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
+        auto& request = RequestInfos[ev->Cookie];
+        if (request.VDisk != TVDiskIdShort(vdisk) || request.QueueId != record.GetCookie() || request.Pending.Empty()) {
+            ErrorReason = "Unexpected VDisk or cookie in TEvVGetResult for index query";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
+        for (const auto& result : record.GetResult()) {
+            const auto idx = result.GetCookie();
+            const auto id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
+            if (!result.HasCookie() || idx >= QuerySize || idx < request.FirstQuery || !request.Pending.Get(idx - request.FirstQuery) ||
+                    id != Queries[idx].Id || !TBlobStatusTracker::IsValidIndexResult(result, id, vdisk, *Info)) {
+                ErrorReason = "Invalid TEvVGetResult item in index query";
+                return ReplyAndDie(NKikimrProto::ERROR);
+            }
+            request.Pending.Reset(idx - request.FirstQuery);
+        }
+        if (!request.Pending.Empty()) {
+            ErrorReason = "Incomplete TEvVGetResult in index query";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
-        Y_ABORT_UNLESS(VGetsInFlight > 0);
+        ProcessReplyFromQueue(ev->Get());
         --VGetsInFlight;
 
         DSP_LOG_DEBUG_S("DSPI10", "Handle TEvVGetResult"
@@ -144,21 +170,16 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             << " VDiskId# " << vdisk
             << " ev# " << ev->Get()->ToString());
 
-        Y_ABORT_UNLESS(record.HasCookie());
-        const ui64 queueId = record.GetCookie();
-        Y_ABORT_UNLESS(queueId > 0);
-
-        if (FlagVotes.empty() && QuorumTracker.at(queueId).ProcessReply(vdisk, status) == NKikimrProto::ERROR) {
+        if (FlagVotes.empty() && QuorumTracker.at(request.QueueId).ProcessReply(vdisk, status) == NKikimrProto::ERROR) {
             return ReplyAndDie(NKikimrProto::ERROR);
         }
 
         for (const auto& result : record.GetResult()) {
             const TLogoBlobID& blobId = LogoBlobIDFromLogoBlobID(result.GetBlobID());
             const ui32 queryIdx = result.GetCookie();
-            Y_ABORT_UNLESS(queryIdx < QuerySize && blobId == Queries[queryIdx].Id);
             if (!FlagVotes.empty()) {
                 if (status == NKikimrProto::OK) {
-                    const ui32 bit = 1u << Info->GetIdxInSubgroup(vdisk, blobId.Hash());
+                    const ui32 bit = 1u << Info->GetTopology().GetIdxInSubgroup(vdisk, blobId.Hash());
                     FlagVotes[queryIdx].Observe(bit, result, *Info, Info->IsWriteTargetRealm(vdisk.FailRealm));
                 }
                 continue;
@@ -169,13 +190,18 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             doNotKeep |= result.GetDoNotKeep();
         }
 
-        if (!VGetsInFlight) {
+        if (VGetsInFlight) {
+            return;
+        }
+        if (NumMismatchesBeforeQuery != NumRecoveryEpochMismatches) { // the replies can't be combined, get the new ones
+            SendVGets();
+        } else {
             OnEnoughVGetResults();
         }
     }
 
     void OnEnoughVGetResults() {
-        PendingResult.reset(new TEvBlobStorage::TEvGetResult(NKikimrProto::OK, QuerySize, Info->GroupID));
+        PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, QuerySize, Info->GroupID));
         for (ui32 idx = 0; idx < QuerySize; ++idx) {
             if (!FlagVotes.empty()) {
                 auto& response = PendingResult->Responses[idx];
@@ -217,9 +243,9 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
                     blobState == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY) {
                 // Blob is not full, send EvGet to recover it
                 a.Status = NKikimrProto::OK;
-                std::unique_ptr<TEvBlobStorage::TEvGet> get(new TEvBlobStorage::TEvGet(
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
                     Queries[idx].Id, 0, 0, Deadline,
-                    GetHandleClass, true));
+                    GetHandleClass, true);
                 get->Decommission = Decommission;
                 DSP_LOG_DEBUG_S("DSPI12", "OnEnoughVGetResults"
                         << " recoverable blob, id# " << Queries[idx].Id.ToString()
@@ -296,7 +322,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartIndexRestoreGet;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
             true /*mustRestoreFirst*/, true /*isIndexOnly*/, ForceBlockTabletData, IsInternal);
         ev->VerifyKeepFlags = !FlagVotes.empty();
         ev->RestartCounter = counter;
@@ -337,10 +363,7 @@ public:
         if (params.Common.Event->VerifyKeepFlags) {
             FlagVotes.resize(QuerySize);
         } else {
-            BlobStatus.reserve(QuerySize);
-            for (ui32 idx = 0; idx < QuerySize; ++idx) {
-                BlobStatus.emplace_back(Queries[idx].Id, Info.Get());
-            }
+            TrackRecoveryEpochs = true;
         }
 
         // phantom checks are for non-index queries only
@@ -368,6 +391,21 @@ public:
             << " ForceBlockTabletId# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Id) : "")
             << " ForceBlockTabletGeneration# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Generation) : ""));
 
+        SendVGets();
+        Become(&TBlobStorageGroupIndexRestoreGetRequest::StateWait);
+    }
+
+    void SendVGets() {
+        NumMismatchesBeforeQuery = NumRecoveryEpochMismatches;
+        QuorumTracker.clear();
+        BlobStatus.clear();
+        if (FlagVotes.empty()) {
+            BlobStatus.reserve(QuerySize);
+            for (ui32 idx = 0; idx < QuerySize; ++idx) {
+                BlobStatus.emplace_back(Queries[idx].Id, Info.Get());
+            }
+        }
+
         using EQuorum = TBlobStorageGroupInfo::EQuorum;
         const EQuorum quorum = ForceBlockTabletData && ForceBlockTabletData->Generation
             ? EQuorum::ReadWrite : EQuorum::Read;
@@ -381,8 +419,7 @@ public:
 
             auto sendQuery = [&] {
                 if (vget) {
-                    const ui64 cookie = TVDiskIdShort(vd).GetRaw();
-                    SendToQueue(std::move(vget), cookie);
+                    SendToQueue(std::move(vget), RequestInfos.size() - 1);
                     vget.reset();
                     ++VGetsInFlight;
                 }
@@ -398,6 +435,7 @@ public:
                     }
                     if (!vget) {
                         const ui64 cookie = queueId++;
+                        RequestInfos.push_back({vd, cookie, queryIdx, {}});
                         if (FlagVotes.empty()) {
                             QuorumTracker.try_emplace(cookie, Info.Get(), quorum);
                         }
@@ -417,6 +455,8 @@ public:
                     }
                     const ui64 cookie = queryIdx;
                     vget->AddExtremeQuery(id, 0, 0, &cookie);
+                    auto& request = RequestInfos.back();
+                    request.Pending.Set(queryIdx - request.FirstQuery);
                 }
                 if ((queryIdx + 1) % 65536 == 0) {
                     sendQuery();
@@ -426,7 +466,6 @@ public:
             sendQuery();
         }
         Y_ABORT_UNLESS(VGetsInFlight);
-        Become(&TBlobStorageGroupIndexRestoreGetRequest::StateWait);
     }
 
     STATEFN(StateWait) {

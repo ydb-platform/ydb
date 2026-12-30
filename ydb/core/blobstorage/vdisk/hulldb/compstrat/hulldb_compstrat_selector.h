@@ -203,7 +203,7 @@ namespace NKikimr {
                 struct TCancelled {};
 
                 void Yield() {
-                    Send(SelfActorId, new TEvents::TEvWakeup);
+                    Send(SelfActorId, NActors::NewEvent<TEvents::TEvWakeup>());
                     auto ev = WaitForEvent();
                     if (ev->GetTypeRewrite() == TEvents::TSystem::Poison) {
                         throw TCancelled();

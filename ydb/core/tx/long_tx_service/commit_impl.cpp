@@ -55,7 +55,7 @@ namespace NLongTxService {
     private:
         void PassAway() override {
             if (Services.LeaderPipeCache) {
-                Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+                Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             }
             TActor::PassAway();
         }
@@ -63,7 +63,7 @@ namespace NLongTxService {
         void SendAllocateTxId() {
             YDB_LOG_DEBUG("Allocating TxId",
                 {"logPrefix", LogPrefix});
-            Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+            Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
             Become(&TThis::StateAllocateTxId);
         }
 
@@ -116,7 +116,7 @@ namespace NLongTxService {
                 ++data.NumRetries;
                 if (ToRetry.empty()) {
                     TimeoutTimerActorId = CreateLongTimer(TDuration::MilliSeconds(TRetryData::RetryDelayMs),
-                        new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
+                        IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
                 }
                 ToRetry.insert(tabletId);
                 return true;
@@ -437,7 +437,7 @@ namespace NLongTxService {
 
                 if (ToRetry.empty()) {
                     TimeoutTimerActorId = CreateLongTimer(TDuration::MilliSeconds(TRetryData::RetryDelayMs),
-                        new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup()));
+                        IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
                 }
                 ToRetry.insert(tabletId);
                 return true;
@@ -466,12 +466,12 @@ namespace NLongTxService {
 
     private:
         void Finish() {
-            Send(Parent, new TEvPrivate::TEvCommitFinished(Params.TxId, Ydb::StatusIds::SUCCESS));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCommitFinished>(Params.TxId, Ydb::StatusIds::SUCCESS));
             PassAway();
         }
 
         void FinishWithError(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) {
-            Send(Parent, new TEvPrivate::TEvCommitFinished(Params.TxId, status, std::move(issues)));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCommitFinished>(Params.TxId, status, std::move(issues)));
             PassAway();
         }
 

@@ -150,8 +150,8 @@ public:
                 .AddColumnToKey(TableId, KeyTag)
                 .SetRoom(TableId, ColdTier, 2, {2}, 2)
                 .SetRoom(TableId, ArchiveTier, 3, {3}, 3)
-                .AddFamily(TableId, ColdTier, ColdTier)
-                .AddFamily(TableId, ArchiveTier, ArchiveTier)
+                .AddFamily(TableId, ColdTier, ColdTier, /*isNamedTier=*/true)
+                .AddFamily(TableId, ArchiveTier, ArchiveTier, /*isNamedTier=*/true)
                 .SetFamilyBlobs(TableId, ColdTier, 64, 128)
                 .SetFamilyBlobs(TableId, ArchiveTier, 64, 128)
                 .SetCompactionPolicy(TableId, *LevelsPolicy);

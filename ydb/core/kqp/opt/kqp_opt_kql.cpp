@@ -220,7 +220,7 @@ std::pair<TExprBase, TCoAtomList> ExtendInputRowsWithDefaultColumns(const TExprB
                 .Done());
     }
 
-    for (const auto& member : BuildDefaultExpressionMembers(defaultExprColumns, tableDesc, pos, ctx)) {
+    for (const auto& member : BuildDefaultExpressionMembers(defaultExprColumns, tableDesc, rowArg, pos, ctx)) {
         allColumns.push_back(member.Cast<TCoNameValueTuple>().Name());
         allMembers.push_back(member);
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include <ydb/core/local_indexes/bloom/probability.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/skip_index/meta.h>
@@ -18,7 +19,7 @@ private:
     static inline auto Registrator = TFactory::TRegistrator<TIndexMeta>(GetClassNameStatic());
 
     void Initialize() {
-        YDB_LOG_VERIFY(FalsePositiveProbability < 1 && FalsePositiveProbability >= 0.01);
+        YDB_LOG_VERIFY(NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01));
         HashesCount = -1 * std::log(FalsePositiveProbability) / std::log(2);
     }
 
@@ -46,18 +47,20 @@ protected:
             return TConclusionStatus::Fail(
                 "cannot read meta as appropriate class: " + GetClassName() + ". Meta said that class name is " + newMeta.GetClassName());
         }
-        YDB_LOG_VERIFY(FalsePositiveProbability < 1 && FalsePositiveProbability >= 0.01);
+        YDB_LOG_VERIFY(NLocalIndex::NBloom::IsValidFalsePositiveProbability(FalsePositiveProbability, 0.01));
         return TBase::CheckSameColumnsForModification(newMeta);
     }
 
     virtual std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> DoBuildIndexImpl(
         TChunkedBatchReader& reader, const ui32 recordsCount) const override;
 
-    virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) override;
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const override;
 
 public:
     TIndexMeta() = default;
+
+    TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const override;
 
     TIndexMeta(const ui32 indexId, const TString& indexName, const TString& storageId, const bool inheritPortionStorage, const ui32 columnId,
         const double fpProbability, const TReadDataExtractorContainer& dataExtractor,

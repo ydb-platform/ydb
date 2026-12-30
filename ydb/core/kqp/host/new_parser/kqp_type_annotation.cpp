@@ -419,26 +419,7 @@ private:
             bindings.Parameters[name] = parameter;
         }
         TNode body;
-        if (const auto* star = Names.Stars.FindPtr(&expression)) {
-            TExprNode::TListType items;
-            const auto* coalesces = Names.StarCoalesces.FindPtr(&expression);
-            for (const auto id : *star) {
-                if (const auto* inputs = coalesces ? coalesces->FindPtr(id) : nullptr) {
-                    TExprNode::TListType arguments;
-                    for (const auto input : *inputs) {
-                        auto argument = bindColumn(input);
-                        Y_ENSURE(argument, "Missing star column " << input);
-                        arguments.push_back(std::move(argument));
-                    }
-                    items.push_back(Call(pos, "Coalesce", std::move(arguments)));
-                } else {
-                    auto argument = bindColumn(id);
-                    Y_ENSURE(argument, "Missing star column " << id);
-                    items.push_back(std::move(argument));
-                }
-            }
-            body = Ctx.NewList(pos, std::move(items));
-        } else {
+        {
             TAnnotationProfile::TScope loweringProfile(Profile.ScalarLowering, bool(Profile.Span));
             body = LowerExpression(expression, Script, bindings, Ctx, Settings.Expressions);
             if (!body) { throw TAnnotationError{}; }
@@ -1185,11 +1166,22 @@ private:
             }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             const auto* type = Expression(*expression->Expression, {}, EUse::Value);
-            if (type->GetKind() != ETypeAnnotationKind::List
-                || type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
+            if (type->GetKind() != ETypeAnnotationKind::List) {
+                // Computed inputs can retain optional/empty-list wrappers.
+                // Leave their ToList conversion to the legacy frontend.
+                Unsupported(source.Range, "AS_TABLE sources without a list type");
+            }
+            if (type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
                 Error(source.Range, "AS_TABLE expects a list of structs");
             }
             const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+            for (const auto* field : row->GetItems()) {
+                // FIXME: support untyped NULL fields in native AS_TABLE sources.
+                // Typed nullable fields already have a concrete item type.
+                if (field->GetItemType()->GetKind() == ETypeAnnotationKind::Null) {
+                    Unsupported(source.Range, "AS_TABLE fields with Null type");
+                }
+            }
             for (const auto id : SourceColumns[&source]) {
                 const auto& column = Names.Columns[id];
                 auto field = column.Input ? Column(*column.Input) : row->FindItemType(column.Name);

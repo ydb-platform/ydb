@@ -1,8 +1,6 @@
 #include "tls.h"
-#include <util/generic/string.h>
 
-#include <library/cpp/testing/common/env.h>
-#include <string.h>
+#include <util/system/file.h>
 
 namespace NInterconnect {
 
@@ -100,7 +98,7 @@ kUJ9
 -----END CERTIFICATE-----)");
 }
 
-TString GetTempCaPathForTest()
+TTempFile MakeTempCaFileForTest()
 {
     TString ca = R"(-----BEGIN CERTIFICATE-----
 MIIFxzCCA6+gAwIBAgIUWl1eFkYtxF33bxXraEskr3Tw7OcwDQYJKoZIhvcNAQEL
@@ -136,13 +134,9 @@ tjs6dbR3NCCyhWAL6SUGNg9xRkU6PsudE++71IFsvK4J86ZoVv1SYk/jZDL9XIMk
 KCo31N1GAW1wyHCibwsi8jKVLMwvenkpU7XwNiyz/kR2bWzG69Qve5bIzg==
 -----END CERTIFICATE-----
     )";
-    char name[32] = {0};
-    const char* namemask = "ydb-temp-ca-XXXXXX";
-    strncpy(name, namemask, sizeof(name));
-    int fd = mkstemp(name);
-    Y_ABORT_UNLESS(fd > 0);
-    Y_ABORT_UNLESS(write(fd, ca.data(), ca.size()) == (ssize_t)ca.size());
-    return TString(name);
+    TTempFile file(MakeTempName(".", "ydb-temp-ca-", ""));
+    TFile(file.Name(), OpenExisting | WrOnly).Write(ca.data(), ca.size());
+    return file;
 }
 
 }

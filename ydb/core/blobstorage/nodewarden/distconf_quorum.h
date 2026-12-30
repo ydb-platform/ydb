@@ -7,19 +7,18 @@ namespace NKikimr::NStorage {
     bool HasSameConfiguredDrives(const NKikimrBlobStorage::TStorageConfig& lhs, const NKikimrBlobStorage::TStorageConfig& rhs);
     using TConfigVoter = NKikimrBlobStorage::TEvNodeConfigGather::TCollectConfigs::TDiskIdentifier;
     bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs);
+    bool SameConfigVoters(const NKikimrBlobStorage::TConfigVoters& lhs, const NKikimrBlobStorage::TConfigVoters& rhs);
     NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config);
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
         IOutputStream *out = nullptr);
-    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> disks,
-        const TNodeWardenConfig& nwConfig, IOutputStream *out = nullptr);
+    bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigVoters& voters,
+        std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out = nullptr);
 
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,
         bool allowConfigQuorum = false);
 
-    // Drives the disk quorum of the config counts: those of the nodes in the piles requiring config quorum (or in the
-    // single pile given), by pile and datacenter. The quorum of the pile is a strict majority of its datacenters, each
-    // having a strict majority of its drives confirmed.
+    // Each pile needs a majority of active DCs, each with a majority of its drives.
     class TDiskQuorumLayout {
     public:
         using TCounts = std::vector<ui32>; // drives confirmed, by cell
@@ -55,7 +54,7 @@ namespace NKikimr::NStorage {
     bool HasDiskQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, IOutputStream *out, const char *name);
 
-    // Require disk and storage quorum for the proposal and storage quorum for the supplied previous layout.
+    // The previous layout requires storage quorum and, during DC failover, disk quorum too.
     bool HasConfigQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TSuccessfulDisk> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, const NKikimrBlobStorage::TStorageConfig *prev = nullptr,
         TStringStream *out = nullptr);

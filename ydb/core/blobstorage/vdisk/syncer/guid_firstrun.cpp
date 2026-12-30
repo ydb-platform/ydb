@@ -517,7 +517,7 @@ namespace NKikimr {
         void Finish(const TActorContext &ctx) {
             auto guid = FirstRunState.GetGuid();
             Y_VERIFY_S(guid, VCtx->VDiskLogPrefix);
-            ctx.Send(NotifyId, new TEvSyncerGuidFirstRunDone(guid));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerGuidFirstRunDone>(guid));
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(VCtx->VDiskLogPrefix, "TVDiskGuidFirstRunActor: FINISH"));
             SUBLOGLINE(NotifyId, ctx, { stream << "FirstRun: FINISH"; });
             Die(ctx);

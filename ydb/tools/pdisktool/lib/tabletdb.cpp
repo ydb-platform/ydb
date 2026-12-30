@@ -703,13 +703,13 @@ void TTabletBoot::TImpl::FoldSwitches() {
         }
 
         for (auto& bundle : front.Bundles) {
-            if (bundle.LargeGlobIds.empty()) {
+            if (bundle.PageCollections.empty()) {
                 bundle.Load = false;
                 Repeated.Add("A part switch adds a part without page collections",
                     ToString(front.Table));
                 continue;
             }
-            const auto& label = bundle.LargeGlobIds[0].Lead;
+            const auto& label = bundle.PageCollections.front().Label();
             if (bundles.contains(label) || leaving.contains(label)) {
                 bundle.Load = false;
                 Repeated.Add("A part switch adds a part that is already known or was removed",
@@ -740,12 +740,10 @@ void TTabletBoot::TImpl::FoldSwitches() {
 
 bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
     TVector<TIntrusivePtr<TPrivateCollection>> collections;
-    for (auto& largeGlobId : bundle.LargeGlobIds) {
-        if (largeGlobId.Group == NPageCollection::TLargeGlobId::InvalidGroup) {
-            // Storage groups mean nothing without BlobStorage, but a page collection refuses to be
-            // built while the group is still the placeholder value.
-            largeGlobId.Group = 0;
-        }
+    // The offline store looks up blobs by logo, so legacy collections can use group zero.
+    bundle.AddGroups([](const TLogoBlobID&) { return 0u; });
+    for (const auto& id : bundle.PageCollections) {
+        const auto& largeGlobId = id.LargeGlobId;
         TString meta;
         if (!Store.Get(largeGlobId, meta)) {
             Repeated.Add("A page collection meta blob is missing from the input, so the rows of that"
@@ -758,7 +756,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
             return false;
         }
         collections.emplace_back(new TPrivateCollection(new NPageCollection::TPageCollection(
-            largeGlobId, TSharedData::Copy(meta.data(), meta.size()))));
+            id, TSharedData::Copy(meta.data(), meta.size()))));
     }
     if (collections.empty()) {
         return false;
@@ -789,7 +787,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
                 location);
             if (!page) {
                 Repeated.Add("A part cannot be read far enough to be usable, so it is dropped whole",
-                    bundle.LargeGlobIds[0].Lead.ToString());
+                    bundle.PageCollections.front().Label().ToString());
                 return false;
             }
             loaded.emplace_back(location.Offset, location.Size,
@@ -801,7 +799,7 @@ bool TTabletBoot::TImpl::LoadBundle(ui32 table, TSwitch::TBundle& bundle) {
     }
 
     Repeated.Add("A part keeps asking for pages and never finishes loading",
-        bundle.LargeGlobIds[0].Lead.ToString());
+        bundle.PageCollections.front().Label().ToString());
     return false;
 }
 
@@ -838,7 +836,7 @@ void TTabletBoot::TImpl::ApplySwitches() {
                 } catch (...) {
                     Repeated.Add(TStringBuilder() << "A part cannot be loaded: "
                         << CurrentExceptionMessage(),
-                        bundle.LargeGlobIds ? bundle.LargeGlobIds[0].Lead.ToString() : TString("?"));
+                        bundle.PageCollections ? bundle.PageCollections.front().Label().ToString() : TString("?"));
                 }
                 ok ? ++Stats_.BundlesLoaded : ++Stats_.BundlesDropped;
             }

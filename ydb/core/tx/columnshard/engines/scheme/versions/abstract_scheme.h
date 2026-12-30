@@ -105,8 +105,6 @@ public:
     virtual ui32 GetColumnsCount() const = 0;
     ui32 GetIndexesCount() const;
 
-    std::set<ui32> GetPkColumnsIds() const;
-
     static std::set<ui32> GetColumnsWithDifferentDefaults(
         const THashMap<ui64, ISnapshotSchema::TPtr>& schemas, const ISnapshotSchema::TPtr& targetSchema);
 

@@ -36,7 +36,7 @@ TEST(TEmaCounterTest, Simple)
     EXPECT_EQ(TInstant::Zero(), counter.StartTimestamp);
     EXPECT_EQ(20, counter.Count);
     EXPECT_DOUBLE_EQ(10.0 / 60.0, counter.ImmediateRate);
-    // New rate should be considered with weight 1 - e^{-2}, new one with 1/e^{-2}.
+    // One window gives the new rate weight 1 - e^-2 and the previous estimate weight e^-2.
     EXPECT_DOUBLE_EQ(10.0 / 60.0 * (1 - std::exp(-2)) + 0.0 * std::exp(-2), counter.WindowRates[0]);
 }
 
@@ -59,7 +59,7 @@ TEST(TEmaCounterTest, MockTime)
         counter.Update(currentCount, currentTimestamp);
 
         if (index < 60) {
-            EXPECT_FALSE(counter.GetRate(0, TInstant::Zero() + index * sec));
+            EXPECT_FALSE(counter.GetDecayedRate(0, TInstant::Zero() + index * sec));
         }
     }
 
@@ -67,9 +67,10 @@ TEST(TEmaCounterTest, MockTime)
     // Result should be almost 1 (recall that the initial rate value of 0
     // is remembered by EMA for some time).
     EXPECT_NEAR(1.0, counter.WindowRates[0], 1e-3);
-    ASSERT_TRUE(counter.GetRate(0, currentTimestamp));
-    EXPECT_NEAR(1.0, *counter.GetRate(0, currentTimestamp - sec), 1e-3);
-    EXPECT_NEAR(1e-3, *counter.GetRate(0, currentTimestamp + 5 * min), 1e-3); // log2(1e-3) ~ -10. Window is doubled half-decay period.
+    ASSERT_TRUE(counter.GetDecayedRate(0, currentTimestamp));
+    EXPECT_NEAR(1.0, *counter.GetDecayedRate(0, currentTimestamp - sec), 1e-3);
+    // Five windows reduce the rate by e^-10.
+    EXPECT_NEAR(std::exp(-10.0), *counter.GetDecayedRate(0, currentTimestamp - sec + 5 * min), 1e-6);
 
     for (int index = 300; index < 360; ++index, currentTimestamp += sec) {
         currentCount += actualRate;
@@ -79,7 +80,7 @@ TEST(TEmaCounterTest, MockTime)
     EXPECT_DOUBLE_EQ(10.0, counter.ImmediateRate);
     // Actual value would be 8.78, which is quite close to 10.0.
     EXPECT_NEAR(10.0, counter.WindowRates[0], 2.0);
-    EXPECT_TRUE(counter.GetRate(0, currentTimestamp));
+    EXPECT_TRUE(counter.GetDecayedRate(0, currentTimestamp));
 
     for (int index = 360; index < 420; ++index, currentTimestamp += sec) {
         currentCount += actualRate;
@@ -89,7 +90,7 @@ TEST(TEmaCounterTest, MockTime)
     EXPECT_DOUBLE_EQ(10.0, counter.ImmediateRate);
     // Actual value would be 9.83, which is notably close to 10.0.
     EXPECT_NEAR(10.0, counter.WindowRates[0], 0.2);
-    EXPECT_TRUE(counter.GetRate(0, currentTimestamp));
+    EXPECT_TRUE(counter.GetDecayedRate(0, currentTimestamp));
 }
 
 TEST(TEmaCounterTest, RealTime)
@@ -115,7 +116,7 @@ TEST(TEmaCounterTest, RealTime)
         counter.Update(values[index]);
         Sleep(quant);
         if (TInstant::Now() - start < sec * 0.9) {
-            EXPECT_FALSE(counter.GetRate(0));
+            EXPECT_FALSE(counter.GetDecayedRate(0));
         }
     }
 
@@ -132,50 +133,181 @@ TEST(TEmaCounterTest, RealTime)
     Cerr << "Relative error = " << counter.WindowRates[0] / expectedRate - 1.0 << Endl;
 
     EXPECT_NEAR(1, counter.WindowRates[0] / expectedRate, relativeTolerance);
-    EXPECT_TRUE(counter.GetRate(0));
+    EXPECT_TRUE(counter.GetDecayedRate(0));
 }
 
-TEST(TEmaCounterTest, Merge)
+TEST(TEmaCounterTest, MergeMatchesCombinedStream)
 {
-    const auto min = TDuration::Minutes(1);
-    TEmaCounter<i64> base({min});
-    TEmaCounter<i64> delta({min});
+    auto start = TInstant::Seconds(1000);
 
-    auto startTimestamp = TInstant::Now();
+    TEmaCounter<i64> first({TDuration::Minutes(1), TDuration::Hours(1)});
+    first.Update(0, start);
 
-    delta.Count = 1;
-    delta.ImmediateRate = 1.0;
-    delta.WindowRates[0] = 1.0;
-    delta.StartTimestamp = startTimestamp;
-    delta.LastTimestamp = startTimestamp;
+    auto second = first;
+    auto combined = first;
 
-    base.Merge(delta, startTimestamp + 0.5 * min);
+    first.Update(60, start + TDuration::Seconds(60));
+    second.Update(120, start + TDuration::Seconds(30));
 
-    EXPECT_EQ(1, base.Count);
-    EXPECT_EQ(0.0, base.ImmediateRate);
-    EXPECT_EQ(base.LastTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_EQ(base.StartTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_NEAR(0.368, base.WindowRates[0], 1e-3);
+    // The combined rate is 5/s for 30 seconds, then 1/s for 30 seconds, then zero.
+    combined.Update(150, start + TDuration::Seconds(30));
+    combined.Update(180, start + TDuration::Seconds(60));
 
-    delta.Count = 2;
-    delta.WindowRates[0] = 2.0;
+    auto now = start + TDuration::Seconds(90);
 
-    base.Merge(delta);
+    combined.Update(180, now);
+    first.Merge(second, now);
 
-    EXPECT_EQ(3, base.Count);
-    EXPECT_EQ(0.0, base.ImmediateRate);
-    EXPECT_EQ(base.LastTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_EQ(base.StartTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_NEAR(0.968, base.WindowRates[0], 1e-3);
+    EXPECT_EQ(combined.Count, first.Count);
+    for (int index = 0; index < std::ssize(first.WindowRates); ++index) {
+        EXPECT_NEAR(combined.WindowRates[index], first.WindowRates[index], 1e-12);
+    }
+}
 
-    delta.LastTimestamp = startTimestamp + 1.5 * min;
-    base.Merge(delta);
+TEST(TEmaCounterTest, MergeAfterClockRollback)
+{
+    auto start = TInstant::Seconds(1000);
 
-    EXPECT_EQ(3, base.Count);
-    EXPECT_EQ(0.0, base.ImmediateRate);
-    EXPECT_EQ(base.StartTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_EQ(base.LastTimestamp, startTimestamp + 0.5 * min);
-    EXPECT_NEAR(0.968, base.WindowRates[0], 1e-3);
+    TEmaCounter<i64> first({TDuration::Minutes(1)});
+    first.Update(0, start);
+
+    auto second = first;
+
+    first.Update(20, start + TDuration::Seconds(20));
+    second.Update(60, start + TDuration::Seconds(30));
+
+    // At t=30, the first rate decays for ten seconds; the second rate stays unchanged.
+    auto rate = first.WindowRates[0] * std::exp(-10.0 / 30) + second.WindowRates[0];
+
+    auto reverse = second;
+    reverse.Merge(first, start + TDuration::Seconds(25));
+
+    first.Merge(second, start + TDuration::Seconds(25));
+
+    EXPECT_EQ(80, first.Count);
+    EXPECT_NEAR(rate, first.WindowRates[0], 1e-12);
+    EXPECT_NEAR(rate, reverse.WindowRates[0], 1e-12);
+    first.Update(90, start + TDuration::Seconds(40));
+    // The interval starts at t=30, so the rate is (90 - 80) / (40 - 30) = 1.
+    EXPECT_EQ(1, first.ImmediateRate);
+}
+
+TEST(TEmaCounterTest, MergeEmptyHistoryAdvancesToTarget)
+{
+    auto start = TInstant::Seconds(1000);
+    auto window = TDuration::Minutes(1);
+
+    TEmaCounter<i64> counter({window});
+    auto empty = counter;
+
+    counter.Update(0, start);
+    counter.Update(100, start + window);
+
+    auto rate = counter.GetLastRate(0).value();
+
+    counter.Merge(empty, start);
+    EXPECT_EQ(rate, counter.GetLastRate(0));
+    EXPECT_EQ(0, counter.ImmediateRate);
+
+    auto reverse = empty;
+    reverse.Merge(counter, start + 2 * window);
+    counter.Merge(empty, start + 2 * window);
+
+    EXPECT_EQ(100, counter.Count);
+    EXPECT_EQ(100, reverse.Count);
+
+    EXPECT_NEAR(rate * std::exp(-2.0), counter.GetLastRate(0).value(), 1e-12);
+    EXPECT_EQ(counter.GetLastRate(0), reverse.GetLastRate(0));
+
+    counter.Update(160, start + 3 * window);
+    EXPECT_EQ(1, counter.ImmediateRate);
+}
+
+TEST(TEmaCounterTest, MergingEmptyCountersDoesNotStartObservation)
+{
+    auto start = TInstant::Seconds(1000);
+    auto window = TDuration::Minutes(1);
+
+    TEmaCounter<i64> counter({window});
+    auto empty = counter;
+
+    counter.Merge(empty, start);
+    EXPECT_FALSE(counter.LastTimestamp);
+
+    counter.Update(100, start + 2 * window);
+    EXPECT_EQ(0, counter.ImmediateRate);
+    EXPECT_FALSE(counter.GetLastRate(0));
+
+    counter.Update(160, start + 3 * window);
+    EXPECT_EQ(1, counter.ImmediateRate);
+}
+
+TEST(TEmaCounterTest, MergeKeepsLatestWarmupStart)
+{
+    auto start = TInstant::Seconds(1000);
+
+    TEmaCounter<i64> counter({TDuration::Minutes(1)});
+    auto other = counter;
+
+    counter.Update(0, start);
+    other.Update(0, start + TDuration::Seconds(50));
+
+    counter.Update(100, start + TDuration::Seconds(60));
+    counter.Merge(other, start + TDuration::Seconds(60));
+
+    EXPECT_FALSE(counter.GetLastRate(0));
+    EXPECT_TRUE(counter.GetDecayedRate(0, start + TDuration::Seconds(110)));
+}
+
+TEST(TEmaCounterTest, ScalePreservesRateAndCountConsistency)
+{
+    auto start = TInstant::Seconds(1000);
+
+    TEmaCounter<double> counter({TDuration::Minutes(1)});
+    counter.Update(0, start);
+    counter.Update(100, start + TDuration::Seconds(10));
+
+    auto rate = counter.WindowRates[0];
+
+    counter.Scale(0.5);
+    EXPECT_EQ(50, counter.Count);
+    EXPECT_EQ(5, counter.ImmediateRate);
+    EXPECT_EQ(rate * 0.5, counter.WindowRates[0]);
+
+    counter.Update(60, start + TDuration::Seconds(10));
+    EXPECT_EQ(6, counter.ImmediateRate);
+}
+
+TEST(TEmaCounterTest, ScaleOnePreservesLargeIntegerCount)
+{
+    auto start = TInstant::Seconds(1000);
+    i64 count = (static_cast<i64>(1) << 53) + 1;
+
+    TEmaCounter<i64> counter({TDuration::Minutes(1)});
+
+    counter.Update(count, start);
+    counter.Scale(1.0);
+    EXPECT_EQ(count, counter.Count);
+
+    counter.Update(count, start + TDuration::Seconds(10));
+    EXPECT_EQ(0, counter.ImmediateRate);
+}
+
+TEST(TEmaCounterTest, ReadingRatesDoesNotChangeObservations)
+{
+    auto start = TInstant::Seconds(1000);
+    auto window = TDuration::Minutes(1);
+
+    TEmaCounter<i64> counter({window});
+    counter.Update(0, start);
+    counter.Update(100, start + window);
+
+    auto observed = counter.GetLastRate(0).value();
+
+    EXPECT_NEAR(observed * std::exp(-2.0), counter.GetDecayedRate(0, start + 2 * window).value(), 1e-12);
+    // Earlier read timestamps are clamped to the last observation, so there is no additional decay.
+    EXPECT_EQ(observed, counter.GetDecayedRate(0, start));
+    EXPECT_EQ(observed, counter.GetLastRate(0));
 }
 
 TEST(TEmaCounterTest, SameTimestampUpdatesMatchOneBatch)
@@ -203,72 +335,77 @@ TEST(TEmaCounterTest, SameTimestampUpdatesMatchOneBatch)
     incremental.Update(count, now);
     batched.Update(count, now);
     EXPECT_EQ(incremental.ImmediateRate, 0);
-    ASSERT_TRUE(incremental.GetRate(0, now));
-    ASSERT_TRUE(batched.GetRate(0, now));
-    EXPECT_NEAR(*incremental.GetRate(0, now), *batched.GetRate(0, now), 1e-10);
+    ASSERT_TRUE(incremental.GetDecayedRate(0, now));
+    ASSERT_TRUE(batched.GetDecayedRate(0, now));
+    EXPECT_NEAR(*incremental.GetDecayedRate(0, now), *batched.GetDecayedRate(0, now), 1e-10);
 }
 
 TEST(TEmaCounterTest, SameTimestampAtInitializationAndObsoleteUpdates)
 {
     auto start = TInstant::Seconds(1000);
+
     TEmaCounter<i64> counter({TDuration::Seconds(30)});
     counter.Update(10, start);
     counter.Update(20, start);
-    EXPECT_EQ(counter.Count, 20);
-    EXPECT_EQ(counter.ImmediateRate, 0);
-    EXPECT_EQ(counter.WindowRates[0], 0);
+    EXPECT_EQ(20, counter.Count);
+    EXPECT_EQ(0, counter.ImmediateRate);
+    EXPECT_EQ(0, counter.WindowRates[0]);
 
     counter.Update(50, start + TDuration::Seconds(30));
-    EXPECT_EQ(counter.ImmediateRate, 1);
     auto rate = counter.WindowRates[0];
 
     counter.Update(500, start);
-    counter.Update(50, start + TDuration::Seconds(30));
-    EXPECT_EQ(counter.Count, 50);
-    EXPECT_EQ(counter.WindowRates[0], rate);
+    EXPECT_EQ(50, counter.Count);
+    EXPECT_EQ(1, counter.ImmediateRate);
+    EXPECT_DOUBLE_EQ(rate, counter.WindowRates[0]);
+
+    counter.Update(80, start + TDuration::Seconds(30));
+    EXPECT_EQ(2, counter.ImmediateRate);
 }
 
 TEST(TEmaCounterTest, SameTimestampFloatingPointAndCounterReset)
 {
     auto start = TInstant::Seconds(1000);
+
     TEmaCounter<double> counter({TDuration::Seconds(30)});
-    counter.Update(10, start);
-    counter.Update(0, start + TDuration::Seconds(30));
-    EXPECT_EQ(counter.ImmediateRate, 0);
-    counter.Update(0.5, start + TDuration::Seconds(30));
-    EXPECT_NEAR(counter.ImmediateRate, 0.5 / 30, 1e-10);
-    counter.Update(1.5, start + TDuration::Seconds(60));
-    EXPECT_NEAR(counter.ImmediateRate, 1.0 / 30, 1e-10);
+    counter.Update(0, start);
+    counter.Update(30, start + TDuration::Seconds(30));
+    auto reference = counter;
+
+    counter.Update(0, start + TDuration::Seconds(60));
+    EXPECT_EQ(0, counter.ImmediateRate);
+
+    counter.Update(0.5, start + TDuration::Seconds(60));
+    reference.Update(30.5, start + TDuration::Seconds(60));
+    EXPECT_DOUBLE_EQ(0.5 / 30, counter.ImmediateRate);
+    EXPECT_DOUBLE_EQ(reference.WindowRates[0], counter.WindowRates[0]);
+
+    counter.Update(1.5, start + TDuration::Seconds(90));
+    EXPECT_DOUBLE_EQ(1.0 / 30, counter.ImmediateRate);
 }
 
 TEST(TEmaCounterTest, SameTimestampAfterMerging)
 {
-    for (bool useMerge : {false, true}) {
-        SCOPED_TRACE(useMerge);
-        auto start = TInstant::Seconds(1000);
-        TEmaCounter<i64> counter({TDuration::Seconds(30), TDuration::Minutes(5)});
-        auto other = counter;
-        counter.Update(0, start);
-        other.Update(0, start);
-        counter.Update(30, start + TDuration::Seconds(30));
-        other.Update(15, start + TDuration::Seconds(15));
+    auto start = TInstant::Seconds(1000);
 
-        if (useMerge) {
-            counter.Merge(other, start + TDuration::Seconds(30));
-        } else {
-            counter += other;
-        }
-        auto immediateRate = counter.ImmediateRate;
-        auto windowRates = counter.WindowRates;
+    TEmaCounter<i64> counter({TDuration::Seconds(30)});
+    counter.Update(0, start);
+    auto other = counter;
 
-        counter.Update(55, start + TDuration::Seconds(30));
-        EXPECT_EQ(counter.Count, 55);
-        EXPECT_EQ(counter.ImmediateRate, immediateRate);
-        EXPECT_EQ(counter.WindowRates, windowRates);
+    counter.Update(30, start + TDuration::Seconds(30));
+    other.Update(15, start + TDuration::Seconds(15));
+    counter.Merge(other, start + TDuration::Seconds(30));
+    auto rate = counter.WindowRates[0];
 
-        counter.Update(75, start + TDuration::Seconds(60));
-        EXPECT_EQ(counter.ImmediateRate, 20.0 / 30);
-    }
+    // Merge clears the observed interval, so this update only sets a new baseline.
+    // The increment from 45 to 55 does not contribute to the rates.
+    counter.Update(55, start + TDuration::Seconds(30));
+    EXPECT_EQ(55, counter.Count);
+    EXPECT_EQ(0, counter.ImmediateRate);
+    EXPECT_DOUBLE_EQ(rate, counter.WindowRates[0]);
+
+    counter.Update(75, start + TDuration::Seconds(60));
+    EXPECT_DOUBLE_EQ(20.0 / 30, counter.ImmediateRate);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

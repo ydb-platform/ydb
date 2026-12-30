@@ -11,8 +11,6 @@
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_memory_quota.h>
 
-#include <ydb/library/yql/dq/comp_nodes/operator_memory_quota/dq_operator_memory_quota.h>
-
 #include <ydb/library/yql/dq/actors/task_runner/task_runner_actor.h>
 
 #include <ydb/library/yql/dq/runtime/dq_tasks_runner.h>
@@ -25,6 +23,8 @@
 #include <yql/essentials/minikql/mkql_watermark.h>
 
 using namespace NActors;
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DQ_TASK_RUNNER
 
 namespace NYql::NDq {
 
@@ -121,7 +121,7 @@ private:
 
     void PassAway() override {
         if (MemoryQuota) {
-            MemoryQuota->UnbindOperatorQuota(); // the graph dies without a quota, maybe under the execution scope
+            MemoryQuota->UnbindExecutionQuotas();
             MemoryQuota->TryReleaseQuota();
         }
         TaskRunner.Reset();
@@ -162,8 +162,7 @@ private:
 
     void OnContinueRun(TEvContinueRun::TPtr& ev) {
         auto guard = TaskRunner->BindAllocator(MemoryQuota ? MemoryQuota->GetMkqlMemoryLimit() : ev->Get()->MemLimit);
-        // memory hungry operators reach the task memory quota through this thread-local binding
-        TDqOperatorMemoryQuotaScope operatorQuotaScope(MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr);
+        TDqMemoryQuota::TExecutionScope quotaScope(MemoryQuota.Get());
         const auto& inputMap = ev->Get()->AskFreeSpace
             ? Inputs
             : ev->Get()->InputChannels;
@@ -203,7 +202,11 @@ private:
                         TaskRunner->GetSink(sinkId)->Push(NDqProto::TCheckpoint(ev->Get()->CheckpointRequest->Checkpoint));
                     }
                 } catch (const std::exception& e) {
-                    LOG_E("Failed to save state: " << e.what());
+                    YDB_LOG_ERROR("Failed to save state",
+                        {"selfId", SelfId()},
+                        {"txId", TxId},
+                        {"taskId", TaskId},
+                        {"ex", e.what()});
                     mkqlProgramState = nullptr;
                 }
                 StartResumeByCheckpoint();
@@ -299,7 +302,11 @@ private:
         auto wasFinished = ev->Get()->WasFinished;
         if (wasFinished) {
             channel->Finish();
-            LOG_I("output channel with id [" << channelId << "] finished prematurely");
+            YDB_LOG_INFO("Output channel finished prematurely",
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"channelId", channelId});
         }
         int maxChunks = std::numeric_limits<int>::max();
         bool changed = false;
@@ -367,7 +374,11 @@ private:
 
     void MaybeResumeByCheckpoint() {
         if (UnsentCheckpoints > 0) {
-            LOG_T("Pending " << UnsentCheckpoints << " checkpoints to be sent");
+            YDB_LOG_TRACE("Pending checkpoints to be sent",
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"unsentCheckpoints", UnsentCheckpoints});
             return;
         }
         for (const auto& inputId : InputsWithCheckpoints) {
@@ -416,7 +427,11 @@ private:
         ParentId = ev->Sender;
         auto settings = NDq::TDqTaskSettings(&ev->Get()->Task);
         TaskRunner = Factory(Alloc, settings, ev->Get()->StatsMode, [this](const TString& message) {
-            LOG_D(message);
+            YDB_LOG_TRACE(message,
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"unsentCheckpoints", UnsentCheckpoints});
         });
 
         auto& inputs = settings.GetInputs();
@@ -517,7 +532,11 @@ private:
         } else {
             err << ", quota manager NOT assigned";
         }
-        LOG_E("TMemoryLimitExceededException: " << err);
+        YDB_LOG_ERROR("TMemoryLimitExceededException",
+            {"selfId", SelfId()},
+            {"txId", TxId},
+            {"taskId", TaskId},
+            {"err", err});
         TIssue issue(err);
         SetIssueCode(TIssuesIds::KIKIMR_PRECONDITION_FAILED, issue);
         return MakeHolder<TEvDq::TEvAbortExecution>(isHardLimit ? NYql::NDqProto::StatusIds::LIMIT_EXCEEDED : NYql::NDqProto::StatusIds::OVERLOADED, TVector<TIssue>{issue});

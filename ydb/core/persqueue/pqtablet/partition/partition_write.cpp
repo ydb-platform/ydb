@@ -25,6 +25,7 @@
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/folder/path.h>
+#include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/system/byteorder.h>
 #include <ydb/library/actors/core/log.h>
@@ -305,6 +306,11 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
     );
     const auto now = ctx.Now();
 
+    if (SchemaChangeEmittedInCurrentWrite) {
+        SchemaChangeEmittedInCurrentWrite = false;
+        SourceIdStorage.AdvanceSeqNoToReleasedSchemaChanges(LastEmittedSchemaChange);
+    }
+
     for (auto it = PendingSchemaChangeResponses.begin(); it != PendingSchemaChangeResponses.end(); ) {
         auto& pending = *it;
         if (!pending.IsWrite()) {
@@ -409,14 +415,16 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             TMaybe<TRowVersion> scCommittedForDecision;
 
             if (!already && partNo + 1 == totalParts) {
+                const ui64 storedSeqNo = writeResponse.Msg.MaxSeqNo.value_or(seqNo);
+                const ui64 storedOffset = offset + writeResponse.Msg.LogicalMessageCount - 1;
                 if (it == SourceIdStorage.GetInMemorySourceIds().end()) {
                     PQ_ENSURE(!writeResponse.Msg.HeartbeatVersion);
                     PQ_ENSURE(!writeResponse.Msg.SchemaChangeVersion);
                     TabletCounters.Cumulative()[COUNTER_PQ_SID_CREATED].Increment(1);
-                    SourceIdStorage.RegisterSourceId(s, seqNo, offset, CurrentTimestamp, producerEpoch);
+                    SourceIdStorage.RegisterSourceId(s, storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch);
                 } else if (const auto& hbVersion = writeResponse.Msg.HeartbeatVersion) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
                 } else if (const auto& scVersion = writeResponse.Msg.SchemaChangeVersion) {
                     // Snapshot committed before RegisterSourceId: that call can advance
                     // GetCommittedSchemaChangeVersion() (e.g. last source to reach quorum),
@@ -425,15 +433,15 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     if (*scVersion > *scCommittedForDecision) {
                         // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}));
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, storedSeqNo));
                     } else {
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            seqNo, offset, CurrentTimestamp,
+                            storedSeqNo, storedOffset, CurrentTimestamp,
                             TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
                     }
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch));
                 }
 
                 TabletCounters.Cumulative()[COUNTER_PQ_WRITE_OK].Increment(1);
@@ -705,12 +713,6 @@ void TPartition::HandleWriteResponse(const TActorContext& ctx) {
     WriteNewSizeUncompressedFull = 0;
     WriteNewMessages = 0;
     WriteNewMessagesInternal = 0;
-    if (!AppData(ctx)->FeatureFlags.GetEnablePQWriteQuotaAccountingFix()) {
-        // Legacy behavior (pre-LOGBROKER-10680): zero the consumed sizes of the in-flight
-        // quota request, undercounting the consumed write quota in kesus.
-        BlobQuotaSize = 0;
-        MessagesQuotaSize = 0;
-    }
     WriteNewSizeFromSupportivePartitions = 0;
     WriteNewMessagesFromSupportivePartitions = 0;
     UpdateWriteBufferIsFullState(now);
@@ -1344,17 +1346,32 @@ void TPartition::TryCorrectStartOffset(TMaybe<ui64> offset)
 }
 
 void TPartition::SendInfoToAutopartitioningManager(const TWriteMsg& p) {
-    if (!p.Msg.PartitionKeys.empty()) {
-        for (const auto& [partitionKey, size] : p.Msg.PartitionKeys) {
-            AutopartitioningManager->OnWrite(p.Msg.SourceId, size, 1, partitionKey);
-        }
-    } else {
-        AutopartitioningManager->OnWrite(p.Msg.SourceId, p.Msg.Data.size(), 1, p.Msg.ChoosePartitionKey);
+    const auto& msg = p.Msg;
+    const bool isBatch = msg.IsBatch || msg.LogicalMessageCount > 1;
+    // Account for the entire batch on its first part.
+    if (isBatch && msg.PartNo > 0) {
+        return;
+    }
+
+    const ui64 totalSize = isBatch && msg.TotalParts > 1 ? msg.TotalSize : msg.Data.size();
+    const ui64 messageCount = msg.LogicalMessageCount;
+    if (msg.PartitionKeys.empty()) {
+        AutopartitioningManager->OnWrite(msg.SourceId, totalSize, messageCount, msg.ChoosePartitionKey);
+        return;
+    }
+
+    const ui64 keyCount = msg.PartitionKeys.size();
+    const bool hasKeySizes = AnyOf(msg.PartitionKeys, [](const auto& key) { return key.second != 0; });
+    for (ui64 i = 0; i < keyCount; ++i) {
+        const auto& [partitionKey, size] = msg.PartitionKeys[i];
+        const ui64 keySize = hasKeySizes ? size : totalSize / keyCount + (i < totalSize % keyCount);
+        const ui64 keyMessageCount = messageCount / keyCount + (i < messageCount % keyCount);
+        AutopartitioningManager->OnWrite(msg.SourceId, keySize, keyMessageCount, partitionKey);
     }
 }
 
 bool TPartition::ValidateBatchMessage(const TActorContext& ctx, const TWriteMsg& p) {
-    if (p.Msg.LogicalMessageCount <= 1) {
+    if (!p.Msg.IsBatch && p.Msg.LogicalMessageCount <= 1) {
         return true;
     }
 
@@ -1457,7 +1474,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     if (!p.Msg.DisableDeduplication &&
         ((sourceId.SeqNo() && *sourceId.SeqNo() >= p.Msg.SeqNo) || (p.InitialSeqNo && p.InitialSeqNo.value() >= p.Msg.SeqNo))
     ) {
-        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo < *sourceId.SeqNo()
+        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo <= *sourceId.SeqNo()
             && *sourceId.SeqNo() < *p.Msg.MaxSeqNo) {
             CancelOneWriteOnWrite(ctx,
                                     TStringBuilder() << "Batch write for sourceId: " << EscapeC(p.Msg.SourceId)
@@ -1550,7 +1567,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             {"scVersion", *scVersion}
         );
 
-        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data});
+        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data}, p.Msg.SeqNo);
 
         return true;
     }
@@ -1788,7 +1805,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
         sourceId.Update(
             p.Msg.MaxSeqNo.value_or(p.Msg.SeqNo),
-            curOffset,
+            curOffset + p.Msg.LogicalMessageCount - 1,
             CurrentTimestamp,
             p.Msg.ProducerEpoch);
 
@@ -1864,7 +1881,7 @@ void TPartition::AddNewFastWriteBlob(std::pair<TKey, ui32>& res, TEvKeyValue::TE
 void TPartition::SetDeadlinesForWrites(const TActorContext& ctx) {
     LOG_T("TPartition::SetDeadlinesForWrites");
     auto quotaWaitDurationMs = TDuration::MilliSeconds(AppData(ctx)->PQConfig.GetQuotingConfig().GetQuotaWaitDurationMs());
-    if (SubDomainOutOfSpace) {
+    if (IsSubDomainOutOfSpace()) {
         quotaWaitDurationMs = quotaWaitDurationMs ? std::min(quotaWaitDurationMs, SubDomainQuotaWaitDurationMs) : SubDomainQuotaWaitDurationMs;
     }
     if (quotaWaitDurationMs > TDuration::Zero() && QuotaDeadline == TInstant::Zero()) {
@@ -1895,9 +1912,22 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx) {
 
 void TPartition::FilterDeadlinedWrites(const TActorContext& ctx, TMessageQueue& requests)
 {
+    const char* errorMsg = "quota exceeded";
+    if (WaitingForSubDomainQuota()) {
+        if (!SubDomainStorageSpaceKnown) {
+            errorMsg = "database size exceeded";
+        } else if (SubDomainDiskQuotaExceeded && SubDomainStorageSpaceExhausted) {
+            errorMsg = "database disk space quota exceeded. database storage space exhausted";
+        } else if (SubDomainDiskQuotaExceeded) {
+            errorMsg = "database disk space quota exceeded";
+        } else {
+            errorMsg = "database storage space exhausted";
+        }
+    }
+
     TMessageQueue newRequests;
     for (auto& w : requests) {
-        if (!w.IsWrite() || (w.GetWrite().Msg.IgnoreQuotaDeadline && !SubDomainOutOfSpace)) {
+        if (!w.IsWrite() || (w.GetWrite().Msg.IgnoreQuotaDeadline && !IsSubDomainOutOfSpace())) {
             newRequests.emplace_back(std::move(w));
             continue;
         }
@@ -1913,7 +1943,6 @@ void TPartition::FilterDeadlinedWrites(const TActorContext& ctx, TMessageQueue& 
             WriteInflightSize -= msg.Data.size();
         }
 
-        TString errorMsg = SubDomainOutOfSpace ? "database size exceeded" : "quota exceeded";
         ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::OVERLOAD, errorMsg);
     }
     requests = std::move(newRequests);
@@ -2164,6 +2193,7 @@ void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
             ExecRequest(scMsg, *Parameters, PersistRequest.Get());
 
             LastEmittedSchemaChange = schemaChange->Version;
+            SchemaChangeEmittedInCurrentWrite = true;
         }
     }
 
@@ -2194,13 +2224,17 @@ bool TPartition::WaitingForPreviousBlobQuota() const {
     return TopicQuotaRequestCookie != 0;
 }
 
+bool TPartition::IsSubDomainOutOfSpace() const {
+    return !LegacySubDomainClear && (SubDomainDiskQuotaExceeded || SubDomainStorageSpaceExhausted);
+}
+
 bool TPartition::WaitingForSubDomainQuota(const ui64 withSize) const {
-    if (!SubDomainOutOfSpace || !AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
+    if (!IsSubDomainOutOfSpace() || !AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota()) {
         return false;
     }
 
     if (NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS == Config.GetMeteringMode()) {
-        // We allow one message to be written even when the SubDomainOutOfSpace.
+        // Allow one message even when database writes are blocked for space.
         return withSize > 0 || Size() > 0;
     }
 

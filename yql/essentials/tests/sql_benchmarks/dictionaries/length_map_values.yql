@@ -1,0 +1,5 @@
+SELECT
+    DictLength(dictionary) AS value
+FROM
+    Input
+;

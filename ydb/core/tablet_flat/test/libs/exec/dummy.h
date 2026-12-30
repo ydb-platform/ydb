@@ -4,6 +4,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/util_fmt_abort.h>
+#include <ydb/core/tablet_flat/util_fmt_line.h>
 #include <ydb/library/actors/core/actor.h>
 #include <util/system/type_name.h>
 

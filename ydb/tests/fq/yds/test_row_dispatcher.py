@@ -12,6 +12,7 @@ from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
 import requests
+import ydb as ydb_sdk
 
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.fq.streaming_common.common import counter_nodes, get_sensors, monitoring_endpoint
@@ -316,6 +317,32 @@ class TestPqRowDispatcher(TestYdsBase):
         io.stop(query_id)
         io.wait_actor_count('FQ_ROW_DISPATCHER_SESSION', 0)
 
+    @pytest.mark.parametrize('ydb_cluster', [{'enable_shared_reading_structured_json_parsing': True}], indirect=True)
+    @pytest.mark.parametrize('skip_errors', ['false', 'true'])
+    def test_unsupported_dict_key(self, ydb_topics, skip_errors):
+        io = ydb_topics("test_unsupported_dict_key", shared=True)
+        create_input_consumer(io)
+        sql = CONSUMER_PRAGMA + f'''
+            INSERT INTO {io.output}
+            SELECT CAST(DictLength(payload) AS String) FROM {io.input}
+            WITH (
+                FORMAT = json_each_row,
+                `skip.json.errors` = "{skip_errors}",
+                SCHEMA = (payload Dict<Int64, String> NOT NULL)
+            );
+        '''
+        expected = "Dict key type: expected either String, or Utf8, but got Int64"
+        # The dispatcher can reject the schema before or after CREATE returns.
+        try:
+            query_id = io.create_query(sql)
+        except ydb_sdk.issues.Unsupported as error:
+            assert expected in str(error), error
+            return
+
+        assert wait_for(
+            lambda: expected in query_state(io, query_id)['Issues'], timeout_seconds=120, step_seconds=0.5
+        ), query_state(io, query_id)
+
     def test_nested_types(self, ydb_topics):
         io = ydb_topics("test_nested_types", shared=True)
         create_input_consumer(io)
@@ -393,6 +420,34 @@ class TestPqRowDispatcher(TestYdsBase):
 
         io.wait_actor_count("DQ_PQ_READ_ACTOR", 1)
         assert_row_dispatcher_predicate(io, query_id, 'second_key')
+        io.stop(query_id)
+
+    @pytest.mark.parametrize('ydb_cluster', [{'enable_shared_reading_structured_json_parsing': True}], indirect=True)
+    def test_nested_container_round_trip(self, ydb_topics):
+        io = ydb_topics("test_nested_container_round_trip", shared=True)
+        create_input_consumer(io)
+        sql = CONSUMER_PRAGMA + f'''
+            INSERT INTO {io.output}
+            SELECT ToBytes(Unwrap(Json::SerializeJson(Yson::From(data))))
+            FROM {io.input} WITH (
+                FORMAT = json_each_row,
+                SCHEMA = (data List<Struct<id:Int32, tags:Dict<Utf8, List<Int32>?>>> NOT NULL)
+            );
+        '''
+        query_id = io.start(sql)
+        io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
+
+        payloads = [
+            [
+                {"id": 1, "tags": {"ключ": [3, -1, 3], "empty": [], "missing": None}},
+                {"id": 2, "tags": {}},
+            ],
+            [],
+            [{"id": 3, "tags": {"ключ": None, "missing": [0, 7]}}],
+        ]
+        io.write([json.dumps({"data": payload}) for payload in payloads])
+        rows = io.read(len(payloads), topic_path=io.output_topic)
+        assert [json.loads(row) for row in rows] == payloads
         io.stop(query_id)
 
     def test_nested_types_without_predicate(self, ydb_topics):

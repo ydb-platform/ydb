@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/common/simple/kqp_event_ids.h>
 #include <ydb/core/kqp/opt/physical/predicate_collector.h>
 #include <ydb/core/kqp/ut/olap/combinatory/variator.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 #include <ydb/core/testlib/common_helper.h>
@@ -721,8 +722,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         session.Close();
     }
 
-    Y_UNIT_TEST(ScanQueryOltpAndOlap) {
-        auto settings = TKikimrSettings()
+    Y_UNIT_TEST_TWIN(ScanQueryOltpAndOlap, NewRbo) {
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo))
             .SetWithSampleTables(false);
         TKikimrRunner kikimr(settings);
 
@@ -737,6 +738,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         {
             auto it = client.StreamExecuteScanQuery(R"(
                 --!syntax_v1
+                PRAGMA OrderedColumns;
 
                 SELECT a.`resource_id`, a.`timestamp`, t.*
                 FROM `/Root/OltpTable` AS t
@@ -747,7 +749,20 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
             TString result = StreamResultToYson(it);
             Cout << result << Endl;
-            CompareYson(result, R"([[[1u];["Value-001"];["1"];["1"];1000001u];[[2u];["Value-002"];["2"];["2"];1000002u]])");
+            // With PRAGMA OrderedColumns, new RBO preserves the SELECT order by expanding t.*
+            // after resource_id and timestamp. Legacy RBO returns the same values in alphabetical
+            // column order for this query.
+            if (NewRbo) {
+                CompareYson(R"([
+                    [["1"];1000001u;[1u];["Value-001"];["1"]];
+                    [["2"];1000002u;[2u];["Value-002"];["2"]]
+                ])", result);
+            } else {
+                CompareYson(R"([
+                    [[1u];["Value-001"];["1"];["1"];1000001u];
+                    [[2u];["Value-002"];["2"];["2"];1000002u]
+                ])", result);
+            }
         }
     }
 
@@ -1217,6 +1232,81 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         qBuilder << " ORDER BY `timestamp`";
         return qBuilder;
     };
+
+    Y_UNIT_TEST_QUATRO(PredicatePushdownNonFiniteLiterals, FloatColumn, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        const TString type = FloatColumn ? "Float" : "Double";
+        auto tableClient = kikimr.GetTableClient();
+        auto schemeSession = tableClient.CreateSession().GetValueSync().GetSession();
+        const auto createResult = schemeSession.ExecuteSchemeQuery(TStringBuilder() << R"(
+            CREATE TABLE `/Root/nan_filter` (
+                id Uint64 NOT NULL,
+                f )" << type << R"(,
+                PRIMARY KEY(id)
+            ) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto session = queryClient.GetSession().GetValueSync().GetSession();
+        const auto insertResult = session.ExecuteQuery(TStringBuilder()
+            << "UPSERT INTO `/Root/nan_filter` (id, f) VALUES "
+            << "(1ul, " << type << "('-0.0')), "
+            << "(2ul, " << type << "('2.0')), "
+            << "(3ul, NULL), "
+            << "(4ul, " << type << "('NaN')), "
+            << "(5ul, " << type << "('Inf')), "
+            << "(6ul, " << type << "('-Inf'));",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            session = queryClient.GetSession().GetValueSync().GetSession();
+        }
+
+        struct TTestCase {
+            TString Literal;
+            TString EqualRows;
+            TString NotEqualRows;
+        };
+        const TVector<TTestCase> cases = {
+            {type + "('NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('nan')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('-NaN')", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {"CAST('NaN' AS " + type + ")", "[]", "[[1u];[2u];[4u];[5u];[6u]]"},
+            {type + "('Inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('+inf')", "[[5u]]", "[[1u];[2u];[4u];[6u]]"},
+            {type + "('-Inf')", "[[6u]]", "[[1u];[2u];[4u];[5u]]"},
+            {type + "('-0.0')", "[[1u]]", "[[2u];[4u];[5u];[6u]]"},
+            {type + "('2.0')", "[[2u]]", "[[1u];[4u];[5u];[6u]]"},
+        };
+        for (const auto& testCase : cases) {
+            for (const bool equal : {true, false}) {
+                for (const bool pushdown : {false, true}) {
+                    const TString query = TStringBuilder()
+                        << "PRAGMA kikimr.OptEnableOlapPushdown = '" << (pushdown ? "true" : "false") << "'; "
+                        << "SELECT id FROM `/Root/nan_filter` WHERE f " << (equal ? "=" : "<>")
+                        << " " << testCase.Literal << " ORDER BY id;";
+                    const auto explainResult = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                        NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+                    UNIT_ASSERT_C(explainResult.IsSuccess(), query << ": " << explainResult.GetIssues().ToString());
+                    const auto ast = *explainResult.GetStats()->GetAst();
+                    UNIT_ASSERT_VALUES_EQUAL_C(ast.find("KqpOlapFilter") != std::string::npos, pushdown, ast);
+                    NJson::TJsonValue plan;
+                    UNIT_ASSERT_C(NJson::ReadJsonTree(TString(*explainResult.GetStats()->GetPlan()), &plan), query);
+
+                    const auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                    CompareYson(FormatResultSetYson(result.GetResultSet(0)), equal ? testCase.EqualRows : testCase.NotEqualRows);
+                }
+            }
+        }
+    }
 
     Y_UNIT_TEST(PredicatePushdown) {
         constexpr bool logQueries = false;
@@ -2240,8 +2330,8 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
-    Y_UNIT_TEST(PushdownColumnTableAndJoinRawTable) {
-        auto settings = TKikimrSettings()
+    Y_UNIT_TEST_TWIN(PushdownColumnTableAndJoinRawTable, NewRbo) {
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo))
             .SetWithSampleTables(false);
         TKikimrRunner kikimr(settings);
 
@@ -2274,31 +2364,40 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         )").GetValueSync();
         UNIT_ASSERT(res.IsSuccess());
 
-        std::vector<TString> queries = {
-            R"(
-                SELECT result
-                FROM (
-                    SELECT coalesce(t1.b,0) as result from `/Root/t1` as t1
-                    LEFT JOIN `/Root/t2` as t2 on t1.a = t2.c
-                )
-                WHERE result > 0;
-            )"
-        };
-
-        for (ui32 i = 0; i < queries.size(); ++i) {
-            const auto query = queries[i];
-            auto result =
-                session2
-                    .ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain))
-                    .ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
-
-            auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos, TStringBuilder() << "Olap filter not pushed down. Query: " << query);
-
-            result = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), NYdb::NQuery::TExecuteQuerySettings()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
+        // A positive row with no right match must survive the LEFT JOIN too.
+        for (const auto& insert : {
+            "UPSERT INTO `/Root/t1` (a, b) VALUES (1, 10), (2, 20), (3, 0), (4, -1), (5, NULL);",
+            "UPSERT INTO `/Root/t2` (c, d) VALUES (1, 1), (3, 3), (4, 4), (5, 5);"
+        }) {
+            auto write = session2.ExecuteQuery(insert, NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
         }
+
+        const TString query = R"(
+            SELECT result
+            FROM (
+                SELECT COALESCE(t1.b, 0) AS result FROM `/Root/t1` AS t1
+                LEFT JOIN `/Root/t2` AS t2 ON t1.a = t2.c
+            )
+            WHERE result > 0;
+        )";
+        auto explain = session2.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        const TString ast(*explain.GetStats()->GetAst());
+        if (NewRbo) {
+            // The unused unique side is eliminated. The filter runs on blocks from the column scan.
+            UNIT_ASSERT_C(!ast.Contains("/Root/t2"), ast);
+            UNIT_ASSERT_C(ast.Contains("KqpBlockReadOlapTableRanges"), ast);
+            UNIT_ASSERT_C(ast.Contains("BlockCoalesce") && ast.Contains("Greater"), ast);
+            UNIT_ASSERT_C(ast.Contains("BlockCompress"), ast);
+        } else {
+            UNIT_ASSERT_C(ast.Contains("KqpOlapFilter"), ast);
+        }
+
+        auto rows = session2.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(rows.IsSuccess(), rows.GetIssues().ToString());
+        CompareYsonUnordered("[[10];[20]]", FormatResultSetYson(rows.GetResultSet(0)));
     }
 
      Y_UNIT_TEST(DisableBlocksOnColumnsLimit) {
@@ -2559,6 +2658,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             )"
         };
 
+        // The nested CASE is `If(Or($str_param = "One", $str_param = "Two"), ...)`: `Or` over the parameter-only
+        // comparisons is a short-circuit processor on the column shard which materializes a single-row result and breaks
+        // the row space of the filter program (see KqpOlapFilter::ConstantPredicateInIfCondition). Push it as one OlapApply.
         for (ui32 i = 0; i < queries.size(); ++i) {
             const auto query = queries[i];
             auto result =
@@ -2567,7 +2669,12 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                     .ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
             auto ast = *result.GetStats()->GetAst();
-            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos, TStringBuilder() << "Olap filter not pushed down. Query: " << query);
+            UNIT_ASSERT_C(ast.find("KqpOlapFilter") != std::string::npos,
+                TStringBuilder() << "Olap filter not pushed down. Query: " << query << " AST: " << ast);
+            UNIT_ASSERT_C(ast.find("KqpOlapOr") == std::string::npos, ast);
+            if (i > 0) {
+                UNIT_ASSERT_C(ast.find("KqpOlapApply") != std::string::npos, ast);
+            }
         }
     }
 
@@ -2983,6 +3090,77 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
             auto executed = session2.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
             CompareYson(R"([[4;["aa"]]])", FormatResultSetYson(executed.GetResultSet(0)));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(LargeLimitThroughOlapProjection, NewRbo) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(settings);
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/LargeLimitProj` (
+                id Int64 NOT NULL,
+                name Utf8,
+                jsonDoc JsonDocument,
+                PRIMARY KEY (id)
+            )
+            PARTITION BY HASH(id)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto sessionResult = queryClient.GetSession().GetValueSync();
+        NStatusHelpers::ThrowOnError(sessionResult);
+        auto session = sessionResult.GetSession();
+        auto insertResult = session.ExecuteQuery(R"(
+            INSERT INTO `/Root/LargeLimitProj` (id, name, jsonDoc) VALUES
+                (1, 'foo', JsonDocument('{"file":"aa","name":"red"}')),
+                (2, 'foo', JsonDocument('{"file":"aa","name":"blue"}')),
+                (3, 'foo', JsonDocument('{"file":"bb","name":"green"}')),
+                (4, 'bar', JsonDocument('{"file":"aa","name":"gold"}'));
+        )", NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(insertResult.IsSuccess(), insertResult.GetIssues().ToString());
+
+        if (NewRbo) {
+            EnableNewRbo(kikimr);
+            auto newSession = queryClient.GetSession().GetValueSync();
+            NStatusHelpers::ThrowOnError(newSession);
+            session = newSession.GetSession();
+        }
+
+        // 2^32 + 1 used to become a shard limit of one, discarding a matching row.
+        for (const ui64 limit : {ui64(Max<ui32>()) + 2, ui64(Max<ui32>()), ui64(Max<ui32>()) + 1, Max<ui64>()}) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA Kikimr.OptEnableOlapPushdownProjections = "true";
+                SELECT id,
+                    JSON_VALUE(jsonDoc, "$.file") AS file,
+                    JSON_VALUE(jsonDoc, "$.name") AS label
+                FROM `/Root/LargeLimitProj`
+                WHERE name = 'foo' AND JSON_VALUE(jsonDoc, "$.file") = 'aa'
+                LIMIT )" << limit << ";";
+
+            auto explained = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(explained.GetStatus(), EStatus::SUCCESS, explained.GetIssues().ToString());
+            const TString ast(*explained.GetStats()->GetAst());
+            const TOlapPhysicalPlan physical(ast);
+            if (!NewRbo && limit == Max<ui64>()) {
+                // The legacy optimizer removes Take(Uint64_MAX) as an identity.
+                UNIT_ASSERT_C(!physical.HasSetting("ItemsLimit"), ast);
+            } else {
+                physical.CheckItemsLimit(limit);
+            }
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapProjection"), ast);
+            UNIT_ASSERT_C(physical.FindInProcess("KqpOlapFilter"), ast);
+
+            auto executed = session.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(executed.GetStatus(), EStatus::SUCCESS, executed.GetIssues().ToString());
+            CompareYsonUnordered(R"([[1;["aa"];["red"]];[2;["aa"];["blue"]]])",
+                FormatResultSetYson(executed.GetResultSet(0)), query);
         }
     }
 
@@ -6096,8 +6274,9 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
         }
     }
 
-    Y_UNIT_TEST(TruncateColumnTableFails) {
+    Y_UNIT_TEST(TruncateColumnTableFailsWhenDisabled) {
         NKikimrConfig::TFeatureFlags featureFlags;
+        featureFlags.SetEnableTruncateColumnTable(false);
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetFeatureFlags(featureFlags);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();

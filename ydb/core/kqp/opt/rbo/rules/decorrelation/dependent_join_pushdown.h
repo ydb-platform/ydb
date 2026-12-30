@@ -11,18 +11,17 @@ TIntrusivePtr<TOpAggregate> MakeDomainProjection(const TIntrusivePtr<IOperator>&
 // Checks whether we have a free variables.
 bool HasFreeCorrelation(const TIntrusivePtr<IOperator>& op, const TUnorderedIUs& correlatedColumns);
 bool IsNullableIU(const TIntrusivePtr<IOperator>& input, TInfoUnitId iu, TExprContext& ctx);
-// Here we want to support semantics where null == null.
-TJoinIUs MakeNullSafeJoinKeys(TIntrusivePtr<IOperator>& leftInput, TIntrusivePtr<IOperator>& rightInput,
-                              const TJoinIUs& joinKeys, TPositionHandle pos, TRBOContext& ctx,
-                              TPlanProps& props);
+// A NULL domain value identifies a group. Keep this equality on the original keys until physical type selection.
+TJoinIUs MakeNullSafeJoinKeys(const TIntrusivePtr<IOperator>& leftInput, const TIntrusivePtr<IOperator>& rightInput,
+                              const TJoinIUs& joinKeys, TExprContext& ctx);
 
-// Caller IDs -> fresh domain IDs. The caller keeps the primary Replicate port.
+// Caller IDs -> fresh domain IDs. The caller keeps the primary Replicate output.
 struct TSubplanDomain {
     TIntrusivePtr<IOperator> Input;
     TPairedIUs Keys;
 
     // Capture definitions and body/result IDs stay fixed; only capture sources
-    // change to the domain port. Nested scopes have globally distinct local IDs.
+    // change to the domain output. Nested scopes have globally distinct local IDs.
     TIntrusivePtr<IOperator> Bind(TIntrusivePtr<IOperator> body, TPositionHandle pos) &&;
 };
 

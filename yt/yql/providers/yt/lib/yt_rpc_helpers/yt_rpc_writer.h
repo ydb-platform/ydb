@@ -1,6 +1,7 @@
 #pragma once
 
-#include <yt/cpp/mapreduce/interface/io.h>
+#include <yt/cpp/mapreduce/interface/fwd.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/fwd.h>
 
 #include <util/generic/maybe.h>
 #include <util/generic/strbuf.h>
@@ -21,6 +22,7 @@ NYT::TRawTableWriterPtr CreateRpcTableWriter(
     const TString& token,
     const NYT::TRichYPath& path,
     const NYT::TFormat& format,
-    const NYT::TNode& writerOptions);
+    const NYT::TNode& writerOptions,
+    const NYT::TNode& dqWriterOptions);
 
 } // namespace NYql::NDqs

@@ -10,6 +10,8 @@
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
+#include <optional>
+
 #include <util/draft/holder_vector.h>
 #include <util/generic/vector.h>
 #include <util/generic/queue.h>
@@ -269,11 +271,36 @@ public:
         return SeekInternal(key, inclusive ? ESeek::Lower : ESeek::Upper);
     }
 
+    // Call before the first Next. Inspect Row().GetCellOp() for skipped payloads.
+    void SkipBlobPayloads() {
+        State.SkipBlobPayloads();
+    }
+
     EReady Next(ENext mode)
+    {
+        return *NextImpl<false>(mode, 0);
+    }
+
+    // The limit counts skips since iterator creation. On exhaustion GetKey()
+    // identifies the last examined key, so a caller can resume exclusively.
+    std::optional<EReady> NextDataWithSkipLimit(ui64 skipLimit)
+    {
+        return NextImpl<true>(ENext::Data, skipLimit);
+    }
+
+private:
+    template<bool Bounded>
+    std::optional<EReady> NextImpl(ENext mode, ui64 skipLimit)
     {
         TEraseCachingState eraseCache(this);
 
         for (Ready = EReady::Data; Ready == EReady::Data; ) {
+            if (Bounded && Stats.DeletedRowSkips >= skipLimit) {
+                if (ErasedKeysCache && mode == ENext::Data) {
+                    eraseCache.Flush();
+                }
+                return std::nullopt;
+            }
             if (Stage == EStage::Seek) {
                 Ready = Start();
             } else if (Stage == EStage::Done) {
@@ -332,6 +359,7 @@ public:
         return Last();
     }
 
+public:
     EReady Last() const noexcept
     {
         return Ready;

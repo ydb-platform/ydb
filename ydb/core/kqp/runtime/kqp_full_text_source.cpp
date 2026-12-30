@@ -85,6 +85,8 @@
 #include <util/string/escape.h>
 
 #include <cmath>
+#include <numeric>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -108,6 +110,8 @@ constexpr double B_FACTOR_DEFAULT = 0.75;
 constexpr double EPSILON = 1e-6;
 
 ui32 gFulltextPostingReadMaxBytesWithLimit = 1 << 20;
+constexpr ui32 InitialRegexPostingReadBytes = 64_KB;
+constexpr ui32 InitialProbePostingReadBytes = 4_KB;
 
 // Sentinel column index used in ResultCellIndices to indicate that the column
 // should be filled with the computed BM25 relevance score rather than a table cell.
@@ -790,11 +794,21 @@ class TTokenStream {
 protected:
     bool ReadFinished = false;
 public:
+    struct TProbeSample {
+        bool Complete = false;
+        double Priority = 0.0;
+        size_t Term = 0;
+
+        auto operator<=>(const TProbeSample&) const = default;
+    };
+
     virtual ~TTokenStream() = default;
     virtual bool IsEof() = 0;
     void SetReadFinished() {
         ReadFinished = true;
     }
+    virtual std::optional<ui64> GetCompletePostingBound() const = 0;
+    virtual TProbeSample Sample(size_t term) const = 0;
     virtual TVector<TCell> GetResumeKey() const = 0;
     virtual std::pair<ui64, ui64> GetStats() const = 0;
     virtual ui32 GetUnprocessedDocumentCount() const = 0;
@@ -849,6 +863,25 @@ public:
 
     std::pair<ui64, ui64> GetStats() const override {
         return {Rows, Bytes};
+    }
+
+    std::optional<ui64> GetCompletePostingBound() const override {
+        return this->ReadFinished ? std::optional<ui64>{Rows} : std::nullopt;
+    }
+
+    typename TTokenStream<TDocId>::TProbeSample Sample(size_t term) const override {
+        if (this->ReadFinished) {
+            return {true, -static_cast<double>(Rows), term};
+        }
+        using TUnsigned = std::make_unsigned_t<TDocId>;
+        TDocId first = MaxKeySet ? MaxKey : 0;
+        if (UnprocessedDocumentCount > 0) {
+            first = GetLeastDocId();
+        }
+        const ui64 span = MaxKeySet
+            ? static_cast<TUnsigned>(MaxKey) - static_cast<TUnsigned>(first)
+            : 0;
+        return {false, (static_cast<double>(span) + 1.0) / std::max<ui64>(1, Rows), term};
     }
 
     ui32 GetUnprocessedDocumentCount() const override {
@@ -1034,6 +1067,22 @@ public:
         return {Rows, Bytes};
     }
 
+    std::optional<ui64> GetCompletePostingBound() const override {
+        // Each encoded ID takes at least one byte, even in a delta segment.
+        return this->ReadFinished ? std::optional<ui64>{Bytes} : std::nullopt;
+    }
+
+    typename TTokenStream<TDocId>::TProbeSample Sample(size_t term) const override {
+        if (this->ReadFinished) {
+            return {true, -static_cast<double>(Bytes), term};
+        }
+        // Static segments hold comparable numbers of IDs. More key space per
+        // segment suggests a sparser list. Unsigned subtraction also handles signed keys crossing zero.
+        using TUnsigned = std::make_unsigned_t<TDocId>;
+        const auto span = static_cast<TUnsigned>(ResumeMaxId) - static_cast<TUnsigned>(CurDocId);
+        return {false, static_cast<double>(span) / std::max<ui64>(1, Rows), term};
+    }
+
     ui32 GetUnprocessedDocumentCount() const override {
         return Started ? 1 : 0; // absolute number seems to be not required
     }
@@ -1210,6 +1259,7 @@ protected:
     typename THeapEntry::TCompare DocIdCompare;
     const bool WithFrequencies;
     ui64 FinishedTokens = 0;
+    bool PendingCancellation = false;
     std::vector<ui32> MatchedTokens;
 
 public:
@@ -1236,9 +1286,17 @@ public:
 
     virtual bool Done() const = 0;
 
-    bool NeedsInput(ui64 tokenIndex) const {
+    virtual bool TermDone(ui64) const {
+        return Done();
+    }
+
+    bool TakePendingCancellation() {
+        return std::exchange(PendingCancellation, false);
+    }
+
+    virtual bool NeedsInput(ui64 tokenIndex) const {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
-        return Streams[tokenIndex]->GetUnprocessedDocumentCount() == 0;
+        return Streams[tokenIndex]->GetUnprocessedDocumentCount() == 0 && !TermDone(tokenIndex);
     }
 
     std::pair<ui64, ui64> GetStats() const {
@@ -1285,8 +1343,12 @@ public:
  *        needs more data (return -1).
  *   3. When all streams agree on the same doc_id, emit a match.
  *
- * Done() is true as soon as ANY stream is fully exhausted, since AND requires
- * all streams.
+ * Unscored searches stop at the first exhausted stream. Scoring requires
+ * reading all postings to compute document frequencies.
+ *
+ * When a query retains a residual postfilter, unscored searches may probe a
+ * selective subset of posting streams first and fall back to the full
+ * intersection after a bounded number of candidates.
  *
  * The "ready" concept: a stream is "ready" when it has buffered data to read.
  * Streams without data are implicitly waiting for the next TEvReadResult.
@@ -1302,11 +1364,128 @@ class TAndOptimizedMergeAlgorithm : public IMergeAlgorithm<TDocId> {
     using TBase::WithFrequencies;
 
     std::deque<ui32> ReadyStreams;
+    std::deque<ui32> PausedReady;
+    TVector<size_t> ProbeTerms;
+    std::vector<bool> ProbeTermSet;
+    const bool StopOnFirstEof;
+    size_t ProbeBudget = FulltextProbeCandidateBudget;
+    bool SelectProbePending = false;
+    bool ProbeActive = false;
+
+    bool IsActiveTerm(ui32 term) const {
+        return !ProbeActive || ProbeTermSet[term];
+    }
+
+    size_t ActiveTermCount() const {
+        return ProbeActive ? ProbeTerms.size() : static_cast<size_t>(TokenCount);
+    }
+
+    void PushReady(ui32 term) {
+        if (IsActiveTerm(term)) {
+            ReadyStreams.push_back(term);
+        } else {
+            PausedReady.push_back(term);
+        }
+    }
+
+    void NoteEof() {
+        if (StopOnFirstEof && TokenCount > 1) {
+            this->PendingCancellation = true;
+        }
+        FinishedTokens++;
+    }
+
+    void OnStreamEof(TTokenStream<TDocId>& stream) {
+        if (stream.IsEof()) {
+            NoteEof();
+        }
+    }
+
+    void StartProbe(TVector<size_t>&& terms) {
+        ProbeTerms = std::move(terms);
+        ProbeTermSet.assign(TokenCount, false);
+        for (size_t term : ProbeTerms) {
+            ProbeTermSet[term] = true;
+        }
+        ProbeActive = true;
+        ProbeBudget = FulltextProbeCandidateBudget;
+        std::deque<ui32> activeReady;
+        while (!ReadyStreams.empty()) {
+            ui32 term = ReadyStreams.front();
+            ReadyStreams.pop_front();
+            if (ProbeTermSet[term]) {
+                activeReady.push_back(term);
+            } else {
+                PausedReady.push_back(term);
+            }
+        }
+        ReadyStreams.swap(activeReady);
+    }
+
+    void RestoreFullTerms() {
+        ProbeActive = false;
+        ProbeTermSet.clear();
+        ProbeTerms.clear();
+        while (!PausedReady.empty()) {
+            ReadyStreams.push_back(PausedReady.front());
+            PausedReady.pop_front();
+        }
+    }
+
+    void SelectProbeTerms() {
+        constexpr ui64 ProbeSparsityFactor = 4;
+        TVector<size_t> complete;
+        for (size_t term = 0; term < Streams.size(); ++term) {
+            if (Streams[term]->GetCompletePostingBound()) {
+                complete.push_back(term);
+            }
+        }
+        // Complete postings are already buffered, so intersecting them first
+        // avoids touching the remaining unread posting lists.
+        if (!complete.empty() && complete.size() < Streams.size()) {
+            StartProbe(std::move(complete));
+            return;
+        }
+        // Otherwise prefer a sparse prefix of incomplete streams when their
+        // selectivity clearly differs from the densest posting.
+        TVector<typename TTokenStream<TDocId>::TProbeSample> samples;
+        for (size_t term = 0; term < Streams.size(); ++term) {
+            if (!Streams[term]->GetCompletePostingBound()) {
+                samples.push_back(Streams[term]->Sample(term));
+            }
+        }
+        if (samples.size() < 2) {
+            return;
+        }
+        Sort(samples, [](const auto& a, const auto& b) { return a.Priority > b.Priority; });
+        const double densest = std::max(1.0, samples.back().Priority);
+        TVector<size_t> selected;
+        for (const auto& sample : samples) {
+            if (sample.Priority <= ProbeSparsityFactor * densest) {
+                break;
+            }
+            selected.push_back(sample.Term);
+        }
+        if (!selected.empty() && selected.size() < Streams.size()) {
+            StartProbe(std::move(selected));
+        }
+    }
 
 public:
-    TAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams, bool withFrequencies, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+    TAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
+        bool withFrequencies, bool allowProbe, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
         : TBase(std::move(streams), std::numeric_limits<ui64>::max(), withFrequencies, keyColumnTypes)
+        , StopOnFirstEof(!withFrequencies)
     {
+        SelectProbePending = allowProbe && !WithFrequencies && Streams.size() > 1;
+    }
+
+    bool NeedsInput(ui64 tokenIndex) const override {
+        YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
+        if (ProbeActive && !ProbeTermSet[tokenIndex]) {
+            return false;
+        }
+        return TBase::NeedsInput(tokenIndex);
     }
 
     void AddResult(ui64 tokenIndex, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
@@ -1319,7 +1498,7 @@ public:
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
         stream->AddResult(std::move(msg));
         if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
-            ReadyStreams.push_back(tokenIndex);
+            PushReady(tokenIndex);
         }
     }
 
@@ -1329,15 +1508,15 @@ public:
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
         stream->SetReadFinished();
         if (stream->IsEof()) {
-            FinishedTokens++;
+            NoteEof();
         } else if (wasEmpty) {
             // Compact token may become non-empty after it's marked with ReadFinished
-            ReadyStreams.push_back(tokenIndex);
+            PushReady(tokenIndex);
         }
     }
 
     bool Done() const override {
-        return FinishedTokens == TokenCount;
+        return StopOnFirstEof ? FinishedTokens > 0 : FinishedTokens == TokenCount;
     }
 
     // Move all currently matched streams past their current entry.
@@ -1348,17 +1527,17 @@ public:
             YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
             auto& stream = Streams[tokenIndex];
             if (bool hasMore = stream->MoveToNext(); hasMore) {
-                ReadyStreams.push_back(tokenIndex);
+                PushReady(tokenIndex);
             }
-
-            if (stream->IsEof()) {
-                FinishedTokens++;
-            }
+            OnStreamEof(*stream);
         }
         MatchedTokens.clear();
     }
 
     void ConsumeRest() {
+        if (StopOnFirstEof) {
+            return;
+        }
         for(ui32 tokenIndex : ReadyStreams) {
             MatchedTokens.push_back(tokenIndex);
         }
@@ -1368,9 +1547,7 @@ public:
             auto& stream = Streams[tokenIndex];
             while (stream->MoveToNext()) {
             }
-            if (stream->IsEof()) {
-                FinishedTokens++;
-            }
+            OnStreamEof(*stream);
         }
         MatchedTokens.clear();
     }
@@ -1397,9 +1574,7 @@ public:
             }
 
             if (bool hasMore = stream->MoveToNext(); !hasMore) {
-                if (stream->IsEof()) {
-                    FinishedTokens++;
-                }
+                OnStreamEof(*stream);
                 return -1;
             }
 
@@ -1412,8 +1587,27 @@ public:
             return std::vector<TDocInfoPtr>();
         }
 
+        if (SelectProbePending) {
+            if (Done()) {
+                ConsumeRest();
+                return std::vector<TDocInfoPtr>();
+            }
+            bool allBuffered = true;
+            for (const auto& stream : Streams) {
+                if (!stream->GetUnprocessedDocumentCount()) {
+                    allBuffered = false;
+                    break;
+                }
+            }
+            if (!allBuffered) {
+                return {};
+            }
+            SelectProbeTerms();
+            SelectProbePending = false;
+        }
+
         std::vector<TDocInfoPtr> matches;
-        while (matches.size() < maxMatches && MatchedTokens.size() + ReadyStreams.size() == TokenCount) {
+        while (matches.size() < maxMatches && MatchedTokens.size() + ReadyStreams.size() == ActiveTermCount()) {
             YQL_ENSURE(ReadyStreams.size() > 0, "ReadyStreams must be non-empty");
             if (MatchedTokens.empty()) {
                 MatchedTokens.push_back(ReadyStreams.front());
@@ -1423,7 +1617,7 @@ public:
             YQL_ENSURE(MatchedTokens.back() < Streams.size(), "Matched token index out of bounds");
             TDocId candidate = Streams[MatchedTokens.back()]->GetLeastDocId();
 
-            while (!ReadyStreams.empty()) {
+            while (!ReadyStreams.empty() && !Done()) {
                 int compareSign = JumpToBest(candidate);
                 if (compareSign < 0) {
                     break;
@@ -1432,7 +1626,7 @@ public:
                 }
             }
 
-            if (MatchedTokens.size() < TokenCount || FinishedTokens > 0) {
+            if (MatchedTokens.size() < ActiveTermCount() || FinishedTokens > 0) {
                 break;
             }
 
@@ -1445,7 +1639,11 @@ public:
                 }
             }
 
+            const bool probeMatch = ProbeActive;
             AdvanceStreams();
+            if (probeMatch && --ProbeBudget == 0) {
+                RestoreFullTerms();
+            }
 
             matches.push_back(std::move(match));
         }
@@ -1472,6 +1670,193 @@ TRegexPostingExpr BindRegexTerms(const NFulltext::TRegexCandidates& expr, const 
     return bound;
 }
 
+// Each branch owns its streams. General Boolean expressions and shared terms use the heap merge.
+static TVector<TVector<size_t>> DisjointRegexBranches(const TVector<TRegexPostingExpr>& patterns, size_t tokenCount) {
+    using EOp = TRegexPostingExpr::EOp;
+    if (patterns.size() != 1 || patterns.front().Op != EOp::Or) {
+        return {};
+    }
+    TVector<TVector<size_t>> branches;
+    std::vector<bool> seen(tokenCount);
+    bool hasIntersection = false;
+    for (const auto& branch : patterns.front().Children) {
+        if (branch.Op != EOp::Term && (branch.Op != EOp::And || branch.Children.empty() ||
+                !AllOf(branch.Children, [](const auto& child) { return child.Op == EOp::Term; }))) {
+            return {};
+        }
+        auto& terms = branches.emplace_back();
+        branch.ForEachTerm([&](size_t term) { terms.push_back(term); });
+        hasIntersection |= terms.size() > 1;
+        for (size_t term : terms) {
+            if (seen[term]) {
+                return {};
+            }
+            seen[term] = true;
+        }
+    }
+    if (!hasIntersection || !AllOf(seen, [](bool present) { return present; })) {
+        return {};
+    }
+    return branches;
+}
+
+// A disjoint OR merges the ascending heads of several intersections and emits
+// an ID once when multiple branches agree.
+template <typename TDocId>
+class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId> {
+    using TBase = IMergeAlgorithm<TDocId>;
+    using TDocInfoPtr = typename TBase::TDocInfoPtr;
+    using TBase::Streams;
+
+    struct TBranch {
+        TVector<size_t> Terms;
+        std::optional<TDocId> Head;
+        bool Finished = false;
+    };
+    TVector<TBranch> Branches;
+    TVector<size_t> BranchByTerm;
+
+    void CheckEof(size_t term) {
+        if (Streams[term]->IsEof()) {
+            auto& branch = Branches[BranchByTerm[term]];
+            branch.Finished = true;
+            if (branch.Terms.size() > 1) {
+                this->PendingCancellation = true;
+            }
+        }
+    }
+
+    bool Advance(size_t term) {
+        if (Streams[term]->MoveToNext()) {
+            return true;
+        }
+        CheckEof(term);
+        return false;
+    }
+
+    std::optional<TDocId> Intersect(TBranch& branch) {
+        TDocId target = std::numeric_limits<TDocId>::lowest();
+        size_t equal = 0;
+        // A full turn at the same ID proves a match. An empty buffer needs more input.
+        while (!branch.Finished) {
+            for (size_t term : branch.Terms) {
+                auto& stream = *Streams[term];
+                if (!stream.GetUnprocessedDocumentCount()) {
+                    return {};
+                }
+                auto id = stream.GetLeastDocId();
+                while (id < target) {
+                    if (!Advance(term)) {
+                        return {};
+                    }
+                    id = stream.GetLeastDocId();
+                }
+                if (id > target) {
+                    target = id;
+                    equal = 0;
+                }
+                if (++equal == branch.Terms.size()) {
+                    return target;
+                }
+            }
+        }
+        return {};
+    }
+
+    void Consume(TBranch& branch) {
+        branch.Head.reset();
+        for (size_t term : branch.Terms) {
+            if (!Advance(term) && branch.Finished) {
+                break;
+            }
+        }
+    }
+
+    std::optional<TDocId> PopMatch() {
+        if (Branches.size() == 1) {
+            auto& branch = Branches.front();
+            auto match = Intersect(branch);
+            if (match) {
+                Consume(branch);
+            }
+            return match;
+        }
+
+        std::optional<TDocId> next;
+        bool waiting = false;
+        for (auto& branch : Branches) {
+            if (branch.Finished) {
+                continue;
+            }
+            if (!branch.Head) {
+                branch.Head = Intersect(branch);
+                if (!branch.Head) {
+                    waiting |= !branch.Finished;
+                    continue;
+                }
+            }
+            if (!next || *branch.Head < *next) {
+                next = branch.Head;
+            }
+        }
+        // Advance independent intersections together, but emit only once every live head is known.
+        if (waiting) {
+            return {};
+        }
+        if (next) {
+            for (auto& branch : Branches) {
+                if (branch.Head == next) {
+                    Consume(branch);
+                }
+            }
+        }
+        return next;
+    }
+
+public:
+    TDisjointAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
+        TVector<TVector<size_t>>&& branches, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+        : TBase(std::move(streams), std::numeric_limits<ui64>::max(), false, keyColumnTypes)
+        , BranchByTerm(Streams.size())
+    {
+        for (auto& terms : branches) {
+            for (size_t term : terms) {
+                BranchByTerm[term] = Branches.size();
+            }
+            Branches.push_back({.Terms = std::move(terms)});
+        }
+    }
+
+    void AddResult(ui64 term, std::unique_ptr<TEvDataShard::TEvReadResult> msg) override {
+        Streams[term]->AddResult(std::move(msg));
+    }
+
+    void FinishTokenStream(ui64 term) override {
+        Streams[term]->SetReadFinished();
+        CheckEof(term);
+    }
+
+    bool TermDone(ui64 term) const override {
+        return Branches[BranchByTerm[term]].Finished;
+    }
+
+    bool Done() const override {
+        return AllOf(Branches, [](const auto& branch) { return branch.Finished; });
+    }
+
+    std::vector<TDocInfoPtr> FindMatches(size_t maxMatches) override {
+        std::vector<TDocInfoPtr> matches;
+        while (matches.size() < maxMatches) {
+            auto id = PopMatch();
+            if (!id) {
+                break;
+            }
+            matches.emplace_back(MakeIntrusive<TDocumentInfo<TDocId>>(*id));
+        }
+        return matches;
+    }
+};
+
 /**
  * TDefaultMergeAlgorithm -- min-heap merge for OR / minimum_should_match.
  *
@@ -1484,8 +1869,8 @@ TRegexPostingExpr BindRegexTerms(const NFulltext::TRegexCandidates& expr, const 
  *   3. If the number of matching streams >= MinShouldMatch, emit a match.
  *   4. Advance each consumed stream and re-insert into the heap.
  *
- * Done() is true when the number of non-exhausted streams drops below
- * MinShouldMatch (no future document can satisfy the threshold).
+ * An unscored regex merge can finish once the remaining streams cannot satisfy
+ * its posting expression. Scoring needs the full stream frequencies.
  */
 template <typename TDocId>
 class TDefaultMergeAlgorithm : public IMergeAlgorithm<TDocId> {
@@ -1505,6 +1890,22 @@ class TDefaultMergeAlgorithm : public IMergeAlgorithm<TDocId> {
     size_t RequiredCount = 0;
     TVector<TRegexPostingExpr> RegexPatterns;
     std::vector<bool> Present;
+    const bool CanFinishRegexEarly;
+    bool RegexExhausted = false;
+
+    bool MatchesRegexPatterns(const auto& hasTerm) const {
+        return AllOf(RegexPatterns, [&](const auto& pattern) { return pattern.Matches(hasTerm); });
+    }
+
+    void OnTokenEof(size_t tokenIndex) {
+        ++FinishedTokens;
+        // An unread or buffered posting can still match a future document.
+        if (CanFinishRegexEarly && (RequiredTokens[tokenIndex] ||
+                !MatchesRegexPatterns([&](size_t term) { return !Streams[term]->IsEof(); }))) {
+            RegexExhausted = true;
+            this->PendingCancellation = true;
+        }
+    }
 
     // The heap groups all posting streams for a document before this check.
     bool MatchesRegex(const std::vector<size_t>& matchedTokens) {
@@ -1514,9 +1915,7 @@ class TDefaultMergeAlgorithm : public IMergeAlgorithm<TDocId> {
         for (size_t index : matchedTokens) {
             Present[index] = true;
         }
-        const bool matches = AllOf(RegexPatterns, [&](const auto& pattern) {
-            return pattern.Matches([&](size_t index) { return Present[index]; });
-        });
+        const bool matches = MatchesRegexPatterns([&](size_t index) { return Present[index]; });
         for (size_t index : matchedTokens) {
             Present[index] = false;
         }
@@ -1526,12 +1925,13 @@ class TDefaultMergeAlgorithm : public IMergeAlgorithm<TDocId> {
 public:
     TDefaultMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
         std::vector<bool>&& requiredTokens, ui64 minShouldMatch, TVector<TRegexPostingExpr>&& regexPatterns,
-        bool withFrequencies, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+        bool withFrequencies, bool compactUnscored, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
         : TBase(std::move(streams), minShouldMatch, withFrequencies, keyColumnTypes)
         , MergeQueue(DocIdCompare)
         , RequiredTokens(std::move(requiredTokens))
         , RegexPatterns(std::move(regexPatterns))
         , Present(RegexPatterns.empty() ? 0 : TokenCount)
+        , CanFinishRegexEarly(compactUnscored && !RegexPatterns.empty())
     {
         YQL_ENSURE(RequiredTokens.size() == Streams.size());
         for (bool& req: RequiredTokens) {
@@ -1559,21 +1959,22 @@ public:
         bool wasEmpty = stream->GetUnprocessedDocumentCount() == 0;
         stream->SetReadFinished();
         if (stream->IsEof()) {
-            FinishedTokens++;
+            OnTokenEof(tokenIndex);
         } else if (wasEmpty && stream->GetUnprocessedDocumentCount() > 0) {
             MergeQueue.push(THeapEntry(tokenIndex, stream->GetLeastDocId()));
         }
     }
 
     virtual bool Done() const override {
-        return FinishedTokens == TokenCount;
+        return RegexExhausted || FinishedTokens == TokenCount;
     }
 
     std::vector<TDocInfoPtr> FindMatches(size_t maxMatches) override {
         std::vector<TDocInfoPtr> matches;
         std::vector<size_t> matchedTokens;
         size_t matchedRequired = 0;
-        while(matches.size() < maxMatches && !MergeQueue.empty() && MergeQueue.size() + FinishedTokens == TokenCount) {
+        while (!RegexExhausted && matches.size() < maxMatches && !MergeQueue.empty() &&
+                MergeQueue.size() + FinishedTokens == TokenCount) {
             THeapEntry doc = std::move(MergeQueue.top());
             matchedTokens.clear();
             matchedTokens.push_back(doc.WordIndex);
@@ -1607,7 +2008,7 @@ public:
                 }
 
                 if (token->IsEof()) {
-                    FinishedTokens++;
+                    OnTokenEof(tokenIndex);
                 }
             }
         }
@@ -1866,6 +2267,7 @@ struct TReadInfo {
     ui64 LastSeqNo = 0;  // Last received sequence number (for flow control)
     ui32 MaxRows = 0;    // Quota to restore on ack; 0 = use default
     ui32 MaxBytes = 0;   // Quota to restore on ack; 0 = use default
+    ui32 FirstAckMaxBytes = 0; // Bound the first refill after a small probe sample
     bool PendingAck = false;
     bool RetryScheduled = false;
 };
@@ -2110,9 +2512,11 @@ public:
         if (readInfo.MaxRows) {
             request->Record.SetMaxRows(readInfo.MaxRows);
         }
-        if (readInfo.MaxBytes) {
-            request->Record.SetMaxBytes(readInfo.MaxBytes);
+        const ui32 ackMaxBytes = readInfo.FirstAckMaxBytes ? readInfo.FirstAckMaxBytes : readInfo.MaxBytes;
+        if (ackMaxBytes) {
+            request->Record.SetMaxBytes(ackMaxBytes);
         }
+        readInfo.FirstAckMaxBytes = 0;
         Counters->SentIteratorAcks->Inc();
         auto shardInfoIt = ReadsByShardId.find(shardId);
         if (shardInfoIt != ReadsByShardId.end()) {
@@ -2138,7 +2542,7 @@ public:
 
     // Send a TEvRead request to the target shard via PipeCache, tracking
     // the read in our internal maps. Creates a pipe on first contact with a shard.
-    void SendEvRead(ui64 shardId, std::unique_ptr<TEvDataShard::TEvRead>& request, TReadInfo readInfo) {
+    void SendEvRead(ui64 shardId, std::unique_ptr<TEvDataShard::TEvRead>& request, TReadInfo readInfo, ui32 initialMaxBytes = 0) {
         auto& record = request->Record;
         auto readId = request->Record.GetReadId();
         const bool needToCreatePipe = PipesCreated.insert(shardId).second;
@@ -2146,6 +2550,12 @@ public:
         // Remember the quota to restore it on every ack
         readInfo.MaxRows = record.GetMaxRows();
         readInfo.MaxBytes = record.GetMaxBytes();
+        if (initialMaxBytes) {
+            record.SetMaxBytes(std::min(initialMaxBytes, readInfo.MaxBytes));
+            if (initialMaxBytes == InitialProbePostingReadBytes) {
+                readInfo.FirstAckMaxBytes = std::min(readInfo.MaxBytes, InitialRegexPostingReadBytes);
+            }
+        }
 
         YDB_LOG_DEBUG("Sending EvRead request from full text source",
             {"logPrefix", this->LogPrefix},
@@ -2559,7 +2969,7 @@ private:
     ui64 ProducedItemsCount = 0;                           // Rows already delivered to compute actor
     ui64 MatchedItemsCount = 0;                            // Includes pending lookups and buffered rows
     static constexpr ui64 MatchBatchSize = 256;
-    std::deque<TDocInfoPtr> ResultQueue;                   // Ready-to-deliver document rows
+    std::deque<TDocInfoPtr> ResultQueue;                   // Sorted reads reserve entries before issuing lookups
 
     TActorId PipeCacheId;  // Per-node pipe cache for datashard communication
 
@@ -2599,6 +3009,7 @@ private:
     TReadItemsQueue<TDocInfoPtr> DocsReadingQueue;         // Docs table + main table reads
     TVector<TWordStatePtr> Words;                          // Tokenized query terms
     TVector<TRegexPostingExpr> RegexPatterns;
+    ui32 InitialPostingReadBytes = 0;
 
     // Merge algorithm.
     std::unique_ptr<TMergeAlgo> MergeAlgo;
@@ -2656,6 +3067,10 @@ private:
                 using TPatternQuery = NKqpProto::TKqpFullTextSource::TKqpQuerySettings::TPatternQuery;
                 if (query.GetMode() == TPatternQuery::REGEX) {
                     hasRegex = true;
+                    if (IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance()) {
+                        // A residual regex may satisfy a downstream LIMIT from the first posting segments.
+                        InitialPostingReadBytes = InitialRegexPostingReadBytes;
+                    }
                     auto candidates = NFulltext::BuildRegexCandidates(query.GetPattern(), column.analyzers());
                     using EOp = NFulltext::TRegexCandidates::EOp;
                     // The extractor flattens conjunctions. Standalone terms and
@@ -2719,18 +3134,31 @@ private:
             // source has no pushed limit, and resume as the consumer drains rows.
             YQL_ENSURE(ProducedItemsCount <= MatchedItemsCount);
             const ui64 inFlight = MatchedItemsCount - ProducedItemsCount;
-            YQL_ENSURE(inFlight <= MatchBatchSize);
-            maxMatches = MatchBatchSize - inFlight;
+            // Start with two candidates and grow read-ahead as the consumer drains them.
+            const ui64 window = Settings->GetSorted() ? std::clamp<ui64>(ProducedItemsCount, 2, MatchBatchSize) : MatchBatchSize;
+            YQL_ENSURE(inFlight <= window);
+            maxMatches = window - inFlight;
             if (Limit > 0) {
                 YQL_ENSURE(MatchedItemsCount <= static_cast<ui64>(Limit));
                 maxMatches = std::min<ui64>(maxMatches, Limit - MatchedItemsCount);
             }
-            if (maxMatches == 0) {
-                return;
+        }
+        auto matches = maxMatches ? MergeAlgo->FindMatches(maxMatches) : std::vector<TDocInfoPtr>{};
+        if (MergeAlgo->TakePendingCancellation()) {
+            // An exhausted intersection can leave sibling posting reads open even while another branch runs.
+            const auto& reads = ReadsState.GetReads();
+            for (auto it = reads.begin(); it != reads.end();) {
+                const auto& [readId, info] = *it++;
+                if (info.ReadKind == EReadKind_Word && MergeAlgo->TermDone(info.Cookie)) {
+                    CancelRead(readId, info.ShardId);
+                    ReadsState.RemoveRead(readId);
+                }
             }
         }
-        auto matches = MergeAlgo->FindMatches(maxMatches);
-        const bool needsMore = matches.size() < maxMatches;
+        if (!maxMatches) {
+            return;
+        }
+        const bool needsMore = matches.size() < maxMatches && !MergeAlgo->Done();
         MatchedItemsCount += matches.size();
         // An empty batch can finalize relevance scoring after the last posting read.
         FetchDocumentDetails(matches);
@@ -2890,6 +3318,9 @@ private:
             return;
         }
 
+        if (Settings->GetSorted()) {
+            ResultQueue.insert(ResultQueue.end(), docInfos.begin(), docInfos.end());
+        }
         DocsReadingQueue.Enqueue(MainTableReader.Get(), EReadKind_Document, docInfos, 0);
         if (ReadsState.Empty()) {
             NotifyCA();
@@ -2901,7 +3332,7 @@ private:
         auto [shardId, ev] = word->ScheduleNextRead(readId);
         if (ev) {
             word->PendingRead = true;
-            ReadsState.SendEvRead(shardId, ev, TReadInfo{EReadKind_Word, word->WordIndex, shardId});
+            ReadsState.SendEvRead(shardId, ev, TReadInfo{EReadKind_Word, word->WordIndex, shardId}, InitialPostingReadBytes);
             return true;
         }
 
@@ -2959,10 +3390,24 @@ private:
             required.push_back(wordInfo->Required);
         }
 
-        if (requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty())) {
+        const bool strictAnd = requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty());
+        const bool compactUnscored = IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance();
+        TVector<TVector<size_t>> branches;
+        if (compactUnscored && !requiredCount) {
+            branches = DisjointRegexBranches(RegexPatterns, streams.size());
+        }
+        if (!branches.empty()) {
+            MergeAlgo = std::make_unique<TDisjointAndOptimizedMergeAlgorithm<TDocId>>(
+                std::move(streams), std::move(branches), MainTableReader->GetKeyColumnTypes());
+        } else if (strictAnd) {
+            const bool allowProbe = !MainTableReader->GetWithRelevance() && Settings->GetAllowProbe() && Words.size() > 1;
+            if (allowProbe) {
+                InitialPostingReadBytes = InitialProbePostingReadBytes;
+            }
             MergeAlgo = std::make_unique<TAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams),
                 MainTableReader->GetWithRelevance(),
+                allowProbe,
                 MainTableReader->GetKeyColumnTypes()
             );
         } else {
@@ -2972,6 +3417,7 @@ private:
                 minimumShouldMatch,
                 std::move(RegexPatterns),
                 MainTableReader->GetWithRelevance(),
+                compactUnscored,
                 MainTableReader->GetKeyColumnTypes()
             );
         }
@@ -3017,8 +3463,8 @@ private:
     }
 
     void ResolveTablePartitioning(std::unique_ptr<NSchemeCache::TSchemeCacheRequest>&& request) {
-        auto resolveRequest = std::make_unique<TEvTxProxySchemeCache::TEvResolveKeySet>(request.release());
-        this->Send(MakeSchemeCacheID(), resolveRequest.release(), 0, 0, ReadSpan.GetTraceId());
+        this->Send(MakeSchemeCacheID(),
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.release())), 0, 0, ReadSpan.GetTraceId());
     }
 
     void CancelRead(ui64 readId, ui64 shardId) {
@@ -3073,8 +3519,10 @@ public:
             Limit = Settings->GetLimit();
         }
 
-        // Plain search with LIMIT likely needs only a few documents, so read in small batches.
-        if (Limit > 0 && !MainTableReader->GetWithRelevance() && IndexTableReader->GetIsCompact()) {
+        YQL_ENSURE(!Settings->GetSorted() || (!UseRowIdAsDocId && !MainTableReader->GetWithRelevance()));
+
+        // Ordered reads can stop early even when a row filter keeps LIMIT above the source.
+        if ((Limit > 0 || Settings->GetSorted()) && !MainTableReader->GetWithRelevance() && IndexTableReader->GetIsCompact()) {
             IndexTableReader->SetReadMaxBytes(gFulltextPostingReadMaxBytesWithLimit);
         }
 
@@ -3149,7 +3597,7 @@ public:
         auto guard = BindAllocator();
         i64 computeBytes = 0;
 
-        while(!ResultQueue.empty()) {
+        while (HasReadyRow()) {
             TDocInfo& documentInfo = ResultQueue.front().GetRef();
             ProducedItemsCount++;
 
@@ -3190,7 +3638,7 @@ public:
         for (const auto& [id, state] : ReadsState.GetReads()) {
             CancelRead(id, state.ShardId);
         }
-        this->Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        this->Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         if (ReadSpan) {
             ReadSpan.Attribute("ydb.output_rows", static_cast<i64>(ProducedItemsCount));
             if (IsFinished()) {
@@ -3214,7 +3662,7 @@ public:
         }
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
-        this->Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        this->Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
     bool IsFinished() {
@@ -3223,11 +3671,16 @@ public:
             || (Limit > 0 && ProducedItemsCount >= static_cast<ui64>(Limit));
     }
 
+    // Shard replies can arrive out of order. Deliver the ready prefix in posting order.
+    bool HasReadyRow() const {
+        return !ResultQueue.empty() && ResultQueue.front()->IsCovered(MainTableCovered);
+    }
+
     // Send TEvNewAsyncInputDataArrived to the compute actor so it calls
     // GetAsyncInputData().  Coalesced: only one notification in flight at a time.
     void NotifyCA() {
-        if (!PendingNotify && (!ResultQueue.empty() || IsFinished())) {
-            this->Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+        if (!PendingNotify && (HasReadyRow() || IsFinished())) {
+            this->Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             PendingNotify = true;
         }
     }
@@ -3368,7 +3821,7 @@ public:
         auto delay = ReadsState.GetDelay(shardId, allowInstantRetry);
         if (delay > TDuration::Zero()) {
             shardIt->IsScheduledRetry = true;
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetryRead(shardId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvRetryRead>(shardId)));
         } else {
             DoRetryRead(shardId);
         }
@@ -3458,7 +3911,7 @@ public:
         ui64 rows = 0;
         ui64 bytes = 0;
         for(size_t i = 0; i < msg.GetRowsCount(); ++i) {
-            if (Limit > 0 && ProducedItemsCount + ResultQueue.size() >= static_cast<ui64>(Limit)) {
+            if (!Settings->GetSorted() && Limit > 0 && ProducedItemsCount + ResultQueue.size() >= static_cast<ui64>(Limit)) {
                 DocsReadingQueue.ClearReadItems(readItems);
                 break;
             }
@@ -3478,7 +3931,9 @@ public:
                 YQL_ENSURE(doc->DocumentNumId == row.at(0).AsValue<TDocId>(), "detected out of order document reading");
             }
             doc->AddRow(row);
-            ResultQueue.push_back(std::move(doc));
+            if (!Settings->GetSorted()) {
+                ResultQueue.push_back(std::move(doc));
+            }
             readItems.PopItem();
         }
 
@@ -3734,7 +4189,7 @@ public:
         }
 
         if (delay > TDuration::Zero()) {
-            TlsActivationContext->Schedule(delay, new IEventHandle(this->SelfId(), this->SelfId(), new TEvPrivate::TEvRetrySingleRead(readId)));
+            TlsActivationContext->Schedule(delay, IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<typename TEvPrivate::TEvRetrySingleRead>(readId)));
         } else {
             DoRetrySingleRead(readId);
         }

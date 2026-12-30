@@ -192,13 +192,15 @@ public:
     {}
 
     bool PrepareRegistration() override;
+    void TrackPendingMetadata(const TLogoBlobID& id) override;
+    void ReleasePendingMetadata(const IPageCacheRestartState* restartState, TPageCacheEventSender send) override;
     void CaptureForRestart(THolder<IPageCacheRestartState>& restartState) const override;
     void CaptureForRestart(
         const NTable::TPartStore& partStore, THolder<IPageCacheLoadedCollections>& loaded) const override;
     void MergeForRestart(
         THolder<IPageCacheRestartState>& restartState, const IPageCacheLoadedCollections* loaded) const override;
     THolder<NTable::IPartLoaderEnv> MakeLoaderEnvironment(
-        TConstArrayRef<NPageCollection::TLargeGlobId> collections = {},
+        TConstArrayRef<NPageCollection::TPageCollectionId> collections = {},
         const IPageCacheRestartState* restartState = nullptr) const override;
     void PrepareCollectionModes(
         const NTable::TPartStore& partStore, TVector<ECacheMode>& modes, const TVector<bool>& stickyGroups) override;
@@ -233,5 +235,6 @@ private:
         TPageCacheEventSender send);
 
     THolder<TPrivatePageCache>& Cache_;
+    THashSet<TLogoBlobID> PendingMetadataCollections;
 };
 }}

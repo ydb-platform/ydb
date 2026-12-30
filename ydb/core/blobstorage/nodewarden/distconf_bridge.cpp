@@ -204,7 +204,8 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> UpdatePileRegistry(const NKikimrConfig::TBridgeConfig& bridgeConfig,
             NKikimrBlobStorage::TStorageConfig *config, const NKikimrConfig::TBridgeConfig *localBridgeConfig,
-            const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged) {
+            const NKikimrConfig::TBridgeConfig *currentBridgeConfig, bool *pileListChanged,
+            ui32 *levelBeforeLocalLeases) {
         *pileListChanged = false;
         if (!config->HasClusterState()) {
             return std::nullopt; // the cluster is not bridged one yet, pile ids are not persisted anywhere
@@ -295,6 +296,9 @@ namespace NKikimr::NStorage {
         }
         if (config->GetBlobStorageConfig().StoragePoolPileOverridesSize()) {
             next.SetRequiredFeatureLevel(Max<ui32>(next.GetRequiredFeatureLevel(), BridgeFeatureLevelPileOverrides));
+        }
+        if (levelBeforeLocalLeases) {
+            *levelBeforeLocalLeases = next.GetRequiredFeatureLevel();
         }
         ApplyLocalLeaseConfirmation(bridgeConfig, details, &next);
         config->MutableClusterStateDetails()->MutablePileRegistry()->Swap(&next);

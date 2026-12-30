@@ -221,6 +221,7 @@ TWriteSessionMock* ChoosePartition(NPersQueue::TTestServer& server,
                                                                                    fullConverter,
                                                                                    sourceId,
                                                                                    preferedPartition,
+                                                                                   /*isServerless=*/false,
                                                                                    {}));
 
     mock->Promise.GetFuture().GetValueSync();

@@ -1,0 +1,5 @@
+SELECT
+    ListLast(YQL::ForwardList(Visit(value, ($items) -> (YQL::ToFlow($items)), ($items) -> (YQL::ToFlow(ListReverse($items)))))) AS result
+FROM
+    Input
+;

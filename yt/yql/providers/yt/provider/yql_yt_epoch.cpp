@@ -67,7 +67,8 @@ public:
             return status;
         }
 
-        if (State_->Types->EarlyExpandSeq) {
+        // Let Ytflow handle world dependencies without YT-specific reordering.
+        if (State_->Types->EarlyExpandSeq && State_->Types->EngineType != EEngineType::Ytflow) {
             status = status.Combine(TYtDependencyUpdater().ReorderGraph(output, output, ctx));
         } else {
             TOptimizeExprSettings settings(nullptr);

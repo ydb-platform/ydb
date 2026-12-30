@@ -1,7 +1,10 @@
+#include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/feature_flags.h>
+#include <ydb/core/tablet_flat/flat_boot_switch.h>
 #include <ydb/core/tablet_flat/flat_part_loader.h>
 #include <ydb/core/tablet_flat/flat_part_index_iter_iface.h>
 #include <ydb/core/tablet_flat/flat_part_writer.h>
+#include <ydb/core/tablet_flat/flat_store_hotdog.h>
 #include <ydb/core/tablet_flat/flat_writer_bundle.h>
 #include <ydb/core/tablet_flat/test/libs/rows/cook.h>
 #include <ydb/core/tablet_flat/test/libs/rows/layout.h>
@@ -372,6 +375,7 @@ namespace {
         TIntrusiveConstPtr<TRowScheme> Scheme;
         NWriter::TBundle::TResult Result;
         TVector<TRow> Rows; // newest versions of keys, in key order
+        TVector<NPageCollection::TGlob> Writes;
     };
 
     // Forwards pages to the bundle and patches the root of the part, to get parts the writer refuses to write
@@ -414,7 +418,7 @@ namespace {
         const std::function<void(NProto::TRoot&)> Patch;
     };
 
-    TBundlePart WriteBundlePart(const TPartLayout& layout, EIndex index,
+    TBundlePart WriteBundlePart(const TPartLayout& layout, EIndex index, std::optional<ui32> tierGroup,
             std::function<void(NProto::TRoot&)> patchRoot = { }, bool withOuter = true,
             std::function<void(NPage::TConf&)> configure = { }) {
         const auto& lay = HistoryLayout();
@@ -440,7 +444,10 @@ namespace {
         const TPartSlots slots(conf.Groups.size(), layout);
 
         NWriter::TConf writerConf;
-        writerConf.Slots = { { 1, 11 }, { 2, 12 }, { 3, 13 } };
+        writerConf.Slots = { { 1, 11 }, { 2, tierGroup.value_or(12) }, { 3, tierGroup.value_or(13) } };
+        if (tierGroup) {
+            writerConf.PageTableChannel = 1;
+        }
         writerConf.Groups.resize(slots.SlotsCount());
         for (ui32 slot : xrange(slots.SlotsCount())) {
             // Descriptor pages go to channel 1, group pages to channel 2
@@ -495,6 +502,9 @@ namespace {
         auto results = bundle.Results();
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1u);
         result.Result = std::move(results[0]);
+        if (tierGroup) {
+            result.Writes = bundle.GetBlobsToSave();
+        }
         return result;
     }
 
@@ -570,9 +580,9 @@ namespace {
     struct TLoadStats {
         ui32 Fetches = 0;
         TSet<ui32> FetchedSlots;
+        TSet<EPage> FetchedTypes;
         ui32 CreatedParts = 0;
         ui32 SavedReplies = 0;
-        TMap<ui32, TVector<bool>> IndexSelections;
     };
 
     class TTrackedLoaderEnv : public NTable::TLoader::TLoaderEnv {
@@ -590,11 +600,6 @@ namespace {
         void Save(NActors::IEventBase& event) override {
             ++Stats.SavedReplies;
             TLoaderEnv::Save(event);
-        }
-
-        void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-            Stats.IndexSelections[slot].push_back(skip);
-            TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
         }
 
     private:
@@ -653,6 +658,7 @@ namespace {
 
             TVector<NSharedCache::TEvResult::TLoaded> loaded;
             for (const auto& location : fetch.Pages) {
+                stats.FetchedTypes.insert(location.Type);
                 auto* data = pages[slot].FindPtr(location.Offset);
                 UNIT_ASSERT_C(data, "Fetch of an unknown page " << location << " of page collection " << slot);
                 loaded.emplace_back(location.Offset, location.Size, NSharedCache::TSharedPageRef::MakePrivate(*data));
@@ -695,8 +701,137 @@ namespace {
 }
 
 Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
+    using NTabletFlatExecutor::TPageCollectionProtoHelper;
+
+    void CheckTierPageCollectionPlacement(ui32 coldGroup) {
+        const ui32 hotGroup = 11;
+        for (const auto& layout : SeparateLayouts) {
+            const auto part = WriteBundlePart(layout, EIndex::Flat, coldGroup);
+            TLoadStats stats;
+            auto view = LoadBundlePart(part, true, false, stats);
+            CheckLoadedPart(part, view, layout, Describe(layout));
+            const auto& store = *view.As<NTable::TPartStore>();
+
+            THashMap<TLogoBlobID, const NPageCollection::TGlob*> writes;
+            for (const auto& write : part.Writes) {
+                UNIT_ASSERT(writes.emplace(write.GId.Logo, &write).second);
+            }
+            auto checkWrite = [&](const NPageCollection::TGlobId& glob, ui32 group, ui8 channel) {
+                UNIT_ASSERT_VALUES_EQUAL(glob.Group, group);
+                UNIT_ASSERT_VALUES_EQUAL(glob.Logo.Channel(), channel);
+                UNIT_ASSERT_VALUES_EQUAL(writes.at(glob.Logo)->GId.Group, group);
+            };
+
+            NKikimrExecutorFlat::TBundle hotBundle;
+            TPageCollectionProtoHelper(true).Do(&hotBundle, view);
+            const auto components = TPageCollectionProtoHelper::MakePageCollectionComponents(hotBundle);
+            UNIT_ASSERT_VALUES_EQUAL(components.PageCollectionComponents.size(), part.Result.PageCollections.size());
+            for (ui32 slot : xrange(components.PageCollectionComponents.size())) {
+                const bool descriptor = slot == store.Slots.DescriptorSlot();
+                const auto& proto = hotBundle.GetPageCollections(slot);
+                UNIT_ASSERT_VALUES_EQUAL(proto.HasDataGroup(), !descriptor);
+                const auto& component = components.PageCollectionComponents[slot];
+                const auto& metaId = component.Id.LargeGlobId;
+                NPageCollection::TLargeGlobIdRestoreState restored(metaId);
+                for (const auto& id : restored.GetBlobs()) {
+                    checkWrite({id, metaId.Group}, hotGroup, 1);
+                    restored.Apply(id, writes.at(id)->Data);
+                }
+                UNIT_ASSERT(restored);
+                const auto raw = restored.ExtractSharedData();
+                UNIT_ASSERT_VALUES_EQUAL(TStringBuf(raw.data(), raw.size()), proto.GetMeta());
+                const auto collection = component.MakePageCollection(slot == store.OuterSlot());
+                const auto& meta = CheckedCast<const NPageCollection::TPageCollection*>(collection.Get())->Meta;
+                UNIT_ASSERT(meta.Blobs());
+                const ui8 channel = descriptor ? 1 : slot == store.OuterSlot() ? 3 : 2;
+                UNIT_ASSERT_VALUES_EQUAL(store.GetSlotChannel(slot), channel);
+                for (ui32 blob : xrange(meta.Blobs().size())) {
+                    checkWrite(meta.Glob(blob), descriptor ? hotGroup : coldGroup, channel);
+                }
+            }
+
+            for (ui32 group : xrange(store.GroupsCount)) {
+                const NPage::TGroupId groupId(group);
+                const auto& index = *store.GetPageCollection(store.IndexSlot(groupId));
+                const auto page = view->IndexPages.GetFlat(groupId);
+                UNIT_ASSERT_VALUES_EQUAL(index.Page(page).Type, ui32(EPage::FlatIndex));
+                const bool hot = group == 0 ? layout.KeyIndexInDescriptor : layout.GroupIndexesInDescriptor;
+                checkWrite(index.Glob(index.Bounds(page).Lo.Blob), hot ? hotGroup : coldGroup, hot ? 1 : 2);
+            }
+            UNIT_ASSERT(view->Blobs->Total() > 0);
+            for (ui32 blob : xrange(view->Blobs->Total())) {
+                checkWrite(view->Blobs->Glob(blob), coldGroup, 3);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(HotPageTablesForBlobDepotCollections) {
+        CheckTierPageCollectionPlacement(TGroupID(EGroupConfigurationType::Virtual, 1, 12).GetRaw());
+    }
+
+    Y_UNIT_TEST(HotPageTablesForPhysicalGroups) {
+        CheckTierPageCollectionPlacement(12);
+    }
+
+    Y_UNIT_TEST(UnloadedPartPreservesPageCollectionDataGroups) {
+        constexpr ui32 hotGroup = 11;
+        // The descriptor shares its metadata group. The two payloads use different groups, including valid group 0.
+        const TVector<ui32> groups{hotGroup, 12, 0};
+        TPartComponents components{.Epoch = TEpoch::FromIndex(1)};
+        for (ui32 slot : xrange(groups.size())) {
+            const NPageCollection::TLargeGlobId metaId(hotGroup, TLogoBlobID(1, 2, 3, 1, 16, slot));
+            components.PageCollectionComponents.push_back({.Id = {metaId, groups[slot]}});
+        }
+
+        NKikimrExecutorFlat::TLogTableSnap snap;
+        TPageCollectionProtoHelper::Snap(&snap, components, 101, 1);
+        NKikimrExecutorFlat::TLogTableSnap restored;
+        UNIT_ASSERT(restored.ParseFromString(snap.SerializeAsString()));
+        NTabletFlatExecutor::NBoot::TSwitch change;
+        change.Init(restored);
+        UNIT_ASSERT_VALUES_EQUAL(change.Bundles.size(), 1u);
+        auto& bundle = change.Bundles.front();
+        TIntrusiveConstPtr<TColdPart> cold = new TColdPartStore(
+            std::move(bundle.PageCollections), std::move(bundle.Legacy), std::move(bundle.Opaque), bundle.Epoch);
+
+        NKikimrExecutorFlat::TBundle borrowed;
+        TPageCollectionProtoHelper(false).Do(&borrowed, cold);
+        const auto loan = TPageCollectionProtoHelper::MakePageCollectionComponents(borrowed, /* unsplit */ true);
+        UNIT_ASSERT_VALUES_EQUAL(loan.PageCollectionComponents.size(), groups.size());
+        for (ui32 slot : xrange(groups.size())) {
+            const auto& proto = borrowed.GetPageCollections(slot);
+            UNIT_ASSERT(!proto.HasMeta());
+            UNIT_ASSERT_VALUES_EQUAL(proto.HasDataGroup(), groups[slot] != hotGroup);
+            const auto& id = loan.PageCollectionComponents[slot].Id;
+            UNIT_ASSERT(id.LargeGlobId == components.PageCollectionComponents[slot].Id.LargeGlobId);
+            UNIT_ASSERT_VALUES_EQUAL(id.DataGroup, groups[slot]);
+        }
+
+        borrowed.MutablePageCollections(1)->SetDataGroup(NPageCollection::TLargeGlobId::InvalidGroup);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TPageCollectionProtoHelper::MakePageCollectionComponents(borrowed),
+            yexception, "Invalid page collection data group");
+    }
+
+    Y_UNIT_TEST(LegacyMetaIdResolvesBothGroups) {
+        const TLogoBlobID label(1, 2, 3, 1, 16, 0);
+        NKikimrExecutorFlat::TLogTableSnap snap;
+        snap.SetTable(101);
+        LogoBlobIDFromLogoBlobID(label, snap.AddBundles()->AddPageCollections()->AddMetaId());
+
+        NTabletFlatExecutor::NBoot::TSwitch change;
+        change.Init(snap);
+        auto& bundle = change.Bundles.at(0);
+        bundle.AddGroups([&](const TLogoBlobID& id) {
+            UNIT_ASSERT_VALUES_EQUAL(id, label);
+            return 13u;
+        });
+        const auto& id = bundle.PageCollections.at(0);
+        UNIT_ASSERT_VALUES_EQUAL(id.LargeGlobId.Group, 13u);
+        UNIT_ASSERT_VALUES_EQUAL(id.DataGroup, 13u);
+    }
+
     Y_UNIT_TEST(MetadataRestoreCanBeInitializedWhenRawIOIsRequested) {
-        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2);
+        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2, std::nullopt);
         const auto& packet = *CheckedCast<const NPageCollection::TPageCollection*>(
             bundlePart.Result.PageCollections[0].PageCollection.Get());
         NPageCollection::TLargeGlobIdRestoreState restore;
@@ -732,7 +867,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             TVector<ui32> Slots;
         };
 
-        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2);
+        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2, std::nullopt);
         const auto& written = bundlePart.Result.PageCollections;
         UNIT_ASSERT(written.size() > 2);
         TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
@@ -745,17 +880,15 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         for (ui32 slot = 0; slot < written.size(); ++slot) {
             const auto& packet =
                 *CheckedCast<const NPageCollection::TPageCollection*>(written[slot].PageCollection.Get());
-            components.PageCollectionComponents[slot].LargeGlobId = packet.LargeGlobId;
+            components.PageCollectionComponents[slot].Id = packet.GetId();
             raw.push_back(packet.Meta.Raw);
         }
         components.PageCollectionComponents[1].RawMeta = raw[1];
-        written[0].PageCollection->SetSkipBTreeIndexV1Shadow(true);
         auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(collections));
         THost host;
         const TMetadataLoadContext context(host, nullptr, {}, 19, NTabletFlatExecutor::NBlockIO::EPriority::Fast);
         NTable::TLoader loader(std::move(environment), std::move(components));
         UNIT_ASSERT(loader.BeginMetadata(context));
-        UNIT_ASSERT(written[0].PageCollection->SkipBTreeIndexV1Shadow());
         const auto requested = host.Slots;
         UNIT_ASSERT_VALUES_EQUAL(requested.size(), written.size() - 2);
         for (ui32 index = 0; index < requested.size(); ++index) {
@@ -779,7 +912,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         UNIT_ASSERT(loader.SaveMetadata(2, raw[2]) == EMetadataLoadResult::Ignored);
     }
 
-    Y_UNIT_TEST(MetadataRootCallbackAppliesSelectionToLaterSlots) {
+    Y_UNIT_TEST(MetadataRootCallbackAcceptsLaterSharedCollections) {
         struct THost {
             void LoadRawMetadata(ui32, const NPageCollection::TLargeGlobId&) {
                 UNIT_FAIL("This metadata policy uses prepared descriptors");
@@ -809,35 +942,25 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
             EMetadataLoadResult AcceptMetadata(ui32 slot, const NTabletFlatExecutor::TPageCacheMetadataResult&,
                 NActors::IEventBase&, const TMetadataLoadContext&, TFunctionRef<bool()> prepareRoot) override {
                 PrepareCollection(slot, Ready, false);
-                GetCollection(slot)->SetSkipBTreeIndexV1Shadow(true);
                 UNIT_ASSERT(prepareRoot() == Outer);
                 return EMetadataLoadResult::Pending;
             }
 
-            void SetSkipBTreeIndexV1Shadow(ui32 slot, bool skip) override {
-                PreviousSelections.emplace_back(slot, GetCollection(slot)->SkipBTreeIndexV1Shadow());
-                TLoaderEnv::SetSkipBTreeIndexV1Shadow(slot, skip);
-            }
-
             bool Outer = false;
             TPageCollectionComponents Ready;
-            TVector<std::pair<ui32, bool>> PreviousSelections;
         };
 
-        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2WithV1Shadow);
-        TLoadStats baselineStats;
-        const auto baseline = LoadBundlePart(bundlePart, false, false, baselineStats);
-        UNIT_ASSERT(baseline);
+        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2WithV1Shadow, std::nullopt);
         const auto& written = bundlePart.Result.PageCollections;
         const auto& packet = *CheckedCast<const NPageCollection::TPageCollection*>(written[1].PageCollection.Get());
-        const bool expectedSelection = packet.SkipBTreeIndexV1Shadow();
         TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
         collections[0] = MakeIntrusive<NTable::TLoader::TPageCollection>(written[0].PageCollection);
-        written[0].PageCollection->SetSkipBTreeIndexV1Shadow(true);
-        auto environment = MakeHolder<TMetadataEnv>(std::move(collections), TPageCollectionComponents{
-                                                                                .LargeGlobId = packet.LargeGlobId,
-                                                                                .RawMeta = packet.Meta.Raw,
-                                                                            });
+        auto environment = MakeHolder<TMetadataEnv>(
+            std::move(collections),
+            TPageCollectionComponents{
+                .Id = packet.GetId(),
+                .SharedCollection = written[1].PageCollection,
+            });
         auto* metadata = environment.Get();
         TPartComponents components{
             .PageCollectionComponents = TVector<TPageCollectionComponents>(written.size()),
@@ -848,16 +971,116 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         NTable::TLoader loader(std::move(environment), std::move(components));
         loader.BeginMetadata(context);
         UNIT_ASSERT(metadata->Outer);
-        UNIT_ASSERT(!metadata->GetCollection(0)->SkipBTreeIndexV1Shadow());
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.front().first, 0);
-        UNIT_ASSERT(metadata->PreviousSelections.front().second);
+        UNIT_ASSERT(metadata->GetCollection(0) == written[0].PageCollection);
         TEvents::TEvWakeup event;
         const NTabletFlatExecutor::TPageCacheMetadataResult result;
         UNIT_ASSERT(loader.AcceptMetadata(1, result, event, context) == EMetadataLoadResult::Pending);
-        UNIT_ASSERT(metadata->GetCollection(1)->SkipBTreeIndexV1Shadow() == expectedSelection);
-        UNIT_ASSERT_VALUES_EQUAL(metadata->PreviousSelections.back().first, 1);
-        UNIT_ASSERT(metadata->PreviousSelections.back().second);
+        UNIT_ASSERT(metadata->GetCollection(1) == written[1].PageCollection);
+    }
+
+    Y_UNIT_TEST(LookupUsesTheOuterDescriptorAfterReadingTheRoot) {
+        const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), EIndex::V2, std::nullopt);
+        const auto& written = bundlePart.Result.PageCollections;
+        UNIT_ASSERT_GT(written.size(), 3u);
+        TPartComponents components{ .Epoch = TEpoch::Max() };
+        THashMap<TLogoBlobID, THashMap<NPage::TPageOffset, TSharedData>> pages;
+        for (const auto& entry : written) {
+            const auto* packet =
+                CheckedCast<const NPageCollection::TPageCollection*>(entry.PageCollection.Get());
+            auto& component = components.PageCollectionComponents.emplace_back();
+            component.Id = packet->GetId();
+            component.RawMeta = packet->Meta.Raw;
+            auto& bodies = pages[packet->Label()];
+            for (const auto* loaded : { &entry.RegularPages, &entry.StickyPages }) {
+                for (const auto& page : *loaded) {
+                    bodies.emplace(page.Location.Offset, page.Data);
+                }
+            }
+        }
+
+        const size_t prebuiltSlot = 2;
+        TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
+        collections[prebuiltSlot] =
+            MakeIntrusive<NTable::TLoader::TPageCollection>(written[prebuiltSlot].PageCollection);
+        auto environment = MakeHolder<NTable::TLoader::TLoaderEnv>(std::move(collections), true);
+        const auto* loaderEnv = environment.Get();
+        NTable::TLoader loader(std::move(environment), std::move(components));
+        const auto checkDescriptor = [&](const NPageCollection::IPageCollection& descriptor,
+                                         size_t slot)
+        {
+            UNIT_ASSERT(descriptor.Label() == written[slot].PageCollection->Label());
+            const bool outer =
+                dynamic_cast<const NPageCollection::TOuterPageCollection*>(&descriptor);
+            UNIT_ASSERT_VALUES_EQUAL(outer, slot + 1 == written.size());
+        };
+        {
+            const auto root = loader.Run({});
+            UNIT_ASSERT_VALUES_EQUAL(root.MetadataCollections.size(), 1);
+            checkDescriptor(*root.MetadataCollections.front(), 0);
+            NSharedCache::TEvResult reply(
+                root.MetadataCollections.front(), { written.front().PageCollection }, 0);
+            loader.Save(reply);
+        }
+        {
+            auto fetch = loader.Run({});
+            UNIT_ASSERT_VALUES_EQUAL(fetch.MetadataCollections.size(), written.size() - 2);
+            auto request = loader.MakeRequest(
+                NTabletFlatExecutor::NBlockIO::EPriority::Fast, std::move(fetch));
+            const auto& batch = *CheckedCast<const NSharedCache::TEvRequest*>(request.Get());
+            UNIT_ASSERT_VALUES_EQUAL(batch.MetadataCollections.size(), written.size() - 2);
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> shared;
+            for (size_t slot = 1; slot < written.size(); ++slot) {
+                if (slot != prebuiltSlot) {
+                    checkDescriptor(*batch.MetadataCollections[shared.size()], slot);
+                    shared.push_back(written[slot].PageCollection);
+                }
+            }
+            NSharedCache::TEvResult reply(batch.PageCollection, std::move(shared), 0);
+            loader.Save(reply);
+        }
+        TIntrusiveConstPtr<NPage::TExtBlobs> canonicalBlobs;
+        TIntrusivePtr<NSharedCache::TSharedPageHandle> globsHandle;
+        while (auto fetch = loader.Run({})) {
+            if (!fetch.MetadataCollections.empty()) {
+                UNIT_ASSERT(!canonicalBlobs);
+                UNIT_ASSERT_VALUES_EQUAL(fetch.MetadataCollections.size(), 1);
+                UNIT_ASSERT(globsHandle);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->PinCount(), 0);
+                const auto* candidate =
+                    dynamic_cast<const NPage::TExtBlobs*>(fetch.MetadataCollections.front().Get());
+                UNIT_ASSERT(candidate);
+                canonicalBlobs =
+                    MakeIntrusiveConst<NPage::TExtBlobs>(candidate->Raw, candidate->Label());
+                NSharedCache::TEvResult reply(
+                    fetch.MetadataCollections.front(), { canonicalBlobs }, 0);
+                loader.Save(reply);
+                UNIT_ASSERT_VALUES_EQUAL(globsHandle->UseCount(), 0);
+                continue;
+            }
+            NSharedCache::TEvResult reply(fetch.PageCollection, NKikimrProto::OK, 0);
+            const auto& bodies = pages.at(fetch.PageCollection->Label());
+            for (const auto& location : fetch.Pages) {
+                const auto& body = bodies.at(location.Offset);
+                auto page = NSharedCache::TSharedPageRef::MakePrivate(body);
+                if (location.Type == NPage::EPage::Globs) {
+                    UNIT_ASSERT(!globsHandle);
+                    globsHandle = page.GetHandle();
+                    // Drop the wrapper's initial use to isolate reply and loader ownership
+                    globsHandle->UnUse();
+                }
+                reply.Pages.emplace_back(location.Offset, location.Size, std::move(page));
+            }
+            loader.Save(reply);
+        }
+        for (ui32 slot : xrange(written.size())) {
+            UNIT_ASSERT(loaderEnv->GetCollection(slot) == written[slot].PageCollection);
+        }
+        const auto part = loader.Result();
+        UNIT_ASSERT(canonicalBlobs && part->Blobs == canonicalBlobs);
+        UNIT_ASSERT(
+            part.As<NTable::TPartStore>()->GetPseudoPageCollectionRef().Get()
+            == canonicalBlobs.Get());
     }
 
     Y_UNIT_TEST(PrepareRootBeforeOtherCollectionsArrive) {
@@ -880,7 +1103,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         };
 
         for (EIndex index : { EIndex::V1, EIndex::V2, EIndex::V2WithV1Shadow }) {
-            const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), index);
+            const auto bundlePart = WriteBundlePart(SeparateLayouts.front(), index, std::nullopt);
             const auto& written = bundlePart.Result.PageCollections;
             UNIT_ASSERT(written.size() > 1);
             TVector<TIntrusivePtr<NTable::TLoader::TPageCollection>> collections(written.size());
@@ -909,29 +1132,24 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndex(true);
         actorSystem.AppData.FeatureFlags.SetEnableLocalDBBtreeIndexV2(true);
         const auto& layout = SeparateLayouts.front();
-        const auto bundlePart = WriteBundlePart(layout, EIndex::V2WithV1Shadow);
+        const auto bundlePart = WriteBundlePart(layout, EIndex::V2WithV1Shadow, std::nullopt);
         TLoadStats stats;
-        const auto part = LoadBundlePart(bundlePart, true, false, stats, 0, {}, true, true);
+        const auto part = LoadBundlePart(bundlePart, true, true, stats, 0, {}, true, true);
         CheckLoadedPart(bundlePart, part, layout, "injected loader environment");
         UNIT_ASSERT_VALUES_EQUAL(stats.CreatedParts, 1);
         UNIT_ASSERT(stats.Fetches > 0);
         UNIT_ASSERT_VALUES_EQUAL(stats.SavedReplies, stats.Fetches);
-        const auto* store = part.As<NTable::TPartStore>();
-        UNIT_ASSERT_VALUES_EQUAL(stats.IndexSelections.size(), store->Slots.SlotsCount());
-        bool skipped = false;
-        for (ui32 slot : xrange(store->Slots.SlotsCount())) {
-            const auto& selections = stats.IndexSelections.at(slot);
-            UNIT_ASSERT_VALUES_EQUAL(selections.size(), 1);
-            UNIT_ASSERT(selections.front() == store->GetPageCollection(slot)->SkipBTreeIndexV1Shadow());
-            skipped |= selections.front();
-        }
-        UNIT_ASSERT(skipped);
+        UNIT_ASSERT(!stats.FetchedTypes.contains(EPage::BTreeIndex));
+        const auto& meta = part->IndexPages.GetBTree(NPage::TGroupId(0));
+        UNIT_ASSERT(meta.HasBothRootsOnDisk());
+        UNIT_ASSERT(meta.HasRootV2());
+        UNIT_ASSERT(!meta.HasRootV1());
     }
 
     Y_UNIT_TEST(WithoutOuterCollection) {
         for (bool separate : { false, true }) {
             const TPartLayout layout{ .SeparateDescriptorCollection = separate };
-            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, {}, false);
+            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, std::nullopt, {}, false);
             TLoadStats stats;
             const auto partView = LoadBundlePart(bundlePart, false, true, stats);
             CheckLoadedPart(bundlePart, partView, layout, Describe(layout), false);
@@ -948,7 +1166,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                 const auto message = Describe(layout, index);
                 Cerr << "Checking " << message << Endl;
 
-                const auto bundlePart = WriteBundlePart(layout, index);
+                const auto bundlePart = WriteBundlePart(layout, index, std::nullopt);
                 const TPartSlots slots(3, layout);
                 UNIT_ASSERT_VALUES_EQUAL_C(bundlePart.Result.PageCollections.size(), slots.OuterSlot() + 1, message);
 
@@ -1019,7 +1237,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                 const auto message = Describe(layout, index);
                 Cerr << "Checking " << message << Endl;
 
-                const auto bundlePart = WriteBundlePart(layout, index);
+                const auto bundlePart = WriteBundlePart(layout, index, std::nullopt);
                 TLoadStats initialStats;
                 const auto cachedPart = LoadBundlePart(bundlePart, true, false, initialStats);
                 const auto* part = cachedPart.As<NTable::TPrivatePartStore>();
@@ -1076,7 +1294,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
         for (bool zstd : { false, true }) {
             for (bool separate : { false, true }) {
                 for (const auto& layout : IndexLayouts(separate)) {
-                    const auto bundlePart = WriteBundlePart(layout, EIndex::V2, {}, true, [=](NPage::TConf& conf) {
+                    const auto bundlePart = WriteBundlePart(layout, EIndex::V2, std::nullopt, {}, true, [=](NPage::TConf& conf) {
                         for (auto& group : conf.Groups) {
                             group.Codec = zstd ? NPage::ECodec::ZSTD : NPage::ECodec::Plain;
                             group.ForceCompression = zstd;
@@ -1118,7 +1336,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                     const auto message = TStringBuilder() << Describe(layout, index) << " evolution " << evolution;
                     // The fixture uses the actual pre-33 placement, not just an old ABI label on new pages.
                     // Below, collection numbers are checked independently of the shared slot mapper.
-                    const auto bundlePart = WriteBundlePart(layout, index, [=](NProto::TRoot& root) {
+                    const auto bundlePart = WriteBundlePart(layout, index, std::nullopt, [=](NProto::TRoot& root) {
                         if (legacy) {
                             root.MutableEvol()->SetHead(evolution);
                         }
@@ -1166,13 +1384,12 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
                                 : (legacy ? group + 1 : 1u);
                             UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group)), indexSlot, message);
                             UNIT_ASSERT_VALUES_EQUAL_C(partView->IndexSlot(NPage::TGroupId(group, true)), indexSlot, message);
-                        }
-                        if (index == EIndex::V2WithV1Shadow) {
-                            for (ui32 slot : xrange(4)) {
-                                const bool hasIndex = slot == (keyInDescriptor ? 0u : 1u)
-                                    || (legacy ? slot >= 2 : slot == 1);
-                                UNIT_ASSERT_VALUES_EQUAL_C(
-                                    partView->GetPageCollection(slot)->SkipBTreeIndexV1Shadow(), readV2 && hasIndex, message);
+                            if (index == EIndex::V2WithV1Shadow) {
+                                const auto& meta =
+                                    partView->IndexPages.GetBTree(NPage::TGroupId(group));
+                                UNIT_ASSERT_C(meta.HasBothRootsOnDisk(), message);
+                                UNIT_ASSERT_VALUES_EQUAL_C(meta.HasRootV1(), !readV2, message);
+                                UNIT_ASSERT_VALUES_EQUAL_C(meta.HasRootV2(), readV2, message);
                             }
                         }
                         CheckBundleHistoryReads(bundlePart, partView);
@@ -1192,7 +1409,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
 
     Y_UNIT_TEST(WrongPageCollectionsCount) {
         for (const auto& layout : {SeparateLayouts.front(), SeparateLayouts.back()}) {
-            const auto bundlePart = WriteBundlePart(layout, EIndex::V2);
+            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, std::nullopt);
 
             TLoadStats stats;
             UNIT_ASSERT_EXCEPTION_CONTAINS(LoadBundlePart(bundlePart, true, false, stats, /* dropSlots */ 1),
@@ -1203,7 +1420,7 @@ Y_UNIT_TEST_SUITE(TPartLayoutLoader) {
     Y_UNIT_TEST(DescriptorFlagMustMatchPageCollections) {
         for (bool separate : { false, true }) {
             const TPartLayout layout{ .SeparateDescriptorCollection = separate };
-            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, [=](NProto::TRoot& root) {
+            const auto bundlePart = WriteBundlePart(layout, EIndex::V2, std::nullopt, [=](NProto::TRoot& root) {
                 root.MutableLayout()->SetSeparateDescriptorCollection(!separate);
             });
             TLoadStats stats;

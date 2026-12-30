@@ -1,0 +1,5 @@
+SELECT
+    Just(AsDict(AsTuple('field', EvaluateExpr('ab\x00' || Unwrap(ListConcat(ListReplicate('a', 125u))))), AsTuple('_yql_field', ''))) AS _other
+FROM
+    Input
+;

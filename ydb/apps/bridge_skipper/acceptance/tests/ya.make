@@ -10,7 +10,9 @@ FORK_SUBTESTS()
 SPLIT_FACTOR(32)
 
 TEST_SRCS(
+    test_controller.py
     test_e2e.py
+    test_harness.py
     test_ports.py
     test_standalone.py
 )
@@ -21,6 +23,7 @@ DEPENDS(
 )
 
 PEERDIR(
+    library/python/filelock
     library/python/port_manager
     library/python/testing/yatest_common
     ydb/apps/bridge_skipper/acceptance/lib

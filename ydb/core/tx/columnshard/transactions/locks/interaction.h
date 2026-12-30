@@ -115,13 +115,9 @@ public:
             txIds.emplace(i.first);
         }
         if (includePoint) {
-            for (auto&& i : FinishTxIds) {
-                if (!i.second.GetCountIncludes()) {
-                    continue;
-                }
-                auto it = StartTxIds.find(i.first);
-                if (it != StartTxIds.end() && it->second.GetCountIncludes()) {
-                    txIds.emplace(i.first);
+            for (const auto& [txId, counters] : FinishTxIds) {
+                if (counters.GetCountIncludes()) {
+                    txIds.emplace(txId);
                 }
             }
         }

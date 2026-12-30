@@ -1,0 +1,14 @@
+$apply = ($items, $dictionary) -> {
+    $result = YQL::MapJoinCore(
+        YQL::ExpandMap(YQL::ToFlow($items), ($row) -> ($row)), $dictionary, AsAtom('Left'),
+        AsTuple(AsAtom('0')), AsTuple(AsAtom('0')),
+        AsTuple(AsAtom('0'), AsAtom('0')), AsTuple(AsAtom('0'), AsAtom('1')), AsTuple(), AsTuple()
+    );
+    RETURN ListLast(YQL::ForwardList(YQL::NarrowMap($result, ($left, $right) -> (AsTuple($left, $right)))));
+};
+
+SELECT
+    $apply(items, dictionary) AS value
+FROM
+    Input
+;

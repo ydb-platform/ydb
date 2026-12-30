@@ -55,9 +55,9 @@ struct TTest {
         }
     }
 
-    EStrategyOutcome Run(TEvBlobStorage::TEvPut::ETactic tactic, bool accelerate = false, bool mod3x3 = false) {
+    EStrategyOutcome Run(TEvBlobStorage::TEvPut::ETactic tactic, bool accelerate = false, TMirror3dcPutOptions options = {}) {
         Blackboard.GroupDiskRequests.PutsPending.clear();
-        return TMirror3dcPutStrategy(tactic, mod3x3, accelerate).Process(
+        return TMirror3dcPutStrategy(tactic, options, accelerate).Process(
             LogCtx, Blackboard[Id], *Info, Blackboard, Blackboard.GroupDiskRequests, {});
     }
 
@@ -123,10 +123,11 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
     Y_UNIT_TEST(NormalInitialAndPartialRepliesMatchLegacy) {
         for (auto tactic : {TEvBlobStorage::TEvPut::TacticDefault, TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
             for (bool mod3x3 : {false, true}) {
+                const TMirror3dcPutOptions options{.EnableRequestMod3x3ForMinLatency = mod3x3};
                 for (ui32 cookie = 0; cookie < 3; ++cookie) {
                     TTest initial({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, cookie);
                     TTest legacyInitial({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, cookie);
-                    UNIT_ASSERT_VALUES_EQUAL(ui32(initial.Run(tactic, false, mod3x3).Value),
+                    UNIT_ASSERT_VALUES_EQUAL(ui32(initial.Run(tactic, false, options).Value),
                         ui32(legacyInitial.RunLegacy(tactic, false, mod3x3).Value));
                     const ui32 initialMask = initial.RequestMask();
                     UNIT_ASSERT_VALUES_EQUAL(initialMask, legacyInitial.RequestMask());
@@ -143,7 +144,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
                         }
                         const auto context = TStringBuilder() << "tactic " << ui32(tactic)
                             << " 3x3 " << mod3x3 << " cookie " << cookie << " replied " << replied;
-                        UNIT_ASSERT_VALUES_EQUAL_C(ui32(current.Run(tactic, false, mod3x3).Value),
+                        UNIT_ASSERT_VALUES_EQUAL_C(ui32(current.Run(tactic, false, options).Value),
                             ui32(legacy.RunLegacy(tactic, false, mod3x3).Value), context);
                         UNIT_ASSERT_VALUES_EQUAL_C(current.RequestMask(), legacy.RequestMask(), context);
                         if (!replied) {
@@ -158,14 +159,10 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
     Y_UNIT_TEST(NormalFailureMasksMatchLegacy) {
         for (auto tactic : {TEvBlobStorage::TEvPut::TacticDefault, TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
             for (bool mod3x3 : {false, true}) {
+                const TMirror3dcPutOptions options{.EnableRequestMod3x3ForMinLatency = mod3x3};
                 for (ui32 errors = 0; errors < 512; ++errors) {
                     TTest current({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
                     TTest legacy({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-                    bool degraded = false;
-                    for (ui32 realm = 0; realm < 3; ++realm) {
-                        const ui32 realmMask = 0b001001001u << realm;
-                        degraded |= (errors & realmMask) == realmMask;
-                    }
                     for (ui32 disk = 0; disk < 9; ++disk) {
                         if (errors & (1u << disk)) {
                             current.Blackboard[current.Id].Disks[disk].DiskParts[disk % 3].Situation = TBlobState::ESituation::Error;
@@ -174,7 +171,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
                     }
                     const auto context = TStringBuilder() << "tactic " << ui32(tactic)
                         << " 3x3 " << mod3x3 << " errors " << errors;
-                    const auto outcome = current.Run(tactic, false, mod3x3);
+                    const auto outcome = current.Run(tactic, false, options);
                     UNIT_ASSERT_VALUES_EQUAL_C(ui32(outcome.Value),
                         ui32(legacy.RunLegacy(tactic, false, mod3x3).Value), context);
                     if (outcome == EStrategyOutcome::ERROR) {
@@ -182,18 +179,14 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
                         UNIT_ASSERT_VALUES_EQUAL(legacy.RequestMask(), 0);
                         continue;
                     }
-                    // Skip request equality for degraded MinLatency: legacy targets 2+2, new targets 3+3.
-                    // The legacy change belongs in a separate PR; outcomes are still compared here.
-                    if (tactic != TEvBlobStorage::TEvPut::TacticMinLatency || mod3x3 || !degraded) {
-                        UNIT_ASSERT_VALUES_EQUAL_C(current.RequestMask(), legacy.RequestMask(), context);
-                    }
+                    UNIT_ASSERT_VALUES_EQUAL_C(current.RequestMask(), legacy.RequestMask(), context);
                     // Resolve each strategy's own requests successfully and compare completion.
                     for (auto* test : {&current, &legacy}) {
                         for (const auto& request : test->Blackboard.GroupDiskRequests.PutsPending) {
                             test->Blackboard.AddPutOkResponse(request.Id, request.OrderNumber);
                         }
                     }
-                    UNIT_ASSERT(current.Run(tactic, false, mod3x3) == EStrategyOutcome::DONE);
+                    UNIT_ASSERT(current.Run(tactic, false, options) == EStrategyOutcome::DONE);
                     UNIT_ASSERT(legacy.RunLegacy(tactic, false, mod3x3) == EStrategyOutcome::DONE);
                 }
             }
@@ -203,26 +196,82 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
     Y_UNIT_TEST(NormalInitialAccelerationMatchesLegacy) {
         for (auto tactic : {TEvBlobStorage::TEvPut::TacticDefault, TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
             for (bool mod3x3 : {false, true}) {
+                const TMirror3dcPutOptions options{.EnableRequestMod3x3ForMinLatency = mod3x3};
                 TTest current({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
                 TTest legacy({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-                UNIT_ASSERT(current.Run(tactic, false, mod3x3) == EStrategyOutcome::IN_PROGRESS);
+                UNIT_ASSERT(current.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
                 UNIT_ASSERT(legacy.RunLegacy(tactic, false, mod3x3) == EStrategyOutcome::IN_PROGRESS);
-                UNIT_ASSERT_VALUES_EQUAL(ui32(current.Run(tactic, true, mod3x3).Value),
+                UNIT_ASSERT_VALUES_EQUAL(ui32(current.Run(tactic, true, options).Value),
                     ui32(legacy.RunLegacy(tactic, true, mod3x3).Value));
                 UNIT_ASSERT_VALUES_EQUAL(current.RequestMask(), legacy.RequestMask());
             }
         }
     }
 
-    Y_UNIT_TEST(DegradedMinLatencyAccelerationUsesSpareCopies) {
-        for (ui32 cookie = 0; cookie < 3; ++cookie) {
-            TTest current({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}}, cookie);
-            current.Set({0, 0, 3}, TBlobState::ESituation::Error);
-            current.Set({1, 0, 0}, TBlobState::ESituation::Sent);
-            // Target 3+3: two fresh disks supplement the pending write, all three in the other realm.
-            // Do not compare with legacy here: its degraded MinLatency still targets 2+2.
-            UNIT_ASSERT(current.Run(TEvBlobStorage::TEvPut::TacticMinLatency, true) == EStrategyOutcome::IN_PROGRESS);
-            current.Expect({2, 3, 0});
+    Y_UNIT_TEST(NormalMinLatencyLosesOneDCInFlight) {
+        constexpr auto tactic = TEvBlobStorage::TEvPut::TacticMinLatency;
+        for (bool expand : {false, true}) {
+            const TMirror3dcPutOptions options{.Enable3Plus3ForMinLatency = expand};
+            TTest t(TMirror3dcGroupState{});
+            UNIT_ASSERT(t.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
+            UNIT_ASSERT_VALUES_EQUAL(t.RequestMask(), 0b000111111u); // 2+2+2 in both modes.
+
+            // Fail the two initial writes in the last column and their handoff.
+            for (ui32 disk : {2u, 5u, 8u}) {
+                const auto& state = t.Blackboard[t.Id].Disks[disk];
+                UNIT_ASSERT(state.DiskParts[2].Situation == TBlobState::ESituation::Sent);
+                t.Blackboard.AddErrorResponse(TLogoBlobID(t.Id, 3), state.OrderNumber, "DC unavailable");
+                UNIT_ASSERT(t.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
+                if (disk == 2) {
+                    UNIT_ASSERT_VALUES_EQUAL(t.RequestMask(), 1u << 8);
+                } else if (disk == 5) {
+                    UNIT_ASSERT_VALUES_EQUAL(t.RequestMask(), 0u);
+                }
+            }
+            // Four writes are still pending. Only 3+3 sends the two spare writes.
+            UNIT_ASSERT_VALUES_EQUAL(t.RequestMask(), expand ? 0b011000000u : 0u);
+            for (ui32 disk : {0u, 1u, 3u, 4u}) {
+                t.Blackboard.AddPutOkResponse(TLogoBlobID(t.Id, disk % 3 + 1), t.Blackboard[t.Id].Disks[disk].OrderNumber);
+            }
+            UNIT_ASSERT(t.Run(tactic, false, options) == EStrategyOutcome::DONE);
+            UNIT_ASSERT_VALUES_EQUAL(t.RequestMask(), 0u);
+        }
+    }
+
+    Y_UNIT_TEST(NormalMinLatencyFlags) {
+        constexpr auto tactic = TEvBlobStorage::TEvPut::TacticMinLatency;
+        for (bool mod3x3 : {false, true}) {
+            for (bool expand : {false, true}) {
+                const TMirror3dcPutOptions options{
+                    .EnableRequestMod3x3ForMinLatency = mod3x3,
+                    .Enable3Plus3ForMinLatency = expand,
+                };
+                const ui32 copies = mod3x3 || expand ? 3 : 2;
+                for (ui32 cookie = 0; cookie < 3; ++cookie) {
+                    TTest healthy(TMirror3dcGroupState{}, cookie);
+                    healthy.Blackboard[healthy.Id].Disks[0].IsSlow = true;
+                    UNIT_ASSERT(healthy.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
+                    healthy.Expect(mod3x3 ? TCounts{3, 3, 3} : TCounts{2, 2, 2});
+                    UNIT_ASSERT_VALUES_EQUAL(bool(healthy.RequestMask() & 1u), mod3x3);
+
+                    TTest degraded(TMirror3dcGroupState{}, cookie);
+                    degraded.Set({0, 0, 3}, TBlobState::ESituation::Error);
+                    UNIT_ASSERT(degraded.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
+                    degraded.Expect({copies, copies, 0});
+                    UNIT_ASSERT(degraded.Run(tactic, false, options) == EStrategyOutcome::IN_PROGRESS);
+                    degraded.Expect({0, 0, 0});
+                    // Extra requests never raise the acknowledgement threshold.
+                    degraded.Set({2, 2, 0}, TBlobState::ESituation::Present);
+                    UNIT_ASSERT(degraded.Run(tactic, false, options) == EStrategyOutcome::DONE);
+                    degraded.Expect({0, 0, 0});
+
+                    TTest accelerated(TMirror3dcGroupState{}, cookie);
+                    accelerated.Set({0, 0, 3}, TBlobState::ESituation::Error);
+                    accelerated.Set({1, 0, 0}, TBlobState::ESituation::Sent);
+                    UNIT_ASSERT(accelerated.Run(tactic, true, options) == EStrategyOutcome::IN_PROGRESS);
+                    accelerated.Expect({2, copies, 0});
+                }
+            }
         }
     }
 
@@ -315,7 +364,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
         for (auto tactic : {TEvBlobStorage::TEvPut::TacticMaxThroughput, TEvBlobStorage::TEvPut::TacticMinLatency}) {
             TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
             t.Set({0, 1, 3}, TBlobState::ESituation::Error); // Available: 3+2+0; only W = 2+2 remains.
-            UNIT_ASSERT(t.Run(tactic) == EStrategyOutcome::IN_PROGRESS);
+            UNIT_ASSERT(t.Run(tactic, false, {.Enable3Plus3ForMinLatency = true}) == EStrategyOutcome::IN_PROGRESS);
             t.Expect(tactic == TEvBlobStorage::TEvPut::TacticMinLatency ? TCounts{3, 2, 0} : TCounts{2, 2, 0});
         }
         TTest t({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
@@ -383,16 +432,17 @@ Y_UNIT_TEST_SUITE(TMirror3dcPutStrategyTest) {
     }
 
     Y_UNIT_TEST(Explicit3x3ModeStillSkipsFailedRealms) {
+        const TMirror3dcPutOptions options{.EnableRequestMod3x3ForMinLatency = true};
         TTest normal({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
-        UNIT_ASSERT(normal.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, true) == EStrategyOutcome::IN_PROGRESS);
+        UNIT_ASSERT(normal.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, options) == EStrategyOutcome::IN_PROGRESS);
         normal.Expect({3, 3, 3});
         TTest failed({NKikimrBlobStorage::TGroupState::DC_FAILURE, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::LEAVING}});
-        UNIT_ASSERT(failed.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, true) == EStrategyOutcome::IN_PROGRESS);
+        UNIT_ASSERT(failed.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, options) == EStrategyOutcome::IN_PROGRESS);
         failed.Expect({3, 3, 0});
         // Explicit 3x3 mode must also reject errors that exceed E.
         TTest partial({NKikimrBlobStorage::TGroupState::NORMAL, {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::INCLUDED}});
         partial.Set({1, 1, 2}, TBlobState::ESituation::Error);
-        UNIT_ASSERT(partial.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, true) == EStrategyOutcome::ERROR);
+        UNIT_ASSERT(partial.Run(TEvBlobStorage::TEvPut::TacticMinLatency, false, options) == EStrategyOutcome::ERROR);
         partial.Expect({0, 0, 0});
     }
 

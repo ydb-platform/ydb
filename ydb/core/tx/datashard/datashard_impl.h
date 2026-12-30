@@ -202,6 +202,9 @@ class TDataShard
     class TTxStartSplit;
     class TTxSplitSnapshotComplete;
     class TTxSplitReplicationSourceOffsets;
+    class TTxReadLockChangeRecordsPage;
+    class TTxSaveLockChangeRecordsPage;
+    struct TLockChangeRecordsTransfersTable;
     class TTxSplitTransferSnapshot;
     class TTxSplitLastSnapshotReceived;
     class TTxSplitTransferSnapshotAck;
@@ -1033,6 +1036,15 @@ class TDataShard
             using TColumns = TableColumns<SrcTabletId, PathOwnerId, TablePathId>;
         };
 
+        struct LockChangeRecordsTransfers : Table<46> {
+            struct SrcTabletId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct CursorWriteTxId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct CursorRecordIndex : Column<3, NScheme::NTypeIds::Uint64> {};
+
+            using TKey = TableKey<SrcTabletId>;
+            using TColumns = TableColumns<SrcTabletId, CursorWriteTxId, CursorRecordIndex>;
+        };
+
         struct UserTablesStats : Table<27> {
             struct Tid :                 Column<1, NScheme::NTypeIds::Uint64> {};
 
@@ -1320,7 +1332,7 @@ class TDataShard
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
             SrcChangeSenderActivations, DstChangeSenderActivations,
-            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived,
+            ReplicationSourceOffsets, ReplicationSources, DstReplicationSourceOffsetsReceived, LockChangeRecordsTransfers,
             UserTablesStats, SchemaSnapshots, Locks, LockRanges, LockConflicts,
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
@@ -1398,9 +1410,10 @@ class TDataShard
             Sys_VacuumCompletedGeneration = 47,
 
             Sys_SubDomainTablesMetricsLevel = 48,
-            Sys_DatabaseFreeze = 49,
             Sys_LocksFormatVersion = 50,
             Sys_IndexBuildUploadGeneration = 51,
+            Sys_SubDomainSpaceReasons = 52,
+            Sys_SubDomainSpaceReasonsGeneration = 53,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -1527,6 +1540,27 @@ class TDataShard
     void Handle(TEvDataShard::TEvSplit::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitTransferSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvReplicationSourceOffsets::TPtr& ev, const TActorContext& ctx);
+
+    bool ShouldTransferLockChangeRecords(const TEvDataShard::TEvSplitTransferSnapshot& snapshot) const;
+    bool IsLockChangeRecordsTransferRunning(ui64 srcTabletId) const;
+    bool IsLockChangeRecordsTransferFinished(ui64 srcTabletId) const;
+    void TransferLockChangeRecords(ui64 srcTabletId);
+    async<NKikimrTxDataShard::TLockChangeRecordsPage> RequestLockChangeRecordsPage(ui64 srcTabletId);
+    void SaveLockChangeRecords(
+        NIceDb::TNiceDb& db,
+        const google::protobuf::RepeatedPtrField<NKikimrTxDataShard::TLockChangeRecord>& records);
+    void SaveLockChangeRecordsCursor(
+        NIceDb::TNiceDb& db,
+        ui64 srcTabletId,
+        const std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor>& cursor);
+    void ApplySplitSnapshot(TEvDataShard::TEvSplitTransferSnapshot::TPtr&& ev, const TActorContext& ctx);
+    void RemoveLockChangeRecordsTransfer(NIceDb::TNiceDb& db, ui64 srcTabletId);
+    bool LoadLockChangeRecordsTransfers(NIceDb::TNiceDb& db);
+
+    void Handle(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
+    bool IsSendingSplitSnapshotTo(ui64 dstTabletId) const;
+    void ReplyLockChangeRecordsNotReady(TEvDataShard::TEvGetLockChangeRecords::TPtr& ev, const TActorContext& ctx);
+
     void Handle(TEvDataShard::TEvSplitTransferSnapshotAck::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvSplitPartitioningChanged::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvGetTableStats::TPtr& ev, const TActorContext& ctx);
@@ -1576,7 +1610,7 @@ class TDataShard
     void AbortDirectImportsForSpace();
     void Handle(TEvDataShard::TEvObjectStorageListingRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx);
-    void HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx);
+    bool HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvBuildIndexProgressResponse::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvIncrementalRestoreSrcCreateRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvValidateUniqueIndexRequest::TPtr& ev, const TActorContext& ctx);
@@ -1865,26 +1899,6 @@ public:
         return State == TShardState::Frozen;
     }
 
-    bool IsDatabaseFrozen() const {
-        return DatabaseFreeze.GetStage() != NKikimrTxDataShard::TDatabaseFreezeState::OPEN;
-    }
-
-    bool IsUserTableWriteBlocked() const {
-        return IsStateFrozen() || IsDatabaseFrozen();
-    }
-
-    bool CanReceiveChangeRecords() const {
-        return State == TShardState::Ready
-            && DatabaseFreeze.GetStage() < NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC;
-    }
-
-    bool IsDatabaseWriteBlocked(const TOperation* op) const;
-    bool HasDatabaseFreezeWrites() const;
-    bool HasDatabaseFreezeIndexRecords() const;
-    bool HasDatabaseFreezeCdcScans() const;
-    void Handle(TEvDataShard::TEvDatabaseFreeze::TPtr& ev, const TActorContext& ctx);
-    class TTxDatabaseFreeze;
-
     bool IsReplicated() const {
         for (const auto& [_, info] : TableInfos) {
             if (info->IsReplicated()) {
@@ -2096,7 +2110,10 @@ public:
             entry->Building = false;
             entry->BuildReadPin.reset();
             const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
-            entry->RetryMemoryBytes = Max(entry->RetryMemoryBytes, desired > Max<ui64>() / 2 ? Max<ui64>() : desired * 2);
+            const ui64 limit = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetLimit() : 0;
+            const ui64 retryLimit = limit ? limit : THnswCacheMemoryTracker::InitialBuildMemoryBytes;
+            const ui64 nextDemand = desired > retryLimit / 2 ? retryLimit : desired * 2;
+            entry->RetryMemoryBytes = Min(Max(entry->RetryMemoryBytes, nextDemand), retryLimit);
             if (HnswCacheMemoryTracker && !keepDemand) {
                 HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner);
             }
@@ -2156,6 +2173,7 @@ public:
     }
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -2415,6 +2433,10 @@ public:
         return SubDomainOutOfSpace;
     }
 
+    bool IsSubDomainDiskQuotaExceeded() const { return SubDomainSpaceReasons & DiskQuotaExceeded; }
+    bool IsSubDomainStorageSpaceExhausted() const { return SubDomainSpaceReasons & StorageSpaceExhausted; }
+    TString RecordSubDomainSpaceRejection(bool dataEvent = false) const;
+
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetSubDomainTablesMetricsLevel() const
     {
         return SubDomainTablesMetricsLevel;
@@ -2518,7 +2540,8 @@ public:
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
-    void ScheduleRemoveAbandonedLockChanges();
+    void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
+    bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 
@@ -2674,6 +2697,8 @@ public:
 
     bool CheckChangesQueueOverflow(ui64 cookie = 0) const;
     void CheckChangesQueueNoOverflow(ui64 cookie = 0);
+    ui64 GetChangesQueueItemsLimit() const;
+    ui64 GetChangesQueueBytesLimit() const;
 
     void DeleteReadIterator(TReadIteratorsMap::iterator it);
     void DeleteReadIterator(TReadIteratorsLocalMap::iterator it);
@@ -3262,7 +3287,11 @@ private:
 
     std::optional<TPathId> SubDomainPathId;
     std::optional<TPathId> WatchingSubDomainPathId;
+    // Older readers require a boolean. A block without known reasons stays generic.
     bool SubDomainOutOfSpace = false;
+    static constexpr ui64 DiskQuotaExceeded = 1;
+    static constexpr ui64 StorageSpaceExhausted = 2;
+    ui64 SubDomainSpaceReasons = 0;
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel SubDomainTablesMetricsLevel =
         NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelUnspecified;
 
@@ -3288,6 +3317,8 @@ private:
     bool DstSplitSchemaInitialized = false;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> DstSplitDescription;
     std::shared_ptr<NKikimrTxDataShard::TSplitMergeDescription> SrcSplitDescription;
+    using TLockChangeRecordKey = std::pair<ui64, ui64>;
+    THashMap<TLockChangeRecordKey, ui64> SrcSplitDstTabletIdByLockChangeRecord;
     THashSet<TActorId> SrcAckSplitTo;
     THashMap<TActorId, THashSet<ui64>> SrcAckPartitioningChangedTo;
     const ui32 SysTablesToTransferAtSplit[4] = {
@@ -3317,12 +3348,6 @@ private:
     TInstant StopKeyAccessSamplingAt;
 
     TUserTable::TTableInfos TableInfos;  // tableId -> local table info
-    NKikimrTxDataShard::TDatabaseFreezeState DatabaseFreeze;
-    THashSet<ui64> DatabaseFreezeAcceptedTxIds;
-    // Local write transactions from construction through Complete(), including
-    // queued requests and requests that finish with an error.
-    ui64 DatabaseFreezeLocalWrites = 0;
-
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.
     //
@@ -3352,7 +3377,7 @@ private:
         TActorId BuildActor;
         std::shared_ptr<std::atomic<bool>> CancelBuild;
         bool OpenTransactionsTracked = false;
-        ui64 RetryMemoryBytes = 4 * 1024 * 1024;
+        ui64 RetryMemoryBytes = THnswCacheMemoryTracker::InitialBuildMemoryBytes;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
         ui64 CoordinatedBuildId = 0;
@@ -3405,6 +3430,7 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
     THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
@@ -3574,6 +3600,9 @@ private:
 
     TControlWrapper ReadIteratorKeysExtBlobsPrecharge;
 
+    TControlWrapper ChangesQueueItemsLimit;
+    TControlWrapper ChangesQueueBytesLimit;
+
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;
     TIntrusivePtr<TThrRefBase> DataShardSysTables;
@@ -3640,7 +3669,6 @@ private:
 
     struct TEnqueuedRecordTag {};
     struct TEnqueuedRecord: public TIntrusiveListItem<TEnqueuedRecord, TEnqueuedRecordTag> {
-        TPathId PathId;
         ui64 BodySize;
         TPathId TableId;
         ui64 SchemaVersion;
@@ -3669,14 +3697,12 @@ private:
             : TEnqueuedRecord(record.BodySize, record.TableId, record.SchemaVersion,
                 record.CreatedAt(), record.LockId, record.LockOffset)
         {
-            PathId = record.PathId;
         }
 
         explicit TEnqueuedRecord(const TChangeRecord& record)
             : TEnqueuedRecord(record.GetBodySize(), record.GetTableId(), record.GetSchemaVersion(),
                 record.GetApproximateCreationDateTime(), record.GetLockId(), record.GetLockOffset())
         {
-            PathId = record.GetPathId();
         }
     };
 
@@ -3784,6 +3810,13 @@ private:
 
     THashMap<ui64, TReplicationSourceOffsetsReceiveState> ReceiveReplicationSourceOffsetsFrom;
     THashMap<ui64, TSerializedTableRange> SrcTabletToRange;
+
+    struct TLockChangeRecordsTransfer {
+        std::optional<NKikimrTxDataShard::TLockChangeRecordsCursor> Cursor = NKikimrTxDataShard::TLockChangeRecordsCursor();
+        TEvDataShard::TEvSplitTransferSnapshot::TPtr Snapshot;
+    };
+
+    THashMap<ui64, TLockChangeRecordsTransfer> LockChangeRecordsTransfers;
 
     friend class TReplicationSourceOffsetsDb;
     friend class TReplicationSourceState;
@@ -3936,6 +3969,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -3955,7 +3989,6 @@ protected:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvents::TEvGone, Handle);
             HFuncTraced(TEvDataShard::TEvGetShardState, Handle);
-            HFuncTraced(TEvDataShard::TEvDatabaseFreeze, Handle);
             HFuncTraced(TEvDataShard::TEvSchemaChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvStateChangedResult, Handle);
             HFuncTraced(TEvDataShard::TEvProposeTransaction, Handle);
@@ -4016,6 +4049,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4093,6 +4127,8 @@ protected:
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult, Handle);
             HFunc(TEvPrivate::TEvAdvanceSequencesTimeout, Handle);
             fFunc(TEvDataShard::EvGetReplicationSourceOffsets, HandleByReplicationSourceOffsetsServer);
+            HFunc(TEvDataShard::TEvGetLockChangeRecords, Handle);
+            IgnoreFunc(TEvDataShard::TEvLockChangeRecords); // awaited in RequestLockChangeRecordsPage, only late replies get here
             fFunc(TEvDataShard::EvReplicationSourceOffsetsAck, HandleByReplicationSourceOffsetsServer);
             fFunc(TEvDataShard::EvReplicationSourceOffsetsCancel, HandleByReplicationSourceOffsetsServer);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -4142,6 +4178,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:
@@ -4282,9 +4319,8 @@ protected:
             ev->Record.MutableTableStats()->SetTxRejectedByOverload(TabletCounters->Cumulative()[COUNTER_PREPARE_OVERLOADED].Get() + TabletCounters->Cumulative()[COUNTER_WRITE_OVERLOADED].Get());
             ev->Record.MutableTableStats()->SetTxRejectedBySpace(
                 TabletCounters->Cumulative()[COUNTER_PREPARE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_PREPARE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
               + TabletCounters->Cumulative()[COUNTER_WRITE_DISK_GROUP_OUT_OF_SPACE].Get()
-              + TabletCounters->Cumulative()[COUNTER_WRITE_DATABASE_DISK_SPACE_QUOTA_EXCEEDED].Get()
+              + TabletCounters->Cumulative()[COUNTER_DATABASE_SPACE_REJECTED].Get()
             );
 
             ev->Record.MutableTableStats()->SetTxCompleteLagMsec(TabletCounters->Simple()[COUNTER_TX_COMPLETE_LAG].Get());

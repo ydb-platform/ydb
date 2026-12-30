@@ -14,6 +14,7 @@ PEERDIR(
     library/cpp/yson/node
     yt/cpp/mapreduce/common
     yt/cpp/mapreduce/interface
+    yt/cpp/mapreduce/interface/raw_io_interface
     yql/essentials/core/file_storage
     yql/essentials/core/file_storage/impl
     yql/essentials/core/file_storage/proto

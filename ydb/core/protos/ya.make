@@ -73,6 +73,7 @@ SRCS(
     counters_tx_allocator.proto
     counters_tx_proxy.proto
     counters_wasm_compile_controller.proto
+    cs_scan_stats.proto
     data_events.proto
     data_format_settings.proto
     data_integrity_trails.proto
@@ -87,6 +88,7 @@ SRCS(
     feature_flags.proto
     filestore_config.proto
     flat_scheme_op.proto
+    generated_column.proto
     analyze_operation.proto
     flat_tx_scheme.proto
     follower_group.proto
@@ -103,6 +105,7 @@ SRCS(
     kafka.proto
     kesus.proto
     key.proto
+    kqp_column_expressions.proto
     kqp_compile_settings.proto
     kqp_tablemetadata.proto
     kqp.proto

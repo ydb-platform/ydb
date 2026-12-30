@@ -64,7 +64,7 @@ public:
                     : TReplication::EStreamState::Error);
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
-                Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
+                Self->ResumeSchemaObjectRemoval(db, *Replication, *target, std::nullopt);
                 YDB_LOG_NOTICE_CTX(ctx, "Stream creation result after DONE request resumes a removal",
                     {"rid", rid},
                     {"tid", tid},
@@ -143,7 +143,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
         );
-        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;
     }

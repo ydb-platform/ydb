@@ -70,6 +70,12 @@ namespace NActors {
             TBranch() {
                 Fill(Branches, Branches + ExtBranching, (TBranch*)nullptr);
             }
+
+            ~TBranch() {
+                for (TBranch* child : Branches) {
+                    delete child;
+                }
+            }
         };
 
         ui32 Counter;

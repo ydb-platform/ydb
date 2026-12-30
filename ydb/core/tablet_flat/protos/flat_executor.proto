@@ -19,6 +19,9 @@ message TPageCollection {
 
     optional TLargeGlobId LargeGlobId = 6;
 
+    // Payload blobs use LargeGlobId.Group unless stored in a separate BlobStorage group.
+    optional uint32 DataGroup = 7;
+
     // Page collection may be serialized with some meta blobs (its meanings is defined
     // at application level), may be used for quick cooking on a receiver side,
     // i.e. without extra blob loadings at page collection warming stage. This kind of

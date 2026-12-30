@@ -896,8 +896,8 @@ public:
         ++Requests;
 
         Become(&TThis::StateWait);
-        Schedule(TDuration::MilliSeconds(Timeout.MilliSeconds() / 2), new TEvents::TEvWakeup(TimeoutBSC)); // 50% timeout (for bsc)
-        Schedule(Timeout, new TEvents::TEvWakeup(TimeoutFinal)); // timeout for the rest
+        Schedule(TDuration::MilliSeconds(Timeout.MilliSeconds() / 2), NActors::NewEvent<TEvents::TEvWakeup>(TimeoutBSC)); // 50% timeout (for bsc)
+        Schedule(Timeout, NActors::NewEvent<TEvents::TEvWakeup>(TimeoutFinal)); // timeout for the rest
     }
 
     bool HaveAllBSControllerInfo() {
@@ -2269,9 +2269,9 @@ public:
 
         TSelfCheckContext rrContext(&context, "NODE_UPTIME");
         if (databaseState.NodeRestartsPerPeriod[nodeId] >= HealthCheckConfig.GetThresholds().GetNodeRestartsOrange()) {
-            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Node is restarting too often", ETags::Uptime);
+            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::ORANGE, "Node is reconnecting too often", ETags::Uptime);
         } else if (databaseState.NodeRestartsPerPeriod[nodeId] >= HealthCheckConfig.GetThresholds().GetNodeRestartsYellow()) {
-            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "The number of node restarts has increased", ETags::Uptime);
+            rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::YELLOW, "Frequent node reconnections", ETags::Uptime);
         } else {
             rrContext.ReportStatus(Ydb::Monitoring::StatusFlag::GREEN);
         }
@@ -2343,7 +2343,7 @@ public:
 
         }
         FillComputeDatabaseClockSkew(databaseState, computeStatus, {&context, "CLOCK_SKEW"}, context);
-        context.ReportWithMaxChildStatus("Some nodes are restarting too often", ETags::PileComputeState, {ETags::Uptime});
+        context.ReportWithMaxChildStatus("Some nodes are reconnecting too often", ETags::PileComputeState, {ETags::Uptime});
         context.ReportWithMaxChildStatus("Compute is overloaded", ETags::PileComputeState, {ETags::OverloadState});
         context.ReportWithMaxChildStatus("Compute quota usage", ETags::PileComputeState, {ETags::QuotaUsage});
         if (!context.ReportWithMaxChildStatus("Clock skew issues", ETags::PileComputeState, {ETags::DatabaseClockSkew})) {
@@ -2534,7 +2534,7 @@ public:
                     FillComputeNodeStatus(databaseState, nodeId, computeNode, {&context, "COMPUTE_NODE"});
                 }
                 FillComputeDatabaseClockSkew(databaseState, computeStatus, {&context, "CLOCK_SKEW"}, context);
-                context.ReportWithMaxChildStatus("Some nodes are restarting too often", ETags::ComputeState, {ETags::Uptime});
+                context.ReportWithMaxChildStatus("Some nodes are reconnecting too often", ETags::ComputeState, {ETags::Uptime});
                 context.ReportWithMaxChildStatus("Compute is overloaded", ETags::ComputeState, {ETags::OverloadState});
                 context.ReportWithMaxChildStatus("Compute quota usage", ETags::ComputeState, {ETags::QuotaUsage});
                 if (!context.ReportWithMaxChildStatus("Clock skew issues", ETags::ComputeState, {ETags::DatabaseClockSkew})) {
@@ -4415,7 +4415,7 @@ void TNodeCheckRequest<NMon::TEvHttpInfo>::Bootstrap() {
     TBase::Send(whiteboardServiceId, new TEvWhiteboard::TEvSystemStateRequest());
     const auto& params(Request->Request.GetParams());
     Timeout = TDuration::MilliSeconds(FromStringWithDefault<ui32>(params.Get("timeout"), Timeout.MilliSeconds()));
-    TBase::Become(&TThis::StateWork, Timeout, new TEvents::TEvWakeup());
+    TBase::Become(&TThis::StateWork, Timeout, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 class THealthCheckService : public TActorBootstrapped<THealthCheckService> {

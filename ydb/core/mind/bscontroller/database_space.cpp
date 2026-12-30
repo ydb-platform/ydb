@@ -127,7 +127,8 @@ namespace NKikimr::NBsController {
     }
 
     void TBlobStorageController::SendDatabaseSpaceState(TNodeId nodeId, TDatabaseSpaceTracker::TScope scope) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>(scope, DatabaseSpace.IsExhausted(scope));
+        auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>(scope, DatabaseSpace.IsExhausted(scope),
+            DatabaseSpace.GetSeparateErrors());
         YDB_LOG_DEBUG("SendDatabaseSpaceState",
             {"marker", "BSCDS02"},
             {"nodeId", nodeId},
@@ -155,7 +156,7 @@ namespace NKikimr::NBsController {
                     Color = Color ? Max(*Color, *color) : *color;
                 }
                 for (const TBlobStorageController::TVSlotInfo *slot : group.VDisksInGroup) {
-                    if (!StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
+                    if (group.CountsTowardsGroupSpace(*slot) && !StatusFlagToValidSpaceColor(slot->Metrics.GetStatusFlags())) {
                         Complete = false;
                         break;
                     }
@@ -238,6 +239,18 @@ namespace NKikimr::NBsController {
         for (const auto& [poolId, pool] : Pools) {
             Recalculate(poolId);
             ChangedPools.insert(poolId);
+        }
+    }
+
+    void TDatabaseSpaceTracker::SetSeparateErrors(bool enabled) {
+        if (SeparateErrors == enabled) {
+            return;
+        }
+        SeparateErrors = enabled;
+        for (const auto& [scope, nodes] : Subscribers) {
+            if (IsExhausted(scope)) {
+                ChangedScopes.insert(scope);
+            }
         }
     }
 

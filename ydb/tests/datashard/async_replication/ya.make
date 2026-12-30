@@ -11,6 +11,7 @@ ENDIF()
 
 TEST_SRCS(
     test_async_replication.py
+    test_checksum.py
     test_consistency.py
     test_schema_sync.py
 )
@@ -19,6 +20,7 @@ PEERDIR(
     contrib/python/boto3
     ydb/tests/datashard/lib
     ydb/tests/library
+    ydb/tests/library/replication
     ydb/tests/sql/lib
 )
 

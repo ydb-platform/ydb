@@ -1,4 +1,5 @@
 #include "phantom_flags.h"
+#include "phantom_flag_read.h"
 #include "phantom_flag_thresholds.h"
 #include "phantom_flag_storage_builder.h"
 #include "phantom_flag_storage_processor.h"
@@ -36,7 +37,7 @@ public:
             {"marker", "BSPFP01"},
             {"chunkCount", Data.Chunks.size()},
             {"chunkSize", Data.ChunkSize});
-        Send(Ctx.ChunkKeeperId, new TEvChunkKeeperDiscover(SubsystemId));
+        Send(Ctx.ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperDiscover>(SubsystemId));
         RequestInFlight = true;
         Become(&TThis::StateInit);
     }
@@ -224,7 +225,10 @@ private:
         YDB_LOG_DEBUG(VDISKP(Ctx.SyncLogCtx->VCtx, "Handle TEvChunkReadResult"),
             {"marker", "BSPFP07"},
             {"ev", ev->Get()->ToString()});
-        CHECK_PDISK_RESPONSE(Ctx.SyncLogCtx->VCtx, ev, TActivationContext::AsActorContext());
+        if (!CheckPhantomFlagRead(Ctx.SyncLogCtx->VCtx, *ev->Get())) {
+            Become(&TThis::TerminateStateFunc);
+            return;
+        }
         Y_ABORT_UNLESS(ActiveSnapshotRequest);
         ui32 chunkIdx = ev->Get()->ChunkIdx;
         Y_ABORT_UNLESS(ActiveSnapshotRequest->ReadingChunkIdx == chunkIdx);
@@ -381,7 +385,7 @@ private:
 
     void DeleteChunk(ui32 chunkIdx) {
         if (Data.Chunks.contains(chunkIdx)) {
-            Send(Ctx.ChunkKeeperId, new TEvChunkKeeperFree(chunkIdx, SubsystemId));
+            Send(Ctx.ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperFree>(chunkIdx, SubsystemId));
         } else {
             RequestInFlight = false;
         }
@@ -416,7 +420,7 @@ private:
             // Read exactly one chunk's worth of bytes and bound memory to that.
             const auto& chunk = Data.Chunks.at(*nextChunk);
             Send(Ctx.SyncLogCtx->PDiskCtx->PDiskId,
-                    new NPDisk::TEvChunkRead(Ctx.SyncLogCtx->PDiskCtx->Dsk->Owner,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(Ctx.SyncLogCtx->PDiskCtx->Dsk->Owner,
                             Ctx.SyncLogCtx->PDiskCtx->Dsk->OwnerRound,
                             *nextChunk, 0, chunk.DataSize, NPriRead::SyncLog, nullptr));
             YDB_LOG_DEBUG(VDISKP(Ctx.SyncLogCtx->VCtx,
@@ -445,7 +449,7 @@ private:
             {"flagCount", flags.size()},
             {"eof", eof},
             {"processedChunkCount", ActiveSnapshotRequest->ProcessedChunks.size()});
-        Send(ActiveSnapshotRequest->Requester, new TEvPhantomFlagStorageGetSnapshotResult(
+        Send(ActiveSnapshotRequest->Requester, NActors::NewEvent<TEvPhantomFlagStorageGetSnapshotResult>(
                 std::move(flags),
                 std::move(thresholds),
                 std::move(ActiveSnapshotRequest->ProcessedChunks),
@@ -460,9 +464,6 @@ private:
 
     void DecodeChunk(class TBufferWithGaps& bufferWithGaps, ui32 chunkIdx,
             TPhantomFlags& flags, TPhantomFlagThresholds& thresholds) const {
-        if (!bufferWithGaps.IsReadable()) {
-            return;
-        }
         TRcBuf buffer = bufferWithGaps.ToString();
         const ui64 dataSize = Data.Chunks.at(chunkIdx).DataSize;
         ui64 offset = 0;
@@ -493,11 +494,11 @@ private:
 
     void AllocateNewChunk() {
         RequestInFlight = true;
-        Send(Ctx.ChunkKeeperId, new TEvChunkKeeperAllocate(SubsystemId));
+        Send(Ctx.ChunkKeeperId, NActors::NewEvent<TEvChunkKeeperAllocate>(SubsystemId));
     }
 
     void CommitState() {
-        Send(Ctx.SyncLogKeeperId, new TEvPhantomFlagStorageCommitData(
+        Send(Ctx.SyncLogKeeperId, NActors::NewEvent<TEvPhantomFlagStorageCommitData>(
                 Data, std::exchange(PendingRetiredChunks, {})));
     }
 
@@ -511,7 +512,7 @@ private:
         PendingWriteSize = PendingWrite.size();
         auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TAlignedParts>(std::move(PendingWrite));
         Send(Ctx.SyncLogCtx->PDiskCtx->PDiskId,
-             new NPDisk::TEvChunkWrite(Ctx.SyncLogCtx->PDiskCtx->Dsk->Owner, Ctx.SyncLogCtx->PDiskCtx->Dsk->OwnerRound,
+             NActors::NewEvent<NPDisk::TEvChunkWrite>(Ctx.SyncLogCtx->PDiskCtx->Dsk->Owner, Ctx.SyncLogCtx->PDiskCtx->Dsk->OwnerRound,
                                        *TailChunkIdx, offset, parts, nullptr, true, NPriWrite::SyncLog));
     }
 

@@ -250,6 +250,7 @@ public:
         }
         Resume(env);
 
+        WaitForMirror(env, DestinationTopic);
         WaitForRow(env, 1, 10);
     }
 
@@ -279,9 +280,9 @@ public:
                 WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin",
                     CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);)", env.GetEndpoint().c_str()));
         });
-        runtime.WaitFor("mirror start result", [&] { return bool(started); }, TDuration::Seconds(30));
+        WaitForReplication(env, [&] { return bool(started); }, "mirror start result");
         env.RunCall([&] { Scheme(env, "ALTER TABLE `/Root/other` ADD COLUMN extra Uint32;"); });
-        runtime.WaitFor("schema barrier on another table", [&] { return bool(altered); }, TDuration::Seconds(30));
+        WaitForReplication(env, [&] { return bool(altered); }, "schema barrier on another table");
 
         ForceDone(env);
         observer.Remove();
@@ -409,6 +410,7 @@ public:
                 return row.GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Removing);
             });
         }, "skipped feed cleanup");
+        WaitForRow(Destination, 1, 10);
 
         Pause(Destination);
         limits.SetInflightDropStreamLimit(1);
@@ -420,7 +422,8 @@ public:
         CheckSourceConsumers();
 
         Resume(Destination);
-        WaitForRow(Destination, 1, 10);
+        Execute(Source, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
+        WaitForRow(Destination, 2, 20);
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
             NKikimrScheme::StatusPathDoesNotExist);
         Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");

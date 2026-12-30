@@ -296,9 +296,19 @@ bool TTargetWithStream::ProgressRemoving(const TActorContext& ctx) {
     return true;
 }
 
-bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
+bool TTargetWithStream::ShouldWaitForCdc() const {
     if (GetKind() != ETargetKind::Table || HasWorkers()) {
         return false;
+    }
+
+    const auto children = GetReplication()->GetCdcChildren(GetId());
+    if (GetDstState() == EDstState::Creating
+        && GetReplication()->GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT)
+    {
+        // WAITING_IMPORT allows the caller to take a backup, including the source consumer markers.
+        return AnyOf(children, [](const auto* child) {
+            return child->GetStreamState() != EStreamState::Ready;
+        });
     }
 
     const bool resuming = GetDstState() == EDstState::Alter && GetDstPathId()
@@ -307,8 +317,9 @@ bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
         return false;
     }
 
-    return AnyOf(GetReplication()->GetCdcChildren(GetId()), [](const auto* child) {
-        return child->GetDstState() != EDstState::Ready;
+    return AnyOf(children, [](const auto* child) {
+        const bool skipped = child->GetDstState() == EDstState::Done && !child->GetDstPathId();
+        return !skipped && child->GetDstState() != EDstState::Ready;
     });
 }
 
@@ -415,7 +426,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         break;
     }
 
-    if (ShouldWaitForCdcBeforeStartingWorkers()) {
+    if (ShouldWaitForCdc()) {
         return;
     }
 

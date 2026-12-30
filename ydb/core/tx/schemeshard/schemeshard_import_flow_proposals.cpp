@@ -721,6 +721,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     }
 
     if (item.ReplicationConfig) {
+        record.SetOwner(dstPath.Base()->Owner);
+
         // The source feed may disappear between the snapshot and STANDBY.
         // Keep its restored copy inactive even if there is no longer a mirror to attach.
         const auto* owner = ss->Replications.FindPtr(TPathId::FromProto(item.ReplicationConfig->GetOwnerPathId()));

@@ -49,10 +49,10 @@ void WaitFor(TPredicate&& predicate, TStringBuf description) {
 }
 
 template <typename TOperation>
-void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperation& operation) {
+void WaitForOperation(NTestHelpers::TEnv<>& env, NYdb::NOperation::TOperationClient& client, const TOperation& operation) {
     UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
-    WaitFor([&] {
-        const auto result = client.Get<TOperation>(operation.Id()).ExtractValueSync();
+    NTestHelpers::WaitForReplication(env, [&] {
+        const auto result = env.RunCall([&] { return client.Get<TOperation>(operation.Id()).ExtractValueSync(); });
         UNIT_ASSERT_C(result.Status().IsSuccess(), result.Status().GetIssues().ToString());
         return result.Ready();
     }, "S3 operation");
@@ -106,6 +106,8 @@ enum class ECdcScenario {
     Restore,
     DropCascade,
     Mirror,
+    ForceDuringAttach,
+    RetryAttach,
     ChangeDuringImport,
     ImportDisabled,
 };
@@ -113,7 +115,9 @@ enum class ECdcScenario {
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         bool globalConsistency = true, ECdcScenario cdc = ECdcScenario::Restore) {
     const bool changeDuringImport = cdc == ECdcScenario::ChangeDuringImport;
-    const bool mirrorCdc = cdc == ECdcScenario::Mirror || changeDuringImport;
+    const bool forceDuringAttach = cdc == ECdcScenario::ForceDuringAttach;
+    const bool retryAttach = cdc == ECdcScenario::RetryAttach;
+    const bool mirrorCdc = cdc == ECdcScenario::Mirror || changeDuringImport || forceDuringAttach || retryAttach;
     const bool importCdc = cdc != ECdcScenario::ImportDisabled;
     const bool bootstrapImport = mirrorCdc || cdc == ECdcScenario::ImportDisabled;
 
@@ -133,10 +137,11 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     flags.FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
     if (bootstrapImport) {
         flags.FeatureFlags.SetEnableCdcReplication(true);
-        flags.FeatureFlags.SetEnableCdcHandoff(cdc == ECdcScenario::Mirror);
+        flags.FeatureFlags.SetEnableCdcHandoff(cdc == ECdcScenario::Mirror || forceDuringAttach);
         flags.FeatureFlags.SetEnableTopicReplication(true);
     }
-    NTestHelpers::TEnv env(flags);
+    const auto mode = forceDuringAttach ? NTestHelpers::ERuntimeMode::Simulated : NTestHelpers::ERuntimeMode::RealThreads;
+    NTestHelpers::TEnv env(flags, true, mode);
     auto& runtime = env.GetRuntime();
     runtime.GetAppData().DataShardExportFactory = &exportFactory;
     if (mirrorCdc) {
@@ -146,16 +151,17 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
     NYdb::NTable::TTableClient tableClient(env.GetDriver());
-    auto sessionResult = tableClient.CreateSession().ExtractValueSync();
+    auto sessionResult = env.RunCall([&] { return tableClient.CreateSession().ExtractValueSync(); });
     UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
     auto session = sessionResult.GetSession();
     const auto scheme = [&](const TString& query) {
-        const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
+        const auto result = env.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     };
     const auto execute = [&](const TString& query) {
-        auto result = session.ExecuteDataQuery(query,
-            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        auto result = env.RunCall([&] {
+            return session.ExecuteDataQuery(query, NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         return result;
     };
@@ -169,6 +175,11 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
             key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s
         );
     )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+
+    if (cdc == ECdcScenario::Mirror) {
+        scheme("GRANT 'ydb.generic.full' ON `/Root/source` TO `root@builtin`;");
+        env.ModifyOwner("/Root", "source", "user@builtin");
+    }
 
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
@@ -211,20 +222,19 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 ? TReplicationConfig::CONSISTENCY_LEVEL_GLOBAL : TReplicationConfig::CONSISTENCY_LEVEL_ROW)
             && config.GetImportState() == state;
     };
-    WaitFor([&] {
+    NTestHelpers::WaitForReplication(env, [&] {
         return checkConfig("/Root/replica", TReplicationConfig::WAITING_IMPORT)
             && (!withIndex || checkConfig("/Root/replica/by_value/indexImplTable", TReplicationConfig::WAITING_IMPORT));
     }, "WAITING_IMPORT placeholders");
 
     if (mirrorCdc) {
         const auto registered = [&](const char* path) {
-            const auto topic = topicClient.DescribeTopic(path).ExtractValueSync();
+            const auto topic = env.RunCall([&] { return topicClient.DescribeTopic(path).ExtractValueSync(); });
             return topic.IsSuccess() && topic.GetTopicDescription().GetAttributes().contains("_ydb_replication_consumer");
         };
-        WaitFor([&] {
-            return registered("/Root/source/updates") && registered("/Root/source/disabled")
-                && registered(changeDuringImport ? "/Root/source/obsolete" : "/Root/source/scaling");
-        }, "source CDC consumers before backup");
+        UNIT_ASSERT(registered("/Root/source/updates"));
+        UNIT_ASSERT(registered("/Root/source/disabled"));
+        UNIT_ASSERT(registered(changeDuringImport ? "/Root/source/obsolete" : "/Root/source/scaling"));
     }
 
     if (!importCdc) {
@@ -241,7 +251,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         .Bucket("bucket").AccessKey("key").SecretKey("secret")
         .IncludeIndexData(materialized);
     exportSettings.AppendItem({.Src = "/Root/source", .Dst = "snapshot"});
-    WaitForOperation(operationClient, exportClient.ExportToS3(exportSettings).ExtractValueSync());
+    WaitForOperation(env, operationClient, env.RunCall([&] {
+        return exportClient.ExportToS3(exportSettings).ExtractValueSync();
+    }));
 
     // The backup contains the old value. UPDATES must preserve the untouched payload,
     // and index replication must remove the old index entry after attachment.
@@ -256,7 +268,16 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         .IndexPopulationMode(materialized ? NYdb::NImport::EIndexPopulationMode::Import
                                          : NYdb::NImport::EIndexPopulationMode::Build);
     importSettings.AppendItem({.Src = "snapshot", .Dst = "/Root/replica"});
-    WaitForOperation(operationClient, importClient.ImportFromS3(importSettings).ExtractValueSync());
+    WaitForOperation(env, operationClient, env.RunCall([&] {
+        return importClient.ImportFromS3(importSettings).ExtractValueSync();
+    }));
+
+    if (cdc == ECdcScenario::Mirror) {
+        for (const auto* path : {"/Root/replica", "/Root/replica/updates", "/Root/replica/updates/streamImpl"}) {
+            const auto desc = env.GetDescription(path);
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetPathDescription().GetSelf().GetOwner(), "user@builtin", path);
+        }
+    }
 
     UNIT_ASSERT(env.GetPathId("/Root/replica") != placeholderId);
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
@@ -273,7 +294,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
             UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica` VIEW by_value", "key, value"),
                 read("`/Root/replica`", "key, value"));
         } else {
-            const auto table = session.DescribeTable("/Root/replica").ExtractValueSync();
+            const auto table = env.RunCall([&] { return session.DescribeTable("/Root/replica").ExtractValueSync(); });
             UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
             if (!importCdc) {
                 UNIT_ASSERT(table.GetTableDescription().GetChangefeedDescriptions().empty());
@@ -288,7 +309,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 }
             }
             UNIT_ASSERT_C(found, "Imported table has no updates changefeed");
-            const auto topic = topicClient.DescribeTopic("/Root/replica/updates").ExtractValueSync();
+            const auto topic = env.RunCall([&] {
+                return topicClient.DescribeTopic("/Root/replica/updates").ExtractValueSync();
+            });
             UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
             const auto& consumers = topic.GetTopicDescription().GetConsumers();
             UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
@@ -309,10 +332,13 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         }
     };
     checkRestoredObjects("after import");
-    if (mirrorCdc) {
+    const auto checkDisabled = [&] {
         const auto disabled = env.GetDescription("/Root/replica/disabled");
         UNIT_ASSERT_VALUES_EQUAL(disabled.GetPathDescription().GetCdcStreamDescription().GetState(),
             NKikimrSchemeOp::ECdcStreamStateDisabled);
+    };
+    if (mirrorCdc) {
+        checkDisabled();
     }
     const auto restoredTopic = mirrorCdc ? env.GetPathId("/Root/replica/updates/streamImpl") : TPathId{};
 
@@ -321,7 +347,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     const auto schemeShardId = env.GetPathId("/Root/replica").OwnerId;
     const auto previousSchemeShard = ResolveTablet(runtime, schemeShardId);
     env.SendAsync(schemeShardId, new TEvents::TEvPoisonPill());
-    WaitFor([&] {
+    NTestHelpers::WaitForReplication(env, [&] {
         InvalidateTabletResolverCache(runtime, schemeShardId);
         return ResolveTablet(runtime, schemeShardId) != previousSchemeShard;
     }, "SchemeShard restart after import");
@@ -336,15 +362,69 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     const auto replicationId = env.GetPathId("/Root/replication");
     const auto controllerId = env.GetDescription("/Root/replication").GetPathDescription()
         .GetReplicationDescription().GetControllerId();
-    scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE="STANDBY");)");
-    const auto replicationState = [&] {
+    const auto standby = [&] {
+        scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE="STANDBY");)");
+    };
+    const auto replicationState = [&](bool allowError = false) {
         auto request = MakeHolder<TEvController::TEvDescribeReplication>();
         replicationId.ToProto(request->Record.MutablePathId());
         const auto description = env.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
         const auto& record = description->Get()->Record;
-        UNIT_ASSERT_C(!record.GetState().HasError(), record.DebugString());
+        UNIT_ASSERT_C(allowError || !record.GetState().HasError(), record.DebugString());
         return record.GetState();
     };
+    const auto promote = [&](ui64 offset) {
+        scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE="DONE", FAILOVER_MODE="FORCE");)");
+        NTestHelpers::WaitForReplication(env, [&] { return replicationState().HasDone(); }, "promotion after import");
+        execute(R"(UPDATE `/Root/replica` SET value="after-promotion"u WHERE key=1u;)");
+        const auto updates = NTestHelpers::ReadTopic(env, "/Root/replica/updates", 1, offset);
+        UNIT_ASSERT_STRING_CONTAINS(updates.front().Data, "after-promotion");
+    };
+
+    if (forceDuringAttach) {
+        bool prepared = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!ev->HasEvent()) {
+                return;
+            }
+            const auto* result = dynamic_cast<TEvPrivate::TEvCreateDstResult*>(ev->GetBase());
+            if (result && result->CdcPrepared) {
+                ev.Reset();
+                prepared = true;
+            }
+        });
+        standby();
+        NTestHelpers::WaitForReplication(env, [&] { return prepared; }, "CDC preparation before promotion");
+        promote(0);
+        checkDisabled();
+        return;
+    }
+
+    if (retryAttach) {
+        const auto setStorage = [&](ui64 mb) {
+            const auto result = topicClient.AlterTopic("/Root/source/updates",
+                NYdb::NTopic::TAlterTopicSettings().SetRetentionStorageMb(mb)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        setStorage(200);
+        standby();
+        WaitFor([&] { return replicationState(true).HasError(); }, "incompatible CDC storage limit");
+        UNIT_ASSERT_STRING_CONTAINS(replicationState(true).DebugString(), "storage limit changed");
+        setStorage(100);
+        scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE="PAUSED");)");
+        WaitFor([&] { return replicationState().HasPaused(); }, "pause before retry");
+    }
+
+    standby();
+    if (mirrorCdc) {
+        WaitFor([&] { return replicationState().HasStandBy(); }, "STANDBY after CDC attachment");
+        const auto topic = env.GetDescription("/Root/replica/updates/streamImpl").GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica/updates/streamImpl"), restoredTopic);
+        UNIT_ASSERT(topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+        const auto disabled = env.GetDescription("/Root/replica/disabled/streamImpl").GetPathDescription();
+        UNIT_ASSERT(disabled.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+    }
+
     const auto waitForData = [&] {
         const auto expected = read("`/Root/source`");
         WaitFor([&] {
@@ -359,12 +439,8 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     waitForData();
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
 
+    ui64 nextOffset = 0;
     if (mirrorCdc) {
-        const auto topic = env.GetDescription("/Root/replica/updates/streamImpl").GetPathDescription();
-        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica/updates/streamImpl"), restoredTopic);
-        UNIT_ASSERT(topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
-        const auto disabled = env.GetDescription("/Root/replica/disabled/streamImpl").GetPathDescription();
-        UNIT_ASSERT(disabled.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
         if (changeDuringImport) {
             const auto feed = env.GetDescription("/Root/replica/obsolete").GetPathDescription();
             UNIT_ASSERT_VALUES_EQUAL(feed.GetCdcStreamDescription().GetState(), NKikimrSchemeOp::ECdcStreamStateDisabled);
@@ -379,15 +455,14 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         }
         const auto source = NTestHelpers::ReadTopic(env, "/Root/source/updates", 6);
         const auto replica = NTestHelpers::ReadTopic(env, "/Root/replica/updates", source.size());
+        nextOffset = replica.back().Offset + 1;
         for (size_t i = 0; i < source.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(replica[i].Data, source[i].Data);
         }
     }
 
     if (cdc == ECdcScenario::Mirror) {
-        scheme(R"(ALTER ASYNC REPLICATION `/Root/replication` SET (STATE="DONE", FAILOVER_MODE="FORCE");)");
-        WaitFor([&] { return replicationState().HasDone(); }, "promotion after import");
-        execute(R"(UPDATE `/Root/replica` SET value="after-promotion"u WHERE key=1u;)");
+        promote(nextOffset);
         const auto records = NTestHelpers::ReadTopic(env, "/Root/replica/scaling", 1);
         UNIT_ASSERT_STRING_CONTAINS(records.front().Data, "after-promotion");
     }
@@ -424,6 +499,14 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 
     Y_UNIT_TEST_TWIN(SourceWithCdc, DirectImport) {
         TestBootstrap(false, false, DirectImport);
+    }
+
+    Y_UNIT_TEST(ForceDoneBeforeCdcPrepared) {
+        TestBootstrap(false, false, false, false, ECdcScenario::ForceDuringAttach);
+    }
+
+    Y_UNIT_TEST(RetryCdcAttachmentAfterStorageChange) {
+        TestBootstrap(false, false, false, false, ECdcScenario::RetryAttach);
     }
 
     Y_UNIT_TEST_TWIN(MirrorRestoredCdc, ChangeDuringImport) {

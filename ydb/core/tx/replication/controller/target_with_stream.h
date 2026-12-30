@@ -107,7 +107,7 @@ protected:
 
 private:
     bool ProgressRemoving(const TActorContext& ctx);
-    bool ShouldWaitForCdcBeforeStartingWorkers() const;
+    bool ShouldWaitForCdc() const;
     bool AwaitsCatalog(TReplication& replication) const;
 
     std::unique_ptr<TTargetWithStreamStats> Stats;

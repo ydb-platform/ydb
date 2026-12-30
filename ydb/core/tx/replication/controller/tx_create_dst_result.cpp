@@ -114,6 +114,11 @@ public:
                     target->SetDstPathId({});
                     target->SetDstState(TReplication::EDstState::Alter);
                 }
+            } else if (wasAltering && Replication->GetDesiredState() == TReplication::EState::Ready
+                && !Replication->GetCdcChildren(tid).empty())
+            {
+                // Keep STANDBY pending until the restored table's mirrors are attached.
+                target->SetDstState(TReplication::EDstState::Alter);
             } else {
                 // Other attachments can keep the replication Ready while PAUSE
                 // is pending. Do not let this newly attached target start workers.

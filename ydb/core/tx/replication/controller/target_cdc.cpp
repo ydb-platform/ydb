@@ -88,6 +88,25 @@ void TTargetCdcTopic::CompleteCreate(const TPathId& topicPathId, const TPathId& 
     }
 }
 
+void TTargetCdcTopic::PrepareImportPromotion() {
+    const auto* table = GetReplication()->FindTarget(Cdc->GetParentTargetId());
+    if (!table || !table->GetDstPathId() || table->GetDstState() == EDstState::WaitingImport) {
+        return;
+    }
+
+    // IMPORT has already created the stream. Finish locally even if the source is gone.
+    Reset(HandoffActor);
+    if (!Cdc->HasInitialCreateTxId()) {
+        if (Cdc->GetSourceStream().state() != Ydb::Table::ChangefeedDescription::STATE_ENABLED) {
+            return;
+        }
+
+        table->GetDstPathId().ToProto(Cdc->MutableTablePathId());
+        Cdc->SetInitialCreateTxId(0);
+        Cdc->SetActivateOnDetach(true);
+    }
+}
+
 bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
     if (Cdc->GetPhase() != TCdc::RUNNING) {
         return false;
@@ -96,6 +115,11 @@ bool TTargetCdcTopic::PrepareForceDone(const TActorContext& ctx) {
     // Invalidate a pending mirror start before STOPPING, even if DONE is deferred.
     // Keep the actor completing an admitted CREATE.
     TBase::Shutdown(ctx);
+
+    const auto bootstrap = GetReplication()->GetConfig().GetBootstrap();
+    if (Cdc->HasSourceStream() && bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT) {
+        PrepareImportPromotion();
+    }
 
     if (Cdc->HasSourceStream() && !Cdc->HasInitialCreateTxId()) {
         // Cancel source preparation before any destination DDL. Keep its cleanup metadata.
@@ -145,6 +169,14 @@ bool TTargetCdcTopic::KeepCreateDuringAlter(const TActorContext& ctx) {
     if (retrySource || retryDestination) {
         Shutdown(ctx);
         SetDstState(EDstState::Creating);
+        if (retryDestination && resuming
+            && GetReplication()->GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT)
+        {
+            // Attachment has no CREATE to replay. Re-read the corrected source settings.
+            Cdc->ClearInitialCreateTxId();
+            Cdc->ClearDefinition();
+            Cdc->ClearTopicSetup();
+        }
         if (retrySource) {
             SetStreamState(EStreamState::Creating);
         }
@@ -164,6 +196,8 @@ bool TTargetCdcTopic::PrepareDirectDrop() {
 
 bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
     switch (failure) {
+    case ECdcCreateFailure::AlreadyActive:
+        break;
     case ECdcCreateFailure::SourceRemoved:
         if (GetDstState() != EDstState::Creating || Cdc->HasInitialCreateTxId() || GetDstPathId()) {
             return false;

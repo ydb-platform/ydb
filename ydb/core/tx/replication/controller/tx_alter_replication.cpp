@@ -109,7 +109,8 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
     }
     if (dstState != target.GetDstState()) {
         db.Table<TControllerSchema::Targets>().Key(replication.GetId(), target.GetId()).Update(
-            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(target.GetDstState()));
+            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(target.GetDstState()),
+            NIceDb::TUpdate<TControllerSchema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
     }
     return true;
 }

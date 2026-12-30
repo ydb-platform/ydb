@@ -19,6 +19,7 @@
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
@@ -40,6 +41,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     enum class EMode {
         Prepare,
         Attach,
+        FinishImport,
     };
 
     enum class EPath {
@@ -275,6 +277,12 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             return;
         }
 
+        const auto& stream = record.GetPathDescription().GetCdcStreamDescription();
+        if (Mode == EMode::FinishImport && stream.GetState() == NKikimrSchemeOp::ECdcStreamStateReady) {
+            // IMPORT leaves feeds excluded from mirroring active.
+            return Error(NKikimrScheme::StatusPreconditionFailed, "CDC already active", ECdcCreateFailure::AlreadyActive);
+        }
+
         TString error;
         if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
@@ -289,6 +297,19 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     void HandleCdcTopic(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (!CheckDescribe(record)) {
             return;
+        }
+
+        if (Mode == EMode::FinishImport) {
+            // Promotion keeps the imported partition layout and retention even if the source changed.
+            const auto& topic = record.GetPathDescription().GetPersQueueGroup();
+            const auto& config = topic.GetPQTabletConfig();
+            const auto& consumer = config.GetReplicationSourceConsumer();
+            if (!consumer.empty() && consumer != Cdc.Settings.Consumer) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, "CDC destination registration changed");
+            }
+            Definition.SetTopicPartitions(topic.GetTotalGroupCount());
+            Definition.SetRetentionPeriodSeconds(config.GetPartitionConfig().GetLifetimeSeconds());
+            Topic.MutablePartitionConfig()->SetStorageLimitBytes(config.GetPartitionConfig().GetStorageLimitBytes());
         }
 
         TString error;
@@ -387,7 +408,9 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     void Error(NKikimrScheme::EStatus status, const TString& error,
             ECdcCreateFailure failure = ECdcCreateFailure::Other)
     {
-        if (failure == ECdcCreateFailure::UnsupportedPartitions) {
+        if (failure == ECdcCreateFailure::AlreadyActive) {
+            YDB_LOG_DEBUG("CDC already active");
+        } else if (failure == ECdcCreateFailure::UnsupportedPartitions) {
             YDB_LOG_WARN("Skipping CDC mirror", {"reason", error});
         } else {
             YDB_LOG_ERROR("Error",
@@ -502,7 +525,9 @@ public:
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
             const NKikimrReplication::TReplicationConfig& config,
             const NKikimrReplicationController::TCdcTarget& birth, const TString& consumer)
-        : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
+        : TDstCdcCreator(config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT
+            && birth.GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING ? EMode::FinishImport : EMode::Attach,
+            parent, schemeShardId, database, replicationPathId, rid, tid)
     {
         Consistency = ConvertConsistencyLevel(config.GetConsistencySettings());
         Cdc.Settings.TablePathId = TPathId::FromProto(birth.GetTablePathId());
@@ -515,6 +540,9 @@ public:
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();
         Topic = birth.GetTopicSetup();
+        if (Mode == EMode::FinishImport) {
+            SourceStream = birth.GetSourceStream();
+        }
     }
 
     void Bootstrap() {
@@ -523,6 +551,17 @@ public:
         }
         if (Mode == EMode::Prepare) {
             return DescribeCdcSource();
+        }
+
+        if (Mode == EMode::FinishImport) {
+            Ydb::StatusIds::StatusCode status;
+            TString error;
+            auto& stream = *Definition.MutableStreamDescription();
+            if (!FillChangefeedDescription(stream, SourceStream, status, error)) {
+                return Error(NKikimrScheme::StatusInvalidParameter, error);
+            }
+            stream.SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
+            return AllocateTxId();
         }
 
         const bool validConsumer = !Cdc.Settings.Consumer.empty()

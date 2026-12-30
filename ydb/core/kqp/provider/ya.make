@@ -52,6 +52,7 @@ PEERDIR(
     ydb/library/yql/dq/constraints
     ydb/library/yql/dq/expr_nodes
     ydb/library/yql/dq/opt
+    ydb/library/yql/providers/abstract
     ydb/library/yql/providers/common/db_id_async_resolver
     ydb/library/yql/providers/dq/common
     ydb/library/yql/providers/dq/expr_nodes

@@ -1,9 +1,11 @@
 #include <library/cpp/testing/gtest/gtest.h>
 
 #include <ydb/core/external_sources/external_source_factory.h>
-#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+#include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
 using namespace NKikimr;
 
@@ -155,39 +157,86 @@ TEST(MetadataConversion, ExternalTableEnrichmentIsOneWay) {
     EXPECT_EQ(table.GetDataSourcePath(), "updated-source");
 }
 
-TEST(MetadataConversion, ObjectKindCanOnlyBeInitializedOnceForYdbSource) {
-    using EKind = NYql::TExternalDataSource::EKind;
+TEST(MetadataConversion, YdbObjectKindRespectsConnectorRoutingWithoutDriver) {
+    NKikimrSchemeOp::TExternalDataSourceDescription description;
+    description.SetSourceType("Ydb");
+    description.MutableAuth()->MutableNone();
+    (*description.MutableProperties()->mutable_properties())["database_name"] = "test_db";
+    const auto source = NYql::TExternalDataSource::CreateFromDescription(description, "source-path");
+    std::optional<NKqp::TKqpFederatedQuerySetup> setup(std::in_place);
+    const TMaybe<TString> path = TString("table");
 
+    EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, Nothing(), true));
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    const auto fallback = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_TRUE(fallback.Issues.Empty());
+    ASSERT_TRUE(fallback.Kind);
+    EXPECT_EQ(*fallback.Kind, NFq::EExternalObjectKind::Table);
+
+    auto* connector = setup->GenericGatewayConfig.AddConnectors();
+    connector->AddDatabaseNames("other_db");
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    const auto topicOnly = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_FALSE(topicOnly.Kind);
+    EXPECT_NE(topicOnly.Issues.ToString().find("not configured for connector table access"), TString::npos);
+
+    connector->AddDatabaseNames("test_db");
+    EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, false));
+
+    const auto result = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_FALSE(result.Kind);
+    EXPECT_TRUE(result.Issues.Empty());
+}
+
+TEST(MetadataConversion, YtObjectKindRequiresProviderOnlyWhenQytEnabled) {
+    NKikimrSchemeOp::TAuth auth;
+    auth.MutableNone();
+    const auto source = MakeDataSource("YT", auth, "source-path", "yt.example.com");
+    const TMaybe<TString> path = TString("//queue");
+    NYql::TKikimrConfiguration config;
+
+    config.FeatureFlags.SetEnableQYT(false);
+    const auto disabled = NKqp::GetExternalObjectKind(std::nullopt, source, path, true, &config, {}).GetValueSync();
+    EXPECT_FALSE(disabled.Kind);
+    EXPECT_TRUE(disabled.Issues.Empty());
+
+    config.FeatureFlags.SetEnableQYT(true);
+    const auto unavailable = NKqp::GetExternalObjectKind(std::nullopt, source, path, true, &config, {}).GetValueSync();
+    EXPECT_FALSE(unavailable.Kind);
+    EXPECT_NE(unavailable.Issues.ToString().find("YT MessageStream provider is not available"), TString::npos);
+}
+
+TEST(MetadataConversion, ObjectKindCanOnlyBeInitializedOnceForYdbSource) {
     NKikimrSchemeOp::TAuth auth;
     auth.MutableNone();
     auto source = MakeDataSource("Ydb", auth, "source-path", "grpc://example.com");
-    EXPECT_ANY_THROW(source.InitObjectKind(EKind::Unknown));
-    source.InitObjectKind(EKind::MessageStream);
+    EXPECT_ANY_THROW(source.InitObjectKind(NFq::EExternalObjectKind::Unknown));
+    source.InitObjectKind(NFq::EExternalObjectKind::MessageStream);
     EXPECT_EQ(source.GetDatabaseType(), NYql::EDatabaseType::Ydb);
     EXPECT_TRUE(source.IsMessageStream());
     EXPECT_EQ(source.GetDataSourcePath(), "source-path");
-    EXPECT_ANY_THROW(source.InitObjectKind(EKind::MessageStream));
+    EXPECT_ANY_THROW(source.InitObjectKind(NFq::EExternalObjectKind::MessageStream));
 
     auto tableSource = MakeDataSource("Ydb", auth, "table-path", "grpc://example.com");
-    tableSource.InitObjectKind(EKind::Table);
-    EXPECT_ANY_THROW(tableSource.InitObjectKind(EKind::Table));
-    EXPECT_ANY_THROW(tableSource.InitObjectKind(EKind::MessageStream));
+    tableSource.InitObjectKind(NFq::EExternalObjectKind::Table);
+    EXPECT_ANY_THROW(tableSource.InitObjectKind(NFq::EExternalObjectKind::Table));
+    EXPECT_ANY_THROW(tableSource.InitObjectKind(NFq::EExternalObjectKind::MessageStream));
 
     auto objectStorageSource = MakeDataSource("ObjectStorage", auth);
-    EXPECT_ANY_THROW(objectStorageSource.InitObjectKind(EKind::Table));
-    EXPECT_ANY_THROW(objectStorageSource.InitObjectKind(EKind::MessageStream));
+    EXPECT_ANY_THROW(objectStorageSource.InitObjectKind(NFq::EExternalObjectKind::Table));
+    EXPECT_ANY_THROW(objectStorageSource.InitObjectKind(NFq::EExternalObjectKind::MessageStream));
 }
 
 TEST(MetadataConversion, MessageStreamKeepsConnectionType) {
-    using EKind = NYql::TExternalDataSource::EKind;
     NKikimrSchemeOp::TAuth auth;
     auth.MutableNone();
     const auto factory = NExternalSource::CreateExternalSourceFactory({});
     auto source = MakeDataSource("YT", auth, "source-path", "yt.example.com");
     EXPECT_EQ(source.GetProviderName(factory), NYql::YtProviderName);
     EXPECT_FALSE(source.IsMessageStream());
-    EXPECT_ANY_THROW(source.InitObjectKind(EKind::Unknown));
-    source.InitObjectKind(EKind::MessageStream);
+    EXPECT_ANY_THROW(source.InitObjectKind(NFq::EExternalObjectKind::Unknown));
+    source.InitObjectKind(NFq::EExternalObjectKind::MessageStream);
     EXPECT_TRUE(source.IsMessageStream());
     EXPECT_EQ(source.GetDatabaseType(), NYql::EDatabaseType::YT);
     EXPECT_EQ(source.BuildConnectorProperties().at("source_type"), "YT");
@@ -195,15 +244,15 @@ TEST(MetadataConversion, MessageStreamKeepsConnectionType) {
     EXPECT_EQ(source.GetDataSourcePath(), "source-path");
     EXPECT_EQ(source.GetProviderName(factory), TString(NYql::YtProviderName));
     EXPECT_FALSE(source.IsYdb());
-    EXPECT_ANY_THROW(source.InitObjectKind(EKind::MessageStream));
+    EXPECT_ANY_THROW(source.InitObjectKind(NFq::EExternalObjectKind::MessageStream));
 
     auto table = MakeDataSource("YT", auth);
-    table.InitObjectKind(EKind::Table);
+    table.InitObjectKind(NFq::EExternalObjectKind::Table);
     EXPECT_FALSE(table.IsMessageStream());
     EXPECT_EQ(table.GetProviderName(factory), NYql::YtProviderName);
-    EXPECT_ANY_THROW(table.InitObjectKind(EKind::MessageStream));
+    EXPECT_ANY_THROW(table.InitObjectKind(NFq::EExternalObjectKind::MessageStream));
     auto ydb = MakeDataSource("Ydb", auth);
-    ydb.InitObjectKind(EKind::MessageStream);
+    ydb.InitObjectKind(NFq::EExternalObjectKind::MessageStream);
     EXPECT_TRUE(ydb.IsMessageStream());
     EXPECT_TRUE(ydb.IsYdb());
     EXPECT_EQ(ydb.GetDatabaseType(), NYql::EDatabaseType::Ydb);

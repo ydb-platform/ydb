@@ -50,4 +50,16 @@ NThreading::TFuture<bool> IsYtQueue(const NYT::NApi::IClientPtr& client, const T
     return promise.GetFuture();
 }
 
+NThreading::TFuture<NFq::TExternalObjectKindResult> GetYtObjectType(
+    IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TString& endpoint, const TString& structuredToken, const TString& path) {
+    Y_ENSURE(credentialsFactory, "YT external data source credentials factory is unavailable");
+    auto credentials = credentialsFactory->Create(structuredToken)->CreateProvider();
+    auto client = CreateYtClient(endpoint, TString(credentials->GetAuthInfo()));
+    return IsYtQueue(client, path).Apply([](const NThreading::TFuture<bool>& future) {
+        NFq::TExternalObjectKindResult result;
+        result.Kind = future.GetValue() ? NFq::EExternalObjectKind::MessageStream : NFq::EExternalObjectKind::Table;
+        return result;
+    });
+}
+
 }   // namespace NYql

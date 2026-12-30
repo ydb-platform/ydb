@@ -390,6 +390,14 @@ public:
         }
     }
 
+    static TString EndpointAddress(const NYdbGrpc::TGRpcServer& server) {
+        TString host = server.GetHost();
+        if (host == "[::]") {
+            host.clear();
+        }
+        return host + Sprintf(":%d", server.GetPort());
+    }
+
     void Start() {
         if (!BridgeAllowsStart) {
             return;
@@ -416,15 +424,8 @@ public:
 
             server->Start();
 
-            TString endpoint;
-            if (server->GetHost() != "[::]") {
-                endpoint = server->GetHost();
-            }
-
-            endpoint += Sprintf(":%d", server->GetPort());
-
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint>(name, endpoint));
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint>(name, EndpointAddress(*server)));
 
             if (ProcessMemoryInfoProvider) {
                 auto memInfo = ProcessMemoryInfoProvider->Get();
@@ -453,7 +454,10 @@ public:
         for (auto& [name, server] : wrapper->Servers) {
             if (server) {
                 // Requests still in flight must be able to finish their grpc calls on this server
+                const auto endpoint = EndpointAddress(*server);
                 server->StopAcceptingRequests();
+                Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
+                    NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateRemoveEndpoint>(name, endpoint));
             }
             wrapper->RetiredServers.emplace_back(name, TAutoPtr<NYdbGrpc::TGRpcServer>(server.Release()));
         }

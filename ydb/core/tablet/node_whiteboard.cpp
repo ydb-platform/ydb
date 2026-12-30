@@ -8,6 +8,7 @@
 #include <ydb/core/util/cpuinfo.h>
 #include <ydb/core/util/tuples.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <algorithm>
 #include <optional>
 #include <unordered_set>
 
@@ -590,6 +591,7 @@ protected:
             hFunc(TEvWhiteboard::TEvSystemStateUpdate, Handle);
             hFunc(TEvWhiteboard::TEvMemoryStatsUpdate, Handle);
             hFunc(TEvWhiteboard::TEvSystemStateAddEndpoint, Handle);
+            hFunc(TEvWhiteboard::TEvSystemStateRemoveEndpoint, Handle);
             hFunc(TEvWhiteboard::TEvSystemStateAddRole, Handle);
             hFunc(TEvWhiteboard::TEvSystemStateSetTenant, Handle);
             hFunc(TEvWhiteboard::TEvSystemStateRemoveTenant, Handle);
@@ -850,14 +852,35 @@ protected:
         SystemStateInfo.SetChangeTime(TActivationContext::Now().MilliSeconds());
     }
 
+    auto FindEndpoint(const TString& name, const TString& address) {
+        auto& endpoints = *SystemStateInfo.MutableEndpoints();
+        return std::find_if(endpoints.begin(), endpoints.end(), [&](const auto& endpoint) {
+            return endpoint.GetName() == name && endpoint.GetAddress() == address;
+        });
+    }
+
     void Handle(TEvWhiteboard::TEvSystemStateAddEndpoint::TPtr& ev) {
-        auto& endpoint = *SystemStateInfo.AddEndpoints();
-        endpoint.SetName(ev->Get()->Name);
-        endpoint.SetAddress(ev->Get()->Address);
-        std::sort(SystemStateInfo.MutableEndpoints()->begin(), SystemStateInfo.MutableEndpoints()->end(), [](const auto& a, const auto& b) {
+        const auto& msg = *ev->Get();
+        auto& endpoints = *SystemStateInfo.MutableEndpoints();
+        if (FindEndpoint(msg.Name, msg.Address) != endpoints.end()) {
+            return;
+        }
+        auto& endpoint = *endpoints.Add();
+        endpoint.SetName(msg.Name);
+        endpoint.SetAddress(msg.Address);
+        std::sort(endpoints.begin(), endpoints.end(), [](const auto& a, const auto& b) {
             return a.GetName() < b.GetName();
         });
         SystemStateInfo.SetChangeTime(TActivationContext::Now().MilliSeconds());
+    }
+
+    void Handle(TEvWhiteboard::TEvSystemStateRemoveEndpoint::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        auto& endpoints = *SystemStateInfo.MutableEndpoints();
+        if (auto it = FindEndpoint(msg.Name, msg.Address); it != endpoints.end()) {
+            endpoints.erase(it);
+            SystemStateInfo.SetChangeTime(TActivationContext::Now().MilliSeconds());
+        }
     }
 
     void Handle(TEvWhiteboard::TEvSystemStateAddRole::TPtr& ev) {

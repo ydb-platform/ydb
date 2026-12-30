@@ -69,6 +69,7 @@ struct TEvWhiteboard {
         EvDDiskStateUpdate,
         EvDDiskStateDelete,
         EvDDiskHealthUpdate,
+        EvSystemStateRemoveEndpoint,
         EvEnd
     };
 
@@ -458,6 +459,16 @@ struct TEvWhiteboard {
         TString Address;
 
         TEvSystemStateAddEndpoint(const TString& name, const TString& address)
+            : Name(name)
+            , Address(address)
+        {}
+    };
+
+    struct TEvSystemStateRemoveEndpoint : TEventLocal<TEvSystemStateRemoveEndpoint, EvSystemStateRemoveEndpoint> {
+        TString Name;
+        TString Address;
+
+        TEvSystemStateRemoveEndpoint(const TString& name, const TString& address)
             : Name(name)
             , Address(address)
         {}

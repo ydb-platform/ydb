@@ -369,6 +369,7 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         UNIT_ASSERT(!cluster->HasBSGroup(2));
         CheckBSGroup(cluster->BSGroup(1), 1, TErasureType::ErasureNone, 2,
                      TVDiskID(0, 1, 0, 0, 0), TVDiskID(0, 1, 0, 1, 0));
+        UNIT_ASSERT(!cluster->BSGroup(1).DDisk);
         CheckVDisk(cluster->VDisk({0, 1, 0, 0, 0}), 1, 1);
         CheckVDisk(cluster->VDisk({0, 1, 0, 1, 0}), 1, 1);
 
@@ -386,9 +387,18 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
         UNIT_ASSERT(cluster->HasBSGroup(2));
         CheckBSGroup(cluster->BSGroup(2), 2, TErasureType::ErasureNone, 2,
                      TVDiskID(0, 1, 0, 0, 0), TVDiskID(0, 1, 0, 2, 0));
+        UNIT_ASSERT(!cluster->BSGroup(2).DDisk);
         CheckVDisk(cluster->VDisk({0, 1, 0, 0, 0}), 2, 1, 2);
         UNIT_ASSERT(cluster->HasVDisk({0, 1, 0, 2, 0}));
         CheckVDisk(cluster->VDisk({0, 1, 0, 2, 0}), TVDiskID(0, 1, 0, 2, 0), 3, UP, 3, 1, 2);
+
+        auto ddiskGroup = MakeBSGroup(3, "none", 1, 1, 0, 2, 2, 0);
+        ddiskGroup.SetDDisk(true);
+        cluster->AddBSGroup(ddiskGroup);
+        UNIT_ASSERT(cluster->HasBSGroup(3));
+        CheckBSGroup(cluster->BSGroup(3), 3, TErasureType::ErasureNone, 2,
+                     TVDiskID(0, 1, 0, 0, 0), TVDiskID(0, 1, 0, 1, 0));
+        UNIT_ASSERT(cluster->BSGroup(3).DDisk);
 
         cluster->AddTablet(1, MakeTabletInfo(1, TTabletTypes::Hive, TTabletStateInfo::Active, true));
         UNIT_ASSERT(cluster->HasTablet(1));

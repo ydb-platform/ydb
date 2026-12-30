@@ -8,6 +8,9 @@ on:
       pull_number:
         required: false
         type: string
+      head_sha:
+        required: false
+        type: string
 
 jobs:
   check-docs-changes:
@@ -68,7 +71,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/head', inputs.pull_number) || github.event.pull_request.head.sha }}
+          ref: ${{ inputs.head_sha || github.event.pull_request.head.sha || format('refs/pull/{0}/head', inputs.pull_number) }}
 
       - name: Get commit SHA
         id: sha
@@ -143,26 +146,3 @@ jobs:
             exit 1
           fi
           echo "No documentation build warnings or errors"
-
-      # docs-build-action writes github.event.number to inputs/pr-number.
-      # For workflow_dispatch this field is empty, so patch the artifact.
-      - name: Download inputs artifact
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/download-artifact@v4
-        with:
-          name: inputs
-          path: ./inputs
-
-      - name: Save PR number to inputs artifact
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          PULL_NUMBER: ${{ inputs.pull_number }}
-        run: printf '%s' "$PULL_NUMBER" > ./inputs/pr-number
-
-      - name: Upload inputs artifact
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: inputs
-          path: ./inputs/
-          overwrite: true

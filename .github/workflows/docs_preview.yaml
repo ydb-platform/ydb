@@ -2,34 +2,151 @@ name: Preview documentation
 
 on:
   workflow_run:
-    workflows:
-      - Build documentation
-      - Rebuild documentation
-    types:
-      - completed
+    workflows: [Build documentation]
+    types: [completed]
+permissions: {}
 
 jobs:
-  post-build:
-    permissions: write-all
-    concurrency:
-      group: preview-documentation-${{ github.event.workflow_run.id }}
-      cancel-in-progress: true
+  target:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/docs_build.yaml' &&
+      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) &&
+      (github.event.workflow_run.event == 'pull_request' ||
+       (github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch))
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      actions: read
+    outputs:
+      pr: ${{ steps.target.outputs.pr }}
+      revision: ${{ steps.target.outputs.revision }}
+      artifact: ${{ steps.target.outputs.artifact }}
     steps:
-      - name: Upload
-        uses: diplodoc-platform/docs-upload-action@v1
-        if: github.event.workflow_run.conclusion == 'success'
+      - id: target
+        uses: actions/github-script@v8
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          storage-endpoint: ${{ vars.DOCS_AWS_ENDPOINT }}
-          storage-region: ${{ vars.DOCS_AWS_REGION }}
-          storage-bucket: ${{ vars.DIPLODOC_STORAGE_BUCKET }}
-          storage-access-key-id: ${{ secrets.DOCS_AWS_KEY_ID }}
-          storage-secret-access-key: ${{ secrets.DOCS_AWS_SECRET_ACCESS_KEY }}
-          cli-version: "5.72.0"
+          script: |
+            const run = context.payload.workflow_run;
+            let number, sha;
+            if (run.event === 'pull_request') {
+              sha = run.head_sha;
+              const headRepo = run.head_repository;
+              if (!headRepo) throw new Error('Missing build head repository');
+              let candidates = run.pull_requests;
+              if (!candidates?.length) {
+                // For fork runs GitHub may omit the associated pull_requests.
+                candidates = await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, state: 'all', head: headRepo.full_name.split('/')[0] + ':' + run.head_branch,
+                });
+              }
+              const matches = candidates.filter(pr =>
+                pr.base.repo.id === context.payload.repository.id && pr.head.repo?.id === headRepo.id &&
+                pr.head.ref === run.head_branch && pr.head.sha === sha);
+              if (matches.length !== 1 || matches[0].state === 'closed') {
+                core.notice('No unique PR for this build revision. Skipping preview.');
+                return;
+              }
+              number = matches[0].number;
+            } else {
+              // The dispatch runs on main. Read the immutable target recorded by
+              // the trusted caller in GitHub job metadata for this attempt.
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+                ...context.repo, run_id: run.id, attempt_number: run.run_attempt,
+              });
+              const targets = jobs.map(job => /^Rebuild PR ([1-9][0-9]*) at ([0-9a-f]{40}) \/ build-docs$/.exec(job.name))
+                .filter(Boolean);
+              if (targets.length !== 1) throw new Error('Missing or ambiguous pinned rebuild target');
+              number = Number(targets[0][1]);
+              sha = targets[0][2];
+            }
+            if (!Number.isSafeInteger(number) || number < 1 || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Invalid preview target');
+            }
+            if (run.conclusion === 'success') {
+              const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+                ...context.repo, run_id: run.id, name: 'build-output-md',
+              });
+              if (data.total_count === 0) {
+                core.notice('No documentation output for this run. Skipping preview.');
+                return;
+              }
+              if (data.total_count !== 1 || data.artifacts[0].expired) {
+                throw new Error('Expected one available documentation artifact');
+              }
+              core.setOutput('artifact', data.artifacts[0].id);
+            }
+            core.setOutput('pr', number);
+            core.setOutput('revision', 'pr-' + number + '-' + sha);
 
-      - name: Comment message
-        uses: diplodoc-platform/docs-message-action@v1
+  upload:
+    needs: target
+    if: needs.target.outputs.artifact != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          project-link: ${{ vars.DIPLODOC_PROJECT_LINK }}
+          artifact-ids: ${{ needs.target.outputs.artifact }}
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/docs-preview
+      - name: Upload preview files
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.DOCS_AWS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.DOCS_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.DOCS_AWS_REGION }}
+          ENDPOINT: ${{ vars.DOCS_AWS_ENDPOINT }}
+          DESTINATION: ${{ vars.DIPLODOC_STORAGE_BUCKET }}
+          REVISION: ${{ needs.target.outputs.revision }}
+        run: |
+          set -euo pipefail
+          : "${DESTINATION:?Missing preview bucket}" "${ENDPOINT:?Missing storage endpoint}"
+          bucket="${DESTINATION%%/*}-stable"
+          prefix="rev/$REVISION"
+          if [[ "$DESTINATION" == */* ]]; then
+            subpath="${DESTINATION#*/}"
+            prefix="${subpath%/}/$prefix"
+          fi
+          aws --endpoint-url "$ENDPOINT" s3 cp "$RUNNER_TEMP/docs-preview/" \
+            "s3://$bucket/$prefix/" --recursive --no-follow-symlinks --only-show-errors
+
+  comment:
+    needs: [target, upload]
+    if: >-
+      !cancelled() && needs.target.outputs.pr != '' &&
+      (needs.upload.result == 'success' || needs.upload.result == 'failure' ||
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v8
+        env:
+          PR: ${{ needs.target.outputs.pr }}
+          REVISION: ${{ needs.target.outputs.revision }}
+          PROJECT_LINK: ${{ vars.DIPLODOC_PROJECT_LINK }}
+          UPLOAD: ${{ needs.upload.result }}
+          BUILD_RUN: ${{ github.event.workflow_run.id }}
+        with:
+          script: |
+            const logs = context.serverUrl + '/' + process.env.GITHUB_REPOSITORY +
+              '/actions/runs/' + process.env.BUILD_RUN;
+            let body = 'Documentation build failed.';
+            if (process.env.UPLOAD === 'success') {
+              body = 'Documentation built successfully.';
+              if (process.env.PROJECT_LINK) {
+                const link = new URL(process.env.PROJECT_LINK);
+                link.searchParams.set('revision', process.env.REVISION);
+                body += ' [Open preview](' + link.href + ')';
+              }
+            } else if (process.env.UPLOAD === 'failure') {
+              body = 'Documentation built successfully, but preview upload failed.';
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: Number(process.env.PR),
+              body: body + '\n\n[Build log](' + logs + ')',
+            });

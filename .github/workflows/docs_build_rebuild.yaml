@@ -72,5 +72,6 @@ jobs:
               ref: context.payload.repository.default_branch,
               inputs: {
                 pull_number: String(context.payload.pull_request.number),
+                head_sha: context.payload.pull_request.head.sha,
               },
             });

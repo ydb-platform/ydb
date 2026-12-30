@@ -55,6 +55,9 @@ message TSchemeShardConfig {
     optional uint32 BuildIndexMaxBatchRows = 13 [default = 50000];
     optional uint64 BuildIndexMaxBatchBytes = 14 [default = 8388608];
 
+    // Deliver backup CopyTable plan steps to participants in bounded groups.
+    optional bool EnablePacedCopyPlan = 21 [default = false];
+
     // Let SchemeShard preconnect destination DataShards before a backup copy plan.
     optional bool EnableBackupPipePrewarm = 22 [default = false];
 

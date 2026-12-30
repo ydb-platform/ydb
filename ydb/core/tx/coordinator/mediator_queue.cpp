@@ -35,6 +35,8 @@ void TMediatorStep::SerializeTo(TEvTxCoordinator::TEvCoordinatorStep *msg) const
         NKikimrTx::TCoordinatorTransaction *x = msg->Record.AddTransactions();
         if (tx.TxId)
             x->SetTxId(tx.TxId);
+        if (tx.PacedCopy)
+            x->SetPacedCopy(true);
         for (ui64 affected : tx.PushToAffected)
             x->AddAffectedSet(affected);
     }

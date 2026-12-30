@@ -17,6 +17,8 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/set.h>
 
+#include <deque>
+
 namespace NKikimr {
 namespace NTxMediator {
 
@@ -67,6 +69,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
 
         const ui64 TabletId;
         EState State = EState::Init;
+        bool DispatchDeferred = false;
         // We usually have at most a couple of steps inflight
         // Making it a list complicates things and not worth it
         TMap<TStepId, TStep> Queue;
@@ -344,6 +347,21 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         ActiveStep->TabletSteps.PushBack(tabletStep);
         ActiveTablets.PushBack(tabletEntry);
 
+        // Always register the complete step before deferring delivery. Granular
+        // timecast freezes queued recipients, while other tablets can advance.
+        if (tabletEntry->DispatchDeferred) {
+            return; // A later step must not pass the deferred head.
+        }
+        if (tabletStep->Transactions.size() == 1 && tabletStep->Transactions.front().PacedCopy
+                && tabletEntry->Queue.size() == 1) {
+            tabletEntry->DispatchDeferred = true;
+            DeferredCopies.emplace_back(tabletId, step);
+            if (DeferredCopies.size() == 1) {
+                ScheduleCopyBatch(ctx);
+            }
+            return;
+        }
+
         switch (tabletEntry->State) {
         case TTabletEntry::EState::Init:
             Pipes->Prepare(ctx, tabletId);
@@ -354,6 +372,42 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         case TTabletEntry::EState::Connected:
             SendToTablet(tabletStep, tabletId, ctx);
             break;
+        }
+    }
+
+    void ScheduleCopyBatch(const TActorContext& ctx) {
+        // Never gate the next batch on acknowledgements. Source and
+        // destination tablets may depend on one another.
+        ctx.Schedule(TDuration::MilliSeconds(5), NActors::NewEvent<TEvents::TEvWakeup>());
+    }
+
+    void DispatchCopyBatch(const TActorContext& ctx) {
+        constexpr size_t TabletsPerBatch = 64;
+        for (size_t i = 0; i < TabletsPerBatch && !DeferredCopies.empty(); ++i) {
+            auto [tabletId, step] = DeferredCopies.front();
+            DeferredCopies.pop_front();
+            auto* entry = Tablets.FindPtr(tabletId);
+            if (!entry || !entry->DispatchDeferred || entry->Queue.begin()->first != step) {
+                continue; // Pipe reported a dead tablet before this turn.
+            }
+
+            entry->DispatchDeferred = false;
+            if (entry->State == TTabletEntry::EState::Init) {
+                Pipes->Prepare(ctx, tabletId);
+                entry->State = TTabletEntry::EState::Connecting;
+            } else if (entry->State == TTabletEntry::EState::Connected) {
+                SendQueuedSteps(entry, ctx);
+            }
+            // For a connecting pipe, TEvClientConnected flushes the queue.
+        }
+        if (!DeferredCopies.empty()) {
+            ScheduleCopyBatch(ctx);
+        }
+    }
+
+    void SendQueuedSteps(TTabletEntry* entry, const TActorContext& ctx) {
+        for (auto& pr : entry->Queue) {
+            SendToTablet(&pr.second, entry->TabletId, ctx);
         }
     }
 
@@ -405,7 +459,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             if (prewarm) {
                 // A speculative failure says nothing about a transaction that
                 // arrived during the attempt. Retry with the normal policy.
-                if (!tabletEntry->Queue.empty()) {
+                if (!tabletEntry->DispatchDeferred && !tabletEntry->Queue.empty()) {
                     Pipes->Prepare(ctx, tabletId);
                 } else {
                     tabletEntry->State = TTabletEntry::EState::Init;
@@ -421,6 +475,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
                     {"mediator", Mediator});
 
                 tabletEntry->State = TTabletEntry::EState::Init;
+                tabletEntry->DispatchDeferred = false;
                 if (!tabletEntry->Queue.empty()) {
                     auto it = tabletEntry->Queue.begin();
                     while (it != tabletEntry->Queue.end()) {
@@ -450,9 +505,8 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             IdlePipes.emplace(tabletId, TPrewarmPipe{msg->ClientId, ctx.Monotonic() + TDuration::Minutes(5)});
             ScheduleExpiry(ctx);
         }
-        for (auto& pr : tabletEntry->Queue) {
-            TTabletEntry::TStep* sx = &pr.second;
-            SendToTablet(sx, tabletId, ctx);
+        if (!tabletEntry->DispatchDeferred) {
+            SendQueuedSteps(tabletEntry, ctx);
         }
     }
 
@@ -470,8 +524,8 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
         TTabletEntry* tabletEntry = Tablets.FindPtr(tabletId);
         Y_ABORT_UNLESS(tabletEntry && tabletEntry->State == TTabletEntry::EState::Connected);
 
-        // Keep trying to reconnect as long as the queue is not empty
-        if (!tabletEntry->Queue.empty()) {
+        // Deferred tablets will reconnect when their batch is dispatched.
+        if (!tabletEntry->DispatchDeferred && !tabletEntry->Queue.empty()) {
             Pipes->Prepare(ctx, tabletId);
             tabletEntry->State = TTabletEntry::EState::Connecting;
             return;
@@ -528,8 +582,8 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             return;
         }
 
-        if (it != tabletEntry->Queue.begin()) {
-            // ignore confirmations for non-head steps
+        if (it != tabletEntry->Queue.begin() || tabletEntry->DispatchDeferred) {
+            // Ignore confirmations for non-head or not yet dispatched steps
             // TODO: treat them as confirmation of all preceding steps?
             return;
         }
@@ -965,6 +1019,7 @@ public:
             HFunc(TEvMediatorTimecast::TEvGranularWatch, Handle);
             HFunc(TEvMediatorTimecast::TEvGranularWatchModify, Handle);
             HFunc(TEvTxMediator::TEvServerDisconnected, Handle);
+            CFunc(TEvents::TSystem::Wakeup, DispatchCopyBatch);
             CFunc(TEvents::TSystem::PoisonPill, Die);
         }
     }
@@ -984,6 +1039,7 @@ private:
     bool PrewarmScheduled = false;
     bool ExpiryScheduled = false;
 
+    std::deque<std::pair<TTabletId, TStepId>> DeferredCopies;
     TList<TStepEntry> Steps;
     THashMap<TTabletId, TTabletEntry> Tablets;
 

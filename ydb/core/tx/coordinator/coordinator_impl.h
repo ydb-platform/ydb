@@ -88,6 +88,8 @@ struct TCoordinatorStepConfirmations {
 struct TMediatorStep {
     struct TTx {
         TTxId TxId;
+        // A scheduling hint only. Restored transactions use immediate delivery.
+        bool PacedCopy = false;
 
         // todo: move to flat presentation (with buffer for all affected, instead of per-one)
         TVector<TTabletId> PushToAffected; // filtered one (only entries which belong to this mediator)

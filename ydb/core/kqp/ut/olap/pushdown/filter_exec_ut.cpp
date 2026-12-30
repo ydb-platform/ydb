@@ -303,10 +303,13 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(NonAbsorbingConstantInOr, TrivialReader) {
+    static void CheckNonAbsorbingConstantInOr(bool newRbo, const TString& readerClass) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.SetColumnShardReaderClassName(TrivialReader ? "TRIVIAL" : "SIMPLE");
+        settings.SetColumnShardReaderClassName(readerClass);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapScalarApply(true);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
         auto created = client.ExecuteQuery(R"(
@@ -350,8 +353,13 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                     UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
                     UNIT_ASSERT(explained.GetStats() && explained.GetStats()->GetAst());
                     const TString ast(*explained.GetStats()->GetAst());
-                    CheckPushedFilterColumns(ast, pushdown && !constantValue ? TVector<TString>{"metric"} : TVector<TString>{});
+
+                    // NewRBO folds the comparison. The legacy optimizer evaluates the
+                    // entire OR per row in KqpOlapApply, including the constant operand.
+                    const bool expectFilter = pushdown && (!newRbo || !constantValue);
+                    CheckPushedFilterColumns(ast, expectFilter ? TVector<TString>{"metric"} : TVector<TString>{});
                     const TOlapPhysicalPlan physical(ast);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(physical.FindInProcess("KqpOlapApply")), pushdown && !newRbo, ast);
                     UNIT_ASSERT_C(!physical.FindInProcess("KqpOlapOr"), ast);
 
                     auto executed = client.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
@@ -363,6 +371,11 @@ Y_UNIT_TEST_SUITE(KqpOlapFilter) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST_TWIN(NonAbsorbingConstantInOr, NewRbo) {
+        CheckNonAbsorbingConstantInOr(NewRbo, "SIMPLE");
+        CheckNonAbsorbingConstantInOr(NewRbo, "TRIVIAL");
     }
 
     // CASE over a parameter. A single WHEN yields `If($p = "One", ...)`: the row-independent comparison is an operand

@@ -249,9 +249,10 @@ TString TEvPrivate::TEvResumeDeferredAlter::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request)
+TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request, bool heldRecheck)
     : ReplicationId(rid)
     , Request(request)
+    , HeldRecheck(heldRecheck)
 {
 }
 
@@ -259,6 +260,7 @@ TString TEvPrivate::TEvRunSchemaSyncRound::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
        << " ReplicationId: " << ReplicationId
        << " Request: " << Request
+       << " HeldRecheck: " << HeldRecheck
     << " }";
 }
 

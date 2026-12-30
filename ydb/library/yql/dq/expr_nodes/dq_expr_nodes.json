@@ -251,7 +251,11 @@
     {
         "Name": "TDqCnMap",
         "Base": "TDqConnection",
-        "Match": {"Type": "Callable", "Name": "DqCnMap"}
+        "Match": {"Type": "Callable", "Name": "DqCnMap"},
+        "Children": [
+            {"Index": 1, "Name": "RepartitionKeys", "Type": "TCoAtomList", "Optional": true},
+            {"Index": 2, "Name": "AlignScanToExistingMap", "Type": "TCoAtom", "Optional": true}
+        ]
     },
     {
         "Name": "TDqCnStreamLookup",

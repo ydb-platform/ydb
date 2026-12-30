@@ -16,10 +16,8 @@ bool TryAppendTableSignature(IOutputStream& out, const NYql::TKikimrTableMetadat
     ::SaveMany(&out, meta.KeyColumnNames, meta.ColumnOrder, meta.TableSettings.PartitionBy, meta.PartitionedByColumns);
     ::Save(&out, meta.Columns.size());
     for (const auto& [name, column] : meta.Columns) {
-        // Reuse skips type annotation, including write checks and expression compilation.
-        if (column.IsBuildInProgress || column.SetNotNullInProgress || column.DefaultExpression) {
-            return false;
-        }
+        // The serialized column includes both migration flags and the full DEFAULT/GENERATED
+        // expression. A change to either must repeat type annotation and write validation.
         NKikimrKqp::TKqpColumnMetadataProto proto;
         column.ToMessage(&proto);
         ::SaveMany(&out, name, column.TypeMod, TString(proto.SerializeAsString()));

@@ -478,7 +478,7 @@ private:
 
         if (GenericPlan) {
             NCpuTime::TCpuTimer timer(CompileCpuTime);
-            PlanLookup = TGenericPlanLookup::TryCreate(GenericPlan, QueryRef.Text);
+            PlanLookup = TGenericPlanLookup::TryCreate(GenericPlan, QueryRef.Text, Config->GetTableBindingsLimits());
         }
         // Keep ordinary host setup outside the compilation CPU timer.
         if (!PlanLookup) {

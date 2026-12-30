@@ -20,8 +20,7 @@ namespace NKikimr::NKqp {
 
 class TTableParameters;
 
-// The query cache also holds short UIDs. Keep its key small and share the immutable
-// signature between the plan, the LRU and the in-flight compilation.
+// The plan, the LRU and in-flight compilations share the immutable signature.
 class TGenericPlanKey {
     struct TData {
         size_t Hash;

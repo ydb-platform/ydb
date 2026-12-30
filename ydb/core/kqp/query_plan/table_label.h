@@ -25,21 +25,13 @@ inline void SimplifyTableLabel(NJson::TJsonValue& label, const TString& path) {
     }
 }
 
-template<class TResolve>
-bool BindTableLabel(NJson::TJsonValue& label, const TResolve& resolve) {
-    if (!label.IsMap() || !label.Has("TableParameter")) {
-        return false;
-    }
-    const auto& fields = label.GetMapSafe();
-    auto path = resolve(fields.at("TableParameter").GetStringSafe());
-    if (const auto* database = fields.FindPtr("RelativeTo")) {
+inline TString FormatTableLabel(TString path, const TString* database) {
+    if (database) {
         std::pair<TString, TString> parts;
         TString error;
-        label = TrySplitPathByDb(path, database->GetStringSafe(), parts, error) ? std::move(parts.second) : std::move(path);
-    } else {
-        label = TFsPath(path).GetName();
+        return TrySplitPathByDb(path, *database, parts, error) ? std::move(parts.second) : std::move(path);
     }
-    return true;
+    return TFsPath(path).GetName();
 }
 
 } // namespace NKikimr::NKqp

@@ -52,8 +52,23 @@ Y_UNIT_TEST_SUITE(TableBindings) {
         UNIT_ASSERT(!TTableBindings::Parse(tables(R"("__ydb_bind/":"/Root/_temp/_pool_1")"), error));
         UNIT_ASSERT(!TTableBindings::Parse(tables(R"("__ydb_bind/a+b":"/Root/_temp/_pool_1")"), error));
         UNIT_ASSERT(!TTableBindings::Parse(tables(R"("__ydb_bind/0":"/Root/__ydb_bind/1")"), error));
-        UNIT_ASSERT(!TTableBindings::Parse(TString(TTableBindings::MaxBytes + 1, ' '), error));
         UNIT_ASSERT(!error.empty());
+    }
+
+    Y_UNIT_TEST(Limits) {
+        TString error;
+        const TString json = R"({"version":1,"tables":{"__ydb_bind/0":"/Root/a","__ydb_bind/1":"/Root/b"}})";
+        TTableBindings::TLimits limits;
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxBytes(), 16 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxEntries(), 256);
+        limits.SetMaxEntries(2);
+        limits.SetMaxBytes(json.size());
+        UNIT_ASSERT_C(TTableBindings::Parse(json, error, limits), error);
+        UNIT_ASSERT(!TTableBindings::Parse(json + " ", error, limits));
+        UNIT_ASSERT_STRING_CONTAINS(error, "bytes");
+        limits.SetMaxEntries(1);
+        UNIT_ASSERT(!TTableBindings::Parse(json, error, limits));
+        UNIT_ASSERT_STRING_CONTAINS(error, "entry limit of 1");
     }
 
     Y_UNIT_TEST(Base64UrlAliasesForSameTable) {

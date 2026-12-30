@@ -6,90 +6,183 @@
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/cast.h>
+#include <util/stream/str.h>
+
 namespace NKikimr::NKqp {
 namespace {
 
-// Only rewrite table properties. The same text can be a string literal, a column or an alias.
-void BindPlanTables(NJson::TJsonValue& value, const TTableBindings& bindings) {
-    if (value.IsArray()) {
-        for (auto& item : value.GetArraySafe()) {
-            BindPlanTables(item, bindings);
-        }
-    } else if (value.IsMap()) {
-        const auto resolve = [&](const TString& path) { return bindings.Resolve(path); };
-        auto& fields = value.GetMapSafe();
-        auto* path = fields.FindPtr("Path");
-        auto* table = fields.FindPtr("Table");
-        if (path && path->IsString() && table && table->IsString() && bindings.IsBound(path->GetStringSafe())) {
-            SetRboReadTable(value, bindings.Resolve(path->GetStringSafe()));
-        }
-        for (auto& [key, item] : fields) {
-            if ((key == "Path" || key == "Table" || key == "name") && item.IsString()) {
-                const auto& text = item.GetStringSafe();
-                if (bindings.IsBound(text)) {
-                    item = bindings.Resolve(text);
-                }
-            } else if (key == "Table" && item.IsMap()) {
-                BindTableLabel(item, resolve);
-            } else if (key == "Tables" && item.IsArray()) {
-                for (auto& name : item.GetArraySafe()) {
-                    if (name.IsString()) {
-                        name = bindings.Resolve(name.GetStringSafe());
-                    } else if (!BindTableLabel(name, resolve)) {
-                        BindPlanTables(name, bindings);
-                    }
-                }
-            } else {
-                BindPlanTables(item, bindings);
-            }
-        }
-    }
-}
-
-bool BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
-    // New RBO attaches the same plan to every transaction. Rewrite consecutive copies once.
-    TString previous;
-    TString rewritten;
-    auto rewrite = [&](TString& json) {
-        if (json == previous) {
-            json = rewritten;
-            return true;
-        }
-        NJson::TJsonValue plan;
-        if (!NJson::ReadJsonTree(json, &plan)) {
-            return false;
-        }
-        BindPlanTables(plan, bindings);
-        NJsonWriter::TBuf writer;
-        writer.WriteJsonValue(&plan, /*sortKeys=*/true, PREC_NDIGITS, 17);
-        previous = std::move(json);
-        rewritten = writer.Str();
-        json = rewritten;
-        return true;
-    };
-    for (auto& tx : *query.MutableTransactions()) {
-        if (!tx.GetPlan().empty() && !rewrite(*tx.MutablePlan())) {
-            return false;
-        }
-    }
-    return query.GetQueryPlan().empty() || rewrite(*query.MutableQueryPlan());
-}
+constexpr TStringBuf Placeholder = "null";
 
 } // namespace
 
-TTableParameters::TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
+bool TTableParameters::TJsonPlan::Prepare(TString& json, const TTableBindings& bindings, TMap<TValue, ui32>& values) {
+    if (json.empty()) {
+        return true;
+    }
+    NJson::TJsonValue plan;
+    if (!NJson::ReadJsonTree(json, &plan)) {
+        return false;
+    }
+
+    // Record offsets while writing. Searching the text would also match literals and aliases.
+    json.clear();
+    TStringOutput out(json);
+    NJsonWriter::TBuf writer(NJsonWriter::HEM_DONT_ESCAPE_HTML, &out);
+    auto parameter = [&](const TString& path, EFormat format, const TString& database = {}) {
+        writer.WriteNull();
+        const auto it = values.emplace(TValue{path, format, database}, SafeIntegerCast<ui32>(values.size())).first;
+        Positions.push_back({SafeIntegerCast<ui32>(json.size() - Placeholder.size()), it->second});
+    };
+    auto write = [&](auto& self, const NJson::TJsonValue& value, TStringBuf key) -> void {
+        if (value.IsArray()) {
+            writer.BeginList();
+            for (const auto& item : value.GetArraySafe()) {
+                self(self, item, key == "Tables" ? "Table" : "");
+            }
+            writer.EndList();
+        } else if (value.IsMap()) {
+            const auto& fields = value.GetMapSafe();
+            if (key == "Table" && fields.contains("TableParameter")) {
+                const auto& path = fields.at("TableParameter").GetStringSafe();
+                if (const auto* db = fields.FindPtr("RelativeTo")) {
+                    parameter(path, EFormat::Relative, db->GetStringSafe());
+                } else {
+                    parameter(path, EFormat::Basename);
+                }
+                return;
+            }
+
+            TVector<const NJson::TJsonValue::TMapType::value_type*> sorted;
+            sorted.reserve(fields.size());
+            for (const auto& field : fields) {
+                sorted.push_back(&field);
+            }
+            SortBy(sorted, [](const auto* field) -> const TString& { return field->first; });
+
+            writer.BeginObject();
+            const auto* path = fields.FindPtr("Path");
+            for (const auto* field : sorted) {
+                const auto& [name, item] = *field;
+                writer.WriteKey(name);
+                if (name == "Table" && item.IsString() && path && path->IsString() && bindings.IsBound(path->GetStringSafe())) {
+                    parameter(path->GetStringSafe(), EFormat::RboTable);
+                } else {
+                    self(self, item, name);
+                }
+            }
+            writer.EndObject();
+        } else if ((key == "Path" || key == "Table" || key == "name") && value.IsString() && bindings.IsBound(value.GetStringSafe())) {
+            parameter(value.GetStringSafe(), EFormat::Path);
+        } else {
+            writer.WriteJsonValue(&value, /*sortKeys=*/true, PREC_NDIGITS, 17);
+        }
+    };
+    write(write, plan, {});
+    return true;
+}
+
+bool TTableParameters::TJsonPlan::Bind(TString& json, const TVector<TString>& values) const {
+    if (Positions.empty()) {
+        return true;
+    }
+
+    const TStringBuf source(json);
+    TString result;
+    size_t size = source.size();
+    for (const auto& position : Positions) {
+        size += values[position.Value].size();
+    }
+    result.reserve(size);
+    size_t pos = 0;
+    for (const auto& [offset, index] : Positions) {
+        if (offset < pos || !source.SubStr(offset).StartsWith(Placeholder)) {
+            return false;
+        }
+        result.append(source.data() + pos, offset - pos);
+        result += values[index];
+        pos = offset + Placeholder.size();
+    }
+    result.append(source.data() + pos, source.size() - pos);
+    json = std::move(result);
+    return true;
+}
+
+bool TTableParameters::BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) const {
+    // The query and its transactions can repeat the same paths and labels many times.
+    TVector<TString> values;
+    values.reserve(PlanValues.size());
+    for (const auto& [name, format, database] : PlanValues) {
+        auto path = bindings.Resolve(name);
+        if (format == TJsonPlan::EFormat::RboTable) {
+            NJson::TJsonValue read;
+            SetRboReadTable(read, path);
+            path = read["Table"].GetStringSafe();
+        } else if (format != TJsonPlan::EFormat::Path) {
+            path = FormatTableLabel(std::move(path), format == TJsonPlan::EFormat::Relative ? &database : nullptr);
+        }
+        TStringOutput out(values.emplace_back());
+        NJsonWriter::TBuf(NJsonWriter::HEM_DONT_ESCAPE_HTML, &out).WriteString(path);
+    }
+
+    const int txCount = query.GetTransactions().size();
+    int index = 0;
+    for (const auto& plan : TxPlans) {
+        if (plan.Copies > txCount - index) {
+            return false;
+        }
+        auto& json = *query.MutableTransactions(index++)->MutablePlan();
+        if (!plan.Bind(json, values)) {
+            return false;
+        }
+        for (int copy = 1; copy < plan.Copies; ++copy) {
+            query.MutableTransactions(index++)->SetPlan(json);
+        }
+    }
+    return index == txCount && QueryPlan.Bind(*query.MutableQueryPlan(), values);
+}
+
+std::optional<TTableParameters> TTableParameters::TryCreate(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
+    TTableParameters parameters;
+    TMap<TJsonPlan::TValue, ui32> values;
+    // New RBO attaches the same plan to every transaction. Prepare and bind each run once.
+    const int txCount = query.GetTransactions().size();
+    for (int i = 0; i < txCount;) {
+        auto& plan = parameters.TxPlans.emplace_back();
+        auto& json = *query.MutableTransactions(i)->MutablePlan();
+        while (i + plan.Copies < txCount && query.GetTransactions(i + plan.Copies).GetPlan() == json) {
+            ++plan.Copies;
+        }
+        if (!plan.Prepare(json, bindings, values)) {
+            return std::nullopt;
+        }
+        for (int copy = 1; copy < plan.Copies; ++copy) {
+            query.MutableTransactions(i + copy)->SetPlan(json);
+        }
+        i += plan.Copies;
+    }
+    if (!parameters.QueryPlan.Prepare(*query.MutableQueryPlan(), bindings, values)) {
+        return std::nullopt;
+    }
+    parameters.PlanValues.resize(values.size());
+    for (const auto& [value, index] : values) {
+        parameters.PlanValues[index] = value;
+    }
+
     TVector<TField> path;
-    Collect(query, bindings, path);
+    parameters.Collect(query, bindings, path);
     for (int i = 0; i < query.GetTableOps().size(); ++i) {
         if (const auto name = bindings.ParameterName(query.GetTableOps(i).GetTable()); !name.empty()) {
-            TableOps.emplace_back(i, TString(name));
+            parameters.TableOps.emplace_back(i, TString(name));
         }
     }
     for (int i = 0; i < query.GetTableInfos().size(); ++i) {
         if (const auto name = bindings.ParameterName(query.GetTableInfos(i).GetTableName()); !name.empty()) {
-            TableInfos.emplace_back(i, TString(name));
+            parameters.TableInfos.emplace_back(i, TString(name));
         }
     }
+    return parameters;
 }
 
 // Discover references only once, while compiling. All native sources, sinks and indexes use
@@ -193,7 +286,13 @@ bool TTableParameters::Bind(NKqpProto::TKqpPhyQuery& query, const TTableBindings
 }
 
 size_t TTableParameters::ByteSize() const {
-    size_t bytes = sizeof(*this);
+    size_t bytes = sizeof(*this) + QueryPlan.Positions.size() * sizeof(TJsonPlan::TPosition);
+    for (const auto& plan : TxPlans) {
+        bytes += sizeof(plan) + plan.Positions.size() * sizeof(TJsonPlan::TPosition);
+    }
+    for (const auto& value : PlanValues) {
+        bytes += sizeof(value) + value.Path.size() + value.Database.size();
+    }
     for (const auto& operand : Operands) {
         bytes += sizeof(operand) + operand.Name.size() + operand.Path.size() * sizeof(TField);
     }

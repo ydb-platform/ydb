@@ -1,5 +1,6 @@
 #include "replica.h"
 #include "helpers.h"
+#include "mon_events.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/scheme/scheme_pathid.h>
@@ -56,6 +57,7 @@ public:
     UNIT_TEST(UpdateWithStaleGeneration);
     UNIT_TEST(Subscribe);
     UNIT_TEST(SubscribeUnknownPath);
+    UNIT_TEST(ReleaseUnknownPaths);
     UNIT_TEST(Unsubscribe);
     UNIT_TEST(UnsubscribeUnknownPath);
     UNIT_TEST(DoubleUnsubscribe);
@@ -84,6 +86,7 @@ public:
     void UpdateWithStaleGeneration();
     void Subscribe();
     void SubscribeUnknownPath();
+    void ReleaseUnknownPaths();
     void Unsubscribe();
     void UnsubscribeUnknownPath();
     void DoubleUnsubscribe();
@@ -310,6 +313,52 @@ void TReplicaTest::SubscribeUnknownPath() {
         UNIT_ASSERT_VALUES_EQUAL("path", ev->Get()->GetRecord().GetPath());
         UNIT_ASSERT_VALUES_EQUAL(true, ev->Get()->GetRecord().GetIsDeletion());
     }
+}
+
+void TReplicaTest::ReleaseUnknownPaths() {
+    const auto monitor = Context->AllocateEdgeActor();
+    const auto check = [&](ui64 total, ui64 paths, ui64 ids) {
+        Context->Send(Replica, monitor, new TSchemeBoardMonEvents::TEvInfoRequest(10));
+        auto ev = Context->GrabEdgeEvent<TSchemeBoardMonEvents::TEvInfoResponse>(monitor);
+        const auto& counts = ev->Get()->Record.GetReplicaResponse().GetDescriptions();
+        UNIT_ASSERT_VALUES_EQUAL(counts.GetTotalCount(), total);
+        UNIT_ASSERT_VALUES_EQUAL(counts.GetByPathCount(), paths);
+        UNIT_ASSERT_VALUES_EQUAL(counts.GetByPathIdCount(), ids);
+    };
+
+    const auto a = Context->AllocateEdgeActor();
+    const auto b = Context->AllocateEdgeActor();
+    const auto c = Context->AllocateEdgeActor();
+    const TPathId id(1, 42);
+    Context->SubscribeReplica(Replica, a, "unknown");
+    Context->SubscribeReplica(Replica, b, "unknown");
+    Context->SubscribeReplica(Replica, c, id);
+    check(2, 1, 1);
+    // A stale unsubscribe must not detach a subscriber from a different key.
+    Context->UnsubscribeReplica(Replica, a, id);
+    Context->UnsubscribeReplica(Replica, a, "unknown");
+    check(2, 1, 1);
+    Context->UnsubscribeReplica(Replica, b, "unknown");
+    check(1, 0, 1);
+    Context->UnsubscribeReplica(Replica, c, id);
+    check(0, 0, 0);
+
+    const auto populator = Context->AllocateEdgeActor();
+    Context->HandshakeReplica(Replica, populator);
+    auto describe = GenerateDescribe("published", id);
+    Context->Send(Replica, populator, GenerateUpdate(describe));
+    Context->SubscribeReplica(Replica, a, "published");
+    Context->UnsubscribeReplica(Replica, a, "published");
+    check(1, 1, 1);
+
+    Context->Send(Replica, populator, GenerateUpdate(describe, 1, 1, true));
+    Context->SubscribeReplica(Replica, b, id);
+    Context->UnsubscribeReplica(Replica, b, id);
+    check(1, 1, 1);
+    Context->Send(Replica, populator, GenerateUpdate(describe));
+    auto ev = Context->SubscribeReplica(Replica, c, id);
+    UNIT_ASSERT(ev->Get()->GetRecord().GetIsDeletion());
+    UNIT_ASSERT(ev->Get()->GetRecord().GetStrong());
 }
 
 void TReplicaTest::Unsubscribe() {

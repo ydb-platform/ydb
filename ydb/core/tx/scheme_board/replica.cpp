@@ -459,6 +459,10 @@ public:
             Subscribers.erase(subscriber);
         }
 
+        bool IsUnusedPlaceholder() const {
+            return Subscribers.empty() && IsEmpty() && !IsExplicitlyDeleted();
+        }
+
         TSubscriberInfo& GetSubscriberInfo(const TActorId& subscriber) {
             auto it = Subscribers.find(subscriber);
             Y_ABORT_UNLESS(it != Subscribers.end());
@@ -676,8 +680,21 @@ private:
             {"subscriber", subscriber},
             {"path", path});
 
+        const auto owner = desc->GetSubscriberInfo(subscriber).GetDomainOwnerId();
+        if (auto it = WaitStrongNotifications.find(owner); it != WaitStrongNotifications.end()) {
+            it->second.erase(subscriber);
+            if (it->second.empty()) {
+                WaitStrongNotifications.erase(it);
+            }
+        }
+
         desc->Unsubscribe(subscriber);
         Subscribers.erase(subscriber);
+
+        // Explicit deletions still guard against late updates for the same path id.
+        if (desc->IsUnusedPlaceholder()) {
+            Descriptions.Erase(path);
+        }
     }
 
     template <typename TPath>
@@ -713,7 +730,8 @@ private:
 
     template <typename TPath>
     void UnsubscribeBy(const TActorId& subscriber, const TPath& path) {
-        if (!Descriptions.FindPtr(path) || !Subscribers.contains(subscriber)) {
+        const auto it = Subscribers.find(subscriber);
+        if (it == Subscribers.end() || !std::holds_alternative<TPath>(it->second) || std::get<TPath>(it->second) != path) {
             return;
         }
 
@@ -1038,9 +1056,7 @@ private:
 
         auto itSubscribers = WaitStrongNotifications.find(owner);
         if (itSubscribers == WaitStrongNotifications.end()) {
-            YDB_LOG_ERROR("Invalid owner",
-                {"selfId", SelfId()},
-                {"owner", owner});
+            // The last subscriber may have left before this batch was handled.
             return;
         }
 

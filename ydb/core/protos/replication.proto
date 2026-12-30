@@ -214,8 +214,6 @@ message TReplicationConfig {
 
     // The controller records this at CREATE so target discovery can resume after a restart.
     optional bool ReplicateChangefeeds = 17 [default = false];
-    // Mirror topic data and consumer offsets independently of global table commits.
-    optional bool AllowRowConsistencyForTopics = 18 [default = false];
 
     reserved 6; // InitialSync
 }
@@ -374,7 +372,6 @@ message TEvDescribeReplicationResult {
     optional Ydb.Replication.DescribeReplicationResult.Transactions Transactions = 9;
     // 10 and 11 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSyncState SchemaSync = 12;
-    optional bool AllowRowConsistencyForTopics = 13;
 }
 
 message TSchemaSyncState {

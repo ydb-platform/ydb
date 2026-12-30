@@ -66,16 +66,22 @@ Y_UNIT_TEST_SUITE(YqlSelect) {
 
 Y_UNIT_TEST(LangVer) {
     NSQLTranslation::TTranslationSettings settings;
-    settings.LangVer = NYql::MakeLangVersion(2025, 5);
-
-    NYql::TAstParseResult res = SqlToYqlWithSettings(R"sql(
+    const TString query = R"sql(
         PRAGMA YqlSelect = 'force';
         SELECT 1;
-    )sql", settings);
-    UNIT_ASSERT(!res.IsOk());
-    UNIT_ASSERT_STRING_CONTAINS(
-        Err2Str(res),
-        "YqlSelect is not available before language version 2026.03");
+    )sql";
+    NYql::EnumerateLangVersions([&](NYql::TLangVersion version) {
+        settings.LangVer = version;
+        const auto res = SqlToYqlWithSettings(query, settings);
+        if (version == NYql::GetMaxLangVersion()) {
+            UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+        } else {
+            UNIT_ASSERT_C(!res.IsOk(), version);
+            UNIT_ASSERT_STRING_CONTAINS(
+                Err2Str(res),
+                "YqlSelect is not available before language version 2027.01");
+        }
+    });
 }
 
 Y_UNIT_TEST(AutoTopLevel) {

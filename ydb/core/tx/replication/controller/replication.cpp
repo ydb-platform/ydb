@@ -652,7 +652,6 @@ public:
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
         config.SetReplicateChangefeeds(Config.GetReplicateChangefeeds());
-        config.SetAllowRowConsistencyForTopics(Config.GetAllowRowConsistencyForTopics());
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {

@@ -52,7 +52,7 @@ def make_test(case):
     xfail = yql_utils.is_xfail(cfg)
     if yql_utils.get_param('TARGET_PLATFORM') and xfail:
         pytest.skip('xfail is not supported on non-default target platform')
-    langver = yql_utils.get_langver(cfg) or "unknown"
+    langver = yql_utils.get_langver(cfg) or "2026.01"
 
     # 3. Extract per-test cfg directives: attached files, diff tool, UDF scan control.
     project_path = yatest.common.context.project_path

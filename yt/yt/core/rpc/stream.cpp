@@ -6,8 +6,6 @@
 #include <yt/yt/core/concurrency/scheduler_api.h>
 #include <yt/yt/core/concurrency/async_stream_helpers.h>
 
-#include <yt/yt/core/misc/finally.h>
-
 #include <yt/yt/core/rpc/service.h>
 
 namespace NYT::NRpc {

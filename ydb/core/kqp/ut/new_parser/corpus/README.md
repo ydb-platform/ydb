@@ -136,8 +136,9 @@ schema operations were copied from their original setup SQL.
 The active manifest contains 399 fixtures / 3,274 schema-query pairs. It includes
 the five formerly excluded native cases for CTE sharing, column aliases, nested
 correlated subqueries, aggregate aliases in HAVING, and expression grouping keys.
-These are registered in the `t_c0f6522b1b_native_only` fixture: all five compile
-natively, while the legacy frontend rejects them. The four restored JOIN USING
+The `t_c0f6522b1b_native_only` fixture requires native compilation for these five
+cases and four two-argument MIN_BY/MAX_BY cases. The legacy YqlSelect translator
+does not support these aggregates. The four restored JOIN USING
 write inputs also require native compilation, in the
 `UsingLeft_UsingOutput_UsingRight_08fb2c75d9` fixture.
 `BigSerialValuesAndReturning` and `BigSerialValuesAndReturningIndexed` import the
@@ -165,8 +166,9 @@ frontend. Syntax, name-resolution and type errors remain diagnostics.
 The import retains this branch's optimizer and snapshot infrastructure. It does
 not bring over the prototype's lazy-provider, physical-optimizer or compilation
 performance refactors. Native execution respects the branch's row-table, DML and multi-statement fallback
-policies, and falls back for MIN_BY/MAX_BY traits not supported by this branch's
-RBO. Native reads compute virtual generated columns from physical dependencies
+policies. Native RBO supports two-argument MIN_BY/MAX_BY. The limit, DISTINCT
+and window variants still request fallback. Native reads compute virtual
+generated columns from physical dependencies
 using the provider's validated expressions. Generated-column writes retain their
 frontend fallback. Native JOIN USING supports inner, outer, semi, only and
 exclusion joins, retaining qualified input keys and merged unqualified keys.

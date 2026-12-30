@@ -13,6 +13,24 @@ inline TString GetMixingSecretTypesError(const TString& name, const TString& pat
 }
 } // namespace
 
+bool ValidateAlterInitialTokenSecretPath(
+    TContext& ctx, TPosition valuePos, ESecretSettingOwner owner,
+    const TString& key, const TNodePtr& value, const std::map<TString, TNodePtr>& settings)
+{
+    const auto* path = value->GetLiteral("String");
+    if (!path) {
+        ctx.Error(valuePos) << (owner == ESecretSettingOwner::Transfer ? "A String literal" : "Literal of String type")
+                            << " is expected for " << key;
+        return false;
+    }
+    if (path->empty() && !settings.contains("initial_token_secret_name")) {
+        ctx.Error(valuePos) << "INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER "
+                            << (owner == ESecretSettingOwner::Transfer ? "TRANSFER" : "ASYNC REPLICATION");
+        return false;
+    }
+    return true;
+}
+
 bool VerifyAndAdjustSecretSettings(
     std::map<TString, TNodePtr>& out,
     TContext& ctx,
@@ -23,7 +41,7 @@ bool VerifyAndAdjustSecretSettings(
         auto nameIt = out.find(settings.Name);
         auto pathIt = out.find(settings.Path);
         if (nameIt != out.end() && pathIt != out.end()) {
-            ctx.Error() << to_upper(settings.Name) << " and " << to_upper(settings.Path) << " are mutually exclusive";
+            ctx.Error(pathIt->second->GetPos()) << to_upper(settings.Name) << " and " << to_upper(settings.Path) << " are mutually exclusive";
             return false;
         }
 

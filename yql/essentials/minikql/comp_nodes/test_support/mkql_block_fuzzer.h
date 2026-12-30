@@ -6,6 +6,9 @@
 
 #include <util/random/random.h>
 #include <util/generic/ptr.h>
+#include <util/generic/scope.h>
+
+#include <map>
 
 // This file defines a fuzzing framework for MiniKQL blocks. It provides interfaces and implementations
 // for controlled mutation of block data structures to test edge cases and ensure robustness.
@@ -39,7 +42,11 @@ public:
     void CreateFuzzers(ui64 fuzzerIndex, const TType* type, const TTypeEnvironment& env,
                        NYql::EDatumValidationMode validationMode, bool chunked);
 
-    void ClearFuzzers();
+    [[nodiscard]] auto MakeScope() {
+        return TDeferredOnceFunction([this, firstId = FuzzerIdx_]() noexcept {
+            NodeToFuzzers_.erase(NodeToFuzzers_.lower_bound(firstId), NodeToFuzzers_.end());
+        });
+    }
 
     NYql::NUdf::TUnboxedValue ApplyFuzzers(NYql::NUdf::TUnboxedValue input,
                                            ui64 fuzzIdx,

@@ -258,8 +258,9 @@ TLockInfo::TPtr TDataShard::FindValidLockOwner(ui64 lockId) {
     }
 
     auto* info = GetVolatileTxManager().FindByCommitTxId(lockId);
-    if (info) {
-        // When volatile transaction starts to commit it implicitly unlocks all locks
+    if (info && !info->CommitId) {
+        // Non-retryable volatile commits implicitly unlock rows at the local vote.
+        // A retryable attempt keeps the owner until the lock is actually erased.
         return nullptr;
     }
 

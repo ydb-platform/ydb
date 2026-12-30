@@ -6,7 +6,7 @@ import cyson
 import yql.essentials.providers.common.proto.gateways_config_pb2 as gateways_config_pb2
 
 from google.protobuf import text_format
-from yql_utils import execute, get_supported_providers, get_tables, get_files, get_http_files, \
+from yql_utils import get_langver_attrs, execute, get_supported_providers, get_tables, get_files, get_http_files, \
     get_pragmas, KSV_ATTR, is_xfail, get_param, YQLExecResult, skip_on_ubsan_known_failure, yql_binary_path, do_custom_error_check
 from yqlrun import YQLRun
 
@@ -140,6 +140,7 @@ def run_file_no_cache(provider, suite, case, cfg, config, yql_http_file_server,
     res, tables_res = execute(
         yqlrun,
         program=sql_query,
+        attrs=get_langver_attrs(config),
         input_tables=in_tables,
         output_tables=out_tables,
         files=files,

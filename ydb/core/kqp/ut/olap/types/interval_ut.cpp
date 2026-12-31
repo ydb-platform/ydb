@@ -380,7 +380,9 @@ Y_UNIT_TEST_SUITE(KqpIntervalColumnShard) {
     }
 
     Y_UNIT_TEST_TWIN(BulkUpsertIntervalBounds, Wide) {
-        TTestHelper helper(TIntervalTraits::CreateSettings());
+        auto settings = TIntervalTraits::CreateSettings();
+        settings.AppConfig.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(true);
+        TTestHelper helper(settings);
         TTestHelper::TColumnTable table;
         const auto typeId = Wide ? NScheme::NTypeIds::Interval64 : NScheme::NTypeIds::Interval;
         table.SetName("/Root/Intervals").SetPrimaryKey({"id"}).SetSharding({"id"}).SetSchema({

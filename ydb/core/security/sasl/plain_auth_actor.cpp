@@ -101,6 +101,7 @@ private:
     virtual void SendIssuedToken(const NKikimrScheme::TEvLoginResult& loginResult) const override final {
         auto response = std::make_unique<TEvSasl::TEvSaslPlainLoginResponse>();
         response->Issue = MakeIssue(NKikimrIssues::TIssuesIds::SUCCESS);
+        response->UserSID = AuthcId;
         response->Token = loginResult.GetToken();
         response->SanitizedToken = loginResult.GetSanitizedToken();
         response->IsAdmin = loginResult.GetIsAdmin();

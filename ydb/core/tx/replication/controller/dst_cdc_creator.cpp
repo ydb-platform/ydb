@@ -311,13 +311,25 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
     }
 
+    static bool IsCreateRefusal(NKikimrScheme::EStatus status) {
+        switch (status) {
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusPathIsNotDirectory:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusNameConflict:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusReadOnly:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusQuotaExceeded:
+        case NKikimrScheme::StatusResourceExhausted:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     bool RememberRefusal(NKikimrScheme::EStatus status, const TString& reason) {
-        const bool createRejected = TxBody.HasCreateCdcStream() && EqualToOneOf(status,
-            NKikimrScheme::StatusPathDoesNotExist, NKikimrScheme::StatusPathIsNotDirectory,
-            NKikimrScheme::StatusSchemeError, NKikimrScheme::StatusNameConflict,
-            NKikimrScheme::StatusInvalidParameter, NKikimrScheme::StatusReadOnly,
-            NKikimrScheme::StatusAccessDenied, NKikimrScheme::StatusQuotaExceeded,
-            NKikimrScheme::StatusResourceExhausted);
+        const bool createRejected = TxBody.HasCreateCdcStream() && IsCreateRefusal(status);
         if (status != NKikimrScheme::StatusPreconditionFailed && !createRejected) {
             return false;
         }

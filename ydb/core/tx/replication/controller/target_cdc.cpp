@@ -37,7 +37,13 @@ TTargetCdcTopic::TTargetCdcTopic(TReplication* replication, ui64 id, const IConf
 TTargetCdcTopic::~TTargetCdcTopic() = default;
 
 bool TTargetCdcTopic::IsPrepared() const {
-    return EqualToOneOf(Cdc->GetPhase(), TCdc::PREPARED, TCdc::FINISHED);
+    switch (Cdc->GetPhase()) {
+    case TCdc::PREPARED:
+    case TCdc::FINISHED:
+        return true;
+    default:
+        return false;
+    }
 }
 
 void TTargetCdcTopic::Finish() {

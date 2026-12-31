@@ -3,13 +3,8 @@
 #include "logging.h"
 #include "private_events.h"
 #include "schema_sync.h"
-#include "topic_mirror.h"
 #include "target_cdc.h"
-
-#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
-
-#include <util/generic/algorithm.h>
-#include <util/generic/hash.h>
+#include "topic_mirror.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -17,9 +12,13 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -306,10 +305,6 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         }
     }
 
-    void OnSchemeTxComplete() {
-        Success();
-    }
-
     void CheckDst() {
         DescribeDst(DstPathId);
         Become(&TThis::StateCheckDst);
@@ -329,12 +324,32 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
-        const auto status = ev->Get()->GetRecord().GetStatus();
-        if (status == NKikimrScheme::StatusPathDoesNotExist) {
+        if (ev->Get()->GetRecord().GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
             return DestinationMissing();
         }
 
         return Error(NKikimrScheme::StatusNameConflict, AlterError);
+    }
+
+    void OnSchemeTxComplete() {
+        Success();
+    }
+
+    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        if (SchemeShardId != ev->Get()->TabletId) {
+            return;
+        }
+
+        Retry();
+    }
+
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+        Retry();
     }
 
     void DestinationMissing() {
@@ -389,8 +404,8 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
     }
 
-    explicit TDstAlterer(const TDstAltererSettings& settings)
-        : TDstAlterer(settings, TTopicMirrorSettings(), false, 0)
+    explicit TDstAlterer(TDstAltererSettings&& settings)
+        : TDstAlterer(std::move(settings), TTopicMirrorSettings(), false, 0)
     {
     }
 
@@ -408,7 +423,7 @@ public:
     {
     }
 
-    TDstAlterer(const TDstAltererSettings& settings, TTopicMirrorSettings&& topicMirror, bool switchover, ui32 partitionCount)
+    TDstAlterer(TDstAltererSettings&& settings, TTopicMirrorSettings&& topicMirror, bool switchover, ui32 partitionCount)
         : Parent(settings.Parent)
         , SchemeShardId(settings.SchemeShardId)
         , ReplicationId(settings.ReplicationId)
@@ -418,17 +433,12 @@ public:
         , ReplicationPathId(settings.ReplicationPathId)
         , DesiredState(settings.DesiredState)
         , TopicMirror(std::move(topicMirror))
+        , CdcStreams(std::move(settings.CdcStreams))
+        , CompletingCdcSetup(settings.CompletingCdcSetup)
         , Switchover(switchover)
         , PartitionCount(partitionCount)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
-    }
-
-    TDstAlterer(const TDstAltererSettings& settings, TVector<TPathId>&& streams)
-        : TDstAlterer(settings)
-    {
-        CdcStreams = std::move(streams);
-        CompletingCdcSetup = true;
     }
 
     void Bootstrap() {
@@ -472,23 +482,6 @@ public:
     }
 
 private:
-    void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-
-        if (SchemeShardId != ev->Get()->TabletId) {
-            return;
-        }
-
-        Retry();
-    }
-
-    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
-        YDB_LOG_TRACE("Handle",
-            {"ev", ev->Get()->ToString()});
-        Retry();
-    }
-
     const TActorId Parent;
     const ui64 SchemeShardId;
     const ui64 ReplicationId;
@@ -498,13 +491,13 @@ private:
     const TPathId ReplicationPathId;
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
-    TVector<TPathId> CdcStreams;
+    const TVector<TPathId> CdcStreams;
+    const bool CompletingCdcSetup;
     const bool Switchover;
     const ui32 PartitionCount; // 0: keep the destination's
     bool IncreasingPartitionCount = false;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
-    bool CompletingCdcSetup = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;
     TString AlterError;
@@ -540,36 +533,34 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
         if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
-            return new TDstAlterer(settings, std::move(topicMirror), false, 0);
+            return new TDstAlterer(std::move(settings), std::move(topicMirror), false, 0);
         }
 
         const auto* object = IsSchemaSync(replication->GetConfig()) && desiredState == TReplication::EState::Ready
             && !AppData()->FeatureFlags.GetEnableTopicSchemaReplication()
             ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
-        return new TDstAlterer(settings, std::move(topicMirror),
+        return new TDstAlterer(std::move(settings), std::move(topicMirror),
             IsSwitchover(replication->GetConfig()), object ? object->PartitionCount : 0);
     }
 
-    TVector<TPathId> streams;
     const auto children = replication->GetCdcChildren(targetId);
-    const bool completingCdcSetup = target->GetDstState() == TReplication::EDstState::PreparingCdc
+    settings.CompletingCdcSetup = target->GetDstState() == TReplication::EDstState::PreparingCdc
         || (desiredState == TReplication::EState::Ready && !children.empty());
-    if (completingCdcSetup) {
+    if (settings.CompletingCdcSetup) {
         for (const auto* child : children) {
             const auto& state = child->GetCdc();
             if (state.GetPhase() == NKikimrReplicationController::TCdcTarget::FINISHED && !state.HasStreamPathId()) {
                 continue;
             }
-            streams.push_back(TPathId::FromProto(state.GetStreamPathId()));
+            settings.CdcStreams.push_back(TPathId::FromProto(state.GetStreamPathId()));
         }
-        return new TDstAlterer(settings, std::move(streams));
     }
 
-    return CreateDstAlterer(settings);
+    return CreateDstAlterer(std::move(settings));
 }
 
 IActor* CreateDstAlterer(TDstAltererSettings s) {
-    return new TDstAlterer(s);
+    return new TDstAlterer(std::move(s));
 }
 
 IActor* CreateDstTopicAlterer(TDstTopicAltererSettings s, TTopicMirrorSettings&& topicMirror) {

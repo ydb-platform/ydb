@@ -1,3 +1,4 @@
+#include "ansi_quoted.h"
 #include "sql_identifier.h"
 
 #include <util/charset/utf8.h>
@@ -39,6 +40,18 @@ std::optional<TString> UnquoteYqlIdentifier(TStringBuf quoted) {
     }
 
     return name;
+}
+
+std::optional<TString> DecodeYqlIdentifier(TStringBuf token) {
+    if (token.StartsWith('`')) {
+        return UnquoteYqlIdentifier(token);
+    }
+
+    if (token.size() >= 2 && token.StartsWith('"') && token.EndsWith('"')) {
+        return UnescapeAnsiQuoted(token);
+    }
+
+    return TString(token);
 }
 
 }   // namespace NKikimr

@@ -148,6 +148,23 @@ Y_UNIT_TEST_SUITE(SqlIdentifier) {
         }
     }
 
+    Y_UNIT_TEST(DecodeIdentifierTokens) {
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            { "My_Table", "My_Table" },
+            { "``", "" },
+            { R"(`a``b\x21`)", "a`b!" },
+            { R"("")", "" },
+            { R"("ключ""😀\x21")", R"(ключ"😀\x21)" },
+        };
+        for (const auto& [token, expected] : cases) {
+            const auto decoded = DecodeYqlIdentifier(token);
+            UNIT_ASSERT_C(decoded, token);
+            UNIT_ASSERT_VALUES_EQUAL_C(*decoded, expected, token);
+        }
+
+        UNIT_ASSERT(!DecodeYqlIdentifier(R"(`\xgg`)"));
+    }
+
     Y_UNIT_TEST(UnquoteAlternateSpellings) {
         const std::pair<TStringBuf, TStringBuf> cases[] = {
             { R"(`a\`b`)", "a`b" },

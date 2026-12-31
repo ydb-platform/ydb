@@ -41,6 +41,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
+#include <util/generic/is_in.h>
 #include <util/string/cast.h>
 
 #include <optional>
@@ -2703,7 +2704,7 @@ static TString BloomIndexName(ui32 prefixLength) {
 
 // Old snapshots mix named objects with physical filters. Recognize only the names
 // generated for this prefix, optionally followed by a positive collision counter.
-static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
+bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
     if (!name.SkipPrefix(BloomIndexName(prefixLength))) {
         return false;
     }
@@ -2712,6 +2713,15 @@ static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
     }
     ui32 suffix;
     return name.SkipPrefix("_") && TryFromString(name, suffix) && suffix > 0 && name == ToString(suffix);
+}
+
+TString GenerateBloomIndexName(ui32 prefixLength, THashSet<TString>& usedNames) {
+    const TString baseName = BloomIndexName(prefixLength);
+    TString name = baseName;
+    for (ui32 suffix = 1; !usedNames.insert(name).second; ++suffix) {
+        name = TStringBuilder() << baseName << '_' << suffix;
+    }
+    return name;
 }
 
 template <typename TYdbProto>
@@ -2848,7 +2858,7 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
     }
 
-    // Reserve real index and sequence names before naming the physical filters.
+    // Keep physical filter names stable when changefeeds are added or removed.
     if (in.GetPartitionConfig().ByKeyFilterPrefixesSize()) {
         const auto& pkCols = in.GetKeyColumnNames();
         THashSet<ui32> listedPrefixes;
@@ -2872,13 +2882,8 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
                 continue;
             }
 
-            const TString baseName = BloomIndexName(prefixLen);
-            TString name = baseName;
-            for (ui32 suffix = 1; !usedNames.insert(name).second; ++suffix) {
-                name = TStringBuilder() << baseName << '_' << suffix;
-            }
             auto index = out.add_indexes();
-            index->set_name(name);
+            index->set_name(GenerateBloomIndexName(prefixLen, usedNames));
             for (ui32 i = 0; i < prefixLen; ++i) {
                 index->add_index_columns(pkCols[i]);
             }
@@ -2995,7 +3000,7 @@ bool IsSingleIntegerPrimaryKey(const Ydb::Table::CreateTableRequest& in) {
 
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
-    bool physicalBloomOnly) {
+    EIndexDescriptionFilter filter) {
 
     auto returnError = [&status, &error](Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
         status = code;
@@ -3010,7 +3015,8 @@ bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const bool rowIdMode = !IsSingleIntegerPrimaryKey(in);
 
     for (const auto& index : in.indexes()) {
-        if (physicalBloomOnly && index.has_local_bloom_filter_index()) {
+        if ((filter == EIndexDescriptionFilter::SkipLocalBloom && index.has_local_bloom_filter_index())
+                || (filter == EIndexDescriptionFilter::OnlyLocalBloom && !index.has_local_bloom_filter_index())) {
             continue;
         }
         auto indexDesc = out.MutableIndexDescription()->Add();
@@ -3930,6 +3936,48 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         FillMultiColumnStatistics(*tableDesc->AddMultiColumnStatistics(), stat);
     }
 
+    return true;
+}
+
+bool ApplyBloomFilterIndex(NKikimrSchemeOp::TTableDescription& table,
+        NKikimrSchemeOp::TIndexCreationConfig& index, THashSet<ui32>& bloomPrefixes, TString& error) {
+    if (index.DataColumnNamesSize() || !NTable::IsBloomFilterKeyPrefix(index.GetKeyColumnNames(), table.GetKeyColumnNames())) {
+        error = "A row bloom filter must cover a primary key prefix and have no data columns";
+        return false;
+    }
+    const ui32 length = index.KeyColumnNamesSize();
+    if (!bloomPrefixes.insert(length).second) {
+        error = "Duplicate Bloom filter prefix";
+        return false;
+    }
+    const double fpp = NTable::GetBloomFilterFpp(index.GetBloomFilterDescription());
+    if (!NTable::IsValidBloomFilterFpp(fpp)) {
+        error = TStringBuilder() << "Invalid Bloom filter probability for index '" << index.GetName() << "'";
+        return false;
+    }
+
+    // SQL can supply both representations. Reuse an existing prefix only if the settings agree.
+    auto& config = *table.MutablePartitionConfig();
+    bool found = false;
+    for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
+        if (prefix.GetPrefixLength() == length) {
+            if (NTable::GetBloomFilterFpp(prefix) != fpp) {
+                error = TStringBuilder() << "Conflicting Bloom filter probabilities for prefix length " << length;
+                return false;
+            }
+            found = true;
+        }
+    }
+    if (IsIn(config.GetDropByKeyFilterPrefixLengths(), length)) {
+        error = TStringBuilder() << "Cannot create and drop Bloom filter prefix of length " << length;
+        return false;
+    }
+    if (!found) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(fpp);
+    }
+    index.MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
     return true;
 }
 

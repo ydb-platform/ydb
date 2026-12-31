@@ -1,4 +1,5 @@
 #include <ydb/core/base/domain.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
@@ -1300,6 +1301,23 @@ Y_UNIT_TEST_SUITE(TSchemeShardInfoTypesTest) {
         UNIT_ASSERT_C(NKikimr::NKMeans::ValidateSettings(routing, error), error);
         UNIT_ASSERT_C(NKikimr::NKMeans::CreateClusters(routing, 2, error), error);
         UNIT_ASSERT_VALUES_EQUAL(build.GetVectorSettings().SerializeAsString(), original);
+    }
+
+    Y_UNIT_TEST(DefaultBloomFilterDescriptionPersistence) {
+        NKikimrSchemeOp::TIndexCreationConfig config;
+        config.SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        config.AddKeyColumnNames("k");
+        config.MutableBloomFilterDescription();
+
+        TString error;
+        const auto index = TTableIndexInfo::Create(config, error);
+        UNIT_ASSERT_C(index, error);
+        const auto& altered = *index->AlterData;
+        const auto serialized = altered.SerializeDescription();
+        const TTableIndexInfo restored(altered.AlterVersion, altered.Type, altered.State, serialized);
+        const auto& bloom = std::get<NKikimrSchemeOp::TBloomFilter>(restored.SpecializedIndexDescription);
+        UNIT_ASSERT_VALUES_EQUAL(NTable::GetBloomFilterFpp(bloom), NTable::DefaultBloomFilterFpp);
+        UNIT_ASSERT_VALUES_EQUAL(restored.SerializeDescription(), serialized);
     }
 
     Y_UNIT_TEST_FLAG(VectorIndexDescriptionPersistence, Hnsw) {

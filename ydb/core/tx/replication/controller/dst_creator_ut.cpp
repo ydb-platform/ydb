@@ -1000,8 +1000,15 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
     using TReplicationConfig = NKikimrReplication::TReplicationConfig;
 
+    TFeatureFlags NamedBloomFlags() {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        return flags;
+    }
+
     TActorId StartBloomCreator(TEnv<>& env, const TActorId& proxy, TReplicationConfig::EBootstrapMode mode,
-            const TString& streamName = {})
+            const TString& streamName = {}, TReplication::EState desiredState = TReplication::EState::Ready)
     {
         const auto pathId = env.GetPathId("/Root");
         return env.GetRuntime().Register(CreateDstCreator({
@@ -1018,19 +1025,27 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .Mode = EReplicationMode::ReadOnly,
             .Consistency = EConsistencyLevel::Row,
             .InitialScan = mode == TReplicationConfig::BOOTSTRAP_MODE_SCAN,
+            .DesiredState = desiredState,
             .Switchover = mode == TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER,
             .StreamName = streamName,
         }));
     }
 
     TEvPrivate::TEvCreateDstResult::TPtr RunBloomCreator(TEnv<>& env,
-            TReplicationConfig::EBootstrapMode mode, const TString& streamName = {})
+            TReplicationConfig::EBootstrapMode mode, const TString& streamName = {},
+            TReplication::EState desiredState = TReplication::EState::Ready)
     {
-        StartBloomCreator(env, env.GetYdbProxy(), mode, streamName);
+        StartBloomCreator(env, env.GetYdbProxy(), mode, streamName, desiredState);
         return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
     }
 
-    void CreateTableWithBloomPrefix(TEnv<>& env, const TString& name, double fpp) {
+    TEvPrivate::TEvCreateDstResult::TPtr RunBloomPlaceholder(TEnv<>& env) {
+        return RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_IMPORT, {}, TReplication::EState::Paused);
+    }
+
+    void CreateTableWithBloomPrefix(TEnv<>& env, const TString& name, double fpp,
+            std::optional<TString> indexName = std::nullopt)
+    {
         auto table = MakeTableDescription(TTestTableDescription{
             .Name = name,
             .KeyColumns = {"k1", "k2", "k3"},
@@ -1044,17 +1059,307 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         auto* prefix = table->MutablePartitionConfig()->AddByKeyFilterPrefixes();
         prefix->SetPrefixLength(2);
         prefix->SetFalsePositiveProbability(fpp);
-        env.CreateTable("/Root", *table);
+        if (!indexName) {
+            env.CreateTable("/Root", *table);
+            return;
+        }
+
+        // SQL creates both representations. DescribeTable only sends the named one to the controller.
+        table->MutablePartitionConfig()->SetEnableFilterByKey(false);
+        NKikimrSchemeOp::TIndexedTableCreationConfig create;
+        create.MutableTableDescription()->Swap(table.Get());
+        auto* index = create.AddIndexDescription();
+        index->SetName(*indexName);
+        index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        index->AddKeyColumnNames("k1");
+        index->AddKeyColumnNames("k2");
+        index->MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateIndexedTable("/Root", create), NMsgBusProxy::MSTATUS_OK);
     }
 
-    void CheckDestinationBloomPrefix(TEnv<>& env, ui32 length, double fpp) {
+    void CheckDestinationBloomPrefix(TEnv<>& env, ui32 length, double fpp,
+            std::optional<TString> indexName = std::nullopt)
+    {
         const auto dst = env.GetDescription("/Root/Dst");
         const auto& table = dst.GetPathDescription().GetTable();
-        UNIT_ASSERT_VALUES_EQUAL_C(table.TableIndexesSize(), 0, table.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(table.TableIndexesSize(), indexName ? 1 : 0, table.ShortDebugString());
         const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
         UNIT_ASSERT_VALUES_EQUAL_C(prefixes.size(), 1, table.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), length);
         UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), fpp);
+        if (!indexName) {
+            return;
+        }
+
+        UNIT_ASSERT(table.GetPartitionConfig().HasEnableFilterByKey());
+        UNIT_ASSERT(!table.GetPartitionConfig().GetEnableFilterByKey());
+        const auto& index = table.GetTableIndexes(0);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetName(), *indexName);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetType(), NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_VALUES_EQUAL(index.IndexImplTableDescriptionsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(NTable::GetBloomFilterFpp(index.GetBloomFilterDescription()), fpp);
+
+        const auto response = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvDescribeTableRequest("/Root/Dst", {}));
+        const auto& result = response->Get()->Result;
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto description = result.GetTableDescription();
+        const auto& proto = NYdb::TProtoAccessor::GetProto(description);
+        UNIT_ASSERT_VALUES_EQUAL(proto.indexes_size(), 1);
+        const auto& described = proto.indexes(0);
+        UNIT_ASSERT_VALUES_EQUAL(described.name(), *indexName);
+        UNIT_ASSERT(described.status() == Ydb::Table::TableIndexDescription::STATUS_READY);
+        UNIT_ASSERT_VALUES_EQUAL(described.index_columns_size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(described.index_columns(0), "k1");
+        UNIT_ASSERT_VALUES_EQUAL(described.index_columns(1), "k2");
+        UNIT_ASSERT(described.has_local_bloom_filter_index());
+        const auto& bloom = described.local_bloom_filter_index();
+        UNIT_ASSERT_VALUES_EQUAL(bloom.has_false_positive_probability()
+            ? bloom.false_positive_probability() : NTable::DefaultBloomFilterFpp, fpp);
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicateNamedBloomFilter, UseDefaultFpp) {
+        TEnv env(NamedBloomFlags());
+        const double fpp = UseDefaultFpp ? NTable::DefaultBloomFilterFpp : 0.02;
+        CreateTableWithBloomPrefix(env, "Source", fpp, "by_region");
+
+        TReplicationConfig config;
+        config.MutableSrcConnectionParams()->SetDatabase("/Root");
+        auto* target = config.MutableSpecific()->AddTargets();
+        target->SetSrcPath("/Root/Source");
+        target->SetDstPath("/Root/Dst");
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+        const auto discovered = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT(discovered->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->ToAdd.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Table);
+
+        const auto result = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        const auto retry = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+        UNIT_ASSERT_C(retry->Get()->IsSuccess(), retry->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Get()->DstPathId, result->Get()->DstPathId);
+        CheckDestinationBloomPrefix(env, 2, fpp, "by_region");
+    }
+
+    Y_UNIT_TEST_QUAD(CreateNamedBloomFilterRequest, Placeholder, LegacyRejection) {
+        TEnv env(NamedBloomFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const double fpp = Placeholder ? NTable::DefaultBloomFilterFpp : 0.02;
+        CreateTableWithBloomPrefix(env, "Source", fpp, "by_region");
+
+        ui32 attempts = 0;
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](TEvPipeCache::TEvForward::TPtr& ev) {
+            using TRequest = NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction;
+            auto* forwarded = ev->Get()->Ev.Get();
+            if (!forwarded || forwarded->Type() != TRequest::EventType) {
+                return;
+            }
+            const auto& record = static_cast<TRequest*>(forwarded)->Record;
+            if (!record.TransactionSize()) {
+                return;
+            }
+            const auto& create = record.GetTransaction(0).GetCreateIndexedTable();
+            if (create.GetTableDescription().GetName() != "Dst") {
+                return;
+            }
+            // Inspect the wire request before the current SchemeShard can derive missing prefixes.
+            UNIT_ASSERT_VALUES_EQUAL(create.IndexDescriptionSize(), 1);
+            const auto& index = create.GetIndexDescription(0);
+            UNIT_ASSERT_VALUES_EQUAL(index.GetName(), "by_region");
+            UNIT_ASSERT_VALUES_EQUAL(index.GetBloomFilterDescription().GetFalsePositiveProbability(), fpp);
+            const auto& config = create.GetTableDescription().GetPartitionConfig();
+            UNIT_ASSERT(config.HasEnableFilterByKey() && !config.GetEnableFilterByKey());
+            UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), fpp);
+            if (++attempts == 1) {
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                    new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+                        NKikimrScheme::StatusInvalidParameter, record.GetTxId(), 0, LegacyRejection
+                            ? "Cannot disable KEY_BLOOM_FILTER and add bloom filter prefixes in the same operation"
+                            : "Invalid table setting"), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+
+        const auto creator = StartBloomCreator(env, env.GetYdbProxy(),
+            Placeholder ? TReplicationConfig::BOOTSTRAP_MODE_IMPORT : TReplicationConfig::BOOTSTRAP_MODE_SCAN,
+            {}, Placeholder ? TReplication::EState::Paused : TReplication::EState::Ready);
+        runtime.EnableScheduleForActor(creator);
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        if (LegacyRejection) {
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->WaitingImport, Placeholder);
+            UNIT_ASSERT_VALUES_EQUAL(attempts, 2);
+            CheckDestinationBloomPrefix(env, 2, fpp, "by_region");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusInvalidParameter);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Invalid table setting");
+            UNIT_ASSERT_VALUES_EQUAL(attempts, 1);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(RejectInvalidNamedBloomBeforeCreate, Placeholder) {
+        TEnv env(NamedBloomFlags(), true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto proxy = runtime.AllocateEdgeActor();
+        // A legacy SchemeShard could forward invalid physical prefixes to DataShard.
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([](TEvPipeCache::TEvForward::TPtr& ev) {
+            auto* forwarded = ev->Get()->Ev.Get();
+            UNIT_ASSERT(!forwarded || forwarded->Type() != NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
+        });
+        for (const auto* indexes : {
+                R"(indexes { name: "ix" index_columns: ["key", "value"] local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" index_columns: "value" local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" index_columns: "key" data_columns: "value" local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" index_columns: "key" local_bloom_filter_index { false_positive_probability: 1 } })",
+                R"(indexes { name: "ix" index_columns: "key" local_bloom_filter_index {} }
+                   indexes { name: "other" index_columns: "key" local_bloom_filter_index {} })"}) {
+            const auto creator = StartBloomCreator(env, proxy,
+                Placeholder ? TReplicationConfig::BOOTSTRAP_MODE_IMPORT : TReplicationConfig::BOOTSTRAP_MODE_SCAN,
+                {}, Placeholder ? TReplication::EState::Paused : TReplication::EState::Ready);
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+            Ydb::Table::DescribeTableResult source;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(TStringBuilder() << R"(
+                columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+                columns { name: "value" type { optional_type { item { type_id: UINT64 } } } }
+                primary_key: "key"
+            )" << indexes, &source));
+            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(source), NYdb::NTable::TDescribeTableSettings()),
+                0, request->Cookie));
+            const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSchemeError, indexes);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(RetryLegacyNamedBloomPlaceholder, InitialScan, ConflictingFpp) {
+        TEnv env(NamedBloomFlags(), true, ERuntimeMode::Simulated);
+        CreateTableWithBloomPrefix(env, "Source", 0.02, "by_region");
+        const auto first = RunBloomPlaceholder(env);
+        UNIT_ASSERT_C(first->Get()->IsSuccess(), first->Get()->Error);
+        auto observer = env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(
+            [&](const auto& ev) {
+                if (ev->Get()->GetRecord().GetPathDescription().GetTable().GetName() == "Dst") {
+                    auto* config = ev->Get()->MutableRecord()->MutablePathDescription()->MutableTable()->MutablePartitionConfig();
+                    if (ConflictingFpp) {
+                        config->MutableByKeyFilterPrefixes(0)->SetFalsePositiveProbability(0.01);
+                    } else {
+                        config->ClearByKeyFilterPrefixes();
+                    }
+                }
+            });
+        const auto retry = InitialScan
+            ? RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_SCAN)
+            : RunBloomPlaceholder(env);
+        if (InitialScan || ConflictingFpp) {
+            UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Status, NKikimrScheme::StatusSchemeError);
+            UNIT_ASSERT_STRING_CONTAINS(retry->Get()->Error, "Missing or incompatible physical Bloom filter");
+        } else {
+            UNIT_ASSERT_C(retry->Get()->IsSuccess(), retry->Get()->Error);
+            UNIT_ASSERT(retry->Get()->WaitingImport);
+            UNIT_ASSERT_VALUES_EQUAL(retry->Get()->DstPathId, first->Get()->DstPathId);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(AttachNamedBloomFilter, Switchover, ConflictingFpp) {
+        TEnv env(NamedBloomFlags());
+        CreateTableWithBloomPrefix(env, "Source", 0.02, "by_region");
+        const double fpp = ConflictingFpp ? 0.01 : 0.02;
+        CreateTableWithBloomPrefix(env, "Dst", fpp, "by_region");
+        if (!Switchover) {
+            SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+        const auto pathId = env.GetPathId("/Root/Dst");
+        const auto result = RunBloomCreator(env, Switchover
+            ? TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER : TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        if (ConflictingFpp) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Bloom filter probability mismatch");
+        } else {
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, pathId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/Dst"), pathId);
+        const auto dst = env.GetDescription("/Root/Dst");
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().GetReplicationConfig().GetMode(),
+            Switchover && ConflictingFpp ? NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE
+                : NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        CheckDestinationBloomPrefix(env, 2, fpp, "by_region");
+    }
+
+    Y_UNIT_TEST_QUAD(AttachPhysicalBloomWithChangefeed, Switchover, Renamed) {
+        TEnv env(NamedBloomFlags());
+        CreateTableWithBloomPrefix(env, "Source", 0.02);
+        AddFeed(env, "/Root/Source", "idx_bloom_2");
+        const TString name = Renamed ? "idx_bloom_2_1" : "idx_bloom_2";
+        CreateTableWithBloomPrefix(env, "Dst", 0.02, name);
+        if (Renamed) {
+            AddFeed(env, "/Root/Dst", "idx_bloom_2");
+        }
+        if (!Switchover) {
+            SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        }
+        const auto pathId = env.GetPathId("/Root/Dst");
+        const auto result = RunBloomCreator(env, Switchover
+            ? TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER : TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        if (Switchover && Renamed) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Cannot find index");
+        } else {
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        }
+        if (!Switchover && Renamed) {
+            // The import can finish before a restarted controller records the placeholder creation.
+            const auto retry = RunBloomPlaceholder(env);
+            UNIT_ASSERT_C(retry->Get()->IsSuccess(), retry->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(retry->Get()->DstPathId, pathId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/Dst"), pathId);
+        CheckDestinationBloomPrefix(env, 2, 0.02, name);
+    }
+
+    Y_UNIT_TEST_TWIN(AttachRejectsUnprovenBloomAlias, NamedSource) {
+        TEnv env(NamedBloomFlags());
+        CreateTableWithBloomPrefix(env, "Source", 0.02,
+            NamedSource ? std::optional<TString>("idx_bloom_2") : std::nullopt);
+        if (!NamedSource) {
+            AddFeed(env, "/Root/Source", "idx_bloom_2");
+        }
+        // A genuine name must match exactly. A synthetic one allows only the first free suffix.
+        CreateTableWithBloomPrefix(env, "Dst", 0.02, NamedSource ? "idx_bloom_2_1" : "idx_bloom_2_2");
+        AddFeed(env, "/Root/Dst", "idx_bloom_2");
+        SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+        const auto result = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Cannot find index");
+    }
+
+    Y_UNIT_TEST_TWIN(AttachRejectsIncompleteNamedBloomFilter, MissingPhysicalFilter) {
+        TEnv env(NamedBloomFlags(), true, ERuntimeMode::Simulated);
+        CreateTableWithBloomPrefix(env, "Source", 0.02, "by_region");
+        CreateTableWithBloomPrefix(env, "Dst", 0.02,
+            MissingPhysicalFilter ? std::optional<TString>("by_region") : std::nullopt);
+        SetImportState(env, "/Root/Dst", NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
+
+        // Model the description of an older destination with only the named object.
+        auto observer = env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(
+            [&](const auto& ev) {
+                if (MissingPhysicalFilter && ev->Get()->GetRecord().GetPathDescription().GetTable().GetName() == "Dst") {
+                    ev->Get()->MutableRecord()->MutablePathDescription()->MutableTable()
+                        ->MutablePartitionConfig()->ClearByKeyFilterPrefixes();
+                }
+            });
+        const auto result = RunBloomCreator(env, TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrScheme::StatusSchemeError);
+        if (MissingPhysicalFilter) {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Missing or incompatible physical Bloom filter");
+        } else {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Indexes size mismatch: expected: 1, got: 0");
+        }
     }
 
     Y_UNIT_TEST_TWIN(ReplicateLocalBloomFilterPrefix, UseDefaultFpp) {

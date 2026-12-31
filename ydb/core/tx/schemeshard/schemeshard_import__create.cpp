@@ -13,6 +13,7 @@
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
@@ -115,6 +116,99 @@ bool IsCreatedByQuery(const TItem& item) {
 
 bool IsColumnTable(const TItem& item) {
     return item.Table && item.Table->store_type() == Ydb::Table::STORE_TYPE_COLUMN;
+}
+
+// A real index and a stream cannot share a source path. Their collision in the backup
+// proves that the exporter generated the Bloom name. A name alone is insufficient.
+bool ResolveBloomNames(TSchemeShard* ss, TItem& item, TString& error, bool& changed) {
+    if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject() || IsColumnTable(item)
+            || (!item.ReplicationConfig && item.Changefeeds.GetChangefeeds().empty())) {
+        return true;
+    }
+    const auto path = TPath::Resolve(item.DstPathName, ss);
+    const bool replacing = item.ReplicationConfig && path.IsResolved() && !path.IsDeleted()
+        && path.Base()->PathId == item.DstPathId && path.IsWaitingImportReplica();
+
+    const bool importFeeds = AppData()->FeatureFlags.GetEnableChangefeedsImport();
+    for (auto& index : *item.Table->mutable_indexes()) {
+        if (!index.has_local_bloom_filter_index()) {
+            continue;
+        }
+        const auto& name = index.name();
+        const auto collides = [&](const auto& candidate) {
+            return IsGeneratedBloomIndexName(candidate, index.index_columns_size())
+                && AnyOf(item.Changefeeds.GetChangefeeds(), [&](const auto& feed) {
+                    return feed.GetChangefeed().name() == candidate;
+                });
+        };
+        const auto freeName = [&] {
+            THashSet<TString> usedNames;
+            for (const auto& other : item.Table->indexes()) {
+                if (&other != &index) {
+                    usedNames.insert(other.name());
+                }
+            }
+            for (const auto& col : item.Table->columns()) {
+                usedNames.insert(col.from_sequence().name());
+            }
+            for (const auto& feed : item.Changefeeds.GetChangefeeds()) {
+                usedNames.insert(feed.GetChangefeed().name());
+            }
+            return GenerateBloomIndexName(index.index_columns_size(), usedNames);
+        };
+        const bool generated = collides(name);
+        // Renaming a synthetic index must not hide an existing duplicate.
+        if (generated && !CheckImportIndexNameUnique(item, name, error)) {
+            return false;
+        }
+        TString expected;
+        if (replacing) {
+            for (const auto& [childName, id] : path.Base()->GetChildren()) {
+                const auto it = ss->Indexes.find(id);
+                if (it == ss->Indexes.end() || it->second->Type != NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                    continue;
+                }
+                const auto& keys = it->second->IndexKeys;
+                const bool sameName = childName == name;
+                if (!std::equal(keys.begin(), keys.end(), index.index_columns().begin(), index.index_columns().end())) {
+                    if (sameName) {
+                        error = TStringBuilder() << "Bloom index '" << name << "' does not match replica placeholder keys";
+                        return false;
+                    }
+                    continue;
+                }
+                const auto& bloom = index.local_bloom_filter_index();
+                const auto fpp = bloom.has_false_positive_probability() ? bloom.false_positive_probability() : NTable::DefaultBloomFilterFpp;
+                const auto& settings = std::get<NKikimrSchemeOp::TBloomFilter>(it->second->SpecializedIndexDescription);
+                // On retry the saved schema already contains the alias chosen before DROP.
+                const bool renamed = item.State != EState::GetScheme && importFeeds && collides(childName) && name == freeName();
+                if (NTable::GetBloomFilterFpp(settings) != fpp || (!sameName && !generated && !renamed)) {
+                    error = TStringBuilder() << "Bloom index '" << name << "' does not match replica placeholder '" << childName << "'";
+                    return false;
+                }
+                expected = childName;
+                // An alias must not hide a same-name index with different keys.
+                if (sameName) {
+                    break;
+                }
+            }
+        }
+        if (!generated) {
+            continue;
+        }
+        if (expected && expected != name) {
+            index.set_name(expected);
+            changed = true;
+            continue;
+        }
+        if (!importFeeds) {
+            continue;
+        }
+
+        index.set_name(freeName());
+        changed = true;
+    }
+    return true;
 }
 
 bool RewriteCreateQuery(
@@ -1043,6 +1137,14 @@ private:
         auto& item = importInfo.Items.at(itemIdx);
         Y_ABORT_UNLESS(item.Table);
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+
+        bool renamed = false;
+        if (!ResolveBloomNames(Self, item, error, renamed)) {
+            return false;
+        }
+        if (renamed) {
+            Self->PersistImportItemScheme(db, importInfo, itemIdx);
+        }
 
         // A previous version may have accepted the saved schema. Validate it before dropping a replica placeholder.
         TVector<TString> indexesToBuild;
@@ -2105,6 +2207,10 @@ private:
                 }
             }
 
+            bool renamed = false;
+            if (rowTableWithBloom && !ResolveBloomNames(Self, item, error, renamed)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
+            }
             TVector<TString> indexesToBuild;
             if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");

@@ -7,6 +7,7 @@
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
+#include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/aws_init/aws.h>
 #include <ydb/library/testlib/helpers.h>
@@ -20,6 +21,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
@@ -53,8 +55,14 @@ void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperati
     }, "S3 operation");
 }
 
+enum class EBloom { None, Named, Legacy, LegacyWithFeed };
+
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
-        bool globalConsistency = true, bool dropCascade = false) {
+        bool globalConsistency = true, bool dropCascade = false, EBloom bloomMode = EBloom::None) {
+    const bool withBloom = bloomMode != EBloom::None;
+    const bool legacy = bloomMode == EBloom::Legacy || bloomMode == EBloom::LegacyWithFeed;
+    const bool importFeeds = bloomMode != EBloom::Legacy;
+    const char* bloomName = legacy ? (importFeeds ? "idx_bloom_1_1" : "idx_bloom_1") : "ix";
     InitAwsAPI();
     Y_DEFER { ShutdownAwsAPI(); };
     TPortManager ports;
@@ -67,8 +75,12 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
     flags.FeatureFlags.SetEnableIndexMaterialization(true);
     flags.FeatureFlags.SetEnableChangefeedsExport(true);
-    flags.FeatureFlags.SetEnableChangefeedsImport(true);
+    flags.FeatureFlags.SetEnableChangefeedsImport(importFeeds);
     flags.FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
+    if (withBloom) {
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+    }
     NTestHelpers::TEnv env(flags);
     auto& runtime = env.GetRuntime();
     runtime.GetAppData().DataShardExportFactory = &exportFactory;
@@ -89,16 +101,42 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         return result;
     };
-    const auto read = [&](const TString& table, TStringBuf columns = "key, value, payload") {
-        const auto result = execute(TStringBuilder() << "SELECT " << columns << " FROM " << table << " ORDER BY key;");
+    const auto read = [&](const TString& table, TStringBuf columns = "key, value, payload", TStringBuf view = "PRIMARY KEY") {
+        const auto result = execute(TStringBuilder() << "SELECT " << columns << " FROM " << table << " VIEW " << view << " ORDER BY key;");
         return NYdb::FormatResultSetYson(result.GetResultSet(0));
     };
 
-    scheme(Sprintf(R"(
-        CREATE TABLE `/Root/source` (
-            key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s
-        );
-    )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+    if (legacy) {
+        // A physical-only prefix has no child path, so the stream can use its public name.
+        NKikimrSchemeOp::TIndexedTableCreationConfig create;
+        auto* table = create.MutableTableDescription();
+        NTestHelpers::TTestTableDescription{
+            .Name = "source",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Utf8"},
+                {.Name = "payload", .Type = "Utf8"},
+            },
+            .ReplicationConfig = Nothing(),
+        }.SerializeTo(*table);
+        auto* prefix = table->MutablePartitionConfig()->AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(1);
+        prefix->SetFalsePositiveProbability(0.02);
+        auto* index = create.AddIndexDescription();
+        index->SetName("by_value");
+        index->SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        index->AddKeyColumnNames("value");
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateIndexedTable("/Root", create), NMsgBusProxy::MSTATUS_OK);
+        scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED idx_bloom_1 WITH (MODE='UPDATES', FORMAT='JSON');)");
+    } else {
+        scheme(Sprintf(R"(
+            CREATE TABLE `/Root/source` (
+                key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s%s
+            );
+        )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : "",
+            withBloom ? ", INDEX ix LOCAL USING bloom_filter ON (key) WITH (false_positive_probability=0.02)" : ""));
+    }
 
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
@@ -161,6 +199,28 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), snapshot);
     const auto checkRestoredObjects = [&](TStringBuf phase) {
+        if (withBloom) {
+            const auto description = env.GetDescription("/Root/replica");
+            const auto& table = description.GetPathDescription().GetTable();
+            if (legacy) {
+                UNIT_ASSERT_VALUES_EQUAL(AnyOf(table.GetCdcStreams(), [](const auto& stream) {
+                    return stream.GetName() == "idx_bloom_1";
+                }), importFeeds);
+            }
+            const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
+            UNIT_ASSERT_VALUES_EQUAL_C(prefixes.size(), 1, phase);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), 0.02);
+            const auto result = session.DescribeTable("/Root/replica").ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+            const auto* bloom = FindIfPtr(indexes, [&](const auto& index) { return index.GetIndexName() == bloomName; });
+            UNIT_ASSERT_C(bloom, phase);
+            UNIT_ASSERT_VALUES_EQUAL(bloom->GetIndexType(), NYdb::NTable::EIndexType::LocalBloomFilter);
+            const auto& settings = std::get<NYdb::NTable::TLocalBloomFilterSettings>(bloom->GetIndexSettings());
+            UNIT_ASSERT(settings.FalsePositiveProbability);
+            UNIT_ASSERT_VALUES_EQUAL(*settings.FalsePositiveProbability, 0.02);
+        }
         if (withIndex) {
             const auto description = env.GetDescription("/Root/replica/by_value/indexImplTable");
             const auto& config = description.GetPathDescription().GetTable().GetReplicationConfig();
@@ -169,7 +229,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 && config.GetImportState() == TReplicationConfig::IMPORTED,
                 phase << ": index replication config: " << config.DebugString());
             // Read only covered columns so a lookup into the base table cannot hide stale index entries.
-            UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica` VIEW by_value", "key, value"),
+            UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`", "key, value", "by_value"),
                 read("`/Root/replica`", "key, value"));
         } else {
             const auto table = session.DescribeTable("/Root/replica").ExtractValueSync();
@@ -255,6 +315,14 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 Y_UNIT_TEST_SUITE(BootstrapImport) {
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {
         TestBootstrap(true, Materialized, DirectImport);
+    }
+
+    Y_UNIT_TEST_TWIN(SourceWithNamedBloom, Materialized) {
+        TestBootstrap(true, Materialized, false, true, false, EBloom::Named);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyBloomWithChangefeed, ImportFeeds) {
+        TestBootstrap(true, false, false, true, false, ImportFeeds ? EBloom::LegacyWithFeed : EBloom::Legacy);
     }
 
     Y_UNIT_TEST_TWIN(SourceWithCdc, DirectImport) {

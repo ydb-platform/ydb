@@ -220,6 +220,8 @@ void CreateOriginalRowsHintTables(TKikimrRunner& kikimr) {
 NKikimrConfig::TAppConfig CreateExpressionPrintingTestAppConfig() {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+    appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
+    appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinMark(true);
     DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     return appConfig;
 }

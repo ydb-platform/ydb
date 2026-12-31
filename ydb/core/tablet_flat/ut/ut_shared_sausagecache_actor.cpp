@@ -222,14 +222,14 @@ struct TSharedPageCacheMock {
     }
 
     TSharedPageCacheMock& SetMemoryConsumer(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) {
-        Send(Sender1, NActors::NewEvent<NMemory::TEvConsumerRegistered>(std::move(consumer)));
+        Send(Sender1, NActors::NewEvent<NMemory::TEvConsumerRegistered>(NMemory::EMemoryConsumerKind::SharedCache, std::move(consumer)));
         TWaitForFirstEvent<NMemory::TEvConsumerRegistered> waiter(Runtime);
         waiter.Wait();
         return *this;
     }
 
     TSharedPageCacheMock& SetLimit(ui64 limitBytes) {
-        auto limit = NActors::NewEvent<NMemory::TEvConsumerLimit>(limitBytes);
+        auto limit = NActors::NewEvent<NMemory::TEvConsumerLimit>(NMemory::EMemoryConsumerKind::SharedCache, limitBytes);
         Send(Sender1, limit);
 
         TWaitForFirstEvent<NMemory::TEvConsumerLimit> waiter(Runtime);
@@ -2857,7 +2857,7 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         TSharedPageCacheMock sharedCache(config);
         const auto collection = MakeIntrusiveConst<TPageCollectionMock>(1ul, 1u);
         auto consumer = MakeIntrusive<TRecordingMemoryConsumer>();
-        sharedCache.Send(sharedCache.Sender1, NActors::NewEvent<NMemory::TEvConsumerRegistered>(consumer));
+        sharedCache.Send(sharedCache.Sender1, NActors::NewEvent<NMemory::TEvConsumerRegistered>(NMemory::EMemoryConsumerKind::SharedCache, consumer));
         TWaitForFirstEvent<NMemory::TEvConsumerRegistered> registered(sharedCache.Runtime);
         registered.Wait();
 

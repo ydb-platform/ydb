@@ -793,7 +793,7 @@ TIntrusivePtr<IOperator> TOpTableLookup::GetLeftInput() {
 void TOpTableLookup::ComputeOutputIUs() {
     auto result = Columns;
     if (IsJoin()) {
-        result.UnionWith(GetInput()->GetOutputIUs());
+        result.UnionWith(GetLeftInput()->GetOutputIUs());
     }
     Props.OutputIUs = std::move(result);
 }

@@ -276,7 +276,7 @@ Y_UNIT_TEST(BlockedWritesAndConflicts) {
     // Test that
     // 1) Transactions using the TEvLockRows + TEvWrite(PESSIMISTIC_NONE) write protocol block on
     // conflicting transactions, but are able to proceed after conflicting transactions commit.
-    // 2) Conflicting SERIALIZABLE writes cause the LOCKS_BROKEN error for read committed transactions.
+    // 2) The optimistic SERIALIZABLE commit fails while the next row owner is active.
 
     TTestEnv env;
     auto [server, runtime, sender, tableId, shards] = env.GetAll();
@@ -310,6 +310,10 @@ Y_UNIT_TEST(BlockedWritesAndConflicts) {
         tx3LockPromise.NextString(TDuration::Seconds(1)),
         "<timeout>");
 
+    // Reading another key with the same LockId must not cancel the pending lock request.
+    UNIT_ASSERT_VALUES_EQUAL(tx3.ReadKey(tableId, shards.at(0), 2), "");
+    UNIT_ASSERT_VALUES_EQUAL(tx3LockPromise.NextString(TDuration::Seconds(1)), "<timeout>");
+
     // Commit tx1, tx3 should successfully lock the row.
     UNIT_ASSERT_VALUES_EQUAL(
         tx1.WriteCommit(tableId, shards.at(0)),
@@ -319,14 +323,14 @@ Y_UNIT_TEST(BlockedWritesAndConflicts) {
         tx3LockPromise.NextString(),
         "OK");
 
-    // Commit tx2, this should break the tx3 LockTxId, so that it should be unable to commit.
+    // tx2 flushed before tx3 acquired the row, but must respect it at commit.
     UNIT_ASSERT_VALUES_EQUAL(
         tx2.WriteCommit(tableId, shards.at(0)),
-        "OK");
+        "ERROR: STATUS_LOCKS_BROKEN");
 
     UNIT_ASSERT_VALUES_EQUAL(
         tx3.WriteCommit(tableId, shards.at(0)),
-        "ERROR: STATUS_LOCKS_BROKEN");
+        "OK");
 }
 
 Y_UNIT_TEST(CommitAfterDeadlockResolution) {

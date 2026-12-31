@@ -926,8 +926,12 @@ public:
                     return KqpValidateVolatileTx(sysLocks, kqpLocks, useGenericReadSets, txId, op->GetStep(), commitId,
                         op->DelayedInReadSets(), awaitingDecisions, outReadSets, allowAncestorLocks, requireReadOnlyLocks);
                 }
+                // Only a non-volatile coordinator transaction can reach ExecuteWrite with
+                // a vote already saved by StoreAndSendWriteOutRS. Other shards may have
+                // received it, so a new pessimistic lock must not change that vote.
+                const bool rejectOptimisticLocks = !keepOutReadSets && sysLocks.HasPessimisticLocks();
                 auto [validated, brokenLocks] = KqpValidateLocks(sysLocks, kqpLocks, useGenericReadSets, inReadSets,
-                    allowAncestorLocks, requireReadOnlyLocks, commitId != 0);
+                    allowAncestorLocks, requireReadOnlyLocks, commitId != 0, rejectOptimisticLocks);
                 return std::tuple(validated ? EVolatileReadSetDecision::Commit : EVolatileReadSetDecision::Abort,
                     std::move(brokenLocks));
             }();

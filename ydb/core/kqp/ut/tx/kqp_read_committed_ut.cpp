@@ -732,12 +732,13 @@ Y_UNIT_TEST_SUITE(KqpReadCommitted) {
                 // coordinator-planned (serializable, read+write) transaction must move the
                 // time first; otherwise a correct implementation and the buggy one emit
                 // identical lock snapshots and the test cannot tell them apart.
+                // Use a separate table so session1's row locks cannot abort this commit.
                 // Serializable writes don't emit TEvLockRows, so only session1's
                 // operations contribute to lockSnapshots.
                 {
                     auto futureCommit = Kikimr->RunInThreadPool([&] {
                         return session2.ExecuteQuery(Q_(R"(
-                            UPDATE `/Root/Test` SET Amount = 7300ul WHERE Name == "Tony";
+                            UPDATE `/Root/Test2` SET Amount = 7300ul WHERE Name == "Tony";
                         )"), TTxControl::BeginTx().CommitTx()).ExtractValueSync();
                     });
                     auto resultCommit = runtime.WaitFuture(futureCommit);

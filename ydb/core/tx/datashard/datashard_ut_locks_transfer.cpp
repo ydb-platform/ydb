@@ -2225,25 +2225,25 @@ Y_UNIT_TEST_TWIN(ConflictsSimple, CommitInWriteOrder) {
             "{ items { uint32_value: 1 } items { int32_value: 100 } }, "
             "{ items { uint32_value: 15 } items { int32_value: 1502 } }");
     } else {
-        // Commit tx2 first, this should abort tx1.
+        // The merged shard still has tx1's row locks, so tx2 cannot commit first.
         UNIT_ASSERT_VALUES_EQUAL(
             tx2.WriteCommit(tableId, shards.at(0)),
-            "OK");
+            "ERROR: STATUS_LOCKS_BROKEN");
 
-        // tx1 should be aborted, so additional updates should fail.
         UNIT_ASSERT_VALUES_EQUAL(
             tx1.Write(tableId, shards.at(0), TWriteOperation::Upsert(1, 101)),
-            "ERROR: STATUS_LOCKS_BROKEN");
+            "OK");
 
         UNIT_ASSERT_VALUES_EQUAL(
             tx1.WriteCommit(tableId, shards.at(0)),
-            "ERROR: STATUS_LOCKS_BROKEN");
+            "OK");
 
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSimpleExec(runtime, R"(
                 SELECT key, value FROM `/Root/table` ORDER BY key;
             )"),
-            "{ items { uint32_value: 15 } items { int32_value: 1501 } }");
+            "{ items { uint32_value: 1 } items { int32_value: 101 } }, "
+            "{ items { uint32_value: 15 } items { int32_value: 1500 } }");
     }
 }
 

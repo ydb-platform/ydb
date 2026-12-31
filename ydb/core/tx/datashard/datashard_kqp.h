@@ -28,7 +28,7 @@ void KqpPrepareInReadsets(TInputOpData::TInReadSets& inReadSets,
 std::tuple<bool, TVector<NKikimrDataEvents::TLock>> KqpValidateLocks(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, const TInputOpData::TInReadSets& inReadSets,
-    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit);
+    bool allowAncestorLocks, bool requireReadOnlyLocks, bool isRetryableCommit, bool rejectOptimisticLocks);
 std::tuple<EVolatileReadSetDecision, TVector<NKikimrDataEvents::TLock>> KqpValidateVolatileTx(
     TSysLocks& sysLocks, const NKikimrDataEvents::TKqpLocks* kqpLocks,
     bool useGenericReadSets, ui64 txId, ui64 planStep, ui64 commitId,

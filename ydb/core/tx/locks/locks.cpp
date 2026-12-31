@@ -219,6 +219,9 @@ TLockInfo::TLockInfo(TLockLocker * locker, const ILocksDb::TLockRow& row)
     } else if (Counter == Max<ui64>()) {
         BreakVersion.emplace(TRowVersion::Min());
     }
+    if (IsPessimistic() && !IsBroken()) {
+        ++Locker->PessimisticLocksCount_;
+    }
     if (IsShardLock()) {
         for (const auto& tableId : row.ReadTables) {
             // Note: table could be missing after it's dropped
@@ -356,6 +359,7 @@ void TLockInfo::SetBroken(TRowVersion at) {
             {"lockId", LockId},
             {"at", at});
 
+        UntrackPessimisticLock();
         BreakVersion = at;
         Locker->ScheduleRemoveBrokenRanges(LockId, at);
 
@@ -373,6 +377,7 @@ void TLockInfo::SetBroken(TRowVersion at) {
 
 void TLockInfo::OnRemoved() {
     if (!IsBroken()) {
+        UntrackPessimisticLock();
         BreakVersion = TRowVersion::Min();
         Counter = Max<ui64>();
         Points.clear();
@@ -737,6 +742,23 @@ void TLockInfo::SetFrozen(ILocksDb* db) {
     if (db) {
         db->PersistLockFlags(LockId, ui64(Flags & ELockFlags::PersistentMask));
         AddWaitPersistentCallback(db);
+    }
+}
+
+void TLockInfo::SetPessimistic() {
+    if (IsPessimistic()) {
+        return;
+    }
+    Y_ENSURE(!IsBroken());
+    // We expect EvLockRows before the first flush so PersistLock saves the flag.
+    Flags |= ELockFlags::Pessimistic;
+    ++Locker->PessimisticLocksCount_;
+}
+
+void TLockInfo::UntrackPessimisticLock() {
+    if (IsPessimistic() && !IsBroken()) {
+        Y_ENSURE(Locker->PessimisticLocksCount_);
+        --Locker->PessimisticLocksCount_;
     }
 }
 
@@ -2588,6 +2610,14 @@ bool TSysLocks::RestoreLockFromSplitSrc(ILocksDb::TLockRow&& row, ILocksDb& lock
         return true;
     }
     ActivateLock(*lock, locksDb);
+    if (!lock->IsPessimistic() && !!(ELockFlags(row.Flags) & ELockFlags::Pessimistic)) {
+        lock->SetPessimistic();
+        // Only undo the increment if this snapshot first set the flag.
+        locksDb.OnRollback([lock] {
+            lock->UntrackPessimisticLock();
+            lock->Flags &= ~ELockFlags::Pessimistic;
+        });
+    }
     if (!lock->IsPersistent()) {
         lock->PersistLock(&locksDb);
     }

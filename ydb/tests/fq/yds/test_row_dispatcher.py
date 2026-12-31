@@ -322,10 +322,11 @@ class TestPqRowDispatcher(TestYdsBase):
     def test_unsupported_dict_key(self, ydb_topics, skip_errors):
         io = ydb_topics("test_unsupported_dict_key", shared=True)
         create_input_consumer(io)
-        sql = CONSUMER_PRAGMA + f'''
+        sql = f'''
             INSERT INTO {io.output}
             SELECT CAST(DictLength(payload) AS String) FROM {io.input}
             WITH (
+                {CONSUMER_HINT},
                 FORMAT = json_each_row,
                 `skip.json.errors` = "{skip_errors}",
                 SCHEMA = (payload Dict<Int64, String> NOT NULL)
@@ -427,10 +428,11 @@ class TestPqRowDispatcher(TestYdsBase):
     def test_nested_container_round_trip(self, ydb_topics):
         io = ydb_topics("test_nested_container_round_trip", shared=True)
         create_input_consumer(io)
-        sql = CONSUMER_PRAGMA + f'''
+        sql = f'''
             INSERT INTO {io.output}
             SELECT ToBytes(Unwrap(Json::SerializeJson(Yson::From(data))))
             FROM {io.input} WITH (
+                {CONSUMER_HINT},
                 FORMAT = json_each_row,
                 SCHEMA = (data List<Struct<id:Int32, tags:Dict<Utf8, List<Int32>?>>> NOT NULL)
             );

@@ -1712,8 +1712,10 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
     );
 }
 
-void TDataShard::CleanupBuildIndexScan(TTransactionContext& txc, ui32 localTid, ui64 buildId, const TScanRecord* scan) {
-    if (scan) {
+void TDataShard::CleanupBuildScan(TTransactionContext& txc, ui32 localTid, ui64 buildId) {
+    Y_ENSURE(buildId != 0);
+    // Another build may own the scan slot by the time we finalize or drop this one.
+    if (const auto* scan = ScanManager.Find(buildId)) {
         for (auto scanId : scan->ScanIds) {
             CancelScan(localTid, scanId);
         }
@@ -1729,11 +1731,6 @@ void TDataShard::CleanupBuildIndexScan(TTransactionContext& txc, ui32 localTid, 
     txc.DB.OnPersistent([this, buildId] {
         PendingBuildIndexFinalResponses.erase(buildId);
     });
-}
-
-void TDataShard::CleanupGeneratedColumnScan(TTransactionContext& txc, ui32 localTid, ui64 buildId) {
-    // Another operation may own the scan slot while this column is being published or dropped.
-    CleanupBuildIndexScan(txc, localTid, buildId, ScanManager.Find(buildId));
 }
 
 void TDataShard::SendPendingBuildIndexFinalResponses(const TActorContext& ctx) {
@@ -2319,7 +2316,7 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     // A restart in PreOffline still replays persisted build reports.
     for (const auto& [_, column] : ti->second->Columns) {
         if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
-            CleanupGeneratedColumnScan(txc, ti->second->LocalTid, column.BuildIndexId);
+            CleanupBuildScan(txc, ti->second->LocalTid, column.BuildIndexId);
         }
     }
 

@@ -1315,6 +1315,30 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal.SerializeAsString());
     }
 
+    Y_UNIT_TEST(SnapshotFinalizePreservesGeneratedScan) {
+        TGeneratedColumnScanTest test(/*seedRow=*/true, /*preassignBuildId=*/false);
+        const auto snapshotBuildId = test.BuildId + 1;
+        const auto snapshotTxId = snapshotBuildId + 1;
+        const auto step = test.ExecuteSchemeTx(snapshotTxId, test.MakeSnapshotInitiateTx());
+        const NDataShard::TSnapshotKey key(test.GetTableId().PathId, step, snapshotTxId);
+        UNIT_ASSERT(test.FirstShard().GetSnapshotManager().FindAvailable(key));
+
+        test.ExecuteSchemeTx(snapshotTxId + 1, test.MakeGeneratedBuildTx(/*finalize=*/false));
+        test.UpdateSchemeCacheForUpload();
+        const auto terminal = test.RunScanAndWaitForTerminalReport();
+        UNIT_ASSERT(test.FirstShard().GetScanManager().Find(test.BuildId));
+
+        const auto finalize = test.MakeSnapshotFinalizeTx(TRowVersion(step, snapshotTxId), snapshotBuildId);
+        test.ExecuteSchemeTx(snapshotTxId + 2, finalize);
+        UNIT_ASSERT(!test.FirstShard().GetSnapshotManager().FindAvailable(key));
+        UNIT_ASSERT(test.FirstShard().GetScanManager().Find(test.BuildId));
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal.SerializeAsString());
+
+        test.ExecuteSchemeTx(snapshotTxId + 3, test.MakeGeneratedBuildTx(/*finalize=*/true));
+        UNIT_ASSERT(!test.FirstShard().GetScanManager().Find(test.BuildId));
+        test.ExpectRows({{100, 93}});
+    }
+
     Y_UNIT_TEST(PreparedSnapshotFinalizeRejectsStoredBuildId) {
         TGeneratedColumnScanTest test;
         const auto terminal = test.RunScanAndWaitForTerminalReport();

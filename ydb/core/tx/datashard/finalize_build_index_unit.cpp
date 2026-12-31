@@ -84,9 +84,7 @@ public:
         ui64 txId = params.GetSnapshotTxId();
         Y_ENSURE(step != 0);
 
-        const ui64 buildIndexId = params.GetBuildIndexId();
-        const auto* scan = DataShard.GetScanManager().Get(buildIndexId);
-        DataShard.CleanupBuildIndexScan(txc, tableInfo->LocalTid, buildIndexId, scan);
+        DataShard.CleanupBuildScan(txc, tableInfo->LocalTid, params.GetBuildIndexId());
 
         const TSnapshotKey key(pathId, step, txId);
         DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);

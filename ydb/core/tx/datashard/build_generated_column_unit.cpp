@@ -71,7 +71,7 @@ private:
 
         if (phase == EPhase::Finalize) {
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *table);
-            DataShard.CleanupGeneratedColumnScan(txc, table->LocalTid, buildId);
+            DataShard.CleanupBuildScan(txc, table->LocalTid, buildId);
         }
     }
 };

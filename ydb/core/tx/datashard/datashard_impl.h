@@ -1772,8 +1772,7 @@ class TDataShard
     void PersistUserTableFullCompactionTs(NIceDb::TNiceDb& db, ui64 tableId, ui64 ts);
     void PersistMoveUserTable(NIceDb::TNiceDb& db, ui64 prevTableId, ui64 tableId, const TUserTable& tableInfo);
 
-    void CleanupBuildIndexScan(TTransactionContext& txc, ui32 localTid, ui64 buildId, const TScanRecord* scan);
-    void CleanupGeneratedColumnScan(TTransactionContext& txc, ui32 localTid, ui64 buildId);
+    void CleanupBuildScan(TTransactionContext& txc, ui32 localTid, ui64 buildId);
 
     void DropAllUserTables(TTransactionContext& txc);
     void PurgeTxTables(TTransactionContext& txc);

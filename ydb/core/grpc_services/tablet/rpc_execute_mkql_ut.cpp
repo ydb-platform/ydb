@@ -65,6 +65,50 @@ Y_UNIT_TEST_SUITE(TabletService_ExecuteMiniKQL) {
             result.DebugString());
     }
 
+    Y_UNIT_TEST(ShouldReadWholeKeyPrefixWhenRangeBoundIsIncomplete) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        server->SetupRootStoragePools(runtime.AllocateEdgeActor());
+        const ui64 schemeShardId = ChangeStateStorage(Tests::SchemeRoot, server->GetSettings().Domain);
+
+        const auto writeDependency = [&](ui64 txId, ui64 dependentTxId) {
+            const TString program = TStringBuilder()
+                << "((let key '('('TxId (Uint64 '" << txId << ")) '('DependentTxId (Uint64 '" << dependentTxId << "))))"
+                << "(return (AsList (UpdateRow 'TxDependencies key '()))))";
+            const auto result = runtime.WaitFuture(ExecuteMiniKQL(runtime, schemeShardId, program));
+            UNIT_ASSERT_VALUES_EQUAL_C(result.status(), Ydb::StatusIds::SUCCESS, result.DebugString());
+        };
+        writeDependency(1, 5);
+        writeDependency(1, 9);
+        writeDependency(2, 7);
+        writeDependency(3, 1);
+
+        const auto readColumn = [&](const TString& range, const TString& column) {
+            const TString program = TStringBuilder()
+                << "((let rows (Member (SelectRange 'TxDependencies '(" << range << ") '('" << column << ") '()) 'List))"
+                << "(return (AsList (SetResult 'values (Map rows (lambda '(row) (Member row '" << column << ")))))))";
+
+            // when
+            const auto result = runtime.WaitFuture(ExecuteMiniKQL(runtime, schemeShardId, program));
+
+            // then
+            UNIT_ASSERT_VALUES_EQUAL_C(result.status(), Ydb::StatusIds::SUCCESS, range << ": " << result.DebugString());
+            TStringBuilder values;
+            for (const auto& value : result.result().value().items(0).items()) {
+                values << (values.empty() ? "" : ",") << value.uint64_value();
+            }
+            return TString(values);
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(readColumn("'('TxId (Uint64 '1) (Uint64 '2))", "DependentTxId"), "5,9,7");
+        UNIT_ASSERT_VALUES_EQUAL(readColumn("'('TxId (Uint64 '1) (Uint64 '2))", "TxId"), "1,1,2");
+        UNIT_ASSERT_VALUES_EQUAL(readColumn("'('TxId (Uint64 '1) (Uint64 '2)) '('DependentTxId (Void) (Uint64 '5))", "DependentTxId"), "5,9");
+    }
+
     Y_UNIT_TEST(ParamsMiniKQLRead) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));

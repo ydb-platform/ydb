@@ -39,7 +39,12 @@ public:
                 result.Table = table;
                 result.TableId = new TTableId(TabletId, *tableId);
 
-                for (const auto& column : table.ColumnNames) {
+                TSet<TString> columnNames = table.ColumnNames;
+                for (ui32 keyColumnId : tableInfo->KeyColumns) {
+                    columnNames.insert(tableInfo->Columns.at(keyColumnId).Name);
+                }
+
+                for (const auto& column : columnNames) {
                     const ui32* columnId = tableInfo->ColumnNames.FindPtr(column);
                     if (!columnId) {
                         result = TTableResult(TTableResult::Error, "Unknown column " + table.TableName + ":" + column);

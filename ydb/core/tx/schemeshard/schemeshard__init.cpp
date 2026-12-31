@@ -31,6 +31,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     THashMap<TTxId, TDeque<TPathId>> Publications;
     TVector<TPathId> TablesToClean;
     TVector<TPathId> TablesWithShadowData;
+    TVector<TPathId> TablesWithOrphanedIndexes;
+    THashSet<TPathId> ParentsOfIndexesWithoutMetadata;
     TDeque<TPathId> BlockStoreVolumesToClean;
     TVector<ui64> ExportsToResume;
     TVector<ui64> ImportsToResume;
@@ -69,7 +71,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             TPathId pathId = tItem.first;
             TPathElement::TPtr path = Self->PathsById.at(pathId);
 
-            if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)) {
+            if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)
+                && !ParentsOfIndexesWithoutMetadata.contains(pathId)) // cleaning erases the index placeholders
+            {
                 TablesToClean.push_back(pathId);
             }
         }
@@ -101,6 +105,64 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 Self->CleanDroppedSubDomainsCandidates.insert(item.first);
             }
         }
+    }
+
+    // Table-index paths alive in Paths without index metadata, e.g. left by an old DROP BACKUP COLLECTION
+    void RecoverIndexesWithoutMetadata(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        // Above any index version published before the metadata was lost
+        constexpr ui64 recoveredVersion = Max<ui32>();
+
+        struct TBroken {
+            TPathElement::TPtr Index;
+            TPathElement::TPtr Parent;
+            bool Quarantined = false;
+        };
+
+        TVector<TBroken> broken;
+        for (const auto& [pathId, path] : Self->PathsById) {
+            if (!path->IsTableIndex() || path->Dropped() || Self->Indexes.contains(pathId)) {
+                continue;
+            }
+            auto& item = broken.emplace_back();
+            item.Index = path;
+            item.Parent = Self->PathsById.at(path->ParentPathId);
+            item.Quarantined = Self->IsUnderOrphanPlaceholder(path);
+        }
+
+        THashSet<TPathId> tablesToClean;
+        ParentsOfIndexesWithoutMetadata.clear();
+        for (const auto& item : broken) {
+            const auto& index = item.Index;
+            const auto& parent = item.Parent;
+            ParentsOfIndexesWithoutMetadata.insert(parent->PathId);
+
+            // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
+            Self->Indexes.Set(index->PathId, new TTableIndexInfo(recoveredVersion,
+                NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
+
+            if (!item.Quarantined && !parent->Dropped()) {
+                // Supersede the cached table description that lists the index as it was
+                ++parent->DirAlterVersion;
+                Self->PersistPathDirAlterVersion(db, parent);
+            }
+
+            // Conflicts with operations in flight are retried by the dropper with backoff
+            const bool cleanup = !item.Quarantined && parent->Dropped() && parent->IsTable();
+            if (cleanup) {
+                tablesToClean.insert(parent->PathId);
+            }
+
+            YDB_LOG_CRIT_CTX(ctx, "TTxInit: table index has no metadata",
+                {"pathId", index->PathId},
+                {"parentPathId", parent->PathId},
+                {"parentDropped", parent->Dropped()},
+                {"quarantined", item.Quarantined},
+                {"recovered", cleanup ? "drop" : "invalid"},
+                {"schemeshard", Self->TabletID()},
+            );
+        }
+
+        TablesWithOrphanedIndexes.assign(tablesToClean.begin(), tablesToClean.end());
     }
 
     typedef std::tuple<TPathId, TPathId, TString, TString,
@@ -4840,6 +4902,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        RecoverIndexesWithoutMetadata(db, ctx);
+
         // Other persistent params
         for (const auto& si : Self->ShardInfos) {
             auto shardIdx = si.first;
@@ -7031,6 +7095,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             .CdcStreamScans = std::move(cdcStreamScansToResume),
             .TablesToClean = std::move(TablesToClean),
             .TablesWithShadowData = std::move(TablesWithShadowData),
+            .TablesWithOrphanedIndexes = std::move(TablesWithOrphanedIndexes),
             .BlockStoreVolumesToClean = std::move(BlockStoreVolumesToClean),
             .RestoreTablesToUnmark = std::move(RestoreTablesToUnmark),
             .IncrementalBackupIds = std::move(IncrementalBackupsToResume),

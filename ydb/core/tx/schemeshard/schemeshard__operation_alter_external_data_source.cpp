@@ -5,6 +5,8 @@
 
 #include <ydb/core/tx/tiering/tier/object.h>
 
+#include <util/string/join.h>
+
 #include <utility>
 
 #include <ydb/library/actors/core/log.h>
@@ -138,6 +140,51 @@ private:
         return true;
     }
 
+    // An AUTO_IMPORT bootstrap uses the location it was created with until its hand-over, or its drop, ends it.
+    static bool IsBootstrapStorageKept(const THolder<TProposeResponse>& result, const TPath& dstPath,
+        const TExternalDataSourceInfo& oldInfo, const TExternalDataSourceInfo& newInfo, const TOperationContext& context)
+    {
+        TVector<TString> dependents;
+        for (const auto& referrer : oldInfo.ExternalTableReferences.GetReferences()) {
+            const auto replication = context.SS->Replications.Value(TPathId::FromProto(referrer.GetPathId()), nullptr);
+            // A replication being created has its description only in AlterData.
+            if (replication && (replication->Description.GetBootstrapPending()
+                || (replication->AlterData && replication->AlterData->Description.GetBootstrapPending())))
+            {
+                dependents.push_back(referrer.GetPath());
+            }
+        }
+        if (dependents.empty()) {
+            return true;
+        }
+
+        NExternalDataSource::TObjectStorageLocation oldLocation, newLocation;
+        TString error;
+        const bool oldParsed = NExternalDataSource::ParseObjectStorageLocation(oldInfo.Location, oldLocation, error);
+        if (!NExternalDataSource::ParseObjectStorageLocation(newInfo.Location, newLocation, error)
+            || !oldParsed || oldLocation != newLocation)
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Cannot change the storage location of external data source '" << dstPath.PathString()
+                << "' (LOCATION '" << oldInfo.Location << "' -> '" << newInfo.Location << "'): it is the BOOTSTRAP_STORAGE"
+                   " of replications whose BOOTSTRAP = 'AUTO_IMPORT' has not finished: " << JoinSeq(", ", dependents)
+                << ". AWS credentials may be changed");
+            return false;
+        }
+        // Mirrors the controller's storage resolution: AWS auth with secrets named by absolute paths.
+        const auto& aws = newInfo.Auth.GetAws();
+        if (!newInfo.Auth.HasAws() || !aws.GetAwsAccessKeyIdSecretName().StartsWith('/')
+            || !aws.GetAwsSecretAccessKeySecretName().StartsWith('/'))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Cannot change the authentication of external data source '" << dstPath.PathString()
+                << "': it is the BOOTSTRAP_STORAGE of replications whose BOOTSTRAP = 'AUTO_IMPORT' has not finished: "
+                << JoinSeq(", ", dependents) << ". It must keep AUTH_METHOD = 'AWS' with secrets named by absolute paths");
+            return false;
+        }
+        return true;
+    }
+
     static void AddPathInSchemeShard(
         const THolder<TProposeResponse>& result, const TPath& dstPath) {
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
@@ -221,6 +268,8 @@ public:
             result->SetError(NKikimrScheme::StatusSchemeError, "Changing external data source type is not allowed");
             return result;
         }
+
+        RETURN_RESULT_UNLESS(IsBootstrapStorageKept(result, dstPath, *oldExternalDataSourceInfo, *externalDataSourceInfo, context));
 
         AddPathInSchemeShard(result, dstPath);
         const TPathElement::TPtr externalDataSource = ReplaceExternalDataSourcePathElement(dstPath);

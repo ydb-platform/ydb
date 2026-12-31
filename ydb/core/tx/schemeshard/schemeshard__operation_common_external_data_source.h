@@ -47,4 +47,17 @@ bool Validate(const NKikimrSchemeOp::TExternalDataSourceDescription& desc,
 TExternalDataSourceInfo::TPtr CreateExternalDataSource(
     const NKikimrSchemeOp::TExternalDataSourceDescription& desc, ui64 alterVersion);
 
+// An ObjectStorage LOCATION as an AUTO_IMPORT bootstrap uses it.
+struct TObjectStorageLocation {
+    TString Endpoint;
+    TString Bucket;
+    bool UseHttps = true;
+    bool UseVirtualAddressing = false;
+
+    bool operator==(const TObjectStorageLocation&) const = default;
+};
+
+// Refuses a LOCATION with a path below the bucket.
+bool ParseObjectStorageLocation(const TString& location, TObjectStorageLocation& out, TString& error);
+
 } // namespace NKikimr::NSchemeShard::NExternalDataSource

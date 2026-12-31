@@ -74,16 +74,15 @@ void TReplicationCardCacheDynamicConfig::Register(TRegistrar registrar)
 
 void TChaosLeaseCacheConfig::Register(TRegistrar registrar)
 {
-    // Override the one-day expiration times when disabling watching.
     registrar.Parameter("enable_watching", &TThis::EnableWatching)
         .Default(false)
         .DontSerializeDefault();
 
     registrar.Preprocessor([] (auto* config) {
-        config->ExpireAfterAccessTime = TDuration::Days(1);
-        config->ExpireAfterSuccessfulUpdateTime = TDuration::Days(1);
+        config->ExpireAfterAccessTime = TDuration::Minutes(1);
+        config->ExpireAfterSuccessfulUpdateTime = TDuration::Minutes(1);
         config->ExpireAfterFailedUpdateTime = TDuration::Minutes(1);
-        config->RefreshTime = std::nullopt;
+        config->RefreshTime = TDuration::Seconds(10);
         config->ExpirationPeriod = TDuration::Seconds(10);
     });
 }

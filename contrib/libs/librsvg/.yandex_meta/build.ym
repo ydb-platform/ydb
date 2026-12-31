@@ -1,6 +1,6 @@
 {% extends '//builtin/bag.ym' %}
 
-{% block current_version %}2.62.0{% endblock %}
+{% block current_version %}2.62.4{% endblock %}
 {% block current_url %}https://github.com/GNOME/librsvg/archive/refs/tags/{{self.version().strip()}}.tar.gz{% endblock %}
 
 {% block keep_sources %}

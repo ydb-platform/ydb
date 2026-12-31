@@ -13005,6 +13005,62 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_udf-generic_udf_/sql.yql"
         }
     ],
+    "test_sql2yql.test[udf-invalid_cached_alias]": [
+        {
+            "checksum": "4289f0dcd28cc0242763dafc0c595d43",
+            "size": 1153,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_alias_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_blocks]": [
+        {
+            "checksum": "9d88ae82d955cda673d31789e5e42abe",
+            "size": 1161,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_blocks_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_max_lang]": [
+        {
+            "checksum": "0093ef0037bbdd1225a7a7b8c8fb5832",
+            "size": 1172,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_max_lang_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_min_lang]": [
+        {
+            "checksum": "ffdb7efe697aa524ef62d964f7173afc",
+            "size": 1172,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_min_lang_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_run_config]": [
+        {
+            "checksum": "3766dbaa05ac228cabbfaf40aab3efe9",
+            "size": 1163,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_run_config_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_signature]": [
+        {
+            "checksum": "79e4b36ec353539ae5334715ffc0c164",
+            "size": 1179,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_signature_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_strict]": [
+        {
+            "checksum": "f5439ca90e1ee56be5a907ca0f74eabf",
+            "size": 1136,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_strict_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_user_type]": [
+        {
+            "checksum": "b3386fa72108a051fc2a564e04c2fa45",
+            "size": 1160,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_user_type_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[udf-logger_resolve]": [
         {
             "checksum": "30cab5ebc3fbccd46acd58ad689db4d1",
@@ -22203,6 +22259,46 @@
     "test_sql_format.test[udf-generic_udf]": [
         {
             "uri": "file://test_sql_format.test_udf-generic_udf_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_alias]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_alias_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_blocks]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_blocks_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_max_lang]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_max_lang_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_min_lang]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_min_lang_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_run_config]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_run_config_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_signature]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_signature_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_strict]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_strict_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_user_type]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_user_type_/formatted.sql"
         }
     ],
     "test_sql_format.test[udf-logger_resolve]": [

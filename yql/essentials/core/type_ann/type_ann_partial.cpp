@@ -294,6 +294,9 @@ public:
                 callableTypeNode = resolvedCallableTypesNode.AsList()[result.Index];
             }
 
+            // PolyArgs selects an overload by user type but provides no normalized replacement.
+            f->NormalizedUserType = f->UserType;
+            f->IsApproximate = true;
             f->CallableType = TypeParser_(NYT::NodeToYsonString(callableTypeNode), ctx);
             if (!f->CallableType) {
                 return false;

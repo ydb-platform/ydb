@@ -407,6 +407,7 @@ struct TUdfCachedInfo {
     bool IsStrict = false;
     TLangVersion MinLangVer = UnknownLangVersion;
     TLangVersion MaxLangVer = UnknownLangVersion;
+    bool IsApproximate = false;
 };
 
 struct TLineageStats {

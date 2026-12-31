@@ -1,5 +1,5 @@
 [workspace.package]
-version = "2.62.0"
+version = "2.62.4"
 authors = ["Federico Mena Quintero <federico@gnome.org>", "Many others"]
 description = """
 A library to render SVG images to Cairo surfaces. GNOME uses this to
@@ -63,7 +63,7 @@ libc = "0.2"
 librsvg = { path = "rsvg" }
 librsvg-c = { path = "librsvg-c" }
 locale_config = "0.3.0"                                   # not "*" as per the documentation, since crates.io doesn't accept wildcards
-lopdf = "0.38"
+lopdf = "0.44"
 markup5ever = "0.35.0"
 matches = "0.1"
 mutants = "0.0.3"

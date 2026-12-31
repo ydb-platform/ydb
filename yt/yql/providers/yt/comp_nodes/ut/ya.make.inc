@@ -19,8 +19,13 @@ PEERDIR(
     yql/essentials/public/udf/service/exception_policy
     yt/yql/providers/yt/codec
     yt/yql/providers/yt/codec/codegen
-    yql/essentials/sql/pg_dummy
 )
+
+IF (LINUX)
+    PEERDIR(yql/essentials/parser/pg_wrapper)
+ELSE()
+    PEERDIR(yql/essentials/sql/pg_dummy)
+ENDIF()
 
 YQL_LAST_ABI_VERSION()
 

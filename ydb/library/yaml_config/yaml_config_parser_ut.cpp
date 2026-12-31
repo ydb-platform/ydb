@@ -296,6 +296,43 @@ hosts:
         UNIT_CHECK_GENERATED_EXCEPTION(Parse(withoutExpectedSlotSize, true), yexception);
     }
 
+    Y_UNIT_TEST(DiskScopeFailDomainType) {
+        const TString yaml = R"(
+metadata: {kind: MainConfig, cluster: "", version: 0}
+config:
+  erasure: block-4-2
+  fail_domain_type: disk_scope
+  self_management_config: {enabled: true}
+  host_configs:
+  - drive:
+    - {path: disk1, type: SSD, disk_scope: first}
+    - {path: disk2, type: SSD, disk_scope: second}
+  hosts:
+  - host: host1
+  - host: host2
+  - host: host3
+  - host: host4
+)";
+        const NKikimrConfig::TAppConfig config = Parse(yaml);
+        const auto checkGeometry = [](const NKikimrBlobStorage::TGroupGeometry& geometry) {
+            UNIT_ASSERT_VALUES_EQUAL(geometry.GetRealmLevelBegin(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(geometry.GetRealmLevelEnd(), 20);
+            UNIT_ASSERT_VALUES_EQUAL(geometry.GetDomainLevelBegin(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(geometry.GetDomainLevelEnd(), 60);
+        };
+        checkGeometry(config.GetSelfManagementConfig().GetGeometry());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetDomainsConfig().DomainSize(), 1);
+        const auto& domain = config.GetDomainsConfig().GetDomain(0);
+        UNIT_ASSERT_VALUES_EQUAL(domain.StoragePoolTypesSize(), 1);
+        checkGeometry(domain.GetStoragePoolTypes(0).GetPoolConfig().GetGeometry());
+
+        UNIT_ASSERT_VALUES_EQUAL(config.GetBlobStorageConfig().DefineHostConfigSize(), 1);
+        const auto& hostConfig = config.GetBlobStorageConfig().GetDefineHostConfig(0);
+        UNIT_ASSERT_VALUES_EQUAL(hostConfig.DriveSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(hostConfig.GetDrive(0).GetDiskScope(), "first");
+        UNIT_ASSERT_VALUES_EQUAL(hostConfig.GetDrive(1).GetDiskScope(), "second");
+    }
+
     Y_UNIT_TEST(StoragePoolTypesWithDefaultDomainName) {
         TString config = R"(
 storage_pool_types:

@@ -932,14 +932,16 @@ static bool TouchesBuildingStoredColumn(const TUserTable::TUserColumn& current,
 }
 
 static bool MayRollBackStoredColumn(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& alter) {
-    // A late rollback must still pass version checks after publication.
-    const bool nextVersion = alter.GetTableSchemaVersion() == table.GetTableSchemaVersion() + 1;
+    // After a local version reset, an ordinary DROP adopts SchemeShard's next version.
+    const auto currentVersion = table.GetTableSchemaVersion();
+    const auto proposedVersion = alter.GetTableSchemaVersion();
+    const bool versionMismatch = !proposedVersion || (currentVersion && proposedVersion != currentVersion + 1);
     return AnyOf(alter.GetDropColumns(), [&](const auto& drop) {
         const auto* column = table.Columns.FindPtr(drop.GetId());
         if (!column || !column->IsStoredGenerated) {
             return false;
         }
-        return column->IsBuildInProgress || drop.HasBuildIndexId() || !nextVersion;
+        return column->IsBuildInProgress || drop.HasBuildIndexId() || versionMismatch;
     });
 }
 

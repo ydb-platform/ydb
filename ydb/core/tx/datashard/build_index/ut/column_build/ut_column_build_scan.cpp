@@ -9,6 +9,7 @@
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/library/actors/core/mon.h>
 #include <ydb/library/generated_columns/row_program.h>
 
 #include <yql/essentials/minikql/mkql_program_builder.h>
@@ -1424,6 +1425,43 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         test.ExecuteSchemeTx(dropId, drop);
         UNIT_ASSERT(!test.Table()->Columns.contains(columnId));
         UNIT_ASSERT(test.Table()->Columns.at(10).IsKey);
+    }
+
+    Y_UNIT_TEST_TWIN(StoredColumnDropAfterSchemaVersionReset, Published) {
+        TGeneratedColumnScanTest test(/*seedRow=*/false);
+        const auto columnId = NDataShard::GetAllTags(*test.Table()).at("value");
+        if (Published) {
+            test.RunScanAndWaitForTerminalReport();
+            test.ExecuteSchemeTx(test.BuildId + 1, test.MakeGeneratedBuildTx(/*finalize=*/true));
+        }
+
+        // SchemeShard keeps its version when the local schema version is reset.
+        const auto drop = test.MakeAlterTx({columnId});
+        const auto version = drop.GetAlterTable().GetTableSchemaVersion();
+        UNIT_ASSERT(version > 1);
+        const auto sender = test.Runtime.AllocateEdgeActor();
+        test.Runtime.SendToPipe(test.GetShardId(), sender,
+            new NMon::TEvRemoteHttpInfo("/app?action=reset-schema-version"), 0, GetPipeConfigWithRetries());
+        UNIT_ASSERT(test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(sender, TDuration::Seconds(10)));
+        test.RestartShard();
+        UNIT_ASSERT_VALUES_EQUAL(test.Table()->GetTableSchemaVersion(), 0u);
+
+        const auto txId = test.BuildId + 2;
+        auto rollback = drop;
+        rollback.MutableAlterTable()->MutableDropColumns(0)->SetBuildIndexId(test.BuildId);
+        test.ExpectSchemeChanged(txId, rollback);
+        if (!Published) {
+            test.ExpectSchemeChanged(txId, drop);
+            UNIT_ASSERT(test.Table()->Columns.at(columnId).MatchesActiveBuild(test.BuildId));
+            return;
+        }
+
+        auto missingVersion = drop;
+        missingVersion.MutableAlterTable()->ClearTableSchemaVersion();
+        test.ExpectSchemeChanged(txId, missingVersion);
+        test.ExecuteSchemeTx(txId, drop);
+        UNIT_ASSERT(!test.Table()->Columns.contains(columnId));
+        UNIT_ASSERT_VALUES_EQUAL(test.Table()->GetTableSchemaVersion(), version);
     }
 
     TSchemeTx CheckRejectedWhileCommitting(TColumnBuildScanTest& test, ui64 txId, const TSchemeTx& tx,

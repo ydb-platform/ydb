@@ -1,12 +1,16 @@
 #include "absl_unwinder.h"
 
+#ifndef YT_HAS_FRAME_POINTERS
 #include <library/cpp/yt/backtrace/cursors/libunwind/libunwind_cursor.h>
 
 #include <absl/debugging/stacktrace.h>
+#endif
 
 namespace NYT::NBacktrace {
 
 ////////////////////////////////////////////////////////////////////////////////
+
+#ifndef YT_HAS_FRAME_POINTERS
 
 namespace {
 
@@ -49,6 +53,13 @@ void SetAbslStackUnwinder()
 {
     absl::SetStackUnwinder(AbslStackUnwinder);
 }
+
+#else
+
+void SetAbslStackUnwinder()
+{ }
+
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -25,7 +25,6 @@ PEERDIR(
     ydb/core/kqp/federated_query
     ydb/core/kqp/host
     ydb/core/kqp/opt
-    ydb/core/kqp/opt/rbo
     ydb/core/kqp/provider
     ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/sql
@@ -35,7 +34,6 @@ PEERDIR(
     ydb/core/scheme
     ydb/core/tx/scheme_cache
     ydb/core/ydb_convert
-    ydb/library/actors/interconnect
     ydb/library/query_actor
     ydb/library/security
     ydb/library/ydb_issue

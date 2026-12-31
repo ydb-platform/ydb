@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <ydb/core/tx/locks/sys_tables.h>
 
+#include <yql/essentials/core/issue/yql_issue.h>
+
 #include <util/generic/algorithm.h>
 
 namespace NKikimr {

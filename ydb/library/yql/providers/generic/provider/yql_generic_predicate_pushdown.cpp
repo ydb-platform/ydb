@@ -6,12 +6,15 @@
 #include <ydb/library/yql/providers/common/pushdown/collection.h>
 #include <ydb/library/yql/providers/generic/connector/api/service/protos/connector.pb.h>
 
+#include <cmath>
+
 #include <util/stream/str.h>
 #include <util/string/cast.h>
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/types/uuid/uuid.h>
+#include <yql/essentials/utils/parse_double.h>
 
 namespace NYql {
 
@@ -113,6 +116,17 @@ bool SerializeLambdaArgument(const TExprBase& node, TExpression* proto, TSeriali
 template <class T>
 T Cast(const TStringBuf& from) {
     return FromString<T>(from);
+}
+
+// YQL also accepts signed infinities and NaNs.
+template <>
+float Cast<float>(const TStringBuf& from) {
+    return FloatFromString(from);
+}
+
+template <>
+double Cast<double>(const TStringBuf& from) {
+    return DoubleFromString(from);
 }
 
 // Special conversion from TStringBuf to TString
@@ -768,17 +782,22 @@ TString FormatValue(const Ydb::Value& value) {
         case Ydb::Value::kBoolValue:
             return value.bool_value() ? "TRUE" : "FALSE";
         case Ydb::Value::kInt32Value:
-            return ToString(value.int32_value());
+            return TStringBuilder() << value.int32_value();
         case Ydb::Value::kUint32Value:
-            return ToString(value.uint32_value());
+            return TStringBuilder() << value.uint32_value() << "u";
         case Ydb::Value::kInt64Value:
-            return ToString(value.int64_value());
+            return TStringBuilder() << value.int64_value() << "l";
         case Ydb::Value::kUint64Value:
-            return ToString(value.uint64_value());
-        case Ydb::Value::kFloatValue:
-            return ToString(value.float_value());
-        case Ydb::Value::kDoubleValue:
-            return ToString(value.double_value());
+            return TStringBuilder() << value.uint64_value() << "ul";
+        case Ydb::Value::kFloatValue: {
+            // YQL parses via double before narrowing to float. Round-trip the exact promotion to avoid double rounding.
+            const auto literal = FloatToString(static_cast<double>(value.float_value()), PREC_AUTO_KEEP_FLOAT);
+            return std::isfinite(value.float_value()) ? literal + "f" : "Float(\"" + literal + "\")";
+        }
+        case Ydb::Value::kDoubleValue: {
+            const auto literal = FloatToString(value.double_value(), PREC_AUTO_KEEP_FLOAT);
+            return std::isfinite(value.double_value()) ? literal : "Double(\"" + literal + "\")";
+        }
         case Ydb::Value::kBytesValue:
             return NFq::EncloseAndEscapeString(value.bytes_value(), '"');
         case Ydb::Value::kTextValue:
@@ -848,6 +867,13 @@ TString FormatTypedValue(const Ydb::TypedValue& typedValue) {
         case Ydb::Type::kTypeId: {
             const auto& typeId = type.type_id();
             switch (typeId) {
+                // Narrow integers share the 32-bit protobuf fields. FormatValue already supplies the unsigned prefix.
+                case Ydb::Type::INT8:
+                case Ydb::Type::UINT8:
+                    return FormatValue(typedValue.value()) + "t";
+                case Ydb::Type::INT16:
+                case Ydb::Type::UINT16:
+                    return FormatValue(typedValue.value()) + "s";
                 case Ydb::Type::UUID: {
                     const auto& value = typedValue.value();
                     switch (value.value_case()) {
@@ -912,7 +938,6 @@ TString FormatTypedValue(const Ydb::TypedValue& typedValue) {
             }
         }
         default:
-            // return TStringBuilder() << FormatType(typedValue.type()) << "(\"" << FormatValue(typedValue.value()) << "\")";
             return FormatValue(typedValue.value());
     }
 }

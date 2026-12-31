@@ -629,6 +629,12 @@ class TestPqRowDispatcher(TestYdsBase):
                 '(CAST(data AS Utf8) REGEXP ".*hello2.*") IS NOT DISTINCT FROM true',
                 '((IF((CAST(`data` AS Utf8?) IS NOT NULL), CAST(CAST(`data` AS Utf8?) AS String), NULL) REGEXP ".*hello2.*") IS NOT DISTINCT FROM TRUE)',
             ),
+            # YQ-5990: the dispatcher must reparse literals with the original arithmetic types.
+            ('CAST(time AS Float) + 1.0f = 103.0f', '(CAST(`time` AS Float) + 1.0f) = 103.0f'),
+            ('CAST(time AS Double) + 1.0 = 103.0', '(CAST(`time` AS Double) + 1.0) = 103.0'),
+            ('time + 1ul = 103ul', '(`time` + 1ul) = 103ul'),
+            ('field2 + 1l = 1006l', '(`field2` + 1l) = 1006l'),
+            ('4294967295u + CAST(time AS Uint32) = 101u', '(4294967295u + CAST(`time` AS Uint32?)) = 101u'),
         ]
         self.run_filters_and_check(io, schema, data, expected, filters)
 

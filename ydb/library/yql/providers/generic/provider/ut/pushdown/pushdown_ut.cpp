@@ -532,7 +532,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         UNIT_ASSERT_STRINGS_EQUAL(list.collection().column(), "items");
         UNIT_ASSERT(list.index().typed_value().type().type_id() == Ydb::Type::UINT64);
         UNIT_ASSERT_VALUES_EQUAL(list.index().typed_value().value().uint64_value(), 1);
-        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`items`)[1] = 42)");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`items`)[1ul] = 42)");
 
         settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
         UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, lookup, settings));
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
             UNIT_ASSERT(index.type().type_id() == Ydb::Type::UINT64);
             UNIT_ASSERT(index.value().has_uint64_value());
             UNIT_ASSERT_VALUES_EQUAL(index.value().uint64_value(), 0);
-            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`" + column + "`)[0]");
+            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`" + column + "`)[0ul]");
 
             settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
             UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, expr, settings));
@@ -616,7 +616,7 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         NConnector::NApi::TPredicate proto;
         TStringBuilder error;
         UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, pushed.ExprNode.Cast(), row, &proto, error), error);
-        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0] AND `enabled`)");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0ul] AND `enabled`)");
     }
 
     Y_UNIT_TEST(DictLookupPushdown) {
@@ -1044,6 +1044,75 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
                   }
                 }
             )pb");
+    }
+
+    Y_UNIT_TEST(FormatNumericLiterals) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto column = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "n") });
+        const auto check = [&](TStringBuf type, TStringBuf value, TStringBuf expected) {
+            const auto literal = Ctx.NewCallable(pos, type, { Ctx.NewAtom(pos, value) });
+            const TExprBase compare(Ctx.NewCallable(pos, "==", { column, literal }));
+            NConnector::NApi::TPredicate proto;
+            TStringBuilder error;
+            UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, compare, row, &proto, error), error);
+            const auto sql = FormatExpression(proto.comparison().right_value());
+            if (type == "Float") {
+                const TString predicate = TStringBuilder() << "CAST(`n` AS Float) = " << sql;
+                UNIT_ASSERT_C(EvaluatePredicate(predicate, "n", TString(value)), value << " did not round-trip as " << sql);
+            }
+            UNIT_ASSERT_STRINGS_EQUAL(sql, expected);
+            const TString checkType = TStringBuilder() << "FormatType(TypeOf(" << sql << ")) = '" << type << "'";
+            UNIT_ASSERT_C(EvaluatePredicate(checkType, "n", "0"), checkType);
+        };
+
+        check("Int32", "-2147483648", "-2147483648");
+        check("Uint32", "4294967295", "4294967295u");
+        check("Int64", "1", "1l");
+        check("Int64", "-9223372036854775808", "-9223372036854775808l");
+        check("Uint64", "18446744073709551615", "18446744073709551615ul");
+        check("Int8", "-128", "-128t");
+        check("Uint8", "255", "255ut");
+        check("Int16", "-32768", "-32768s");
+        check("Uint16", "65535", "65535us");
+        check("Float", "1", "1.0f");
+        // The shortest single-precision decimal 7.038531e-26 rounds to the next float via double.
+        check("Float", "7.038530691851209e-26", "7.038530691851209e-26f");
+        check("Float", "0.12345678", "0.12345678359270096f");
+        check("Double", "1", "1.0");
+        check("Double", "1.2345678901234567", "1.2345678901234567");
+        check("Double", "1e-20", "1e-20");
+        check("Float", "-0", "-0.0f");
+        check("Float", "inf", R"sql(Float("inf"))sql");
+        check("Double", "-inf", R"sql(Double("-inf"))sql");
+        check("Double", "nan", R"sql(Double("nan"))sql");
+    }
+
+    Y_UNIT_TEST(FormatUint32OverflowInIndex) {
+        // YQ-5990: losing the unsigned suffix widens the addition and drops the matching row.
+        NConnector::NApi::TExpression index;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"pb(
+                arithmetical_expression {
+                  operation: ADD
+                  left_value {
+                    cast {
+                      value { column: "idx" }
+                      type { type_id: UINT32 }
+                    }
+                  }
+                  right_value {
+                    typed_value {
+                      type { type_id: UINT32 }
+                      value { uint32_value: 4294967295 }
+                    }
+                  }
+                }
+            )pb", &index));
+        const auto sql = FormatExpression(index);
+        UNIT_ASSERT_STRINGS_EQUAL(sql, "(CAST(`idx` AS Uint32) + 4294967295u)");
+        const TString predicate = TStringBuilder() << "AsList(0, 42)[" << sql << "] = 42";
+        UNIT_ASSERT(EvaluatePredicate(predicate, "idx", "2"));
+        UNIT_ASSERT(!EvaluatePredicate(predicate, "idx", "1"));
     }
 
     Y_UNIT_TEST(FormatUuidPredicate) {

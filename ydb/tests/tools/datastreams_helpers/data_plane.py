@@ -4,6 +4,7 @@
 import grpc
 import logging
 import os
+import time
 
 import ydb
 
@@ -50,6 +51,7 @@ def read_stream(
     timeout=None,
     database=None,
     endpoint=None,
+    should_stop=None,
 ):
     if database is None:
         database = os.getenv("YDB_DATABASE")
@@ -58,6 +60,8 @@ def read_stream(
     if timeout is None:
         timeout = READ_TOOL_TIMEOUT
 
+    # Callers without a stop predicate keep their original per-message timeout.
+    deadline = time.monotonic() + timeout if should_stop is not None else None
     driver_config = ydb.DriverConfig(endpoint, database, disable_discovery=True)
     driver = ydb.Driver(driver_config)
     try:
@@ -65,10 +69,18 @@ def read_stream(
         ret = []
         with driver.topic_client.reader(path, consumer=consumer_name) as reader:
             while len(ret) < messages_count:
+                wait = timeout or None
+                if deadline is not None:
+                    # Check for early termination without reopening the reader on every idle poll.
+                    wait = min(5, deadline - time.monotonic())
+                    if wait <= 0:
+                        break
                 try:
-                    msg = reader.receive_message(timeout=timeout or None)
+                    msg = reader.receive_message(timeout=wait)
                 except TimeoutError:
-                    break
+                    if should_stop is None or should_stop():
+                        break
+                    continue
 
                 data = msg.data
                 ret.append(data.decode("utf-8") if isinstance(data, bytes) else str(data))

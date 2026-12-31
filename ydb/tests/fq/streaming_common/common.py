@@ -620,12 +620,25 @@ class MessageAcceptor:
 def read_and_check_data(
     context, query_path, acceptor: MessageAcceptor, endpoint, database_path, consumer_name, topic_name
 ):
+    cluster = getattr(context, "cluster", None)
+
+    def exited_nodes():
+        return [
+            f"node {node_id} (pid {node.pid}, exit code {node.daemon.returncode})"
+            for node_id, node in cluster.nodes.items()
+            if not node.is_alive()
+        ]
+
     try:
         logger.debug("read data from stream")
-        deadline = time.time() + plain_or_under_sanitizer_wrapper(60, 300)
+        deadline = time.monotonic() + plain_or_under_sanitizer_wrapper(60, 300)
 
         while len(acceptor) != 0:
-            remaining_timeout = deadline - time.time()
+            if cluster is not None and (exited := exited_nodes()):
+                raise RuntimeError(
+                    f"Nodes exited while waiting for {query_path} output: {', '.join(exited)}\n{acceptor.debug_info()}"
+                )
+            remaining_timeout = deadline - time.monotonic()
             assert remaining_timeout > 0, f"Timed out waiting for expected data: {acceptor.debug_info()}"
 
             acceptor.advance(
@@ -636,6 +649,7 @@ def read_and_check_data(
                     database=database_path,
                     endpoint=endpoint,
                     timeout=remaining_timeout,
+                    should_stop=exited_nodes if cluster is not None else None,
                 )
             )
     except AssertionError as error:

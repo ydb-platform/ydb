@@ -110,10 +110,11 @@ private:
 
     virtual void SendError(NKikimrIssues::TIssuesIds::EIssueCode issueCode, const std::string& message,
         [[maybe_unused]] NLogin::NSasl::EScramServerError scramErrorCode = NLogin::NSasl::EScramServerError::OtherError,
-        [[maybe_unused]] const std::string& reason = "") const override final
+        const std::string& reason = "") const override final
     {
         auto response = std::make_unique<TEvSasl::TEvSaslPlainLoginResponse>();
         response->Issue = MakeIssue(issueCode, TString(message));
+        response->Reason = reason;
         SendResponse(std::move(response));
     }
 
@@ -157,13 +158,7 @@ private:
             switch (hashTypeDescr.Class) {
             case EHashClass::Argon: {
                 if (!IsBase64(itHashesInitParams->second)) {
-                    YDB_LOG_ERROR_CTX(ctx, "Authentication failed: user has broken Argon hash",
-                        {"actorName", ActorName},
-                        {"actorId", ctx.SelfID},
-                        {"user", AuthcId}
-                    );
-                    SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "");
-                    CleanupAndDie(ctx);
+                    FailOnHashError(ctx, "Authentication failed: user has broken Argon hash");
                     return false;
                 }
 
@@ -188,13 +183,7 @@ private:
                 ui32 iterationsCount;
                 if (!TryFromString(scramInitParams.IterationsCount, iterationsCount)
                     || (iterationsCount == 0) || !IsBase64(scramInitParams.Salt)) {
-                    YDB_LOG_ERROR_CTX(ctx, "Authentication failed: user has broken Scram hash",
-                        {"actorName", ActorName},
-                        {"actorId", ctx.SelfID},
-                        {"user", AuthcId}
-                    );
-                    SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "");
-                    CleanupAndDie(ctx);
+                    FailOnHashError(ctx, "Authentication failed: user has broken Scram hash");
                     return false;
                 }
 
@@ -222,13 +211,7 @@ private:
         }
 
         if (ChosenAuthHashType == EHashType::Unknown) {
-            YDB_LOG_ERROR_CTX(ctx, "Authentication failed: user has no allowed hashes",
-                {"actorName", ActorName},
-                {"actorId", ctx.SelfID},
-                {"user", AuthcId}
-            );
-            SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "");
-            CleanupAndDie(ctx);
+            FailOnHashError(ctx, "Authentication failed: user has no allowed hashes");
             return false;
         }
 

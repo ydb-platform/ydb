@@ -160,6 +160,17 @@ NTabletPipe::TClientConfig TAuthActorBase::GetPipeClientConfig() const {
     return clientConfig;
 }
 
+void TAuthActorBase::FailOnHashError(const TActorContext &ctx, const std::string& reason) {
+    YDB_LOG_ERROR_CTX(ctx, reason,
+        {"actorName", DerivedActorName},
+        {"actorId", ctx.SelfID},
+        {"user", AuthcId}
+    );
+    // Keep details about stored password hashes out of the client-facing issue.
+    SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "", EScramServerError::OtherError, reason);
+    CleanupAndDie(ctx);
+}
+
 void TAuthActorBase::CleanupAndDie(const TActorContext &ctx) {
     if (PipeClient) {
         NTabletPipe::CloseClient(SelfId(), PipeClient);

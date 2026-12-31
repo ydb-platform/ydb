@@ -259,13 +259,7 @@ private:
 
         const auto scramInitParams = NLogin::ParseScramHashInitParams(itHashesInitParams->second);
         if (scramInitParams.IterationsCount.empty() || scramInitParams.Salt.empty()) {
-            YDB_LOG_ERROR_CTX(ctx, "Authentication failed: user has broken Scram hash",
-                {"actorName", ActorName},
-                {"actorId", ctx.SelfID},
-                {"user", AuthcId}
-            );
-            SendError(NKikimrIssues::TIssuesIds::UNEXPECTED, "");
-            return CleanupAndDie(ctx);
+            return FailOnHashError(ctx, "Authentication failed: user has broken Scram hash");
         }
 
         AddServerNonce();
@@ -293,7 +287,7 @@ private:
 
     virtual void SendError(NKikimrIssues::TIssuesIds::EIssueCode issueCode, const std::string& message,
         EScramServerError scramErrorCode = EScramServerError::OtherError,
-        [[maybe_unused]] const std::string& reason = "") const override final
+        const std::string& reason = "") const override final
     {
         const auto& securityConfig = AppData()->DomainsConfig.GetSecurityConfig();
         if (securityConfig.GetHideAuthenticationFailureReasons()
@@ -305,6 +299,7 @@ private:
         auto response = std::make_unique<TEvSasl::TEvSaslScramFinalServerResponse>();
         response->Msg = BuildErrorMsg(scramErrorCode);
         response->Issue = MakeIssue(issueCode, TString(message));
+        response->Reason = reason;
 
         SendFinalResponse(std::move(response));
     }

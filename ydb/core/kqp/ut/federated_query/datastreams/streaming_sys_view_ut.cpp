@@ -252,10 +252,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesSysView) {
         Setup();
 
         const std::string text = fmt::format(R"(
-            PRAGMA pq.Consumer = "test_consumer";
             INSERT INTO `{pq_source}`.`{output_topic}`
-            SELECT * FROM `{pq_source}`.`{input_topic}`;)", "pq_source"_a = PQ_SOURCE, "output_topic"_a = OutputTopic,
-            "input_topic"_a = InputTopic);
+            SELECT * FROM `{pq_source}`.`{input_topic}` WITH (CONSUMER = "test_consumer");)", "pq_source"_a = PQ_SOURCE,
+            "output_topic"_a = OutputTopic, "input_topic"_a = InputTopic);
 
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY A AS DO BEGIN{text}END DO)", "text"_a = text));

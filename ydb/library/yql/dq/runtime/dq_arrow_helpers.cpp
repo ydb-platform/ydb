@@ -1250,7 +1250,11 @@ class TBlockSplitter : public IBlockSplitter {
             ArraysSize = 0;
             for (ui64 i : ArraysIdx) {
                 const auto& array = *Data[i].array();
-                ArraysSize += Self.GetColumnReader(i).GetSliceDataWeight(array, array.offset + Offset, Length);
+                auto& reader = Self.GetColumnReader(i);
+                // YQL children may have different offsets from their parent
+                ArraysSize += array.offset || !array.child_data.empty()
+                    ? reader.GetDataWeight(*DeepSlice(array, Offset, Length))
+                    : reader.GetSliceDataWeight(array, Offset, Length);
             }
         }
 

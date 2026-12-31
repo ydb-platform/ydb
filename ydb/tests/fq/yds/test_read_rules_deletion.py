@@ -16,7 +16,7 @@ class TestReadRulesDeletion:
             return {item.name for item in external.driver.topic_client.describe_topic(io.input_topic).consumers}
 
         assert consumers() == {consumer}
-        # Unlike YQ, KQP reads without a consumer when pq.Consumer is absent.
+        # Unlike YQ, KQP reads without a consumer when no consumer is specified.
         # Neither starting, recovering, stopping nor dropping a query may leak
         # consumers or remove a consumer managed by the user.
         query = io.start(f'INSERT INTO {io.output} SELECT Data FROM {io.input};')

@@ -37,7 +37,13 @@ TTargetCdcTopic::TTargetCdcTopic(TReplication* replication, ui64 id, const IConf
 TTargetCdcTopic::~TTargetCdcTopic() = default;
 
 bool TTargetCdcTopic::IsPrepared() const {
-    return EqualToOneOf(Cdc->GetPhase(), TCdc::PREPARED, TCdc::FINISHED);
+    switch (Cdc->GetPhase()) {
+    case TCdc::PREPARED:
+    case TCdc::FINISHED:
+        return true;
+    default:
+        return false;
+    }
 }
 
 void TTargetCdcTopic::Finish() {
@@ -140,10 +146,13 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
     }
 
     // DROP must not restart an attachment before the mirror has started.
-    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
+    const bool finishDestination = Cdc->HasInitialCreateTxId()
+        && !cascade
         && GetReplication()->GetConfig().GetInitialScan();
     const bool removeSource = !abandonSource && !GetStreamName().empty();
-    const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
+    const bool finishSource = removeSource
+        && !Cdc->HasInitialCreateTxId()
+        && GetStreamState() == EStreamState::Creating;
     const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;
     if (!finishSource && !creatingDestination) {
         Shutdown(ctx);

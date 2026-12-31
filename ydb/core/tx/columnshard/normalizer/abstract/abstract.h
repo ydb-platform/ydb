@@ -78,6 +78,7 @@ enum class ENormalizerSequentialId: ui32 {
     CleanOrphanedOperations,
     CleanStaleBackupTransactions,
     PrepareDeferredPortionLoading,
+    ResetSubDomainSpaceReasons,
 
     MAX
 };

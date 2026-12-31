@@ -162,12 +162,11 @@ class TReplication::TImpl: public TLagProvider {
                 return ErrorState("Not implemented");
 
             case NKikimrReplication::TReplicationConfig::kSpecific:
-            case NKikimrReplication::TReplicationConfig::kTransferSpecific: {
+            case NKikimrReplication::TReplicationConfig::kTransferSpecific:
                 TargetDiscovererRevision = CredentialsRevision;
                 TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config,
                     Config.GetReplicateChangefeeds() ? PathId : TPathId{}, ++DiscoveryRevision));
                 break;
-            }
 
             default:
                 return ErrorState(TStringBuilder() << "Unexpected targets: " << Config.GetTargetCase());

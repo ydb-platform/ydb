@@ -15,7 +15,8 @@ bool HasFixedCdcPartitions(const Ydb::Topic::DescribeTopicResult& topic) {
     THashSet<i64> ids;
     for (const auto& partition : topic.partitions()) {
         const bool activeUnsplit = partition.active()
-            && partition.parent_partition_ids().empty() && partition.child_partition_ids().empty();
+            && partition.parent_partition_ids().empty()
+            && partition.child_partition_ids().empty();
         const auto id = partition.partition_id();
         if (!activeUnsplit || id < 0 || id >= topic.partitions_size() || !ids.insert(id).second) {
             return false;

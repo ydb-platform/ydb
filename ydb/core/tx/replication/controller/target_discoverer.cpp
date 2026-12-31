@@ -481,11 +481,11 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
     }
 
     void MaybeReply() {
-        if (Pending || Listings) {
-            return;
-        }
-
         if (!Failed) {
+            if (Pending || Listings) {
+                return;
+            }
+
             ValidateAndDeduplicateTargets();
         }
 

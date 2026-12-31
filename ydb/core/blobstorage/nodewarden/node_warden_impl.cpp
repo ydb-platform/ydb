@@ -271,6 +271,7 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle);
 
         hFunc(TEvInterpilePut, Handle);
+        hFunc(TEvInterpileAssimilate, Handle);
         hFunc(TEvBlobStorage::TEvPutResult, Handle);
 
         hFunc(TEvNodeWardenListLocalDDisks, Handle);

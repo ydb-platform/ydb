@@ -46,12 +46,12 @@ bool TNodeState::UpdateRequest(TActorId executerId, ui64 txId, NScheduler::NHdrf
 
 std::vector<TNodeRequest::TExpirationInfo> TNodeState::ClearExpiredRequests() {
     std::vector<TNodeRequest::TExpirationInfo> requests;
+    const auto now = TAppData::TimeProvider->Now();
 
     for (auto& bucket : Buckets) {
         TWriteGuard guard(bucket.Mutex);
 
         auto it = bucket.ExpiringRequests.begin();
-        auto now = TAppData::TimeProvider->Now();
         while (it != bucket.ExpiringRequests.end() && std::get<TInstant>(*it) < now) {
             requests.emplace_back(*it);
             it = bucket.ExpiringRequests.erase(it);

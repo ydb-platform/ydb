@@ -252,23 +252,25 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         const auto actor = runtime.Register(CreateTargetDiscoverer(parent, 1, proxy, config, TPathId(1, 2)));
         runtime.EnableScheduleForActor(actor);
 
-        auto scanning = TableWithChangefeed();
-        scanning.mutable_changefeeds(0)->set_state(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
         for (ui32 attempt = 0; attempt <= 5; ++attempt) {
             const auto first = GrabDescribeTableRequest(runtime, proxy);
             const auto second = GrabDescribeTableRequest(runtime, proxy);
             UNIT_ASSERT(first != second);
 
             // The scan always schedules its retry before the server error arrives.
+            auto scanning = TableWithChangefeed();
+            scanning.mutable_changefeeds(0)->set_state(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
             runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
-                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), attempt < 5 ? scanning : TableWithChangefeed(),
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(scanning),
                 NYdb::NTable::TDescribeTableSettings()), 0, 0));
             runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
                 NYdb::TStatus(NYdb::EStatus::OVERLOADED, {}), Ydb::Table::DescribeTableResult(),
                 NYdb::NTable::TDescribeTableSettings()), 0, 1));
         }
 
-        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent, TDuration::Seconds(1));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT(result->Get()->ToAdd.empty());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.front().SrcPath, "/Root/Busy");
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.front().Error.GetStatus(), NYdb::EStatus::OVERLOADED);

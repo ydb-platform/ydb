@@ -60,7 +60,9 @@ public:
 
         const bool initialLoad = config.GetInitialScan() || importCdc;
         const auto& source = config.GetSrcConnectionParams();
-        const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
+        const bool supportsMirroring = !source.HasStaticCredentials()
+            && !source.HasIamCredentials()
+            && !source.HasCaCert();
         config.SetReplicateChangefeeds(fixedTargets
             && cdcEnabled
             && supportsMirroring

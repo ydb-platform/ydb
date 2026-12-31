@@ -6805,10 +6805,21 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AddRpcDefaultColumn(request, "v", DefaultExpr);
         const auto tablePath = request.path();
 
+        THashMap<TActorId, size_t> lookups;
+        auto navigate = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+            ++lookups[ev->Sender];
+        });
+        TActorId preparation;
+        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto& ev) {
+            preparation = ev->Sender;
+        });
+
         auto future = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(request), {}, Nothing(), runtime.GetActorSystem(0));
         const auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
 
         CheckRpcStatus(operation, StatusIds::SUCCESS);
+        UNIT_ASSERT(preparation);
+        UNIT_ASSERT_VALUES_EQUAL(lookups.at(preparation), 1u);
         AssertFromExpression(fixture.ColumnDesc(tablePath, "v"), DefaultExpr);
     }
 
@@ -6859,8 +6870,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto& stats = lookups.at(preparation);
         UNIT_ASSERT(IsIn(stats.FirstBatchDepths, depth));
         UNIT_ASSERT(IsIn(stats.FirstBatchDepths, 1u));
-        // Four rounds of at most eight probes, plus the final database lookup by id.
-        UNIT_ASSERT_LE(stats.Batches, 5u);
+        UNIT_ASSERT_VALUES_EQUAL(stats.Batches, 1u);
         UNIT_ASSERT_LE(stats.Prefixes, 32u);
         UNIT_ASSERT_LE(stats.Components, 8 * depth);
         UNIT_ASSERT_VALUES_EQUAL(validations, 0u);
@@ -7099,7 +7109,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         if constexpr (WithTenantHeader) {
             UNIT_ASSERT_VALUES_EQUAL(lookups[preparation].size(), 0u);
         } else {
-            UNIT_ASSERT_VALUES_EQUAL(lookups[preparation], (TVector<TString>{database, database}));
+            UNIT_ASSERT_VALUES_EQUAL(lookups[preparation], (TVector<TString>{database}));
         }
         CheckRpcStatus(operation, StatusIds::SUCCESS);
     }

@@ -14,6 +14,7 @@
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/array_ref.h>
 #include <util/string/builder.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_SERVER
@@ -190,35 +191,37 @@ private:
         if (CreateTablePath.size() < 2) {
             return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
         }
-        MaxDirectoryDepth = CreateTablePath.size() - 1;
-        RequestCreateDirectoryBatch();
+        RequestCreateDirectoryBatch(1, CreateTablePath.size() - 1);
     }
 
-    void RequestCreateDirectoryBatch() {
+    void RequestCreateDirectoryBatch(size_t minDepth, size_t maxDepth) {
         if (TActivationContext::Now() >= Deadline) {
             return HandleTimeout();
         }
 
-        // Probe both ends and evenly spaced prefixes in between. Each batch narrows
-        // the search to the gap between an existing directory and a missing one.
-        constexpr size_t BatchSize = 8;
-        const size_t span = MaxDirectoryDepth - MinDirectoryDepth;
-        const size_t count = Min(BatchSize, span + 1);
+        // Resolve all parents together, deepest first. For oversized paths, include
+        // the immediate parent and a bounded range from the root to avoid quadratic copies.
+        constexpr size_t MaxPrefixes = 32;
+        const size_t count = Min(MaxPrefixes, maxDepth - minDepth + 1);
         auto navigate = MakeHolder<TNavigate>();
         navigate->ResultSet.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            const size_t depth = count == 1 ? MaxDirectoryDepth : MaxDirectoryDepth - i * span / (count - 1);
+        auto addPrefix = [&](size_t depth) {
             auto& entry = navigate->ResultSet.emplace_back();
             entry.Path.assign(CreateTablePath.begin(), CreateTablePath.begin() + depth);
             entry.Operation = TNavigate::OpPath;
             entry.RedirectRequired = false;
             entry.SyncVersion = true;
+        };
+        addPrefix(maxDepth);
+        for (size_t i = count - 1; i > 0; --i) {
+            addPrefix(minDepth + i - 1);
         }
 
         SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
     }
 
-    void RequestValidationDatabase(const TNavigate::TEntry& source, ESchemaLookup purpose) {
+    void RequestValidationDatabase(const TNavigate::TEntry& source, ESchemaLookup purpose,
+        TConstArrayRef<TNavigate::TEntry> prefixes = {}) {
         if (!source.DomainInfo) {
             LogSchemaLookupFailure(purpose, source.Status, "Missing domain information");
             return Finish(StatusIds::UNAVAILABLE, "Database information is unavailable for column expression validation");
@@ -227,6 +230,14 @@ private:
         const auto& domainKey = source.DomainInfo->DomainKey;
         if (purpose == ESchemaLookup::CreateDirectory) {
             domainKey.ToProto(MutableModifyScheme().MutableExpectedDomainKey());
+            // Only database roots carry DomainDescription. An external database's
+            // local path id can differ from its key in the parent SchemeShard.
+            for (const auto& entry : prefixes) {
+                if (entry.Status == TNavigate::EStatus::Ok && entry.DomainDescription
+                    && entry.DomainInfo && entry.DomainInfo->DomainKey == domainKey) {
+                    return HandleValidationDatabase(entry);
+                }
+            }
         }
 
         auto navigate = MakeHolder<TNavigate>();
@@ -256,16 +267,17 @@ private:
 
     void HandleCreateDirectory(const TVector<TNavigate::TEntry>& entries) {
         // TxProxy creates the missing suffix below the deepest existing directory.
+        size_t missingDepth = 0;
         for (const auto& entry : entries) {
             switch (entry.Status) {
                 case TNavigate::EStatus::Ok:
-                    if (entry.Path.size() == MaxDirectoryDepth) {
-                        return RequestValidationDatabase(entry, ESchemaLookup::CreateDirectory);
+                    if (missingDepth > entry.Path.size() + 1) {
+                        // The whole bounded range exists. Continue only across the unprobed gap.
+                        return RequestCreateDirectoryBatch(entry.Path.size(), missingDepth - 1);
                     }
-                    MinDirectoryDepth = entry.Path.size();
-                    return RequestCreateDirectoryBatch();
+                    return RequestValidationDatabase(entry, ESchemaLookup::CreateDirectory, entries);
                 case TNavigate::EStatus::PathErrorUnknown:
-                    MaxDirectoryDepth = entry.Path.size() - 1;
+                    missingDepth = entry.Path.size();
                     continue;
                 case TNavigate::EStatus::LookupError:
                 case TNavigate::EStatus::RedirectLookupError:
@@ -275,7 +287,7 @@ private:
                     return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
             }
         }
-        if (MinDirectoryDepth > 1) {
+        if (missingDepth > 1) {
             LogSchemaLookupFailure(ESchemaLookup::CreateDirectory, TNavigate::EStatus::PathErrorUnknown,
                 "Previously resolved table directory disappeared");
             return Finish(StatusIds::UNAVAILABLE, "Table directory changed during column expression validation");
@@ -453,8 +465,6 @@ private:
     const TInstant Deadline;
     TString Database;
     TVector<TString> CreateTablePath;
-    size_t MinDirectoryDepth = 1;
-    size_t MaxDirectoryDepth = 0;
     TValidationClient Validation;
     ui64 ValidationCookie = 0;
     bool RetriedViaBoard = false;

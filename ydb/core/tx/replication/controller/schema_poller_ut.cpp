@@ -1993,13 +1993,23 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             f.State->Topics["/Root/app/topic"] = TopicProto(1);
             f.State->Tables["/Root/app/t"] = TableProto(false);
 
+            auto& feed = *f.State->Tables.at("/Root/app/t").add_changefeeds();
+            feed.set_name("feed");
+            feed.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            feed.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            feed.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+
             auto request = f.TopicRequest();
+            request.CdcOwner = TPathId(1, 2);
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
             UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", TReplication::ETargetKind::Topic, "20"}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
+            const auto& table = FindTable(*result, "/Root/app/t");
+            UNIT_ASSERT_VALUES_EQUAL(table.Kind, TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(table.Targets.size(), 1);
+            UNIT_ASSERT(table.Targets.front().CdcStreams.empty());
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
         }
 

@@ -78,9 +78,10 @@ class TReplication::TImpl: public TLagProvider {
 
     // A stream create in flight may belong to a removal that waits for its result.
     bool HasSchemaSyncStreamWork() const {
-        return IsSchemaSync(Config) && AnyOf(Targets, [](const auto& item) {
+        return IsSchemaSync(Config) && AnyOf(Targets, [this](const auto& item) {
             const auto state = item.second->GetStreamState();
-            return state == EStreamState::Removing || state == EStreamState::Creating;
+            // DROP can remove streams directly, but a pending creator still needs a verified source.
+            return state == EStreamState::Creating || (State != EState::Removing && state == EStreamState::Removing);
         });
     }
 
@@ -274,25 +275,21 @@ class TReplication::TImpl: public TLagProvider {
         }
 
         const bool paused = SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused);
-        const bool done = DesiredState == EState::Done;
+        const bool removing = State == EState::Removing;
+        const bool done = !removing && DesiredState == EState::Done;
         if (paused || State == EState::Error) {
             SchemaSync.CdcJoinPending = false;
         }
 
         const bool needsCdc = !CdcChildren.empty() || SchemaSync.CdcJoinPending;
-        const bool registerCdc = !done && request.CdcOwner && SchemaSync.RegisteredCdc != needsCdc;
+        const bool registerCdc = !removing && !done && request.CdcOwner && SchemaSync.RegisteredCdc != needsCdc;
         if (!registerCdc && (!YdbProxy || State == EState::Error)) {
             return;
         }
 
         bool verifyOnly = false;
-        if (!registerCdc && (done || paused)) {
-            // PAUSED and DONE run no walks, but a stream create or drop still needs its source checked.
-            const bool streamWaits = AnyOf(Targets, [](const auto& target) {
-                const auto state = target.second->GetStreamState();
-                return state == EStreamState::Creating || state == EStreamState::Removing;
-            });
-            if (SourceVerifiedRevision == CredentialsRevision || !streamWaits
+        if (!registerCdc && (done || paused || removing)) {
+            if (SourceVerifiedRevision == CredentialsRevision || !HasSchemaSyncStreamWork()
                 || (done && SourceCheckFailedRevision == CredentialsRevision))
             {
                 return;
@@ -362,7 +359,7 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.ScanCheckAfter = ScanCheckCursor;
-        if (request.FollowTopics) {
+        if (request.FollowTopics || request.CdcOwner) {
             request.ConsumerName = Config.GetConsumerName();
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
@@ -587,9 +584,11 @@ public:
         case EState::Removing:
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
-            } else {
-                return ProgressTargets(ctx);
             }
+            if (IsSchemaSync(Config)) {
+                ProgressSchemaSync(ctx);
+            }
+            return ProgressTargets(ctx);
         case EState::Done:
         case EState::Error:
             return;

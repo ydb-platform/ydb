@@ -467,7 +467,7 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
         for (const auto& index : description.GetIndexDescriptions()) {
             table.Indexes.emplace_back(index.GetIndexName());
         }
-        if (CdcOwner && !CollectChangefeeds(table.Targets.front(), description)) {
+        if (CdcOwner && !Request.TopicMirrorError && !CollectChangefeeds(table.Targets.front(), description)) {
             // Leave this table pending for the next walk without holding up other tables.
             table.Targets.clear();
         }

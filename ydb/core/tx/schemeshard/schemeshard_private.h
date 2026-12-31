@@ -67,6 +67,7 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
+        EvFlushBackupReplies,
         EvEnd
     };
 
@@ -106,6 +107,8 @@ namespace TEvPrivate {
 
     struct TEvRunConditionalErase: public TEventLocal<TEvRunConditionalErase, EvRunConditionalErase> {
     };
+
+    struct TEvFlushBackupReplies : TEventLocal<TEvFlushBackupReplies, EvFlushBackupReplies> {};
 
     struct TEvFlushConditionalEraseBatch : public TEventLocal<TEvFlushConditionalEraseBatch, EvFlushConditionalEraseBatch> {
         TInstant BatchStartTime;

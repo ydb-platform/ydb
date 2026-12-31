@@ -802,6 +802,9 @@ void TSchemeShard::Clear() {
     RevertedMigrations.clear();
 
     Operations.clear();
+    PendingBackupReplyOp = InvalidOperationId;
+    PendingBackupPrepared.clear();
+    BackupReplyFlushScheduled = false;
     Publications.clear();
     TxInFlight.clear();
 
@@ -6242,6 +6245,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvHive::TEvUpdateDomainReply, Handle);
 
         HFuncTraced(TEvDataShard::TEvProposeTransactionResult, Handle);
+        HFuncTraced(TEvPrivate::TEvFlushBackupReplies, Handle);
         HFuncTraced(TEvDataShard::TEvSchemaChanged, Handle);
         HFuncTraced(TEvDataShard::TEvStateChanged, Handle);
         HFuncTraced(TEvDataShard::TEvInitSplitMergeDestinationAck, Handle);
@@ -7819,6 +7823,39 @@ void TSchemeShard::Handle(NReplication::TEvController::TEvDropReplicationResult:
     Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
 }
 
+template <EventBasePtr TEvPtr>
+bool TSchemeShard::TryBatchBackupReply(TOperationId id, TEvPtr& ev, TVector<TEvPtr>& replies, ui32 limit, const TActorContext& ctx) {
+    if (limit <= 1) {
+        return false;
+    }
+
+    const auto* tx = FindTx(id);
+    if (!tx || (tx->TxType != TTxState::TxCopyTable && tx->TxType != TTxState::TxDropTable)
+            || !IsBackupTable(tx->TargetPathId)) {
+        return false;
+    }
+
+    if (PendingBackupReplyOp != id) {
+        FlushBackupReplies(ctx);
+        PendingBackupReplyOp = id;
+    }
+    replies.push_back(std::move(ev));
+    if (replies.size() >= Min<ui32>(limit, 256)) {
+        FlushBackupReplies(ctx);
+    } else if (!BackupReplyFlushScheduled) {
+        // Coalesce the replies already in the mailbox. A single queued event
+        // also drains any tail left after flushing full batches.
+        BackupReplyFlushScheduled = true;
+        ctx.Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvFlushBackupReplies>());
+    }
+    return true;
+}
+
+void TSchemeShard::Handle(TEvPrivate::TEvFlushBackupReplies::TPtr&, const TActorContext& ctx) {
+    BackupReplyFlushScheduled = false;
+    FlushBackupReplies(ctx);
+}
+
 void TSchemeShard::Handle(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, const TActorContext &ctx) {
     YDB_LOG_DEBUG_CTX(ctx, "Handle TEvProposeTransactionResult",
         {"schemeshard", TabletID()},
@@ -7845,7 +7882,12 @@ void TSchemeShard::Handle(TEvDataShard::TEvProposeTransactionResult::TPtr &ev, c
         );
         return;
     }
-    Execute(CreateTxOperationReply(TOperationId(txId, partId), ev), ctx);
+    const TOperationId id(txId, partId);
+    if (ev->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED &&
+        TryBatchBackupReply(id, ev, PendingBackupPrepared, AppData(ctx)->SchemeShardConfig.GetBackupPreparedBatchSize(), ctx)) {
+        return;
+    }
+    Execute(CreateTxOperationReply(id, ev), ctx);
 }
 
 void TSchemeShard::Handle(TEvSubDomain::TEvConfigureStatus::TPtr &ev, const TActorContext &ctx) {

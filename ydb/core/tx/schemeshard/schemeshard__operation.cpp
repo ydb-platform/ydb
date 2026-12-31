@@ -28,6 +28,9 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
+#include <array>
+#include <utility>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -769,10 +772,10 @@ struct TTxTypeFrom;
 #undef DefineTxTypeFromSpecialization
 
 
-template <class TEvType>
+template <class TEvType, class TReplies = std::array<typename TEvType::TPtr, 1>>
 struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     TOperationId OperationId;
-    typename TEvType::TPtr EvReply;
+    TReplies Replies;
     TSideEffects OnComplete;
     TMemoryChanges MemChanges;
     TStorageChanges DbChanges;
@@ -781,17 +784,25 @@ struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeS
         return TTxTypeFrom<TEvType>::TxType;
     }
 
-    TTxOperationReply(TSchemeShard* self, TOperationId id, typename TEvType::TPtr& ev)
+    TTxOperationReply(TSchemeShard* self, TOperationId id, TReplies&& replies)
         : TBase(self)
         , OperationId(id)
-        , EvReply(ev)
+        , Replies(std::move(replies))
     {
         Y_ABORT_UNLESS(TEvType::EventType != TEvPrivate::TEvOperationPlan::EventType);
         Y_ABORT_UNLESS(TEvType::EventType != TEvTxProcessing::TEvPlanStep::EventType);
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override {
+        for (auto& ev : Replies) {
+            ExecuteReply(ev, txc, ctx);
+        }
+        OnComplete.ApplyOnExecute(Self, txc, ctx);
+        DbChanges.Apply(Self, txc, ctx);
+        return true;
+    }
 
+    void ExecuteReply(typename TEvType::TPtr& ev, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) {
         auto findActiveSubOperation = [this](const TOperationId& operationId) -> ISubOperation::TPtr {
             if (auto found = Self->Operations.find(operationId.GetTxId()); found != Self->Operations.cend()) {
                 const auto operation = found->second;
@@ -804,8 +815,8 @@ struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeS
         };
 
         YDB_LOG_DEBUG_CTX(ctx,
-            TStringBuilder() << "TTxOperationReply<" << EvReply->GetTypeName() << "> execute",
-            {"message", ISubOperationState::DebugReply(EvReply)},
+            TStringBuilder() << "TTxOperationReply<" << ev->GetTypeName() << "> execute",
+            {"message", ISubOperationState::DebugReply(ev)},
         );
 
         ISubOperation::TPtr part = findActiveSubOperation(OperationId);
@@ -820,30 +831,26 @@ struct TTxOperationReply : public NTabletFlatExecutor::TTransactionBase<TSchemeS
                     {"subopPhase", "Run"},
                     {"subopState", part->CurrentStateName()},
                     {"subopStatePhase", "HandleReply"},
-                    {"event", EvReply->GetTypeName()},
+                    {"event", ev->GetTypeName()},
                     {"schemeshard", Self->TabletID()},
                 );
-                part->HandleReply(EvReply, context);
+                part->HandleReply(ev, context);
 
             } else {
                 YDB_LOG_WARN_CTX(ctx,
-                    TStringBuilder() << "TTxOperationReply<" << EvReply->GetTypeName() << "> execute: unknown operation or suboperation already done",
+                    TStringBuilder() << "TTxOperationReply<" << ev->GetTypeName() << "> execute: unknown operation or suboperation already done",
                     {"opId", OperationId},
                     {"schemeshard", Self->TabletID()},
                 );
 
-                OutOfScopeEventHandler<TEvType>(EvReply, context);
+                OutOfScopeEventHandler<TEvType>(ev, context);
             }
         }
-        OnComplete.ApplyOnExecute(Self, txc, ctx);
-        DbChanges.Apply(Self, txc, ctx);
-
-        return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_DEBUG_CTX(ctx,
-            TStringBuilder() << "TTxOperationReply<" << EvReply->GetTypeName() << "> complete",
+            TStringBuilder() << "TTxOperationReply<" << Replies.front()->GetTypeName() << "> complete",
             {"opId", OperationId},
             {"schemeshard", Self->TabletID()},
         );
@@ -951,7 +958,15 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationProgress(TOper
 template <EventBasePtr TEvPtr>
 NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationReply(TOperationId id, TEvPtr& ev) {
     using TEvType = typename EventTypeFromTEvPtr<TEvPtr>::type;
-    return new TTxOperationReply<TEvType>(this, id, ev);
+    return new TTxOperationReply<TEvType>(this, id, {std::move(ev)});
+}
+
+void TSchemeShard::FlushBackupReplies(const TActorContext& ctx) {
+    if (!PendingBackupPrepared.empty()) {
+        using TTx = TTxOperationReply<TEvDataShard::TEvProposeTransactionResult, decltype(PendingBackupPrepared)>;
+        Execute(new TTx(this, PendingBackupReplyOp, std::exchange(PendingBackupPrepared, {})), ctx);
+    }
+    PendingBackupReplyOp = InvalidOperationId;
 }
 
 #define DefineCreateTxOperationReplyFunc(NS, TEvType, ...) \

@@ -13,7 +13,6 @@
 
 #include <util/string/builder.h>
 #include <util/string/join.h>
-#include <util/system/compiler.h>
 
 #include <array>
 #include <cstdint>
@@ -45,15 +44,16 @@ public:
             case arrow::TimeUnit::SECOND:
                 break;
         }
-#if Y_HAS_BUILTIN(__builtin_mul_overflow)
+#ifdef __has_builtin
+#if __has_builtin(__builtin_mul_overflow)
         return !__builtin_mul_overflow(unitsCount, scale, out);
-#else
+#endif
+#endif
         if (unitsCount < INT64_MIN / scale || unitsCount > INT64_MAX / scale) {
             return false;
         }
         *out = unitsCount * scale;
         return true;
-#endif
     }
 
     const char* kind() const override { return "ts_int"; }

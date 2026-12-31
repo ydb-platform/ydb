@@ -12,7 +12,7 @@ Y_UNIT_TEST_SUITE(TMiniKQLProtoTest) {
     Y_UNIT_TEST(InvalidIntervalMinInt64) {
         TScopedAlloc alloc(__LOCATION__);
         TTypeEnvironment env(alloc);
-        TMemoryUsageHolder memInfo("InvalidIntervalMinInt64");
+        TMemoryUsageInfo memInfo("InvalidIntervalMinInt64");
         THolderFactory factory(alloc.Ref(), memInfo);
 
         Ydb::Value value;

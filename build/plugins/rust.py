@@ -34,6 +34,9 @@ def _RUST_BUILD_OUTPUT_CONFIGURE(unit: ymake.Unit):
     if script:
         unit.set(["_RUST_BUILD_SCRIPT_TOOL", '${tool:"' + script + '"}'])
         unit.set(["_RUST_BUILD_SCRIPT_FLAG", "--program"])
+        if unit.get("OS_DARWIN") == "yes" and unit.get("_RUST_MODE") == "target":
+            unit.onpeerdir(["build/internal/platform/macos_sdk"])
+            unit.set(["_RUST_TARGET_SDK", "--target-sdk=$MACOS_SDK_RESOURCE_GLOBAL"])
     tools = []
     for value in values(unit, "_RUST_BUILD_TOOLS"):
         name, path = value.split("=", 1)

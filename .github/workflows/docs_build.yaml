@@ -20,11 +20,51 @@ on:
         description: 'Pull Request number to build documentation'
         required: true
         type: string
+      head_sha:
+        description: 'Expected PR head commit (optional for manual builds)'
+        required: false
+        type: string
 
 jobs:
+  resolve-rebuild:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.target.outputs.pr }}
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - id: target
+        uses: actions/github-script@v8
+        env:
+          PR: ${{ inputs.pull_number }}
+          EXPECTED_SHA: ${{ inputs.head_sha }}
+        with:
+          script: |
+            if (!/^[1-9][0-9]*$/.test(process.env.PR)) throw new Error('Invalid PR number');
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR),
+            });
+            if (pr.state !== 'open' || (process.env.EXPECTED_SHA && process.env.EXPECTED_SHA !== pr.head.sha)) {
+              throw new Error('The requested PR revision is no longer current');
+            }
+            core.setOutput('pr', pr.number);
+            core.setOutput('sha', pr.head.sha);
+
   build-docs:
+    if: github.event_name == 'pull_request'
     permissions:
       contents: read
     uses: ydb-platform/ydb/.github/workflows/docs_build_core.yaml@main
+
+  rebuild-docs:
+    # The publisher reads this GitHub job name only for a trusted dispatch.
+    name: Rebuild PR ${{ needs.resolve-rebuild.outputs.pr }} at ${{ needs.resolve-rebuild.outputs.sha }}
+    needs: resolve-rebuild
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docs_build_core.yaml
     with:
-      pull_number: ${{ inputs.pull_number || '' }}
+      pull_number: ${{ needs.resolve-rebuild.outputs.pr }}
+      head_sha: ${{ needs.resolve-rebuild.outputs.sha }}

@@ -1,5 +1,6 @@
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -197,6 +198,45 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
         env.TestWaitNotification(runtime, txId);
 
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+    }
+
+    Y_UNIT_TEST(DropTableWithSequencesOverInFlightLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key"   Type: "Uint64" DefaultFromSequence: "seq1" }
+                Columns { Name: "value" Type: "Uint64" DefaultFromSequence: "seq2" }
+                KeyColumnNames: ["key"]
+            }
+            SequenceDescription { Name: "seq1" }
+            SequenceDescription { Name: "seq2" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        auto* inFlightCounter = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        inFlightCounter->SetType(COUNTER_IN_FLIGHT_OPS_TxDropSequence);
+        inFlightCounter->SetInFlightLimit(1);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TestDropTable(runtime, ++txId, "/MyRoot", "Table", {NKikimrScheme::StatusResourceExhausted});
+        env.TestWaitNotification(runtime, txId);
+
+        auto check = [&]() {
+            TestLs(runtime, "/MyRoot/Table", false, NLs::PathExist);
+            for (const auto& seq : {"seq1", "seq2"}) {
+                TestDescribeResult(DescribePrivatePath(runtime, TStringBuilder() << "/MyRoot/Table/" << seq), {
+                    NLs::PathExist,
+                    NLs::CheckPathState(),
+                });
+            }
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
     }
 
     Y_UNIT_TEST(CreateSequenceInsideIndexTableNotAllowed) {

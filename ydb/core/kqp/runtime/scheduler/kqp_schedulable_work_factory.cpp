@@ -53,6 +53,10 @@ TSchedulableWorkFactory::TSchedulableWorkFactory(NHdrf::NDynamic::TQueryPtr quer
     Y_ENSURE(Query);
 }
 
+bool TSchedulableWorkFactory::IsPoolConfigured() const {
+    return Query->GetParent()->GetStaticPool() != nullptr;
+}
+
 std::unique_ptr<NYql::NDq::IDqSchedulableWork> TSchedulableWorkFactory::CreateSchedulableWork() {
     return std::make_unique<TDqSchedulableWork>(TSchedulableOptions{
         .Query = Query,

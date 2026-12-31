@@ -12,6 +12,9 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/yql/providers/common/message_stream/async_io
+    ydb/core/kqp/runtime/scheduler
+    ydb/services/workload_manager
     ydb/core/fq/libs/config/protos
     ydb/core/fq/libs/metrics
     ydb/core/fq/libs/row_dispatcher/common

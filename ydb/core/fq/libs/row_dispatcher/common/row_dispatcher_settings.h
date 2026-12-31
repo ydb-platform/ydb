@@ -79,6 +79,7 @@ public:
         const NKikimrConfig::TStreamingQueriesConfig_TExternalStorageConfig& config, bool enableStructuredJsonParsing = false);
 
 private:
+    YDB_ACCESSOR_DEF(TString, ResourcePoolForSharedReading);
     YDB_ACCESSOR_MUTABLE(TCoordinatorSettings, Coordinator, {});
     YDB_ACCESSOR_MUTABLE(TCompileServiceSettings, CompileService, {});
     YDB_ACCESSOR_MUTABLE(TJsonParserSettings, JsonParser, {});

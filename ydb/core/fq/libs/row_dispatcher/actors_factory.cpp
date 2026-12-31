@@ -12,10 +12,10 @@ struct TActorFactory: public IActorFactory {
         NActors::TActorId rowDispatcherActorId, NActors::TActorId compileServiceActorId, ui32 partitionId, NYdb::TDriver driver,
         std::shared_ptr<NYdb::ICredentialsProviderFactory> credentialsProviderFactory, const ::NMonitoring::TDynamicCounterPtr& counters,
         const ::NMonitoring::TDynamicCounterPtr& countersRoot, const NYql::IPqStaticGateway::TPtr& pqGateway, ui64 maxBufferSize,
-        bool enableStreamingQueriesCounters) const override {
+        bool enableStreamingQueriesCounters, NYql::NDq::IDqSchedulableWorkFactoryPtr workFactory) const override {
         auto actorPtr = NFq::NewTopicSession(readGroup, topicPath, endpoint, database, config, functionRegistry, rowDispatcherActorId,
             compileServiceActorId, partitionId, std::move(driver), credentialsProviderFactory, counters, countersRoot, pqGateway, maxBufferSize,
-            enableStreamingQueriesCounters);
+            enableStreamingQueriesCounters, std::move(workFactory));
         return NActors::TActivationContext::Register(actorPtr.release(), {}, NActors::TMailboxType::HTSwap, Max<ui32>());
     }
 };

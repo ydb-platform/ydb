@@ -5,6 +5,7 @@
 #include <ydb/core/fq/libs/row_dispatcher/memory/memory_quota.h>
 #include <ydb/core/fq/libs/row_dispatcher/topic_session.h>
 #include <ydb/core/fq/libs/ydb/ydb.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/helpers.h>
@@ -12,6 +13,7 @@
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/library/testlib/pq_helpers/mock_pq_gateway.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+#include <ydb/library/yql/providers/common/message_stream/async_io/read_actor.h>
 #include <ydb/library/yql/providers/pq/gateway/native/yql_pq_gateway.h>
 #include <ydb/tests/fq/pq_async_io/ut_helpers.h>
 
@@ -60,6 +62,62 @@ public:
 
 private:
     mutable std::mutex Mutex;
+};
+
+class TTestCpuQuota: public IDqSchedulableWorkFactory {
+public:
+    struct TState {
+        std::atomic<bool> Allow = false;
+        std::atomic<bool> Executing = false;
+        std::atomic<ui32> Attempts = 0;
+        TActorId Observer;
+        TDuration Delay = TDuration::Hours(1);
+    };
+
+    std::shared_ptr<TState> State = std::make_shared<TState>();
+
+    class TWork: public IDqSchedulableWork {
+    public:
+        explicit TWork(std::shared_ptr<TState> state)
+            : State(std::move(state))
+        {
+        }
+
+        std::optional<TDuration> TryStartExecution(TMonotonic) override {
+            ++State->Attempts;
+            if (!State->Allow) {
+                TActivationContext::Send(State->Observer, std::make_unique<NActors::TEvents::TEvPing>());
+                return State->Delay;
+            }
+            UNIT_ASSERT(!State->Executing.exchange(true));
+            return std::nullopt;
+        }
+
+        void StopExecution() override {
+            State->Executing = false;
+        }
+
+        void NotifyResumed(bool) override {
+        }
+
+        void RegisterForResume(const TActorId&) override {
+        }
+
+        TWorkScope GetWorkScope() const override {
+            return {};
+        }
+
+    private:
+        std::shared_ptr<TState> State;
+    };
+
+    std::unique_ptr<IDqSchedulableWork> CreateSchedulableWork() override {
+        return std::make_unique<TWork>(State);
+    }
+
+    TWorkScope GetWorkScope() const override {
+        return {};
+    }
 };
 
 template <bool MockTopicSession>
@@ -112,7 +170,7 @@ public:
         TopicSession = Runtime.Register(NewTopicSession("read_group", topicPath, GetDefaultPqEndpoint(), GetDefaultPqDatabase(),
             TRowDispatcherSettings(Config).SetMemoryQuotaManager(MemoryQuotaManager), FunctionRegistry.Get(), RowDispatcherActorId,
             compileServiceActorId, 0, Driver, CredentialsProviderFactory, RowDispatcherCounters, MakeIntrusive<NMonitoring::TDynamicCounters>(),
-            !MockTopicSession ? CreatePqNativeGateway(pqServices) : MockPqGateway, 16000000, true)
+            !MockTopicSession ? CreatePqNativeGateway(pqServices) : MockPqGateway, 16000000, true, WorkFactory)
                                             .release());
         Runtime.EnableScheduleForActor(TopicSession);
     }
@@ -290,6 +348,7 @@ public:
 
 public:
     const NKikimr::NMiniKQL::IFunctionRegistry::TPtr FunctionRegistry;
+    IDqSchedulableWorkFactoryPtr WorkFactory;
     TString TopicPath;
     NActors::TActorId TopicSession;
     NActors::TActorId RowDispatcherActorId;
@@ -320,6 +379,96 @@ using TMockTopicFixture = TFixture<true>;
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TopicSessionTests) {
+    Y_UNIT_TEST_TWIN_F(SdkCallbacksWaitInOrder, SchedulerWakeup, TMockTopicFixture) {
+        auto factory = std::make_shared<TTestCpuQuota>();
+        WorkFactory = factory;
+        const auto observer = Runtime.AllocateEdgeActor();
+        factory->State->Observer = observer;
+        factory->State->Delay = SchedulerWakeup ? TDuration::Seconds(1) : TDuration::MilliSeconds(20);
+        Init("fake_topic");
+        for (ui64 sequence : { 1, 2 }) {
+            Runtime.Send(new IEventHandle(
+                TopicSession, observer, new NMessageStream::TEvExecuteMessageStreamCallback([state = factory->State, observer, sequence] {
+                    UNIT_ASSERT(state->Executing);
+                    TActivationContext::Send(new IEventHandle(observer, {}, new NActors::TEvents::TEvPong(), 0, sequence));
+                })));
+        }
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(observer, WAIT_TIMEOUT));
+        factory->State->Allow = true;
+        if constexpr (SchedulerWakeup) {
+            Runtime.Send(new IEventHandle(TopicSession, observer, NKqp::NScheduler::TSchedulableTask::GetResumeEvent().release()));
+        }
+        for (ui64 sequence : { 1, 2 }) {
+            auto done = Runtime.GrabEdgeEvent<NActors::TEvents::TEvPong>(observer, WAIT_TIMEOUT);
+            UNIT_ASSERT(done);
+            UNIT_ASSERT_VALUES_EQUAL(done->Cookie, sequence);
+        }
+        if constexpr (SchedulerWakeup) {
+            // Run a final callback after the original retry deadline. Only that
+            // callback may acquire quota once the queue has drained.
+            const auto attempts = factory->State->Attempts.load();
+            Runtime.GetActorSystem(0)->Schedule(factory->State->Delay + TDuration::MilliSeconds(50),
+                new IEventHandle(TopicSession, observer, new NMessageStream::TEvExecuteMessageStreamCallback([observer] {
+                    TActivationContext::Send(observer, std::make_unique<NActors::TEvents::TEvPong>());
+                })));
+            UNIT_ASSERT(Runtime.GrabEdgeEvent<NActors::TEvents::TEvPong>(observer, WAIT_TIMEOUT));
+            UNIT_ASSERT_VALUES_EQUAL(factory->State->Attempts.load(), attempts + 1);
+        }
+        PassAway();
+    }
+
+    Y_UNIT_TEST_F(TopicReadWaitsForCpuQuota, TMockTopicFixture) {
+        auto factory = std::make_shared<TTestCpuQuota>();
+        WorkFactory = factory;
+        const auto observer = Runtime.AllocateEdgeActor();
+        factory->State->Observer = observer;
+        Init("fake_topic");
+        StartSession(ReadActorId1, BuildSource(true));
+        PQWrite({ R"({"dt":100,"value":"value1"})" }, 42);
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(observer, WAIT_TIMEOUT));
+        UNIT_ASSERT_VALUES_EQUAL(MockReadSession->GetInflightEventsCount(), 2);
+        // The first queued read consumes the partition start event. The SDK callback
+        // must run before the next read takes the data batch.
+        Runtime.Send(new IEventHandle(TopicSession, observer,
+            new NMessageStream::TEvExecuteMessageStreamCallback([session = MockReadSession, state = factory->State, observer] {
+                UNIT_ASSERT(state->Executing);
+                UNIT_ASSERT_VALUES_EQUAL(session->GetInflightEventsCount(), 1);
+                TActivationContext::Send(observer, std::make_unique<NActors::TEvents::TEvPong>());
+            })));
+        factory->State->Allow = true;
+        Runtime.Send(new IEventHandle(TopicSession, observer, NKqp::NScheduler::TSchedulableTask::GetResumeEvent().release()));
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NActors::TEvents::TEvPong>(observer, WAIT_TIMEOUT));
+        ExpectMessageBatch(ReadActorId1, { JsonMessage(1) });
+        PassAway();
+    }
+
+    Y_UNIT_TEST_F(TimedJsonBatchWaitsForCpuQuota, TMockTopicFixture) {
+        auto factory = std::make_shared<TTestCpuQuota>();
+        WorkFactory = factory;
+        const auto observer = RowDispatcherActorId;
+        factory->State->Observer = observer;
+        factory->State->Allow = true;
+        Init("timed_json", std::numeric_limits<ui64>::max(), 0, {}, 1000);
+        StartSession(ReadActorId1, BuildSource(true));
+        PQWrite({ Json1 }, 42);
+        NTests::WaitFor(WAIT_TIMEOUT, "SDK batch consumed", [&] {
+            return MockReadSession->GetInflightEventsCount() == 0;
+        });
+
+        factory->State->Allow = false;
+        // A positive deadline event also wakes the real-thread runtime when no data arrives.
+        Runtime.GetActorSystem(0)->Schedule(TDuration::Seconds(3), new IEventHandle(observer, {}, new NActors::TEvents::TEvPong()));
+        TAutoPtr<IEventHandle> handle;
+        const auto [deadline, arrived] =
+            Runtime.GrabEdgeEvents<NActors::TEvents::TEvPong, TEvRowDispatcher::TEvNewDataArrived>(handle, WAIT_TIMEOUT);
+        UNIT_ASSERT(deadline && !arrived);
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(observer, WAIT_TIMEOUT));
+        factory->State->Allow = true;
+        Runtime.Send(new IEventHandle(TopicSession, observer, NKqp::NScheduler::TSchedulableTask::GetResumeEvent().release()));
+        ExpectMessageBatch(ReadActorId1, { JsonMessage(1) }, true, { 42 });
+        PassAway();
+    }
+
     Y_UNIT_TEST(FatalErrorWithLateCompileResponse) {
         NActors::TTestActorRuntime runtime;
         TAutoPtr<TAppPrepare> app = new TAppPrepare();

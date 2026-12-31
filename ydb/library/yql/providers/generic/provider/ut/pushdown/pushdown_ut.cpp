@@ -512,6 +512,127 @@ struct TPushdownFixture: public NUnitTest::TBaseFixture {
     }
 };
 
+struct TJsonPushdownFixture: public NUnitTest::TBaseFixture {
+    TExprContext Ctx;
+    TPosition Pos;
+    TCoArgument Row{ Ctx.NewArgument(Pos, "row") };
+    TExprNode::TPtr Doc = Ctx.NewCallable(Pos, "Member", { Row.Ptr(), Ctx.NewAtom(Pos, "doc") });
+    TExprNode::TPtr Variables = Ctx.NewCallable(Pos, "EmptyDict", {});
+    TExprNode::TPtr Null = Ctx.NewCallable(Pos, "Null", {});
+    TExprNode::TPtr DefaultMode = Ctx.NewAtom(Pos, "DefaultValue");
+    TExprNode::TPtr NullMode = Ctx.NewAtom(Pos, "Null");
+
+    TExprNode::TPtr Utf8(TStringBuf value) {
+        return Ctx.NewCallable(Pos, "Utf8", { Ctx.NewAtom(Pos, value) });
+    }
+
+    TExprNode::TPtr Value(const TExprNode::TPtr& input, TStringBuf type = {}) {
+        TExprNode::TListType args{ input, Utf8("$.score"), Variables, DefaultMode, Null, DefaultMode, Null };
+        if (type) {
+            args.push_back(Ctx.NewCallable(Pos, "DataType", { Ctx.NewAtom(Pos, type) }));
+        }
+        return Ctx.NewCallable(Pos, "JsonValue", std::move(args));
+    }
+
+    TExprNode::TPtr Query() {
+        return Ctx.NewCallable(Pos, "JsonQuery", { Doc, Utf8("$.item"), Variables, Ctx.NewAtom(Pos, "NoWrap"), NullMode, NullMode });
+    }
+
+    TExprNode::TPtr Exists(TStringBuf onError) {
+        auto handler = Ctx.NewCallable(Pos, "Just", { Ctx.NewCallable(Pos, "Bool", { Ctx.NewAtom(Pos, onError) }) });
+        return Ctx.NewCallable(Pos, "JsonExists", { Doc, Utf8("$.item"), Variables, handler });
+    }
+
+    void AssertUnsupported(const TExprNode::TPtr& node, TStringBuf reason) {
+        const TExprBase expr(node);
+        NPushdown::TPredicateNode predicate(expr);
+        NPushdown::CollectPredicates(Ctx, expr, predicate, Row, expr, NPq::TCommonPushdownSettings{});
+        UNIT_ASSERT(!predicate.CanBePushed);
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, Row, expr, NPq::TCommonPushdownSettings{}));
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT(!SerializeFilterPredicate(Ctx, expr, Row, &proto, error));
+        UNIT_ASSERT_C(error.Contains(reason), error);
+    }
+};
+
+Y_UNIT_TEST_SUITE_F(JsonPushdownTest, TJsonPushdownFixture) {
+    Y_UNIT_TEST(NestedQueryAndValue) {
+        const TExprBase value(Value(Query(), "Int32"));
+        NPq::TCommonPushdownSettings settings;
+        UNIT_ASSERT(NPushdown::TestExprForPushdown(Ctx, Row, value, settings));
+        settings.Enable(NPushdown::TSettings::EFeatureFlag::JsonPassthrough, false);
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, Row, value, settings));
+
+        const auto limit = Ctx.NewCallable(Pos, "Int32", { Ctx.NewAtom(Pos, "10") });
+        const TExprBase comparison(Ctx.NewCallable(Pos, ">", { value.Ptr(), limit }));
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, comparison, Row, &proto, error), error);
+        const auto& json = proto.comparison().left_value().json_value();
+        UNIT_ASSERT(json.returning_type().type_id() == Ydb::Type::INT32);
+        UNIT_ASSERT_STRINGS_EQUAL(json.json_path().typed_value().value().text_value(), "$.score");
+        const auto& query = json.json().json_query();
+        UNIT_ASSERT_STRINGS_EQUAL(query.json().column(), "doc");
+        UNIT_ASSERT_STRINGS_EQUAL(query.json_path().typed_value().value().text_value(), "$.item");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), R"sql((JSON_VALUE(JSON_QUERY(`doc`,"$.item"),"$.score" RETURNING Int32) > 10))sql");
+    }
+
+    Y_UNIT_TEST(DefaultValueType) {
+        const auto text = Utf8("high");
+        const TExprBase comparison(Ctx.NewCallable(Pos, "==", { Value(Doc), text }));
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, comparison, Row, &proto, error), error);
+        UNIT_ASSERT(!proto.comparison().left_value().json_value().has_returning_type());
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), R"sql((JSON_VALUE(`doc`,"$.score") = "high"))sql");
+    }
+
+    Y_UNIT_TEST(ReturningDateTypes) {
+        for (const TString type : { "Date", "Date32", "Datetime", "Datetime64", "Timestamp", "Timestamp64" }) {
+            const TExprBase value(Value(Doc, type));
+            UNIT_ASSERT(NPushdown::TestExprForPushdown(Ctx, Row, value, NPq::TCommonPushdownSettings{}));
+            const auto other = Ctx.NewCallable(Pos, "Member", { Row.Ptr(), Ctx.NewAtom(Pos, "cutoff") });
+            const TExprBase comparison(Ctx.NewCallable(Pos, ">", { value.Ptr(), other }));
+            NConnector::NApi::TPredicate proto;
+            TStringBuilder error;
+            UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, comparison, Row, &proto, error), error);
+            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(JSON_VALUE(`doc`,\"$.score\" RETURNING " + type + ") > `cutoff`)");
+        }
+    }
+
+    Y_UNIT_TEST(ExistsWithFalseOnError) {
+        const TExprBase exists(Exists("false"));
+        NPushdown::TPredicateNode predicate(exists);
+        NPushdown::CollectPredicates(Ctx, exists, predicate, Row, exists, NPq::TCommonPushdownSettings{});
+        UNIT_ASSERT(predicate.CanBePushed);
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, exists, Row, &proto, error), error);
+        UNIT_ASSERT(proto.bool_expression().value().has_json_exists());
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), R"sql(JSON_EXISTS(`doc`,"$.item"))sql");
+    }
+
+    Y_UNIT_TEST(UnsupportedOptions) {
+        const auto value = Value(Doc);
+        const auto query = Query();
+        AssertUnsupported(Ctx.ChangeChild(*value, TCoJsonValue::idx_OnEmptyMode, Ctx.NewAtom(Pos, "Error")), "EmptyMode");
+        AssertUnsupported(Ctx.ChangeChild(*value, TCoJsonValue::idx_OnErrorMode, Ctx.NewAtom(Pos, "Error")), "ErrorMode");
+        AssertUnsupported(Ctx.ChangeChild(*value, TCoJsonValue::idx_OnEmpty, Utf8("missing")), "OnEmpty");
+        AssertUnsupported(Ctx.ChangeChild(*value, TCoJsonValue::idx_OnError, Utf8("invalid")), "OnError");
+        AssertUnsupported(Ctx.ChangeChild(*query, TCoJsonQuery::idx_WrapMode, Ctx.NewAtom(Pos, "Wrap")), "WrapMode");
+        AssertUnsupported(Ctx.ChangeChild(*query, TCoJsonQuery::idx_OnEmpty, Ctx.NewAtom(Pos, "EmptyArray")), "OnEmpty");
+        AssertUnsupported(Ctx.ChangeChild(*query, TCoJsonQuery::idx_OnError, Ctx.NewAtom(Pos, "Error")), "OnError");
+        AssertUnsupported(Exists("true"), "OnError");
+        const auto boolType = Ctx.NewCallable(Pos, "DataType", { Ctx.NewAtom(Pos, "Bool") });
+        const auto unknown = Ctx.NewCallable(Pos, "Nothing", { Ctx.NewCallable(Pos, "OptionalType", { boolType }) });
+        AssertUnsupported(Ctx.NewCallable(Pos, "JsonExists", { Doc, Utf8("$.item"), Variables, unknown }), "OnError");
+        AssertUnsupported(Ctx.NewCallable(Pos, "JsonExists", { Doc, Utf8("$.item"), Variables }), "OnError");
+        const auto pair = Ctx.NewList(Pos, { Ctx.NewAtom(Pos, "x"), Utf8("key") });
+        AssertUnsupported(Ctx.ChangeChild(*value, TCoJsonQueryBase::idx_Variables, Ctx.NewCallable(Pos, "AsDict", { pair })), "PASSING");
+    }
+}
+
 Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
     Y_UNIT_TEST(ListLookupComparison) {
         const TPosition pos;

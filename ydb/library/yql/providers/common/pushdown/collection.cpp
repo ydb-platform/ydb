@@ -370,6 +370,15 @@ public:
         if (auto maybeData = node.Maybe<TCoDataCtor>()) {
             return IsSupportedDataType(maybeData.Cast());
         }
+        if (Settings.IsEnabled(EFlag::JsonPassthrough)) {
+            if (node.Maybe<TCoJsonQueryBase>()) {
+                const auto& jsonQueryBase = node.Cast<TCoJsonQueryBase>();
+                TStringBuilder err;
+                return (ExtractJsonValuePassthrough(jsonQueryBase, err) || ExtractJsonQueryPassthrough(jsonQueryBase, err) ||
+                           ExtractJsonExistsPassthrough(jsonQueryBase, err)) &&
+                       CheckExpressionNodeForPushdown(jsonQueryBase.Json()) && CheckExpressionNodeForPushdown(jsonQueryBase.JsonPath());
+            }
+        }
         if (Settings.IsEnabled(EFlag::JsonQueryOperators) && node.Maybe<TCoJsonQueryBase>()) {
             if (!node.Maybe<TCoJsonValue>()) {
                 return false;
@@ -650,6 +659,9 @@ private:
     }
 
     bool JsonExistsCanBePushed(const TCoJsonExists& jsonExists) {
+        if (Settings.IsEnabled(EFlag::JsonPassthrough)) {
+            return CheckExpressionNodeForPushdown(jsonExists);
+        }
         if (!Settings.IsEnabled(EFlag::JsonExistsOperator)) {
             return false;
         }
@@ -973,6 +985,122 @@ std::optional<TLikeSettings> ExtractLikeSettings(const NNodes::TExprBase& node)
         // Note: *all* callers will require changes by then
         return std::nullopt;
     }
+    return settings;
+}
+
+namespace {
+
+std::optional<TJsonPassthroughSettings> ExtractJsonPassthrough(const TCoJsonQueryBase& jsonQueryBase, TStringBuilder& err, TStringBuf prefix) {
+    if (!jsonQueryBase.Variables().Ptr()->IsCallable("EmptyDict")) {
+        err << prefix << "PASSING: " << jsonQueryBase.Variables().Ptr()->Dump();
+        return std::nullopt;
+    }
+    return TJsonPassthroughSettings{};
+}
+
+}   // namespace
+
+std::optional<TJsonPassthroughSettings> ExtractJsonValuePassthrough(const NNodes::TExprBase& node, TStringBuilder& err) {
+    constexpr TStringBuf prefix = "JSON_VALUE: Unsupported ";
+    const auto& maybeJsonValue = node.Maybe<TCoJsonValue>();
+    if (!maybeJsonValue) {
+        return std::nullopt;
+    }
+    const auto& jsonValue = maybeJsonValue.Cast();
+
+    auto settings = ExtractJsonPassthrough(jsonValue, err, prefix);
+    if (!settings) {
+        return std::nullopt;
+    }
+
+    if (const auto& emptyMode = jsonValue.OnEmptyMode().StringValue(); emptyMode != "DefaultValue") {
+        // TODO: "Error"
+        err << prefix << "EmptyMode: " << emptyMode;
+        return std::nullopt;
+    }
+    if (!jsonValue.OnEmpty().Maybe<TCoNull>()) {
+        // TODO: supported expression with DefaultValue
+        err << prefix << "OnEmpty: " << jsonValue.OnEmpty().Ptr()->Dump();
+        return std::nullopt;
+    }
+    if (const auto& errorMode = jsonValue.OnErrorMode().StringValue(); errorMode != "DefaultValue") {
+        // TODO: "Error"
+        err << prefix << "ErrorMode: " << errorMode;
+        return std::nullopt;
+    }
+    if (!jsonValue.OnError().Maybe<TCoNull>()) {
+        // TODO: supported expression with DefaultValue
+        err << prefix << "OnError: " << jsonValue.OnError().Ptr()->Dump();
+        return std::nullopt;
+    }
+
+    return settings;
+}
+
+std::optional<TJsonPassthroughSettings> ExtractJsonExistsPassthrough(const NNodes::TExprBase& node, TStringBuilder& err) {
+    constexpr TStringBuf prefix = "JSON_EXISTS: Unsupported ";
+    const auto& maybeJsonExists = node.Maybe<TCoJsonExists>();
+    if (!maybeJsonExists) {
+        return std::nullopt;
+    }
+    const auto& jsonExists = maybeJsonExists.Cast();
+
+    auto settings = ExtractJsonPassthrough(jsonExists, err, prefix);
+    if (!settings) {
+        return std::nullopt;
+    }
+
+    if (!jsonExists.OnError()) {
+        // TODO support ERROR ON ERROR
+        err << prefix << "OnError: " << "ERROR";
+        return std::nullopt;
+    } else {
+        if (const auto& maybeJust = jsonExists.OnError().Maybe<TCoJust>()) {
+            if (const auto& maybeBool = maybeJust.Cast().Input().Maybe<TCoBool>()) {
+                // support FALSE ON ERROR (default): (Just (Bool '"false"))
+                if (!FromString<bool>(maybeBool.Cast().Literal().StringValue())) {
+                    return settings;
+                }
+            }
+        }
+        // TODO support TRUE ON ERROR: (Just (Bool "true"))
+        // TODO support UNKNOWN ON ERROR: (Nothing (OptionalType (DataType '"Bool")))
+        err << prefix << "OnError: " << jsonExists.OnError().Raw()->Dump();
+        return std::nullopt;
+    }
+
+    return settings;
+}
+
+std::optional<TJsonPassthroughSettings> ExtractJsonQueryPassthrough(const NNodes::TExprBase& node, TStringBuilder& err) {
+    constexpr TStringBuf prefix = "JSON_QUERY: Unsupported ";
+    const auto& maybeJsonQuery = node.Maybe<TCoJsonQuery>();
+    if (!maybeJsonQuery) {
+        return std::nullopt;
+    }
+    const auto& jsonQuery = maybeJsonQuery.Cast();
+
+    auto settings = ExtractJsonPassthrough(jsonQuery, err, prefix);
+    if (!settings) {
+        return std::nullopt;
+    }
+
+    if (const auto& emptyMode = jsonQuery.OnEmpty().StringValue(); emptyMode != "Null") {
+        // TODO: support "Error"
+        err << prefix << "OnEmpty: " << emptyMode;
+        return std::nullopt;
+    }
+    if (const auto& errorMode = jsonQuery.OnError().StringValue(); errorMode != "Null") {
+        // TODO: support "Error"
+        err << prefix << "OnError: " << errorMode;
+        return std::nullopt;
+    }
+    if (const auto& wrapMode = jsonQuery.WrapMode().StringValue(); wrapMode != "NoWrap") {
+        // TODO: support "Wrap"
+        err << prefix << "WrapMode: " << wrapMode;
+        return std::nullopt;
+    }
+
     return settings;
 }
 

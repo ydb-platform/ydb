@@ -39,6 +39,9 @@ TString FormatStructMember(const TExpression::TStructMember& structMember);
 TString FormatTupleNth(const TExpression::TTupleNth& tupleNth);
 TString FormatListLookup(const TExpression::TListLookup& listIndex);
 TString FormatDictLookup(const TExpression::TDictLookup& dictIndex);
+TString FormatJsonExists(const TExpression::TJsonExists& jsonExists);
+TString FormatJsonQuery(const TExpression::TJsonQuery& jsonQuery);
+TString FormatJsonValue(const TExpression::TJsonValue& jsonValue);
 TString FormatMinOf(const TExpression::TMinOf& minOf);
 TString FormatMaxOf(const TExpression::TMaxOf& maxOf);
 TString FormatCurrentUtcTimestamp(const TExpression::TCurrentUtcTimestamp& currentUtcTimestamp);
@@ -99,6 +102,70 @@ bool SerializeLookup(const TCoLookup& lookup, TExpression* proto, TSerialization
     auto dictLookup = proto->mutable_dict_lookup();
     return SerializeExpression(lookup.Collection(), dictLookup->mutable_collection(), ctx, depth + 1) &&
            SerializeExpression(lookup.Lookup(), dictLookup->mutable_index(), ctx, depth + 1);
+}
+
+bool SerializeJsonExists(const TCoJsonExists& jsonExists, TExpression* proto, TSerializationContext& ctx, ui64 depth) {
+    if (!NPushdown::ExtractJsonExistsPassthrough(jsonExists, ctx.Err)) {
+        return false;
+    }
+    auto jsonExistsProto = proto->mutable_json_exists();
+    return SerializeExpression(jsonExists.Json(), jsonExistsProto->mutable_json(), ctx, depth + 1) &&
+           SerializeExpression(jsonExists.JsonPath(), jsonExistsProto->mutable_json_path(), ctx, depth + 1);
+}
+
+bool SerializeJsonQuery(const TCoJsonQuery& jsonQuery, TExpression* proto, TSerializationContext& ctx, ui64 depth) {
+    if (!NPushdown::ExtractJsonQueryPassthrough(jsonQuery, ctx.Err)) {
+        return false;
+    }
+    auto jsonQueryProto = proto->mutable_json_query();
+    return SerializeExpression(jsonQuery.Json(), jsonQueryProto->mutable_json(), ctx, depth + 1) &&
+           SerializeExpression(jsonQuery.JsonPath(), jsonQueryProto->mutable_json_path(), ctx, depth + 1);
+}
+
+bool SerializeJsonValue(const TCoJsonValue& jsonValue, TExpression* proto, TSerializationContext& ctx, ui64 depth) {
+    if (!NPushdown::ExtractJsonValuePassthrough(jsonValue, ctx.Err)) {
+        return false;
+    }
+    auto jsonValueProto = proto->mutable_json_value();
+    if (jsonValue.ReturningType()) {
+        auto returningType = jsonValueProto->mutable_returning_type();
+
+        if (auto maybeDataType = jsonValue.ReturningType().Maybe<TCoDataType>()) {
+            const auto& dataType = maybeDataType.Cast();
+            const auto& dataTypeStr = dataType.Type().StringValue();
+
+#define MATCH_TYPE(TYPE, PROTO)                                        \
+    if (dataTypeStr == #TYPE) {                                        \
+        returningType->set_type_id(Ydb::Type_PrimitiveTypeId_##PROTO); \
+    } else
+#define MATCH_TYPE_INT(SIZE) MATCH_TYPE(Int##SIZE, INT##SIZE) MATCH_TYPE(Uint##SIZE, UINT##SIZE)
+#define MATCH_TYPE_OPT(TYPE, PROTO, OPT) MATCH_TYPE(TYPE, PROTO) MATCH_TYPE(TYPE##OPT, PROTO##OPT)
+            MATCH_TYPE(Bool, BOOL)
+            MATCH_TYPE_INT(8)
+            MATCH_TYPE_INT(16)
+            MATCH_TYPE_INT(32)
+            MATCH_TYPE_INT(64)
+            MATCH_TYPE(Float, FLOAT)
+            MATCH_TYPE(Double, DOUBLE)
+            MATCH_TYPE_OPT(Date, DATE, 32)
+            MATCH_TYPE_OPT(Datetime, DATETIME, 64)
+            MATCH_TYPE_OPT(Timestamp, TIMESTAMP, 64)
+            MATCH_TYPE(String, STRING)
+            MATCH_TYPE(Utf8, UTF8)
+            {
+                ctx.Err << "JSON_VALUE: Unsupported RETURNING DataType: " << dataTypeStr;
+                return false;
+            }
+#undef MATCH_TYPE_OPT
+#undef MATCH_TYPE_INT
+#undef MATCH_TYPE
+        } else {
+            ctx.Err << "JSON_VALUE: Unsupported RETURNING: " << jsonValue.ReturningType().Raw()->Dump();
+            return false;
+        }
+    }
+    return SerializeExpression(jsonValue.Json(), jsonValueProto->mutable_json(), ctx, depth + 1) &&
+           SerializeExpression(jsonValue.JsonPath(), jsonValueProto->mutable_json_path(), ctx, depth + 1);
 }
 
 bool SerializeLambdaArgument(const TExprBase& node, TExpression* proto, TSerializationContext& ctx) {
@@ -368,6 +435,15 @@ bool SerializeExpression(const TExprBase& expression, TExpression* proto, TSeria
         index->mutable_type()->set_type_id(Ydb::Type::UINT64);
         index->mutable_value()->set_uint64_value(0);
         return SerializeExpression(list.Cast(), lookup->mutable_collection(), ctx, depth + 1);
+    }
+    if (auto jsonExists = expression.Maybe<TCoJsonExists>()) {
+        return SerializeJsonExists(jsonExists.Cast(), proto, ctx, depth);
+    }
+    if (auto jsonQuery = expression.Maybe<TCoJsonQuery>()) {
+        return SerializeJsonQuery(jsonQuery.Cast(), proto, ctx, depth);
+    }
+    if (auto jsonValue = expression.Maybe<TCoJsonValue>()) {
+        return SerializeJsonValue(jsonValue.Cast(), proto, ctx, depth);
     }
     if (auto coalesce = expression.Maybe<TCoCoalesce>()) {
         return SerializeCoalesceExpression(coalesce.Cast(), proto, ctx, depth);
@@ -641,6 +717,18 @@ bool SerializeLookup(const TCoLookup& Lookup, TPredicate* proto, TSerializationC
     return SerializeLookup(Lookup, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
 }
 
+bool SerializeJsonExists(const TCoJsonExists& jsonExists, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
+    return SerializeJsonExists(jsonExists, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
+}
+
+bool SerializeJsonQuery(const TCoJsonQuery& jsonQuery, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
+    return SerializeJsonQuery(jsonQuery, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
+}
+
+bool SerializeJsonValue(const TCoJsonValue& jsonValue, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
+    return SerializeJsonValue(jsonValue, proto->mutable_bool_expression()->mutable_value(), ctx, depth);
+}
+
 bool SerializeRegexp(const TCoUdf& regexp, const TExprNode::TListType& children, TPredicate* proto, TSerializationContext& ctx, ui64 depth) {
     if (children.size() != 2) {
         ctx.Err << "expected exactly one argument for UDF function Re2.Grep, but got: " << children.size() - 1;
@@ -718,6 +806,15 @@ bool SerializePredicate(const TExprBase& predicate, TPredicate* proto, TSerializ
     if (auto lookup = predicate.Maybe<TCoLookup>()) {
         return SerializeLookup(lookup.Cast(), proto, ctx, depth);
     }
+    if (auto jsonValue = predicate.Maybe<TCoJsonValue>()) {
+        return SerializeJsonValue(jsonValue.Cast(), proto, ctx, depth);
+    }
+    if (auto jsonExists = predicate.Maybe<TCoJsonExists>()) {
+        return SerializeJsonExists(jsonExists.Cast(), proto, ctx, depth);
+    }
+    if (auto jsonQuery = predicate.Maybe<TCoJsonQuery>()) {
+        return SerializeJsonQuery(jsonQuery.Cast(), proto, ctx, depth);
+    }
     if (auto exists = predicate.Maybe<TCoExists>()) {
         return SerializeExists(exists.Cast(), proto, ctx, false, depth);
     }
@@ -761,6 +858,29 @@ TString FormatListLookup(const TExpression::TListLookup& listLookup) {
 
 TString FormatDictLookup(const TExpression::TDictLookup& dictLookup) {
     return TStringBuilder() << '(' << FormatExpression(dictLookup.collection()) << ')' << "[" << FormatExpression(dictLookup.index()) << "]";
+}
+
+TString FormatJsonExists(const TExpression::TJsonExists& jsonExists) {
+    TStringBuilder res;
+    res << "JSON_EXISTS(" << FormatExpression(jsonExists.json()) << ',' << FormatExpression(jsonExists.json_path());
+    res << ")";
+    return res;
+}
+
+TString FormatJsonQuery(const TExpression::TJsonQuery& jsonQuery) {
+    TStringBuilder res;
+    res << "JSON_QUERY(" << FormatExpression(jsonQuery.json()) << ',' << FormatExpression(jsonQuery.json_path()) << ")";
+    return res;
+}
+
+TString FormatJsonValue(const TExpression::TJsonValue& jsonValue) {
+    TStringBuilder res;
+    res << "JSON_VALUE(" << FormatExpression(jsonValue.json()) << ',' << FormatExpression(jsonValue.json_path());
+    if (jsonValue.has_returning_type()) {
+        res << " RETURNING " << FormatType(jsonValue.returning_type());
+    }
+    res << ")";
+    return res;
 }
 
 TString FormatValue(const Ydb::Value& value) {
@@ -814,8 +934,14 @@ TString FormatPrimitiveType(const Ydb::Type::PrimitiveTypeId& typeId) {
             return "Float";
         case Ydb::Type::DOUBLE:
             return "Double";
+        case Ydb::Type::DATETIME:
+            return "Datetime";
+        case Ydb::Type::DATETIME64:
+            return "Datetime64";
         case Ydb::Type::TIMESTAMP:
             return "Timestamp";
+        case Ydb::Type::TIMESTAMP64:
+            return "Timestamp64";
         case Ydb::Type::INTERVAL:
             return "Interval";
         case Ydb::Type::STRING:
@@ -826,6 +952,8 @@ TString FormatPrimitiveType(const Ydb::Type::PrimitiveTypeId& typeId) {
             return "Json";
         case Ydb::Type::DATE:
             return "Date";
+        case Ydb::Type::DATE32:
+            return "Date32";
         default:
             throw yexception() << "Failed to format primitive type, type case " << static_cast<ui64>(typeId) << " is not supported";
     }
@@ -1010,6 +1138,12 @@ TString FormatExpression(const TExpression& expression) {
             return FormatListLookup(expression.list_lookup());
         case TExpression::kDictLookup:
             return FormatDictLookup(expression.dict_lookup());
+        case TExpression::kJsonExists:
+            return FormatJsonExists(expression.json_exists());
+        case TExpression::kJsonQuery:
+            return FormatJsonQuery(expression.json_query());
+        case TExpression::kJsonValue:
+            return FormatJsonValue(expression.json_value());
         case TExpression::kMinOf:
             return FormatMinOf(expression.min_of());
         case TExpression::kMaxOf:

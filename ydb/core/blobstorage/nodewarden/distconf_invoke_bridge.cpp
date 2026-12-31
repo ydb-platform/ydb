@@ -374,14 +374,27 @@ namespace NKikimr::NStorage {
         const auto& state = value->GetClusterState();
         auto request = cmd;
         auto& target = *request.MutableNewClusterState();
-        if (state.PerPileStateSize() != target.PerPileStateSize() || value->GetClusterStateDetails().HasPendingPileOperation()) {
+        const auto& details = value->GetClusterStateDetails();
+        using TState = NKikimrBridge::TClusterState;
+        const auto samePile = [&](TBridgePileId id) {
+            if (NBridge::GetPileState(state, id) == TState::INACTIVE || id == NBridge::GetPendingPileOperationPileId(details)) {
+                return false;
+            }
+            const auto& original = Self->BridgeInfo->Piles[id.GetPileIndex()];
+            const auto& recovered = details.GetPileRegistry().GetPiles(id.GetPileIndex());
+            return original.Name == recovered.GetName() && original.AddedGeneration == recovered.GetAddedGeneration();
+        };
+        if (details.GetPileRegistry().PilesSize() != state.PerPileStateSize() || NBridge::IsRollbackPending(details)
+                || !std::ranges::all_of(DisconnectingPiles, samePile)
+                || !samePile(TBridgePileId::FromProto(&target, &TState::GetPrimaryPile))
+                || !samePile(TBridgePileId::FromProto(&target, &TState::GetPromotedPile))
+                || (cmd.HasExpectedGeneration() && state.PerPileStateSize() != target.PerPileStateSize())) {
             throw TExRace() << "Bridge membership changed while preparing failover";
         }
         if (!cmd.HasExpectedGeneration()) {
-            for (ui32 i = 0; i < state.PerPileStateSize(); ++i) {
-                if (!DisconnectingPiles.contains(TBridgePileId::FromPileIndex(i))) {
-                    target.SetPerPileState(i, state.GetPerPileState(i));
-                }
+            *target.MutablePerPileState() = state.GetPerPileState();
+            for (const auto id : DisconnectingPiles) {
+                target.SetPerPileState(id.GetPileIndex(), TState::DISCONNECTED);
             }
             target.SetGeneration(state.GetGeneration());
         }

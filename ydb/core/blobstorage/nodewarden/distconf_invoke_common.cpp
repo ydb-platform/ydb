@@ -923,10 +923,11 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig *propositionBase, bool fromBootstrap) {
         const bool voting = Self->UsesConfigBallot(*Self->StorageConfig);
         if (voting && PropositionMode == EPropositionMode::Normal && DisconnectingPiles.empty()) {
-            // Once accepted, a transfer may need this disk to commit. Check the spare
-            // before asking the source group to vote. The read itself is not a vote.
-            const auto source = GetAllConfigVoters(*Self->StorageConfig);
-            const auto target = GetAllConfigVoters(*config);
+            const auto source = GetVotersInRetainedPiles(*Self->StorageConfig, *config);
+            const auto target = GetVotersInRetainedPiles(*config, *Self->StorageConfig);
+            if (!target.DisksSize()) {
+                throw TExError() << "Invalid static group layout for configuration voting";
+            }
             TEvScatter check;
             for (const auto& disk : target.GetDisks()) {
                 if (std::ranges::none_of(source.GetDisks(), [&](const auto& old) { return SameConfigVoter(disk, old); })) {
@@ -936,19 +937,42 @@ namespace NKikimr::NStorage {
                     *check.MutableVotingLayout()->AddDisks() = disk;
                 }
             }
+            const auto spare = check.HasVotingLayout() ? std::make_optional(check.GetVotingLayout().GetDisks(0)) : std::nullopt;
+            std::vector<TBridgePileId> joining;
+            const auto& state = config->GetClusterState();
+            for (ui32 i = 0; i < state.PerPileStateSize(); ++i) {
+                const auto id = TBridgePileId::FromPileIndex(i);
+                if (NBridge::PileStateTraits(state.GetPerPileState(i)).RequiresConfigQuorum &&
+                        !NBridge::PileStateTraits(NBridge::GetPileState(Self->StorageConfig->GetClusterState(), id)).RequiresConfigQuorum) {
+                    joining.push_back(id);
+                    check.MutableVotingLayout()->MergeFrom(GetConfigVoters(*config, id));
+                }
+            }
             const bool exit = !config->GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
             if (exit || check.HasVotingLayout()) {
                 check.MutableCollectConfigs()->SetMetadataOnly(true);
-                const auto spare = check.HasVotingLayout() ? std::make_optional(check.GetVotingLayout().GetDisks(0)) : std::nullopt;
                 const TStorageConfigMeta base(*Self->StorageConfig);
                 auto savedBase = propositionBase ? std::make_optional(*propositionBase) : std::nullopt;
-                return IssueScatterTask(std::move(check), [this, spare, base, config = *config, mindPrev,
+                return IssueScatterTask(std::move(check), [this, spare, joining = std::move(joining), base, config = *config, mindPrev,
                         savedBase = std::move(savedBase), fromBootstrap](TEvGather* res) mutable {
                     if (base != TStorageConfigMeta(*Self->StorageConfig) || !Self->HasPreparedBallot()) {
                         throw TExRace() << "Configuration changed while checking configuration disks";
                     }
                     const auto& collected = res->GetCollectConfigs();
-                    if (spare) {
+                    if (!joining.empty()) {
+                        auto disks = GetCommittedDisks(collected, base);
+                        for (const auto id : joining) {
+                            if (!HasCommitQuorum(config, GetConfigVoters(config, id), disks, *Self->Cfg, nullptr, id)) {
+                                if (!std::holds_alternative<TProposeConfig>(Query)) {
+                                    throw TExNoQuorum() << "The joining pile has not persisted the current configuration";
+                                }
+                                // Empty disks need the root to serve RequireFresh before they can vote.
+                                Self->ConnectedUnsyncedPiles.erase(id);
+                                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ScheduleConfigPropagationRetry);
+                                return Finish(TResult::OK, std::nullopt);
+                            }
+                        }
+                    } else if (spare) {
                         const bool ready = std::ranges::any_of(collected.GetCommittedConfigs(), [&](const auto& group) {
                             return TStorageConfigMeta(group.GetConfig()) == base && std::ranges::any_of(group.GetDisks(),
                                 [&](const auto& disk) { return disk.HasGuid() && SameConfigVoter(disk, *spare); });

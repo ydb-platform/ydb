@@ -1824,6 +1824,9 @@ namespace NKikimr::NStorage {
         if (!Scepter && IsBridged()) {
             BridgeConfigCheckPending = true;
         } else if (Scepter && SelfManagementEnabled && CommittedStorageConfig) {
+            if (IsBridged() && UsesConfigBallot(*StorageConfig)) {
+                QuorumValid = false;
+            }
             if (ConfigRecoveryRequired) {
                 ScheduleConfigRecovery();
             } else {

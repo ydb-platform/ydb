@@ -22,12 +22,45 @@
 #define REJOIN(m) (PAIR(A(m)) && PAIR(B(m)) && PAIR(C(m)))
 #endif
 
+/* Reuse one pile slot: A survives, B and C are the old and new disks of that slot. */
+mtype = { INACTIVE, DISCONNECTED, NOT_SYNCHRONIZED_1, NOT_SYNCHRONIZED_2 };
+#ifdef VOTE_WHEN_ALLOCATED
+#define VOTERS(state, group) ((state) != INACTIVE -> (group) : 0)
+#elif defined(SKIP_REJOIN_COMMIT)
+#define VOTERS(state, group) 0
+#else
+#define VOTERS(state, group) ((state) == NOT_SYNCHRONIZED_2 -> (group) : 0)
+#endif
+
+inline replace_pile(replies, nextRead) {
+    short removed, added, source, target;
+    byte acks, recovered;
+    removed = VOTERS(DISCONNECTED, 7 << 3);
+    added = VOTERS(DISCONNECTED, 7 << 6);
+    source = VOTERS(NOT_SYNCHRONIZED_1, 7 << 6);
+    target = VOTERS(NOT_SYNCHRONIZED_2, 7 << 6);
+    assert(removed == VOTERS(INACTIVE, 0) && removed == added && added == source);
+    acks = C(replies & target);
+#ifdef REUSE_SLOT
+    acks = acks | B(replies);
+#endif
+    /* Accept on A alone is sufficient only while the voter set is unchanged.
+     * After Commit, the new pile must be able to recover without A. */
+    if
+    :: PAIR(A(replies)) && (source == target || PAIR(acks)) && PAIR(C(nextRead)) ->
+        recovered = C(replies) & C(nextRead);
+        assert(recovered)
+    :: else -> skip
+    fi
+}
+
 init {
     short votes, prepare;
     byte surviving, rejoined;
     atomic {
         select(votes : 0 .. 511);
         select(prepare : 0 .. 511);
+        replace_pile(votes, prepare);
         if
         :: QUORUM(votes) && QUORUM(prepare) -> assert(votes & prepare)
 #ifdef OPPOSITE

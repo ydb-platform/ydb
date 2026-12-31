@@ -13449,7 +13449,7 @@ selector_config: []
     }
 
     enum class EBridgeFailoverRecovery { Committed, CommitBarrier, AcceptedUpdate, AcceptedFailover, PendingFailover,
-        EnablingLeases, DisablingLeases, InterruptedRejoin };
+        EnablingLeases, DisablingLeases, InterruptedRejoin, RemovedPile, RecreatedPile };
 
     void CheckBridgeFailoverRecovery(EBridgeFailoverRecovery scenario) {
         TCommitConfirmationFixture fixture(true, 8);
@@ -13458,6 +13458,7 @@ selector_config: []
             || scenario == EBridgeFailoverRecovery::PendingFailover;
         const bool voting = scenario != EBridgeFailoverRecovery::Committed && scenario != EBridgeFailoverRecovery::CommitBarrier;
         const bool rejoining = scenario == EBridgeFailoverRecovery::InterruptedRejoin;
+        const bool stalePile = scenario == EBridgeFailoverRecovery::RemovedPile || scenario == EBridgeFailoverRecovery::RecreatedPile;
         using TState = NKikimrBridge::TClusterState;
         if (rejoining) {
             auto* state = fixture.Config.MutableClusterState();
@@ -13510,7 +13511,19 @@ selector_config: []
                 previous.MutableClusterStateDetails()->ClearLocalGetBlock();
             }
         }
-        if (voting) {
+        if (stalePile) {
+            previous.SetGeneration(5);
+            auto* state = previous.MutableClusterState();
+            state->SetGeneration(4);
+            if (scenario == EBridgeFailoverRecovery::RemovedPile) {
+                state->SetPerPileState(1, TState::DISCONNECTED);
+                UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::RemoveBridgePileFromConfig(&previous, TBridgePileId::FromPileIndex(1)));
+            } else {
+                previous.MutableClusterStateDetails()->MutablePileRegistry()->MutablePiles(1)->SetAddedGeneration(3);
+            }
+            NStorage::UpdateClusterStateGuid(state);
+            NStorage::TDistributedConfigKeeper::UpdateFingerprint(&previous);
+        } else if (voting) {
             UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::PrepareProposition(previous, fixture.Config));
             NKikimrBlobStorage::TConfigBallot ballot;
             ballot.SetRound(7);
@@ -13564,12 +13577,23 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig()
             .GetFingerprint(), fixture.Config.GetFingerprint());
         UNIT_ASSERT(HasTestConfigQuorum(failover, {1, 2, 3, 4}, &bridge));
+        if (stalePile) {
+            for (ui32 nodeId : {2, 3}) {
+                *fixture.Metadata(nodeId).MutableCommittedStorageConfig() = previous;
+            }
+        }
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         edge = runtime.AllocateEdgeActor(1);
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         *request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState() = failover.GetClusterState();
         runtime.Send(IEventHandle::New(fixture.Keepers.front(), edge, request.release()), 1);
         UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(35)));
+        if (stalePile) {
+            UNIT_ASSERT_C(response->GetStatus() == TResult::RACE, response->DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response->GetErrorReason(), "Bridge membership changed");
+            UNIT_ASSERT(sawPrepare);
+            return;
+        }
         UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->DebugString());
         const auto winner = QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(sawPrepare, voting);
@@ -13634,6 +13658,10 @@ selector_config: []
 
     Y_UNIT_TEST(BridgeVotingFailoverDuringRejoin) {
         CheckBridgeFailoverRecovery(EBridgeFailoverRecovery::InterruptedRejoin);
+    }
+
+    Y_UNIT_TEST_TWIN(BridgeVotingFailoverRejectsStalePile, recreated) {
+        CheckBridgeFailoverRecovery(recreated ? EBridgeFailoverRecovery::RecreatedPile : EBridgeFailoverRecovery::RemovedPile);
     }
 
     Y_UNIT_TEST_TWIN(BridgeVotingFailoverTransfersAcceptedMove, withChild) {

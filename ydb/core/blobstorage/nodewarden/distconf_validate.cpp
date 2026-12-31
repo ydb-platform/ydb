@@ -204,14 +204,14 @@ namespace NKikimr::NStorage {
 
     static std::optional<TString> ValidateConfigVoterUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed, bool switchVoting) {
-        const auto after = GetAllConfigVoters(proposed);
+        const auto after = GetVotersInRetainedPiles(proposed, current);
         if (!after.DisksSize()) {
             return "Configuration voting requires one static group on configured disks";
         }
         if (!proposed.HasClusterState() && !switchVoting) {
             return {};
         }
-        const auto before = GetAllConfigVoters(current);
+        const auto before = GetVotersInRetainedPiles(current, proposed);
         if (switchVoting && (!HasSameConfiguredDrives(current, proposed) || !SameConfigVoters(before, after))) {
             return "Switch configuration voting separately from changing the disk list or static group";
         }
@@ -225,7 +225,10 @@ namespace NKikimr::NStorage {
         using TState = NKikimrBridge::TClusterState;
         const auto& oldState = current.GetClusterState();
         const auto& newState = proposed.GetClusterState();
+        const auto& oldRegistry = current.GetClusterStateDetails().GetPileRegistry();
+        const auto& newRegistry = proposed.GetClusterStateDetails().GetPileRegistry();
         bool quorumChanged = false;
+        bool membershipChanged = false;
         for (size_t i = 0; i < Max(oldState.PerPileStateSize(), newState.PerPileStateSize()); ++i) {
             const auto id = TBridgePileId::FromPileIndex(i);
             const auto from = NBridge::GetPileState(oldState, id);
@@ -233,18 +236,36 @@ namespace NKikimr::NStorage {
             if (from == TState::INACTIVE && to == TState::INACTIVE) {
                 continue;
             }
-            if (from == TState::INACTIVE || to == TState::INACTIVE ||
-                    current.GetClusterStateDetails().GetPileRegistry().GetPiles(i).GetName() !=
-                    proposed.GetClusterStateDetails().GetPileRegistry().GetPiles(i).GetName()) {
-                return "Disable configuration voting before changing the set of static group piles";
-            }
             if (switchVoting && (from != TState::SYNCHRONIZED || to != TState::SYNCHRONIZED)) {
                 return "Switch voting only with all piles synchronized";
+            }
+            if (i >= oldRegistry.PilesSize() || i >= newRegistry.PilesSize() ||
+                    oldRegistry.GetPiles(i).GetName() != newRegistry.GetPiles(i).GetName()) {
+                return "Cannot rename a provisioned pile";
+            }
+            const auto added = newRegistry.GetPiles(i).GetAddedGeneration();
+            if (added != (from == TState::INACTIVE ? newState.GetGeneration() : oldRegistry.GetPiles(i).GetAddedGeneration())) {
+                return "Unexpected pile creation generation";
+            }
+            if (from == TState::INACTIVE || to == TState::INACTIVE) {
+                using TOp = NKikimrBridge::TClusterStateDetails::TPendingPileOperation;
+                const bool adding = from == TState::INACTIVE;
+                const auto& details = (adding ? proposed : current).GetClusterStateDetails();
+                if (membershipChanged || (adding ? to : from) != TState::DISCONNECTED ||
+                        NBridge::GetPendingPileOperationPileId(details) != id ||
+                        details.GetPendingPileOperation().GetKind() != (adding ? TOp::ADD : TOp::REMOVE)) {
+                    return "Only AddPile and RemovePile can change a disconnected pile's static group membership";
+                }
+                membershipChanged = true;
+                continue;
             }
             quorumChanged |= NBridge::PileStateTraits(from).RequiresConfigQuorum
                 != NBridge::PileStateTraits(to).RequiresConfigQuorum;
         }
 
+        if (membershipChanged && (quorumChanged || !SameConfigVoters(before, after))) {
+            return "Add or remove a pile separately from changing the voting quorum";
+        }
         THashMap<ui64, const TConfigVoter*> previous;
         for (const auto& disk : before.GetDisks()) {
             previous.emplace(disk.GetGuid(), &disk);

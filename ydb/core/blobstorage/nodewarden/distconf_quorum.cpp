@@ -203,8 +203,11 @@ namespace NKikimr::NStorage {
         });
     }
 
-    NKikimrBlobStorage::TConfigVoters GetAllConfigVoters(const NKikimrBlobStorage::TStorageConfig& config) {
-        return GetConfigVotersImpl(config, [](TBridgePileId) { return true; });
+    NKikimrBlobStorage::TConfigVoters GetVotersInRetainedPiles(const NKikimrBlobStorage::TStorageConfig& config,
+            const NKikimrBlobStorage::TStorageConfig& other) {
+        return GetConfigVotersImpl(config, [&](TBridgePileId id) {
+            return NBridge::GetPileState(other.GetClusterState(), id) != NKikimrBridge::TClusterState::INACTIVE;
+        });
     }
 
     bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs) {
@@ -263,9 +266,10 @@ namespace NKikimr::NStorage {
     }
 
     bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigVoters& voters,
-            std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out) {
+            std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out,
+            TBridgePileId singleBridgePileId) {
         return HasVoterMajority(voters, disks, out)
-            && HasStorageQuorum(config, disks, TBridgePileId(), nwConfig, false, out, "commit").value_or(false);
+            && HasStorageQuorum(config, disks, singleBridgePileId, nwConfig, false, out, "commit").value_or(false);
     }
 
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,

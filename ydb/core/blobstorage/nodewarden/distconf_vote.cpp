@@ -71,7 +71,8 @@ namespace NKikimr::NStorage {
         if (!LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig) || !MetadataByPath.contains(path)) {
             return;
         }
-        const auto voters = GetConfigVoters(*LocalCommittedStorageConfig);
+        const auto voters = GetConfigVoters(*LocalCommittedStorageConfig,
+            BridgeInfo ? BridgeInfo->SelfNodePile->BridgePileId : TBridgePileId());
         for (const auto& disk : voters.GetDisks()) {
             if (disk.GetNodeId().GetNodeId() == SelfId().NodeId() && disk.GetPath() == path) {
                 PersistConfig({}, {path});

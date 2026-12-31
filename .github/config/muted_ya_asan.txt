@@ -80,13 +80,11 @@ ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeFromColumn-ColumnStor
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer+ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer-ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeWithRandom-ColumnStore
-ydb/core/kqp/ut/rbo/effects KqpRboOlapEffects.BufferedRowSinkStartsAfterDirectOlapSink-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsAlterDependencySetAndDrop+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsAlterDependencySetAndDrop-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsNonKeyVirtualSerialDependency+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsNonKeyVirtualSerialDependency-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsPartialUpsertAndReplace+NewRbo
-ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsPartialUpsertAndReplace-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct+ColumnStore
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct-ColumnStore
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.RowTableFallbackPreservesTempTables
@@ -120,7 +118,6 @@ ydb/core/kqp/ut/tx unittest.[*/*] chunk
 ydb/core/kqp/ut/view TCreateAndDropViewTest.CallDropViewOnTable
 ydb/core/kqp/ut/view TCreateAndDropViewTest.DropViewIfExists
 ydb/core/kqp/ut/view TSelectFromViewTest.LeftJoinViewsWithNoMatch
-ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests
 ydb/core/mon/ut unittest.sole chunk
@@ -226,7 +223,6 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTabl
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneBeforeJoinAddsNoTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneRequestedNoPartitionAlter
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAfterUnseenReplacementWithoutDirectoryAccess
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropWithoutDirectoryAccessRemovesConsumer
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPartitionAlterFailsOnlyTheTopic
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPartitionAlterFailsReplicationUnderStrictPolicy
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPauseDetachIsNotPaused
@@ -287,7 +283,6 @@ ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fu
 ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId.test_compact_json_row_id_across_rolls[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-lax]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
-ydb/tests/compatibility/indexes test_unique_index.py.TestUniqueIndex.test_unique_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/sqs test_ymq_boto.py.TestYmqHttpProxyBotoRollingUpdate.test_boto_fifo_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
@@ -300,24 +295,17 @@ ydb/tests/compatibility/streaming test_streaming.py.TestReadFromMixedCluster.tes
 ydb/tests/compatibility/streaming test_streaming.py.TestReadFromMixedCluster.test_latest_then_rewind_past_consumer_commit[mixed_prestable-27-1-1_and_stable-26-4-1-local]
 ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-consumer]
 ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-no-consumer]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_stable-26-4-1_and_stable-26-3-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingPartitionGrowthCompatibility.test_partition_growth_during_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-False]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingRollingUpgradeAndDowngrade.test_rolling_upgrade_multi_output[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestTextChangeRestart.test_recompute_windows_from_previous_version[restart_prestable-27-1-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestTextChangeRestart.test_resume_pending_text_change_from_previous_version[restart_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_watermarks.py.TestWatermarksRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-column-date64]
-ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-column]
-ydb/tests/compatibility/stress test_stress.py.TestStress.test_tpch1[mixed_prestable-27-1-1_and_stable-26-4-1-row]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1_and_stable-26-3-1]
@@ -386,7 +374,6 @@ ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part9 py3test.sole chunk
 ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part9 test.py.test[aggregate-group_by_expr-]
 ydb/tests/functional/api test_public_api.py.TestCRUDOperations.test_when_result_set_is_large_then_issue_occure
 ydb/tests/functional/audit test_canonical_records.py.test_dstool_evict_vdisk_grpc
-ydb/tests/functional/audit test_heartbeat.py.TestHeartbeat.test_dynamic_node
 ydb/tests/functional/config test_distconf_faulty_pdisk_remove_host.py.TestStaticGroupSelfHealWithNodeRemoval.test_faulty_then_stop_then_remove
 ydb/tests/functional/config test_distconf_faulty_pdisk_remove_host.py.TestStaticGroupSelfHealWithNodeRemoval.test_stop_node_then_faulty_then_remove
 ydb/tests/functional/dstool py3test.sole chunk
@@ -596,7 +583,6 @@ ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test_partition_growth_under_load
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_1
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_2
-ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_3
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_commit_reread[old_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_read[old_sdk]

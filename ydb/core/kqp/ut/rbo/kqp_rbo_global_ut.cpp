@@ -190,6 +190,21 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
 }
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
+    Y_UNIT_TEST(ChainedLookupKeepsIntermediateKeyPrivate) {
+        TIdTestContext f;
+        const auto key = f.Id(), payload = f.Id(), primaryKey = f.Id(), value = f.Id();
+        auto left = f.Read({key, payload});
+        auto index = MakeIntrusive<TOpTableLookup>(left, f.Pos, left->GetTable(), TUnorderedIUs{primaryKey},
+            TOpTableLookup::TLookupKeys{{key, "k"}}, "Left", std::nullopt);
+        auto table = MakeIntrusive<TOpTableLookup>(index, f.Pos, left->GetTable(), TUnorderedIUs{value},
+            TOpTableLookup::TLookupKeys{{primaryKey, "id"}}, "Left", std::nullopt);
+        table->KeysFromInputLookup = true;
+        auto join = MakeIntrusive<TOpIndexLookupJoin>(table, f.Pos, "Left", TJoinIUs{});
+
+        UNIT_ASSERT(index->GetOutputIUs() == (TUnorderedIUs{key, payload, primaryKey}));
+        UNIT_ASSERT(join->GetOutputIUs() == (TUnorderedIUs{key, payload, value}));
+    }
+
     Y_UNIT_TEST(RemoveTrueJoinFilters) {
         TSimplifyJoinFiltersRule rule;
         for (const TString kind : {"Inner", "Cross", "Left", "LeftSemi", "LeftOnly", "Right", "RightSemi", "RightOnly", "Full", "Exclusion"}) {

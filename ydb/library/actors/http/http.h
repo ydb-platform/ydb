@@ -275,6 +275,7 @@ public:
     static constexpr size_t MaxChunkLengthSize = 8;
     static constexpr size_t MaxChunkSize = 256 * 1024 * 1024;
     static constexpr size_t MaxChunkContentSize = 1 * 1024 * 1024 * 1024;
+    static constexpr size_t MaxBodySize = 1ULL * 1024 * 1024 * 1024;
 
     EParseStage Stage;
     EParseStage LastSuccessStage;
@@ -386,10 +387,13 @@ public:
             Stage = EParseStage::ChunkLength;
             Line = {};
         } else if (!HeaderType::ContentLength.empty()) {
-            if (is_not_number(HeaderType::ContentLength)) {
+            size_t contentLength = 0;
+            if (is_not_number(HeaderType::ContentLength)
+                || !TryFromString(HeaderType::ContentLength, contentLength)
+                || contentLength > MaxBodySize) {
                 // Invalid content length
                 Stage = EParseStage::Error;
-            } else if (ProcessData(HeaderType::Body, data, FromStringWithDefault(HeaderType::ContentLength, 0))) {
+            } else if (ProcessData(HeaderType::Body, data, contentLength)) {
                 Stage = EParseStage::Done;
                 if (HeaderType::Body && CompressContext) {
                     Content = CompressContext.Decompress(HeaderType::Body);

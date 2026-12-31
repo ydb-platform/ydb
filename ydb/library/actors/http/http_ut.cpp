@@ -832,6 +832,33 @@ Y_UNIT_TEST_SUITE(HttpProxy) {
         UNIT_ASSERT_EQUAL(request->Host, "test");
         UNIT_ASSERT_EQUAL(request->Headers, "Host: test\r\nContent-Length: 0\r\n\r\n");
     }
+    Y_UNIT_TEST(OverflowingContentLengthRequest) {
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
+        EatPartialString(request, "POST /test HTTP/1.1\r\nHost: test\r\nContent-Length: 2147483648\r\n\r\nhello");
+        UNIT_ASSERT_C(request->IsError(), static_cast<int>(request->Stage));
+        UNIT_ASSERT_EQUAL(request->GetErrorText(), "Invalid content body");
+    }
+
+    Y_UNIT_TEST(SizeTOverflowContentLengthRequest) {
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
+        EatPartialString(request, "POST /test HTTP/1.1\r\nHost: test\r\nContent-Length: 99999999999999999999\r\n\r\nhello");
+        UNIT_ASSERT_C(request->IsError(), static_cast<int>(request->Stage));
+        UNIT_ASSERT_EQUAL(request->GetErrorText(), "Invalid content body");
+    }
+
+    Y_UNIT_TEST(PlusSignContentLengthRequest) {
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();
+        EatPartialString(request, "POST /test HTTP/1.1\r\nHost: test\r\nContent-Length: +5\r\n\r\nhello");
+        UNIT_ASSERT_C(request->IsError(), static_cast<int>(request->Stage));
+        UNIT_ASSERT_EQUAL(request->GetErrorText(), "Invalid content body");
+    }
+
+    Y_UNIT_TEST(OverflowingContentLengthResponse) {
+        NHttp::THttpIncomingResponsePtr response = new NHttp::THttpIncomingResponse(nullptr);
+        EatPartialString(response, "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\n\r\nhello");
+        UNIT_ASSERT_C(response->IsError(), static_cast<int>(response->Stage));
+        UNIT_ASSERT_EQUAL(response->GetErrorText(), "Invalid content body");
+    }
 
     Y_UNIT_TEST(AdvancedParsing) {
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest();

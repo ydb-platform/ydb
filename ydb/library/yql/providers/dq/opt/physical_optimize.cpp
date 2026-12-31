@@ -24,7 +24,7 @@ public:
         , Config(config)
         , TypeCtx(typeCtx)
     {
-        const bool enablePrecompute = Config->_EnablePrecompute.Get().GetOrElse(false);
+        const bool enablePrecompute = Config->_EnablePrecompute.Get().GetOrElse(true);
         const bool enableDqReplicate = Config->IsDqReplicateEnabled(*typeCtx);
 
 #define HNDL(name) "DqsPhy-"#name, Hndl(&TDqsPhysicalOptProposalTransformer::name)

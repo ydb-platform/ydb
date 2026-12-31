@@ -90,8 +90,6 @@
 
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/security/login_page.h>
-#include <ydb/core/sys_view/factory.h>
-#include <ydb/core/tx/schemeshard/sql_backup/impl/factory.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -1643,21 +1641,8 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     AppData->PersQueueGetReadSessionsInfoWorkerFactory = ModuleFactories ? ModuleFactories->PQReadSessionsInfoWorkerFactory.get() : nullptr;
     AppData->IoContextFactory = ModuleFactories ? ModuleFactories->IoContextFactory.get() : nullptr;
     AppData->SchemeOperationFactory = ModuleFactories ? ModuleFactories->SchemeOperationFactory.get() : nullptr;
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their system-view scan factory.
-    if (!ModuleFactories) {
-        ModuleFactories = std::make_shared<TModuleFactories>();
-    }
-    if (!ModuleFactories->SystemViewScanFactory) {
-        ModuleFactories->SystemViewScanFactory.reset(NSysView::CreateSystemViewScanFactory());
-    }
-    AppData->SystemViewScanFactory = ModuleFactories->SystemViewScanFactory.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their SQL backup provider.
-    if (!ModuleFactories->SqlBackupProvider) {
-        ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
-    }
-    AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
+    AppData->SystemViewScanFactory = ModuleFactories ? ModuleFactories->SystemViewScanFactory.get() : nullptr;
+    AppData->SqlBackupProvider = ModuleFactories ? ModuleFactories->SqlBackupProvider.get() : nullptr;
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;

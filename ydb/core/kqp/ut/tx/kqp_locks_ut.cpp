@@ -115,6 +115,66 @@ Y_UNIT_TEST_SUITE(KqpLocks) {
         UNIT_ASSERT(result.IsSuccess());
     }
 
+    Y_UNIT_TEST_TWIN(OrderedRangeLimit, Reverse) {
+        using NQuery::TTxControl;
+
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetQueryClient();
+        auto reader = db.GetSession().GetValueSync().GetSession();
+        auto writer = db.GetSession().GetValueSync().GetSession();
+
+        auto write = [&](const TString& query) {
+            auto result = writer.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        ui32 group = 10;
+        auto check = [&](ui32 limit, const TString& change, EStatus expected, bool empty = false) {
+            // Use a fresh prefix so each concurrent write starts from the same rows.
+            const TString prefix = Sprintf("$g = %uu; ", ++group);
+            if (!empty) {
+                write(prefix + R"(UPSERT INTO Test (Group, Name) VALUES ($g, "B"), ($g, "D"), ($g, "F");)");
+            }
+
+            const auto* order = Reverse ? "Group DESC, Name DESC" : "Group ASC, Name ASC";
+            auto query = prefix + Sprintf("SELECT Name FROM Test WHERE Group = $g ORDER BY %s LIMIT %u;", order, limit);
+            auto result = reader.ExecuteQuery(query, TTxControl::BeginTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), empty ? 0u : Min(limit, 3u));
+            auto tx = result.GetTransaction();
+            UNIT_ASSERT(tx);
+
+            write(prefix + change);
+
+            result = reader.ExecuteQuery(R"(UPSERT INTO Test (Group, Name) VALUES (9u, "Reader");)",
+                TTxControl::Tx(*tx).CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, query << change << result.GetIssues().ToString());
+            if (expected == EStatus::ABORTED) {
+                UNIT_ASSERT(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_LOCKS_INVALIDATED));
+            }
+        };
+
+        auto upsert = [](const char* name) {
+            return Sprintf(R"(UPSERT INTO Test (Group, Name, Amount) VALUES ($g, "%s", 1u);)", name);
+        };
+        const auto* before = Reverse ? "G" : "A";
+        const auto* first = Reverse ? "F" : "B";
+        const auto* between = Reverse ? "E" : "C";
+        const auto* after = Reverse ? "C" : "E";
+
+        check(1, upsert(between), EStatus::SUCCESS);
+        check(2, upsert(after), EStatus::SUCCESS);
+        check(2, upsert(between), EStatus::ABORTED);
+        for (ui32 limit : {1u, 2u}) {
+            check(limit, upsert(before), EStatus::ABORTED);
+            check(limit, upsert(first), EStatus::ABORTED);
+            const auto* last = limit == 1 ? first : "D";
+            check(limit, Sprintf(R"(DELETE FROM Test WHERE Group = $g AND Name = "%s";)", last), EStatus::ABORTED);
+            check(limit, upsert(after), EStatus::ABORTED, true /* empty */);
+        }
+        check(4, upsert(Reverse ? "A" : "G"), EStatus::ABORTED);
+    }
+
     Y_UNIT_TEST(EmptyRange) {
         TKikimrRunner kikimr;
         auto db = kikimr.GetTableClient();

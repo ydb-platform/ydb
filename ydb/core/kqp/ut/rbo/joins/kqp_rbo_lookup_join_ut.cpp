@@ -1243,6 +1243,63 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         AssertTableReads(limited, "/Root/pairs", 2);
     }
 
+    Y_UNIT_TEST_TWIN(ReverseSemiJoinFilteredPrefix, NewRbo) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true, NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE reports (component_id Int32, flow_id Int32, id Int32, PRIMARY KEY (component_id, flow_id, id));
+            CREATE TABLE stages (component_id Int32, flow_id Int32, seq Int32, ts Int32, PRIMARY KEY (component_id, flow_id, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO reports (component_id, flow_id, id) VALUES
+                (1, 10, 1), (1, 10, 2), (1, NULL, 3), (2, 20, 4);
+            REPLACE INTO stages (component_id, flow_id, seq, ts) VALUES
+                (1, 10, 1, 10), (1, 10, 2, 20), (1, 10, 3, 30),
+                (1, 20, 4, 20), (1, NULL, 5, 20), (2, 10, 6, 20);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // Both directions admit a lookup. Only one distinct non-null flow should be
+        // probed, fetching all three stages before the timestamp filter drops one.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT seq FROM stages
+            WHERE component_id = 1 AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1)
+                AND ts BETWEEN 10 AND 20
+            ORDER BY seq;
+        )", "[[[1]];[[2]]]");
+        AssertTableReads(result, "/Root/reports", 3);
+        AssertTableReads(result, "/Root/stages", 3);
+
+        NJson::TJsonValue plan;
+        UNIT_ASSERT(NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true));
+        const auto scan = FindPlanNodeByKv(plan, "Name", "TableRangeScan");
+        UNIT_ASSERT_VALUES_EQUAL_C(scan["Path"], "/Root/reports", plan);
+
+        if (NewRbo) {
+            // Only the new RBO profile contains the per-table read columns.
+            UNIT_ASSERT_C(plan["tables"].IsArray(), plan);
+            const auto stages = FindPlanNodeByKv(plan["tables"], "name", "/Root/stages");
+            const auto& columns = stages["reads"][0]["columns"].GetArraySafe();
+            UNIT_ASSERT_C(!IsIn(columns, "component_id"), plan);
+            UNIT_ASSERT_C(IsIn(columns, "ts"), plan);
+        }
+
+        // A projected prefix is live even though the lookup enforces its value.
+        ExecQueryAndTestResult(session, R"(
+            SELECT component_id, seq FROM stages
+            WHERE component_id = 1 AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1)
+            ORDER BY seq;
+        )", "[[[1];[1]];[[1];[2]];[[1];[3]]]");
+
+        // A range on the next key is not enforced by the component prefix.
+        ExecQueryAndTestResult(session, R"(
+            SELECT seq FROM stages
+            WHERE component_id = 1 AND flow_id > 10
+                AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1);
+        )", "[]");
+    }
+
     Y_UNIT_TEST_TWIN(LeftLookupByNonCoveringIndex, CookieV2) {
         auto settings = StreamLookupSettings(/*streamLookup=*/true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamLookupJoinCookieV2(CookieV2);
@@ -1387,6 +1444,13 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         check("SELECT COUNT(*) FROM dst WHERE k IN (SELECT a FROM src)", "[[2u]]", "/Root/dst", 2);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM src WHERE b = 2u)", "[[[10u]]]", "/Root/dst", 1);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM empty_keys)", "[]", "/Root/dst", 0);
+        // A probe on the first key returns every suffix, including NULL. Keep
+        // the residual filter even when there is no fixed prefix before the key.
+        check("SELECT v FROM pairs WHERE a IN (SELECT a FROM src) AND v >= 3u ORDER BY v",
+              "[[[3u]];[[4u]];[[5u]]]", "/Root/pairs", 5);
+        // A bounded read of a must not be widened to all values from src.
+        check("SELECT v FROM pairs WHERE a IN (SELECT a FROM src) AND a >= 2ul ORDER BY v",
+              "[[[3u]];[[4u]];[[5u]]]", "/Root/pairs", 3);
         check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s WHERE p.b = s.b AND p.a = s.a) ORDER BY p.v",
               "[[[1u]];[[2u]];[[3u]]]", "/Root/pairs", 3);
         // A primary key lookup alone cannot enforce the extra equality on v.

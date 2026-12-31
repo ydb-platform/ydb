@@ -1179,6 +1179,8 @@ public:
     void CollectLocalIndexMigrations(const TActorContext& ctx);
     // Invalid index without impl tables: a prefix Bloom index whose prefix cannot be identified
     bool IsUnresolvedLocalIndex(const TPathId& pathId) const;
+    // Bloom prefix lengths of a row table that no live local Bloom index claims
+    TVector<ui32> UnclaimedBloomPrefixLengths(const TPathId& tablePathId) const;
 
     void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
 

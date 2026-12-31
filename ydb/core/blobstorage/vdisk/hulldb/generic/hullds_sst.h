@@ -35,8 +35,7 @@ namespace NKikimr {
     template <>
     struct TRecIndex<TKeyLogoBlob, TMemRecLogoBlob> : public TThrRefBase, public NLogoBlobIndex::TSplitIndex {
         using TRec = TIndexRecord<TKeyLogoBlob, TMemRecLogoBlob>;
-        using TLogoBlobIdHigh = NLogoBlobIndex::TLogoBlobIdHigh;
-        using TLogoBlobIdLow = NLogoBlobIndex::TLogoBlobIdLow;
+        using TRecHigh = NLogoBlobIndex::TRecHigh;
 
         TRecIndex(TVDiskContextPtr vctx)
             : TSplitIndex(TMemoryConsumer(vctx->SstIndex))
@@ -56,8 +55,15 @@ namespace NKikimr {
                 return;
             }
 
+            // count high records first to allocate IndexHigh exactly
+            size_t highCount = 1;
+            for (size_t i = 1; i < linearIndex.size(); ++i) {
+                highCount += !TRecHigh(linearIndex[i].GetKey().LogoBlobID())
+                    .SameKey(TRecHigh(linearIndex[i - 1].GetKey().LogoBlobID()));
+            }
+
             IndexHigh.clear();
-            IndexHigh.reserve(linearIndex.size());
+            IndexHigh.reserve(highCount);
             IndexLow.clear();
             IndexLow.reserve(linearIndex.size());
 
@@ -65,7 +71,7 @@ namespace NKikimr {
                 Append(rec.GetKey(), rec.GetMemRec());
             }
 
-            IndexHigh.shrink_to_fit();
+            Y_DEBUG_ABORT_UNLESS(IndexHigh.size() == highCount);
         }
 
         void SaveLinearIndex(TTrackableVector<TRec>* linearIndex) const {

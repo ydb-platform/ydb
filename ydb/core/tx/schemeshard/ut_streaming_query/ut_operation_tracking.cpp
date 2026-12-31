@@ -7,6 +7,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/event_pb.h>
 
@@ -141,8 +142,7 @@ struct TFixture {
         return ev;
     }
 
-    TPathId CheckTracking(
-        ui64 version, TActorId owner, const std::optional<TString>& token = std::nullopt, const TString& objectId = "DirStreamingQuery/Query")
+    TPathId CheckTracking(ui64 version, TActorId owner, const TString& token = {}, const TString& objectId = "DirStreamingQuery/Query")
     {
         auto ev = GrabTracking();
         const auto& request = *ev->Get();
@@ -159,11 +159,7 @@ struct TFixture {
         UNIT_ASSERT_VALUES_EQUAL(request.GetRequestGeneration(), Generations.at(SchemeShardId));
         UNIT_ASSERT_VALUES_EQUAL(request.GetObjectGeneration(), version);
         UNIT_ASSERT_VALUES_EQUAL(request.GetOperationOwner(), owner);
-        const auto it = request.GetProperties().find("__operation_owner_user_token");
-        UNIT_ASSERT_VALUES_EQUAL(it != request.GetProperties().end(), token.has_value());
-        if (token) {
-            UNIT_ASSERT_VALUES_EQUAL(it->second, *token);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(request.GetUserToken(), token);
         UNIT_ASSERT(request.GetSchemeTxId());
         return request.GetPathId();
     }
@@ -185,7 +181,7 @@ struct TFixture {
         for (const char* key : { "__created_by", "__modified_by", "__started_by", "__stopped_by", "__created_at", "__modified_at" }) {
             properties.erase(key);
         }
-        UNIT_ASSERT_VALUES_EQUAL(properties.size(), properties.contains("__operation_owner_user_token") ? 2 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(properties.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(properties.at("run"), run);
     }
 
@@ -204,20 +200,14 @@ struct TFixture {
     }
 };
 
-std::optional<TString> MakeUserToken(bool enabled) {
-    if (enabled) {
-        return "opaque-user-token";
+TString SetUserTokenAndGetExpectedIdentity(TEvTx& request, bool enabled) {
+    if (!enabled) {
+        return {};
     }
-    return std::nullopt;
-}
 
-void SetUserToken(TEvTx& request, const std::optional<TString>& token) {
-    if (token) {
-        (*request.Record.MutableTransaction(0)
-                ->MutableCreateStreamingQuery()
-                ->MutableProperties()
-                ->MutableProperties())["__operation_owner_user_token"] = *token;
-    }
+    const TVector<NACLib::TSID> groups{ "readers", "all-users" };
+    request.Record.SetUserToken(NACLib::TUserToken("original-credential", "user", groups).SerializeAsString());
+    return NACLib::TUserToken("user", groups).SerializeAsString();
 }
 
 }   // anonymous namespace
@@ -225,20 +215,35 @@ void SetUserToken(TEvTx& request, const std::optional<TString>& token) {
 Y_UNIT_TEST_SUITE(TStreamingQueryOperationTrackingTest) {
     Y_UNIT_TEST_FLAGS(PendingOperationResumesAfterReboot, Alter, WithUserToken) {
         TFixture f;
+
         if (Alter) {
-            f.Propose(f.MakeRequest(false));
+            f.Propose(f.MakeRequest(/* alter */ false));
         }
-        const auto token = MakeUserToken(WithUserToken);
+
         auto request = f.MakeRequest(Alter, f.Owner);
-        SetUserToken(*request, token);
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*request, WithUserToken);
         f.Propose(std::move(request));
+        f.CheckQuery(Alter ? 2 : 1);
         f.CheckRequests(0);
+
         for (ui64 requests = 1; requests <= 2; ++requests) {
             f.Reboot();
             f.CheckQuery(Alter ? 2 : 1);
-            f.CheckTracking(Alter ? 2 : 1, f.Owner, token);
+            f.CheckTracking(Alter ? 2 : 1, f.Owner, expectedToken);
             f.CheckRequests(requests);
         }
+    }
+
+    Y_UNIT_TEST_FLAG(ReplacementOperationResumesWithUserToken, WithUserToken) {
+        TFixture f;
+        f.Propose(f.MakeRequest(/* alter */ false));
+        auto request = f.MakeRequest(/* alter */ true, f.Owner, /* version */ 1, /* replace */ true);
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*request, WithUserToken);
+        f.Propose(std::move(request));
+        f.CheckQuery(/* version */ 2);
+        f.Reboot();
+        f.CheckQuery(/* version */ 2);
+        f.CheckTracking(/* version */ 2, f.Owner, expectedToken);
     }
 
     Y_UNIT_TEST_FLAG(TrackerUsesQueryDatabase, Alter) {
@@ -338,18 +343,22 @@ Y_UNIT_TEST_SUITE(TStreamingQueryOperationTrackingTest) {
 
     Y_UNIT_TEST(CompletingOperationChecksVersionAndClearsPersistedOwner) {
         TFixture f;
-        f.Propose(f.MakeRequest(false, f.Owner));
-        f.Propose(f.MakeRequest(true, {}, 0), { NKikimrScheme::StatusPreconditionFailed, "ApplyIf" });
+        auto create = f.MakeRequest(/* alter */ false, f.Owner);
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*create, /* enabled */ true);
+        f.Propose(std::move(create));
+        f.Propose(f.MakeRequest(/* alter */ true, {}, /* version */ 0), { NKikimrScheme::StatusPreconditionFailed, "ApplyIf" });
         f.CheckOwner(f.Owner);
-        f.Propose(f.MakeRequest(true, {}, 1));
+        f.Reboot();
+        f.CheckTracking(/* version */ 1, f.Owner, expectedToken);
+        f.Propose(f.MakeRequest(/* alter */ true, {}, /* version */ 1));
         f.Reboot();
         f.CheckOwner({});
-        f.CheckQuery(2);
-        f.CheckRequests(0);
+        f.CheckQuery(/* version */ 2);
+        f.CheckRequests(/* count */ 1);
         const auto nextOwner = f.Runtime.AllocateEdgeActor();
-        f.Propose(f.MakeRequest(true, nextOwner, 2));
+        f.Propose(f.MakeRequest(/* alter */ true, nextOwner, /* version */ 2));
         f.Reboot();
-        f.CheckTracking(3, nextOwner);
+        f.CheckTracking(/* version */ 3, nextOwner);
     }
 
     Y_UNIT_TEST(DroppedQueryDoesNotResumeOperation) {

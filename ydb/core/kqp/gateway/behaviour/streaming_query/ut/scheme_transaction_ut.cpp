@@ -211,7 +211,6 @@ struct TFixture {
         entry.Self = self;
         auto query = MakeIntrusive<TNavigate::TStreamingQueryInfo>();
         ActorIdToProto(owner ? owner : Client, query->Description.MutableOperationOwnerActorId());
-        (*query->Description.MutableProperties()->MutableProperties())["opaque"] = "value";
         entry.StreamingQueryInfo = query;
     }
 
@@ -600,7 +599,9 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         UNIT_ASSERT_VALUES_EQUAL(tracker->Get()->GetObjectGeneration(), 3);
         UNIT_ASSERT_VALUES_EQUAL(tracker->Get()->GetRequestGeneration(), TFixture::Generation);
         UNIT_ASSERT_VALUES_EQUAL(tracker->Get()->GetOperationOwner(), f.Client);
-        UNIT_ASSERT_VALUES_EQUAL(tracker->Get()->GetProperties().at("opaque"), "value");
+        const NACLib::TUserToken identity(tracker->Get()->GetUserToken());
+        UNIT_ASSERT_VALUES_EQUAL(identity.GetUserSID(), "user");
+        UNIT_ASSERT(identity.IsExist("group"));
         UNIT_ASSERT_VALUES_EQUAL(tracker->Get()->GetSchemeTxId(), 0);
         f.Response(TStatus::ExecComplete, NKikimrScheme::StatusSuccess);
         UNIT_ASSERT_VALUES_EQUAL(f.Trackers, 1);

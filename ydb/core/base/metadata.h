@@ -6,15 +6,11 @@
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/events.h>
 
-#include <util/generic/hash.h>
-
 namespace NKikimr::NMetadata::NProvider {
 
 inline NActors::TActorId MakeServiceId(ui32 nodeId) {
     return NActors::TActorId(nodeId, "SrvcMetaData");
 }
-
-using TOperationProperties = THashMap<TString, TString>;
 
 enum EEvents {
     EvRefreshSubscriberData = EventSpaceBegin(TKikimrEvents::ES_METADATA_PROVIDER),
@@ -60,7 +56,7 @@ public:
     YDB_ACCESSOR_DEF(ui64, RequestGeneration);
     YDB_ACCESSOR_DEF(ui64, ObjectGeneration);
     YDB_ACCESSOR_DEF(NActors::TActorId, OperationOwner);
-    YDB_ACCESSOR_DEF(TOperationProperties, Properties);
+    YDB_ACCESSOR_DEF(TString, UserToken);
     YDB_ACCESSOR_DEF(ui64, SchemeTxId);
 };
 
@@ -72,6 +68,7 @@ public:
     YDB_ACCESSOR_DEF(TPathId, PathId);
     YDB_ACCESSOR_DEF(ui64, RequestGeneration);
     YDB_ACCESSOR_DEF(ui64, ObjectGeneration);
+    YDB_ACCESSOR_DEF(TString, ErrorMessage);
 };
 
 } // namespace NKikimr::NMetadata::NProvider

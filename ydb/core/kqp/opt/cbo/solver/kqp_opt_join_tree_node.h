@@ -12,10 +12,14 @@ using TJoinPlan = std::shared_ptr<IBaseOptimizerNode>;
 bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
                      const TRelOptimizerNode& right, const TJoinColumn& rhs);
 
-// A partitioned join can exchange either input or both. The chosen
-// crossing edge identifies the paired hash arguments in their exact order.
-struct TJoinExchange {
-    size_t Edge = 0;
+// One edge bridging the two inputs supplies the ordered hash keys for both
+// sides. Each flag requests a shuffle on that side. A clear flag reuses the
+// input's existing partitioning. The join still checks the other predicates.
+//
+// At AB | C with edges A.x = C.x and B.y = C.y, choosing the second edge
+// lets us reuse AB partitioned by B.y and shuffle only C by C.y.
+struct TJoinShuffle {
+    size_t EdgeIndex = 0; // Index among the crossing edges of this cut.
     bool Left = false;
     bool Right = false;
 
@@ -65,9 +69,9 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     const bool LeftAny;
     const bool RightAny;
 
-    // With no distribution rule the executor shuffles both inputs
-    // of a partitioned join on the primary edge.
-    std::optional<TJoinExchange> Exchange;
+    // If still unset at materialization, a partitioned join defaults to
+    // shuffling both inputs on the primary edge.
+    std::optional<TJoinShuffle> Shuffle;
 };
 
 } // namespace NKikimr::NKqp

@@ -26,6 +26,10 @@ class TJoinCut {
     using TEdge = typename TGraph::TEdge;
 
 public:
+    // Both constructors visit edges in increasing order of their original
+    // graph IDs. TJoinShuffle::EdgeIndex must select the same crossing edge
+    // when materialization reconstructs the cut chosen during search.
+
     // The winning tree needs just one cut per join. Scan the edges without
     // keeping the search memo alive.
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)

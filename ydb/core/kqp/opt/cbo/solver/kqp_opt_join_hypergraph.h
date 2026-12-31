@@ -72,7 +72,7 @@ public:
         TVector<TJoinColumn> LeftJoinKeys;
         TVector<TJoinColumn> RightJoinKeys;
 
-        // Ordering IDs describe possible exchanges. FDs describe the
+        // Ordering IDs describe possible shuffles. FDs describe the
         // equalities that can make those partitions reusable after a join.
         TOrderingsStateMachine::TFDSet FDs;
         std::int64_t LeftJoinKeysShuffleOrderingIdx = -1;

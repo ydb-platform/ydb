@@ -68,7 +68,7 @@ public:
         bool Preserve;
         bool UseFDs;
 
-        // A missing partition can always be supplied by an exchange.
+        // A missing partition can always be supplied by a shuffle.
         bool Accepts(const TState&) const { return true; }
 
         // Reuse requires a matching key order and one hash argument per
@@ -79,7 +79,7 @@ public:
         }
 
         // A map join can pass the probe partition through. A grace join can
-        // replace it with an exchange. Keep any FDs that reach the output
+        // replace it with a shuffle. Keep any FDs that reach the output
         // even when the partition itself is discarded.
         bool Covers(const TState& a, const TState& b) const {
             if (Preserve && !Partitioned) {
@@ -94,27 +94,27 @@ public:
         TInput Left;
         TInput Right;
         const TOrderingsStateMachine& FSM;
-        i64 ExchangeKey;
+        i64 ShuffleKey;
         TFDSet FDs;
         bool AllowBothSides;
-        size_t Edge = 0;
+        size_t EdgeIndex = 0;
 
         static constexpr size_t Placements = 4;
         using TChoices = TStackOnlyVec<TJoinActions, Placements>;
 
         TChoices Choices(const TState& left, const TState& right, TJoinActions actions) const {
-            actions.Alternative |= Edge != 0;
+            actions.Alternative |= EdgeIndex != 0;
             TChoices result;
             if (!Left.Partitioned) {
                 result.push_back(actions);
                 return result;
             }
             auto offer = [&](bool shuffleLeft, bool shuffleRight) {
-                actions.Exchange = TJoinExchange{Edge, shuffleLeft, shuffleRight};
+                actions.Shuffle = TJoinShuffle{EdgeIndex, shuffleLeft, shuffleRight};
                 result.push_back(actions);
             };
 
-            // Prefer reuse on cost ties. When only one exchange is needed,
+            // Prefer reuse on cost ties. When only one shuffle is needed,
             // offer the smaller input by bytes first but price both placements.
             const bool reuseLeft = Left.Compatible(left);
             const bool reuseRight = Right.Compatible(right);
@@ -129,16 +129,16 @@ public:
                 offer(!reuseLeft, !reuseRight);
             }
 
-            // Always allow the original two exchanges. The ordering machine
+            // Always allow the original two shuffles. The ordering machine
             // may lack the equality A.x = B.y. Reusing B.y can then lose an
-            // A.x layout that would save a much larger exchange at the parent.
+            // A.x layout that would save a much larger shuffle at the parent.
             offer(true, true);
             return result;
         }
 
-        // All placements inherit the same FDs. Exchanges have nonnegative
+        // All placements inherit the same FDs. Shuffles have nonnegative
         // cost, so a subset of the moves is no more expensive. A left-only
-        // and a right-only exchange are incomparable until costing.
+        // and a right-only shuffle are incomparable until costing.
         void Prune(TChoices& choices, const TState& left, const TState& right) const {
             if (choices.size() == 1) {
                 return;
@@ -183,7 +183,7 @@ public:
             } else if (Right.Preserve && !actions.ShuffleRight()) {
                 state = right.Orderings;
             } else {
-                state = FSM.CreateState(ExchangeKey);
+                state = FSM.CreateState(ShuffleKey);
             }
             auto fds = FDs;
             if (Left.UseFDs) {
@@ -200,7 +200,7 @@ public:
     template <class TEdge>
     TRule Bind(const TEdge& edge, EJoinAlgoType algo) const {
         const auto kind = edge.JoinKind;
-        const bool partitioned = TJoinExchange::IsPartitioned(kind, algo);
+        const bool partitioned = TJoinShuffle::IsPartitioned(kind, algo);
         const bool right = kind == RightJoin || kind == RightOnly || kind == RightSemi;
         const bool full = kind == OuterJoin || kind == Exclusion;
         const bool both = kind == InnerJoin || kind == Cross;
@@ -220,7 +220,7 @@ public:
             .Preserve = ((right || kind == InnerJoin) && partitioned) || ((right || both) && probeRight),
             .UseFDs = right || both};
 
-        // After two exchanges prefer a registered output key. Break ties in
+        // After two shuffles prefer a registered output key. Break ties in
         // the original edge direction, independent of join orientation.
         const auto leftKey = lhs.Preserve ? lhs.Key : -1;
         const auto rightKey = rhs.Preserve ? rhs.Key : -1;
@@ -230,7 +230,7 @@ public:
     }
 
     // Each distinct registered key pair on a crossing edge gives a possible
-    // exchange. All choices enforce the same ON predicates, so every inner
+    // shuffle. All choices enforce the same ON predicates, so every inner
     // join choice inherits the FDs from all those edges, even on a cycle.
     template <class TCut, class F>
     void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
@@ -268,7 +268,7 @@ public:
             if (j == i) {
                 auto alternate = Bind(edge, algo);
                 alternate.FDs = rule.FDs;
-                alternate.Edge = i;
+                alternate.EdgeIndex = i;
                 visit(alternate);
             }
         }

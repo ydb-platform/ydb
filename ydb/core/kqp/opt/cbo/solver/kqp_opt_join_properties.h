@@ -66,7 +66,7 @@ private:
 // A frontier generalizes System R's "interesting orders" (Selinger et al.,
 // SIGMOD 1979). A plan can be more expensive locally and still save work
 // at the parent. For example, if AB costs 170 as a map join or 180 when
-// partitioned on B.y, keep both. Reusing B.y can save an 80-row exchange.
+// partitioned on B.y, keep both. Reusing B.y can save an 80-row shuffle.
 //
 // A dominates B if A ranks at least as well and every tracked property
 // lets a future consumer of B use A at no extra cost (Covers). This assumes

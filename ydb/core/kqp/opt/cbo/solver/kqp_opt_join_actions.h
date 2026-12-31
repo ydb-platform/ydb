@@ -6,18 +6,22 @@
 
 namespace NKikimr::NKqp {
 
-// An absent Exchange defers the decision to materialization. An exchange
-// with both flags clear explicitly reuses both inputs.
+// Property rules collect the physical actions for one join candidate here.
+// The solver costs the complete set of actions, then each rule uses it to
+// determine which properties the join delivers to its parent.
 struct TJoinActions {
-    std::optional<TJoinExchange> Exchange;
+    // An absent Shuffle defers the decision to materialization. Clearing
+    // both flags in a selected shuffle explicitly reuses both inputs.
+    std::optional<TJoinShuffle> Shuffle;
+
     // On cost ties prefer plans that use the primary edge throughout.
     bool Alternative = false;
 
-    bool ShuffleLeft() const { return Exchange && Exchange->Left; }
-    bool ShuffleRight() const { return Exchange && Exchange->Right; }
+    bool ShuffleLeft() const { return Shuffle && Shuffle->Left; }
+    bool ShuffleRight() const { return Shuffle && Shuffle->Right; }
 
     void Apply(TJoinOptimizerNodeInternal& node) const {
-        node.Exchange = Exchange;
+        node.Shuffle = Shuffle;
     }
 };
 

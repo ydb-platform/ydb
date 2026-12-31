@@ -52,6 +52,7 @@ void AuditLogExportStart(const NKikimrExport::TEvCreateExportRequest& request, c
 void AuditLogExportEnd(const TExportInfo& exportInfo, TSchemeShard* SS);
 void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS);
 
+void AuditLogImportSecret(const TImportInfo& info, const TString& path, TSchemeShard* SS);
 void AuditLogImportStart(const NKikimrImport::TEvCreateImportRequest& request, const NKikimrImport::TEvCreateImportResponse& response, TSchemeShard* SS);
 void AuditLogImportEnd(const TImportInfo& importInfo, TSchemeShard* SS);
 

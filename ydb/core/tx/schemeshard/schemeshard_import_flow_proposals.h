@@ -79,5 +79,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
     TString& error
 );
 
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateSecretPropose(
+    TSchemeShard* ss,
+    TTxId txId,
+    const TImportInfo& importInfo,
+    const ui32 itemIdx,
+    TString& error
+);
+
 } // NSchemeShard
 } // NKikimr

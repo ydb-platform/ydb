@@ -890,5 +890,45 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(
     return propose;
 }
 
+THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateSecretPropose(
+    TSchemeShard* ss,
+    TTxId txId,
+    const TImportInfo& importInfo,
+    const ui32 itemIdx,
+    TString& error
+) {
+    error.clear();
+    const auto& item = importInfo.Items.at(itemIdx);
+    if (!item.Secret || !item.Secret->HasValue()) {
+        error = "Secret import requires a value";
+        return nullptr;
+    }
+    if (!item.Permissions.Defined()) {
+        error = TStringBuilder() << item.DstPathName << ": schema secret import requires permissions";
+        return nullptr;
+    }
+    const TPath domainPath = TPath::Init(importInfo.DomainPathId, ss);
+    std::pair<TString, TString> wdAndPath;
+    if (!TrySplitPathByDb(item.DstPathName, domainPath.PathString(), wdAndPath, error)) {
+        return nullptr;
+    }
+
+    auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
+    auto& record = propose->Record;
+    auto& tx = *record.AddTransaction();
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateSecret);
+    tx.SetWorkingDir(wdAndPath.first);
+    tx.SetInternal(true);
+    auto& secret = *tx.MutableCreateSecret();
+    secret.SetName(wdAndPath.second);
+    secret.SetValue(item.Secret->GetValue());
+    FillOwner(record, item.Permissions);
+    record.SetOwner(ChooseAppropriateOwner(record, AppData()));
+    if (!FillACL(tx, item.Permissions, error)) {
+        return nullptr;
+    }
+    return propose;
+}
+
 } // NSchemeShard
 } // NKikimr

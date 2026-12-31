@@ -1783,6 +1783,7 @@ struct Schema : NIceDb::Schema {
         struct SanitizedToken : Column<14, NScheme::NTypeIds::Utf8> {};
         struct CanRestoreRateLimiterMetering : Column<15, NScheme::NTypeIds::Bool> {};
         struct EnableTableChecksum : Column<16, NScheme::NTypeIds::Bool> {};
+        struct ImportSecrets : Column<17, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1801,7 +1802,8 @@ struct Schema : NIceDb::Schema {
             PeerName,
             SanitizedToken,
             CanRestoreRateLimiterMetering,
-            EnableTableChecksum
+            EnableTableChecksum,
+            ImportSecrets
         >;
     };
 
@@ -1823,6 +1825,7 @@ struct Schema : NIceDb::Schema {
         struct SysView : Column<22, NScheme::NTypeIds::String> {};
         struct ReplicationConfig : Column<23, NScheme::NTypeIds::String> {};
         struct Kesus : Column<24, NScheme::NTypeIds::String> {};
+        struct Secret : Column<27, NScheme::NTypeIds::String, false, true> {};
 
         struct State : Column<7, NScheme::NTypeIds::Byte> {};
         struct WaitTxId : Column<8, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
@@ -1861,7 +1864,8 @@ struct Schema : NIceDb::Schema {
             SysView,
             ReplicationConfig,
             Kesus,
-            IndexIVs
+            IndexIVs,
+            Secret
         >;
     };
 

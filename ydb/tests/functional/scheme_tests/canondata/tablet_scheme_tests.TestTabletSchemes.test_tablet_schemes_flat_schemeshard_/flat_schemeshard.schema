@@ -6598,6 +6598,11 @@
         ],
         "ColumnsAdded": [
             {
+                "ColumnId": 17,
+                "ColumnName": "ImportSecrets",
+                "ColumnType": "Bool"
+            },
+            {
                 "ColumnId": 1,
                 "ColumnName": "Id",
                 "ColumnType": "Uint64"
@@ -6682,6 +6687,7 @@
         "ColumnFamilies": {
             "0": {
                 "Columns": [
+                    17,
                     1,
                     2,
                     3,
@@ -6850,6 +6856,11 @@
                 "ColumnId": 25,
                 "ColumnName": "IndexIVs",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 27,
+                "ColumnName": "Secret",
+                "ColumnType": "String"
             }
         ],
         "ColumnsDropped": [],
@@ -6880,7 +6891,8 @@
                     22,
                     23,
                     24,
-                    25
+                    25,
+                    27
                 ],
                 "RoomID": 0,
                 "Codec": 0,

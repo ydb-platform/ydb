@@ -451,6 +451,9 @@ TString TSchemaMapping::Serialize() const {
         writer.WriteKey(item.ObjectPath);
         writer.OpenMap();
         writer.Write("exportPrefix", item.ExportPrefix);
+        if (!item.SourcePath.empty()) {
+            writer.Write("sourcePath", item.SourcePath);
+        }
         if (item.IV) {
             writer.Write("iv", item.IV->GetHexString());
         }
@@ -491,7 +494,6 @@ bool TSchemaMapping::Deserialize(const TString& jsonContent, TString& error) {
         error = "No mapping in mapping json";
         return false;
     }
-
     const auto& objects = mapping.GetMap();
     const bool encrypted = !objects.empty() && objects.begin()->second.Has("iv");
     const auto parseIV = [&](const NJson::TJsonValue& value, TEncryptionIV& result) {
@@ -523,6 +525,14 @@ bool TSchemaMapping::Deserialize(const TString& jsonContent, TString& error) {
         TItem& item = Items.emplace_back();
         item.ExportPrefix = exportPrefix.GetString();
         item.ObjectPath = exportObject;
+        if (info.Has("sourcePath")) {
+            const auto& sourcePath = info["sourcePath"];
+            if (!sourcePath.IsString() || !sourcePath.GetString().StartsWith('/')) {
+                error = "Invalid sourcePath in mapping json";
+                return false;
+            }
+            item.SourcePath = CanonizePath(sourcePath.GetString());
+        }
         if (encrypted && !parseIV(info["iv"], item.IV.ConstructInPlace())) {
             return false;
         }

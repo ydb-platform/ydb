@@ -51,17 +51,21 @@ TString RenderList(const TVector<TString>& list) {
     return result;
 }
 
+TPath GetDatabaseRoot(TPath path, TSchemeShard* ss) {
+    // The operation path is usually a database root, but it can be a directory
+    // inside the database. The audit record uses the root and its attributes.
+    if (!path.IsEmpty() && !path->IsDomainRoot()) {
+        return TPath::Init(path.GetPathIdForDomain(), ss);
+    }
+    return path;
+}
+
 TPath DatabasePathFromWorkingDir(TSchemeShard* SS, const TString &opWorkingDir) {
-    auto databasePath = TPath::Resolve(opWorkingDir, SS);
-    if (!databasePath.IsResolved()) {
-        databasePath.RiseUntilFirstResolvedParent();
+    auto path = TPath::Resolve(opWorkingDir, SS);
+    if (!path.IsResolved()) {
+        path.RiseUntilFirstResolvedParent();
     }
-    //NOTE: operation working dir is usually set to a path of some database/subdomain,
-    // so the next lines is only a safety measure
-    if (!databasePath.IsEmpty() && !databasePath->IsDomainRoot()) {
-        databasePath = TPath::Init(databasePath.GetPathIdForDomain(), SS);
-    }
-    return databasePath;
+    return GetDatabaseRoot(std::move(path), SS);
 }
 
 } // anonymous namespace
@@ -410,11 +414,12 @@ void AuditLogExportStart(const NKikimrExport::TEvCreateExportRequest& request, c
     _AuditLogXxportStart(request, response, "EXPORT START", ExportKindSpecificParts(request.GetRequest()), SS);
 }
 
-void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
-    const auto databasePath = TPath::Init(info.DomainPathId, SS);
+template <typename TInfo>
+void AuditLogSecret(const TInfo& info, const TString& path, const TString& operation, TSchemeShard* SS) {
+    const auto databasePath = GetDatabaseRoot(TPath::Init(info.DomainPathId, SS), SS);
     auto [cloudId, folderId, databaseId] = GetDatabaseCloudIds(databasePath);
     AuditLogXxport({
-        .OperationName = "EXPORT SECRET",
+        .OperationName = operation,
         .Id = info.Id,
         .Uid = info.Uid,
         .RemoteAddress = NAddressClassifier::ExtractAddress(info.PeerName),
@@ -430,13 +435,21 @@ void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeS
     });
 }
 
+void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
+    AuditLogSecret(info, path, "EXPORT SECRET", SS);
+}
+
+void AuditLogImportSecret(const TImportInfo& info, const TString& path, TSchemeShard* SS) {
+    AuditLogSecret(info, path, "IMPORT SECRET", SS);
+}
+
 void AuditLogImportStart(const NKikimrImport::TEvCreateImportRequest& request, const NKikimrImport::TEvCreateImportResponse& response, TSchemeShard* SS) {
     _AuditLogXxportStart(request, response, "IMPORT START", ImportKindSpecificParts(request.GetRequest()), SS);
 }
 
 template <class Info>
 void _AuditLogXxportEnd(const Info& info, const TString& operationName, TParts&& additionalParts, TSchemeShard* SS) {
-    const TPath databasePath = TPath::Init(info.DomainPathId, SS);
+    const auto databasePath = GetDatabaseRoot(TPath::Init(info.DomainPathId, SS), SS);
     auto [cloud_id, folder_id, database_id] = GetDatabaseCloudIds(databasePath);
     auto peerName = NKikimr::NAddressClassifier::ExtractAddress(info.PeerName);
     TString userSID = *info.UserSID.OrElse(EmptyValue);

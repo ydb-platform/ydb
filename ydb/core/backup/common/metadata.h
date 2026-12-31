@@ -173,6 +173,7 @@ public:
         TMaybe<NBackup::TEncryptionIV> IV;
         TMap<TString, TEncryptionIV> IndexIVs = {};
         TMap<TString, TString> IndexExportPrefixes = {};
+        TString SourcePath = {};
     };
 
     TSchemaMapping() = default;

@@ -88,6 +88,18 @@ public:
         return dropped.size() - before;
     }
 
+    // New limits apply at once: the capacity retires the least recent entries, the TTL counts for every
+    // stored entry. Returns the capacity removals.
+    size_t SetLimits(size_t maxSize, TDuration ttl, TDropped& dropped) {
+        Ttl = ttl;
+        List.SetMaxSize(maxSize);
+        const size_t before = dropped.size();
+        while (TItem* item = List.RemoveIfOverflown()) {
+            dropped.push_back(Drop(Index.find(item->Key)));
+        }
+        return dropped.size() - before;
+    }
+
     template <typename F>
     void ForEach(F&& f) const {
         for (const TItem& item : Index) {
@@ -148,7 +160,7 @@ private:
         return evicted;
     }
 
-    const TDuration Ttl;
+    TDuration Ttl;
 
     TIndex Index;
     TList List;

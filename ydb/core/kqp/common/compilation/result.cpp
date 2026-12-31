@@ -11,6 +11,17 @@ void TKqpCompileResult::SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to, std:
     SerializeCompileCacheQuery(to, Uid, Query.Get(), CompiledAt, CompilationDuration, Issues, CompileMeta, GetAccessCount(), lastAccessedAt);
 }
 
+std::shared_ptr<TKqpCompileResult> TKqpCompileResult::CopyWithQuery(TKqpQueryId query) const {
+    auto copy = Make(Uid, Status, Issues, MaxReadType, CompilationDuration, std::move(query), CompileMeta, NeedToSplit,
+        CommandTagName, ReplayMessageUserView);
+    copy->GenericPlan = GenericPlan;
+    copy->AllowCache = AllowCache;
+    copy->UsedNewRbo = UsedNewRbo;
+    copy->PreparedQuery = PreparedQuery;
+    copy->CompiledAt = CompiledAt;
+    return copy;
+}
+
 void SerializeCompileCacheQuery(NKikimrKqp::TCompileCacheQueryInfo* to, const TString& uid,
     const TKqpQueryId* query, TInstant compiledAt, TDuration duration, const NYql::TIssues& issues,
     const TMaybe<NJson::TJsonValue>& meta, ui64 accesses, std::optional<ui64> lastAccessedAt) {

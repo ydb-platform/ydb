@@ -13,6 +13,7 @@
 #include <util/generic/variant.h>
 #include <util/system/spinlock.h>
 
+#include <map>
 #include <optional>
 #include <utility>
 
@@ -42,8 +43,8 @@ enum class EWarmupAttributionMode {
     Warmup,  // mark uid on hit (validation), nothing else
 };
 
-// Metadata retained for a resumable query, independently of its optimizer graph.
-struct TPreCboCacheEntryInfo {
+// Metadata of a query that its UID compiles again on every lookup.
+struct TQuerySourceInfo {
     TString Uid;
     TKqpQueryId Query;
     TInstant CompiledAt;
@@ -53,43 +54,60 @@ struct TPreCboCacheEntryInfo {
     TVector<TString> TablePaths = {};
 };
 
-struct TPreCboCacheEntry {
-    std::shared_ptr<const TPreCboCacheEntryInfo> Info;
-    TPreCboGraphPtr PreCboGraph;
+// What a UID without a plan compiles from: the pre-CBO graph the optimizer resumes from, or the text
+// alone when the plan is uncacheable.
+struct TQuerySource {
+    std::shared_ptr<const TQuerySourceInfo> Info;
+    TPreCboGraphPtr PreCboGraph;  // null: compile from text
+};
+
+// A V2 UID keeps its parameter types even when the cache only holds the query text.
+// In-flight compiles can retain this signature without pinning a plan or graph.
+class TQueryParameterSignature {
+public:
+    explicit TQueryParameterSignature(const TKqpCompileResult& result);
+    bool operator==(const TQueryParameterSignature&) const = default;
+
+private:
+    std::map<TString, TString> Parameters;
 };
 
 class TQueryCacheRecord {
 public:
     TQueryCacheRecord() = default;
     TQueryCacheRecord(TKqpCompileResult::TConstPtr plan) : Body(std::move(plan)) {}
-    TQueryCacheRecord(TPreCboCacheEntry source) : Body(std::move(source)) {}
+    TQueryCacheRecord(TQuerySource source) : Body(std::move(source)) {}
 
     TKqpCompileResult::TConstPtr GetPlan() const {
         auto* plan = std::get_if<TKqpCompileResult::TConstPtr>(&Body);
         return plan ? *plan : nullptr;
     }
 
-    const TPreCboCacheEntry* GetPreCboEntry() const {
-        return std::get_if<TPreCboCacheEntry>(&Body);
+    const TQuerySource* GetSource() const {
+        return std::get_if<TQuerySource>(&Body);
     }
 
-    bool MatchesSource(const TQueryCacheEntryToken& token) const {
-        const auto* source = GetPreCboEntry();
-        return source && source->Info == token.lock();
+    TQueryCacheRevision Revision;
+    std::shared_ptr<const TQueryParameterSignature> Signature;
+    // The inferred signature is indexed only while this UID stores a physical plan.
+    std::shared_ptr<const TKqpQueryId> TypedKey;
+
+    bool Matches(TQueryCacheRevision expected) const {
+        return expected && Revision == expected;
     }
 
     bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
 
-    explicit operator bool() const { return GetPreCboEntry() || GetPlan(); }
+    explicit operator bool() const { return GetSource() || GetPlan(); }
     const TKqpQueryId& GetQuery() const {
-        if (auto* source = GetPreCboEntry()) {
+        if (auto* source = GetSource()) {
             return source->Info->Query;
         }
         return *std::get<TKqpCompileResult::TConstPtr>(Body)->Query;
     }
 
 private:
-    std::variant<TKqpCompileResult::TConstPtr, TPreCboCacheEntry> Body;
+    std::variant<TKqpCompileResult::TConstPtr, TQuerySource> Body;
 };
 
 // A UID selects a prepared query. Otherwise the normalized query is the lookup key.
@@ -126,36 +144,73 @@ struct TQueryCacheLookupContext {
     EWarmupAttributionMode Warmup;
 };
 
-enum class ECacheMissPolicy {
-    Skip,
-    Insert,
-    InsertPrepared,
-};
-
 struct TPlanDeliveries {
     ui64 Count = 0;
     bool RefreshTtl = false;
 };
 
-struct TQueryCacheWrite {
-    TPreCboGraphPtr PreCboGraph = {};
+// What a publication stores under the UID of a compile result.
+struct TCachePlan {};                           // the physical plan
+struct TCacheGraph { TPreCboGraphPtr Graph; };  // the pre-CBO graph; the same graph keeps its record
+struct TCacheQuery {};                          // only the query of an uncacheable plan: compile from text
+using TCacheContent = std::variant<TCachePlan, TCacheGraph, TCacheQuery>;
+
+struct TCacheValue {
+    TCacheContent Content = TCachePlan{};
     TPlanDeliveries Deliveries = {};
-    ECacheMissPolicy OnMiss = ECacheMissPolicy::Skip;
-    // An expired expected token also rejects publication.
-    std::optional<TQueryCacheEntryToken> ExpectedSource = {};
+    // Secondary lookup key for a physical plan with inferred parameter types.
+    std::shared_ptr<const TKqpQueryId> TypedKey = {};
+};
+
+struct TCacheInsert {
+    TCacheValue Value = {};
+    bool Prepared = false; // Explicit PREPARE may insert even at zero capacity.
+};
+
+struct TCacheReplace {
+    explicit TCacheReplace(TQueryCacheRevision revision, TCacheValue value = {})
+        : Revision(revision), Value(std::move(value)) {}
+
+    TQueryCacheRevision Revision;
+    TCacheValue Value;
+};
+
+struct TCacheKeep {
+    explicit TCacheKeep(TQueryCacheRevision revision, TPlanDeliveries deliveries = {})
+        : Revision(revision), Deliveries(deliveries) {}
+
+    TQueryCacheRevision Revision;
+    TPlanDeliveries Deliveries;
+};
+
+// V2 inserts only a new UID and replaces or keeps only the specified revision.
+// V1 retains its historical behavior of replacing an existing plan by UID.
+using TQueryCacheWrite = std::variant<TCacheInsert, TCacheReplace, TCacheKeep>;
+
+// What a publication did.
+enum class ECachePublication {
+    Missing,      // nothing under the UID, or the expected record is gone; nothing stored
+    Conflict,     // the UID holds another record than the write expected; Record is that record
+    Incompatible, // the parameter signature changed and the matching UID was removed
+    SensitiveText, // the cache cannot retain the query text for this result
+    Disabled,     // automatic insertion is off at zero capacity; nothing stored
+    Inserted,     // a new record under the UID
+    Replaced,     // the record under the UID changed in place
+    Unchanged,    // the UID holds this very graph already
+    Kept,         // no content: the expected record counted the deliveries
 };
 
 struct TQueryCachePublication {
-    TQueryCacheRecord Record;
-    bool Inserted = false;
-    size_t Evicted = 0;
+    TQueryCacheRecord Record;  // the record under the UID of the result after the write
+    ECachePublication Outcome = ECachePublication::Missing;
+    size_t Evicted = 0;        // records the capacity evicted
     bool BudgetRejected = false;
 };
 
 class TQueryCacheView {
 public:
     struct TEntry {
-        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TPreCboCacheEntryInfo>> Info;
+        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TQuerySourceInfo>> Info;
         TInstant LastTouched;
         std::optional<ui64> AccessCount = {};
 
@@ -188,11 +243,8 @@ public:
     void Clear();
     void Insert(const TString& uid, const TKqpCompileResult::TConstPtr& compileResult, TInstant now);
     void Erase(const TString& uid);
-    void Replace(const TString& uid, const TKqpCompileResult::TConstPtr& newResult);
     void Touch(const TString& uid, TInstant now);
     TVector<TEntry> ListEntries() const;
-    size_t Size() const noexcept { return Entries_.size(); }
-    bool Contains(const TString& uid) const { return Index_.contains(uid); }
 private:
     TVector<TEntry> Entries_;
     THashMap<TString, ui32> Index_;
@@ -218,15 +270,14 @@ public:
     // Only completed lookups are reported. A session probe may be retried by the compile service.
     virtual void ReportLookup(const TKqpDbCountersPtr&, bool /*hit*/) const {}
 
-    virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
+    // Applies the write to the UID of the result atomically; returns the record left under the UID.
+    virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) = 0;
 
     // A candidate or a future of the current build. Empty sizes defer the statistics check to the caller.
     // An empty future elects the caller to build.
     virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
     virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
     virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
-
-    virtual void CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
 
     // Idempotent; no-op once the window is closed.
     virtual void MarkWarmupInsert(const TString& uid) = 0;
@@ -254,6 +305,9 @@ public:
     virtual TVector<TQueryCacheView::TEntry> ListEntries() const = 0;
 
     virtual size_t EraseExpiredQueries() = 0;
+
+    // Applies the configured capacity (0: only explicit PREPAREs) and TTL; returns the entries evicted.
+    virtual size_t Configure(size_t, TDuration) { return 0; }
 
     virtual void Clear() = 0;
 };
@@ -304,7 +358,8 @@ public:
     bool EraseIfCurrent(const TString& uid, const TQueryCacheEntryToken& entry) override {
         TGuard<TAdaptiveLock> guard(Lock);
         const auto current = FindByUidImpl(uid, false);
-        return current && current == entry.lock() && EraseByUidImpl(uid);
+        const auto* plan = std::get_if<std::weak_ptr<const TKqpCompileResult>>(&entry);
+        return current && plan && current == plan->lock() && EraseByUidImpl(uid);
     }
 
     size_t Size() const override {

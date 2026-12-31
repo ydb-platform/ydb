@@ -472,8 +472,13 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
     }
 
-    Y_UNIT_TEST(PreparedTruncateCannotWipeReplacement) {
-        auto kikimr = MakeRunner(true);
+    Y_UNIT_TEST_TWIN(PreparedTruncateCannotWipeReplacement, CompileCacheV2) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRboPreCboSnapshot(true);
+        TKikimrRunner kikimr(settings);
         auto client = GetClient<false>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
         CreateAndFill(session);
@@ -488,6 +493,20 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         CreateAndFill(session);
         auto stale = query.Execute(AutoCommit<false>()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(stale.GetStatus(), EStatus::NOT_FOUND, stale.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 3u);
+    }
+
+    Y_UNIT_TEST(MixedTruncateCannotBePreparedByText) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(true);
+        TKikimrRunner kikimr(settings);
+        auto client = GetClient<false>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+
+        const auto prepared = session.PrepareDataQuery(UnsafeTruncateQuery() + CountQuery()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), EStatus::UNSUPPORTED, prepared.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 3u);
     }
 

@@ -8,9 +8,6 @@
 
 namespace NKikimr::NKqp {
 
-// Identifies a published cache entry without extending its lifetime across publication, accounting or invalidation.
-using TQueryCacheEntryToken = std::weak_ptr<const void>;
-
 struct TPreCboGraph {
     explicit TPreCboGraph(TString serialized = {})
         : Serialized(std::move(serialized))

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bootstrap_storage.h"
 #include "replication.h"
 #include "schema_sync.h"
 
@@ -63,6 +64,9 @@ struct TEvPrivate {
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
         EvResolveSecretsResult,
+        EvResolveBootstrapStorageResult,
+        EvBootstrapMarkerVerified,
+        EvBootstrapReleased,
 
         EvEnd,
     };
@@ -273,6 +277,48 @@ struct TEvPrivate {
         explicit TEvResolveSecretsResult(ui64 rid, bool success, const TString& error);
         TString ToString() const override;
         bool IsSuccess() const;
+    };
+
+    struct TEvResolveBootstrapStorageResult
+        : public TEventLocal<TEvResolveBootstrapStorageResult, EvResolveBootstrapStorageResult>
+    {
+        const ui64 ReplicationId;
+        const TBootstrapStorage Storage;
+        const TString AccessKeyIdSecretName;
+        const TString SecretAccessKeySecretName;
+        const bool Success;
+        const TString Error;
+        const bool LocationResolved; // Storage holds the location, possibly with an error
+
+        explicit TEvResolveBootstrapStorageResult(ui64 rid, TBootstrapStorage&& storage,
+            const TString& accessKeyIdSecretName, const TString& secretAccessKeySecretName);
+        explicit TEvResolveBootstrapStorageResult(ui64 rid, const TString& error,
+            const std::optional<TBootstrapStorage>& location = std::nullopt);
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
+    struct TEvBootstrapMarkerVerified
+        : public TEventLocal<TEvBootstrapMarkerVerified, EvBootstrapMarkerVerified>
+    {
+        const ui64 ReplicationId;
+        const TString Error;
+
+        explicit TEvBootstrapMarkerVerified(ui64 rid, const TString& error = {});
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
+    struct TEvBootstrapReleased: public TEventLocal<TEvBootstrapReleased, EvBootstrapReleased> {
+        const ui64 ReplicationId;
+        const ui64 ExportId;
+        const ui64 ImportId;
+        const TString Error;
+        const TVector<std::pair<ui64, TPathId>> Destinations;
+
+        explicit TEvBootstrapReleased(ui64 rid, ui64 exportId, ui64 importId, const TString& error,
+            TVector<std::pair<ui64, TPathId>>&& destinations = {});
+        TString ToString() const override;
     };
 
     struct TEvResolveResourceIdResult

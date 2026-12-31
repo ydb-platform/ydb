@@ -1,5 +1,7 @@
 #include "schemeshard__operation_common_external_data_source.h"
 
+#include <ydb/core/util/s3_uri/s3_uri.h>
+
 #include <utility>
 
 namespace NKikimr::NSchemeShard::NExternalDataSource {
@@ -122,6 +124,28 @@ TExternalDataSourceInfo::TPtr CreateExternalDataSource(const NKikimrSchemeOp::TE
     externalDataSourceInfo->Auth = desc.GetAuth();
     externalDataSourceInfo->Properties = desc.GetProperties();
     return externalDataSourceInfo;
+}
+
+bool ParseObjectStorageLocation(const TString& location, TObjectStorageLocation& out, TString& error) {
+    auto uri = NS3::TS3Uri::ParseUri(location);
+    if (uri.IsFail()) {
+        error = uri.GetErrorMessage();
+        return false;
+    }
+    if (const auto& folder = uri->GetFolder(); folder && *folder) {
+        error = "LOCATION must be scheme://host[:port]/bucket with no further path";
+        return false;
+    }
+    out.Endpoint = uri->GetHost();
+    if (const auto port = uri->GetPort()) {
+        out.Endpoint += TStringBuilder() << ':' << *port;
+    }
+    out.Bucket = uri->GetBucket();
+    out.UseHttps = uri->GetScheme() != NKikimrSchemeOp::TS3Settings::HTTP;
+    NKikimrSchemeOp::TS3Settings addressing;
+    uri->FillSettings(addressing);
+    out.UseVirtualAddressing = addressing.GetUseVirtualAddressing();
+    return true;
 }
 
 } // namespace NKikimr::NSchemeShard::NExternalDataSource

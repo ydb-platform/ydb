@@ -229,7 +229,7 @@ private:
 
         const auto& domainKey = source.DomainInfo->DomainKey;
         if (purpose == ESchemaLookup::CreateDirectory) {
-            domainKey.ToProto(MutableModifyScheme().MutableExpectedDomainKey());
+            domainKey.ToProto(MutableModifyScheme().AddApplyIf()->MutableSubDomainKey());
             // Only database roots carry DomainDescription. An external database's
             // local path id can differ from its key in the parent SchemeShard.
             for (const auto& entry : prefixes) {

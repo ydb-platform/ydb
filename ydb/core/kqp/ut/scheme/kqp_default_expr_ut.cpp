@@ -5427,6 +5427,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(operation.ApplyIfSize(), 1u);
 
         const auto& guard = operation.GetApplyIf(0);
+        UNIT_ASSERT(!guard.HasSubDomainKey());
         UNIT_ASSERT(guard.GetCheckEntityVersion());
         UNIT_ASSERT_GT(guard.GetPathVersion(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(guard.GetPathId(), alter.GetPathId().GetLocalId());
@@ -6970,6 +6971,27 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         std::unique_ptr<TTableServiceStub> Stub;
     };
 
+    Y_UNIT_TEST_TWIN(CreateExpressionTableWhenDirectoryAppears, WithIndex) {
+        TTableRpcFixture fixture;
+        auto& runtime = fixture.Runtime();
+        auto request = MakeRpcCreateTable("Directory/T");
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+        if (WithIndex) {
+            AddRpcIndexByValue(request);
+        }
+
+        TBlockEvents<TValidationResponse> responses(runtime);
+        Y_DEFER { responses.Stop().Unblock(); };
+        auto pending = StartTableRpc<TCreateTableRpc>(runtime, std::move(request));
+        const auto& response = WaitForRpcEvent(runtime, "CREATE validation response", responses, pending);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), StatusIds::SUCCESS);
+
+        RunOrdinaryTableRpc<TCreateTableRpc>(runtime, MakeRpcCreateTable("Directory/Neighbor"));
+        responses.Stop().Unblock();
+        CheckRpcStatus(runtime.WaitFuture(pending, TableRpcWait).operation(), StatusIds::SUCCESS);
+        AssertFromExpression(fixture.ColumnDesc("/Root/Directory/T", "v"), DefaultExpr);
+    }
+
     enum class ETenantCreationPoint {
         DuringValidation,
         AfterRouting,
@@ -7021,7 +7043,10 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             });
             Y_DEFER { proposals.Stop().Unblock(); };
             responses.Stop().Unblock();
-            WaitForRpcEvent(runtime, "CREATE proposal at SchemeShard", proposals, pending);
+            const auto& proposal = WaitForRpcEvent(runtime, "CREATE proposal at SchemeShard", proposals, pending);
+            const auto& tx = proposal->Get()->Record.GetTransaction(0);
+            UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 1u);
+            UNIT_ASSERT(tx.GetApplyIf(0).HasSubDomainKey());
             createTenant();
         } else {
             createTenant();
@@ -7038,13 +7063,19 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(missing->ResultSet.front().Status, TNavigate::EStatus::PathErrorUnknown);
 
         validatedDatabase.clear();
+        TTableProposals retried;
+        auto retryObserver = ObserveTableProposals(runtime, "Tenant/T", retried);
         CheckRpcStatus(runtime.WaitFuture(create(), TableRpcWait).operation(), StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(validatedDatabase, tenant);
         const auto table = Navigate(runtime, edge, request.path(), TNavigate::OpTable);
         const auto validated = Navigate(runtime, edge, validatedDatabase, TNavigate::OpPath);
         UNIT_ASSERT(!table->ErrorCount && table->ResultSet.front().DomainInfo);
         UNIT_ASSERT(!validated->ErrorCount && validated->ResultSet.front().DomainInfo);
-        UNIT_ASSERT_VALUES_EQUAL(table->ResultSet.front().DomainInfo->DomainKey, validated->ResultSet.front().DomainInfo->DomainKey);
+        const auto& owner = table->ResultSet.front().DomainInfo->DomainKey;
+        UNIT_ASSERT_VALUES_EQUAL(owner, validated->ResultSet.front().DomainInfo->DomainKey);
+        UNIT_ASSERT_VALUES_EQUAL(retried.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(retried.front().ApplyIfSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(owner, TPathId::FromProto(retried.front().GetApplyIf(0).GetSubDomainKey()));
     }
 
     Y_UNIT_TEST_QUAD(CreateExpressionTableWhenTenantAppearsDuringValidation, WithRootHeader, WithIndex) {

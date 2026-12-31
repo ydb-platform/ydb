@@ -2105,6 +2105,9 @@ message TApplyIf {
     optional bool CheckEntityVersion = 4 [default = false];
     repeated EPathType PathTypes = 5;
     optional uint64 PathOwnerId = 6; // Defaults to the executing SchemeShard for PathId.
+    // For operations with CreateDirsFromName, match the subdomain of the deepest
+    // existing parent before creating any intermediate directories.
+    optional NKikimrProto.TPathID SubDomainKey = 7;
 }
 
 message TUpgradeSubDomain {
@@ -2354,8 +2357,6 @@ message TModifyScheme {
     optional NKikimrProto.TPathID ExpectedReplicationOwnerPathId = 97;
 
     optional TPrepareVectorIndex PrepareVectorIndex = 98;
-
-    optional NKikimrProto.TPathID ExpectedDomainKey = 99;
 
     // Some entries are grouped by semantics, so are out of order
 }

@@ -595,5 +595,9 @@ message TFeatureFlags {
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+    // Checks new SID names against *AllowedSIDs. ACL and owner checks are limited
+    // to references stored on objects in the SchemeShard handling the request.
+    // The check may scan the full path tree and its ACLs, delaying other SchemeShard operations.
+    // Initial users and groups from the DefaultUsers/DefaultGroups config are created without this check.
     optional bool EnableStrictAclCollisionCheck = 450 [default = false];
 }

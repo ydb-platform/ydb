@@ -8,6 +8,7 @@ RECURSE(
     kqp
     load_test
     long_tx_service
+    persqueue
     run
     service_initializer
     udf_store

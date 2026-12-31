@@ -98,11 +98,8 @@ PEERDIR(
     ydb/core/mon_alloc
     ydb/core/node_whiteboard
     ydb/core/path_aliasing
-    ydb/core/persqueue
     ydb/core/persqueue/common/proxy
-    ydb/core/persqueue/deferred_publish
     ydb/core/persqueue/pqtablet/blob
-    ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
     ydb/core/quoter
     ydb/core/raw_socket

@@ -6,6 +6,7 @@
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
 #include <ydb/core/driver_lib/load_test/init/initializers.h>
 #include <ydb/core/driver_lib/long_tx_service/init/initializers.h>
+#include <ydb/core/driver_lib/persqueue/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/driver_lib/udf_store/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
@@ -47,6 +48,7 @@ int main(int argc, char **argv) {
 
     factories->AppDataInitializerFactories = {
         NKikimr::CreateKqpAppDataInitializer,
+        NKikimr::CreatePersQueueAppDataInitializer,
     };
     factories->ServiceInitializerFactories = {
         NKikimr::CreateWorkloadManagerServiceInitializer,
@@ -61,6 +63,7 @@ int main(int argc, char **argv) {
         NKikimr::CreateLongTxServiceInitializer,
         NKikimr::CreateColumnShardServiceInitializer,
         NKikimr::CreateUdfStoreServiceInitializer,
+        NKikimr::CreatePersQueueServiceInitializer,
     };
 
     return ParameterizedMain(argc, argv, std::move(factories));

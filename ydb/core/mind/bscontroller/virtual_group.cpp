@@ -797,9 +797,9 @@ namespace NKikimr::NBsController {
                 case NKikimrBlobStorage::EVirtualGroupState::WORKING:
                     if (group->NeedAlter.GetOrElse(false)) {
                         if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
-                            // A restart may find the depot already sealed. Only a new close needs every slot ready.
-                            if (!group->CanPublishRecommissionTarget() ||
-                                    (RecommissionSealToken && !group->IsRecommissionTargetReady())) {
+                            // The depot gets the target generation in any state of the target, as the disks may be waiting
+                            // for the data only the depot can copy. Only a new close needs every slot ready.
+                            if (RecommissionSealToken && !group->IsRecommissionTargetReady()) {
                                 return; // resumed by VSlotReadyUpdate
                             }
                         }
@@ -1336,6 +1336,11 @@ namespace NKikimr::NBsController {
                 // An older depot can acknowledge the config without confirming the restore. Retry after an upgrade.
                 Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
                 return;
+            }
+            if (const TGroupInfo *group = GetGroup();
+                    group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING &&
+                    !group->CanPublishRecommissionTarget()) {
+                return; // the depot is sealed, but the target can't be published yet; resumed by VSlotReadyUpdate
             }
 
             Self->Execute(std::make_unique<TTxUpdateGroup>(this, [applied = std::move(ConfigBeingApplied),

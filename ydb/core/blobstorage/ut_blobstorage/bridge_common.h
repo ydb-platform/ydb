@@ -197,6 +197,29 @@ namespace NBridgeTest {
         }
     };
 
+    // sends the config request, which doesn't get committed until the returned hold is released; the response is filled in then
+    inline TEventHold& InvokeWithHeldCommit(TEnvironmentSetup& env, TFilterChain& chain,
+            const NKikimrBlobStorage::TConfigRequest& configRequest,
+            std::optional<NKikimrBlobStorage::TConfigResponse>& response) {
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
+        request->Record.MutableRequest()->CopyFrom(configRequest);
+        auto& commits = chain.AddHold([tabletId = env.TabletId](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvPut &&
+                ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == tabletId;
+        });
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        chain.Add([&response, edge](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != edge) {
+                return true;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigResponse) {
+                response = ev->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.GetResponse();
+            }
+            return false; // edge actor gets only the events it is waiting for
+        });
+        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        return commits;
+    }
+
     struct TBlockReads {
         TSet<ui32> Tablet, GroupFence;
 

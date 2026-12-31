@@ -10,6 +10,7 @@
 namespace NKikimr::NMiniKQL {
     class TTypeEnvironment;
     class THolderFactory;
+    enum class EValuePackerVersion;
 } // namespace NKikimr::NMiniKQL
 
 namespace NYql::NDq {
@@ -40,11 +41,17 @@ IDqOutputConsumer::TPtr CreateOutputMultiConsumer(TVector<IDqOutputConsumer::TPt
 
 IDqOutputConsumer::TPtr CreateOutputMapConsumer(IDqOutput::TPtr output);
 
+struct TBlockHashShuffleSettings {
+    NKikimr::NMiniKQL::EValuePackerVersion PackerVersion;
+    TMaybe<ui8> MinFillPercentage;
+    arrow::MemoryPool* FastPathPool = nullptr;
+};
+
 IDqOutputConsumer::TPtr CreateOutputHashPartitionConsumer(
     TVector<IDqOutput::TPtr>&& outputs,
     TVector<TColumnInfo>&& keyColumns, const  NKikimr::NMiniKQL::TType* outputType,
     const NKikimr::NMiniKQL::THolderFactory& holderFactory,
-    TMaybe<ui8> minFillPercentage,
+    const TBlockHashShuffleSettings& settings,
     const NDqProto::TTaskOutputHashPartition& hashPartition,
     NUdf::IPgBuilder* pgBuilder
 );

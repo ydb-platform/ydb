@@ -251,6 +251,7 @@ struct TComputeRuntimeSettings {
 
     bool FailOnUndelivery = true;
     bool UseSpilling = false;
+    arrow::MemoryPool* BlockHashShuffleFastPathPool = nullptr;
 
     std::function<void(bool success, const TIssues& issues)> TerminateHandler;
     TMaybe<NDqProto::TRlPath> RlPath;

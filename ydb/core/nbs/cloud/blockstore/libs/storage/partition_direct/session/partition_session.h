@@ -47,7 +47,8 @@ public:
     TString GetRegistrationId() const;
 
     // Creates or reuses a writer session; failures leave it unchanged.
-    TResultOrError<TString> Mount(const TString& clientId);
+    // A greater mountSeqNumber replaces the active session.
+    TResultOrError<TString> Mount(const TString& clientId, ui64 mountSeqNumber);
 
     // Ends the matching session without draining already admitted I/O.
     NProto::TError Unmount(const TString& clientId, const TString& sessionId);

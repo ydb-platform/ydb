@@ -14,7 +14,7 @@ namespace NKikimr::NOlap {
 class TBuildBatchesTask: public NConveyor::ITask, public NColumnShard::TMonitoringObjectsCounter<TBuildBatchesTask> {
 private:
     NEvWrite::TWriteData WriteData;
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
     void ReplyError(const TString& message, const NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass errorClass);
 
 protected:
@@ -25,7 +25,7 @@ public:
         return "Write::ConstructBatches";
     }
 
-    TBuildBatchesTask(NEvWrite::TWriteData&& writeData, const TWritingContext& context)
+    TBuildBatchesTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<TWritingContext>& context)
         : WriteData(std::move(writeData))
         , Context(context)
     {
@@ -33,8 +33,8 @@ public:
     }
 };
 
-void StartWritingPreparedBatch(
-    NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context);
+void StartWritingPreparedBatch(NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch,
+    const std::shared_ptr<TWritingContext>& context);
 
 // MaxRowSizeBytes of the column shard config
 ui64 GetMaxRowSizeBytes();
@@ -46,7 +46,7 @@ class TStartWritingPreparedBatchTask: public NConveyor::ITask, public NColumnSha
 private:
     NEvWrite::TWriteData WriteData;
     const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
 
 protected:
     virtual void DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) override {
@@ -58,8 +58,8 @@ public:
         return "Write::StartWritingPreparedBatch";
     }
 
-    TStartWritingPreparedBatchTask(
-        NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context)
+    TStartWritingPreparedBatchTask(NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch,
+        const std::shared_ptr<TWritingContext>& context)
         : WriteData(std::move(writeData))
         , Batch(batch)
         , Context(context)
@@ -71,7 +71,7 @@ class TEvPassWriteGate: public NActors::TEventLocal<TEvPassWriteGate, NColumnSha
 private:
     NEvWrite::TWriteData WriteData;
     const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
     const NArrow::TSimpleRow MinKey;
     const bool InternalScanRequired;
 
@@ -88,7 +88,7 @@ public:
         return Batch;
     }
 
-    const TWritingContext& GetContext() const {
+    const std::shared_ptr<TWritingContext>& GetContext() const {
         return Context;
     }
 
@@ -100,8 +100,8 @@ public:
         return InternalScanRequired;
     }
 
-    TEvPassWriteGate(NEvWrite::TWriteData&& writeData, NArrow::TContainerWithIndexes<arrow::RecordBatch>&& batch, const TWritingContext& context,
-        NArrow::TSimpleRow&& minKey, const bool needsInternalScan)
+    TEvPassWriteGate(NEvWrite::TWriteData&& writeData, NArrow::TContainerWithIndexes<arrow::RecordBatch>&& batch,
+        const std::shared_ptr<TWritingContext>& context, NArrow::TSimpleRow&& minKey, const bool needsInternalScan)
         : WriteData(std::move(writeData))
         , Batch(std::move(batch))
         , Context(context)

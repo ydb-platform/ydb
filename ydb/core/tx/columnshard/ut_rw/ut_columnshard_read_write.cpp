@@ -28,6 +28,7 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
+#include <ydb/core/tx/conveyor_composite/service/service.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/library/actors/protos/unittests.pb.h>
@@ -40,6 +41,7 @@
 
 #include <arrow/api.h>
 #include <arrow/ipc/reader.h>
+#include <util/generic/scope.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 
@@ -3258,20 +3260,29 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
     constexpr ui64 TableId = 1;
     constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
 
-    // Only writes without a lock reach the writing buffer.
-    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+    void SendImmediateWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk,
+        const TString& database = {}, const TString& pool = {}, const std::optional<ui64> lockId = std::nullopt) {
         auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
         auto& operation = write->AddOperation(
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
         *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
         operation.SetIsBulk(isBulk);
+        if (lockId) {
+            write->SetLockId(*lockId, 1);
+        }
+        if (database) {
+            write->Record.SetDatabaseId(database);
+        }
+        if (pool) {
+            write->Record.SetPoolId(pool);
+        }
         NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
         writer.AddDataToPayload(MakeTestBlob(keys, Schema));
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, write.release());
     }
 
     ui32 NoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
-        SendNoTxWrite(runtime, sender, keys, isBulk);
+        SendImmediateWrite(runtime, sender, keys, isBulk);
         return WaitWriteResult(runtime, TTestTxConfig::TxTablet0);
     }
 
@@ -3309,6 +3320,98 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         }
     };
 
+    Y_UNIT_TEST(BulkUpsertProcessPerWriteAndPackPerPool) {
+        using namespace NConveyorComposite;
+        // CreateService changes the process-wide flag, while the distributor belongs to this runtime.
+        auto previousProto = NConveyorComposite::NConfig::TConfig::BuildDefaultProto();
+        previousProto.SetEnabled(TServiceOperator::IsEnabled());
+        auto previousConfig = NConveyorComposite::NConfig::TConfig::BuildFromProto(previousProto);
+        UNIT_ASSERT_C(previousConfig.IsSuccess(), previousConfig.GetErrorMessage());
+        Y_DEFER {
+            TServiceOperator::Register(previousConfig.GetResult());
+        };
+
+        TFlushCounter test;
+        auto& runtime = test.Runtime;
+        runtime.GetAppData().FeatureFlags.SetEnableCompositeConveyorScheduling(false);
+        auto proto = NConveyorComposite::NConfig::TConfig::BuildDefaultProto();
+        proto.SetEnabled(true);
+        for (auto& pool : *proto.MutableWorkerPools()) {
+            pool.SetWorkersCount(1);
+            pool.ClearDefaultFractionOfThreadsCount();
+        }
+        auto config = NConveyorComposite::NConfig::TConfig::BuildFromProto(proto);
+        UNIT_ASSERT_C(config.IsSuccess(), config.GetErrorMessage());
+        const auto distributor =
+            runtime.Register(NConveyorComposite::CreateService(config.DetachResult(), MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        runtime.RegisterService(TServiceOperator::MakeServiceId(runtime.GetNodeId(0)), distributor);
+        runtime.EnableScheduleForActor(distributor, true);
+
+        THashMap<ui64, TString> active;
+        THashSet<ui64> processIds;
+        THashSet<TString> registeredPools;
+        THashMap<TString, ui32> packs;
+        auto registrations = runtime.AddObserver<TEvExecution::TEvRegisterProcess>([&](auto& ev) {
+            const auto& process = *ev->Get();
+            UNIT_ASSERT(process.GetCategory() == ESpecialTaskCategory::Insert);
+            UNIT_ASSERT(process.GetSchedulerPool());
+            UNIT_ASSERT(!process.GetTxId().has_value());
+            UNIT_ASSERT(process.GetInternalProcessId() && processIds.insert(process.GetInternalProcessId()).second);
+            const auto& pool = *process.GetSchedulerPool();
+            const TString poolKey = pool.DatabaseId + "/" + pool.PoolId;
+            registeredPools.insert(poolKey);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), poolKey);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetCPULimits().GetCPUGroupThreadsLimitDef(0), 1000);
+            UNIT_ASSERT(active.emplace(process.GetInternalProcessId(), poolKey).second);
+        });
+        auto tasks = runtime.AddObserver<TEvExecution::TEvNewTask>([&](auto& ev) {
+            const auto& task = *ev->Get();
+            if (task.GetCategory() != ESpecialTaskCategory::Insert) {
+                return;
+            }
+            const auto id = task.GetInternalProcessId();
+            UNIT_ASSERT(!id || active.contains(id));
+            if (task.GetTask()->GetTaskClassIdentifier() == "Write::ConstructBlobs::PackSlices") {
+                ++packs[id ? active.at(id) : TString{}];
+            }
+        });
+        auto removals = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(active.erase(ev->Get()->GetInternalProcessId()), 1);
+        });
+        SendImmediateWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A");
+        SendImmediateWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B");
+        SendImmediateWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A");
+        SendImmediateWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A");
+        SendImmediateWrite(runtime, test.Sender, { 400, 500 }, true);
+        SendImmediateWrite(runtime, test.Sender, { 500, 600 }, true, "", "A");
+        SendImmediateWrite(runtime, test.Sender, { 600, 700 }, true, "db", "");
+        for (ui32 i = 0; i < 7; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 4);
+        UNIT_ASSERT(active.empty());
+        UNIT_ASSERT_VALUES_EQUAL(packs.size(), 4);
+        for (const auto* pool : { "db/A", "db/B", "other/A", "" }) {
+            UNIT_ASSERT_VALUES_EQUAL(packs.at(pool), 1);
+        }
+
+        // Non-bulk writes use the supplied pool both with and without a lock.
+        SendImmediateWrite(runtime, test.Sender, { 700, 800 }, false, "db", "C");
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        UNIT_ASSERT_VALUES_EQUAL(packs.at("db/C"), 1);
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 5);
+
+        SendImmediateWrite(runtime, test.Sender, { 800, 900 }, false, "db", "D", 42);
+        UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 6);
+        UNIT_ASSERT(active.empty());
+        UNIT_ASSERT(registeredPools.contains("db/D"));
+        UNIT_ASSERT(!packs.contains("db/D"));
+    }
+
     Y_UNIT_TEST(IdleShardDoesNotFlush) {
         TFlushCounter test;
         test.Runtime.SimulateSleep(TDuration::Seconds(5));
@@ -3338,8 +3441,8 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
 
     Y_UNIT_TEST(BufferedAndImmediateWritesFlushOnce) {
         TFlushCounter test;
-        SendNoTxWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
-        SendNoTxWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
+        SendImmediateWrite(test.Runtime, test.Sender, { 0, 100 }, /*isBulk=*/true);
+        SendImmediateWrite(test.Runtime, test.Sender, { 100, 200 }, /*isBulk=*/false);
         UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
         UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(test.Runtime, TTestTxConfig::TxTablet0), Completed);
         UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);

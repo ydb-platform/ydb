@@ -906,6 +906,11 @@ message TCompositeConveyorConfig {
     message TCategory {
         optional string Name = 1;
         optional uint64 QueueSizeLimit = 2; // Currently unused.
+        // Maximum number of processes without a TxId that share a single scheduler query
+        // per category and resource pool on a node. Once the limit is reached, the next
+        // process starts a new group. Zero disables rotation while the group is active.
+        // Processes with a TxId use it directly as the scheduler query ID.
+        optional uint64 ProcessesPerSchedulingGroup = 3 [default = 500];
     }
 
     message TWorkerPoolCategoryLink {

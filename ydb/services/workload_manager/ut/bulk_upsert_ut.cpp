@@ -31,6 +31,8 @@ struct TUploadOptions {
     bool EnablePools = true;
     bool EnableBulkUpsertPools = true;
     bool FlowControl = false;
+    ui32 ColumnShards = 1;
+    bool SubscriptionRetries = true;
 };
 
 class TUploadFixture {
@@ -46,11 +48,16 @@ public:
         }
         settings.FeatureFlags.SetEnableResourcePoolsCounters(true);
         settings.FeatureFlags.SetEnableCsFlowControl(options.FlowControl);
+        settings.FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(options.SubscriptionRetries);
         *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
         Server = new Tests::TServer(settings);
         NKqp::InitRoot(Server, Runtime().AllocateEdgeActor());
-        Ddl(TStringBuilder() << "CREATE TABLE `/Root/uploads` (id Uint64 NOT NULL, PRIMARY KEY (id)) "
-                             << (Column ? "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1)" : ""));
+        TStringBuilder ddl;
+        ddl << "CREATE TABLE `/Root/uploads` (id Uint64 NOT NULL, PRIMARY KEY (id))";
+        if (Column) {
+            ddl << " PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=" << options.ColumnShards << ")";
+        }
+        Ddl(ddl);
 
         PlaceObserver = Runtime().AddObserver<TEvPlaceRequestIntoPool>([this](auto& ev) {
             if (ev->Get()->SessionId.StartsWith("bulk-upsert/")) {
@@ -69,6 +76,7 @@ public:
         ColumnObserver = Runtime().AddObserver<TDataEvents::TEvWrite>([this](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (record.OperationsSize() && record.GetOperations(0).GetIsBulk()) {
+                UNIT_ASSERT(!record.HasTxId());
                 ColumnWriters.insert(ev->Sender);
                 ObserveWrite(record);
             }
@@ -603,6 +611,42 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), static_cast<ui32>(NKikimrTxDataShard::TError::OK));
                 record.SetStatus(NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
                 record.ClearOverloadSubscribed();
+                retry = true;
+            }
+        });
+        f.Expect(f.Upload(f.Request()));
+        UNIT_ASSERT(retry);
+        UNIT_ASSERT_VALUES_EQUAL(f.Writes.size(), 2);
+        f.ExpectShardPool("uploads");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldPassPoolToAllColumnShards, FlowControl) {
+        TUploadFixture f(true, { .FlowControl = FlowControl, .ColumnShards = 2 });
+        f.CreatePool("TOTAL_CPU_LIMIT_PERCENT_PER_NODE=50");
+        f.WaitCapsSnapshot();
+        for (ui64 batch = 0; batch < 2; ++batch) {
+            auto request = f.Request();
+            TStringBuilder data;
+            data << "id\n";
+            for (ui64 i = 0; i < 128; ++i) {
+                data << batch * 128 + i << "\n";
+            }
+            request.set_data(TString(data));
+            f.Expect(f.Upload(std::move(request)));
+            UNIT_ASSERT_VALUES_EQUAL(f.Writes.size(), (batch + 1) * 2);
+        }
+        f.ExpectShardPool("uploads");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldPreservePoolOnColumnShardRetry, FlowControl) {
+        TUploadFixture f(true, { .FlowControl = FlowControl, .SubscriptionRetries = false });
+        f.CreatePool();
+        bool retry = false;
+        auto observer = f.Runtime().AddObserver<TDataEvents::TEvWriteResult>([&](auto& ev) {
+            if (!retry && f.ColumnWriters.contains(ev->GetRecipientRewrite())) {
+                auto& record = ev->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+                record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
                 retry = true;
             }
         });

@@ -44,12 +44,20 @@ public:
     }
     static TProcessGuard StartProcess(
         const ESpecialTaskCategory category, const TString& scopeId, const ui64 externalProcessId, const TCPULimitsConfig& cpuLimits,
-        ui64 txId = 0, const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt,
+        std::optional<ui64> txId = std::nullopt,
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt,
         const bool useBatchPool = false);
 };
 
 class TInsertServiceOperator {
 public:
+    static TProcessGuard StartProcess(
+        const ui64 externalProcessId, const TString& scopeId, const TCPULimitsConfig& cpuLimits,
+        const NKqp::NScheduler::NHdrf::TFullPoolId& schedulerPool) {
+        return TServiceOperator::StartProcess(
+            ESpecialTaskCategory::Insert, scopeId, externalProcessId, cpuLimits, /*txId=*/std::nullopt, schedulerPool);
+    }
+
     static bool SendTaskToExecute(const std::shared_ptr<ITask>& task) {
         return TServiceOperator::SendTaskToExecute(task, ESpecialTaskCategory::Insert, 0);
     }

@@ -58,6 +58,31 @@ void AssertInvalid(const NKikimrConfig::TCompositeConveyorConfig& proto) {
 }
 
 Y_UNIT_TEST_SUITE(TCompositeConveyorConfig) {
+    Y_UNIT_TEST(ProcessesPerSchedulingGroup) {
+        using NConfig::TConfig;
+        constexpr auto insert = ESpecialTaskCategory::Insert;
+        constexpr auto scan = ESpecialTaskCategory::Scan;
+        NKikimrConfig::TCompositeConveyorConfig defaults;
+        auto* category = defaults.AddCategories();
+        category->SetName(::ToString(insert));
+        category->SetProcessesPerSchedulingGroup(100);
+        NKikimrConfig::TCompositeConveyorConfig yaml;
+        auto readLimit = [&](ESpecialTaskCategory id) {
+            auto merged = TConfig::OverlayYamlOnDefaults(defaults, yaml).DetachResult();
+            auto config = TConfig::BuildFromProto(merged).DetachResult();
+            return config.GetCategoryConfig(id).GetProcessesPerSchedulingGroup();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 100);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(scan), 500);
+        auto* overrideCategory = yaml.AddCategories();
+        overrideCategory->SetName(::ToString(insert));
+        overrideCategory->SetProcessesPerSchedulingGroup(1);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 1);
+        overrideCategory->SetProcessesPerSchedulingGroup(0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(insert), 0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(scan), 500);
+    }
+
     /* Scenario:
         Building configurations only changes copies of the default pool templates.
         Category links and derived batch sizes do not leak between configurations.

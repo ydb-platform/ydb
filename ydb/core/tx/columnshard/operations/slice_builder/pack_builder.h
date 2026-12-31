@@ -32,7 +32,7 @@ private:
     const ui64 TabletId;
     const NEvWrite::EModificationType ModificationType;
     const std::vector<TWriteUnit> WriteUnits;
-    const NOlap::TWritingContext Context;
+    const std::shared_ptr<NOlap::TWritingContext> Context;
     std::optional<std::vector<NArrow::TSerializedBatch>> BuildSlices();
     void ReplyError(const TString& message, const bool isInternal);
 
@@ -45,8 +45,8 @@ public:
         return "Write::ConstructBlobs::PackSlices";
     }
 
-    TBuildPackSlicesTask(std::vector<TWriteUnit>&& writeUnits, const NOlap::TWritingContext& context, const TInternalPathId pathId,
-        const ui64 tabletId, const NEvWrite::EModificationType modificationType)
+    TBuildPackSlicesTask(std::vector<TWriteUnit>&& writeUnits, const std::shared_ptr<NOlap::TWritingContext>& context,
+        const TInternalPathId pathId, const ui64 tabletId, const NEvWrite::EModificationType modificationType)
         : PathId(pathId)
         , TabletId(tabletId)
         , ModificationType(modificationType)

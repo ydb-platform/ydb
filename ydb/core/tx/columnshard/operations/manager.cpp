@@ -488,6 +488,7 @@ void TOperationsManager::AddEventForLock(ui64 lockId, const std::shared_ptr<NOla
 
 void TOperationsManager::SetOperationFinished(const TOperationWriteId writeId) {
     auto operation = GetOperationVerified(writeId);
+    operation->ReleaseWritingContext();
     auto& lock = GetLockVerified(operation->GetLockId());
     lock.OnWriteOperationFinished();
 }

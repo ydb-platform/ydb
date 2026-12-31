@@ -223,6 +223,7 @@ public:
     void StopWriting(const TString& errorMessage) {
         for (auto&& i : Operations) {
             i.second->StopWriting(errorMessage);
+            i.second->ReleaseWritingContext();
         }
     }
 

@@ -323,7 +323,7 @@ Y_UNIT_TEST_SUITE(CompositeConveyorTests) {
                 const auto& request = *ev->Get<TEvExecution::TEvRegisterProcess>();
                 ++registrations[request.GetInternalProcessId()];
                 if (request.GetScopeId() == "active") {
-                    UNIT_ASSERT_VALUES_EQUAL(request.GetTxId(), 42);
+                    UNIT_ASSERT(request.GetTxId() == 42);
                     UNIT_ASSERT(request.GetSchedulerPool() == pool);
                 } else {
                     UNIT_ASSERT(!request.GetSchedulerPool());

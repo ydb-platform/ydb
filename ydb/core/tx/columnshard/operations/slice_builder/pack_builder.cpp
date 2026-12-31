@@ -230,7 +230,7 @@ void TBuildPackSlicesTask::ReplyError(const TString& message, const bool isInter
     NColumnShard::TInsertedPortions pack(std::move(writeResults), std::vector<NColumnShard::TInsertedPortion>());
     auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
         NKikimrProto::EReplyStatus::ERROR, nullptr, std::move(pack));
-    TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+    TActorContext::AsActorContext().Send(Context->GetTabletActorId(), result.release());
 }
 
 void TBuildPackSlicesTask::DoOnCannotExecute(const TString& reason) {
@@ -240,7 +240,7 @@ void TBuildPackSlicesTask::DoOnCannotExecute(const TString& reason) {
 void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     const YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
               {"tabletId", TabletId},
-              {"parentId", Context.GetTabletActorId()},
+              {"parentId", Context->GetTabletActorId()},
               {"pathId", PathId});
     NArrow::NMerger::TIntervalPositions splitPositions;
     for (auto&& unit : WriteUnits) {
@@ -259,9 +259,9 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
             continue;
         }
         auto batches = NArrow::NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(
-            originalBatch.GetContainer(), Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), splitPositions);
-        std::shared_ptr<arrow::RecordBatch> pkBatch =
-            NArrow::TColumnOperator().Extract(originalBatch.GetContainer(), Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
+            originalBatch.GetContainer(), Context->GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), splitPositions);
+        std::shared_ptr<arrow::RecordBatch> pkBatch = NArrow::TColumnOperator().Extract(
+            originalBatch.GetContainer(), Context->GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
         writeResults.emplace_back(unit.GetData()->GetWriteMetaPtr(), unit.GetData()->GetSize(), pkBatch, false, originalBatch->num_rows());
         if (batches.IsFail()) {
             cancelWritingReason = batches.GetErrorMessage();
@@ -276,13 +276,13 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
         }
     }
     std::vector<TPortionWriteController::TInsertPortion> portionsToWrite;
-    if (!Context.IsActive()) {
+    if (!Context->IsActive()) {
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "abort_execution"});
         cancelWritingReason = "execution aborted";
     } else if (!cancelWritingReason) {
         for (auto&& i : slicesToMerge) {
-            auto conclusion = i.Finalize(Context, portionsToWrite);
+            auto conclusion = i.Finalize(*Context, portionsToWrite);
             if (conclusion.IsFail()) {
                 YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD, "",
                     {"event", "cannot build slice"},
@@ -299,10 +299,10 @@ void TBuildPackSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) 
 
         auto actions = WriteUnits.front().GetData()->GetBlobsAction();
         auto writeController =
-            std::make_shared<TPortionWriteController>(Context.GetTabletActorId(), actions, std::move(writeResults), std::move(portionsToWrite));
+            std::make_shared<TPortionWriteController>(Context->GetTabletActorId(), actions, std::move(writeResults), std::move(portionsToWrite));
         if (actions->NeedDraftTransaction()) {
             TActorContext::AsActorContext().Send(
-                Context.GetTabletActorId(), std::make_unique<NColumnShard::TEvPrivate::TEvWriteDraft>(writeController));
+                Context->GetTabletActorId(), std::make_unique<NColumnShard::TEvPrivate::TEvWriteDraft>(writeController));
         } else {
             TActorContext::AsActorContext().Register(NColumnShard::CreateWriteActor(TabletId, writeController, TInstant::Max()));
         }

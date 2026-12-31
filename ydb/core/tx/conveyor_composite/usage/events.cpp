@@ -12,7 +12,7 @@ TEvExecution::TEvNewTask::TEvNewTask(ITask::TPtr task, const ESpecialTaskCategor
 }
 
 TEvExecution::TEvRegisterProcess::TEvRegisterProcess(const TCPULimitsConfig& cpuLimits, const ESpecialTaskCategory category,
-    const TString& scopeId, const ui64 internalProcessId, const ui64 txId,
+    const TString& scopeId, const ui64 internalProcessId, const std::optional<ui64> txId,
     const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool)
     : Category(category)
     , ScopeId(scopeId)

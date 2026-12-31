@@ -34,14 +34,22 @@ namespace NActors {
         Map = std::make_unique<TFileMap>(File, TFileMap::oRdWr);
         Map->Map(0, length);
         auto* header = static_cast<THeader*>(Map->Ptr());
-        std::atomic_ref magic(header->Magic);
-        if (!magic.load(std::memory_order_acquire)) {
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+        const ui64 magic = std::atomic_ref(header->Magic).load(std::memory_order_acquire);
+#else
+        const ui64 magic = __atomic_load_n(&header->Magic, __ATOMIC_ACQUIRE);
+#endif
+        if (!magic) {
             // Initializing a new zero-filled segment is restartable until publication.
             header->Version = 1;
             header->ChunkSize = chunkSize;
             header->Count = count;
             header->SlotSize = sizeof(TSharedMetricSlot);
-            magic.store(Magic, std::memory_order_release);
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+            std::atomic_ref(header->Magic).store(Magic, std::memory_order_release);
+#else
+            __atomic_store_n(&header->Magic, Magic, __ATOMIC_RELEASE);
+#endif
         }
         Y_ENSURE(header->Magic == Magic && header->Version == 1 && header->ChunkSize == chunkSize
             && header->Count == count && header->SlotSize == sizeof(TSharedMetricSlot),

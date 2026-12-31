@@ -25,6 +25,16 @@ using EAggFunctionType = TProgram::TAggregateAssignment::EAggregateFunction;
 
 namespace {
 
+void AddYqlKernelArgument(TProgram::TAssignment::TFunction* function, ui64 id, const TTypeAnnotationNode& blockType) {
+    auto *const argument = function->AddArguments();
+    argument->SetId(id);
+    bool isScalar;
+    const auto& type = RemoveOptionality(*GetBlockItemType(blockType, isScalar));
+    if (type.GetKind() == ETypeAnnotationKind::Data) {
+        argument->SetYqlDataTypeId(NUdf::GetDataTypeInfo(type.Cast<TDataExprType>()->GetSlot()).TypeId);
+    }
+}
+
 struct TAggColInfo {
     ui64 AggColId = 0;
     ui64 BaseColId = 0;
@@ -439,8 +449,8 @@ const TTypedColumn ConvertJsonValueToColumn(const TKqpOlapJsonValue& jsonValueCa
     auto *const command = ctx.CreateAssignCmd();
     auto *const jsonValueFunc = command->MutableFunction();
 
-    jsonValueFunc->AddArguments()->SetId(columnId);
-    jsonValueFunc->AddArguments()->SetId(pathId);
+    AddYqlKernelArgument(jsonValueFunc, columnId, *ctx.GetArgType(jsonValueCallable.Column()));
+    AddYqlKernelArgument(jsonValueFunc, pathId, *ctx.GetArgType(jsonValueCallable.Path()));
 
     jsonValueFunc->SetFunctionType(TProgram::YQL_KERNEL);
     const auto returningTypeArg = jsonValueCallable.ReturningType();
@@ -462,8 +472,8 @@ const TTypedColumn CompileJsonExists(const TKqpOlapJsonExists& jsonExistsCallabl
     auto *const command = ctx.CreateAssignCmd();
     auto *const jsonExistsFunc = command->MutableFunction();
 
-    jsonExistsFunc->AddArguments()->SetId(columnId);
-    jsonExistsFunc->AddArguments()->SetId(pathId);
+    AddYqlKernelArgument(jsonExistsFunc, columnId, *ctx.GetArgType(jsonExistsCallable.Column()));
+    AddYqlKernelArgument(jsonExistsFunc, pathId, *ctx.GetArgType(jsonExistsCallable.Path()));
 
     jsonExistsFunc->SetFunctionType(TProgram::YQL_KERNEL);
     const auto type = ctx.ExprCtx().MakeType<TOptionalExprType>(ctx.ExprCtx().MakeType<TDataExprType>(EDataSlot::Bool));
@@ -547,8 +557,8 @@ ui64 CompileYqlKernelComparison(const TKqpOlapFilterBinaryOp& comparison, TKqpOl
     }
 
     cmpFunc->SetId(function);
-    cmpFunc->AddArguments()->SetId(leftColumnId);
-    cmpFunc->AddArguments()->SetId(rightColumnId);
+    AddYqlKernelArgument(cmpFunc, leftColumnId, *ctx.GetArgType(comparison.Left()));
+    AddYqlKernelArgument(cmpFunc, rightColumnId, *ctx.GetArgType(comparison.Right()));
 
     if (needCastToBool) {
         return ConvertSafeCastToColumn(command->GetColumn().GetId(), "Boolean", ctx);
@@ -641,7 +651,7 @@ TTypedColumn CompileYqlKernelToString(const TTypedColumn& argument, TKqpOlapComp
     const auto resultType = ctx.GetReturnType(*argument.Type, resultItemType);
     auto *const command = ctx.CreateAssignCmd();
     auto *const function = command->MutableFunction();
-    function->AddArguments()->SetId(argument.Id);
+    AddYqlKernelArgument(function, argument.Id, *argument.Type);
     function->SetKernelIdx(ctx.GetKernelRequestBuilder().AddUnaryOp(TKernelRequestBuilder::EUnaryOp::ToString, argument.Type, resultType));
     function->SetFunctionType(TProgram::YQL_KERNEL);
     function->SetKernelName(ToString(TKernelRequestBuilder::EUnaryOp::ToString));
@@ -664,7 +674,7 @@ TTypedColumn CompileYqlKernelUdf(const TKqpOlapUdf& udf, TKqpOlapCompileContext&
             const auto optionalType = ctx.GetOptionalType(*stringColumn.Type);
             auto* const command = ctx.CreateAssignCmd();
             auto* const function = command->MutableFunction();
-            function->AddArguments()->SetId(stringColumn.Id);
+            AddYqlKernelArgument(function, stringColumn.Id, *stringColumn.Type);
             function->SetKernelIdx(ctx.GetKernelRequestBuilder().AddUnaryOp(TKernelRequestBuilder::EUnaryOp::Just, stringColumn.Type, optionalType));
             function->SetFunctionType(TProgram::YQL_KERNEL);
             function->SetKernelName(ToString(TKernelRequestBuilder::EUnaryOp::Just));
@@ -690,7 +700,9 @@ TTypedColumn CompileYqlKernelUdf(const TKqpOlapUdf& udf, TKqpOlapCompileContext&
     function->SetKernelIdx(idx);
     function->SetFunctionType(TProgram::YQL_KERNEL);
     function->SetKernelName(kernelName);
-    std::for_each(ids.cbegin(), ids.cend(), [function] (ui64 id) { function->AddArguments()->SetId(id); });
+    for (size_t i = 0; i < ids.size(); ++i) {
+        AddYqlKernelArgument(function, ids[i], *argTypes[i]);
+    }
     return {command->GetColumn().GetId(), resultType};
 }
 
@@ -736,7 +748,9 @@ TTypedColumn CompileYqlKernelScalarApply(const TKqpOlapApply& apply, TKqpOlapCom
     function->SetFunctionType(TProgram::YQL_KERNEL);
     function->SetKernelName(apply.KernelName().StringValue());
     CopyLikeHint(apply, function);
-    std::for_each(ids.cbegin(), ids.cend(), [function] (ui64 id) { function->AddArguments()->SetId(id); });
+    for (size_t i = 0; i < ids.size(); ++i) {
+        AddYqlKernelArgument(function, ids[i], *argTypes[i]);
+    }
     return {command->GetColumn().GetId(), ctx.ExprCtx().MakeType<TBlockExprType>(apply.Lambda().Body().Ref().GetTypeAnn())};
 }
 
@@ -766,7 +780,7 @@ TTypedColumn CompileYqlKernelUnaryOperation(const TKqpOlapFilterUnaryOp& operati
             break;
     }
     const auto idx = ctx.GetKernelRequestBuilder().AddUnaryOp(op, argument.Type, resultType);
-    function->AddArguments()->SetId(argument.Id);
+    AddYqlKernelArgument(function, argument.Id, *argument.Type);
     function->SetKernelIdx(idx);
     function->SetFunctionType(TProgram::YQL_KERNEL);
     return {command->GetColumn().GetId(), resultType};
@@ -834,8 +848,9 @@ TTypedColumn CompileYqlKernelBinaryOperation(const TKqpOlapFilterBinaryOp &opera
     cmpFunc->SetYqlOperationId((ui32)op);
     cmpFunc->SetFunctionType(TProgram::YQL_KERNEL);
     cmpFunc->SetKernelIdx(kernel.first);
-    cmpFunc->AddArguments()->SetId(leftColumn.Id);
-    cmpFunc->AddArguments()->SetId(rightColumn.Id);
+    for (const auto& column : {leftColumn, rightColumn}) {
+        AddYqlKernelArgument(cmpFunc, column.Id, *column.Type);
+    }
     return {command->GetColumn().GetId(), kernel.second};
 }
 
@@ -854,9 +869,9 @@ TTypedColumn CompileYqlKernelTernaryOperation(const TKqpOlapFilterTernaryOp& ope
     const auto kernel = ctx.AddYqlKernelIfFunc(operation.Pos(), *firstColumn.Type, *secondColumn.Type, *thirdColumn.Type);
     cmpFunc->SetFunctionType(TProgram::YQL_KERNEL);
     cmpFunc->SetKernelIdx(kernel.first);
-    cmpFunc->AddArguments()->SetId(firstColumn.Id);
-    cmpFunc->AddArguments()->SetId(secondColumn.Id);
-    cmpFunc->AddArguments()->SetId(thirdColumn.Id);
+    for (const auto& column : {firstColumn, secondColumn, thirdColumn}) {
+        AddYqlKernelArgument(cmpFunc, column.Id, *column.Type);
+    }
     return {command->GetColumn().GetId(), kernel.second};
 }
 
@@ -877,17 +892,19 @@ const TTypedColumn BuildLogicalProgram(TPositionHandle pos, const TExprNode::TCh
 
     auto *const logicalOp = ctx.CreateAssignCmd();
     auto *const logicalFunc = logicalOp->MutableFunction();
-    logicalFunc->AddArguments()->SetId(left.Id);
-    logicalFunc->AddArguments()->SetId(right.Id);
 
     const TTypeAnnotationNode* block = nullptr;
     if constexpr (std::is_same<TFunc, TKernelRequestBuilder::EBinaryOp>()) {
+        AddYqlKernelArgument(logicalFunc, left.Id, *left.Type);
+        AddYqlKernelArgument(logicalFunc, right.Id, *right.Type);
         const auto kernel = ctx.AddYqlKernelBinaryFunc(pos, function, *left.Type, *right.Type, nullptr);
         block = kernel.second;
         logicalFunc->SetKernelIdx(kernel.first);
         logicalFunc->SetFunctionType(TProgram::YQL_KERNEL);
         logicalFunc->SetYqlOperationId((ui32)function);
     } else {
+        logicalFunc->AddArguments()->SetId(left.Id);
+        logicalFunc->AddArguments()->SetId(right.Id);
         logicalFunc->SetId((ui32)function);
         block = ctx.ExprCtx().MakeType<TBlockExprType>(ctx.ExprCtx().MakeType<TOptionalExprType>(ctx.ExprCtx().MakeType<TDataExprType>(EDataSlot::Bool)));
     }
@@ -905,7 +922,7 @@ const TTypedColumn BuildLogicalNot(const TExprBase& arg, TKqpOlapCompileContext&
     auto *const notOp = ctx.CreateAssignCmd();
     auto *const notFunc = notOp->MutableFunction();
 
-    notFunc->AddArguments()->SetId(value.Id);
+    AddYqlKernelArgument(notFunc, value.Id, *value.Type);
 
     const auto block = ctx.ExprCtx().MakeType<TBlockExprType>(ctx.ExprCtx().MakeType<TDataExprType>(EDataSlot::Bool));
     const auto idx = ctx.GetKernelRequestBuilder().AddUnaryOp(TKernelRequestBuilder::EUnaryOp::Not, block, block);

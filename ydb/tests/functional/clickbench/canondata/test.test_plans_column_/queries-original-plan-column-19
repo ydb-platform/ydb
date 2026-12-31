@@ -90,10 +90,12 @@
                                                                         "Function": {
                                                                             "Arguments": [
                                                                                 {
-                                                                                    "Id": 10
+                                                                                    "Id": 10,
+                                                                                    "YqlDataTypeId": 3
                                                                                 },
                                                                                 {
-                                                                                    "Id": 106
+                                                                                    "Id": 106,
+                                                                                    "YqlDataTypeId": 3
                                                                                 }
                                                                             ],
                                                                             "FunctionType": 2,

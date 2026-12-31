@@ -1667,12 +1667,76 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
         {
             TFixture f;
-            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+            f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9), Entry("u", EType::Table, 1, 10)};
+            f.State->Tables["/Root/app/u"] = TableProto(false);
             f.State->Errors["table:/Root/app/t"] = {NYdb::EStatus::UNAUTHORIZED};
 
             auto result = f.Run(f.Request());
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            UNIT_ASSERT(!FindTable(*result, "/Root/app/u").Targets.empty());
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects.size(), 1);
+            const auto& skipped = result->NotReplicatedObjects.front();
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcPath, "/Root/app/t");
+            UNIT_ASSERT_STRING_CONTAINS(skipped.Reason, "Cannot describe table: UNAUTHORIZED");
+            UNIT_ASSERT(skipped.Kind == TReplication::ETargetKind::Table);
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcIdentity, "9");
+        }
+    }
+
+    // Listed but not describable: the table is not replicated, its neighbours join and the next walk retries it.
+    Y_UNIT_TEST(UnauthorizedTableDoesNotBlockNeighbour) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("t1", EType::Table, 1, 5), Entry("t3", EType::Table, 1, 7)};
+        f.State->Tables["/Root/app/t1"] = TableProto(false);
+        f.State->Errors["table:/Root/app/t3"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::UNAUTHORIZED);
+
+        auto request = f.Request({{"/Root/app/t1", "5"}});
+        request.KnownVersion = 41;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/t3"));
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+
+        f.State->Dirs["/Root/app"].push_back(Entry("t4", EType::Table, 1, 8));
+        f.State->Tables["/Root/app/t4"] = TableProto(false);
+        f.State->Versions["/Root"] = 43;
+        request = f.Request({{"/Root/app/t1", "5"}});
+        request.KnownVersion = 42;
+        result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindTable(*result, "/Root/app/t4").Targets.empty());
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/t3"));
+
+        f.State->Errors.erase("table:/Root/app/t3");
+        f.State->Tables["/Root/app/t3"] = TableProto(false);
+        request = f.Request({{"/Root/app/t1", "5"}, {"/Root/app/t4", "8"}});
+        request.WalkDue = true;
+        result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindTable(*result, "/Root/app/t3").Targets.empty());
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
+    }
+
+    Y_UNIT_TEST(UnauthorizedDescribeFailsRoundUnderStrictPolicy) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            f.Runtime.GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+                NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+            if (topic) {
+                f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+                f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::UNAUTHORIZED};
+            } else {
+                f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 5)};
+                f.State->Errors["table:/Root/app/t"] = {NYdb::EStatus::UNAUTHORIZED};
+            }
+
+            auto result = f.Run(f.TopicRequest());
             UNIT_ASSERT(!result->Success);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot describe table /Root/app/t");
+            UNIT_ASSERT_STRING_CONTAINS(result->Error, topic
+                ? "Cannot describe topic /Root/app/topic" : "Cannot describe table /Root/app/t");
         }
     }
 
@@ -1860,7 +1924,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
         UNIT_ASSERT_VALUES_EQUAL(Sorted(SrcPaths(result->NotReplicatedObjects)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
-        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
+        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Kind == TReplication::ETargetKind::Topic && e.Reason == "Topics are not followed"; }));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
 
@@ -1931,7 +1995,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", TReplication::ETargetKind::Topic, "20"}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
@@ -2029,13 +2093,85 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         }
         {
             TFixture f;
-            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+            f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("other", EType::Topic, 10, 21)};
+            f.State->Topics["/Root/app/other"] = TopicProto(1);
             f.State->Errors["topic:/Root/app/topic"] = {NYdb::EStatus::UNAUTHORIZED};
 
             auto result = f.Run(f.TopicRequest());
-            UNIT_ASSERT(!result->Success);
-            UNIT_ASSERT_STRING_CONTAINS(result->Error, "Cannot describe topic /Root/app/topic");
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/other").Targets.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects.size(), 1);
+            const auto& skipped = result->NotReplicatedObjects.front();
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcPath, "/Root/app/topic");
+            UNIT_ASSERT_STRING_CONTAINS(skipped.Reason, "Cannot describe topic: UNAUTHORIZED");
+            UNIT_ASSERT(skipped.Kind == TReplication::ETargetKind::Topic);
+            UNIT_ASSERT_VALUES_EQUAL(skipped.SrcIdentity, "20");
         }
+    }
+
+    // A followed topic that lost its describe right stays present, undecided; it is never failed or dropped.
+    Y_UNIT_TEST(KnownTopicLosingDescribeRightIsKept) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        f.State->Dirs["/Root/app"] = {Entry("known", EType::Topic, 10, 20)};
+        f.State->Errors["topic:/Root/app/known"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::UNAUTHORIZED);
+
+        for (int round = 0; round < 2; ++round) {
+            auto request = f.TopicRequest({{"/Root/app/known", "20", TReplication::ETargetKind::Topic}});
+            request.KnownVersion = 41;
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            const auto& topic = result->Objects[0];
+            UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/known");
+            UNIT_ASSERT(topic.Undescribed);
+            UNIT_ASSERT(topic.Targets.empty());
+            UNIT_ASSERT_C(!topic.Issue, "no issue to fail the target with");
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(result->NotReplicatedObjects.empty());
+            UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/known"; }));
+        }
+    }
+
+    // A target made before the catalog may follow the undescribable object: it stays seen, undescribed, for adoption to wait.
+    Y_UNIT_TEST(UnauthorizedLegacyObjectStaysUndescribed) {
+        for (const bool topic : {false, true}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            const TString path = topic ? "/Root/app/topic" : "/Root/app/t";
+            f.State->Dirs["/Root/app"] = {topic ? Entry("topic", EType::Topic, 10, 20) : Entry("t", EType::Table, 1, 9)};
+            f.State->Errors[(topic ? "topic:" : "table:") + path] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::UNAUTHORIZED);
+
+            auto request = f.TopicRequest();
+            request.KnownVersion = 41;
+            (topic ? request.LegacyTopics : request.LegacyTables).insert(path);
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+            const auto& object = result->Objects[0];
+            UNIT_ASSERT_VALUES_EQUAL(object.SrcPath, path);
+            UNIT_ASSERT(object.Undescribed);
+            UNIT_ASSERT(object.Targets.empty());
+            UNIT_ASSERT(!result->Version);
+            UNIT_ASSERT(result->NotReplicatedObjects.empty());
+        }
+    }
+
+    // Both listings show a replacement of a known table that this account cannot describe: the known table retires.
+    Y_UNIT_TEST(UnauthorizedTableReplacementRetiresKnownTable) {
+        TFixture f;
+        f.State->Paths["/Root/app/t"] = EType::Table;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 1, 9)};
+        f.State->Errors["table:/Root/app/t"] = {NYdb::EStatus::UNAUTHORIZED};
+
+        auto result = f.Run(f.Request({{"/Root/app/t", "4"}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Objects.empty());
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/t"));
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/t").Gone);
     }
 
     Y_UNIT_TEST(CheckKnownIsKindAware) {

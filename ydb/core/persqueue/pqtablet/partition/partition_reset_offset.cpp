@@ -12,20 +12,28 @@ namespace NKikimr::NPQ {
 
 namespace {
 
-// DataKeysBody / HeadKeys are in write order; write timestamps are non-decreasing
-// (same invariant as GetOffsetEstimate). lower_bound finds the first key whose
-// blob-end timestamp is >= timestamp; the previous key is also a candidate because
+// DataKeysBody / HeadKeys are in write order. lower_bound finds the first key
+// whose timestamp is >= the cutoff; the previous key is also a candidate because
 // that blob may still contain a matching message.
+//
+// A large message occupies several keys with the same offset, and body keys store
+// the compaction time rather than the message write time. Stopping at those two
+// keys can skip the blob that actually holds the cutoff, so the scan continues
+// through the rest of the deque and lets per-message write timestamps decide.
 void AppendCandidateKeys(const std::deque<TDataKey>& keys, TInstant timestamp, TVector<const TDataKey*>& out) {
     if (keys.empty()) {
         return;
     }
     auto it = std::ranges::lower_bound(keys, timestamp, {}, &TDataKey::Timestamp);
+    auto start = it;
     if (it != keys.begin()) {
-        out.push_back(&*std::prev(it));
+        start = std::prev(it);
     }
-    if (it != keys.end()) {
-        out.push_back(&*it);
+    while (start != keys.begin() && std::prev(start)->Key.GetOffset() == start->Key.GetOffset()) {
+        --start;
+    }
+    for (auto cur = start; cur != keys.end(); ++cur) {
+        out.push_back(&*cur);
     }
 }
 
@@ -236,7 +244,8 @@ void TPartition::RequestResetOffsetBlobs(TEvPQ::TEvResetOffsetRequest::TPtr& ev,
 
     auto collect = [&](const TVector<const TDataKey*>& keys, TVector<TResetOffsetBlobRead::TKeyRef>& refs) {
         for (const TDataKey* key : keys) {
-            if (!seenOffsets.insert(key->Key.GetOffset()).second) {
+            const ui64 seenId = (key->Key.GetOffset() << 16) | key->Key.GetPartNo();
+            if (!seenOffsets.insert(seenId).second) {
                 continue;
             }
             TResetOffsetBlobRead::TKeyRef ref;

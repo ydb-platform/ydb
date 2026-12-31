@@ -3436,6 +3436,10 @@ Y_UNIT_TEST_F(ResetOffsetFromWrittenAtLargeMessagePartsAcrossBlobs, TPartitionFi
         NKikimrPQ::TEvResetOffsetRequest::kFromWrittenAt,
         (tsLarge + TDuration::Seconds(1)).MilliSeconds(), 2));
 
+    blobRequest = waitResetOffsetBlobRequest();
+    UNIT_ASSERT_VALUES_EQUAL(blobRequest->Blobs.size(), 1u);
+    SendEvent(MakeResetOffsetBlobResponse(*blobRequest, packed0).Release());
+
     WaitCmdWrite({.UserInfos={{0, {.Consumer=client, .Offset=1}}}});
     SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
     {
@@ -3444,6 +3448,92 @@ Y_UNIT_TEST_F(ResetOffsetFromWrittenAtLargeMessagePartsAcrossBlobs, TPartitionFi
         UNIT_ASSERT_VALUES_EQUAL(response->GetStatus(), Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(response->GetCookie(), 2u);
     }
+}
+
+// After a large message split across blobs, a later cutoff must land on the
+// following message rather than skipping to a later blob boundary.
+Y_UNIT_TEST_F(ResetOffsetFromWrittenAtAfterSplitLargeMessage, TPartitionFixture)
+{
+    const TPartitionId partition{0};
+    const TString client = "client";
+    const TString session = "session";
+    constexpr ui32 largeMessageSize = 600_KB;
+
+    auto* actor = CreatePartition({.Partition=partition, .Begin=0, .End=2});
+    auto& cz = TPartitionTestWrapper::CompactionBlobEncoder(*actor);
+
+    const auto tsLarge = TInstant::Seconds(100);
+    const auto tsNext = TInstant::Seconds(200);
+    const auto packed0 = PackResetOffsetBatch(0, {
+        MakeResetOffsetTestPart("p0", 1, tsLarge, 0, 2, largeMessageSize),
+    });
+    const auto packed1 = PackResetOffsetBatch(0, {
+        MakeResetOffsetTestPart("p1", 1, tsLarge, 1, 2, largeMessageSize),
+    });
+    const auto packedNext = PackResetOffsetBatch(1, {
+        MakeResetOffsetTestBlob("next", 2, tsNext),
+    });
+
+    TDataKey first = cz.DataKeysBody[0];
+    first.Key = TKey::ForBody(TKeyPrefix::TypeData, partition, 0, 0, 0, 1);
+    first.Timestamp = tsLarge;
+    first.Size = Max<ui32>(first.Size, packed0.size());
+
+    TDataKey last = first;
+    last.Key = TKey::ForBody(TKeyPrefix::TypeData, partition, 0, 1, 1, 0);
+    last.Timestamp = tsLarge;
+    last.Size = Max<ui32>(last.Size, packed1.size());
+    last.BlobKeyToken = std::make_shared<TBlobKeyToken>();
+    last.BlobKeyToken->NeedDelete = false;
+
+    TDataKey next = first;
+    next.Key = TKey::ForBody(TKeyPrefix::TypeData, partition, 1, 0, 1, 0);
+    next.Timestamp = tsNext;
+    next.Size = Max<ui32>(next.Size, packedNext.size());
+    next.BlobKeyToken = std::make_shared<TBlobKeyToken>();
+    next.BlobKeyToken->NeedDelete = false;
+
+    cz.DataKeysBody.clear();
+    cz.DataKeysBody.push_back(std::move(first));
+    cz.DataKeysBody.push_back(std::move(last));
+    cz.DataKeysBody.push_back(std::move(next));
+    cz.EndOffset = 2;
+
+    CreateSession(client, session);
+
+    auto waitResetOffsetBlobRequest = [&]() {
+        TAutoPtr<IEventHandle> handle;
+        auto* blobRequest = Ctx->Runtime->GrabEdgeEventIf<TEvPQ::TEvBlobRequest>(
+            handle,
+            [](const TEvPQ::TEvBlobRequest& ev) {
+                return ev.Cookie == static_cast<ui64>(TPartition::ERequestCookie::ReadBlobForResetOffset);
+            },
+            TDuration::Seconds(5));
+        UNIT_ASSERT(blobRequest);
+        return THolder<TEvPQ::TEvBlobRequest>(handle->Release<TEvPQ::TEvBlobRequest>());
+    };
+
+    SendEvent(new TEvPQ::TEvResetOffsetRequest(
+        "topic", client, partition.OriginalPartitionId,
+        NKikimrPQ::TEvResetOffsetRequest::kFromWrittenAt,
+        (tsLarge + TDuration::Seconds(1)).MilliSeconds(), 1));
+
+    auto blobRequest = waitResetOffsetBlobRequest();
+    UNIT_ASSERT_VALUES_EQUAL(blobRequest->Blobs.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(blobRequest->Blobs[0].Offset, 0u);
+    SendEvent(MakeResetOffsetBlobResponse(*blobRequest, packed0).Release());
+
+    WaitCmdWrite({.UserInfos={{0, {.Consumer=client, .Offset=1}}}});
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    {
+        auto response = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvResetOffsetResponse>(TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(response->GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(response->GetCookie(), 1u);
+    }
+
+    SendGetOffset(2, client);
+    WaitProxyResponse({.Cookie=2, .Status=NMsgBusProxy::MSTATUS_OK, .Offset=1});
 }
 
 // FROM_WRITTEN_AT must see messages that exist only in NewHead (accepted write,

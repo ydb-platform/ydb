@@ -40,6 +40,13 @@ bool TOlapSchema::ValidateTtlSettings(
 }
 
 bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector& errors) {
+    THashMap<ui32, TStringBuf> droppedColumns;
+    for (const auto& name : schemaUpdate.GetColumns().GetDropColumns()) {
+        if (const auto* column = Columns.GetByName(name)) {
+            droppedColumns.emplace(column->GetId(), name);
+        }
+    }
+
     if (!Columns.ApplyUpdate(schemaUpdate.GetColumns(), errors, NextColumnId)) {
         return false;
     }
@@ -47,6 +54,18 @@ bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector&
     // Upserts validate their own indexes; untouched legacy indexes must not block incremental cleanup.
     if (!Indexes.ApplyUpdate(*this, schemaUpdate.GetIndexes(), errors, NextColumnId)) {
         return false;
+    }
+
+    if (!droppedColumns.empty()) {
+        for (const auto& [_, index] : Indexes.GetIndexes()) {
+            for (ui32 columnId : index.GetIndexMeta()->GetColumnIds()) {
+                if (const auto* name = droppedColumns.FindPtr(columnId)) {
+                    errors.AddError(NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "Cannot drop column '" << *name << "' used by index '" << index.GetName() << "'");
+                    return false;
+                }
+            }
+        }
     }
 
     if (!Options.ApplyUpdate(schemaUpdate.GetOptions(), errors)) {

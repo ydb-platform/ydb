@@ -12,6 +12,8 @@
 
 #include <library/cpp/object_factory/object_factory.h>
 
+#include <set>
+
 namespace NYql::NNodes {
 class TExprBase;
 }
@@ -78,7 +80,13 @@ public:
         return false;
     }
 
-    virtual std::optional<ui32> GetSingleColumnId() const {
+    virtual const std::set<ui32>& GetColumnIds() const = 0;
+
+    std::optional<ui32> GetSingleColumnId() const {
+        const auto& columnIds = GetColumnIds();
+        if (columnIds.size() == 1) {
+            return *columnIds.begin();
+        }
         return std::nullopt;
     }
 

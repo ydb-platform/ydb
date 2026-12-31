@@ -6,13 +6,22 @@
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
+#include <algorithm>
+
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
 
+const TString& TLocalIndexMigrationItem::GetIndexName() const {
+    if (const auto* columnIndex = std::get_if<TColumnTableIndex>(&Index)) {
+        return columnIndex->Name;
+    }
+    return std::get<NKikimrSchemeOp::TIndexCreationConfig>(Index).GetName();
+}
+
 TString TLocalIndexMigrationItem::DebugString() const {
-    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, IndexConfig.GetName()}) << "'";
+    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, GetIndexName()}) << "'";
 }
 
 namespace {
@@ -67,6 +76,46 @@ private:
         ProcessItems(TlsActivationContext->AsActorContext());
     }
 
+    bool PrepareColumnTableIndex(const TLocalIndexMigrationItem& item, const TLocalIndexMigrationItem::TColumnTableIndex& columnIndex,
+            const TString& tableName, NKikimrSchemeOp::TModifyScheme& modifyScheme, const TActorContext& ctx) const {
+        const TPath tablePath = TPath::Resolve(item.WorkingDir, SchemeShard);
+        if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()
+            || !tablePath.IsResolved() || tablePath.IsDeleted() || !tablePath->IsColumnTable()
+            || tablePath->PathId != columnIndex.TablePathId || tablePath.IsReadOnlyColumnTable()) {
+            return false;
+        }
+
+        const auto table = SchemeShard->ColumnTables.GetVerifiedPtr(tablePath->PathId);
+        const auto& schema = table->Description.GetSchema();
+        const auto& indexes = schema.GetIndexes();
+        const auto index = std::ranges::find(indexes, columnIndex.Id, &NKikimrSchemeOp::TOlapIndexDescription::GetId);
+        if (index == indexes.end()) {
+            return false;
+        }
+        const auto child = tablePath.Child(index->GetName());
+        if (child.IsResolved() && !child.IsDeleted() && child->IsTableIndex()) {
+            return false;
+        }
+
+        modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
+        auto& alter = *modifyScheme.MutableAlterColumnTable();
+        alter.SetName(tableName);
+        if (!NOlap::ConvertOlapIndexToRequested(*index, NOlap::BuildColumnIdToNameMap(schema), *alter.MutableAlterSchema()->AddUpsertIndexes())) {
+            YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator: failed to build index request",
+                {"table", item.WorkingDir},
+                {"index", index->GetName()});
+            return false;
+        }
+
+        // The index and its parameters must still belong to this version when the ALTER is proposed.
+        auto& applyIf = *modifyScheme.AddApplyIf();
+        applyIf.SetPathId(tablePath->PathId.LocalPathId);
+        applyIf.SetPathOwnerId(tablePath->PathId.OwnerId);
+        applyIf.SetCheckEntityVersion(true);
+        applyIf.SetPathVersion(table->AlterVersion);
+        return true;
+    }
+
     void ProcessItems(const TActorContext& ctx) {
         YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: ProcessItems called",
             {"pendingItems", PendingItems.size()},
@@ -105,7 +154,7 @@ private:
         auto& item = PendingItems.back();
 
         YDB_LOG_NOTICE_CTX(ctx, "LocalIndexMigrator: Processing index",
-            {"index", JoinPath({item.WorkingDir, item.IndexConfig.GetName()})},
+            {"index", JoinPath({item.WorkingDir, item.GetIndexName()})},
             {"txId", txId},
             {"remaining", PendingItems.size() - 1},
         );
@@ -146,33 +195,12 @@ private:
         modifyScheme.SetInternal(true);
         modifyScheme.SetFailOnExist(false);
 
-        if (item.IsColumnTable) {
-            modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
-
-            auto& alterColumnTable = *modifyScheme.MutableAlterColumnTable();
-            alterColumnTable.SetName(tableName);
-
-            auto& alterSchema = *alterColumnTable.MutableAlterSchema();
-            auto& upsertIndex = *alterSchema.AddUpsertIndexes();
-
-            // Convert TIndexCreationConfig to TOlapIndexRequested
-            if (!NOlap::ConvertCreationConfigToRequested(item.IndexConfig, upsertIndex)) {
+        if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnTableIndex>(&item.Index)) {
+            if (!PrepareColumnTableIndex(item, *columnIndex, tableName, modifyScheme, ctx)) {
+                YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: skipping index", {"index", item.DebugString()});
                 SchemeShard->ReturnTxIdToCache(txId);
-                if (item.Backoff.HasMore()) {
-                    auto delay = item.Backoff.Next();
-                    YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator: failed to convert index config, will retry",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                        {"retryDelay", delay},
-                    );
-                    ctx.Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
-                } else {
-                    YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to convert index config after max retries, dying",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                    );
-                    PassAway();
-                }
+                PendingItems.pop_back();
+                ctx.Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
         } else {
@@ -180,7 +208,7 @@ private:
             modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
             auto& alterTable = *modifyScheme.MutableAlterTable();
             alterTable.SetName(tableName);
-            const auto& cfg = item.IndexConfig;
+            const auto& cfg = std::get<NKikimrSchemeOp::TIndexCreationConfig>(item.Index);
             auto& indexDesc = *alterTable.AddTableIndexes();
             indexDesc.SetName(cfg.GetName());
             indexDesc.SetType(cfg.GetType());

@@ -22,11 +22,18 @@ PEERDIR(
 )
 
 SRCS(
-    bootstrap_ut.cpp
     checksum_ut.cpp
     dst_delivery_retry_ut.cpp
     schema_change_ut.cpp
 )
+
+# The S3 wrapper is not built on Windows.
+IF (NOT OS_WINDOWS)
+    SRCS(
+        bootstrap_actors_ut.cpp
+        bootstrap_ut.cpp
+    )
+ENDIF()
 
 YQL_LAST_ABI_VERSION()
 

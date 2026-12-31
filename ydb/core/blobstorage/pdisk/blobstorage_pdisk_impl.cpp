@@ -1979,6 +1979,13 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
             vdiskMetrics->MutableVDiskId()->ClearGroupGeneration();
             vdiskMetrics->SetAvailableSize(ownerFree);
             vdiskMetrics->SetAllocatedSize(ownerAllocated);
+            const ui32 lightYellowChunks = Keeper.ColorFlagLimit(owner, NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW);
+            // ColorFlagLimit returns an unsigned difference. A tiny quota can be smaller than the reserve.
+            if (lightYellowChunks <= Keeper.GetOwnerHardLimit(owner)) {
+                vdiskMetrics->SetLightYellowLimitBytes(static_cast<ui64>(lightYellowChunks) * Format.ChunkSize);
+            } else {
+                vdiskMetrics->SetLightYellowLimitBytes(0);
+            }
             double occupancy;
             NPDisk::TStatusFlags statusFlags = Keeper.GetSpaceStatusFlags(owner, &occupancy);
             NKikimrBlobStorage::TPDiskSpaceColor::E spaceColor = StatusFlagToSpaceColor(statusFlags);

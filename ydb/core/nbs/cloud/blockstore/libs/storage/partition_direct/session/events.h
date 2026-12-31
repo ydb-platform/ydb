@@ -26,9 +26,10 @@ struct TEvPartitionSession
     struct TEvMount final: NActors::TEventLocal<TEvMount, EvMount>
     {
         TString ClientId;
+        ui64 MountSeqNumber = 0;
         NThreading::TPromise<TResultOrError<TString>> Result;
 
-        explicit TEvMount(TString clientId);
+        TEvMount(TString clientId, ui64 mountSeqNumber);
         ~TEvMount() override;
     };
 

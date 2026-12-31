@@ -107,6 +107,7 @@ struct IKqpNodeComputeActorFactory {
     virtual ~IKqpNodeComputeActorFactory() = default;
 
     std::atomic<bool> EnableTaskAwareMemoryAvailability = true;
+    std::atomic<bool> BlockHashShuffleConsumerFastPath = false;
     std::atomic<bool> AccountDefaultPoolInScheduler = false;
     std::atomic<ui64> MkqlLightProgramMemoryLimit = 0;
     std::atomic<ui64> MkqlHeavyProgramMemoryLimit = 0;

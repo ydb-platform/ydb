@@ -61,7 +61,8 @@ private:
     void HandleMount(TEvPartitionSession::TEvMount::TPtr& ev)
     {
         auto* request = ev->Get();
-        request->Result.SetValue(State->Mount(request->ClientId));
+        request->Result.SetValue(
+            State->Mount(request->ClientId, request->MountSeqNumber));
     }
 
     void HandleUnmount(TEvPartitionSession::TEvUnmount::TPtr& ev)

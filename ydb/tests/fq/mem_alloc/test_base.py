@@ -98,17 +98,18 @@ class MemoryQuery(StreamingTestBase):
         # Keep keys until the test stops the query: window closure must not race
         # the allocation checks, especially under sanitizers.
         return f'''
-            INSERT INTO {self.output}
-            SELECT {value} AS Data FROM {self.input}
+            INSERT INTO {{output}}
+            SELECT {value} AS Data FROM {{source}}
             GROUP BY HOP(Just(CurrentUtcTimestamp()), 'PT1H', 'PT1H', 'PT1H'), Data;
         '''
 
-    def create(self, sql, wait=True):
+    def create(self, sql_template, wait=True):
         name = f'{self.name}_query_{len(self.queries)}'
         path = f'{self.kikimr.get_database_name()}/{name}'
         # Concurrent queries must each own their reader, rather than compete
         # for partitions under a shared consumer.
         consumer = f'{name}_consumer'
+        sql = sql_template.format(output=self.output, source=f'{self.input} WITH (CONSUMER = "{consumer}")')
         self.kikimr.external_ydb_client.query(f'ALTER TOPIC `{self.input_topic}` ADD CONSUMER `{consumer}`;')
         # CREATE can leave the object behind when starting its execution fails.
         # Keep it for cleanup and preserve the first error instead of retrying DDL.
@@ -118,7 +119,6 @@ class MemoryQuery(StreamingTestBase):
             CREATE STREAMING QUERY `{path}` WITH (
                 RESOURCE_POOL = '{MEMORY_POOL}', CHECKPOINT_INTERVAL = 'PT1H'
             ) AS DO BEGIN
-                PRAGMA pq.Consumer = '{consumer}';
                 {sql}
             END DO;
         ''',

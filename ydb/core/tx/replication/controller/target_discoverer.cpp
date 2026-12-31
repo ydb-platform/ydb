@@ -488,11 +488,11 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
     }
 
     void MaybeReply() {
-        if (Pending || Listings) {
-            return;
-        }
-
         if (!Failed) {
+            if (Pending || Listings) {
+                return;
+            }
+
             ValidateAndDeduplicateTargets();
         }
 

@@ -163,12 +163,11 @@ class TReplication::TImpl: public TLagProvider {
                 return ErrorState("Not implemented");
 
             case NKikimrReplication::TReplicationConfig::kSpecific:
-            case NKikimrReplication::TReplicationConfig::kTransferSpecific: {
+            case NKikimrReplication::TReplicationConfig::kTransferSpecific:
                 TargetDiscovererRevision = CredentialsRevision;
                 TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config,
                     Config.GetReplicateChangefeeds() ? PathId : TPathId{}, ++DiscoveryRevision));
                 break;
-            }
 
             default:
                 return ErrorState(TStringBuilder() << "Unexpected targets: " << Config.GetTargetCase());
@@ -268,7 +267,8 @@ class TReplication::TImpl: public TLagProvider {
         }
 
         TSchemaRoundRequest request;
-        request.RowConsistency = Config.GetConsistencySettings().HasRow();
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
         const bool remoteSource = !Config.GetSrcConnectionParams().GetEndpoint().empty();
         if (Config.GetReplicateChangefeeds() && request.RowConsistency && remoteSource) {
             request.CdcOwner = PathId;
@@ -282,7 +282,10 @@ class TReplication::TImpl: public TLagProvider {
         }
 
         const bool needsCdc = !CdcChildren.empty() || SchemaSync.CdcJoinPending;
-        const bool registerCdc = !removing && !done && request.CdcOwner && SchemaSync.RegisteredCdc != needsCdc;
+        const bool registerCdc = !removing
+            && !done
+            && request.CdcOwner
+            && SchemaSync.RegisteredCdc != needsCdc;
         if (!registerCdc && (!YdbProxy || State == EState::Error)) {
             return;
         }

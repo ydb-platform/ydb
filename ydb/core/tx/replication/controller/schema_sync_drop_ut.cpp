@@ -741,6 +741,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
         env.WaitRound();
         const auto walk = LastWalkTime(env.WaitRound());
+        // A held recheck left from a hold that a round has since released.
+        ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
+            NActors::NewEvent<TEvPrivate::TEvRunSchemaSyncRound>(rid, true, true));
         for (int i = 0; i < 3; ++i) {
             const auto round = env.WaitRound();
             UNIT_ASSERT_VALUES_EQUAL_C(LastWalkTime(round), walk, round.ShortDebugString());

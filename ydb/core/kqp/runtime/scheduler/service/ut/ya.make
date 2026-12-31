@@ -23,7 +23,6 @@ PEERDIR(
     ydb/library/actors/interconnect
     ydb/services/workload_manager
     ydb/services/workload_manager/ut/common
-    yql/essentials/ast
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/v1/lexer/antlr4

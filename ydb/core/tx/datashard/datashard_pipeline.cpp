@@ -1386,7 +1386,7 @@ ECleanupStatus TPipeline::CleanupOutdated(NIceDb::TNiceDb& db, const TActorConte
             op->OnCleanup(*Self, replies);
             GetExecutionUnit(op->GetCurrentUnit()).RemoveOperation(op);
         }
-        Self->TransQueue.RemoveTxInFly(txId, &replies);
+        Self->TransQueue.RemoveTxInFly(txId, db.GetDatabase(), &replies);
 
         ForgetTx(txId);
         YDB_LOG_INFO_CTX(ctx, "Outdated Tx is cleaned at tablet",
@@ -1400,7 +1400,7 @@ ECleanupStatus TPipeline::CleanupOutdated(NIceDb::TNiceDb& db, const TActorConte
     return status;
 }
 
-bool TPipeline::CleanupVolatile(ui64 txId, const TActorContext& ctx,
+bool TPipeline::CleanupVolatile(ui64 txId, NTable::TDatabase& db, const TActorContext& ctx,
         std::vector<std::unique_ptr<IEventHandle>>& replies)
 {
     if (Self->TransQueue.CleanupVolatile(txId)) {
@@ -1409,7 +1409,7 @@ bool TPipeline::CleanupVolatile(ui64 txId, const TActorContext& ctx,
             op->OnCleanup(*Self, replies);
             GetExecutionUnit(op->GetCurrentUnit()).RemoveOperation(op);
         }
-        Self->TransQueue.RemoveTxInFly(txId, &replies);
+        Self->TransQueue.RemoveTxInFly(txId, db, &replies);
 
         ForgetTx(txId);
 
@@ -1430,7 +1430,7 @@ bool TPipeline::CleanupVolatile(ui64 txId, const TActorContext& ctx,
     return false;
 }
 
-size_t TPipeline::CleanupWaitingVolatile(const TActorContext& ctx, std::vector<std::unique_ptr<IEventHandle>>& replies)
+size_t TPipeline::CleanupWaitingVolatile(NTable::TDatabase& db, const TActorContext& ctx, std::vector<std::unique_ptr<IEventHandle>>& replies)
 {
     std::vector<ui64> cleanupTxs;
     for (const auto& pr : Self->TransQueue.GetTxsInFly()) {
@@ -1441,7 +1441,7 @@ size_t TPipeline::CleanupWaitingVolatile(const TActorContext& ctx, std::vector<s
 
     size_t cleaned = 0;
     for (ui64 txId : cleanupTxs) {
-        if (CleanupVolatile(txId, ctx, replies)) {
+        if (CleanupVolatile(txId, db, ctx, replies)) {
             ++cleaned;
         }
     }

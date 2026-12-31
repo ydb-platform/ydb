@@ -109,7 +109,7 @@ public:
     TTxType GetTxType() const override { return TXTYPE_CLEANUP_VOLATILE; }
     bool IsKeyedOperation() const override { return false; }
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (!Self->IsStateActive()) {
             YDB_LOG_INFO_CTX(ctx, "Cleanup volatile tx at non-ready tablet",
                 {"tabletId", Self->TabletID()},
@@ -117,7 +117,7 @@ public:
             return true;
         }
 
-        if (Self->Pipeline.CleanupVolatile(TxId, ctx, Replies)) {
+        if (Self->Pipeline.CleanupVolatile(TxId, txc.DB, ctx, Replies)) {
             YDB_LOG_INFO_CTX(ctx, "Cleaned up volatile tx",
                 {"txId", TxId},
                 {"tabletId", Self->TabletID()},

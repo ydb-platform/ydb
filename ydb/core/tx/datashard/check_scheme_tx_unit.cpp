@@ -214,7 +214,7 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         // Eagerly stop any waiting volatile transactions
         // Note: this may immediate reactivate this operation
         std::vector<std::unique_ptr<IEventHandle>> replies;
-        Pipeline.CleanupWaitingVolatile(ctx, replies);
+        Pipeline.CleanupWaitingVolatile(txc.DB, ctx, replies);
         // Technically we would like to wait until everything is committed, but
         // since volatile transactions are only stored in memory, sending
         // replies with confirmed read-only lease should be enough.

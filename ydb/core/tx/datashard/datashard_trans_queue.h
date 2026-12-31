@@ -46,7 +46,7 @@ public:
     const THashMap<ui64, TOperation::TPtr> &GetTxsInFly() const { return TxsInFly; }
     ui64 TxInFly() const { return TxsInFly.size(); }
     void AddTxInFly(TOperation::TPtr op);
-    void RemoveTxInFly(ui64 txId, std::vector<std::unique_ptr<IEventHandle>> *cleanupReplies = nullptr);
+    void RemoveTxInFly(ui64 txId, NTable::TDatabase& db, std::vector<std::unique_ptr<IEventHandle>> *cleanupReplies = nullptr);
     TOperation::TPtr FindTxInFly(ui64 txId) const
     {
         auto it = TxsInFly.find(txId);

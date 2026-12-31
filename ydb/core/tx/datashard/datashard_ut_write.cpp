@@ -5,6 +5,7 @@
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common_tx.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/test_tli.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
@@ -1802,6 +1803,60 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             auto tableState = ReadTable(server, shards, tableId);
             UNIT_ASSERT_VALUES_EQUAL(tableState, "key = 2, value = 3\nkey = 4, value = 5\n");
         }
+    }
+
+    Y_UNIT_TEST(ConflictsCacheRollbackOnCommitFailure) {
+        auto [runtime, server, sender] = TestCreateServer();
+
+        TShardedTableOptions opts;
+        opts.Columns({
+            {"key", "Uint64", true, false},
+            {"value", "String", false, false},
+        });
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards[0];
+        const ui64 coordinator = ChangeStateStorage(Coordinator, server->GetSettings().Domain);
+
+        const ui64 txId = 100;
+        const TString bigValue(2 * 1024 * 1024, 'x');
+
+        auto request = MakeWriteRequest(
+            txId,
+            NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE,
+            NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT,
+            tableId,
+            {1, 2},
+            {TCell::Make(ui64(1)), TCell(bigValue.data(), bigValue.size())});
+        auto prepared = Write(runtime, sender, shard, std::move(request));
+        UNIT_ASSERT_GT(prepared.GetMinStep(), 0);
+        UNIT_ASSERT_GT(prepared.GetMaxStep(), prepared.GetMinStep());
+
+        bool tabletDead = false;
+        runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvTablet::TEvTabletDead::EventType) {
+                auto* msg = ev->Get<TEvTablet::TEvTabletDead>();
+                if (msg->TabletID == shard) {
+                    tabletDead = true;
+                    TControlBoard::SetValue(256, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->TabletControls.MaxCommitRedoMB);
+        SendProposeToCoordinator(runtime, sender, shards, {
+            .TxId = txId,
+            .Coordinator = coordinator,
+            .MinStep = prepared.GetMinStep(),
+            .MaxStep = prepared.GetMaxStep(),
+            .Volatile = true,
+        });
+
+        for (int i = 0; i < 100 && !tabletDead; ++i) {
+            runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
+        }
+
+        UNIT_ASSERT_C(tabletDead, "DataShard was expected to fail commit and restart after commit redo limit");
     }
 
     Y_UNIT_TEST(RejectOnChangeQueueOverflow) {

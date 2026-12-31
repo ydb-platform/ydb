@@ -66,7 +66,7 @@ public:
             // Cancel any waiting lock rows requests
             Self->CheckLockRowsRejectAll();
 
-            Self->Pipeline.CleanupWaitingVolatile(ctx, Replies);
+            Self->Pipeline.CleanupWaitingVolatile(txc.DB, ctx, Replies);
         } else {
             // Check that this is the same split request
             Y_ENSURE(opId == Self->SrcSplitOpId,

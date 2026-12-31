@@ -28,7 +28,7 @@ void TTransQueue::AddTxInFly(TOperation::TPtr op) {
     Self->SetCounter(COUNTER_TX_IN_FLY, TxsInFly.size());
 }
 
-void TTransQueue::RemoveTxInFly(ui64 txId, std::vector<std::unique_ptr<IEventHandle>> *cleanupReplies) {
+void TTransQueue::RemoveTxInFly(ui64 txId, NTable::TDatabase& db, std::vector<std::unique_ptr<IEventHandle>> *cleanupReplies) {
     auto it = TxsInFly.find(txId);
     if (it != TxsInFly.end()) {
         if (cleanupReplies) {
@@ -44,7 +44,7 @@ void TTransQueue::RemoveTxInFly(ui64 txId, std::vector<std::unique_ptr<IEventHan
         TxsInFly.erase(it);
         ProposeDelayers.erase(txId);
         Self->SetCounter(COUNTER_TX_IN_FLY, TxsInFly.size());
-        Self->GetConflictsCache().UnregisterDistributedWrites(txId);
+        Self->GetConflictsCache().UnregisterDistributedWrites(txId, db);
     }
 }
 
@@ -311,7 +311,7 @@ void TTransQueue::RemoveTx(NIceDb::TNiceDb &db,
     }
 
     DeadlineQueue.erase(std::make_pair(op.GetMaxStep(), op.GetTxId()));
-    RemoveTxInFly(op.GetTxId());
+    RemoveTxInFly(op.GetTxId(), db.GetDatabase());
     PlannedTxs.erase(op.GetStepOrder());
     PlannedTxsByKind[op.GetKind()].erase(op.GetStepOrder());
     db.NoMoreReadsForTx();
@@ -452,7 +452,7 @@ bool TTransQueue::CancelPropose(NIceDb::TNiceDb& db, ui64 txId, std::vector<std:
     }
 
     DeadlineQueue.erase(std::make_pair(maxStep, txId));
-    RemoveTxInFly(txId, &replies);
+    RemoveTxInFly(txId, db.GetDatabase(), &replies);
     Self->IncCounter(COUNTER_PREPARE_CANCELLED);
     return true;
 }

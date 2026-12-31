@@ -1,6 +1,7 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
@@ -157,6 +158,70 @@ Y_UNIT_TEST_SUITE(KqpIndexMetadata) {
             auto result = qp->SyncExplainDataQuery(query, true);
             UNIT_ASSERT(!result.Success());
             UNIT_ASSERT_C(result.Issues().ToString().Contains("No global indexes for table"), result.Issues().ToString());
+        }
+    }
+
+    // SchemeShard recovers an index without metadata as Invalid (#64416)
+    Y_UNIT_TEST(HandleInvalidIndex) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+
+        auto exec = [&](const TString& query) {
+            return session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        };
+        auto expectFail = [&](const TString& query, const TString& issue) {
+            auto result = exec(query);
+            UNIT_ASSERT_C(!result.IsSuccess(), query);
+            UNIT_ASSERT_C(result.GetIssues().ToString().contains(issue), query << ": " << result.GetIssues().ToString());
+        };
+
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/T` (Key Uint64, Value String, PRIMARY KEY (Key), INDEX idx GLOBAL UNIQUE ON (Value));
+        )").ExtractValueSync());
+        AssertSuccessResult(exec(R"(UPSERT INTO `/Root/T` (Key, Value) VALUES (1u, "a"), (2u, "b");)"));
+
+        const auto indexPathId = kikimr.GetTestClient().Ls("/Root/T/idx")->Record.GetPathDescription().GetSelf().GetPathId();
+        NKikimrMiniKQL::TResult erased;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, Tests::SchemeRoot, Sprintf(R"(
+            (
+                (let index '('('PathId (Uint64 '%lu))))
+                (let key0 '('('PathId (Uint64 '%lu)) '('KeyId (Uint32 '0))))
+                (return (AsList (EraseRow 'TableIndex index) (EraseRow 'TableIndexKeys key0)))
+            )
+        )", indexPathId, indexPathId), erased), NKikimrProto::OK);
+        RestartSchemeShardAndSyncCache(runtime, "/Root/T");
+        session = db.CreateSession().GetValueSync().GetSession();
+
+        {
+            auto result = exec(R"(SELECT Key, Value FROM `/Root/T` ORDER BY Key;)");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[[1u];["a"]];[[2u];["b"]]])", FormatResultSetYson(result.GetResultSet(0)));
+        }
+        {
+            auto result = exec(R"(SELECT Key FROM `/Root/T` WHERE Value = "b";)");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[[2u]]])", FormatResultSetYson(result.GetResultSet(0)));
+        }
+
+        expectFail(R"(SELECT Key FROM `/Root/T` VIEW idx WHERE Value = "b";)", "Index is invalid and can only be dropped, index name: idx");
+
+        const TString disabled = "Table `/Root/T` modification is disabled: Index idx is invalid, drop it to enable writes";
+        expectFail(R"(UPSERT INTO `/Root/T` (Key, Value) VALUES (3u, "c");)", disabled);
+        expectFail(R"(INSERT INTO `/Root/T` (Key, Value) VALUES (3u, "c");)", disabled);
+        expectFail(R"(REPLACE INTO `/Root/T` (Key, Value) VALUES (3u, "c");)", disabled);
+        expectFail(R"(UPDATE `/Root/T` SET Value = "c" WHERE Key = 1u;)", disabled);
+        expectFail(R"(DELETE FROM `/Root/T` WHERE Key = 1u;)", disabled);
+
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/T` DROP INDEX idx;)").ExtractValueSync());
+        UNIT_ASSERT_VALUES_EQUAL(kikimr.GetTestClient().Ls("/Root/T")->Record.GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        AssertSuccessResult(exec(R"(UPSERT INTO `/Root/T` (Key, Value) VALUES (3u, "b");)"));
+        {
+            auto result = exec(R"(SELECT Key FROM `/Root/T` WHERE Value = "b" ORDER BY Key;)");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(R"([[[2u]];[[3u]]])", FormatResultSetYson(result.GetResultSet(0)));
         }
     }
 

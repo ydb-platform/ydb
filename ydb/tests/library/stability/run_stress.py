@@ -24,6 +24,7 @@ from ydb.tests.library.stability.deploy import StressUtilDeployer
 from ydb.tests.library.stability.utils.remote_execution import execute_command
 from ydb.tests.library.stability.utils.workload_logs import (
     build_redirected_workload_command,
+    build_workload_stacks_command,
     build_workload_tail_command,
     make_log_id,
     parse_workload_trailer,
@@ -580,6 +581,9 @@ class StressRunExecutor:
         try:
             # Disable buffering so a killed run still leaves a partial file.
             env_exports = ['export YDB_STRESS_EXTENDED_RETRIES=1']
+            # Capture stacks halfway through the grace period, before SSH times out.
+            dump_after = int(run_config["duration"]) + _WORKLOAD_TIMEOUT_GRACE_SECONDS // 2
+            env_exports.append(f'export YDB_STRESS_DUMP_AFTER={dump_after}')
             if self.event_process_mode is not None:
                 env_exports.append(
                     f'export YDB_STRESS_UTIL_EVENT_PROCESS_MODE={self.event_process_mode}'
@@ -622,6 +626,16 @@ class StressRunExecutor:
                 stderr_path = None
 
             execution_time = time_module.time() - run_start_time
+            if is_timeout or "STABILITY_HAS_STACKS=1" in (execution_result.stdout or "").splitlines():
+                try:
+                    stacks = execute_command(
+                        target_node.host, build_workload_stacks_command(log_id),
+                        timeout=10, raise_on_error=False, raise_on_timeout=False,
+                    )
+                    if stacks.stdout:
+                        allure.attach(stacks.stdout, f"{run_name} thread stacks", allure.attachment_type.TEXT)
+                except Exception:
+                    logging.exception("Could not read thread stacks for %s", run_name)
             if success:
                 logging.info("%s completed in %.1fs", run_name, execution_time)
             else:

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import copy
+import faulthandler
 import os
 import random
 import time
@@ -14,6 +15,8 @@ from ydb.tests.stress.common.instrumented_pools import InstrumentedQuerySessionP
 from library.python.monlib.metric_registry import MetricRegistry
 
 BLOB_MIN_SIZE = 128 * 1024
+_STALL_SECONDS = 120
+_STALL_CHECK_SECONDS = 15
 
 
 def random_string(size):
@@ -521,6 +524,7 @@ class YdbQueue(object):
 
 class WorkloadWorker:
     def __init__(self, workload, blob_min_size, table_names=None):
+        self.active_operation = None
         self.round_size = 1000
         self.duration = workload.duration
         self.workload_stats = workload.workload_stats
@@ -596,11 +600,18 @@ class WorkloadWorker:
                     schedule.popleft()
                     yield getattr(ydb_queue, op)
 
-    def start(self):
+    def start(self, diagnose=False):
         for operation in self.loop():
             if self.stop_event.is_set():
                 break
-            operation()
+            if diagnose:
+                self.active_operation = (
+                    time.monotonic(), threading.get_ident(), operation.__name__, operation.__self__.table_name,
+                )
+            try:
+                operation()
+            finally:
+                self.active_operation = None
 
 
 class Workload:
@@ -632,12 +643,33 @@ class Workload:
     def stop(self):
         self.stop_event.set()
 
-    def start(self):
+    def _dump_stall(self, output):
+        active = [worker.active_operation for worker in self.workers]
+        now = time.monotonic()
+        if not any(op and now - op[0] >= _STALL_SECONDS for op in active):
+            return False
+
+        print(f"SimpleQueue {self.mode} stalled at {time.time():.3f} (Unix time)", file=output)
+        for op in active:
+            if op:
+                started, ident, name, table = op
+                print(f"thread={ident:#x} operation={name} table={table} elapsed={now - started:.1f}s", file=output)
+        output.flush()
+        faulthandler.dump_traceback(file=output, all_threads=True)
+        return True
+
+    def start(self, *, stack_output=None):
         with ThreadPoolExecutor(max_workers=len(self.workers)) as pool:
-            futures = [pool.submit(worker.start) for worker in self.workers]
+            pending = [pool.submit(worker.start, stack_output is not None) for worker in self.workers]
             try:
-                for future in as_completed(futures):
-                    future.result()
+                while pending:
+                    timeout = _STALL_CHECK_SECONDS if stack_output else None
+                    done, pending = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+                    # One early snapshot per process, plus the independent deadline dump.
+                    if stack_output and self._dump_stall(stack_output):
+                        stack_output = None
             finally:
                 self.stop()
         self.workload_stats.print_stats()

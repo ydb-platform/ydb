@@ -3,6 +3,7 @@ import argparse
 import ydb
 import logging
 
+from ydb.tests.stress.common.diagnostics import timeout_diagnostics
 from ydb.tests.stress.statistics_workload.workload import Workload
 
 ydb.interceptor.monkey_patch_event_handler()
@@ -32,5 +33,8 @@ if __name__ == '__main__':
             level=logging.INFO
         )
 
-    with Workload(args.host, args.port, args.database, args.duration, args.batch_size, args.batch_count, args.prefix) as workload:
-        workload.run()
+    with timeout_diagnostics():
+        with Workload(
+            args.host, args.port, args.database, args.duration, args.batch_size, args.batch_count, args.prefix
+        ) as workload:
+            workload.run()

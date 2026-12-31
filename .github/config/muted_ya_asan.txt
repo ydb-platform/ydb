@@ -8,7 +8,6 @@ ydb/core/blobstorage/ut_blobstorage CountingEvents.Collect_None
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_Mirror3dc
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_None
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedRemoveOriginalPile
-ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.Refusals
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.LostNodeGivesSlotsUp
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.PileGoingOutAndBackDuringSync
@@ -63,12 +62,14 @@ ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFa
 ydb/core/kqp/ut/indexes/vector unittest.[*/*] chunk
 ydb/core/kqp/ut/join KqpJoinOrder.Chain65Nodes
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_page_catalog_returns_catalog_sales_date_dim_store_store__54d1b99962
+ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_catalog_sales_customer_customer_address_customer_1644659ea1
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_catalog_sales_date_dim_item_store_returns_store__165a5a1813
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_customer_customer_address_date_dim_9bce71df5d
 ydb/core/kqp/ut/new_parser/corpus unittest.[*/*] chunk
 ydb/core/kqp/ut/olap/operations KqpOlapWrite.ColumnShardMaxOperationBytes
 ydb/core/kqp/ut/opt KqpConcurrentResults.ConcurrentStreamNamedExprRandomConsistency+EnableIndexStreamWrite
 ydb/core/kqp/ut/opt KqpConcurrentResults.ConcurrentStreamNamedExprRandomConsistency-EnableIndexStreamWrite
+ydb/core/kqp/ut/opt KqpNamedExpressions.NamedExpressionRandomUpsertRevert+UseDataQuery+EnableIndexStreamWrite
 ydb/core/kqp/ut/opt KqpNamedExpressions.NamedExpressionRandomUpsertRevert-UseDataQuery+EnableIndexStreamWrite
 ydb/core/kqp/ut/opt unittest.[*/*] chunk
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceBulkUpsertFail
@@ -90,12 +91,14 @@ ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruc
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.RowTableFallbackPreservesTempTables
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes-NewRbo
+ydb/core/kqp/ut/rbo/join_order KqpJoinOrderNewRbo.TPCDS
 ydb/core/kqp/ut/rbo/reads KqpRboYql.OrderedIndexLookupMergesShards
 ydb/core/kqp/ut/rbo/snapshot KqpRboSnapshot.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/snapshot unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/statistics/correctness KqpCorrectnessAnalyzedStatistics.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/statistics/correctness KqpCorrectnessAnalyzedStatistics.TPCDS-ColumnStore
 ydb/core/kqp/ut/rbo/statistics/correctness unittest.[*/*] chunk
+ydb/core/kqp/ut/rbo/workloads KqpRboYql.TPCDS_YQL
 ydb/core/kqp/ut/scheme unittest.[*/*] chunk
 ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Serializable+IsOlap
 ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Snapshot+IsOlap
@@ -139,6 +142,7 @@ ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.WriteSeqNumsAncestorContinuationAfterCurrentShardRejected
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.WriteSeqNumsMergedAncestorChainsInterleaved
 ydb/core/tx/datashard/ut_locks_transfer unittest.sole chunk
+ydb/core/tx/datashard/ut_replication DataShardReplication.ApplyAdvancesSequence
 ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldRejectReplicationChangesWhenChangesQueueItemsLimitIsLoweredAtRuntime
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedAsyncIndexKeepsReplicationRunning
@@ -237,6 +241,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaRe
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaReplicationWithoutSplitReplayReportsTopicIssue
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.UndescribedTopicKeepsItsIssue
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-0-0-0-1
+ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-1-1-1-0
 ydb/core/tx/schemeshard/ut_generated_columns unittest.sole chunk
 ydb/core/tx/schemeshard/ut_shred_reboots ShredReboots.SimpleShredTest
 ydb/core/tx/schemeshard/ut_shred_reboots unittest.[*/*] chunk
@@ -331,6 +336,7 @@ ydb/tests/fq/streaming py3test.sole chunk
 ydb/tests/fq/streaming_optimize py3test.sole chunk
 ydb/tests/fq/streaming_optimize test_sql_streaming.py.test[hop-GroupByHopListKey-default.txt]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
+ydb/tests/fq/yds test_row_dispatcher.py.flake8
 ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part0 py3test.sole chunk
 ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part0 test.py.test[aggregate-group_by_gs_simp-]
 ydb/tests/fq/yt/kqp_yt/kqp_yt_file/part1 py3test.sole chunk
@@ -379,6 +385,7 @@ ydb/tests/functional/config test_distconf_faulty_pdisk_remove_host.py.TestStatic
 ydb/tests/functional/dstool py3test.sole chunk
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_capacity_metrics
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[unhealthy]
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_legacy_api
 ydb/tests/functional/hive py3test.[*/*] chunk

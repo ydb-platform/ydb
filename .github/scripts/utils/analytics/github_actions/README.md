@@ -209,7 +209,7 @@ In-flight — `open_runs`. Перед/после — rate limit (REST+GraphQL bu
 
 `export_runner_capacity.py` пишет снимок в `analytics/ci_capacity` (отдельная
 таблица, TTL 1 год, как у `ci_metrics`). В снимке квота Compute, сколько
-хостов relwithdebinfo / release-asan ещё влезает, каждый ghrun (busy / idle /
+хостов размера текущего large-раннера ещё влезает, каждый ghrun (busy / idle /
 queued) и очередь self-hosted / ghrun. `ubuntu-latest` и остальные GitHub-hosted
 в снимок не входят: они не едят квоту Compute. Список workflow runs не обрывается на короткой
 странице GitHub: иначе занятые VM попадают в idle. Если `in_progress` покрывает

@@ -29,6 +29,7 @@
 
 #include <list>
 #include <map>
+#include <tuple>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TABLET_RESOLVER
@@ -982,7 +983,7 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
 
         ui32 disallowed = 0; // do not save (prio == 0), just count
 
-        std::pair<bool, ui32> winnersPrio;
+        std::tuple<bool, bool, ui32> winnersPrio;
         TStackVec<TCandidate, 8> winners;
 
         auto considerCandidate = [&](TCandidate candidate, bool needsVerification) {
@@ -998,7 +999,11 @@ class TTabletResolver : public TActorBootstrapped<TTabletResolver> {
                 info.PendingVerification = true;
                 return;
             }
-            const auto prio = std::pair{!IsIn(request.AvoidTablets, candidate.KnownLeader), priority};
+            const auto prio = std::tuple{
+                !IsIn(request.UnavailableTablets, candidate.KnownLeader),
+                !IsIn(request.AvoidTablets, candidate.KnownLeader),
+                priority,
+            };
             if (winnersPrio < prio) {
                 winnersPrio = prio;
                 winners.clear();

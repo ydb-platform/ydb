@@ -89,10 +89,12 @@ public:
         size_t ResolveAttempt = 0;
         size_t RetryAttempt = 0;
         size_t SuccessBatches = 0;
+        IKqpGateway::TKqpSnapshot FollowerSnapshot;
 
         TMaybe<ui32> NodeId;
         bool IsFirst = false;
         bool IsFake = false;
+        bool RetryOnLeader = false;
 
 
         TShardState(ui64 tabletId)
@@ -213,7 +215,7 @@ public:
                 if (!lastKeyEmpty) {
                     // It is range, where read was interrupted. Restart operation from last read key.
                     result.emplace_back(std::move(TSerializedTableRange(
-                        rangeIt->From.GetBuffer(), TSerializedCellVec::Serialize(LastKey), rangeIt->ToInclusive, false
+                        rangeIt->From.GetBuffer(), TSerializedCellVec::Serialize(LastKey), rangeIt->FromInclusive, false
                         )));
                 } else {
                     ++rangeIt;
@@ -246,7 +248,7 @@ public:
             }
         }
 
-        void FillEvRead(TEvDataShard::TEvRead& ev, TConstArrayRef<NScheme::TTypeInfo> keyTypes, bool reversed) {
+        size_t FillEvRead(TEvDataShard::TEvRead& ev, TConstArrayRef<NScheme::TTypeInfo> keyTypes, bool reversed) {
             if (Ranges.empty()) {
                 FillUnprocessedPoints(ev.Keys, reversed);
             } else {
@@ -265,6 +267,11 @@ public:
                     MakePrefixRange(range, keyTypes.size());
                 }
             }
+            if (reversed) {
+                // Reverse reads send a prefix, whose indexes already match.
+                return 0;
+            }
+            return Ranges.empty() ? Points.size() - ev.Keys.size() : Ranges.size() - ev.Ranges.size();
         }
 
         TString ToString(TConstArrayRef<NScheme::TTypeInfo> keyTypes) const {
@@ -319,13 +326,17 @@ public:
 
     using TShardQueue = TIntrusiveListWithAutoDelete<TShardState, TDelete>;
 
+    static constexpr ui64 LeaderFallbackCookie = 1;
+
     struct TReadState {
         TShardState* Shard = nullptr;
+        size_t RequestOffset = 0;
         bool Finished = false;
         ui64 LastSeqNo;
         bool SamplingCheckpoint = false;
         TMaybe<TString> SerializedContinuationToken;
-        TActorId DisconnectedTablet;
+        TActorId TabletActor;
+        bool Disconnected = false;
 
         void RegisterMessage(const TEvDataShard::TEvReadResult& result) {
             LastSeqNo = result.Record.GetSeqNo();
@@ -746,6 +757,8 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+            newShard->FollowerSnapshot = state->FollowerSnapshot;
+            newShard->RetryOnLeader = state->RetryOnLeader;
 
             if (routeHnswShards) {
                 // Both partitions and centroid ranges are sorted by key.
@@ -895,8 +908,12 @@ public:
         return state->RetryAttempt + 1 > MaxShardRetries();
     }
 
+    bool HasEnoughBufferedRows() const {
+        return Settings->GetItemsLimit() && ReceivedRowCount >= Settings->GetItemsLimit();
+    }
+
     void RetryRead(ui64 id, bool allowInstantRetry = true, std::optional<TDuration> throttleDelay = std::nullopt) {
-        if (!Reads[id] || Reads[id].Finished) {
+        if (!Reads[id] || Reads[id].Finished || HasEnoughBufferedRows()) {
             return;
         }
         if (Settings->HasSampling() && !Reads[id].SamplingCheckpoint) {
@@ -914,8 +931,10 @@ public:
             ++TotalRetries;
 
             if (CheckShardRetriesExceeded(id)) {
-                ShardReadTrace.Retry(ReadActorSpan, state->TabletId, id);
-                ResetRead(id);
+                if (UseFollowers && state->SuccessBatches > 0 && !state->FollowerSnapshot.IsValid()) {
+                    return RuntimeError("Failed to resume follower read after exhausting shard retries", NDqProto::StatusIds::UNAVAILABLE);
+                }
+                PrepareReadRetry(id);
                 return ResolveShard(state);
             }
             ++state->RetryAttempt;
@@ -933,12 +952,12 @@ public:
             {"readId", id},
             {"delay", delay});
         // Buffered results can advance the sequence while a disconnected read waits to retry.
-        const auto maxSeqNo = Reads[id].DisconnectedTablet ? std::nullopt : std::make_optional(Reads[id].LastSeqNo);
+        const auto maxSeqNo = Reads[id].Disconnected ? std::nullopt : std::make_optional(Reads[id].LastSeqNo);
         TlsActivationContext->Schedule(delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, maxSeqNo)));
     }
 
     void DoRetryRead(ui64 id) {
-        if (!Reads[id] || Reads[id].Finished) {
+        if (!Reads[id] || Reads[id].Finished || HasEnoughBufferedRows()) {
             return;
         }
         if (Settings->HasSampling() && !Reads[id].SamplingCheckpoint) {
@@ -946,26 +965,38 @@ public:
         }
 
         auto state = Reads[id].Shard;
+        if (UseFollowers && state->SuccessBatches > 0 && !state->FollowerSnapshot.IsValid()) {
+            return RuntimeError("Failed to resume follower read without its snapshot", NDqProto::StatusIds::UNAVAILABLE);
+        }
         YDB_LOG_DEBUG("Retrying read",
             {"logPrefix", this->LogPrefix},
             {"readId", id});
 
-        ShardReadTrace.Retry(ReadActorSpan, state->TabletId, id);
-        ResetRead(id);
-
-        if (Reads[id].SerializedContinuationToken) {
-            NKikimrTxDataShard::TReadContinuationToken token;
-            Y_ABORT_UNLESS(token.ParseFromString(*(Reads[id].SerializedContinuationToken)), "Failed to parse continuation token");
-            state->FirstUnprocessedRequest = token.GetFirstUnprocessedQuery();
-
-            if (token.GetLastProcessedKey()) {
-                TSerializedCellVec vec(token.GetLastProcessedKey());
-                state->LastKey = TOwnedCellVec(vec.GetCells());
-            }
-        }
-
+        PrepareReadRetry(id);
         Counters->ReadActorRetries->Inc();
         StartRead(state);
+    }
+
+    void PrepareReadRetry(ui64 id) {
+        auto* state = Reads[id].Shard;
+        if (const auto& continuation = Reads[id].SerializedContinuationToken) {
+            NKikimrTxDataShard::TReadContinuationToken token;
+            Y_ABORT_UNLESS(token.ParseFromString(*continuation), "Failed to parse continuation token");
+            state->FirstUnprocessedRequest = Reads[id].RequestOffset + token.GetFirstUnprocessedQuery();
+            state->LastKey = token.GetLastProcessedKey()
+                ? TOwnedCellVec(TSerializedCellVec(token.GetLastProcessedKey()).GetCells())
+                : TOwnedCellVec();
+        }
+        ShardReadTrace.Retry(ReadActorSpan, state->TabletId, id);
+        ResetRead(id);
+    }
+
+    TActorId GetReadPipeCache(const TShardState& state) const {
+        return state.RetryOnLeader ? MainPipeCacheId : PipeCacheId;
+    }
+
+    THashSet<ui64>& GetEstablishedPipes(const TActorId& cache) {
+        return cache == PipeCacheId ? HasEstablishedPipe : HasEstablishedLeaderPipe;
     }
 
     void StartRead(TShardState* state) {
@@ -988,7 +1019,7 @@ public:
             }
         }
 
-        state->FillEvRead(*ev, KeyColumnTypes, Settings->GetReverse());
+        const auto requestOffset = state->FillEvRead(*ev, KeyColumnTypes, Settings->GetReverse());
 
         BatchOperationReadColumns.clear();
 
@@ -1008,9 +1039,13 @@ public:
 
         YQL_ENSURE(!Settings->GetIsBatch() || BatchOperationReadColumns.size() == KeyColumnTypes.size());
 
-        if (Snapshot.IsValid()) {
-            record.MutableSnapshot()->SetTxId(Snapshot.TxId);
-            record.MutableSnapshot()->SetStep(Snapshot.Step);
+        const auto& snapshot = state->FollowerSnapshot.IsValid() ? state->FollowerSnapshot : Snapshot;
+        if (snapshot.IsValid()) {
+            record.MutableSnapshot()->SetTxId(snapshot.TxId);
+            record.MutableSnapshot()->SetStep(snapshot.Step);
+            if (UseFollowers) {
+                state->FollowerSnapshot = snapshot;
+            }
         }
 
         //if (RuntimeSettings.Timeout) {
@@ -1022,6 +1057,7 @@ public:
         auto id = ReadId++;
         Reads.resize(ReadId);
         Reads[id].Shard = state;
+        Reads[id].RequestOffset = requestOffset;
         state->ReadId = id;
 
         record.SetReadId(id);
@@ -1087,11 +1123,13 @@ public:
         Counters->CreatedIterators->Inc();
         ReadIdByTabletId[state->TabletId].push_back(id);
 
-        bool newPipe = HasEstablishedPipe.insert(state->TabletId).second;
-        Send(PipeCacheId, new TEvPipeCache::TEvForward(
+        const auto cache = GetReadPipeCache(*state);
+        bool newPipe = GetEstablishedPipes(cache).insert(state->TabletId).second;
+        Send(cache, new TEvPipeCache::TEvForward(
             ev.Release(), state->TabletId, TEvPipeCache::TEvForwardOptions{
                 .AutoConnect = newPipe,
-                .Subscribe = newPipe}),
+                .Subscribe = newPipe,
+                .SubscribeCookie = state->RetryOnLeader ? LeaderFallbackCookie : 0}),
             IEventHandle::FlagTrackDelivery, 0, ShardReadTrace.Start(ReadActorSpan, state->TabletId, id));
 
         if (!FirstShardStarted) {
@@ -1280,18 +1318,37 @@ public:
                 // Let the session invalidate cached query plans before retrying a schema change.
                 return replyError("Read schema error", NYql::NDqProto::StatusIds::SCHEME_ERROR);
             }
-            case Ydb::StatusIds::PRECONDITION_FAILED:
+            case Ydb::StatusIds::PRECONDITION_FAILED: {
                 if (Settings->GetReadHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY) {
                     return replyError("Backup table read failed", NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
                 }
+                auto* shard = Reads[id].Shard;
+                if (UseFollowers && !shard->RetryOnLeader && shard->FollowerSnapshot.IsValid()) {
+                    // This shard has returned no successful batches. The
+                    // leader can wait for the same snapshot if necessary.
+                    ResetRead(id);
+                    shard->RetryOnLeader = true;
+                    return StartRead(shard);
+                }
                 [[fallthrough]];
+            }
             default: {
                 return replyError("Read request aborted", NYql::NDqProto::StatusIds::ABORTED);
             }
         }
 
+        const auto resultSnapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
+        if (UseFollowers) {
+            auto& shard = *Reads[id].Shard;
+            if (shard.FollowerSnapshot.IsValid() && resultSnapshot.IsValid() && shard.FollowerSnapshot != resultSnapshot) {
+                return replyError("Follower returned a different snapshot", NDqProto::StatusIds::UNAVAILABLE);
+            }
+            if (shard.SuccessBatches == 1 && !shard.FollowerSnapshot.IsValid()) {
+                shard.FollowerSnapshot = resultSnapshot;
+            }
+        }
         if (!Snapshot.IsValid()) {
-            Snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
+            Snapshot = resultSnapshot;
         }
 
         LockInfo.Add(record);
@@ -1304,6 +1361,9 @@ public:
             {"logPrefix", this->LogPrefix},
             {"locksCount", LockInfo.Locks.size()});
         Reads[id].SerializedContinuationToken = record.GetContinuationToken();
+        if (!record.GetFinished()) {
+            Reads[id].TabletActor = ev->Sender;
+        }
 
         ui64 seqNo = record.GetSeqNo();
         Reads[id].RegisterMessage(msg);
@@ -1333,7 +1393,8 @@ public:
     void HandleError(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         auto& msg = *ev->Get();
 
-        HasEstablishedPipe.erase(msg.TabletId);
+        const auto cache = ev->Cookie == LeaderFallbackCookie ? MainPipeCacheId : PipeCacheId;
+        GetEstablishedPipes(cache).erase(msg.TabletId);
         TVector<ui32> reads;
         reads = ReadIdByTabletId[msg.TabletId];
         YDB_LOG_WARN("Received TEvDeliveryProblem from pipe cache",
@@ -1341,11 +1402,13 @@ public:
             {"tabletId", msg.TabletId},
             {"notDelivered", msg.NotDelivered});
         for (auto read : reads) {
-            if (Reads[read]) {
-                Counters->IteratorDeliveryProblems->Inc();
-                if (msg.TabletActor && !Reads[read].DisconnectedTablet) {
-                    Reads[read].DisconnectedTablet = msg.TabletActor;
-                }
+            if (!Reads[read] || GetReadPipeCache(*Reads[read].Shard) != cache) {
+                continue;
+            }
+            Counters->IteratorDeliveryProblems->Inc();
+            Reads[read].Disconnected = true;
+            if (!Reads[read].TabletActor) {
+                Reads[read].TabletActor = msg.TabletActor;
             }
             RetryRead(read);
         }
@@ -1362,10 +1425,11 @@ public:
             auto* state = Reads[id].Shard;
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(id);
-            if (const auto& tablet = Reads[id].DisconnectedTablet) {
+            if (const auto& tablet = Reads[id].TabletActor) {
                 Send(tablet, cancel.Release());
             } else {
-                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
+                Send(GetReadPipeCache(*state), new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId,
+                    {.AutoConnect = false, .Subscribe = false}));
             }
 
             Reads[id].Reset();
@@ -1688,7 +1752,7 @@ public:
             size_t rowCount = result.ReadResult.Get()->Get()->GetRowsCount();
             if (rowCount == result.ProcessedRows) {
                 auto& record = msg.Record;
-                if (!Reads[id].Finished && !Reads[id].DisconnectedTablet
+                if (!Reads[id].Finished && !Reads[id].Disconnected
                         && (!Settings->HasSampling() || !Reads[id].SamplingCheckpoint)) {
                     TMaybe<ui64> limit;
                     if (Settings->GetItemsLimit()) {
@@ -1709,10 +1773,12 @@ public:
                             {"readId", id},
                             {"limit", limit},
                             {"seqNo", record.GetSeqNo()});
-                        bool newPipe = HasEstablishedPipe.insert(Reads[id].Shard->TabletId).second;
-                        Send(PipeCacheId, new TEvPipeCache::TEvForward(request.Release(), Reads[id].Shard->TabletId, TEvPipeCache::TEvForwardOptions{
+                        const auto cache = GetReadPipeCache(*Reads[id].Shard);
+                        bool newPipe = GetEstablishedPipes(cache).insert(Reads[id].Shard->TabletId).second;
+                        Send(cache, new TEvPipeCache::TEvForward(request.Release(), Reads[id].Shard->TabletId, TEvPipeCache::TEvForwardOptions{
                             .AutoConnect = newPipe,
-                            .Subscribe = newPipe}),
+                            .Subscribe = newPipe,
+                            .SubscribeCookie = Reads[id].Shard->RetryOnLeader ? LeaderFallbackCookie : 0}),
                             IEventHandle::FlagTrackDelivery);
 
                         if (auto delay = ShardTimeout()) {
@@ -1956,6 +2022,7 @@ private:
     NWilson::TSpan ReadActorStateSpan;
 
     THashSet<ui64> HasEstablishedPipe;
+    THashSet<ui64> HasEstablishedLeaderPipe;
 
     struct TBatchOperationColumnMeta {
         size_t ReadIndex;

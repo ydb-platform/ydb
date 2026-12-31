@@ -50,6 +50,11 @@ public:
     }
 
 private:
+    void PassAway() override {
+        Send(TabletResolver, new TEvPipeCache::TEvUnlink(0));
+        TActorBootstrapped<TKqpShardsResolver>::PassAway();
+    }
+
     STATEFN(ResolveState) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvPipeCache::TEvGetTabletNodeResult, HandleResolve);

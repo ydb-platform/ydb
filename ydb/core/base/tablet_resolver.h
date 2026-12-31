@@ -151,6 +151,8 @@ struct TEvTabletResolver {
         TVector<TActorId> PreferredTablets;
         // Prefer other eligible system tablet actors if a handshake timed out.
         TVector<TActorId> AvoidTablets;
+        // Return these routes only if there are no other eligible endpoints.
+        TVector<TActorId> UnavailableTablets;
 
         TEvForward(ui64 tabletId, IEventHandle *ev, TResolveFlags flags = TResolveFlags(), EActor actor = EActor::Tablet)
             : TabletID(tabletId)

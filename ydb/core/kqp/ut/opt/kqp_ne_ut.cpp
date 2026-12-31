@@ -1,10 +1,17 @@
 #include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
+
+#include <util/generic/scope.h>
 
 namespace NKikimr::NKqp {
 
@@ -2398,6 +2405,212 @@ Y_UNIT_TEST_SUITE(KqpNewEngine) {
                 [["One"];[-1];[1u]]
             ]
         )", FormatResultSetYson(result.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST_TWIN(StaleRO_FollowerRetryRequiresOwnSnapshot, LimitReached) {
+        auto settings = TKikimrSettings()
+            .SetEnableForceFollowers(true)
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] {
+            AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+                CREATE TABLE TestTable (Key Uint64, Value String, PRIMARY KEY (Key))
+                WITH (PARTITION_AT_KEYS = (10), READ_REPLICAS_SETTINGS = "ANY_AZ:1");
+            )").GetValueSync());
+            AssertSuccessResult(session.ExecuteDataQuery(R"(
+                UPSERT INTO TestTable (Key, Value) VALUES (1u, "a"), (2u, "b"), (3u, "c"),
+                    (11u, "d"), (12u, "e"), (13u, "f");
+            )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+        });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TActorId readActor;
+        ui64 tabletId = 0;
+        ui64 readId = 0;
+        size_t readRequests = 0;
+        bool limitPushed = false;
+        bool disconnected = false;
+        const auto reads = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            auto& forward = *ev->Get();
+            if (forward.Ev->Type() == TEvDataShard::EvRead) {
+                ++readRequests;
+                auto& read = static_cast<TEvDataShard::TEvRead&>(*forward.Ev).Record;
+                if (!readActor && !read.HasSnapshot()) {
+                    readActor = ev->Sender;
+                    tabletId = forward.TabletId;
+                    readId = read.GetReadId();
+                    read.SetMaxRows(1);
+                    read.SetMaxRowsInResult(1);
+                    if (LimitReached) {
+                        limitPushed = read.HasTotalRowsLimit() && read.GetTotalRowsLimit() == 1;
+                        read.ClearTotalRowsLimit();
+                    }
+                }
+            }
+        });
+        const auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!disconnected && ev->GetRecipientRewrite() == readActor && record.GetReadId() == readId
+                    && !record.GetFinished() && record.GetRowCount() > 0) {
+                record.ClearSnapshot();
+                disconnected = true;
+                runtime.SendAsync(new IEventHandle(readActor, MakePipePerNodeCacheID(true),
+                    new TEvPipeCache::TEvDeliveryProblem(tabletId, true, false, false, ev->Sender)));
+            }
+        });
+        const auto result = kikimr.RunCall([&] {
+            auto query = LimitReached ? "SELECT * FROM TestTable WHERE Key < 10u LIMIT 1;"
+                : "SELECT * FROM TestTable WHERE Key < 10u AND Value != \"missing\" ORDER BY Key;";
+            return session.ExecuteDataQuery(Q_(query), TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).GetValueSync();
+        });
+        UNIT_ASSERT_C(disconnected, "Could not interrupt the follower read. Observed " << readRequests
+            << " requests, selected read actor " << readActor << ", query status " << result.GetStatus());
+        if (LimitReached) {
+            UNIT_ASSERT(limitPushed);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 1);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNAVAILABLE, result.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST(StaleRO_RetrySnapshotOnLeaderWhenFollowerRejectsIt) {
+        auto settings = TKikimrSettings()
+            .SetEnableForceFollowers(true)
+            .SetWithSampleTables(false)
+            .SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] {
+            AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+                CREATE TABLE TestTable (Key Uint64, Value String, PRIMARY KEY (Key))
+                WITH (READ_REPLICAS_SETTINGS = "ANY_AZ:1");
+            )").GetValueSync());
+            AssertSuccessResult(session.ExecuteDataQuery(R"(
+                UPSERT INTO TestTable (Key, Value) VALUES (1u, "a"), (2u, "b"), (3u, "c"),
+                    (11u, "d"), (12u, "e"), (13u, "f");
+            )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+        });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TActorId readActor;
+        TActorId originalFollower;
+        ui64 tabletId = 0;
+        ui64 rejectedTablet = 0;
+        ui64 firstReadId = 0;
+        std::optional<TRowVersion> snapshot;
+        size_t leaderAttempts = 0;
+        const auto followerCache = MakePipePerNodeCacheID(true);
+        const auto leaderCache = MakePipePerNodeCacheID(false);
+        const auto followerCacheLocal = runtime.GetLocalServiceId(followerCache);
+        const auto leaderCacheLocal = runtime.GetLocalServiceId(leaderCache);
+        const auto reads = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            auto& forward = *ev->Get();
+            if (forward.Ev->Type() != TEvDataShard::EvRead) {
+                return;
+            }
+            auto& read = static_cast<TEvDataShard::TEvRead&>(*forward.Ev).Record;
+            const auto recipient = ev->GetRecipientRewrite();
+            const bool readsFollower = recipient == followerCache || recipient == followerCacheLocal;
+            if (!readActor && readsFollower && !read.HasSnapshot()) {
+                readActor = ev->Sender;
+                tabletId = forward.TabletId;
+                firstReadId = read.GetReadId();
+                read.SetMaxRows(1);
+                read.SetMaxRowsInResult(1);
+                return;
+            }
+            if (!snapshot || ev->Sender != readActor || forward.TabletId == tabletId) {
+                return;
+            }
+            if (readsFollower && !rejectedTablet) {
+                UNIT_ASSERT(read.HasSnapshot());
+                UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(read.GetSnapshot()), *snapshot);
+                rejectedTablet = forward.TabletId;
+                SetReadIteratorBackoffSettings(MakeIntrusive<TIteratorReadBackoffSettings>());
+                auto result = MakeHolder<TEvDataShard::TEvReadResult>();
+                result->Record.SetReadId(read.GetReadId());
+                result->Record.MutableStatus()->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+                runtime.SendAsync(new IEventHandle(readActor, recipient, result.Release()));
+                ev.Reset();
+            } else if (forward.TabletId == rejectedTablet && (recipient == leaderCache || recipient == leaderCacheLocal)) {
+                UNIT_ASSERT(read.HasSnapshot());
+                UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(read.GetSnapshot()), *snapshot);
+                UNIT_ASSERT(forward.Options.AutoConnect);
+                if (++leaderAttempts == 1) {
+                    runtime.SendAsync(new IEventHandle(readActor, recipient,
+                        new TEvPipeCache::TEvDeliveryProblem(rejectedTablet, false, true, false), 0,
+                        forward.Options.SubscribeCookie));
+                    ev.Reset();
+                }
+            }
+        });
+        const auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (!snapshot && ev->GetRecipientRewrite() == readActor && record.GetReadId() == firstReadId
+                    && !record.GetFinished() && record.GetRowCount() > 0) {
+                UNIT_ASSERT(record.HasSnapshot());
+                snapshot = TRowVersion::FromProto(record.GetSnapshot());
+                originalFollower = ev->Sender;
+            }
+        });
+        TBlockEvents<TEvPipeCache::TEvForward> acks(runtime, [&](const auto& ev) {
+            return ev->Sender == readActor && ev->Get()->TabletId == tabletId
+                && ev->Get()->Ev->Type() == TEvDataShard::EvReadAck;
+        });
+        auto query = kikimr.RunInThreadPool([&] {
+            return session.ExecuteDataQuery(Q_(R"(
+                SELECT * FROM TestTable WHERE Key < 20u AND Value != "missing" ORDER BY Key;
+            )"),
+                TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx());
+        });
+        runtime.WaitFor("first follower read acknowledgement", [&] { return !acks.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT(snapshot);
+        TBlockEvents<TEvDataShard::TEvReadResult> oldResults(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == readActor && ev->Get()->Record.GetReadId() == firstReadId;
+        });
+        TBlockEvents<TEvPipeCache::TEvDeliveryProblem> oldPipeErrors(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == readActor && ev->Get()->TabletId == tabletId;
+        });
+
+        TControlBoard::SetValue(-1, runtime.GetAppData().Icb->SchemeShardControls.SplitMergePartCountLimit);
+        const auto edge = runtime.AllocateEdgeActor();
+        auto split = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        split->Record.SetExecTimeoutPeriod(Max<ui64>());
+        auto& operation = *split->Record.MutableTransaction()->MutableModifyScheme();
+        operation.SetOperationType(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
+        auto& description = *operation.MutableSplitMergeTablePartitions();
+        description.SetTablePath("/Root/TestTable");
+        description.AddSourceTabletId(tabletId);
+        description.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint64(10);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), edge, split.Release()), 0, true);
+        const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(edge);
+        UNIT_ASSERT_VALUES_EQUAL_C(proposed->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress, proposed->Get()->Record.ShortDebugString());
+        auto completion = MakeHolder<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion>();
+        completion->Record.SetTxId(proposed->Get()->Record.GetTxId());
+        runtime.SendToPipe(Tests::ChangeStateStorage(Tests::SchemeRoot, kikimr.GetTestServer().GetSettings().Domain),
+            edge, completion.Release(), 0, GetPipeConfigWithRetries());
+        runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(edge);
+
+        auto backoff = MakeIntrusive<TIteratorReadBackoffSettings>();
+        backoff->MaxShardAttempts = 0;
+        SetReadIteratorBackoffSettings(backoff);
+        Y_DEFER { SetReadIteratorBackoffSettings(MakeIntrusive<TIteratorReadBackoffSettings>()); };
+        oldPipeErrors.Stop();
+        runtime.Send(new IEventHandle(readActor, edge,
+            new TEvPipeCache::TEvDeliveryProblem(tabletId, true, false, false, originalFollower)), 0, true);
+
+        const auto result = runtime.WaitFuture(query);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(rejectedTablet);
+        UNIT_ASSERT_VALUES_EQUAL(leaderAttempts, 2u);
+        CompareYson(R"([[[1u];["a"]];[[2u];["b"]];[[3u];["c"]];[[11u];["d"]];[[12u];["e"]];[[13u];["f"]]])",
+            FormatResultSetYson(result.GetResultSet(0)));
     }
 
     Y_UNIT_TEST_TWIN(StaleRO_IndexFollowers, EnableFollowers) {

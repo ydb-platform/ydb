@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
 #include <yql/essentials/parser/pg_wrapper/interface/codec.h>
@@ -475,7 +476,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         UNIT_ASSERT_VALUES_EQUAL(UseExtBlobsPrecharge ? 2 : 10, blobRequestCount);
     }
 
-    Y_UNIT_TEST(ReadRows_InternalErrorRetry) {
+    Y_UNIT_TEST_TWIN(ReadRows_InternalErrorRetry, DelayedDeliveryProblem) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false)
             .SetUseRealThreads(false);
@@ -501,6 +502,22 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         auto readWithErrors = [&](ui32 errors, bool schemaChanged, ui32 expectedAttempts) {
             ui32 attempts = 0;
+            const bool injectOldFailure = DelayedDeliveryProblem && expectedAttempts == 2;
+            std::optional<ui64> firstSubscription;
+            bool sentOldFailure = false;
+            const auto forwards = runtime->AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+                const auto& request = *ev->Get();
+                if (!injectOldFailure || request.Ev->Type() != TEvDataShard::EvRead || sentOldFailure) {
+                    return;
+                }
+                if (!firstSubscription) {
+                    firstSubscription = request.Options.SubscribeCookie;
+                } else {
+                    sentOldFailure = true;
+                    runtime->SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                        new TEvPipeCache::TEvDeliveryProblem(request.TabletId, true, false, false), 0, *firstSubscription));
+                }
+            });
             auto observer = runtime->AddObserver<TEvDataShard::TEvReadResult>(
                 [&](auto& ev) {
                     if (++attempts <= errors) {
@@ -515,6 +532,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
                 });
             auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(keys.GetType(), keys.GetProto())));
             UNIT_ASSERT_VALUES_EQUAL(attempts, expectedAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(sentOldFailure, injectOldFailure);
             return result;
         };
 
@@ -528,7 +546,7 @@ Y_UNIT_TEST_SUITE(KqpKv) {
             dropping.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(ReadRows_RetryAfterPartialResults) {
+    Y_UNIT_TEST_TWIN(ReadRows_RetryAfterPartialResults, MissingSnapshot) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false)
             .SetUseRealThreads(false);
@@ -556,9 +574,32 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         constexpr std::array<ui32, 2> rowsPerBatch{2, 1};
         TVector<size_t> requestSizes;
+        std::optional<TRowVersion> snapshot;
+        bool rejectedSnapshot = false;
+        const auto forwards = runtime->AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& forward = *ev->Get();
+            if (MissingSnapshot || rejectedSnapshot || !snapshot || forward.Ev->Type() != TEvDataShard::EvRead) {
+                return;
+            }
+            const auto& request = static_cast<const TEvDataShard::TEvRead&>(*forward.Ev);
+            UNIT_ASSERT(request.Record.HasSnapshot());
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(request.Record.GetSnapshot()), *snapshot);
+            requestSizes.push_back(request.Keys.size());
+            auto result = MakeHolder<TEvDataShard::TEvReadResult>();
+            result->Record.SetReadId(request.Record.GetReadId());
+            result->Record.MutableStatus()->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+            rejectedSnapshot = true;
+            snapshot.reset();
+            runtime->SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result.Release()));
+            ev.Reset();
+        });
         auto readObserver = runtime->AddObserver<TEvDataShard::TEvRead>(
             [&](auto& ev) {
                 auto* request = ev->Get();
+                UNIT_ASSERT_VALUES_EQUAL(request->Record.HasSnapshot(), snapshot.has_value());
+                if (snapshot) {
+                    UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(request->Record.GetSnapshot()), *snapshot);
+                }
                 if (requestSizes.size() < rowsPerBatch.size()) {
                     request->Record.SetMaxRowsInResult(rowsPerBatch[requestSizes.size()]);
                 }
@@ -571,11 +612,17 @@ Y_UNIT_TEST_SUITE(KqpKv) {
                 auto* reply = ev->Get();
                 auto& record = reply->Record;
                 if (record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS
-                        || failedAttempts == rowsPerBatch.size()) {
+                        || failedAttempts == rowsPerBatch.size() || rejectedSnapshot) {
                     return;
                 }
                 if (!record.GetFinished()) {
                     UNIT_ASSERT(record.HasContinuationToken());
+                    UNIT_ASSERT(record.HasSnapshot());
+                    if (MissingSnapshot && failedAttempts == 0) {
+                        record.ClearSnapshot();
+                    } else {
+                        snapshot = TRowVersion::FromProto(record.GetSnapshot());
+                    }
                     partialBatchSizes.push_back(reply->GetRowsCount());
                     return;
                 }
@@ -587,9 +634,10 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
         auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", TValue(rows.GetType(), rows.GetProto())));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 2);
-        UNIT_ASSERT_VALUES_EQUAL(partialBatchSizes, (TVector<size_t>{2, 1}));
-        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (TVector<size_t>{4, 2, 1}));
+        UNIT_ASSERT_VALUES_EQUAL(rejectedSnapshot, !MissingSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(failedAttempts, MissingSnapshot ? 2 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(partialBatchSizes, (MissingSnapshot ? TVector<size_t>{2, 1, 1, 1} : TVector<size_t>{2}));
+        UNIT_ASSERT_VALUES_EQUAL(requestSizes, (MissingSnapshot ? TVector<size_t>{4, 4, 1} : TVector<size_t>{4, 2, 4}));
         TResultSetParser parser(result.GetResultSet());
         UNIT_ASSERT_VALUES_EQUAL(parser.RowsCount(), 4);
         for (ui64 key = 1; key <= 4; ++key) {
@@ -598,7 +646,54 @@ Y_UNIT_TEST_SUITE(KqpKv) {
         }
     }
 
-    Y_UNIT_TEST(ReadRows_TimeoutCancelsReads) {
+    Y_UNIT_TEST(ReadRows_DoesNotCancelAnUndeliveredRead) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        auto kikimr = TKikimrRunner{settings};
+        auto db = kikimr.GetTableClient();
+        auto session = GetValue(kikimr, db.CreateSession()).GetSession();
+        auto create = GetValue(kikimr, session.ExecuteSchemeQuery(R"(
+            CREATE TABLE TestTable (
+                Key Uint64 NOT NULL,
+                PRIMARY KEY (Key)
+            );
+        )"));
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime->AllocateEdgeActor(), "/Root/TestTable");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        TActorId readActor;
+        size_t cancels = 0;
+        const auto forwards = runtime->AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            const auto& request = *ev->Get();
+            if (request.TabletId == shards.front() && request.Ev->Type() == TEvDataShard::EvRead && !readActor) {
+                readActor = ev->Sender;
+                runtime->SendAsync(new IEventHandle(readActor, ev->GetRecipientRewrite(),
+                    new TEvPipeCache::TEvDeliveryProblem(request.TabletId, false, true, false), 0,
+                    request.Options.SubscribeCookie));
+                ev.Reset();
+            } else if (ev->Sender == readActor && request.Ev->Type() == TEvDataShard::EvReadCancel) {
+                ++cancels;
+            }
+        });
+        bool unlinked = false;
+        const auto unlinks = runtime->AddObserver<TEvPipeCache::TEvUnlink>([&](const auto& ev) {
+            unlinked |= ev->Sender == readActor;
+        });
+
+        auto keys = TValueBuilder()
+            .BeginList()
+                .AddListItem().BeginStruct().AddMember("Key").Uint64(1).EndStruct()
+            .EndList()
+            .Build();
+        const auto result = GetValue(kikimr, db.ReadRows("/Root/TestTable", std::move(keys), {},
+            NYdb::NTable::TReadRowsSettings().RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0))));
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::UNAVAILABLE);
+        runtime->WaitFor("ReadRows to unlink", [&] { return unlinked; }, TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(cancels, 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(ReadRows_TimeoutCancelsReads, PartialResult) {
         auto settings = TKikimrSettings()
             .SetWithSampleTables(false)
             .SetUseRealThreads(false)
@@ -642,9 +737,26 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
         ui32 cancelCount = 0;
         bool droppedOneResult = false;
+        size_t forwardedCancels = 0;
+        TActorId partialReplica;
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        const auto shards = GetTableShards(&kikimr.GetTestServer(), runtime->AllocateEdgeActor(), tableName);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
 
-        kikimr.GetTestServer().GetRuntime()->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+        runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (PartialResult) {
+                if (auto* read = ev->CastAsLocal<TEvDataShard::TEvRead>(); read && read->Record.GetReadId() == shards.front()) {
+                    read->Record.SetMaxRows(1);
+                    read->Record.SetMaxRowsInResult(1);
+                }
+            }
             if (auto *evRead = ev->CastAsLocal<TEvDataShard::TEvReadResult>()) {
+                if (PartialResult) {
+                    if (evRead->Record.GetReadId() == shards.front() && !evRead->Record.GetFinished()) {
+                        partialReplica = ev->Sender;
+                    }
+                    return TTestActorRuntime::EEventAction::PROCESS;
+                }
                 if (droppedOneResult) {
                     // Drop one of two results, so only one cancel would be sent to the DataShard
                     return TTestActorRuntime::EEventAction::PROCESS;
@@ -654,6 +766,15 @@ Y_UNIT_TEST_SUITE(KqpKv) {
             }
             if (auto *evReadCancel = ev->CastAsLocal<TEvDataShard::TEvReadCancel>()) {
                 cancelCount++;
+                if (PartialResult) {
+                    UNIT_ASSERT_VALUES_EQUAL(evReadCancel->Record.GetReadId(), shards.front());
+                    UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), partialReplica);
+                }
+            }
+            if (const auto* forward = ev->CastAsLocal<TEvPipeCache::TEvForward>();
+                    forward && forward->Ev->Type() == TEvDataShard::EvReadCancel) {
+                UNIT_ASSERT(!forward->Options.AutoConnect);
+                ++forwardedCancels;
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -683,6 +804,10 @@ Y_UNIT_TEST_SUITE(KqpKv) {
 
         UNIT_ASSERT(!selectResult.IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(cancelCount, 1);
+        if (PartialResult) {
+            UNIT_ASSERT(partialReplica);
+            UNIT_ASSERT_VALUES_EQUAL(forwardedCancels, 0u);
+        }
     }
 
     Y_UNIT_TEST(ReadRows_AllTypesMatchSelect) {

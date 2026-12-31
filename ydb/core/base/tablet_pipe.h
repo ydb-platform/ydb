@@ -33,7 +33,6 @@ namespace NKikimr {
             EvClientShuttingDown,
             EvMessage, // replacement for EvSend
             EvClientUpdateGeneration,
-            EvClientUpdateCacheEpoch,
 
             EvEnd
         };
@@ -132,7 +131,7 @@ namespace NKikimr {
             TEvClientConnected(ui64 tabletId, NKikimrProto::EReplyStatus status,
                     const TActorId& clientId, const TActorId& serverId,
                     bool leader, bool dead, ui64 generation,
-                    TString&& versionInfo = {})
+                    TString&& versionInfo = {}, const TActorId& tabletActor = {})
                 : TabletId(tabletId)
                 , Status(status)
                 , ClientId(clientId)
@@ -141,6 +140,7 @@ namespace NKikimr {
                 , Dead(dead)
                 , Generation(generation)
                 , VersionInfo(std::move(versionInfo))
+                , TabletActor(tabletActor)
             {}
 
             TString ToString() const override {
@@ -163,6 +163,7 @@ namespace NKikimr {
             const bool Dead;
             const ui64 Generation;
             TString VersionInfo;
+            const TActorId TabletActor;
         };
 
         struct TEvServerConnected : public TEventLocal<TEvServerConnected, EvServerConnected> {
@@ -279,18 +280,6 @@ namespace NKikimr {
 
             const ui64 Generation;
             const TActorId TabletActor;
-        };
-
-        struct TEvClientUpdateCacheEpoch : public TEventLocal<TEvClientUpdateCacheEpoch, EvClientUpdateCacheEpoch> {
-            TEvClientUpdateCacheEpoch(TActorId tablet, TActorId tabletActor, ui64 cacheEpoch)
-                : Tablet(tablet)
-                , TabletActor(tabletActor)
-                , CacheEpoch(cacheEpoch)
-            {}
-
-            const TActorId Tablet;
-            const TActorId TabletActor;
-            const ui64 CacheEpoch;
         };
 
         struct TEvClientCheckDelay : public TEventLocal<TEvClientCheckDelay, EvClientCheckDelay> {

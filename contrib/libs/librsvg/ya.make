@@ -2,7 +2,7 @@
 
 CRATE(librsvg_c)
 
-CRATE_VERSION(2.62.0)
+CRATE_VERSION(2.62.4)
 CRATE_EDITION(2024)
 CRATE_ROOT(librsvg-c/src/lib.rs)
 CRATE_MANIFEST(librsvg-c/Cargo.toml)
@@ -60,8 +60,8 @@ CRATE_PROC_MACROS(
 
 LICENSE(Apache-2.0 AND BSD-3-Clause AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND MPL-2.0)
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
-VERSION(2.62.0)
-ORIGINAL_SOURCE(https://github.com/GNOME/librsvg/archive/refs/tags/2.62.0.tar.gz)
+VERSION(2.62.4)
+ORIGINAL_SOURCE(https://github.com/GNOME/librsvg/archive/refs/tags/2.62.4.tar.gz)
 
 PEERDIR(
     contrib/libs/cairo

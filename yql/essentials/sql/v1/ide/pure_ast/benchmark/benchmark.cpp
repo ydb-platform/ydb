@@ -91,12 +91,12 @@ void BenchmarkWarmYqlTpcdsQ47(benchmark::State& state) {
 
 } // namespace
 
-BENCHMARK(BenchmarkAnsiSelectYqlMinimal)->Iterations(250);
+BENCHMARK(BenchmarkAnsiSelectYqlMinimal);
 BENCHMARK(BenchmarkColdSelectYqlMinimal);
-BENCHMARK(BenchmarkCoolSelectYqlMinimal)->Iterations(250);
+BENCHMARK(BenchmarkCoolSelectYqlMinimal);
 BENCHMARK(BenchmarkWarmSelectYqlMinimal);
 
 BENCHMARK(BenchmarkColdYqlTpcdsQ47);
-BENCHMARK(BenchmarkCoolYqlTpcdsQ47)->Iterations(250);
+BENCHMARK(BenchmarkCoolYqlTpcdsQ47);
 BENCHMARK(BenchmarkWarmYqlTpcdsQ47);
-BENCHMARK(BenchmarkCoolYqlTpcdsQ47AfterTpchQ15)->Iterations(250);
+BENCHMARK(BenchmarkCoolYqlTpcdsQ47AfterTpchQ15);

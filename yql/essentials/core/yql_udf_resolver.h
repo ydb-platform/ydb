@@ -60,6 +60,7 @@ public:
         NYql::TLangVersion MinLangVer = NYql::UnknownLangVersion;
         NYql::TLangVersion MaxLangVer = NYql::UnknownLangVersion;
         TVector<TString> Messages;
+        bool IsApproximate = false;
     };
 
     struct TImport {

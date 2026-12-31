@@ -4,7 +4,6 @@
 
 namespace NYql {
 
-// FIXME: Bump to 2026.03 after rebuilding the FastCheck, PureCalc and Embedded resources.
-inline constexpr TLangVersion TestLangVersion = MakeLangVersion(2026, 2);
+inline const TLangVersion TestLangVersion = GetMaxReleasedLangVersion();
 
 } // namespace NYql

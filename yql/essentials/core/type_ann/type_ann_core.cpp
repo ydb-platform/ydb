@@ -9895,6 +9895,9 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
 
     // (7) settings
     bool isStrict = false;
+    bool supportsBlocks = false;
+    TLangVersion minLang = UnknownLangVersion;
+    TLangVersion maxLang = UnknownLangVersion;
     bool settingsWasChanged = false;
     TExprNode::TPtr settings;
     if (input->ChildrenSize() > 7) {
@@ -9927,6 +9930,7 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
                 if (!EnsureTupleSize(*child, 1, ctx.Expr)) {
                     return IGraphTransformer::TStatus::Error;
                 }
+                supportsBlocks = true;
             } else if (settingName == "cpu" || settingName == "extraMem" || settingName == "minLang" || settingName == "maxLang")
             {
                 if (!EnsureTupleSize(*child, 2, ctx.Expr)) {
@@ -9961,14 +9965,22 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
                     settingsWasChanged = true;
                 }
 
+                if (settingName == "minLang" || settingName == "maxLang") {
+                    auto& version = settingName == "minLang" ? minLang : maxLang;
+                    if (version != UnknownLangVersion || !TryFromString(child->Tail().Content(), version) || version == UnknownLangVersion) {
+                        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(child->Pos()), TStringBuilder() << "Invalid UDF setting: " << settingName));
+                        return IGraphTransformer::TStatus::Error;
+                    }
+                }
+
                 if (ctx.Types.LangVer != UnknownLangVersion) {
                     if (settingName == "minLang" && !IsBackwardCompatibleFeatureAvailable(
                                                         ctx.Types.LangVer,
-                                                        FromString<NYql::TLangVersion>(child->Tail().Content()),
+                                                        minLang,
                                                         ctx.Types.BackportMode)) {
                         TLangVersionBuffer buffer;
                         TStringBuf str;
-                        if (!FormatLangVersion(FromString<NYql::TLangVersion>(child->Tail().Content()), buffer, str)) {
+                        if (!FormatLangVersion(minLang, buffer, str)) {
                             str = "unknown";
                         }
 
@@ -9976,7 +9988,7 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
                         return IGraphTransformer::TStatus::Error;
                     }
 
-                    if (settingName == "maxLang" && ctx.Types.LangVer > FromString<NYql::TLangVersion>(child->Tail().Content())) {
+                    if (settingName == "maxLang" && ctx.Types.LangVer > maxLang) {
                         TLangVersionBuffer buffer;
                         TStringBuf str;
                         if (!FormatLangVersion(FromString<NYql::TLangVersion>(child->Tail().Content()), buffer, str)) {
@@ -10026,9 +10038,9 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
         return IGraphTransformer::TStatus::Repeat;
     }
 
-    if (input->ChildrenSize() != 8 || !cachedType) {
+    auto& cached = ctx.Types.UdfTypeCache[std::make_tuple(TString(name), TString(typeConfig), userType)];
+    {
         YQL_PROFILE_SCOPE(DEBUG, "ResolveUdfs");
-        auto& cached = ctx.Types.UdfTypeCache[std::make_tuple(TString(name), TString(typeConfig), userType)];
         if (!cached.FunctionType) {
             IUdfResolver::TFunction description;
             description.Pos = ctx.Expr.GetPosition(input->Pos());
@@ -10065,15 +10077,11 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
             cached.IsStrict = description.IsStrict;
             cached.MinLangVer = description.MinLangVer;
             cached.MaxLangVer = description.MaxLangVer;
+            cached.IsApproximate = description.IsApproximate;
 
             if (name != cached.NormalizedName) {
                 ctx.Types.UdfTypeCache[std::make_tuple(cached.NormalizedName, TString(typeConfig), userType)] = cached;
             }
-        }
-
-        TStringBuf typeConfig = "";
-        if (input->ChildrenSize() > 3) {
-            typeConfig = input->Child(3)->Content();
         }
 
         if (!cached.FunctionType) {
@@ -10081,7 +10089,19 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
             input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
             return IGraphTransformer::TStatus::Ok;
         }
+    }
 
+    TStringBuf normalizedModuleName;
+    TStringBuf normalizedFuncName;
+    YQL_ENSURE(SplitUdfName(cached.NormalizedName, normalizedModuleName, normalizedFuncName));
+    const auto* udfInfo = ctx.Types.UdfModules.FindPtr(normalizedModuleName);
+    const TStringBuf expectedAlias = udfInfo ? udfInfo->FileAlias : ""_sb;
+    const auto* normalizedUserType = cached.NormalizedUserType->GetKind() == ETypeAnnotationKind::Void ? nullptr : cached.NormalizedUserType;
+
+    if (input->ChildrenSize() != 8 || !cachedType) {
+        if (normalizedUserType != userType) {
+            ctx.Types.UdfTypeCache[std::make_tuple(cached.NormalizedName, TString(typeConfig), normalizedUserType)] = cached;
+        }
         const auto callableTypeNode = ExpandType(input->Pos(), *cached.FunctionType, ctx.Expr);
         const auto runConfigTypeNode = ExpandType(input->Pos(), *cached.RunConfigType, ctx.Expr);
         TExprNode::TPtr runConfigValue;
@@ -10099,11 +10119,6 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
             }
         }
 
-        TStringBuf normalizedModuleName;
-        TStringBuf normalizedFuncName;
-        YQL_ENSURE(SplitUdfName(cached.NormalizedName, normalizedModuleName, normalizedFuncName));
-        auto udfInfo = ctx.Types.UdfModules.FindPtr(normalizedModuleName);
-        TStringBuf fileAlias = udfInfo ? udfInfo->FileAlias : ""_sb;
         // clang-format off
         auto ret = ctx.Expr.Builder(input->Pos())
             .Callable("Udf")
@@ -10113,7 +10128,7 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
                 .Atom(3, typeConfig)
                 .Add(4, callableTypeNode)
                 .Add(5, runConfigTypeNode)
-                .Atom(6, fileAlias)
+                .Atom(6, expectedAlias)
                 .List(7)
                     .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
                         // clang-format on
@@ -10184,6 +10199,34 @@ IGraphTransformer::TStatus UdfWrapper(const TExprNode::TPtr& input, TExprNode::T
 
         output = ret;
         return IGraphTransformer::TStatus::Repeat;
+    }
+
+    const auto mismatch = [&](ui32 index, TStringBuf attribute) {
+        // Partial metadata can describe a different overload when the original argument types are unavailable.
+        if (cached.IsApproximate) {
+            input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+            return IGraphTransformer::TStatus::Ok;
+        }
+        ctx.Expr.AddError(TIssue(ctx.Expr.GetPosition(input->Child(index)->Pos()), TStringBuilder() << "Cached " << attribute << " mismatch for UDF " << name));
+        return IGraphTransformer::TStatus::Error;
+    };
+    if (name != cached.NormalizedName) {
+        return mismatch(0, "name");
+    }
+    if (userType != normalizedUserType) {
+        return mismatch(2, "user type");
+    }
+    if (cachedType != cached.FunctionType) {
+        return mismatch(4, "callable type");
+    }
+    if (cachedRunConfigType != cached.RunConfigType) {
+        return mismatch(5, "run config type");
+    }
+    if (fileAlias != expectedAlias) {
+        return mismatch(6, "file alias");
+    }
+    if (isStrict != cached.IsStrict || supportsBlocks != cached.SupportsBlocks || minLang != cached.MinLangVer || maxLang != cached.MaxLangVer) {
+        return mismatch(7, "settings");
     }
 
     auto status = TryConvertTo(input->ChildRef(1), *cachedRunConfigType, ctx.Expr, ctx.Types);

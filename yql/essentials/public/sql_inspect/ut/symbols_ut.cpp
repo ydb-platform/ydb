@@ -1,3 +1,4 @@
+#include <yql/essentials/public/abi_impl/test_langver.h>
 #include <yql/essentials/public/sql_inspect/symbols.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -326,7 +327,7 @@ Y_UNIT_TEST(InternalVariablesAreNotParameters) {
 
 Y_UNIT_TEST(LanguageVersionSettings) {
     UNIT_ASSERT_VALUES_EQUAL(TSymbolSettings{}.LangVer, MinLangVersion);
-    for (const TLangVersion version : {MinLangVersion, GetMaxLangVersion()}) {
+    for (const TLangVersion version : {MinLangVersion, TestLangVersion}) {
         const TSymbolSettings settings{.LangVer = version};
         const auto symbols = Inspect("DECLARE $foo AS Int32;", settings);
         UNIT_ASSERT_VALUES_EQUAL(symbols.Parameters.size(), 1);

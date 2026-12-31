@@ -400,6 +400,10 @@ TRuntimeNode BuildDqYtInputCall(
         }
     }
 
+    if (inflight && !enableBlockReader && state->Configuration->_UseRetryingRPCReaderInDQ.Get(clusterName).GetOrElse(DEFAULT_USE_RETRYING_RPC_READER_IN_DQ)) {
+        specNode[YqlIOSpecUseRetryingRPCReader] = true;
+    }
+
     auto server = state->Gateway->GetClusterServer(clusterName);
     YQL_ENSURE(server, "Invalid YT cluster: " << clusterName);
 

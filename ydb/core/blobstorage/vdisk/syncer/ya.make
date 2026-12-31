@@ -60,6 +60,10 @@ SRCS(
 
 END()
 
+RECURSE(
+    bench_fresh_sync_data
+)
+
 RECURSE_FOR_TESTS(
     ut
 )

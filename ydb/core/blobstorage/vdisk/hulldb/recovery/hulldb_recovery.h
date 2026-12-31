@@ -107,18 +107,6 @@ namespace NKikimr {
                 TLsnSeg seg,
                 EOpMode mode);
 
-        void ReplaySyncDataCmd_BlocksBatch(
-                const TActorContext &ctx,
-                std::shared_ptr<TFreshAppendixBlocks> &&blocks,
-                TLsnSeg seg,
-                EOpMode mode);
-
-        void ReplaySyncDataCmd_BarriersBatch(
-                const TActorContext &ctx,
-                std::shared_ptr<TFreshAppendixBarriers> &&barriers,
-                TLsnSeg seg,
-                EOpMode mode);
-
         void GetOwnedChunks(TSet<TChunkIdx>& chunks) const;
         // Mark the SSTs that live in the stripe heap; called once the huge keeper has been recovered, since chunk
         // ownership is what distinguishes them.
@@ -161,9 +149,7 @@ namespace NKikimr {
     private:
         void UpdateBlocksCache(ui64 tabletId, ui32 gen, ui64 issuerGuid, ui64 lsn, EOpMode mode);
         void UpdateBlocksCache(const TBlocksSst &sst);
-        void UpdateBlocksCache(const std::shared_ptr<TFreshAppendixBlocks> &blocks, TLsnSeg seg, EOpMode mode);
         void UpdateBarrierCache(const TKeyBarrier& key);
-        void UpdateBarrierCache(const std::shared_ptr<TFreshAppendixBarriers>& barriers);
     };
 
 } // NKikimr

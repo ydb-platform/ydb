@@ -186,6 +186,10 @@ namespace NKikimr {
             vec.emplace_back(key, result->GetMemRec());
             return true;
         });
+        if (vec.size() < reserve / 2) {
+            // the same blobs come from every peer, so merging usually leaves a fraction of the records
+            vec.shrink_to_fit();
+        }
 
         return std::make_shared<TFreshAppendix>(std::move(vec), TMemoryConsumer(v.front()->GetCounter()), true);
     }

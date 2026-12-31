@@ -243,12 +243,11 @@ namespace NKikimr {
                 return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataCutter(sc.Config, sc.VCtx,
                         sc.SkeletonId, parentId, std::move(msg), previous, maxChunksInFlight)), true);
             }
-#ifdef UNPACK_LOCALSYNCDATA
-            return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataExtractor(sc.VCtx, sc.SkeletonId,
-                    parentId, std::move(msg))), true);
-#else
+            if (sc.Config->EnableFreshSyncDataAppendix) {
+                return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataExtractor(sc.VCtx, sc.SkeletonId,
+                        parentId, std::move(msg))), true);
+            }
             return TSjOutcome::Event(sc.SkeletonId, std::move(msg));
-#endif
         }
 
         bool TSyncerJobTask::MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied) {

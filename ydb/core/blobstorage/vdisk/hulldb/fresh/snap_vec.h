@@ -38,7 +38,9 @@ namespace NKikimr {
 
             const std::shared_ptr<T> &Get() const {
                 Y_DEBUG_ABORT_UNLESS(Valid());
-                return Snap->VecPtr->at(Pos);
+                // The owner may be appending to the same vector past NElements. The elements never move, but its size
+                // changes, so it must not be looked at here.
+                return Snap->VecPtr->data()[Pos];
             }
 
         private:
@@ -348,7 +350,10 @@ namespace NKikimr {
         }
 
         std::shared_ptr<ISTreeCompaction> Compact() {
-            if (Staging.GetVecSize() > StagingCompactionThreshold) {
+            // Applying a result removes the compacted prefix of Staging and replaces the levels altogether, so there
+            // can only be one job at a time. Its completion starts the next one if necessary.
+            if (!CompactionInProgress && Staging.GetVecSize() > StagingCompactionThreshold) {
+                CompactionInProgress = true;
                 return std::make_shared<TCompactionJob>(Ctx, LevelCompactionThreshold,
                     Staging.GetSnapshot(), LevelsPtr);
             } else {
@@ -359,6 +364,8 @@ namespace NKikimr {
         std::shared_ptr<ISTreeCompaction> ApplyCompactionResult(std::shared_ptr<ISTreeCompaction> cjob) {
             auto *job = dynamic_cast<TCompactionJob*>(cjob.get());
             auto result = job->GetCompactionResult();
+            Y_ABORT_UNLESS(CompactionInProgress);
+            CompactionInProgress = false;
             Staging.RemoveFirstElements(result.ClearFirstRecs);
             LevelsPtr = result.LevelsPtrDst;
             LevelsSizeApprox = result.BuiltLevelsSizeApprox;
@@ -385,6 +392,7 @@ namespace NKikimr {
         // size approximation for levels only
         ui64 LevelsSizeApprox = 0;
         TSTreeCompactionStat CompactionStat;
+        bool CompactionInProgress = false;
 
         static ui64 CalculateSizeApproximation(const TLevelsPtr &levelsPtr) {
             ui64 sizeApprox = 0;

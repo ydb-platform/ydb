@@ -146,6 +146,73 @@ namespace NKikimr {
         Y_ABORT_UNLESS(Extracted.IsReady());
     }
 
+    ///////////////////////////////////////////////////////////////////////////////////////////////
+    // TFreshSyncBatchBuilder -- decodes records of a sync log fragment into TFreshSyncBatch
+    ///////////////////////////////////////////////////////////////////////////////////////////////
+    class TFreshSyncBatchBuilder {
+        const TIntrusivePtr<TVDiskContext> VCtx;
+        TFreshAppendixLogoBlobs::TVec LogoBlobs;
+        TFreshSyncBatch Batch;
+
+    public:
+        explicit TFreshSyncBatchBuilder(const TIntrusivePtr<TVDiskContext>& vctx)
+            : VCtx(vctx)
+        {}
+
+        void Add(const NSyncLog::TRecordHdr* rec) {
+            NSyncLog::HandleRecordHdr(rec,
+                [&](const NSyncLog::TLogoBlobRec* rec) {
+                    Y_DEBUG_ABORT_UNLESS(TIngress::MustKnowAboutLogoBlob(VCtx->Top.get(), VCtx->ShortSelfVDisk,
+                        rec->LogoBlobID()));
+                    LogoBlobs.emplace_back(TKeyLogoBlob(TLogoBlobID(rec->LogoBlobID(), 0)), TMemRecLogoBlob(rec->Ingress));
+                },
+                [&](const NSyncLog::TBlockRec* rec) {
+                    AddBlock({rec->TabletId, rec->Generation, 0});
+                },
+                [&](const NSyncLog::TBarrierRec* rec) {
+                    ++Batch.Barriers;
+                    Batch.Others.push_back({Batch.Records, TFreshSyncBatch::TBarrier{
+                        TKeyBarrier(rec->TabletId, rec->Channel, rec->Gen, rec->GenCounter, rec->Hard),
+                        TMemRecBarrier(rec->CollectGeneration, rec->CollectStep, rec->Ingress)}});
+                },
+                [&](const NSyncLog::TBlockRecV2* rec) {
+                    AddBlock({rec->TabletId, rec->Generation, rec->IssuerGuid});
+                });
+            ++Batch.Records;
+        }
+
+        TFreshSyncBatch Finish() {
+            if (LogoBlobs) {
+                SqueezeAppendixVec<TKeyLogoBlob, TMemRecLogoBlob>(LogoBlobs);
+                Batch.LogoBlobs = std::make_shared<TFreshAppendixLogoBlobs>(std::exchange(LogoBlobs, {}),
+                    VCtx->FreshIndex, true);
+            }
+            return std::exchange(Batch, {});
+        }
+
+    private:
+        void AddBlock(TFreshSyncBatch::TBlock block) {
+            ++Batch.Blocks;
+            Batch.Others.push_back({Batch.Records, block});
+        }
+    };
+
+    void TEvLocalSyncData::Prepare(const TIntrusivePtr<TVDiskContext> &vctx) {
+        TFreshSyncBatchBuilder builder(vctx);
+        NSyncLog::TFragmentReader fragment(Data);
+        for (const NSyncLog::TRecordHdr* rec : fragment.ListRecords()) {
+            builder.Add(rec);
+        }
+        SetPrepared(builder.Finish());
+    }
+
+    void TEvLocalSyncData::SetPrepared(TFreshSyncBatch&& batch) {
+        LogoBlobsSize = batch.LogoBlobs ? batch.LogoBlobs->SizeApproximation() : 0;
+        BlocksSize = batch.Blocks * (sizeof(TKeyBlock) + sizeof(TMemRecBlock));
+        BarriersSize = batch.Barriers * (sizeof(TKeyBarrier) + sizeof(TMemRecBarrier));
+        Prepared.emplace(std::move(batch));
+    }
+
     void TEvLocalSyncData::CalculateSizesFromData() {
         LogoBlobsSize = 0;
         BlocksSize = 0;
@@ -181,7 +248,7 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             auto startTime = TAppData::TimeProvider->Now();
-            Ev->UnpackData(VCtx);
+            Ev->Prepare(VCtx);
             auto finishTime = TAppData::TimeProvider->Now();
             YDB_LOG_DEBUG_CTX(ctx, "TLocalSyncDataExtractorActor: %s",
                 {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
@@ -225,12 +292,17 @@ namespace NKikimr {
         TActorId SkeletonId;
         TActorId ParentId;
         std::unique_ptr<TEvLocalSyncData> Ev;
-        std::deque<TString> Chunks;
+        struct TChunk {
+            TString Data;
+            std::optional<TFreshSyncBatch> Prepared;
+        };
+        std::deque<TChunk> Chunks;
         TSyncState OldSyncState;
 
         ui32 ChunksInFlight = 0;
         NKikimrProto::EReplyStatus Status = NKikimrProto::OK;
         bool CompressChunks;
+        const bool PrepareChunks;
         ui32 MaxChunksInFlight;
         ui32 MaxChunksSize;
 
@@ -245,11 +317,15 @@ namespace NKikimr {
                 fragmentWriter.reset(new NSyncLog::TNaiveFragmentWriter);
             }
 
+            TFreshSyncBatchBuilder batchBuilder(VCtx);
+
             auto addChunk = [&]() {
                 if (fragmentWriter->GetSize()) {
-                    TString chunk;
-                    fragmentWriter->Finish(&chunk);
-                    Chunks.emplace_back(std::move(chunk));
+                    TChunk& chunk = Chunks.emplace_back();
+                    fragmentWriter->Finish(&chunk.Data);
+                    if (PrepareChunks) {
+                        chunk.Prepared.emplace(batchBuilder.Finish());
+                    }
                     fragmentWriter->Clear();
                 }
             };
@@ -261,6 +337,9 @@ namespace NKikimr {
                     addChunk();
                 }
                 fragmentWriter->Push(rec, rec->GetSize());
+                if (PrepareChunks) {
+                    batchBuilder.Add(rec);
+                }
             }
             addChunk();
 
@@ -305,7 +384,12 @@ namespace NKikimr {
                     break;
                 }
                 const TSyncState& syncState = isLastChunk ? Ev->SyncState : OldSyncState;
-                Send(SkeletonId, NActors::NewEvent<TEvLocalSyncData>(Ev->VDiskID, syncState, std::move(Chunks.front())));
+                TChunk& chunk = Chunks.front();
+                auto ev = NActors::MakeEventUnique<TEvLocalSyncData>(Ev->VDiskID, syncState, std::move(chunk.Data));
+                if (chunk.Prepared) {
+                    ev->SetPrepared(std::move(*chunk.Prepared));
+                }
+                Send(SkeletonId, ev.release());
                 Chunks.pop_front();
                 ++ChunksInFlight;
             }
@@ -329,6 +413,7 @@ namespace NKikimr {
             , Ev(std::move(ev))
             , OldSyncState(oldSyncState)
             , CompressChunks(vconfig->EnableSyncLogChunkCompression)
+            , PrepareChunks(vconfig->EnableFreshSyncDataAppendix)
             , MaxChunksInFlight(maxChunksInFlight)
             , MaxChunksSize(vconfig->MaxSyncDataCutterChunkSize)
         {}

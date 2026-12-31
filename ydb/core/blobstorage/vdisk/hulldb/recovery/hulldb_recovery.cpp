@@ -152,25 +152,6 @@ namespace NKikimr {
         }
     }
 
-    void THullDbRecovery::UpdateBlocksCache(
-            const std::shared_ptr<TFreshAppendixBlocks> &blocks,
-            TLsnSeg seg,
-            EOpMode mode)
-    {
-        Y_DEBUG_ABORT_UNLESS(blocks);
-
-        // update blocks cache with newly inserted elements
-        TFreshAppendixBlocks::TIterator it(HullDs->HullCtx, blocks.get());
-        it.SeekToFirst();
-        ui64 lsnIt = seg.First;
-        while (it.Valid()) {
-            // TODO(alexvru): correct handling of fresh appendix with blocks
-            UpdateBlocksCache(it.GetCurKey().TabletId, it.GetMemRec().BlockedGeneration, 0, lsnIt++, mode);
-            it.Next();
-        }
-        Y_VERIFY_S(seg.Last + 1 == lsnIt, HullDs->HullCtx->VCtx->VDiskLogPrefix);
-    }
-
     ///////////////// GC ////////////////////////////////////////////////////
     void THullDbRecovery::ReplayAddBarrierCmd(
             const TActorContext &ctx,
@@ -214,18 +195,6 @@ namespace NKikimr {
         if (!HullDs->HullCtx->GCOnlySynced || key.Hard || memRec.Ingress.IsQuorum(HullDs->Barriers->GetGroupInfo())) {
             // apply new record to the barrier cache
             BarrierCache.Update(key.TabletId, key.Channel, key.Hard, memRec.CollectGen, memRec.CollectStep);
-        }
-    }
-
-    void THullDbRecovery::UpdateBarrierCache(const std::shared_ptr<TFreshAppendixBarriers>& barriers) {
-        Y_DEBUG_ABORT_UNLESS(barriers);
-
-        // update barriers cache with newly inserted elements
-        TFreshAppendixBarriers::TIterator it(HullDs->HullCtx, barriers.get());
-        it.SeekToFirst();
-        while (it.Valid()) {
-            UpdateBarrierCache(it.GetCurKey());
-            it.Next();
         }
     }
 
@@ -373,45 +342,10 @@ namespace NKikimr {
             {"mode", OpMode2Str(mode)},
             {"lsn", seg});
 
-        Y_VERIFY_S(logoBlobs && (seg.Last - seg.First + 1 == logoBlobs->GetSize()),
+        // the segment covers the whole source fragment: records of other types and merged duplicates included
+        Y_VERIFY_S(logoBlobs && logoBlobs->GetSize() <= seg.Last - seg.First + 1,
                 HullDs->HullCtx->VCtx->VDiskLogPrefix);
         HullDs->LogoBlobs->PutToFresh(std::move(logoBlobs), seg.First, seg.Last);
-    }
-
-    void THullDbRecovery::ReplaySyncDataCmd_BlocksBatch(
-            const TActorContext &ctx,
-            std::shared_ptr<TFreshAppendixBlocks> &&blocks,
-            TLsnSeg seg,
-            EOpMode mode)
-    {
-        YDB_LOG_DEBUG_CTX(ctx, "Blocks sync_data_batch",
-            {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
-            {"mode", OpMode2Str(mode)},
-            {"lsn", seg});
-
-        Y_VERIFY_S(blocks && (seg.Last - seg.First + 1 == blocks->GetSize()),
-                HullDs->HullCtx->VCtx->VDiskLogPrefix);
-        UpdateBlocksCache(blocks, seg, mode);
-        HullDs->Blocks->PutToFresh(std::move(blocks), seg.First, seg.Last);
-    }
-
-    void THullDbRecovery::ReplaySyncDataCmd_BarriersBatch(
-            const TActorContext &ctx,
-            std::shared_ptr<TFreshAppendixBarriers> &&barriers,
-            TLsnSeg seg,
-            EOpMode mode)
-    {
-        YDB_LOG_DEBUG_CTX(ctx, "Barriers sync_data_batch",
-            {"VDiskLogPrefix", HullDs->HullCtx->VCtx->VDiskLogPrefix},
-            {"mode", OpMode2Str(mode)},
-            {"lsn", seg});
-
-        Y_VERIFY_S(barriers && (seg.Last - seg.First + 1 == barriers->GetSize()),
-                HullDs->HullCtx->VCtx->VDiskLogPrefix);
-        if (HullDs->HullCtx->BarrierValidation) {
-            UpdateBarrierCache(barriers);
-        }
-        HullDs->Barriers->PutToFresh(std::move(barriers), seg.First, seg.Last);
     }
 
     void THullDbRecovery::GetOwnedChunks(TSet<TChunkIdx>& chunks) const

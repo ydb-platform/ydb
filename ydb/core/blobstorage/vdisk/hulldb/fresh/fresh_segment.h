@@ -271,7 +271,7 @@ namespace NKikimr {
 
         ui64 GetFirstLsn() const { return Min(IndexAndData->GetFirstLsn(), AppendixTree.GetFirstLsn()); }
         ui64 GetLastLsn() const { return Max(IndexAndData->GetLastLsn(), AppendixTree.GetLastLsn()); }
-        bool Empty() const { return IndexAndData->Empty(); }
+        bool Empty() const { return IndexAndData->Empty() && AppendixTree.Empty(); }
         ui64 ElementsInserted() const { return IndexAndData->ElementsInserted() + AppendixTree.ElementsInserted(); }
         ui64 GetFirstLsnToKeep() const { return GetFirstLsn(); }
         bool NeedsCompactionByYard(ui64 yardFreeUpToLsn) const { return yardFreeUpToLsn > GetFirstLsn(); }

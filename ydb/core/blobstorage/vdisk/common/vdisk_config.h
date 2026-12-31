@@ -290,6 +290,8 @@ namespace NKikimr {
         TControlWrapper PhantomFlagStorageLimit;
         TControlWrapper VolatilePhantomFlagStorageBlobSizeLimit;
         TControlWrapper EnableFreshSyncDataThrottling;
+        // Read per batch, so either value is safe at any moment; the recovery log does not depend on it.
+        TControlWrapper EnableFreshSyncDataAppendix;
         TControlWrapper EnableChecksumReadValidationOnVDisk;
         TControlWrapper EnableChecksumWriteValidationOnVDisk;
         // Build and check PDisk data sectors in VDisk actors (TFormatContext) instead of the PDisk threads.

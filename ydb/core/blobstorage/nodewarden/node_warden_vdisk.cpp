@@ -456,6 +456,7 @@ namespace NKikimr::NStorage {
             vdiskConfig->EnableDeepScrubbing = EnableDeepScrubbing;
 
             vdiskConfig->EnableFreshSyncDataThrottling = EnableFreshSyncDataThrottling;
+            vdiskConfig->EnableFreshSyncDataAppendix = EnableFreshSyncDataAppendix;
 
             // debug options
             if (Cfg->TinySyncLog) {

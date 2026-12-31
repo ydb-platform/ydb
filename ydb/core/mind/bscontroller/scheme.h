@@ -349,6 +349,7 @@ struct Schema : NIceDb::Schema {
         struct DDisk : Column<28, NScheme::NTypeIds::Bool> { static constexpr Type Default = false; };
         // TStoragePoolSettings.VDiskHeapAllocatorNumLeadingDisks; null inherits the global value, 0 is explicit
         struct VDiskHeapAllocatorNumLeadingDisks : Column<29, NScheme::NTypeIds::Uint32> {};
+        struct MinHugeBlobSizeInBytes : Column<34, NScheme::NTypeIds::Uint32> {};
 
         using TKey = TableKey<BoxId, StoragePoolId>;
 
@@ -356,7 +357,7 @@ struct Schema : NIceDb::Schema {
             DomainLevelBegin, DomainLevelEnd, NumFailRealms, NumFailDomainsPerFailRealm, NumVDisksPerFailDomain,
             VDiskKind, SpaceBytes, WriteIOPS, WriteBytesPerSecond, ReadIOPS, ReadBytesPerSecond, InMemCacheBytes,
             Kind, NumGroups, Generation, EncryptionMode, SchemeshardId, PathItemId, RandomizeGroupMapping,
-            DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks>;
+            DefaultGroupSizeInUnits, BridgeMode, DDisk, VDiskHeapAllocatorNumLeadingDisks, MinHugeBlobSizeInBytes>;
     };
 
     struct BoxStoragePoolUser : Table<121> {

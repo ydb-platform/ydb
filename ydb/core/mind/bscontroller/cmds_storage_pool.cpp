@@ -1,6 +1,7 @@
 #include "config.h"
 #include "group_geometry_info.h"
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
+#include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/nameservice.h>
 
 namespace NKikimr::NBsController {
@@ -258,6 +259,7 @@ namespace NKikimr::NBsController {
             // retain some fields; TStoragePoolSettings are changed by UpdateStoragePoolSettings only
             storagePool.BridgeMode = cur.BridgeMode;
             storagePool.VDiskHeapAllocatorNumLeadingDisks = cur.VDiskHeapAllocatorNumLeadingDisks;
+            storagePool.MinHugeBlobSizeInBytes = cur.MinHugeBlobSizeInBytes;
             cur = std::move(storagePool); // update existing storage pool
         }
         Fit.PoolsAndGroups.emplace(id, std::nullopt);
@@ -566,12 +568,31 @@ namespace NKikimr::NBsController {
         }
         settings.MergeFrom(cmd.GetSettings());
 
+        if (const ui32 size = cmd.GetSettings().GetMinHugeBlobSizeInBytes()) {
+            if (size > MaxVMultiPutItemSize) {
+                throw TExError() << "MinHugeBlobSizeInBytes exceeds " << MaxVMultiPutItemSize;
+            }
+            if (!AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize()) {
+                throw TExError() << "EnablePerPoolHugeBlobSize is disabled";
+            }
+        }
+
         const TMaybe<ui32> numLeadingDisks = settings.HasVDiskHeapAllocatorNumLeadingDisks()
             ? MakeMaybe(settings.GetVDiskHeapAllocatorNumLeadingDisks())
             : Nothing();
         if (numLeadingDisks != it->second.VDiskHeapAllocatorNumLeadingDisks) {
             StoragePools.Unshare().at(id).VDiskHeapAllocatorNumLeadingDisks = numLeadingDisks;
             HeapAllocatorNumLeadingDisksChanged.insert(id);
+        }
+        TMaybe<ui32> minHugeBlobSize;
+        if (const ui32 size = settings.GetMinHugeBlobSizeInBytes()) {
+            minHugeBlobSize = size;
+        }
+        if (minHugeBlobSize != it->second.MinHugeBlobSizeInBytes) {
+            StoragePools.Unshare().at(id).MinHugeBlobSizeInBytes = minHugeBlobSize;
+            ForEachStoragePoolGroup(id, [&](const TGroupInfo& group) {
+                GroupContentChanged.insert(group.ID);
+            });
         }
     }
 

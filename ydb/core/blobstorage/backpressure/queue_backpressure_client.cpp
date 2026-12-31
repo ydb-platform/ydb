@@ -46,6 +46,7 @@ class TVDiskBackpressureClientActor : public TActorBootstrapped<TVDiskBackpressu
     NKikimrBlobStorage::EVDiskQueueId QueueId;
     const TDuration QueueWatchdogTimeout;
     ui64 CheckReadinessCookie = 1;
+    TMonotonic CheckReadinessSentAt;
     TIntrusivePtr<NBackpressure::TFlowRecord> FlowRecord;
     const ui32 InterconnectChannel;
     TActorId SessionId;
@@ -369,7 +370,8 @@ private:
             msgId = F(qosMsgId, MsgId);
             sequenceId = F(qosMsgId, SequenceId);
 
-            if (!Queue.Expecting(msgId, sequenceId)) {
+            TMonotonic requestedAt;
+            if (!Queue.Expecting(msgId, sequenceId, requestedAt)) {
                 // this is none of expected responses, so we drop it without processing -- this may happen when interconnect
                 // fails and after reconnecting we receive reply from the old query, but this query was already replied
                 // to sender with ERROR status code upon disconnecting
@@ -385,7 +387,12 @@ private:
 
             // update cost model if received
             if (qos.HasCostSettings()) {
-                Queue.UpdateCostModel(ctx.Now(), qos.GetCostSettings(), GType);
+                const auto& settings = qos.GetCostSettings();
+                const bool changed = Queue.UpdateCostModel(ctx.Now(), TCostModel(settings, GType));
+                if (requestedAt && UsesPerPoolHugeBlobSize(settings) && (changed ||
+                        FlowRecord->ProxyMinHugeBlobInBytes.load(std::memory_order_relaxed) != settings.GetMinHugeBlobInBytes())) {
+                    SendConnectedQueueState(ctx, requestedAt, true);
+                }
             }
             if (qos.HasWindow()) {
                 HandleWindow(ctx, qos.GetWindow());
@@ -715,6 +722,7 @@ private:
         auto *qos = record.MutableQoS();
         qos->SetExtQueueId(QueueId);
         Queue.GetClientId().Serialize(qos);
+        CheckReadinessSentAt = ctx.Monotonic();
         ctx.Send(RemoteVDisk, checkEv.release(), flags, CheckReadinessCookie);
         State = EState::CHECK_READINESS_SENT;
 
@@ -727,6 +735,18 @@ private:
     void ConnectionResetReqeuested(const TActorContext& ctx) {
         ResetConnection(ctx, NKikimrProto::ERROR, "connection reset requested",
                 ReconnectTimeoutManager.GetTimeoutForNewRequest());
+    }
+
+    bool UsesPerPoolHugeBlobSize(const NKikimrBlobStorage::TVDiskCostSettings& settings) const {
+        return Queue.GetClientId().GetType() == NBackpressure::EQueueClientType::DSProxy &&
+            (settings.GetUsesPerPoolHugeBlobSize() || (RecentGroup && RecentGroup->GetMinHugeBlobSizeInBytes()) ||
+                AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize() ||
+                FlowRecord->ProxyMinHugeBlobInBytes.load(std::memory_order_relaxed));
+    }
+
+    void SendConnectedQueueState(const TActorContext& ctx, TMonotonic requestedAt, bool usesPerPoolHugeBlobSize) {
+        ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, true, ExtraBlockChecksSupport,
+            Checksumming, Queue.GetCostModel(), requestedAt, usesPerPoolHugeBlobSize));
     }
 
     void HandleCheckReadiness(TEvBlobStorage::TEvVCheckReadinessResult::TPtr& ev, const TActorContext& ctx) {
@@ -753,10 +773,10 @@ private:
                 Queue.SetMessageId(NBackpressure::TMessageId(record.GetExpectedMsgId()));
             }
             if (record.HasCostSettings()) {
-                Queue.UpdateCostModel(ctx.Now(), record.GetCostSettings(), GType);
+                Queue.UpdateCostModel(ctx.Now(), TCostModel::FromReadiness(record.GetCostSettings(), GType));
             }
-            ctx.Send(BlobStorageProxy, new TEvProxyQueueState(VDiskId, QueueId, true, ExtraBlockChecksSupport,
-                Checksumming, Queue.GetCostModel()));
+            SendConnectedQueueState(ctx, record.HasCostSettings() ? CheckReadinessSentAt : TMonotonic::Zero(),
+                UsesPerPoolHugeBlobSize(record.GetCostSettings()));
             Queue.OnConnect();
             State = EState::READY;
         } else {

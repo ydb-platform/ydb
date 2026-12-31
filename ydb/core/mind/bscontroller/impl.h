@@ -1403,6 +1403,7 @@ public:
         Table::BridgeMode::Type BridgeMode = false;
         Table::DDisk::Type DDisk = false;
         TMaybe<Table::VDiskHeapAllocatorNumLeadingDisks::Type> VDiskHeapAllocatorNumLeadingDisks;
+        TMaybe<Table::MinHugeBlobSizeInBytes::Type> MinHugeBlobSizeInBytes;
 
         void SetGroupGeometry(const NKikimrBlobStorage::TGroupGeometry& geometry) {
             RealmLevelBegin = geometry.GetRealmLevelBegin();
@@ -1523,6 +1524,7 @@ public:
                     Table::BridgeMode,
                     Table::DDisk,
                     Table::VDiskHeapAllocatorNumLeadingDisks,
+                    Table::MinHugeBlobSizeInBytes,
                     TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
@@ -1552,6 +1554,7 @@ public:
                     &TStoragePoolInfo::BridgeMode,
                     &TStoragePoolInfo::DDisk,
                     &TStoragePoolInfo::VDiskHeapAllocatorNumLeadingDisks,
+                    &TStoragePoolInfo::MinHugeBlobSizeInBytes,
                     &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);

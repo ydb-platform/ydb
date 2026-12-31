@@ -10,6 +10,8 @@ SRCS(
     replication.cpp
     replication_huge.cpp
     recover_lost_data_restart.cpp
+    replication_generation.cpp
+    recover_lost_data_generation.cpp
 )
 
 PEERDIR(

@@ -215,6 +215,9 @@ message TStoragePoolSettings {
     // blob_storage_config.vdisk_heap_allocator_num_leading_disks for this pool, including 0; absent inherits it.
     // Takes effect when a VDisk starts; running VDisks are not restarted.
     optional uint32 VDiskHeapAllocatorNumLeadingDisks = 1;
+    // Huge-blob threshold for running VDisks, in bytes before PDisk alignment (1 .. 512 KiB).
+    // Zero or Reset restores the cluster setting for the VDisk's device type.
+    optional uint32 MinHugeBlobSizeInBytes = 4;
 }
 
 message TUpdateStoragePoolSettings {

@@ -709,6 +709,7 @@ namespace NKikimr::NStorage {
         void EnqueueSyncOp(std::function<std::function<void()>(const TActorContext&)> callback);
 
         using TWrappedCacheOp = std::function<std::function<void()>(NKikimrBlobStorage::TNodeWardenServiceSet*)>;
+        static bool ParseCache(const TString& data, NKikimrBlobStorage::TNodeWardenCache& cache);
         std::function<std::function<void()>(const TActorContext&)> WrapCacheOp(TWrappedCacheOp operation);
 
         TWrappedCacheOp UpdateGroupInCache(const NKikimrBlobStorage::TGroupInfo& group);

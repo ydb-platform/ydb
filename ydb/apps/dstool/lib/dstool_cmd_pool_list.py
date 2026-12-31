@@ -105,6 +105,7 @@ def do(args):
         'StdDevVDiskEstimatedUsage',
         'ItemConfigGeneration',
         'VDiskHeapAllocatorNumLeadingDisks',
+        'MinHugeBlobSizeInBytes',
     ]
     visible_columns = [
         'BoxId:PoolId',
@@ -207,6 +208,7 @@ def do(args):
         settings = sp.Settings
         row['VDiskHeapAllocatorNumLeadingDisks'] = (str(settings.VDiskHeapAllocatorNumLeadingDisks)
                                                     if settings.HasField('VDiskHeapAllocatorNumLeadingDisks') else 'inherit')
+        row['MinHugeBlobSizeInBytes'] = str(settings.MinHugeBlobSizeInBytes) if settings.MinHugeBlobSizeInBytes else 'inherit'
 
         pool = box_pool_map[sp.BoxId, sp.StoragePoolId]
 

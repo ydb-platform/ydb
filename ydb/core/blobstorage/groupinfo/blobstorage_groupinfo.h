@@ -416,6 +416,10 @@ public:
         return StoragePoolName ? StoragePoolName : "static";
     }
 
+    ui32 GetPoolMinHugeBlobInBytes() const {
+        return Group ? Group->GetMinHugeBlobSizeInBytes() : 0;
+    }
+
     NPDisk::EDeviceType GetDeviceType() const {
         return DeviceType;
     }

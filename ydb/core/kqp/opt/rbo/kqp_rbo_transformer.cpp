@@ -552,6 +552,9 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         /*collectMemberEqualities=*/true);
     computer.Compute(lambda.Body());
 
+    // The columns literal comparisons constrain, per table, for a tuple histogram over a prefix of them.
+    THashMap<TString, TConstrainedColumns> constrainedByTable;
+
     using TUsedMember = TPredicateSelectivityComputer::TColumnStatisticsUsedMembers::TColumnStatisticsUsedMember;
     for (const auto& item : computer.GetColumnStatsUsedMembers().Data) {
         if (item.Member.Struct().Raw() != lambda.Args().Arg(0).Raw()) {
@@ -565,6 +568,8 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         const auto& colName = entry->ColumnName;
         switch (item.PredicateType) {
             case TUsedMember::EEquality: {
+                constrainedByTable[tableName].Points.insert(colName);
+                constrainedByTable[tableName].All.insert(colName);
                 CMColumnsByTableName[tableName].insert(colName);
                 SimpleColumnsByTableName[tableName].insert(colName);
                 const auto& tableMeta = Tables.GetTable(Cluster, tableName).Metadata;
@@ -580,8 +585,16 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
                 SimpleColumnsByTableName[tableName].insert(colName);
                 break;
             case TUsedMember::EInequality:
+                constrainedByTable[tableName].All.insert(colName);
                 HistColumnsByTableName[tableName].insert(colName);
                 break;
+        }
+    }
+
+    for (const auto& [tableName, constrained] : constrainedByTable) {
+        for (auto& tuple : FindEqHeightHistogramPrefixTuples(tableName, constrained)) {
+            auto key = NYql::MakeMultiColumnKey(tuple);
+            EqHeightHistTuplesByTableName[tableName].emplace(std::move(key), std::move(tuple));
         }
     }
 
@@ -708,6 +721,53 @@ std::optional<TVector<TString>> TKqpNewRBOTransformer::FindEqHeightHistogramTupl
     }
 
     return std::nullopt;
+}
+
+TVector<TVector<TString>> TKqpNewRBOTransformer::FindEqHeightHistogramPrefixTuples(
+    const TString& tableName,
+    const TConstrainedColumns& constrained) const
+{
+    TVector<TVector<TString>> tuples;
+    if (constrained.All.size() < 2) {
+        return tuples;
+    }
+
+    const auto& tableMeta = Tables.GetTable(Cluster, tableName).Metadata;
+    if (!tableMeta) {
+        return tuples;
+    }
+
+    // The leading columns a range of the tuple order covers: points, then at most one range.
+    auto prefixLen = [&constrained](const TVector<TString>& columns) {
+        size_t len = 0;
+        for (const auto& column : columns) {
+            if (!constrained.All.contains(column)) {
+                break;
+            }
+            ++len;
+            if (!constrained.Points.contains(column)) {
+                break;
+            }
+        }
+        return len;
+    };
+
+    // Every tuple over a prefix of two constrained columns or more: index selection compares the key ranges of several
+    // access paths, each estimated with a tuple which starts with its key. A prefix of one column is estimated by the
+    // column's own statistics.
+    auto consider = [&](const TVector<TString>& columns) {
+        if (prefixLen(columns) >= 2 && !IsIn(tuples, columns)) {
+            tuples.push_back(columns);
+        }
+    };
+    for (const auto& description : tableMeta->MultiColumnStatistics) {
+        if (Find(description.Types, "EQ_HEIGHT_HISTOGRAM") != description.Types.end()) {
+            consider(description.Columns);
+        }
+    }
+    consider(tableMeta->KeyColumnNames);
+
+    return tuples;
 }
 
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {

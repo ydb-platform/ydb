@@ -72,6 +72,15 @@ TOptimizerStatistics BuildOptimizerStatistics(IOperator& op, const TColumnLineag
             }
         }
 
+        // A nullable column takes a presence byte in a histogram key
+        const NYql::TStructExprType* rowType = nullptr;
+        if (op.Type && op.Type->GetKind() == NYql::ETypeAnnotationKind::List) {
+            const auto* itemType = op.Type->Cast<NYql::TListExprType>()->GetItemType();
+            if (itemType->GetKind() == NYql::ETypeAnnotationKind::Struct) {
+                rowType = itemType->Cast<NYql::TStructExprType>();
+            }
+        }
+
         for (const auto& [_, multiColumnStats] : globalStats.MultiData) {
             TVector<TString> translatedColumns;
             for (const auto& column : multiColumnStats.Columns) {
@@ -89,6 +98,14 @@ TOptimizerStatistics BuildOptimizerStatistics(IOperator& op, const TColumnLineag
 
             TMultiColumnStatistics translated(multiColumnStats);
             translated.Columns = translatedColumns;
+            for (const auto& id : translatedColumns) {
+                const auto* columnType = rowType ? rowType->FindItemType(id) : nullptr;
+                if (!columnType) {
+                    translated.Nullable.clear();
+                    break;
+                }
+                translated.Nullable.push_back(columnType->GetKind() == NYql::ETypeAnnotationKind::Optional);
+            }
             multiColumnStatsMap[MakeMultiColumnKey(translatedColumns)] = std::move(translated);
         }
 

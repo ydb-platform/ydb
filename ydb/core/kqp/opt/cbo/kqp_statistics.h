@@ -63,6 +63,7 @@ struct TColumnStatistics {
 struct TMultiColumnStatistics {
     TVector<TString> Columns;
     TVector<TString> Types;
+    TVector<bool> Nullable;
     std::shared_ptr<NKikimr::TEqHeightHistogram> EqHeightHistogram;
     std::shared_ptr<NKikimr::TCountMinSketch> CountMinSketch;
 

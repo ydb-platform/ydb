@@ -13,6 +13,8 @@ PEERDIR(
     yql/essentials/core
     yql/essentials/core/dq_integration
     yql/essentials/core/expr_nodes_gen
+    yql/essentials/minikql
+    yql/essentials/minikql/computation
     yql/essentials/public/decimal
 )
 

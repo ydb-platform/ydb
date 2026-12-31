@@ -1,6 +1,8 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include "helpers/kqp_analyzed_benchmarks.h"
 #include <yql/essentials/core/minsketch/count_min_sketch.h>
+#include <yql/essentials/public/langver/yql_langver.h>
+#include <ydb/core/statistics/ut_common/ut_common.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/common/env.h>
@@ -9,6 +11,98 @@
 
 namespace NKikimr::NKqp {
 Y_UNIT_TEST_SUITE(KqpRboStatistics) {
+    // a and b are equal on every row, so a = 7 AND b = 7 keeps a tenth of the table, 2000 rows. The independence of a
+    // and b gives a hundredth, 200; the tuple histogram over (a, b) estimates the conjuncts together.
+    void CheckTupleHistogramFilterCardinality(bool decimal) {
+        constexpr ui64 rowsCount = 20000;
+        NStat::TTestEnv env(1, 1, true, [](Tests::TServerSettings& settings) {
+            auto* config = settings.AppConfig->MutableTableServiceConfig();
+            config->SetEnableNewRBO(true);
+            config->SetEnableFallbackOnRowTables(false);
+            config->SetEnableFallbackOnDML(false);
+            config->SetEnableFallbackToYqlOptimizer(false);
+            config->SetEnableFallbackOnMultipleStatements(false);
+            config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+            config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        });
+        const TString database = NStat::CreateDatabase(env, "Database");
+        NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(env.GetEndpoint()).SetDatabase(database)
+            .SetDiscoveryMode(NYdb::EDiscoveryMode::Off));
+        NYdb::NQuery::TQueryClient client(driver);
+        auto sessionResult = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        const auto run = [&](const TString& query) {
+            const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+        };
+        const auto explain = [&](const TString& query) {
+            const auto explained = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+            return TString(*explained.GetStats()->GetPlan());
+        };
+
+        const TString table = database + "/t";
+        const TString columnType = decimal ? "Decimal(12,2)" : "Uint64";
+        run("CREATE TABLE `" + table + "` (id Uint64 NOT NULL, a " + columnType + ", b " + columnType + ", payload String, "
+            "PRIMARY KEY (id), STATISTICS a_b ON (a, b) WITH (EQ_HEIGHT_HISTOGRAM));");
+
+        NYdb::NTable::TTableClient tableClient(driver);
+        const TString payload(100, 'p');
+        constexpr ui64 batch = 5000;
+        for (ui64 start = 0; start < rowsCount; start += batch) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (ui64 i = start; i < start + batch; ++i) {
+                auto& row = rows.AddListItem().BeginStruct().AddMember("id").Uint64(i);
+                for (const char* column : {"a", "b"}) {
+                    if (decimal) {
+                        row.AddMember(column).BeginOptional()
+                            .Decimal(NYdb::TDecimalValue(ToString(i % 10) + ".50", 12, 2)).EndOptional();
+                    } else {
+                        row.AddMember(column).OptionalUint64(i % 10);
+                    }
+                }
+                row.AddMember("payload").OptionalString(payload).EndStruct();
+            }
+            rows.EndList();
+            const auto upserted = tableClient.BulkUpsert(table, rows.Build()).GetValueSync();
+            UNIT_ASSERT_C(upserted.IsSuccess(), upserted.GetIssues().ToString());
+        }
+
+        // The row count of the table reaches the optimizer with a delay
+        const TString fullRows = TStringBuilder() << "\"E-Rows\":" << rowsCount;
+        bool rowsKnown = false;
+        for (int attempt = 0; attempt < 180 && !rowsKnown; ++attempt) {
+            rowsKnown = explain("SELECT id FROM `" + table + "`;").Contains(fullRows);
+            if (!rowsKnown) {
+                Sleep(TDuration::Seconds(1));
+            }
+        }
+        UNIT_ASSERT_C(rowsKnown, "the row count of " << table << " did not reach the optimizer");
+        run("ANALYZE `" + table + "`;");
+
+        const TString literal = decimal ? "Decimal(\"7.50\", 12, 2)" : "7";
+        const TString plan = explain("SELECT payload FROM `" + table + "` WHERE a = " + literal + " AND b = " + literal + ";");
+        Cerr << plan << Endl;
+        // Some operator of the plan carries the filter's estimate
+        bool found = false;
+        for (size_t pos = plan.find("\"E-Rows\":"); pos != TString::npos; pos = plan.find("\"E-Rows\":", pos + 1)) {
+            const double rows = FromString<double>(plan.substr(pos + 9, plan.find_first_of(",}", pos + 9) - pos - 9));
+            found = found || (rows > 1800 && rows < 2200);
+        }
+        UNIT_ASSERT_C(found, plan);
+    }
+
+    Y_UNIT_TEST(TupleHistogramFilterCardinality) {
+        CheckTupleHistogramFilterCardinality(false);
+    }
+
+    Y_UNIT_TEST(TupleHistogramFilterCardinalityDecimal) {
+        CheckTupleHistogramFilterCardinality(true);
+    }
+
     Y_UNIT_TEST(RejectStatisticsScaleMismatch) {
         // Validation runs before the fixture starts actors or invokes the CLI.
         UNIT_ASSERT_EXCEPTION_CONTAINS(LoadTpchAndAnalyze(1.0), yexception, "require scale 0.1");

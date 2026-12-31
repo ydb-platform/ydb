@@ -4249,6 +4249,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TActorId SchemeGetter;
         TActorId SchemeQueryExecutor;
         TActorId KesusRestorer;
+        ui32 IndexBuildRetries = 0; // not persisted: a restart re-proposes the build at once
         int NextIndexIdx = 0;
         int NextChangefeedIdx = 0;
         TString Issue;

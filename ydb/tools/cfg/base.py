@@ -25,6 +25,8 @@ DEFAULT_PDISK_TYPE = types.PDiskCategory.ROT
 
 DEFAULT_BOX_ID = 1
 
+DEFAULT_NODE_BROKERS = 8
+
 # MOVE THESE DEFAULTS TO YDB CODE
 VDISKS_DEFAULT_CONFIG = {
     "vdisk_kinds": [
@@ -815,6 +817,18 @@ class ClusterDetailsProvider(object):
     @property
     def node_broker_use_tls(self):
         return self.__cluster_description.get("node_broker_use_tls", False)
+
+    @property
+    def use_config_v2(self):
+        return self.__cluster_description.get("use_config_v2", False)
+
+    def node_broker_addresses(self, default_port):
+        hosts = [
+            host.get("name", host.get("host", ""))
+            for host in self.__cluster_description.get("hosts")[:DEFAULT_NODE_BROKERS]
+        ]
+        scheme = "grpcs" if self.node_broker_use_tls else "grpc"
+        return ["%s://%s:%s" % (scheme, host, self.node_broker_port or default_port) for host in hosts]
 
     @property
     def grpc_client_cert_params(self):

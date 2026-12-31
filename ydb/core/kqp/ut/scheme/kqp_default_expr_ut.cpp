@@ -5464,6 +5464,21 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         return request;
     }
 
+    Y_UNIT_TEST(TableExpressionCheckPreservesAttributeProposal) {
+        TEvTxUserProxy::TEvProposeTransaction proposal;
+        auto& scheme = *proposal.Record.MutableTransaction()->MutableModifyScheme();
+        scheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterUserAttributes);
+        auto& attributes = *scheme.MutableAlterUserAttributes();
+        attributes.SetPathName("/Root/T");
+        auto& attribute = *attributes.AddUserAttributes();
+        attribute.SetKey("label");
+        attribute.SetValue("value");
+
+        const auto original = proposal.Record.SerializeAsString();
+        UNIT_ASSERT(!NGRpcService::TableProposalHasExpressions(proposal));
+        UNIT_ASSERT_VALUES_EQUAL(proposal.Record.SerializeAsString(), original);
+    }
+
     Y_UNIT_TEST(PlainCreateTableRpcSkipsExpressionValidation) {
         TTableRpcFixture fixture;
         auto& runtime = fixture.Runtime();
@@ -5475,6 +5490,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
         const auto& proposal = proposals.front();
         UNIT_ASSERT(proposal.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateTable);
+        UNIT_ASSERT_VALUES_EQUAL(proposal.ApplyIfSize(), 0u);
         UNIT_ASSERT(proposal.HasCreateIndexedTable());
         UNIT_ASSERT(!proposal.GetCreateIndexedTable().HasTableDescription());
         UNIT_ASSERT_VALUES_EQUAL(proposal.GetCreateTable().ColumnsSize(), 2u);
@@ -5492,6 +5508,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1u);
         const auto& proposal = proposals.front();
         UNIT_ASSERT(proposal.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
+        UNIT_ASSERT_VALUES_EQUAL(proposal.ApplyIfSize(), 0u);
         const auto& indexed = proposal.GetCreateIndexedTable();
         UNIT_ASSERT_VALUES_EQUAL(indexed.IndexDescriptionSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(indexed.SequenceDescriptionSize(), 1u);
@@ -6533,6 +6550,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         prepared.Stop().Unblock();
         const auto response = runtime.WaitFuture(future, TableRpcWait);
         CheckRpcStatus(response.operation(), StatusIds::TIMEOUT);
+        CheckTableRpcIssue(response.operation(), "Column expression validation timed out");
         UNIT_ASSERT(proposals.empty());
         DescribeThroughTableRpc(runtime, name, StatusIds::SCHEME_ERROR);
     }

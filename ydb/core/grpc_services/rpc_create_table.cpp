@@ -522,6 +522,8 @@ private:
     TTableProfiles Profiles;
 };
 
+static_assert(std::is_base_of_v<TRpcTableOperationRequestActor<TCreateTableRPC, TEvCreateTableRequest>, TCreateTableRPC>);
+
 void DoCreateTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TCreateTableRPC(p.release()));
 }

@@ -3,6 +3,9 @@
 #include "defs.h"
 #include "rpc_deferrable.h"
 
+#include <ydb/library/actors/core/log.h>
+#include <ydb/library/services/services.pb.h>
+
 namespace NKikimr::NGRpcService {
 
 struct TEvTableExpressionsPrepared : TEventLocal<TEvTableExpressionsPrepared, EventSpaceBegin(TEvents::ES_PRIVATE)> {
@@ -73,6 +76,8 @@ protected:
             return this->Reply(result.Status, result.Issues, ctx);
         }
         if (ctx.Now() >= result.Deadline) {
+            YDB_LOG_WARN_CTX_COMP(ctx, NKikimrServices::GRPC_SERVER, "Discarding validated table proposal at deadline",
+                {"actor", this->SelfId()}, {"preparation", ev->Sender}, {"deadline", result.Deadline});
             return this->Reply(Ydb::StatusIds::TIMEOUT, "Column expression validation timed out",
                 NKikimrIssues::TIssuesIds::DEFAULT_ERROR, ctx);
         }

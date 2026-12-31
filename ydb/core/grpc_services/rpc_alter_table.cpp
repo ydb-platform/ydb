@@ -537,6 +537,8 @@ private:
     NKikimrSetColumnConstraint::TSetColumnConstraintSettings SetColumnConstraintSettings;
 };
 
+static_assert(std::is_base_of_v<TRpcTableOperationRequestActor<TAlterTableRPC, TEvAlterTableRequest>, TAlterTableRPC>);
+
 void DoAlterTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TAlterTableRPC(p.release()));
 }

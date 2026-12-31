@@ -1,3 +1,5 @@
+ydb/apps/ydb/ut/auth DynamicConfigCli.ResolveDraftForExistingNode
+ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Seed7777_WithRestarts_PDiskFallback
 ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Sequential_WithRestarts_PDiskFallback
 ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Sequential_WithRestarts_Uring
 ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
@@ -43,11 +45,15 @@ ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.t
 ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_BulkUpsert_Row+UseStreamIndex-UseChannelsV2
 ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_SchemaInclusionMode_FirstOnly_Multistatement-UseStreamIndex+UseChannelsV2
 ydb/core/kqp/ut/arrow unittest.[*/*] chunk
+ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.RestoreScriptPhysicalGraphOnRetryWithCheckpoints-UsesPg
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.BackPressureOnWritingIntoTopics
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CheckpointPropagationWithFiniteResultAndCheckpoints+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.CheckpointPropagationWithFiniteResultAndCheckpoints-ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQueryUnderSecureScriptExecutions
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQueryWithOffsetAndLimit
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.CommitRetryOnStreamingQueryRecovery+CloseReadSession
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.CommitRetryOnStreamingQueryRecovery-CloseReadSession
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.RecoveryStreamingQueryWithExactlyOnceWriting
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics-ModernChannels
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
@@ -97,7 +103,11 @@ ydb/core/kqp/ut/rbo/snapshot KqpRboSnapshot.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/snapshot unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/statistics/correctness KqpCorrectnessAnalyzedStatistics.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/statistics/correctness KqpCorrectnessAnalyzedStatistics.TPCDS-ColumnStore
+ydb/core/kqp/ut/rbo/statistics/correctness KqpJoinStatisticsAnalyzed.TPCDS+ColumnStore
+ydb/core/kqp/ut/rbo/statistics/correctness KqpJoinStatisticsAnalyzed.TPCDS-ColumnStore
 ydb/core/kqp/ut/rbo/statistics/correctness unittest.[*/*] chunk
+ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS+ColumnStore
+ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS-ColumnStore
 ydb/core/kqp/ut/rbo/workloads KqpRboYql.TPCDS_YQL
 ydb/core/kqp/ut/scheme unittest.[*/*] chunk
 ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Serializable+IsOlap
@@ -131,6 +141,8 @@ ydb/core/statistics/aggregator/ut AnalyzeStatistics.AnalyzeDroppedColumnFencesCa
 ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
+ydb/core/sys_view/ut ShowCreateSystemView.ExternalDataSource
+ydb/core/sys_view/ut ShowCreateSystemView.ExternalTable
 ydb/core/transfer/ut/column_table Transfer_ColumnTable.BigBatchSize_Remote
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
@@ -267,6 +279,7 @@ ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut Rea
 ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.PartitionStreamCallbacks
 ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.SimpleDataHandlersWithGracefulReleaseWithCommit
 ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut unittest.[*/*] chunk
+ydb/public/sdk/cpp/src/client/topic/ut ReaderMetrics.AbandonedTaskHandsOverOnlyCodecSamples
 ydb/public/sdk/cpp/src/client/topic/ut TResetOffsetSdkTests.RewindInactiveAfterSplit
 ydb/public/sdk/cpp/src/client/topic/ut/slow TxUsage.Transactions_Conflict_On_SeqNo_Query
 ydb/public/sdk/cpp/src/client/topic/ut/slow TxUsage.Transactions_Conflict_On_SeqNo_Table
@@ -275,7 +288,15 @@ ydb/public/sdk/cpp/src/client/topic/ut/slow TxUsage.Write_Only_Big_Messages_In_W
 ydb/public/sdk/cpp/src/client/topic/ut/slow unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut ReaderMetrics.AbandonedTaskHandsOverOnlyCodecSamples
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
+ydb/services/ydb/backup_ut BackupRestore.ColumnTableDumpUsesOlapSortedRead
+ydb/services/ydb/backup_ut BackupRestore.ColumnTableReadResumesAfterNullKeyCell
+ydb/services/ydb/backup_ut BackupRestore.EmptyColumnTableBackupLeavesNoIncompleteDataFile
+ydb/services/ydb/backup_ut BackupRestore.OlapColumnTableContentPreservedThroughFsBackupRestore
+ydb/services/ydb/backup_ut BackupRestore.OmittedColumnTableIsNotDumped
+ydb/services/ydb/backup_ut BackupRestore.RestoreReplicationWithoutSecret+UseSchemeSecret
+ydb/services/ydb/backup_ut BackupRestore.RestoreReplicationWithoutSecret-UseSchemeSecret
 ydb/services/ydb/backup_ut BackupRestore.TestAllSchemeObjectTypes-EPathTypeView
+ydb/services/ydb/ut YdbRelativeDatabaseIsolation.AliasReloadChecksTheNewDatabasePermissions+enableRelativePaths
 ydb/services/ydb/ut YdbRelativeDatabaseIsolation.AliasReloadChecksTheNewDatabasePermissions-enableRelativePaths
 ydb/tests/compatibility/common py3test.[test_default_columns.py */*] chunk
 ydb/tests/compatibility/common test_default_columns.py.TestDefaultColumns.test_add_columns[restart_prestable-27-1-1_to_stable-26-4-1]
@@ -402,6 +423,7 @@ ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_a
 ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_actor_write
 ydb/tests/functional/nbs test_nbs_load_actor.py.TestNbsLoadActor.test_nbs_load_actor_write_then_read
 ydb/tests/functional/query_cache/warmup test_warmup.py.TestWarmupRestart.test_warmup_stress
+ydb/tests/functional/secrets test_read_secret.py.test_cluster_administrator_cannot_read_unowned_secret_with_drop_only
 ydb/tests/functional/snapshot_retention test_snapshot_retention.py.TestSnapshotRetention.test_compaction_and_tablet_restart
 ydb/tests/functional/snapshot_retention test_snapshot_retention.py.TestSnapshotRetention.test_copy_has_its_own_retained_snapshot
 ydb/tests/functional/snapshot_retention test_snapshot_retention.py.TestSnapshotRetention.test_first_index_read_below_watermark
@@ -575,9 +597,12 @@ ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[6]
 ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[7]
 ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[8]
 ydb/tests/functional/tpc/medium/tpch/s1 test_s1.py.TestTpchS1.test_tpch[9]
+ydb/tests/functional/udf_store test_udf_store.py.test_using_wasm_native_host[enabled]
+ydb/tests/functional/ydb_cli test_ydb_config_migration.py.TestConfigRolloutPreview.test_legacy_config_dry_run_keeps_active_config
 ydb/tests/functional/ydb_cli test_ydb_config_migration.py.TestConfigRolloutPreview.test_review_tenant_overrides
 ydb/tests/olap/s3_import test_simple_table.py.TestSimpleTable.test_drop_table_during_export
 ydb/tests/olap/s3_import test_simple_table.py.TestSimpleTable.test_rename_table_during_export
+ydb/tests/olap/s3_import test_tpch_import.py.TestS3TpchImport.test_import_and_export
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/olap_workload/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test

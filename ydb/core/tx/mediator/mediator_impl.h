@@ -150,6 +150,7 @@ struct TEvTxMediator {
         EvOoOTabletStep,
         EvWatchBucket,
         EvServerDisconnected,
+        EvCommitTabletStepBatch,
 
         EvEnd
     };
@@ -212,6 +213,24 @@ struct TEvTxMediator {
             str << "}}";
             return str.Str();
         }
+    };
+
+    struct TEvCommitTabletStepBatch final
+        : TEventLocal<TEvCommitTabletStepBatch, EvCommitTabletStepBatch>
+    {
+        static constexpr size_t MaxTablets = 128;
+
+        struct TEntry {
+            TTabletId TabletId;
+            TVector<NTxMediator::TTx> Transactions;
+        };
+
+        const TStepId Step;
+        TVector<TEntry> Tablets;
+
+        explicit TEvCommitTabletStepBatch(TStepId step)
+            : Step(step)
+        {}
     };
 
     struct TEvStepPlanComplete : public TEventLocal<TEvStepPlanComplete, EvStepPlanComplete> {

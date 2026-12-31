@@ -12,8 +12,17 @@ namespace NKikimr {
 namespace NTxMediator {
 
     class TTxMediatorExecQueue : public TActor<TTxMediatorExecQueue> {
+        using TBatch = TEvTxMediator::TEvCommitTabletStepBatch;
+
         struct TBucket {
             TActorId ActiveActor;
+            std::unique_ptr<TBatch> Pending;
+
+            void Flush(const TActorContext& ctx) {
+                if (Pending) {
+                    ctx.Send(ActiveActor, Pending.release());
+                }
+            }
         };
 
         const TActorId Owner;
@@ -30,7 +39,7 @@ namespace NTxMediator {
         }
 
         template<typename TEv>
-        void SendStepToBucket(TTabletId tablet, TStepId step, TVector<TTx> &tx, const TActorContext &ctx) {
+        void SendStepToBucket(TTabletId tablet, TStepId step, TVector<TTx> &tx, const TActorContext &ctx, bool batch = false) {
             TBucket &bucket = SelectBucket(tablet);
             Sort(tx.begin(), tx.end(), TTx::TCmpOrderId());
 
@@ -49,7 +58,17 @@ namespace NTxMediator {
                 {"forTablet", tablet},
                 {"txIds", TTx::DumpTxIds(tx)},
                 {"marker", "M3"});
-            ctx.Send(bucket.ActiveActor, new TEv(step, tablet, tx));
+            if (batch) {
+                if (!bucket.Pending) {
+                    bucket.Pending = NActors::MakeEventUnique<TBatch>(step);
+                }
+                bucket.Pending->Tablets.push_back({tablet, std::move(tx)});
+                if (bucket.Pending->Tablets.size() == TBatch::MaxTablets) {
+                    bucket.Flush(ctx);
+                }
+            } else {
+                ctx.Send(bucket.ActiveActor, NActors::NewEvent<TEv>(step, tablet, tx));
+            }
         }
 
         void Die(const TActorContext &ctx) override {
@@ -71,11 +90,16 @@ namespace NTxMediator {
                 {"step", step->ToString()},
                 {"marker", "M1"});
 
+            size_t affectedEntries = 0;
             for (ui32 i = 0; i != totalCoordinators; ++i) {
                 TCoordinatorStep &coord = *step->Steps[i];
+                affectedEntries += coord.TabletsToTransaction.size();
                 Sort(coord.TabletsToTransaction.begin(), coord.TabletsToTransaction.end(), TCoordinatorStep::TabletToTransactionCmp());
             }
 
+            // Avoid buffering ordinary small steps. Recovery requests always
+            // use the separate out-of-order path, even for large transactions.
+            const bool batch = affectedEntries >= 32 && AppData(ctx)->FeatureFlags.GetEnableMediatorStepBatching();
             ui64 activeTablet = Max<ui64>();
             ui64 lookupTablet = Max<ui64>();
 
@@ -105,7 +129,7 @@ namespace NTxMediator {
                 }
 
                 if (activeTablet != Max<ui64>()) {
-                    SendStepToBucket<TEvTxMediator::TEvCommitTabletStep>(activeTablet, step->To, currentTx, ctx);
+                    SendStepToBucket<TEvTxMediator::TEvCommitTabletStep>(activeTablet, step->To, currentTx, ctx, batch);
                 }
 
                 activeTablet = lookupTablet;
@@ -113,7 +137,10 @@ namespace NTxMediator {
                 currentTx.clear();
             } while (activeTablet != Max<ui64>());
 
-            for (const TBucket &bucket : Buckets) {
+            for (TBucket &bucket : Buckets) {
+                // StepPlanComplete advances timecast. All participants of this
+                // bucket must precede it in the same mailbox.
+                bucket.Flush(ctx);
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::TX_MEDIATOR_EXEC_QUEUE, "SEND TEvStepPlanComplete to bucket.ActiveActor",
                     {"actor", ctx.SelfID},
                     {"mediatorId", MediatorId},

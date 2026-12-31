@@ -191,6 +191,30 @@ private:
         ActorIdToProto(BoardState.Publisher, boardData->MutablePublisher());
     }
 
+    void RemoveNode(ui32 nodeId) {
+        auto& bucket = Buckets[GetBucketInd(nodeId)];
+        bucket.NodeIdsToSend.erase(nodeId);
+        bucket.NodeIdsToRetry.erase(nodeId);
+        NodesState.erase(nodeId);
+    }
+
+    bool RemoveMissingPublishers(const TMap<TActorId, TEvStateStorage::TBoardInfoEntry>& infos) {
+        // A new subscription has no drop events for publishers lost during the gap.
+        bool changed = false;
+        for (auto it = NodesState.begin(); it != NodesState.end();) {
+            const auto& [nodeId, state] = *it++;
+            if (nodeId == SelfId().NodeId()) {
+                continue;
+            }
+            const auto& data = state.NodeData.GetResourceExchangeBoardData();
+            if (!infos.contains(ActorIdFromProto(data.GetPublisher()))) {
+                RemoveNode(nodeId);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     std::pair<TVector<ui32>, bool> UpdateBoardInfo(const TMap<TActorId, TEvStateStorage::TBoardInfoEntry>& infos) {
         auto nodeIds = TVector<ui32>();
         bool isChanged = false;
@@ -204,16 +228,11 @@ private:
                     continue;
                 }
 
-                auto bucketInd = GetBucketInd(publisherId.NodeId());
-                auto& bucket = Buckets[bucketInd];
-
                 auto& currentBoardData = nodesStateIt->second.NodeData.GetResourceExchangeBoardData();
                 auto currentPublisher = ActorIdFromProto(currentBoardData.GetPublisher());
                 if (currentPublisher == publisherId) {
-                    NodesState.erase(nodesStateIt);
+                    RemoveNode(publisherId.NodeId());
                     isChanged = true;
-                    bucket.NodeIdsToSend.erase(publisherId.NodeId());
-                    bucket.NodeIdsToRetry.erase(publisherId.NodeId());
                 }
                 continue;
             }
@@ -463,6 +482,9 @@ private:
 
 
     void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (ev->Sender != BoardState.Subscriber) {
+            return;
+        }
         if (ev->Get()->Status == TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable) {
             YDB_LOG_INFO("Subcriber is not available for info exchanger, serving",
                 {"tenant", BoardState.Tenant},
@@ -476,6 +498,7 @@ private:
             {"board", BoardState.Path},
             {"size", ev->Get()->InfoEntries.size()});
 
+        const bool removed = RemoveMissingPublishers(ev->Get()->InfoEntries);
         auto [nodeIds, isChanged] = UpdateBoardInfo(ev->Get()->InfoEntries);
 
         with_lock (ResourceSnapshotState->Lock) {
@@ -496,12 +519,15 @@ private:
             SendInfos({SelfId().NodeId()}, true, std::move(nodeIds));
         }
 
-        if (isChanged) {
+        if (removed || isChanged) {
             UpdateResourceSnapshotState();
         }
     }
 
     void Handle(TEvStateStorage::TEvBoardInfoUpdate::TPtr& ev) {
+        if (ev->Sender != BoardState.Subscriber) {
+            return;
+        }
         if (ev->Get()->Status == TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable) {
             YDB_LOG_INFO("Subcriber is not available for info exchanger, serving",
                 {"tenant", BoardState.Tenant},

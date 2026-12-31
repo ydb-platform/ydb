@@ -2,6 +2,7 @@ import json
 import logging
 import pytest
 import random
+import re
 import string
 import time
 from operator import add
@@ -1275,8 +1276,7 @@ FROM `{table_name}`"""
 
         kikimr.ydb_client.query(f'''
             CREATE STREAMING QUERY `{query_name}` AS DO BEGIN
-                PRAGMA pq.Consumer = "{self.consumer_name}";
-                INSERT INTO {out} SELECT Data FROM {inp};
+                INSERT INTO {out} SELECT Data FROM {inp} WITH (CONSUMER = "{self.consumer_name}");
             END DO;
         ''')
         try:
@@ -1351,8 +1351,7 @@ FROM `{table_name}`"""
 
         result_sets = kikimr.ydb_client.query(
             f'''
-            PRAGMA pq.Consumer = "{self.consumer_name}";
-            SELECT Data FROM {inp} WITH (STREAMING = "FALSE");
+            SELECT Data FROM {inp} WITH (CONSUMER = "{self.consumer_name}", STREAMING = "FALSE");
         ''',
             timeout=60,
         )
@@ -1781,9 +1780,9 @@ FROM `{table_name}`"""
             + pragma_balancing
             + R'''PRAGMA ydb.DisableCheckpoints="true";
                 PRAGMA ydb.MaxTasksPerStage = "1";
-                PRAGMA pq.Consumer = "{consumer_name}";
                 $in = SELECT time FROM {inp}
                 WITH (
+                    CONSUMER="{consumer_name}",
                     FORMAT="json_each_row",
                     SCHEMA=(time String NOT NULL));
                 INSERT INTO {out} SELECT time FROM $in;
@@ -2405,6 +2404,208 @@ FROM `{table_name}`"""
             DROP STREAMING QUERY `{query_name}`;
         """)
 
+    @staticmethod
+    def _pq_source_operators(kikimr: Kikimr, path: str) -> list[dict]:
+        def sources(plan):
+            if plan.get("Node Type") == "Source":
+                yield from plan.get("Operators", [])
+            for child in plan.get("Plans", []):
+                yield from sources(child)
+
+        result = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path}";""")
+        assert len(result) == 1
+        assert len(result[0].rows) == 1
+        plan = json.loads(result[0].rows[0]["Plan"])["Plan"]
+        operators = [op for op in sources(plan) if op.get("SourceType") == "pq"]
+        assert operators, plan
+        return operators
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "predicate, pushed_fragments, expected",
+        [
+            pytest.param("foo.baz[1] = 42", ["`baz`)[1]"], ["offset", "second"], id="indexed"),
+            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", [], ["long", "offset", "second"], id="fallback"),
+            # A single use of ToIndexDict with index zero can be rewritten to ListHead.
+            pytest.param("foo.baz[0] = 42", ["`baz`)[0]"], ["first", "short"], id="zero"),
+            pytest.param(
+                "COALESCE(foo.baz[0] = 42, false) AND COALESCE(ListLength(foo.baz) = 1, false) "
+                "AND COALESCE(idx < 2ul, false)",
+                ["`baz`)[0]", "`idx` < 2"],
+                ["short"],
+                id="partial_and",
+            ),
+            pytest.param("foo.baz[idx] = 42", ["`baz`)[`idx`]"], ["first", "second"], id="variable"),
+            pytest.param("foo.baz[idx + 1ul] = 42", ["`baz`)[(`idx` + 1)]"], ["long", "offset"], id="expression"),
+        ],
+    )
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_list_lookup(
+        self,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        predicate: str,
+        pushed_fragments: list[str],
+        expected: list[str],
+    ) -> None:
+        name = entity_name("list_lookup_query")
+        inp, out, endpoint = self.get_io_names(kikimr, "list_lookup", local_topics, entity_name, shared=True)
+
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT UNWRAP(label) AS label FROM {inp}
+                WITH (FORMAT="json_each_row", SCHEMA=(foo Struct<baz: List<Int>?>, idx Uint64, label String))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                if pushed_fragments:
+                    pushed = operator["Filter (shared reading)"]
+                    for fragment in pushed_fragments:
+                        assert fragment in pushed
+                    assert "ListLength" not in pushed
+                else:
+                    assert "Filter (shared reading)" not in operator
+
+            data = [
+                '{"foo":{"baz":[42,0]},"idx":0,"label":"first"}',
+                '{"foo":{"baz":[]},"idx":0,"label":"empty"}',
+                '{"foo":{},"idx":0,"label":"missing"}',
+                '{"foo":{"baz":[42]},"idx":1,"label":"short"}',
+                '{"foo":{"baz":[0,1,42]},"idx":1,"label":"long"}',
+                '{"foo":{"baz":[0,42]},"idx":0,"label":"offset"}',
+                '{"foo":{"baz":[0,42]},"idx":1,"label":"second"}',
+            ]
+            self.write_stream(data, endpoint=endpoint)
+            assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "predicate, pushed_fragment, expected",
+        [
+            pytest.param('attrs.scores["foo"] = 42', '`scores`)["foo"]', ["foo", "both"], id="literal"),
+            pytest.param("attrs.scores[k] = 42", "`scores`)[`k`]", ["bar", "both"], id="variable"),
+            pytest.param('flags["обед"u]', '`flags`)["обед"]', ["bar", "both"], id="utf8_bool"),
+            pytest.param(
+                'COALESCE(attrs.scores["foo"] = 42, false) AND doc["foo"] IS NOT NULL',
+                '`scores`)["foo"]',
+                ["both"],
+                id="json_partial_and",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_dict_lookup(
+        self,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        predicate: str,
+        pushed_fragment: str,
+        expected: list[str],
+    ) -> None:
+        name = entity_name("dict_lookup_query")
+        inp, out, endpoint = self.get_io_names(kikimr, "dict_lookup", local_topics, entity_name, shared=True)
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT UNWRAP(label) AS label FROM {inp}
+                WITH (FORMAT="json_each_row", SCHEMA=(
+                    attrs Struct<scores: Dict<String, Int>?>, flags Dict<Utf8, Bool>, k String, doc Json, label String
+                ))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                pushed = operator["Filter (shared reading)"]
+                assert pushed_fragment in pushed
+                # JSON bracket access uses a Yson lookup UDF and must stay local.
+                assert "`doc`" not in pushed
+
+            data = [
+                '{"attrs":{},"flags":{},"k":"foo","doc":{},"label":"missing"}',
+                '{"attrs":{"scores":{}},"flags":{"other":true},"k":"foo","doc":{"foo":1},"label":"empty"}',
+                '{"attrs":{"scores":{"foo":42,"bar":0}},"flags":{"обед":false},"k":"bar","doc":{},"label":"foo"}',
+                '{"attrs":{"scores":{"bar":42}},"flags":{"обед":true},"k":"bar","doc":{"foo":1},"label":"bar"}',
+                '{"attrs":{"scores":{"foo":42}},"flags":{"обед":true},"k":"foo","doc":{"foo":1},"label":"both"}',
+            ]
+            self.write_stream(data, endpoint=endpoint)
+            assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("required", [True, False], ids=["required_containers", "optional_containers"])
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_lookup_types(
+        self, kikimr: Kikimr, entity_name: Callable[[str], str], required: bool
+    ) -> None:
+        name = entity_name("lookup_types_query")
+        inp, out, endpoint = self.get_io_names(
+            kikimr, "lookup_types", local_topics=False, entity_name=entity_name, shared=True
+        )
+        constraint = "NOT NULL" if required else ""
+        indices = ["u64", "opt_u64", "u32", "opt_u32", "i32", "opt_i32", "i64", "opt_i64"]
+        keys = ["k", "opt_k"]
+        lookups = [("items", idx) for idx in indices] + [("scores", key) for key in keys]
+        # A failed conversion or a missing key must produce NULL, which deliberately matches here.
+        predicate = " OR ".join(f"COALESCE({column}[{key}], 42) = 42" for column, key in lookups)
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT label FROM {inp}
+                WITH (FORMAT="json_each_row", SCHEMA=(
+                    items List<Int> {constraint}, scores Dict<String, Int> {constraint},
+                    u64 Uint64 NOT NULL, opt_u64 Uint64, u32 Uint32 NOT NULL, opt_u32 Uint32,
+                    i32 Int32 NOT NULL, opt_i32 Int32, i64 Int64 NOT NULL, opt_i64 Int64,
+                    k String NOT NULL, opt_k String, label String NOT NULL
+                ))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                pushed = operator["Filter (shared reading)"]
+                for column, key in lookups:
+                    assert f"(`{column}`)[`{key}`]" in pushed
+
+            # Each matching row changes a single input field from the nonmatching baseline.
+            # Neither index zero nor the last element should match if a bad index wraps.
+            base = {
+                "items": [0, 42, 0],
+                "scores": {"a": 0, "b": 42},
+                "k": "a",
+                "opt_k": "a",
+                **dict.fromkeys(indices, 0),
+            }
+            cases = {idx: {idx: 1} for idx in indices}
+            cases.update({key: {key: "b"} for key in keys})
+            cases.update({f"null_{key}": {key: None} for key in [*indices, *keys] if key.startswith("opt_")})
+            cases.update(negative={"i32": -1}, optional_negative={"opt_i64": -1}, wide={"i64": 1 << 32})
+            if not required:
+                cases.update(null_list={"items": None}, null_dict={"scores": None})
+
+            data = [json.dumps(dict(base, label="no_match"))]
+            data.extend(json.dumps(dict(base, label=label, **changes)) for label, changes in cases.items())
+            self.write_stream(data, endpoint=endpoint)
+            assert self.read_stream(len(cases), topic_path=self.output_topic, endpoint=endpoint) == list(cases)
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
     @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
     def test_read_topic_shared_reading_structured_parsing(
@@ -2487,41 +2688,12 @@ FROM `{table_name}`"""
             expected_data
         )
 
-        def collect_plan_nodes(plan, nodeType):
-            if plan.get("Node Type", None) == nodeType:
-                yield plan
-            for sub_plan in plan.get("Plans", []):
-                yield from collect_plan_nodes(sub_plan, nodeType)
-
-        # verify pushdown in query1
-        pushdown_key = "Filter (shared reading)"
-        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path1}";""")
-        assert len(result_sets) == 1
-        assert len(result_sets[0].rows) == 1
-
-        sources = 0
-        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
-            for operator in source.get("Operators", []):
-                if operator.get("SourceType", None) == "pq":
-                    assert pushdown_key in operator
-                    filter = operator[pushdown_key]
-                    assert "`bar`" in filter
-                    assert "`bat`" in filter
-                    sources += 1
-        assert sources > 0
-
-        # verify no pushdown in query2
-        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path2}";""")
-        assert len(result_sets) == 1
-        assert len(result_sets[0].rows) == 1
-
-        sources = 0
-        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
-            for operator in source.get("Operators", []):
-                if operator.get("SourceType", None) == "pq":
-                    assert pushdown_key not in operator
-                    sources += 1
-        assert sources > 0
+        for operator in self._pq_source_operators(kikimr, path1):
+            pushed = operator["Filter (shared reading)"]
+            assert "`bar`" in pushed
+            assert "`bat`" in pushed
+        for operator in self._pq_source_operators(kikimr, path2):
+            assert "Filter (shared reading)" not in operator
 
         sql = R'''DROP STREAMING QUERY `{query_name}`;'''
         kikimr.ydb_client.query(sql.format(query_name=query_name1))
@@ -3635,6 +3807,7 @@ FROM `{table_name}`"""
                         "path does not exist",
                         "table does not exist",
                         "table not found",
+                        "the table may have been dropped or recreated, or its schema may have changed",
                     )
                     return (
                         last_state["RetryCount"] > before["RetryCount"]
@@ -3656,6 +3829,19 @@ FROM `{table_name}`"""
                     timeout_seconds=timeout,
                     step_seconds=1,
                 ), f"Retry was scheduled but execution did not restart: {query_state()}"
+
+                if table_role == "output" and table_change != "alter":
+                    table_path = f"{kikimr.get_database_name()}/{table_name}"
+                    expected_issue = re.compile(
+                        rf"Failed to resolve table `{re.escape(table_path)}` "
+                        r"by saved tableId \[\d+:\d+:\d+\], status: PathError(?:NotExist|Unknown)\. "
+                        r"The table may have been dropped or recreated, or its schema may have changed\."
+                    )
+                    assert wait_for(
+                        predicate=lambda: expected_issue.search(query_state()["Issues"]) is not None,
+                        timeout_seconds=timeout,
+                        step_seconds=1,
+                    ), query_state()
 
             finally:
                 kikimr.ydb_client.query(statement=f"DROP STREAMING QUERY `{query_name}`;")

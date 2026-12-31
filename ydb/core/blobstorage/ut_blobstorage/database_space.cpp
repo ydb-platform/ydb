@@ -310,7 +310,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
 
         const auto [diskNodeId, pdiskId] = ctx.GetSomePDisk();
         ctx.Env.SetPDiskStatusFlags(diskNodeId, pdiskId, TColor::YELLOW);
-        UNIT_ASSERT(!ctx.WaitState(subscriber, true, timeout).HasSeparateStorageSpaceErrors());
+        UNIT_ASSERT(ctx.WaitState(subscriber, true, timeout).GetSeparateStorageSpaceErrors());
 
         auto setSeparateErrors = [&](bool enabled) {
             const size_t numStates = subscriber.States->size();
@@ -323,6 +323,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
             UNIT_ASSERT_VALUES_EQUAL(state.GetSeparateStorageSpaceErrors(), enabled);
         };
 
+        setSeparateErrors(false);
         setSeparateErrors(true);
         // A second subscriber on the same node receives the cached state from NodeWarden.
         const auto second = ctx.Subscribe(nodeId);

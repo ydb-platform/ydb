@@ -134,6 +134,9 @@ public:
 
         runtimeSettings.ReportStatsSettings = args.ReportStatsSettings;
         runtimeSettings.UseSpilling = args.WithSpilling;
+        if (BlockHashShuffleConsumerFastPath.load()) {
+            runtimeSettings.BlockHashShuffleFastPathPool = NMiniKQL::GetQuotedArrowMemoryPool();
+        }
         runtimeSettings.StatsMode = args.StatsMode;
         runtimeSettings.WithProgressStats = args.WithProgressStats;
 

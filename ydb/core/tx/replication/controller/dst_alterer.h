@@ -3,9 +3,23 @@
 #include "replication.h"
 #include "required.h"
 
+#include <util/generic/vector.h>
+
 namespace NKikimr::NReplication::NController {
 
 struct TTopicMirrorSettings;
+
+enum class ECdcOperation {
+    None,
+    WaitForDelivery,
+    CompleteSetup,
+    Detach,
+};
+
+struct TCdcDetachStream {
+    TPathId PathId;
+    bool Activate;
+};
 
 struct TDstAltererSettings {
     TRequired<TActorId> Parent;
@@ -16,6 +30,9 @@ struct TDstAltererSettings {
     TRequired<TPathId> DstPathId;
     TRequired<TReplication::EState> DesiredState;
     TPathId ReplicationPathId;
+    TVector<TCdcDetachStream> CdcStreams;
+    ECdcOperation CdcOperation = ECdcOperation::None;
+    TPathId CdcTableId;
 };
 
 struct TDstTopicAltererSettings {

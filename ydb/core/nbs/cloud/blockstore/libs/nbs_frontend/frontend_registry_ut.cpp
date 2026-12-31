@@ -416,8 +416,6 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         invalid.back().SetVolumeMountMode(
             static_cast<NCompatProto::EVolumeMountMode>(42));
         invalid.push_back(MakeTestMountRequest());
-        invalid.back().SetMountSeqNumber(1);
-        invalid.push_back(MakeTestMountRequest());
         invalid.back().SetFillSeqNumber(1);
         invalid.push_back(MakeTestMountRequest());
         invalid.back().SetFillGeneration(1);
@@ -477,7 +475,7 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         TFrontendTestEnv env;
         auto request = MakeTestMountRequest();
         request.MutableHeaders()->ClearClientId();
-        request.SetMountSeqNumber(1);
+        request.SetFillSeqNumber(1);
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_REJECTED);
@@ -496,7 +494,7 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_NOT_IMPLEMENTED);
-        request.SetMountSeqNumber(0);
+        request.SetFillSeqNumber(0);
         UNIT_ASSERT_VALUES_EQUAL(
             Mount(env.Facade, request).GetError().GetCode(),
             E_BS_MOUNT_CONFLICT);
@@ -511,6 +509,66 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
                 TestClientId,
                 first.GetSessionId(),
                 first.GetVolume().GetBlockSize(),
+                readCalls),
+            S_OK);
+    }
+
+    Y_UNIT_TEST(ShouldHandOverSessionByMountSeqNumber)
+    {
+        const TString otherClientId = "another-client";
+
+        ui32 readCalls = 0;
+        TFrontendTestEnv env;
+        UNIT_ASSERT(!HasError(
+            RegisterTestVolume(env, MakeTestVolumeConfig(), &readCalls)));
+        env.Facade->Start();
+
+        auto request = MakeTestMountRequest();
+        request.SetMountSeqNumber(2);
+        const auto first = Mount(env.Facade, request);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, first.GetError().GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(
+            Mount(env.Facade, request).GetSessionId(),
+            first.GetSessionId());
+
+        auto other = request;
+        other.MutableHeaders()->SetClientId(otherClientId);
+        for (const ui64 mountSeqNumber: std::initializer_list<ui64>{0, 2}) {
+            other.SetMountSeqNumber(mountSeqNumber);
+            UNIT_ASSERT_VALUES_EQUAL(
+                Mount(env.Facade, other).GetError().GetCode(),
+                E_BS_MOUNT_CONFLICT);
+        }
+
+        other.SetMountSeqNumber(3);
+        const auto second = Mount(env.Facade, other);
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, second.GetError().GetCode());
+        UNIT_ASSERT(second.GetSessionId() != first.GetSessionId());
+
+        // The preempted session can neither do I/O nor end the new session.
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadBlock(
+                env.Facade,
+                TestDiskId,
+                TestClientId,
+                first.GetSessionId(),
+                first.GetVolume().GetBlockSize(),
+                readCalls),
+            E_BS_INVALID_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(
+            Unmount(env.Facade, TestDiskId, TestClientId, first.GetSessionId())
+                .GetCode(),
+            E_BS_INVALID_SESSION);
+        UNIT_ASSERT_VALUES_EQUAL(
+            Mount(env.Facade, request).GetError().GetCode(),
+            E_BS_MOUNT_CONFLICT);
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadBlock(
+                env.Facade,
+                TestDiskId,
+                otherClientId,
+                second.GetSessionId(),
+                second.GetVolume().GetBlockSize(),
                 readCalls),
             S_OK);
     }

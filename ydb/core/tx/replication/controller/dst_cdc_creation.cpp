@@ -87,7 +87,8 @@ bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& top
     THashSet<ui64> ids;
     for (const auto& partition : partitions) {
         const bool activeUnsplit = partition.GetActive()
-            && partition.GetParentPartitionIds().empty() && partition.GetChildPartitionIds().empty();
+            && partition.GetParentPartitionIds().empty()
+            && partition.GetChildPartitionIds().empty();
         const auto id = partition.GetPartitionId();
         if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
             return false;

@@ -888,6 +888,7 @@ namespace NKikimr::NGroupSyncer {
             state.SkipBlocksUpTo, state.SkipBarriersUpTo, state.SkipBlobsUpTo,
             /*ignoreDecommitState=*/ true, /*reverse=*/ true);
         request->IncludePartPlacement = toTargetGroup && ScansBlobs() && ChecksTargetData();
+        request->ReduceInterpileTraffic = !toTargetGroup;
         IssueQuery(toTargetGroup, std::move(request),
             TQueryPayload{
                 .ToTargetGroup = toTargetGroup,

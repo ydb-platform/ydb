@@ -10,6 +10,7 @@ PEERDIR(
     util/charset
     ydb/core/base
     ydb/core/formats/arrow
+    ydb/core/grpc_services
     ydb/core/grpc_services/local_rpc
     ydb/library/actors/core
     ydb/library/actors/struct_log

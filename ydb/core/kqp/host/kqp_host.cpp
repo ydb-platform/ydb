@@ -1801,6 +1801,10 @@ private:
             return result;
         }
 
+        if (!ValidateUserPgInternalCalls(queryExpr, ctx)) {
+            return result;
+        }
+
         if (HasSamplingRead(queryExpr)) {
             // Sampling requires the read ranges source even for scan queries.
             SessionCtx->ConfigPtr()->SetEnableKqpScanQuerySourceRead(true);

@@ -78,14 +78,19 @@ struct TForceShardSplitSettings {
     ui64 ForceShardSplitDataSize;
     bool DisableForceShardSplit;
     bool MergeBySizeEnabled;
+    ui64 MaxPartitionsCountDefault;
 };
 
 struct TSplitSettings {
     TControlWrapper SplitMergePartCountLimit;
+    // Deprecated: not used for split/merge decisions anymore; kept registered
+    // only so config deltas mentioning them still load.
     TControlWrapper FastSplitSizeThreshold;
     TControlWrapper FastSplitRowCountThreshold;
     TControlWrapper FastSplitCpuPercentageThreshold;
     TControlWrapper SplitByLoadEnabled;
+    // Deprecated: not used for split/merge decisions anymore (MaxPartitionsCount is the
+    // single split ceiling); kept registered only so config deltas mentioning it still load.
     TControlWrapper SplitByLoadMaxShardsDefault;
     TControlWrapper MergeByLoadMinUptimeSec;
     TControlWrapper MergeByLoadMinLowLoadDurationSec;
@@ -95,6 +100,7 @@ struct TSplitSettings {
     TControlWrapper MergeBySizeEnabled;
     TControlWrapper MaxShardsToMerge;
     TControlWrapper SplitMergeInFlightLimit;
+    TControlWrapper MaxPartitionsCountDefault;
 
     TSplitSettings()
         : SplitMergePartCountLimit(2000, -1, 1000000)
@@ -111,6 +117,7 @@ struct TSplitSettings {
         , MergeBySizeEnabled(1, 0, 1)
         , MaxShardsToMerge(64, 2, 100000)
         , SplitMergeInFlightLimit(500, 1, 100000)
+        , MaxPartitionsCountDefault(32*1024, 1, 1000000)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -131,6 +138,7 @@ struct TSplitSettings {
         TControlBoard::RegisterSharedControl(MergeBySizeEnabled,               icb->SchemeShardControls.MergeBySizeEnabled);
         TControlBoard::RegisterSharedControl(MaxShardsToMerge,                 icb->SchemeShardControls.MaxShardsToMerge);
         TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
+        TControlBoard::RegisterSharedControl(MaxPartitionsCountDefault,        icb->SchemeShardControls.MaxPartitionsCountDefault);
     }
 
     TForceShardSplitSettings GetForceShardSplitSettings() const {
@@ -138,6 +146,7 @@ struct TSplitSettings {
             .ForceShardSplitDataSize = ui64(ForceShardSplitDataSize),
             .DisableForceShardSplit = ui64(DisableForceShardSplit) != 0,
             .MergeBySizeEnabled = ui64(MergeBySizeEnabled) != 0,
+            .MaxPartitionsCountDefault = ui64(MaxPartitionsCountDefault),
         };
     }
 };
@@ -1514,7 +1523,7 @@ public:
         // We also want auto merge enabled when table has more shards than the
         // specified maximum number of partitions. This way when something
         // splits by size over the limit we merge some smaller partitions.
-        return Partitions.size() > GetMaxPartitionsCount() && !params.DisableForceShardSplit;
+        return Partitions.size() > GetMaxPartitionsCount(params.MaxPartitionsCountDefault) && !params.DisableForceShardSplit;
     }
 
     NKikimrSchemeOp::TSplitByLoadSettings GetEffectiveSplitByLoadSettings(
@@ -1598,9 +1607,9 @@ public:
         return val == 0 ? 1 : val;
     }
 
-    ui64 GetMaxPartitionsCount() const {
+    ui64 GetMaxPartitionsCount(ui64 maxPartitionsCountDefault) const {
         ui64 val = PartitionConfig().GetPartitioningPolicy().GetMaxPartitionsCount();
-        return val == 0 ? 32*1024 : val;
+        return val == 0 ? maxPartitionsCountDefault : val;
     }
 
     bool IsForceSplitBySizeShardIdx(TShardIdx shardIdx, const TForceShardSplitSettings& params) const {
@@ -1629,10 +1638,10 @@ public:
             return true;
         }
         // Otherwise we split when we may add one more partition
-        if (Partitions.size() < GetMaxPartitionsCount() && dataSize >= GetShardSizeToSplit(params)) {
+        if (Partitions.size() < GetMaxPartitionsCount(params.MaxPartitionsCountDefault) && dataSize >= GetShardSizeToSplit(params)) {
             reason = TStringBuilder() << "split by size ("
                 << "shardCount: " << Partitions.size() << ", "
-                << "maxShardCount: " << GetMaxPartitionsCount() << ", "
+                << "maxShardCount: " << GetMaxPartitionsCount(params.MaxPartitionsCountDefault) << ", "
                 << "shardSize: " << dataSize << ", "
                 << "maxShardSize: " << GetShardSizeToSplit(params) << ")";
 

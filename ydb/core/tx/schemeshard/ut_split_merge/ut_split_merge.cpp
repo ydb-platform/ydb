@@ -2258,20 +2258,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
     };
     static TTestRegistrationTableSplitsUpToMaxPartitionsCount testRegistrationTableSplitsUpToMaxPartitionsCount;
 
-    Y_UNIT_TEST(IndexTableSplitsUpToMainTableCurrentPartitionCount) {
+    Y_UNIT_TEST(IndexTableNotCappedByMainTablePartitionCount) {
         TTestBasicRuntime runtime;
         auto env = SetupEnv(runtime);
 
-        const ui32 expectedPartitionCount = 5;
+        const ui32 mainTablePartitionCount = 5;
         const ui32 cpuLoadThreshold = 1;    // percents
         const ui64 cpuLoadSimulated = 100;  // percents
 
-        // NOTE: The main table for the index should start with the expected number
-        //       of partitions (see UniformPartitionsCount below) to make sure
-        //       the index table splits up to this limit. The overall limit
-        //       on the number of partitions (see MaxPartitionsCount below)
-        //       is irrelevant, because the main table is not going to be split
-        //       by this test (only the index table will be).
+        // NOTE: The index impl table has no MaxPartitionsCount of its own. It must not
+        //       be capped by the main table's current partition count: its only ceiling
+        //       is the generic MaxPartitionsCount fallback, the same one any other
+        //       table uses.
         const auto mainTableScheme = Sprintf(
             R"(
                 TableDescription {
@@ -2280,7 +2278,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
                     Columns { Name: "value"     Type: "Uint64"}
                     KeyColumnNames: ["key"]
 
-                    UniformPartitionsCount: %d  # replacement field for required number of partitions
+                    UniformPartitionsCount: %d  # replacement field for the main table partition count
 
                     PartitionConfig {
                         PartitioningPolicy {
@@ -2299,7 +2297,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
                     KeyColumnNames: ["value"]
                 }
             )",
-            expectedPartitionCount,
+            mainTablePartitionCount,
             cpuLoadThreshold
         );
 
@@ -2307,14 +2305,138 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", mainTableScheme);
         env.TestWaitNotification(runtime, txId);
 
-        SplitByLoad(
-            runtime,
-            "/MyRoot/Table/by-value/indexImplTable",
+        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table/by-value/indexImplTable", true, true);
+        const ui64 tableLocalPathId = tableInfo.GetPathDescription().GetSelf().GetPathId();
+        const ui64 tableOwnerId = tableInfo.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 initialDatashardId = tableInfo.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+
+        TLoadAndSplitSimulator simulator(
+            tableLocalPathId,
+            tableOwnerId,
+            initialDatashardId,
+            false /* shouldSendReadRequests */,
+            ESendDuplicateTableStatsStrategy::None,
             {{0, cpuLoadSimulated}}, // Target CPU load for the leader only
-            {{0, cpuLoadSimulated}} // Target CPU load for the leader only
+            {{0, cpuLoadSimulated}}, // Target CPU load for the leader only
+            runtime
         );
 
-        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table/by-value/indexImplTable", true, true);
+        auto observerHolder = runtime.AddObserver(
+            [&simulator](IEventHandle::TPtr& event) {
+                simulator.ChangeEvent(event);
+            }
+        );
+
+        ui32 attempts = 0;
+        while (true) {
+            auto info = DescribePrivatePath(runtime, "/MyRoot/Table/by-value/indexImplTable", true, true);
+            if (info.GetPathDescription().TablePartitionsSize() > mainTablePartitionCount) {
+                break;
+            }
+            UNIT_ASSERT_C(++attempts <= 60,
+                "the index table never exceeded the main table partition count");
+            runtime.SimulateSleep(TDuration::Seconds(1));
+        }
+
+        auto finalInfo = DescribePrivatePath(runtime, "/MyRoot/Table/by-value/indexImplTable", true, true);
+        Cerr << "TEST table final state:" << Endl << finalInfo.DebugString() << Endl;
+        UNIT_ASSERT_C(
+            finalInfo.GetPathDescription().TablePartitionsSize() > mainTablePartitionCount,
+            "the index table must not be capped by the main table partition count");
+    }
+
+    Y_UNIT_TEST(SplitByLoadIgnoresMaxShardsDefaultControl) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+
+        // The deprecated SplitByLoadMaxShardsDefault control must not affect split-by-load:
+        // even set to 0 (which used to block split-by-load completely for tables without an
+        // explicit MaxPartitionsCount), the table keeps splitting by load up to the generic
+        // MaxPartitionsCount fallback.
+        TControlBoard::SetValue(
+            0,
+            runtime.GetAppData().Icb->SchemeShardControls.SplitByLoadMaxShardsDefault
+        );
+
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\" }\n"
+            "Columns { Name: \"value\" Type: \"Uint64\" }\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    SplitByLoadSettings { Enabled: true CpuPercentageThreshold: 1 }\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        const ui64 tableLocalPathId = tableInfo.GetPathDescription().GetSelf().GetPathId();
+        const ui64 tableOwnerId = tableInfo.GetPathDescription().GetSelf().GetSchemeshardId();
+        const ui64 initialDatashardId = tableInfo.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+
+        TLoadAndSplitSimulator simulator(
+            tableLocalPathId,
+            tableOwnerId,
+            initialDatashardId,
+            false /* shouldSendReadRequests */,
+            ESendDuplicateTableStatsStrategy::None,
+            {{0, 100}}, // Target CPU load for the leader only
+            {{0, 100}}, // Target CPU load for the leader only
+            runtime);
+
+        auto observerHolder = runtime.AddObserver(
+            [&simulator](IEventHandle::TPtr& event) {
+                simulator.ChangeEvent(event);
+            });
+
+        runtime.WaitFor(
+            "the table to be splitted",
+            [&simulator]() -> bool {
+                return simulator.SplitAckCount > 0;
+            },
+            TDuration::Seconds(60));
+
+        auto finalInfo = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        UNIT_ASSERT_C(
+            finalInfo.GetPathDescription().TablePartitionsSize() >= 2,
+            "the table must keep splitting by load regardless of the deprecated control");
+    }
+
+    Y_UNIT_TEST(SplitByLoadRespectsMaxPartitionsCountDefaultControl) {
+        TTestBasicRuntime runtime;
+        auto env = SetupEnv(runtime);
+
+        // The MaxPartitionsCountDefault control must be the effective MaxPartitionsCount
+        // for tables that do not set one explicitly.
+        TControlBoard::SetValue(
+            2,
+            runtime.GetAppData().Icb->SchemeShardControls.MaxPartitionsCountDefault
+        );
+
+        const ui32 expectedPartitionCount = 2;
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot",
+            "Name: \"Table\"\n"
+            "Columns { Name: \"key\" Type: \"Uint64\" }\n"
+            "Columns { Name: \"value\" Type: \"Uint64\" }\n"
+            "KeyColumnNames: [\"key\"]\n"
+            "PartitionConfig {\n"
+            "  PartitioningPolicy {\n"
+            "    SplitByLoadSettings { Enabled: true CpuPercentageThreshold: 1 }\n"
+            "  }\n"
+            "}\n");
+        env.TestWaitNotification(runtime, txId);
+
+        SplitByLoad(
+            runtime,
+            "/MyRoot/Table",
+            {{0, 100}}, // Target CPU load for the leader only
+            {{0, 100}} // Target CPU load for the leader only
+        );
+
+        auto tableInfo = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
         Cerr << "TEST table final state:" << Endl << tableInfo.DebugString() << Endl;
         TestDescribeResult(tableInfo, {NLs::PartitionCount(expectedPartitionCount)});
     }

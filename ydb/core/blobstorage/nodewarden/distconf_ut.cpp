@@ -16477,13 +16477,13 @@ selector_config: []
             if (CaptureInvokeResult(*ev, edge, response)) {
                 return false;
             }
-            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
-                if (ev->Type == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
+            if (ReplyToReplaceController(runtime, nodeId, *ev, edge)) {
+                if (ev->Type == TEvBlobStorage::TEvControllerDistconfRequest::EventType) {
                     handlerId = ev->Sender;
                     controllerPipeId = ev->GetRecipientRewrite();
+                    runtime.Send(IEventHandle::New(handlerId, controllerPipeId, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(
+                        MakeBSControllerID(), controllerPipeId, NActors::TActorId{})), nodeId);
                 }
-            }
-            if (ReplyToReplaceController(runtime, nodeId, *ev, edge)) {
                 return false;
             }
             if (ev->GetTypeRewrite() == NStorage::TEvNodeWardenWriteMetadata::EventType
@@ -16503,8 +16503,6 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(1).GetCommittedStorageConfig().GetGeneration(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(2).GetProposedStorageConfig().GetGeneration(), 2);
 
-        runtime.Send(IEventHandle::New(handlerId, controllerPipeId, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(
-            MakeBSControllerID(), controllerPipeId, NActors::TActorId{})), 1);
         runtime.Send(IEventHandle::New(handlerId, controllerPipeId, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             MakeBSControllerID(), NKikimrProto::ERROR, controllerPipeId, NActors::TActorId{}, false, false, 0)), 1);
         UNIT_ASSERT(!SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(1)));

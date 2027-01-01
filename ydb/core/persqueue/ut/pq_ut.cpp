@@ -13,7 +13,6 @@
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/tx/tx_processing.h>
 
-#include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
@@ -547,8 +546,7 @@ Y_UNIT_TEST(TabletReportsMemoryUsage) {
 
     THashMap<ui32, ui64> partitionsMemory;
     auto countersObserver = tc.Runtime->AddObserver<TEvPQ::TEvPartitionCounters>([&](auto& ev) {
-        partitionsMemory[ev->Get()->Partition.InternalPartitionId] =
-            ev->Get()->Counters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Get();
+        partitionsMemory[ev->Get()->Partition.InternalPartitionId] = ev->Get()->MemoryUsage;
     });
 
     auto waitFor = [&](std::function<bool()> condition, const TString& description) {
@@ -604,7 +602,7 @@ Y_UNIT_TEST(PartitionMemoryIncludesMLPConsumers) {
 
     std::optional<ui64> partitionMemory;
     auto countersObserver = tc.Runtime->AddObserver<TEvPQ::TEvPartitionCounters>([&](auto& ev) {
-        partitionMemory = ev->Get()->Counters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Get();
+        partitionMemory = ev->Get()->MemoryUsage;
     });
 
     auto waitFor = [&](std::function<bool()> condition, const TString& description) {

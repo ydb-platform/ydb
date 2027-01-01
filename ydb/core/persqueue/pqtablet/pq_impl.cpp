@@ -1115,14 +1115,12 @@ void TPersQueue::Handle(TEvPQ::TEvPartitionCounters::TPtr& ev, const TActorConte
     ReservedBytes = combinedReservedBytes > partition.ReservedBytes ? combinedReservedBytes - partition.ReservedBytes : 0;
     partition.ReservedBytes = newReservedBytes;
 
-    const ui64 newMemoryUsage = counters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Get();
-    PartitionsMemoryUsage = PartitionsMemoryUsage - partition.MemoryUsage + newMemoryUsage;
-    partition.MemoryUsage = newMemoryUsage;
+    PartitionsMemoryUsage = PartitionsMemoryUsage - partition.MemoryUsage + ev->Get()->MemoryUsage;
+    partition.MemoryUsage = ev->Get()->MemoryUsage;
 
     // restore cache's simple counters cleaned by partition's counters
     SetCacheCounters(CacheCounters);
     Counters->Simple()[COUNTER_PQ_TABLET_RESERVED_BYTES_SIZE].Set(ReservedBytes);
-    Counters->Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Set(PartitionsMemoryUsage);
 
     // Features of the implementation of SimpleCounters. It is necessary to restore the value of
     // indicators for transactions.
@@ -5800,7 +5798,6 @@ void TPersQueue::DeletePartition(const TPartitionId& partitionId, const TActorCo
 
     ReservedBytes = ReservedBytes > partition.ReservedBytes ? ReservedBytes - partition.ReservedBytes : 0;
     PartitionsMemoryUsage -= partition.MemoryUsage;
-    Counters->Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Set(PartitionsMemoryUsage);
 
     LOG_D("DeletePartition",
         {"partitionId", partitionId});

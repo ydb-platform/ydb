@@ -745,14 +745,16 @@ struct TEvPQ {
     };
 
     struct TEvPartitionCounters : public TEventLocal<TEvPartitionCounters, EvPartitionCounters> {
-        TEvPartitionCounters(const NPQ::TPartitionId& partition, const TTabletCountersBase& counters)
+        TEvPartitionCounters(const NPQ::TPartitionId& partition, const TTabletCountersBase& counters, ui64 memoryUsage)
             : Partition(partition)
+            , MemoryUsage(memoryUsage)
         {
             Counters.Populate(counters);
         }
 
         const NPQ::TPartitionId Partition;
         TTabletCountersBase Counters;
+        const ui64 MemoryUsage;
     };
 
     struct TEvPartitionLabeledCounters : public TEventLocal<TEvPartitionLabeledCounters, EvPartitionLabeledCounters> {

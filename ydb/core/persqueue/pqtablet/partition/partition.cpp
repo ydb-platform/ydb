@@ -726,8 +726,7 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
     FilterDeadlinedWrites(ctx);
 
     ctx.Schedule(WAKE_TIMEOUT, new TEvents::TEvWakeup());
-    TabletCounters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Set(GetMemoryUsage());
-    ctx.Send(TabletActorId, new TEvPQ::TEvPartitionCounters(Partition, TabletCounters));
+    ctx.Send(TabletActorId, new TEvPQ::TEvPartitionCounters(Partition, TabletCounters, GetMemoryUsage()));
     TabletCounters.Cumulative().ResetCounters();
     TabletCounters.Percentile().ResetCounters();
 

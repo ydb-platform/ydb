@@ -8,6 +8,7 @@
 #include "schemeshard__operation_side_effects.h"
 #include "schemeshard_audit_log.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_import_flow_proposals.h"
 #include "schemeshard_operation_factory.h"
 #include "schemeshard_operation_registry.h"
 
@@ -559,6 +560,19 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             return true;
         }
         const auto& record = Request->Get()->Record;
+        if (record.TransactionSize() == 1 && record.GetTransaction(0).HasExpectedImportRootId()) {
+            const auto operation = record.GetTransaction(0).GetOperationType();
+            if (operation == NKikimrSchemeOp::ESchemeOpCreateIndexedTable || operation == NKikimrSchemeOp::ESchemeOpCreateColumnTable) {
+                // A queued CREATE must not install temporary index policies after cancellation has finished.
+                const auto* route = Self->TxIdToImport.FindPtr(txId);
+                const auto info = route ? Self->Imports.Value(route->first, nullptr) : nullptr;
+                if (!info || info->State != TImportInfo::EState::Waiting) {
+                    Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                        NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Table import is no longer active");
+                    return true;
+                }
+            }
+        }
         if (userToken) {
             UserSID = userToken->GetUserSID();
             SanitizedToken = userToken->GetSanitizedToken();
@@ -611,6 +625,10 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
                         {"schemeshard", context.SS->SelfTabletId()},
                     );
                 }
+            } else if (Response->IsAccepted() && record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()) {
+                // All parts have succeeded and the proposal can no longer roll back.
+                NIceDb::TNiceDb db(txc.DB);
+                PersistAcceptedImportTableOperation(Self, db, txId, record.GetTransaction(0).GetOperationType());
             }
         }
 
@@ -1113,6 +1131,20 @@ TOperation::TSplitTransactionsResult TOperation::SplitIntoTransactions(const TTx
             return result;
         }
 
+        TPath path = TPath::Resolve(JoinPath(tx.GetWorkingDir(), targetName), context.SS);
+        if (tx.HasExpectedImportRootId()) {
+            // Check the full destination before generating directories or returning an existing object.
+            if (!path.IsInLiveImportScope(TPathId::FromProto(tx.GetExpectedImportRootId()))) {
+                result.Status = NKikimrScheme::StatusPreconditionFailed;
+                result.Reason = "Destination does not belong to the expected live database";
+                return result;
+            }
+            if (!context.SS->CheckApplyIf(tx, result.Reason)) {
+                result.Status = NKikimrScheme::StatusPreconditionFailed;
+                return result;
+            }
+        }
+
         const TPath parentPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
         {
             TPath::TChecker checks = parentPath.Check();
@@ -1131,7 +1163,6 @@ TOperation::TSplitTransactionsResult TOperation::SplitIntoTransactions(const TTx
             }
         }
 
-        TPath path = TPath::Resolve(JoinPath(tx.GetWorkingDir(), targetName), context.SS);
         {
             TPath::TChecker checks = path.Check();
             checks.IsAtLocalSchemeShard();

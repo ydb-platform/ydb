@@ -889,9 +889,13 @@ private:
         return result;
     }
 
-    bool HasImportPolicyResets(const TImportInfo& importInfo) const {
+    static bool HasAcceptedTableCreate(const TImportInfo::TItem& item) {
+        return item.State == EState::CreateSchemeObject && item.Table && item.WaitTxId != InvalidTxId;
+    }
+
+    bool NeedsCancellationCleanup(const TImportInfo& importInfo) const {
         for (ui32 itemIdx : xrange(importInfo.Items.size())) {
-            if (!GetImportItemPolicyResetTables(importInfo, itemIdx).empty()) {
+            if (HasAcceptedTableCreate(importInfo.Items.at(itemIdx)) || !GetImportItemPolicyResetTables(importInfo, itemIdx).empty()) {
                 return true;
             }
         }
@@ -925,7 +929,16 @@ private:
             return false;
         }
 
-        for (const auto& item : importInfo.Items) {
+        for (ui32 itemIdx : xrange(importInfo.Items.size())) {
+            const auto& item = importInfo.Items.at(itemIdx);
+            if (HasAcceptedTableCreate(item)) {
+                // CREATE may install a temporary compaction policy. Its reply can still be in flight.
+                if (item.SubState != ESubState::Subscribed) {
+                    Self->TxIdToImport[item.WaitTxId] = {importInfo.Id, itemIdx};
+                    SubscribeTx(importInfo, itemIdx);
+                }
+                return false;
+            }
             if (item.State == EState::Done || item.State == EState::Cancelled) {
                 continue;
             }
@@ -966,23 +979,25 @@ private:
         Self->PersistImportItemState(db, importInfo, itemIdx);
     }
 
-    // A child item has been imported, so its base table may be ready to finalize now.
-    void KickParentFinalize(TImportInfo& importInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
-        for (ui32 parentIdx : xrange(importInfo.Items.size())) {
-            const auto& parent = importInfo.Items.at(parentIdx);
-            if (parentIdx == itemIdx || parent.State != EState::FinalizeImport
-                || parent.WaitTxId != InvalidTxId
-                || !AreChildItemsDone(importInfo, parent))
-            {
-                continue;
-            }
-            if (std::find(parent.ChildItems.begin(), parent.ChildItems.end(), itemIdx) != parent.ChildItems.end()) {
-                if (GetImportItemTablesToFinalize(importInfo, parentIdx).empty()) {
-                    // Everything is already marked and no temporary policy is left to reset
-                    FinishFinalizeImport(importInfo, parentIdx, db);
-                } else {
-                    AllocateTxId(importInfo, parentIdx);
-                }
+    // A child item has been imported, so its base table may be ready for schema changes.
+    void ContinueParent(TImportInfo& importInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
+        const auto parentIdx = importInfo.Items.at(itemIdx).ParentIdx;
+        if (parentIdx == Max<ui32>()) {
+            return;
+        }
+
+        const auto& parent = importInfo.Items.at(parentIdx);
+        if (parent.WaitTxId != InvalidTxId || !AreChildItemsDone(importInfo, parent)) {
+            return;
+        }
+
+        if (parent.SubState == ESubState::WaitingForChildren) {
+            AllocateTxId(importInfo, parentIdx);
+        } else if (parent.State == EState::FinalizeImport) {
+            if (GetImportItemTablesToFinalize(importInfo, parentIdx).empty()) {
+                FinishFinalizeImport(importInfo, parentIdx, db);
+            } else {
+                AllocateTxId(importInfo, parentIdx);
             }
         }
     }
@@ -1291,10 +1306,15 @@ private:
         }
     }
 
-    void TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+    bool TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
 
+        auto propose = RestoreTableDataPropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
         item.SubState = ESubState::Proposed;
 
         YDB_LOG_INFO("TImport::TTxProgress: Restore propose",
@@ -1303,11 +1323,11 @@ private:
             {"txId", txId},
         );
 
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->SelfId(), RestoreTableDataPropose(Self, txId, importInfo, itemIdx));
+        Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
-    bool CancelTransferring(TImportInfo& importInfo, ui32 itemIdx) {
+    void CancelTransferring(TImportInfo& importInfo, ui32 itemIdx) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         const auto& item = importInfo.Items.at(itemIdx);
 
@@ -1316,7 +1336,7 @@ private:
                 importInfo.State = EState::Cancellation;
             }
 
-            return false;
+            return;
         }
 
         importInfo.State = EState::Cancellation;
@@ -1327,7 +1347,6 @@ private:
         );
 
         Send(Self->SelfId(), CancelRestoreTableDataPropose(importInfo, item.WaitTxId), 0, importInfo.Id);
-        return true;
     }
 
     void BuildIndex(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
@@ -1411,6 +1430,14 @@ private:
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         auto& item = importInfo.Items.at(itemIdx);
 
+        // Child RESTOREs pin the original base table version. Reconstruct this
+        // wait on restart as well, before requesting a tx id for a schema change.
+        if ((item.State == EState::BuildIndexes || item.State == EState::CreateChangefeed)
+                && !AreChildItemsDone(importInfo, item)) {
+            item.SubState = ESubState::WaitingForChildren;
+            return;
+        }
+
         item.SubState = ESubState::AllocateTxId;
 
         YDB_LOG_INFO("TImport::TTxProgress: Allocate txId",
@@ -1435,25 +1462,6 @@ private:
 
         Y_ABORT_UNLESS(item.WaitTxId != InvalidTxId);
         Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(item.WaitTxId)));
-    }
-
-    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx) {
-        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
-        const auto& item = importInfo.Items.at(itemIdx);
-
-        Y_ABORT_UNLESS(item.State == EState::Transferring);
-        Y_ABORT_UNLESS(item.DstPathId);
-
-        if (!Self->PathsById.contains(item.DstPathId)) {
-            return InvalidTxId;
-        }
-
-        auto path = Self->PathsById.at(item.DstPathId);
-        if (path->PathState != NKikimrSchemeOp::EPathStateRestore) {
-            return InvalidTxId;
-        }
-
-        return path->LastTxId;
     }
 
     // The finalize alter may have been accepted before WaitTxId was persisted (or before a
@@ -1599,7 +1607,7 @@ private:
             }
         }
 
-        if (importInfo.State == EState::Cancelled && HasImportPolicyResets(importInfo)) {
+        if (importInfo.State == EState::Cancelled && NeedsCancellationCleanup(importInfo)) {
             // The tables are left in place, so the temporary import policy must be restored
             // before the cancellation is reported as finished.
             importInfo.State = EState::Cancellation;
@@ -1912,18 +1920,21 @@ private:
             break;
 
             case EState::Cancellation: {
-                TTxId txId = InvalidTxId;
-
                 switch (item.State) {
                 case EState::Transferring:
-                    if (!CancelTransferring(*importInfo, itemIdx)) {
-                        txId = GetActiveRestoreTxId(*importInfo, itemIdx);
-                    }
+                    // An active RESTORE on this path may belong to someone else.
+                    // Only cancel the transaction recorded at acceptance.
+                    CancelTransferring(*importInfo, itemIdx);
                     break;
 
                 case EState::BuildIndexes:
                     if (!CancelIndexBuilding(*importInfo, itemIdx)) {
-                        txId = GetActiveBuildIndexId(*importInfo, itemIdx);
+                        const auto txId = GetActiveBuildIndexId(*importInfo, itemIdx);
+                        if (txId != InvalidTxId) {
+                            item.WaitTxId = txId;
+                            Self->PersistImportItemState(db, *importInfo, itemIdx);
+                            CancelIndexBuilding(*importInfo, itemIdx);
+                        }
                     }
                     break;
 
@@ -1943,24 +1954,6 @@ private:
 
                 default:
                     break;
-                }
-
-                if (txId != InvalidTxId) {
-                    item.WaitTxId = txId;
-                    Self->PersistImportItemState(db, *importInfo, itemIdx);
-
-                    switch (item.State) {
-                    case EState::Transferring:
-                        CancelTransferring(*importInfo, itemIdx);
-                        break;
-
-                    case EState::BuildIndexes:
-                        CancelIndexBuilding(*importInfo, itemIdx);
-                        break;
-
-                    default:
-                        break;
-                    }
                 }
             }
             break;
@@ -2461,10 +2454,16 @@ private:
                 break;
             }
 
-            case EState::Transferring:
-                TransferData(*importInfo, i, txId);
+            case EState::Transferring: {
+                TString error;
+                if (!TransferData(*importInfo, i, txId, error)) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    item.State = EState::Cancelled;
+                    return CancelAndPersist(db, importInfo, i, error, "restore destination failed");
+                }
                 itemIdx = i;
                 break;
+            }
 
             case EState::BuildIndexes:
                 BuildIndex(*importInfo, i, txId);
@@ -2555,6 +2554,50 @@ private:
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
 
+        if (item.State == EState::CreateSchemeObject && item.Table) {
+            // Acceptance already saved the path ids. Cancellation may already be waiting
+            // for completion, even if the destination has since been removed.
+            if (record.GetStatus() == NKikimrScheme::StatusAccepted && item.WaitTxId == txId) {
+                if (item.SubState != ESubState::Subscribed) {
+                    SubscribeTx(*importInfo, itemIdx);
+                }
+                return;
+            }
+            if (!IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+                Self->TxIdToImport.erase(txId);
+                return CancelAndPersist(db, importInfo, itemIdx,
+                    "Import destination does not belong to the expected live database", "create destination failed");
+            }
+            if (record.GetPathCreateTxId() || IsIn({
+                    NKikimrScheme::StatusAlreadyExists, NKikimrScheme::StatusAccepted, NKikimrScheme::StatusSuccess
+                }, record.GetStatus())) {
+                Self->TxIdToImport.erase(txId);
+                return CancelAndPersist(db, importInfo, itemIdx,
+                    "Import destination was not created by this import item", "create destination failed");
+            }
+        }
+
+        if (item.State == EState::Transferring) {
+            if (record.GetStatus() == NKikimrScheme::StatusAccepted && item.WaitTxId == txId) {
+                if (importInfo->State == EState::Cancellation) {
+                    return CancelTransferring(*importInfo, itemIdx);
+                }
+                return SubscribeTx(*importInfo, itemIdx);
+            }
+
+            Self->TxIdToImport.erase(txId);
+            const auto* path = Self->PathsById.FindPtr(item.DstPathId);
+            if (path && (*path)->PathState == NKikimrSchemeOp::EPathStateRestore && (*path)->LastTxId != txId) {
+                return CancelAndPersist(db, importInfo, itemIdx,
+                    "Import destination has a RESTORE started outside this import item", "restore destination failed");
+            }
+            if (record.GetStatus() == NKikimrScheme::StatusAccepted || record.GetStatus() == NKikimrScheme::StatusSuccess) {
+                return CancelAndPersist(db, importInfo, itemIdx,
+                    "RESTORE was not accepted for this import item", "restore destination failed");
+            }
+            return CancelAndPersist(db, importInfo, itemIdx, record.GetReason(), "restore proposal failed");
+        }
+
         if (IsCreatedByQuery(item)) {
             // As for created by query objects query must be compiled to execute
             Y_ABORT_UNLESS(item.PreparedCreationQuery);
@@ -2626,13 +2669,11 @@ private:
                     txId = GetActiveFinalizeTxId(*importInfo, itemIdx, cancelResetOnly);
                 } else if (item.State == EState::DropPlaceholder && record.GetPathDropTxId()) {
                     txId = TTxId(record.GetPathDropTxId());
-                } else if (record.GetPathCreateTxId()) {
+                } else if (record.GetPathCreateTxId() && item.State != EState::DropPlaceholder) {
                     txId = TTxId(record.GetPathCreateTxId());
                 } else if (item.State == EState::CreateSchemeObject) {
                     // In case dependency object is being created
                     return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
-                } else if (item.State == EState::Transferring) {
-                    txId = GetActiveRestoreTxId(*importInfo, itemIdx);
                 } else if (item.State == EState::CreateChangefeed) {
                     if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
                         txId = GetActiveCreateChangefeedTxId(*importInfo, itemIdx);
@@ -2686,13 +2727,6 @@ private:
 
         item.WaitTxId = txId;
         Self->PersistImportItemState(db, *importInfo, itemIdx);
-
-        if (importInfo->State != EState::Waiting
-            && item.State == EState::Transferring)
-        {
-            CancelTransferring(*importInfo, itemIdx);
-            return;
-        }
 
         if (item.State == EState::Done || item.State == EState::CreateSchemeObject) {
             UpdateItemDstPathId(db, *importInfo, itemIdx);
@@ -2853,9 +2887,13 @@ private:
         NIceDb::TNiceDb db(txc.DB);
 
         if (importInfo->State == EState::Cancellation) {
-            // The import is being cancelled; this notification belongs to a policy-reset alter
             Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
             auto& item = importInfo->Items.at(itemIdx);
+            if (HasAcceptedTableCreate(item) && item.WaitTxId == txId) {
+                item.WaitTxId = InvalidTxId;
+                item.State = EState::Cancelled;
+                Self->PersistImportItemState(db, *importInfo, itemIdx);
+            }
             if (item.State != EState::FinalizeImport) {
                 if (TryFinishCancelledImport(db, *importInfo)) {
                     SendNotificationsIfFinished(importInfo);
@@ -3016,8 +3054,7 @@ private:
         const TActorContext& ctx)
     {
         if (importInfo->Items.at(itemIdx).State == EState::Done) {
-            // The base table is marked as imported only when all its impl tables are imported.
-            KickParentFinalize(*importInfo, itemIdx, db);
+            ContinueParent(*importInfo, itemIdx, db);
         }
 
         const auto stateCounts = CountItemsByState(importInfo->Items);

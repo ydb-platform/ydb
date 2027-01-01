@@ -187,14 +187,6 @@ struct TRestore {
 
         NIceDb::TNiceDb db(context.GetDB());
 
-        // Save WaitTxId with the restore task in case SchemeShard reboots before OnModifyResult.
-        const auto restoreTxId = context.SS->PathsById.at(pathId)->LastTxId;
-        if (const auto importItem = FindChecksumImportItem(context.SS, restoreTxId, pathId)) {
-            const auto& [info, itemIdx] = *importItem;
-            info->Items.at(itemIdx).WaitTxId = restoreTxId;
-            context.SS->PersistImportItemState(db, *info, itemIdx);
-        }
-
         db.Table<Schema::RestoreTasks>()
             .Key(pathId.OwnerId, pathId.LocalPathId)
             .Update(NIceDb::TUpdate<Schema::RestoreTasks::Task>(restore.SerializeAsString()));

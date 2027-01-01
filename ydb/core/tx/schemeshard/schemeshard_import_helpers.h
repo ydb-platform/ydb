@@ -22,6 +22,8 @@ bool NeedToBuildIndexes(const TImportInfo& importInfo, ui32 itemIdx);
 
 class TSchemeShard;
 
+bool IsInLiveImportDatabase(TSchemeShard* ss, const TImportInfo& importInfo, const TString& destination);
+
 bool ValidateImportDstPath(const TString& dstPath, TSchemeShard* ss, TString& explain);
 
 } // NKikimr::NSchemeShard

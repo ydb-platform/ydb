@@ -4,6 +4,7 @@
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullactor.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompact.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
+#include <ydb/library/testlib/helpers.h>
 
 namespace {
 
@@ -301,7 +302,7 @@ namespace {
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
     }
 
-    ui64 VDiskStripeHeapUsedBytes(TEnvironmentSetup& env, const TActorId& vdiskActorId) {
+    NKikimrVDisk::TVDiskSpaceReport VDiskSpaceReport(TEnvironmentSetup& env, const TActorId& vdiskActorId) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(vdiskActorId.NodeId(), __FILE__, __LINE__);
         auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
         request->Record.SetForceRecalculation(true);
@@ -309,14 +310,14 @@ namespace {
         const auto res = env.WaitForEdgeActorEvent<TEvGetVDiskSpaceReportResponse>(edge);
         const auto& record = res->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
-        return record.GetReport().GetStripeHeap().GetUsedBytes();
+        return record.GetReport();
     }
 
     std::vector<ui64> StripeHeapUsedBytes(TEnvironmentSetup& env, ui32 groupId) {
         const auto info = env.GetGroupInfo(groupId);
         std::vector<ui64> used;
         for (ui32 orderNumber = 0; orderNumber < info->GetTotalVDisksNum(); ++orderNumber) {
-            used.push_back(VDiskStripeHeapUsedBytes(env, info->GetActorId(orderNumber)));
+            used.push_back(VDiskSpaceReport(env, info->GetActorId(orderNumber)).GetStripeHeap().GetUsedBytes());
         }
         return used;
     }
@@ -480,6 +481,79 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GetValues(0).GetCollectStep(), 2);
             });
         }
+    }
+
+    Y_UNIT_TEST_QUAD(DefragMetadataStripes, mixedChunk, deferredCompaction) {
+        TEnvironmentSetup env({
+            .NodeCount = 1,
+            .Erasure = TBlobStorageGroupType::ErasureNone,
+            .FeatureFlags = HeapAllocatorFlag(),
+            .MinHugeBlobInBytes = 128_KB,
+            .PDiskChunkSize = 32_MB,
+            .VDiskHeapAllocatorNumLeadingDisks = Max<ui32>(),
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        env.SetIcbControl(1, "VDiskControls.GarbageThresholdToRunFullCompactionPerMille", deferredCompaction ? 10 : 0);
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const auto disk = info->GetVDiskId(0);
+        const auto actor = info->GetActorId(0);
+
+        // Three large blobs leave room for both metadata SSTs in the first chunk. The fourth needs a second chunk.
+        const TString large(9_MB, 'x');
+        const TString small(1_MB, 'y');
+        const TLogoBlobID survivor(1, 1, 4, 0, small.size(), 0, 1);
+        const TLogoBlobID other(1, 1, 5, 0, large.size(), 0, 1);
+        for (ui32 step = 1; step <= 3; ++step) {
+            env.PutBlob(disk, TLogoBlobID(1, 1, step, 0, large.size(), 0, 1), large);
+        }
+        if (mixedChunk) {
+            env.PutBlob(disk, survivor, small);
+        }
+        env.PutBlob(disk, other, large);
+        env.WithQueueId(disk, NKikimrBlobStorage::PutTabletLog, [&](TActorId queue) {
+            const auto block = env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                queue, 2, 7, disk, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(block->Record.GetStatus(), NKikimrProto::OK);
+            const auto gc = env.SyncQuery<TEvBlobStorage::TEvVCollectGarbageResult, TEvBlobStorage::TEvVCollectGarbage>(
+                queue, 1, 1, 1, 0, true, 1, 3, true, nullptr, nullptr, disk, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(gc->Record.GetStatus(), NKikimrProto::OK);
+        });
+        env.SyncQuery<TEvCompactVDiskResult, TEvCompactVDisk>(actor,
+            Mask(EHullDbType::Blocks) | Mask(EHullDbType::Barriers), TEvCompactVDisk::EMode::FRESH_ONLY);
+        env.CompactVDisk(actor);
+        const auto before = VDiskSpaceReport(env, actor);
+        UNIT_ASSERT_VALUES_EQUAL(before.GetStripeHeap().GetChunkCount(), 2);
+        UNIT_ASSERT(before.GetBlocks().GetStripedBytes());
+        UNIT_ASSERT(before.GetBarriers().GetStripedBytes());
+
+        const auto res = env.SyncQuery<TEvBlobStorage::TEvVDefragResult, TEvBlobStorage::TEvVDefrag>(actor, disk, false);
+        UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(res->Record.GetRewrittenRecs(), mixedChunk ? 1 : 0);
+        if (mixedChunk && deferredCompaction) {
+            env.CompactVDisk(actor); // release the obsolete huge blob reference
+        }
+        const auto after = VDiskSpaceReport(env, actor);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetStripeHeap().GetChunkCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetStripeHeap().GetLockedFreeBytes(), 0);
+
+        env.RestartNode(actor.NodeId());
+        env.Sim(TDuration::Seconds(30));
+        if (mixedChunk) {
+            env.CheckBlob(actor, disk, survivor, small);
+        }
+        env.CheckBlob(actor, disk, other, large);
+        env.WithQueueId(disk, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+            const auto block = env.SyncQuery<TEvBlobStorage::TEvVGetBlockResult, TEvBlobStorage::TEvVGetBlock>(
+                queue, 2, disk, TInstant::Max());
+            UNIT_ASSERT_VALUES_EQUAL(block->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(block->Record.GetGeneration(), 7);
+            const auto barrier = env.SyncQuery<TEvBlobStorage::TEvVGetBarrierResult, TEvBlobStorage::TEvVGetBarrier>(
+                queue, disk, TKeyBarrier::First(), TKeyBarrier::Inf(), nullptr, true);
+            UNIT_ASSERT_VALUES_EQUAL(barrier->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(barrier->Record.ValuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(barrier->Record.GetValues(0).GetCollectStep(), 3);
+        });
     }
 
     Y_UNIT_TEST(MetadataCompactionFromStripeToChunks) {

@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/common/blob_refcounter.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_blob_encoder.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_util.h>
@@ -130,6 +131,10 @@ public:
 
     static TUserInfo& GetOrCreateUserInfo(TPartition& partition, const TString& user, const TActorContext& ctx) {
         return partition.UsersInfoStorage->GetOrCreate(user, ctx);
+    }
+
+    static void RemoveUserInfo(TPartition& partition, const TString& user, const TActorContext& ctx) {
+        partition.UsersInfoStorage->Remove(user, ctx);
     }
 
     static ui64 GetStartOffset(TPartition& partition) {
@@ -10917,6 +10922,95 @@ Y_UNIT_TEST(PopFrontHeadKeySyncsHeadWithRemainingHeadKeys) {
     encoder.Head.GetBatch(0).UnpackTo(&remaining);
     UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 1u);
     UNIT_ASSERT_VALUES_EQUAL(remaining[0].Data[0], 'b');
+}
+
+Y_UNIT_TEST_F(MemoryUsageOfConsumers, TPartitionFixture) {
+    auto* partition = CreatePartition();
+
+    bool done = false;
+    auto probe = [&](const TActorContext& ctx) {
+        // The windows of the partition are allocated in the heap
+        const ui64 initial = partition->GetMemoryUsage();
+        UNIT_ASSERT_GE(initial, sizeof(TPartition) + 2 * AVG_WINDOWS_BUCKETS * sizeof(ui64));
+
+        auto& userInfo = TPartitionTestWrapper::GetOrCreateUserInfo(*partition, "memory-consumer", ctx);
+        const ui64 withConsumer = partition->GetMemoryUsage();
+        UNIT_ASSERT_GE(withConsumer, initial + sizeof(TUserInfo) + AVG_WINDOWS_BUCKETS * sizeof(ui64));
+
+        constexpr ui64 itemBytes = 3 * sizeof(ui64);
+        const TInstant now = ctx.Now();
+        for (ui64 offset = 0; offset < 100; ++offset) {
+            userInfo.AddTimestampToCache(offset, now, now, false, now);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(partition->GetMemoryUsage(), withConsumer + 100 * itemBytes);
+
+        userInfo.Offset = 60;
+        UNIT_ASSERT(userInfo.UpdateTimestampFromCache());
+        UNIT_ASSERT_VALUES_EQUAL(partition->GetMemoryUsage(), withConsumer + 40 * itemBytes);
+
+        // The cache is limited
+        for (ui64 offset = 100; offset < 2 * MAX_USER_TS_CACHE_SIZE; ++offset) {
+            userInfo.AddTimestampToCache(offset, now, now, false, now);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(partition->GetMemoryUsage(), withConsumer + MAX_USER_TS_CACHE_SIZE * itemBytes);
+
+        TPartitionTestWrapper::RemoveUserInfo(*partition, "memory-consumer", ctx);
+        UNIT_ASSERT_VALUES_EQUAL(partition->GetMemoryUsage(), initial);
+        done = true;
+    };
+    Ctx->Runtime->Register(new TPartitionMethodTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] { return done; };
+    Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
+}
+
+Y_UNIT_TEST_F(MemoryUsageOfKeyCompaction, TPartitionFixture) {
+    auto* partition = CreatePartition();
+
+    bool done = false;
+    auto probe = [&](const TActorContext&) {
+        constexpr ui64 keysCount = 100;
+        constexpr ui64 keyLength = 1000;
+
+        auto addKeys = [&](TPartitionCompaction::TReadState& state, ui64 firstOffset) {
+            THashMap<ui64, TString> keys;
+            for (ui64 i = 0; i < keysCount; ++i) {
+                TString key = ToString(i);
+                key += TString(keyLength - key.size(), 'k');
+                keys.emplace(firstOffset + i, std::move(key));
+            }
+            state.BatchKeysRequestsInflight = 1;
+            NBatching::TEvProcessBatchKeysResult::TPtr ev = static_cast<TEventHandle<NBatching::TEvProcessBatchKeysResult>*>(
+                new IEventHandle(TActorId(), TActorId(), new NBatching::TEvProcessBatchKeysResult(std::move(keys))));
+            state.ProcessResponse(ev);
+        };
+
+        TPartitionCompaction::TReadState readState(0, partition);
+        UNIT_ASSERT_VALUES_EQUAL(readState.GetMemoryUsage(), 0);
+        addKeys(readState, 0);
+        const ui64 usage = readState.GetMemoryUsage();
+        UNIT_ASSERT_GE(usage, keysCount * keyLength);
+        // The same keys are overwritten
+        addKeys(readState, keysCount);
+        UNIT_ASSERT_VALUES_EQUAL(readState.TopicData.size(), keysCount);
+        UNIT_ASSERT_VALUES_EQUAL(readState.GetMemoryUsage(), usage);
+
+        TKeyCompactionCounters counters;
+        TPartitionCompaction::TCompactState compactState(readState.GetData(), 0, 2 * keysCount, partition, &counters);
+        const ui64 compactUsage = compactState.GetMemoryUsage();
+        UNIT_ASSERT_GE(compactUsage, usage);
+        compactState.RequestBytes = 1_MB;
+        UNIT_ASSERT_VALUES_EQUAL(compactState.GetMemoryUsage(), compactUsage + 1_MB);
+        done = true;
+    };
+    Ctx->Runtime->Register(new TPartitionMethodTestActor(Ctx->Edge, std::move(probe)));
+
+    TDispatchOptions options;
+    options.CustomFinalCondition = [&] { return done; };
+    Ctx->Runtime->DispatchEvents(options, TDuration::Seconds(5));
+    UNIT_ASSERT(done);
 }
 
 } // End of suite

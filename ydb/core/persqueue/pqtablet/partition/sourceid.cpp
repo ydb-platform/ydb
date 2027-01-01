@@ -336,6 +336,7 @@ void TSourceIdStorage::DeregisterSourceId(const TString& sourceId) {
 
     auto jt = SourceIdOwners.find(sourceId);
     if (jt != SourceIdOwners.end()) {
+        SourceIdOwnersBytes -= jt->second.size();
         OwnersToDrop.push_back(jt->second);
         SourceIdOwners.erase(jt);
     }
@@ -407,6 +408,7 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
         // save owners to drop and delete records from map
         auto it = SourceIdOwners.find(t.second);
         if (it != SourceIdOwners.end()) {
+            SourceIdOwnersBytes -= it->second.size();
             OwnersToDrop.push_back(it->second);
             SourceIdOwners.erase(it);
         }
@@ -460,7 +462,9 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
         }
     }
 
-    const bool res = SourceIdsByOffset[sourceIdInfo.Explicit].emplace(sourceIdInfo.Offset, sourceId).second;
+    // Use the stored string if there is one: it shares the buffer, unlike the string from a new message
+    const TString& storedSourceId = it != InMemorySourceIds.end() ? it->first : sourceId;
+    const bool res = SourceIdsByOffset[sourceIdInfo.Explicit].emplace(sourceIdInfo.Offset, storedSourceId).second;
     YDB_LOG_ENSURE(res);
 
     if (sourceIdInfo.Explicit) {
@@ -494,13 +498,15 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
 }
 
 ui64 TSourceIdStorage::GetMemoryUsage() const {
-    // The same string is shared by InMemorySourceIds and SourceIdsByOffset, so its bytes are counted once.
+    // The same string is shared by InMemorySourceIds, SourceIdsByOffset and SourceIdOwners, so its bytes are counted once.
     static constexpr ui64 entryBytes = sizeof(TSourceIdMap::value_type) + HASH_NODE_OVERHEAD_BYTES
         + sizeof(std::pair<ui64, TString>) + TREE_NODE_OVERHEAD_BYTES
         + STRING_HEAP_OVERHEAD_BYTES;
-    static constexpr ui64 ownerBytes = sizeof(std::pair<const TString, TString>) + HASH_NODE_OVERHEAD_BYTES;
+    static constexpr ui64 ownerBytes = sizeof(std::pair<const TString, TString>) + HASH_NODE_OVERHEAD_BYTES
+        + STRING_HEAP_OVERHEAD_BYTES;
 
-    return SourceIdsBytes + InMemorySourceIds.size() * entryBytes + SourceIdOwners.size() * ownerBytes;
+    return SourceIdsBytes + InMemorySourceIds.size() * entryBytes
+        + SourceIdOwnersBytes + SourceIdOwners.size() * ownerBytes;
 }
 
 void TSourceIdStorage::RegisterSourceIdOwner(const TString& sourceId, const TStringBuf& ownerCookie) {
@@ -509,7 +515,16 @@ void TSourceIdStorage::RegisterSourceIdOwner(const TString& sourceId, const TStr
         return;
     }
     // owner cookie could be deleted in main object - so we should copy it
-    SourceIdOwners[sourceId] = ownerCookie;
+    auto it = SourceIdOwners.find(sourceId);
+    if (it == SourceIdOwners.end()) {
+        const auto jt = InMemorySourceIds.find(sourceId);
+        it = SourceIdOwners.emplace(jt != InMemorySourceIds.end() ? jt->first : sourceId, TString()).first;
+    }
+    if (it->second != ownerCookie) {
+        SourceIdOwnersBytes += ownerCookie.size();
+        SourceIdOwnersBytes -= it->second.size();
+        it->second = ownerCookie;
+    }
 }
 
 void TSourceIdStorage::MarkOwnersForDeletedSourceId(THashMap<TString, TOwnerInfo>& owners) {

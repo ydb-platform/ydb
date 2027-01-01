@@ -69,6 +69,7 @@ public:
 
         ui64 NextPartNo = 0;
         THashMap<TString, ui64> TopicData; //Key -> Offset
+        ui64 TopicDataKeysBytes = 0; // total length of the keys of TopicData
         TMaybe<ui64> SkipOffset;
         ui64 BatchKeysRequestsInflight = 0;
 
@@ -85,6 +86,10 @@ public:
         THashMap<TString, ui64>&& GetData();
         ui64 GetLastOffset();
         void UpdateConfig(ui64 maxBurst, ui64 readQuota); //ToDo;
+        ui64 GetMemoryUsage() const;
+
+    private:
+        void AddKey(const TString& key, ui64 offset);
     };
 
     struct TCompactState : TLogPrefix {
@@ -96,6 +101,7 @@ public:
 
         ui64 MaxOffset;
         THashMap<TString, ui64> TopicData;
+        ui64 TopicDataKeysBytes = 0; // total length of the keys of TopicData
         TPartition* PartitionActor;
 
         TMaybe<ui64> LastProcessedOffset; // for ui
@@ -105,6 +111,7 @@ public:
         bool Failure = false;
 
         THolder<TEvKeyValue::TEvRequest> Request;
+        ui64 RequestBytes = 0; // blobs in Request, they are held until the response
 
         TMaybe<NKikimrClient::TCmdReadResult::TResult> CurrentMessage;
         TMaybe<TBatch> LastBatch;
@@ -144,6 +151,7 @@ public:
         void SendCommit(ui64 cookie);
         void SaveLastBatch();
         void UpdateDataKeysBody();
+        ui64 GetMemoryUsage() const;
     };
 
     EStep Step = EStep::PENDING;
@@ -166,6 +174,8 @@ public:
     void ProcessResponse(NBatching::TEvProcessBatchKeysResult::TPtr& ev);
 
     TKeyCompactionCounters GetCounters() const;
+    // Estimate of the memory held by the current compaction cycle. O(1).
+    ui64 GetMemoryUsage() const;
     void UpdateSizeCounters();
 };
 

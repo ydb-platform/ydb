@@ -10,6 +10,7 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/pqtablet/common/event_helpers.h>
 #include <ydb/core/persqueue/public/pqdata_transaction_compat.h>
 #include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
@@ -398,18 +399,20 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , HasDataReqNum(0)
     , WriteQuotaTrackerActor(writeQuoterActorId)
     , BatchProcessorActor(batchProcessorActorId)
-    , AvgWriteBytes{{TDuration::Seconds(1), 1000}, {TDuration::Minutes(1), 1000}, {TDuration::Hours(1), 2000}, {TDuration::Days(1), 2000}}
-    , AvgReadBytes(TDuration::Minutes(1), 1000)
-    , AvgReadMessages(TDuration::Minutes(1), 1000)
-    , AvgQuotaBytes{{TDuration::Seconds(1), 1000}, {TDuration::Minutes(1), 1000}, {TDuration::Hours(1), 2000}, {TDuration::Days(1), 2000}}
-    , AvgQuotaMessages(TDuration::Minutes(1), 1000)
+    , AvgWriteBytes{{TDuration::Seconds(1), SECOND_WINDOW_BUCKETS}, {TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS},
+                    {TDuration::Hours(1), HOUR_WINDOW_BUCKETS}, {TDuration::Days(1), DAY_WINDOW_BUCKETS}}
+    , AvgReadBytes(TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS)
+    , AvgReadMessages(TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS)
+    , AvgQuotaBytes{{TDuration::Seconds(1), SECOND_WINDOW_BUCKETS}, {TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS},
+                    {TDuration::Hours(1), HOUR_WINDOW_BUCKETS}, {TDuration::Days(1), DAY_WINDOW_BUCKETS}}
+    , AvgQuotaMessages(TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS)
     , ReservedSize(0)
     , Channel(0)
     , NumChannels(numChannels)
     , WriteBufferIsFullCounter(nullptr)
-    , WriteLagMs(TDuration::Minutes(1), 100)
-    , WriteInitThrottledMs(TDuration::Minutes(1), 100)
-    , WriteInitSessions(TDuration::Seconds(1), 1000)
+    , WriteLagMs(TDuration::Minutes(1), LAG_WINDOW_BUCKETS)
+    , WriteInitThrottledMs(TDuration::Minutes(1), LAG_WINDOW_BUCKETS)
+    , WriteInitSessions(TDuration::Seconds(1), SECOND_WINDOW_BUCKETS)
     , LastEmittedHeartbeat(TRowVersion::Min())
     , LastEmittedSchemaChange(TRowVersion::Min())
     , SamplingControl(samplingControl)
@@ -710,8 +713,25 @@ TInstant TPartition::GetEndWriteTimestamp() const {
     return EndWriteTimestamp;
 }
 
+void TPartition::UpdateConfigMemoryUsage() {
+    ConfigMemoryUsage = Config.SpaceUsedLong() + TabletConfig.SpaceUsedLong() + PartitionGraph.GetMemoryUsage();
+}
+
 ui64 TPartition::GetMemoryUsage() const {
+    // AvgWriteBytes, AvgQuotaBytes; AvgReadBytes, AvgReadMessages, AvgQuotaMessages;
+    // WriteLagMs, WriteInitThrottledMs; WriteInitSessions
+    static constexpr ui64 windowsBytes = sizeof(ui64) * (2 * AVG_WINDOWS_BUCKETS + 3 * MINUTE_WINDOW_BUCKETS
+        + 2 * LAG_WINDOW_BUCKETS + SECOND_WINDOW_BUCKETS);
+    // The name of the owner and the cookie (the name, a guid and a generation). Their real length is not tracked.
+    static constexpr ui64 ownerStringsBytes = 2 * STRING_HEAP_OVERHEAD_BYTES + 128;
+    static constexpr ui64 ownerBytes = sizeof(decltype(Owners)::value_type) + HASH_NODE_OVERHEAD_BYTES + ownerStringsBytes;
+
     return sizeof(TPartition)
+        + windowsBytes
+        + ConfigMemoryUsage
+        + Owners.size() * ownerBytes
+        + (UsersInfoStorage ? UsersInfoStorage->GetMemoryUsage() : 0)
+        + (Compacter ? Compacter->GetMemoryUsage() : 0)
         + BlobEncoder.GetMemoryUsage()
         + CompactionBlobEncoder.GetMemoryUsage()
         + WriteInflightSize
@@ -4340,6 +4360,7 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
+    UpdateConfigMemoryUsage();
 
     if (!IsActive()) {
         for (const auto& w : PendingSchemaChangeResponses) {

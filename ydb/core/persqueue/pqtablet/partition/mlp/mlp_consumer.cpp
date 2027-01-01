@@ -179,6 +179,7 @@ TConsumerActor::TConsumerActor(
     , PartitionActorId(partitionActorId)
     , PartitionGeneration(partitionGeneration)
     , TopicConfig(topicConfig)
+    , TopicConfigMemoryUsage(TopicConfig.SpaceUsedLong())
     , Config(config)
     , RetentionPeriod(retentionPeriod)
     , PartitionEndOffset(partitionEndOffset)
@@ -566,6 +567,7 @@ void TConsumerActor::Handle(TEvPQ::TEvMLPConsumerUpdateConfig::TPtr& ev) {
         {"r", ev->Get()->Config.GetGeneration()});
 
     TopicConfig = std::move(ev->Get()->TopicConfig);
+    TopicConfigMemoryUsage = TopicConfig.SpaceUsedLong();
     Config = std::move(ev->Get()->Config);
     RetentionPeriod = std::move(ev->Get()->RetentionPeriod);
     DetailedMetricsRoot = std::move(ev->Get()->DetailedMetricsRoot);

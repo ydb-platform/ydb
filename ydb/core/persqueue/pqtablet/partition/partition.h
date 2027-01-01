@@ -584,6 +584,7 @@ private:
     ::NMonitoring::TDynamicCounterPtr GetPerPartitionCounterSubgroup() const;
     void SetupDetailedMetrics();
     void ResetDetailedMetrics();
+    void UpdateConfigMemoryUsage();
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -840,6 +841,7 @@ private:
     const TString DCId;
 
     TPartitionGraph PartitionGraph;
+    ui64 ConfigMemoryUsage = 0; // Config, TabletConfig and PartitionGraph, it is calculated when they change
     TPartitionSourceManager SourceManager;
 
     struct TSourceIdPostPersistInfo {

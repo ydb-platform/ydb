@@ -94,6 +94,7 @@ private:
     TSourceIdMap InMemorySourceIds;
     ui64 SourceIdsBytes = 0; // total length of the keys of InMemorySourceIds
     THashMap<TString, TString> SourceIdOwners;
+    ui64 SourceIdOwnersBytes = 0; // total length of the values of SourceIdOwners
     TVector<TString> OwnersToDrop;
     TSet<std::pair<ui64, TString>> SourceIdsByOffset[2];
     // used to track heartbeats

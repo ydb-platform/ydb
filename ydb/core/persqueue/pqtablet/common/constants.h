@@ -22,4 +22,13 @@ constexpr ui64 HASH_NODE_OVERHEAD_BYTES = sizeof(void*);     // pointer to the n
 constexpr ui64 TREE_NODE_OVERHEAD_BYTES = 4 * sizeof(void*); // color, parent and two children
 constexpr ui64 STRING_HEAP_OVERHEAD_BYTES = 32;              // refcount, length, capacity and allocator header
 
+// Number of buckets in the sliding windows of partitions and consumers. Each bucket takes 8 bytes of the heap.
+constexpr ui32 SECOND_WINDOW_BUCKETS = 1000;
+constexpr ui32 MINUTE_WINDOW_BUCKETS = 1000;
+constexpr ui32 HOUR_WINDOW_BUCKETS = 2000;
+constexpr ui32 DAY_WINDOW_BUCKETS = 2000;
+constexpr ui32 LAG_WINDOW_BUCKETS = 100;
+// A set of the second, minute, hour and day windows
+constexpr ui32 AVG_WINDOWS_BUCKETS = SECOND_WINDOW_BUCKETS + MINUTE_WINDOW_BUCKETS + HOUR_WINDOW_BUCKETS + DAY_WINDOW_BUCKETS;
+
 }

@@ -763,6 +763,28 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
     }
 
+    Y_UNIT_TEST(SourceIdStorageMemoryUsageOfOwners) {
+        TSourceIdStorage storage;
+        const TString sourceId = TestSourceId(1);
+        storage.RegisterSourceId(sourceId, 1, 10, TInstant::Seconds(100));
+        const ui64 withoutOwner = storage.GetMemoryUsage();
+
+        storage.RegisterSourceIdOwner(sourceId, "default"); // it is not stored
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withoutOwner);
+
+        storage.RegisterSourceIdOwner(sourceId, TString(100, 'o'));
+        const ui64 withOwner = storage.GetMemoryUsage();
+        UNIT_ASSERT_GT(withOwner, withoutOwner + 100);
+
+        storage.RegisterSourceIdOwner(sourceId, TString(100, 'o'));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withOwner);
+        storage.RegisterSourceIdOwner(sourceId, TString(30, 'p'));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withOwner - 70);
+
+        storage.DeregisterSourceId(sourceId);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+    }
+
 } // TSourceIdTests
 
 } // namespace NKikimr::NPQ

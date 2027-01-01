@@ -449,6 +449,19 @@ bool TPartitionGraph::Node::IsParent(ui32 partitionId) const {
     });
 }
 
+ui64 TPartitionGraph::GetMemoryUsage() const {
+    static constexpr ui64 mapNodeBytes = sizeof(decltype(Partitions)::value_type) + 2 * sizeof(void*); // next, hash
+    static constexpr ui64 setNodeBytes = 5 * sizeof(void*); // value, color, parent and two children
+
+    ui64 result = Partitions.size() * mapNodeBytes;
+    for (const auto& [_, node] : Partitions) {
+        result += node.From.size() + node.To.size()
+            + (node.DirectParents.capacity() + node.DirectChildren.capacity()) * sizeof(Node*)
+            + (node.AllParents.size() + node.AllChildren.size()) * setNodeBytes;
+    }
+    return result;
+}
+
 TPartitionGraph MakePartitionGraph(const NKikimrPQ::TPQTabletConfig& config) {
     return TPartitionGraph(BuildGraph<NKikimrPQ::TPQTabletConfig::TPartition>(config.GetAllPartitions()));
 }

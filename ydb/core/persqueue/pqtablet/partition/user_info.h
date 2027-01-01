@@ -90,6 +90,8 @@ struct TUserInfo: public TUserInfoBase, public TAtomicRefCount<TUserInfo> {
         const std::optional<TString>& committedMetadata = std::nullopt,
         bool exportCounters = true
     );
+    TUserInfo(const TUserInfo&) = delete;
+    ~TUserInfo();
 
     void ForgetSubscription(i64 endOffset, const TInstant& now);
     void UpdateReadingState();
@@ -147,6 +149,8 @@ public:
     //cache is used for storing WriteTime;CreateTime for offsets.
     //When client will commit to new position, timestamps for this offset could be in cache - not insane client should read data before commit
     std::deque<std::pair<ui64, std::pair<TInstant, TInstant>>> Cache;
+    // The total size of the caches of all consumers, it is shared with TUsersInfoStorage
+    std::shared_ptr<ui64> TotalCacheSize;
 
     bool HasReadRule = false;
     std::optional<TTabletLabeledCountersBase> LabeledCounters;
@@ -263,6 +267,8 @@ public:
     TInstant GetLastReadMetricsUpdateTime() const;
     void SetLastReadMetricsUpdateTime(TInstant time);
 
+    ui64 GetMemoryUsage() const;
+
 private:
 
     TIntrusivePtr<TUserInfo> CreateUserInfo(const TActorContext& ctx,
@@ -290,6 +296,7 @@ private:
 private:
     THashMap<TString, TIntrusivePtr<TUserInfo>> UsersInfo;
     THashMap<TString, TIntrusivePtr<TUserInfo>> ImportantExtUsersInfoSlice;
+    std::shared_ptr<ui64> TotalCacheSize = std::make_shared<ui64>(0);
 
     const TString DCId;
     NPersQueue::TTopicConverterPtr TopicConverter;

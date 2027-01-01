@@ -147,4 +147,22 @@ Y_UNIT_TEST_SUITE(TPartitionGraphTest) {
         UNIT_ASSERT_VALUES_EQUAL(traversed.size(), 32);
         UNIT_ASSERT(!traversed.contains(100000));
     }
+
+    Y_UNIT_TEST(MemoryUsage) {
+        UNIT_ASSERT_VALUES_EQUAL(TPartitionGraph().GetMemoryUsage(), 0);
+
+        auto makeGraph = [](ui32 partitions, size_t boundLength) {
+            NKikimrPQ::TPQTabletConfig config;
+            for (ui32 i = 0; i < partitions; ++i) {
+                auto* partition = config.AddAllPartitions();
+                partition->SetPartitionId(i);
+                partition->MutableKeyRange()->SetFromBound(TString(boundLength, 'a'));
+            }
+            return MakePartitionGraph(config);
+        };
+        const ui64 usage = makeGraph(100, 0).GetMemoryUsage();
+        UNIT_ASSERT_GE(usage, 100 * sizeof(TPartitionGraph::Node));
+        UNIT_ASSERT_VALUES_EQUAL(makeGraph(200, 0).GetMemoryUsage(), 2 * usage);
+        UNIT_ASSERT_VALUES_EQUAL(makeGraph(100, 50).GetMemoryUsage(), usage + 100 * 50);
+    }
 }

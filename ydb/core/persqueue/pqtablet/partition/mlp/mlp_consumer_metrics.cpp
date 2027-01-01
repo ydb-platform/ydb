@@ -47,7 +47,7 @@ void TConsumerActor::UpdateMetrics() {
     CPUUsageMetric = 0;
 
     Send(PartitionActorId, new TEvPQ::TEvMLPConsumerState(UseForReading(), std::move(counters),
-        sizeof(TConsumerActor) + Storage->GetMemoryUsage()));
+        sizeof(TConsumerActor) + TopicConfigMemoryUsage + Storage->GetMemoryUsage()));
 
     if (DetailedMetrics) {
         DetailedMetrics->UpdateMetrics(metrics);

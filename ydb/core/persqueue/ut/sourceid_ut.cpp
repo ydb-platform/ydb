@@ -729,6 +729,40 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         UNIT_ASSERT_VALUES_EQUAL(it->second.Offset, 10);
     }
 
+    Y_UNIT_TEST(SourceIdStorageMemoryUsage) {
+        TSourceIdStorage storage;
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+
+        const TString shortId = TestSourceId(1);
+        const TString longId = shortId + TString(1000, 'x');
+
+        storage.RegisterSourceId(shortId, 1, 10, TInstant::Seconds(100));
+        const ui64 oneShort = storage.GetMemoryUsage();
+        UNIT_ASSERT_GT(oneShort, shortId.size() + sizeof(TSourceIdInfo));
+
+        // An update of the known source id does not change the usage
+        storage.RegisterSourceId(shortId, 2, 11, TInstant::Seconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), oneShort);
+
+        storage.RegisterSourceId(longId, 1, 12, TInstant::Seconds(300));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 2 * oneShort + 1000);
+
+        // The oldest source id is dropped by the count limit
+        auto request = MakeHolder<TEvKeyValue::TEvRequest>();
+        NKikimrPQ::TPartitionConfig config;
+        config.SetSourceIdLifetimeSeconds(TDuration::Hours(1).Seconds());
+        config.SetSourceIdMaxCounts(1);
+        UNIT_ASSERT(storage.DropOldSourceIds(request.Get(), TInstant::Seconds(300), 100, TPartitionId(TestPartition), config));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), oneShort + 1000);
+
+        storage.DeregisterSourceId(longId);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+
+        storage.RegisterSourceId(shortId, 3, 20, TInstant::Seconds(400));
+        storage.ExtractInMemorySourceIds();
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+    }
+
 } // TSourceIdTests
 
 } // namespace NKikimr::NPQ

@@ -41,6 +41,7 @@ public:
     TString GetFirstActualWAL() const;
 
     const std::deque<TMessage>& GetQueue() const;
+    ui64 GetMemoryUsage() const;
 
     ui64 NextMessageIdDeduplicatorWAL = 1;
 

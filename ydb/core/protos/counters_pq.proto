@@ -70,6 +70,8 @@ enum ESimpleCounters {
 
     COUNTER_PQ_TABLET_TX_COMPLETE_LAG = 7                            [(CounterOpts) = {Name: "TxCompleteLag"}];
     COUNTER_PQ_TABLET_TX_IN_FLY = 8                                  [(CounterOpts) = {Name: "TxInFly"}];
+
+    COUNTER_PQ_TABLET_PARTITIONS_MEMORY = 9                          [(CounterOpts) = {Name: "PartitionsMemoryBytes"}];
 }
 
 enum EPercentileCounters {

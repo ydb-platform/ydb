@@ -18,6 +18,7 @@ struct TPartitionInfo {
     bool InitDone;
     THashMap<TString, TTabletLabeledCountersBase> LabeledCounters;
     size_t ReservedBytes = 0;
+    ui64 MemoryUsage = 0; // the last value reported by the partition
 
     struct TPendingRequest {
         TPendingRequest(ui64 cookie,

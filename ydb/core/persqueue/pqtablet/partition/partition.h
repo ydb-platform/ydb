@@ -613,6 +613,8 @@ public:
     // The size of the storage that usud by the partition. That included combination of the reserver and realy persisted data.
     ui64 StorageSize(const TActorContext& ctx) const;
     ui64 UsedReserveSize(const TActorContext& ctx) const;
+    // Estimate of the memory held by the partition, without the blob cache (it is accounted by the tablet). O(1).
+    ui64 GetMemoryUsage() const;
 
     TInstant GetEndWriteTimestamp() const; // For tests only
     bool IsTopicRetentionDeleteLastBlobEnabled() const {

@@ -1,5 +1,7 @@
 #include "sourceid.h"
 
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
+
 #include <util/generic/algorithm.h>
 #include <util/generic/size_literals.h>
 #include <ydb/library/actors/core/log.h>
@@ -329,6 +331,7 @@ void TSourceIdStorage::DeregisterSourceId(const TString& sourceId) {
     }
 
     SourceIdsByOffset[it->second.Explicit].erase(std::make_pair(it->second.Offset, sourceId));
+    SourceIdsBytes -= it->first.size();
     InMemorySourceIds.erase(it);
 
     auto jt = SourceIdOwners.find(sourceId);
@@ -397,6 +400,7 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
         // delete sourceId from memory
         size_t res = InMemorySourceIds.erase(t.second);
         YDB_LOG_ENSURE(res == 1);
+        SourceIdsBytes -= t.second.size();
         // delete sourceID from offsets
         res = SourceIdsByOffset[0].erase(t);
         YDB_LOG_ENSURE(res == 1);
@@ -483,7 +487,20 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
         ApplySchemaChange(sourceId, schemaChange->Version);
     }
 
+    if (it == InMemorySourceIds.end()) {
+        SourceIdsBytes += sourceId.size();
+    }
     InMemorySourceIds[sourceId] = std::move(sourceIdInfo);
+}
+
+ui64 TSourceIdStorage::GetMemoryUsage() const {
+    // The same string is shared by InMemorySourceIds and SourceIdsByOffset, so its bytes are counted once.
+    static constexpr ui64 entryBytes = sizeof(TSourceIdMap::value_type) + HASH_NODE_OVERHEAD_BYTES
+        + sizeof(std::pair<ui64, TString>) + TREE_NODE_OVERHEAD_BYTES
+        + STRING_HEAP_OVERHEAD_BYTES;
+    static constexpr ui64 ownerBytes = sizeof(std::pair<const TString, TString>) + HASH_NODE_OVERHEAD_BYTES;
+
+    return SourceIdsBytes + InMemorySourceIds.size() * entryBytes + SourceIdOwners.size() * ownerBytes;
 }
 
 void TSourceIdStorage::RegisterSourceIdOwner(const TString& sourceId, const TStringBuf& ownerCookie) {

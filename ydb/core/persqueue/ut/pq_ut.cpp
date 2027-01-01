@@ -1,5 +1,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#include <ydb/core/mind/local.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
@@ -12,6 +13,7 @@
 #include <ydb/core/security/ticket_parser.h>
 #include <ydb/core/tx/tx_processing.h>
 
+#include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
@@ -527,6 +529,64 @@ Y_UNIT_TEST(TestCompaction) {
 
         PQGetPartInfo(0, 4 + 1, tc);
     });
+}
+
+Y_UNIT_TEST(TabletReportsMemoryUsage) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100'000);
+
+    std::optional<ui64> tabletMemory; // the metric which is sent to Hive
+    auto metricsObserver = tc.Runtime->AddObserver<TEvLocal::TEvTabletMetrics>([&](auto& ev) {
+        const auto& values = ev->Get()->ResourceValues;
+        if (ev->Get()->TabletId == tc.TabletId && values.HasMemory()) {
+            tabletMemory = values.GetMemory();
+        }
+    });
+
+    THashMap<ui32, ui64> partitionsMemory;
+    auto countersObserver = tc.Runtime->AddObserver<TEvPQ::TEvPartitionCounters>([&](auto& ev) {
+        partitionsMemory[ev->Get()->Partition.InternalPartitionId] =
+            ev->Get()->Counters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Get();
+    });
+
+    auto waitFor = [&](std::function<bool()> condition, const TString& description) {
+        TDispatchOptions options;
+        options.CustomFinalCondition = condition;
+        tc.Runtime->DispatchEvents(options, TDuration::Minutes(3));
+        UNIT_ASSERT_C(condition(), description << ", tablet memory " << tabletMemory.value_or(0));
+    };
+
+    PQTabletPrepare({.partitions = 2}, {}, tc);
+    // The first tablet was started while the runtime dropped scheduled events, so its executor does not report periodically
+    PQTabletRestart(tc);
+    partitionsMemory.clear();
+    tabletMemory.reset();
+
+    waitFor([&] { return partitionsMemory.size() == 2; }, "partitions have not reported their memory");
+    ui64 partitionsTotal = 0;
+    for (const auto& [partition, memory] : partitionsMemory) {
+        UNIT_ASSERT_GE_C(memory, sizeof(TPartition), "partition " << partition);
+        partitionsTotal += memory;
+    }
+
+    waitFor([&] { return tabletMemory.value_or(0) > partitionsTotal + 100_KB; }, "memory of the partitions is not reported");
+    const ui64 memoryBeforeWrite = *tabletMemory;
+    UNIT_ASSERT_LT(memoryBeforeWrite, 2_MB);
+
+    constexpr ui64 messageSize = 400_KB;
+    constexpr ui64 messageCount = 10;
+    TVector<std::pair<ui64, TString>> data;
+    for (ui64 seqNo = 1; seqNo <= messageCount; ++seqNo) {
+        data.emplace_back(seqNo, TString(messageSize, 'x'));
+    }
+    CmdWrite(0, "sourceid", data, tc, false, {}, true);
+
+    // There is no activity after the write, but the blobs stay in the cache
+    waitFor([&] {
+        return *tabletMemory >= memoryBeforeWrite + messageCount * messageSize;
+    }, TStringBuilder() << "written data is not reported, memory before write " << memoryBeforeWrite);
 }
 
 // Regression for https://github.com/ydb-platform/ydb/issues/49436:

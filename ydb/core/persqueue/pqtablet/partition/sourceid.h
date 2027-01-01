@@ -63,8 +63,10 @@ public:
     TSourceIdMap ExtractInMemorySourceIds() {
         auto ret = std::move(InMemorySourceIds);
         InMemorySourceIds = {};
+        SourceIdsBytes = 0;
         return ret;
     }
+    ui64 GetMemoryUsage() const;
 
     template <typename... Args>
     void RegisterSourceId(const TString& sourceId, Args&&... args) {
@@ -90,6 +92,7 @@ private:
 
 private:
     TSourceIdMap InMemorySourceIds;
+    ui64 SourceIdsBytes = 0; // total length of the keys of InMemorySourceIds
     THashMap<TString, TString> SourceIdOwners;
     TVector<TString> OwnersToDrop;
     TSet<std::pair<ui64, TString>> SourceIdsByOffset[2];

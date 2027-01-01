@@ -710,12 +710,22 @@ TInstant TPartition::GetEndWriteTimestamp() const {
     return EndWriteTimestamp;
 }
 
+ui64 TPartition::GetMemoryUsage() const {
+    return sizeof(TPartition)
+        + BlobEncoder.GetMemoryUsage()
+        + CompactionBlobEncoder.GetMemoryUsage()
+        + WriteInflightSize
+        + SourceIdStorage.GetMemoryUsage()
+        + MessageIdDeduplicator.GetMemoryUsage();
+}
+
 void TPartition::HandleWakeup(const TActorContext& ctx) {
     const auto now = ctx.Now();
 
     FilterDeadlinedWrites(ctx);
 
     ctx.Schedule(WAKE_TIMEOUT, new TEvents::TEvWakeup());
+    TabletCounters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Set(GetMemoryUsage());
     ctx.Send(TabletActorId, new TEvPQ::TEvPartitionCounters(Partition, TabletCounters));
     TabletCounters.Cumulative().ResetCounters();
     TabletCounters.Percentile().ResetCounters();

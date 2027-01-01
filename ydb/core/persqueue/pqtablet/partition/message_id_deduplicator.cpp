@@ -1,6 +1,7 @@
 #include "message_id_deduplicator.h"
 #include "partition.h"
 
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/pqdata_mlp.pb.h>
@@ -193,6 +194,12 @@ TString TMessageIdDeduplicator::GetFirstActualWAL() const {
 
 const std::deque<TMessageIdDeduplicator::TMessage>& TMessageIdDeduplicator::GetQueue() const {
     return Queue;
+}
+
+ui64 TMessageIdDeduplicator::GetMemoryUsage() const {
+    // The length of the ids is not tracked, they are short.
+    static constexpr ui64 mapSlotBytes = sizeof(decltype(Messages)::value_type) + 1 /* control byte */;
+    return Queue.size() * (sizeof(TMessage) + STRING_HEAP_OVERHEAD_BYTES) + Messages.capacity() * mapSlotBytes;
 }
 
 TString MakeDeduplicatorWALKey(ui32 partitionId, ui64 id) {

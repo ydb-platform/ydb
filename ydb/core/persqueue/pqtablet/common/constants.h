@@ -16,4 +16,10 @@ static const ui32 KAFKA_TRANSACTION_DELETE_DELAY_MS = TDuration::Hours(1).MilliS
 
 constexpr char TMP_REQUEST_MARKER[] = "__TMP__REQUEST__MARKER__";
 
+// Memory usage of containers is estimated as size() * (element size + overhead), so it takes O(1).
+// Hash buckets and allocator rounding are not taken into account.
+constexpr ui64 HASH_NODE_OVERHEAD_BYTES = sizeof(void*);     // pointer to the next node
+constexpr ui64 TREE_NODE_OVERHEAD_BYTES = 4 * sizeof(void*); // color, parent and two children
+constexpr ui64 STRING_HEAP_OVERHEAD_BYTES = 32;              // refcount, length, capacity and allocator header
+
 }

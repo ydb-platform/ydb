@@ -403,8 +403,12 @@ private:
     void ClearReceiveAttempts();
     void RecordReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt);
     void RecordReceiveAttemptDelete(const TString& receiveAttemptId);
+    const TReceiveAttempt& SetReceiveAttempt(const TString& receiveAttemptId, TReceiveAttempt&& attempt);
+    void EraseReceiveAttempt(const TString& receiveAttemptId);
 
+    // Modify it by SetReceiveAttempt and EraseReceiveAttempt: they maintain ReceiveAttemptsBytes_
     THashMap<TString, TReceiveAttempt> ReceiveAttempts_;
+    ui64 ReceiveAttemptsBytes_ = 0; // ids and offsets of ReceiveAttempts_
     absl::flat_hash_set<ui64> InvalidatedReceiveAttemptOffsets_;
     // The window during which a repeated read with the same receive-request-attempt-id replays
     // the same messages (SQS FIFO semantics). Overridden from consumer config on actor init.

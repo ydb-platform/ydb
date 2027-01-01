@@ -111,7 +111,6 @@ public:
         bool Failure = false;
 
         THolder<TEvKeyValue::TEvRequest> Request;
-        ui64 RequestBytes = 0; // blobs in Request, they are held until the response
 
         TMaybe<NKikimrClient::TCmdReadResult::TResult> CurrentMessage;
         TMaybe<TBatch> LastBatch;
@@ -174,7 +173,7 @@ public:
     void ProcessResponse(NBatching::TEvProcessBatchKeysResult::TPtr& ev);
 
     TKeyCompactionCounters GetCounters() const;
-    // Estimate of the memory held by the current compaction cycle. O(1).
+    // Estimate of the memory held during the whole compaction cycle, without the short-living request data. O(1).
     ui64 GetMemoryUsage() const;
     void UpdateSizeCounters();
 };

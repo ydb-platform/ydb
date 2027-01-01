@@ -60,12 +60,8 @@ public:
     const TSourceIdMap& GetInMemorySourceIds() const {
         return InMemorySourceIds;
     }
-    TSourceIdMap ExtractInMemorySourceIds() {
-        auto ret = std::move(InMemorySourceIds);
-        InMemorySourceIds = {};
-        SourceIdsBytes = 0;
-        return ret;
-    }
+    // The indexes refer to the extracted source ids, so they are released too
+    TSourceIdMap ExtractInMemorySourceIds();
     ui64 GetMemoryUsage() const;
 
     template <typename... Args>

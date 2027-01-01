@@ -758,9 +758,33 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         storage.DeregisterSourceId(longId);
         UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
 
+        // All indexes are released together with the extracted source ids
         storage.RegisterSourceId(shortId, 3, 20, TInstant::Seconds(400));
-        storage.ExtractInMemorySourceIds();
+        storage.RegisterSourceIdOwner(shortId, "owner");
+        UNIT_ASSERT_VALUES_EQUAL(storage.ExtractInMemorySourceIds().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(storage.MinAvailableTimestamp(TInstant::Seconds(500)), TInstant::Seconds(500));
+    }
+
+    Y_UNIT_TEST(SourceIdStorageReusesStoredString) {
+        const TString stored = TestSourceId(1) + TString(100, 'x');
+        auto makeCopy = [&] {
+            return TString(stored.data(), stored.size()); // an equal string with its own buffer
+        };
+
+        TSourceIdStorage storage;
+        storage.RegisterSourceId(stored, 1, 10, TInstant::Seconds(100));
+        const ui64 usage = storage.GetMemoryUsage();
+
+        const TString updated = makeCopy();
+        UNIT_ASSERT_UNEQUAL(updated.data(), stored.data());
+        storage.RegisterSourceId(updated, 2, 11, TInstant::Seconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), usage);
+        UNIT_ASSERT(updated.IsDetached()); // the storage does not hold the new buffer
+
+        const TString ownerSourceId = makeCopy();
+        storage.RegisterSourceIdOwner(ownerSourceId, "owner");
+        UNIT_ASSERT(ownerSourceId.IsDetached());
     }
 
     Y_UNIT_TEST(SourceIdStorageMemoryUsageOfOwners) {

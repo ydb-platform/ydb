@@ -405,7 +405,7 @@ void TStorage::CleanupReceiveAttempts(TInstant now) {
     }
     for (const auto& receiveAttemptId : receiveAttemptIdsToDelete) {
         RecordReceiveAttemptDelete(receiveAttemptId);
-        ReceiveAttempts_.erase(receiveAttemptId);
+        EraseReceiveAttempt(receiveAttemptId);
     }
 
     InvalidatedReceiveAttemptOffsets_.clear();
@@ -416,7 +416,22 @@ void TStorage::ClearReceiveAttempts() {
         RecordReceiveAttemptDelete(receiveAttemptId);
     }
     ReceiveAttempts_.clear();
+    ReceiveAttemptsBytes_ = 0;
     InvalidatedReceiveAttemptOffsets_.clear();
+}
+
+const TStorage::TReceiveAttempt& TStorage::SetReceiveAttempt(const TString& receiveAttemptId, TReceiveAttempt&& attempt) {
+    EraseReceiveAttempt(receiveAttemptId);
+    ReceiveAttemptsBytes_ += receiveAttemptId.size() + attempt.Offsets.size() * sizeof(ui64);
+    return ReceiveAttempts_.emplace(receiveAttemptId, std::move(attempt)).first->second;
+}
+
+void TStorage::EraseReceiveAttempt(const TString& receiveAttemptId) {
+    auto it = ReceiveAttempts_.find(receiveAttemptId);
+    if (it != ReceiveAttempts_.end()) {
+        ReceiveAttemptsBytes_ -= it->first.size() + it->second.Offsets.size() * sizeof(ui64);
+        ReceiveAttempts_.erase(it);
+    }
 }
 
 void TStorage::RecordReceiveAttemptUpsert(const TString& receiveAttemptId, const TReceiveAttempt& attempt) {
@@ -490,8 +505,7 @@ TStorage::TReadResult TStorage::Read(
         for (const auto& message : messages) {
             attempt.Offsets.push_back(message.Offset);
         }
-        ReceiveAttempts_[receiveAttemptId] = std::move(attempt);
-        RecordReceiveAttemptUpsert(receiveAttemptId, ReceiveAttempts_[receiveAttemptId]);
+        RecordReceiveAttemptUpsert(receiveAttemptId, SetReceiveAttempt(receiveAttemptId, std::move(attempt)));
     }
 
     return {.Messages = std::move(messages)};
@@ -1842,6 +1856,7 @@ ui64 TStorage::GetMemoryUsage() const {
         + DLQQueue.size() * sizeof(TDLQMessage)
         + FlatContainerBytes(DLQMessages)
         + ReceiveAttempts_.size() * receiveAttemptBytes
+        + ReceiveAttemptsBytes_
         + FlatContainerBytes(InvalidatedReceiveAttemptOffsets_);
     for (const auto& parent : ParentPartitionExternalLockInfo) { // at most two parents
         result += FlatContainerBytes(parent.LockedMessageGroupsIdSet);

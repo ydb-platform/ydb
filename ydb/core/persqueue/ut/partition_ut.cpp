@@ -10999,10 +10999,7 @@ Y_UNIT_TEST_F(MemoryUsageOfKeyCompaction, TPartitionFixture) {
 
         TKeyCompactionCounters counters;
         TPartitionCompaction::TCompactState compactState(readState.GetData(), 0, 2 * keysCount, partition, &counters);
-        const ui64 compactUsage = compactState.GetMemoryUsage();
-        UNIT_ASSERT_GE(compactUsage, usage);
-        compactState.RequestBytes = 1_MB;
-        UNIT_ASSERT_VALUES_EQUAL(compactState.GetMemoryUsage(), compactUsage + 1_MB);
+        UNIT_ASSERT_GE(compactState.GetMemoryUsage(), usage);
         done = true;
     };
     Ctx->Runtime->Register(new TPartitionMethodTestActor(Ctx->Edge, std::move(probe)));

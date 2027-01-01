@@ -415,13 +415,9 @@ ui64 TPartitionCompaction::TReadState::GetMemoryUsage() const {
 
 ui64 TPartitionCompaction::TCompactState::GetMemoryUsage() const {
     static constexpr ui64 keyBufferBytes = TKey::KeySizeWithOffsetDelta() + STRING_HEAP_OVERHEAD_BYTES;
-    static constexpr ui64 treeKeyBytes = sizeof(decltype(UpdatedKeys)::value_type) + TREE_NODE_OVERHEAD_BYTES + keyBufferBytes;
 
     return GetTopicDataMemoryUsage(TopicData.size(), TopicDataKeysBytes)
-        + RequestBytes
-        + (LastBatch ? LastBatch->GetUnpackedSize() : 0)
-        + DataKeysBody.size() * (sizeof(TDataKey) + keyBufferBytes) // the tokens are shared with the partition
-        + (UpdatedKeys.size() + DeletedKeys.size() + EmptyBlobs.size()) * treeKeyBytes;
+        + DataKeysBody.size() * (sizeof(TDataKey) + keyBufferBytes); // the tokens are shared with the partition
 }
 
 ui64 TPartitionCompaction::GetMemoryUsage() const {
@@ -553,7 +549,6 @@ void TPartitionCompaction::TCompactState::AddCmdWrite(const TKey& key, TBatch& b
     batch.SerializeTo(data);
     TClientBlob::CheckBlob(key, data);
     UpdatedKeys.emplace(key, data.size());
-    RequestBytes += data.size();
     PartitionActor->AddCmdWrite(TPartitionedBlob::TFormedBlobInfo{key, data}, Request.Get(), batch.EndWriteTimestamp, PartitionActor->ActorContext(), false);
     BlobsToWriteInRequest++;
 }
@@ -948,7 +943,6 @@ void TPartitionCompaction::TCompactState::RunKvRequest() {
 
 bool TPartitionCompaction::TCompactState::ProcessKVResponse(TEvKeyValue::TEvResponse::TPtr& ev) {
     YDB_LOG_ENSURE(!PartitionActor->CompacterKvRequestInflight);
-    RequestBytes = 0;
     auto& response = ev->Get()->Record;
     if (response.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
         LOG_C("Partition compaction state: Got not OK KV response");

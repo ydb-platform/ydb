@@ -311,6 +311,17 @@ bool TSourceIdInfo::IsExpired(TDuration ttl, TInstant now) const {
 }
 
 /// TSourceIdStorage
+TSourceIdMap TSourceIdStorage::ExtractInMemorySourceIds() {
+    auto ret = std::exchange(InMemorySourceIds, {});
+    SourceIdsBytes = 0;
+    for (auto& index : SourceIdsByOffset) {
+        index.clear();
+    }
+    SourceIdOwners = {};
+    SourceIdOwnersBytes = 0;
+    return ret;
+}
+
 void TSourceIdStorage::DeregisterSourceId(const TString& sourceId) {
     auto it = InMemorySourceIds.find(sourceId);
     if (it == InMemorySourceIds.end()) {

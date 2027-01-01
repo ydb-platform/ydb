@@ -6,6 +6,7 @@
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/blob_depot/events.h>
 #include <ydb/core/blockstore/core/blockstore.h>
 #include <ydb/core/filestore/core/filestore.h>
@@ -112,6 +113,45 @@ TCreateParts::TCreateParts(const TOperationId& id)
     IgnoreMessages({});
 }
 
+static void TransferKeyValueUsage(TOperationContext& context, NIceDb::TNiceDb& db, TShardIdx shardIdx, const TShardInfo& shard) {
+    auto* ss = context.SS;
+    const auto& adopted = ss->AdoptedShards.at(shardIdx);
+    const TShardIdx sourceIdx(adopted.PrevOwner, adopted.PrevShardIdx);
+    const auto* sourceShard = ss->ShardInfos.FindPtr(sourceIdx);
+    if (!sourceShard || sourceShard->TabletID != shard.TabletID) {
+        return;
+    }
+
+    const auto* sourceVolume = ss->SolomonVolumes.FindPtr(sourceShard->PathId);
+    if (!sourceVolume) {
+        return;
+    }
+
+    auto& source = (*sourceVolume)->Partitions.at(sourceIdx)->StorageUsage;
+    if (!source.has_generation()) {
+        return;
+    }
+
+    // Both volumes can outlive adoption. Move the snapshot and its sequence number atomically.
+    auto& target = ss->SolomonVolumes.at(shard.PathId)->Partitions.at(shardIdx)->StorageUsage;
+    target.Swap(&source);
+    db.Table<Schema::SolomonPartitions>().Key(sourceShard->PathId.LocalPathId, sourceIdx.GetLocalId()).Update(
+        NIceDb::TNull<Schema::SolomonPartitions::StorageUsage>());
+    db.Table<Schema::SolomonPartitions>().Key(shard.PathId.LocalPathId, shardIdx.GetLocalId()).Update(
+        NIceDb::TUpdate<Schema::SolomonPartitions::StorageUsage>(target.SerializeAsString()));
+
+    const auto sourceDomainId = ss->ResolvePathIdForDomain(sourceShard->PathId);
+    const auto targetDomainId = ss->ResolvePathIdForDomain(shard.PathId);
+    if (sourceDomainId != targetDomainId) {
+        auto sourceDomain = ss->ResolveDomainInfo(sourceDomainId);
+        auto targetDomain = ss->ResolveDomainInfo(targetDomainId);
+        sourceDomain->UpdateKeyValueUsage({}, target);
+        targetDomain->UpdateKeyValueUsage(target);
+        ss->CheckDiskQuotasAndPublish(db, sourceDomainId, *sourceDomain, context.Ctx);
+        ss->CheckDiskQuotasAndPublish(db, targetDomainId, *targetDomain, context.Ctx);
+    }
+}
+
 bool TCreateParts::HandleReply(TEvHive::TEvAdoptTabletReply::TPtr& ev, TOperationContext& context) {
     YDB_LOG_INFO_CTX(context.Ctx, "");
     YDB_LOG_DEBUG_CTX(context.Ctx, "",
@@ -152,6 +192,14 @@ bool TCreateParts::HandleReply(TEvHive::TEvAdoptTabletReply::TPtr& ev, TOperatio
 
     Y_ABORT_UNLESS(tabletId != InvalidTabletId);
     shardInfo.TabletID = tabletId;
+    if (shardInfo.TabletType == ETabletType::KeyValue) {
+        TransferKeyValueUsage(context, db, shardIdx, shardInfo);
+        const auto domainId = context.SS->ResolvePathIdForDomain(shardInfo.PathId);
+        auto* domain = new TEvSchemeShard::TEvFindTabletSubDomainPathIdResult(
+            ui64(tabletId), domainId.OwnerId, domainId.LocalPathId);
+        context.OnComplete.Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(domain, ui64(tabletId), false));
+    }
+
     context.SS->TabletIdToShardIdx[tabletId] = shardIdx;
 
     TTxState* txState = context.SS->FindTx(OperationId);

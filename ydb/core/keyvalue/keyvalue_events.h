@@ -28,6 +28,7 @@ namespace TEvKeyValue {
         EvUpdateWeights,
         EvCompleteGC,
         EvVacuumRequest,
+        EvPeriodicKeyValueStats,
 
         EvRead = EvRequest + 16,
         EvReadRange,
@@ -55,6 +56,9 @@ namespace TEvKeyValue {
     static_assert(
         EvEnd < EventSpaceEnd(TKikimrEvents::ES_KEYVALUE),
         "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_KEYVALUE)");
+
+    struct TEvPeriodicKeyValueStats : TEventPB<TEvPeriodicKeyValueStats,
+            NKikimrKeyValue::TEvPeriodicKeyValueStats, EvPeriodicKeyValueStats> {};
 
     struct TEvReadResponse;
 

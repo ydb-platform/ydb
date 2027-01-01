@@ -17,6 +17,7 @@ struct TIndexRecord {
         TChainItem(TRope&& inlineData, ui64 offset);
         bool IsInline() const;
         ui64 GetSize() const;
+        ui64 GetSerializedSize() const;
 
         // ordering operator for LowerBound
         friend bool operator<(ui64 left, const TChainItem& right);

@@ -1005,6 +1005,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Push predicates before inlining.
     TVector<std::unique_ptr<IRule>> earlyPushFilterRules;
+    earlyPushFilterRules.emplace_back(std::make_unique<TEliminateTrueConjunctsRule>());
     earlyPushFilterRules.emplace_back(std::make_unique<TExtractJoinExpressionsRule>());
     earlyPushFilterRules.emplace_back(std::make_unique<TExtractCommonConjunctsRule>());
     earlyPushFilterRules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
@@ -1072,6 +1073,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Logical rewrites I", std::move(logicalStage_I_Rules)));
 
     TVector<std::unique_ptr<IRule>> logicalStage_II_Rules;
+    // Constant folding can expose more true predicates before range extraction.
+    logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateTrueConjunctsRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TFuseFiltersRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TExtractJoinExpressionsRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TExtractCommonConjunctsRule>());

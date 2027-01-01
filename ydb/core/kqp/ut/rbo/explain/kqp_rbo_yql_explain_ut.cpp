@@ -437,6 +437,15 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         const auto fullScan = explain("SELECT * FROM numbers;");
         UNIT_ASSERT_VALUES_EQUAL_C(fullScan["tables"][0]["reads"][0]["type"], "FullScan", fullScan);
+        for (const auto& query : {
+                "SELECT * FROM numbers WHERE true AND true;",
+                "SELECT * FROM column_table WHERE true;",
+                "SELECT * FROM column_table WHERE 1 + 1 = 2;",
+            }) {
+            const auto plan = explain(query);
+            UNIT_ASSERT_VALUES_EQUAL_C(plan["tables"][0]["reads"][0]["type"], "FullScan", plan);
+            UNIT_ASSERT_C(!FindOperatorByStringField(plan["SimplifiedPlan"], "Name", "Filter"), plan);
+        }
     }
 
     Y_UNIT_TEST_TWIN(ExplainPlanRenderers, NewRbo) {
@@ -920,6 +929,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"Column table: OR of composite conditions", "sc_col", "SELECT * FROM `/Root/sc_col` WHERE ((a = 1 AND b < 5) OR (a = 3 AND b >= 10)) AND c = 7;", {"({a: 1, b: -∞}, {a: 1, b: 5})", "[{a: 3, b: 10}, {a: 3, b: +∞})"}},
             {"Column table: IN times a point", "sc_col", "SELECT * FROM `/Root/sc_col` WHERE a IN (1, 2) AND b = 7;", {"[{a: 1, b: 7}, {a: 1, b: 7}]", "[{a: 2, b: 7}, {a: 2, b: 7}]"}},
             {"Column table: parameter", "sc_col", "DECLARE $hi AS Int64; SELECT * FROM `/Root/sc_col` WHERE a IN (1, 2) AND b < $hi;", {}, "a ∈ {1, 2} × b ∈ (-∞, $hi)"},
+            {"True conjuncts leave the first key unrestricted", "sc_col",
+             "DECLARE $ids AS List<Int64>; SELECT * FROM `/Root/sc_col` WHERE true AND (b IN $ids AND true);", {}, {}, true},
+            {"Outer true filter preserves the tuple bound", "sc_col",
+             "DECLARE $lo AS Int64; DECLARE $ids AS List<Int64>; SELECT * FROM (SELECT * FROM `/Root/sc_col` WHERE (a, b) > ($lo, 0) AND b IN $ids) WHERE true;",
+             {"({a: $lo, b: 0}, {a: +∞, b: +∞})"}},
 
             {"Secondary index: point", "sc_idx", "SELECT * FROM `/Root/sc_idx` WHERE c = 5;", {"({c: 5, a: -∞}, {c: 5, a: +∞})"}},
             {"Secondary index: IN", "sc_idx", "SELECT * FROM `/Root/sc_idx` WHERE c IN (1, 2);", {"({c: 1, a: -∞}, {c: 3, a: -∞})"}},

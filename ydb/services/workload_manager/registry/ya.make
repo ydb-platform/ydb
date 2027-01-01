@@ -2,8 +2,9 @@ YQL_LIBRARY()
 
 SRCS(
     databases_tracker.cpp
+    pools_directory_tracker.cpp
     pools_tracker.cpp
-    resource_pool_registry.cpp
+    resource_pool_registry_actor.cpp
 )
 
 PEERDIR(

@@ -16,13 +16,24 @@ TPoolsTracker::TPool& TPoolsTracker::GetOrCreate(const TString& poolId) {
     return it->second;
 }
 
-void TPoolsTracker::Track(const TString& poolId) {
+void TPoolsTracker::Track(const TString& poolId, TPathId pathId) {
     auto& pool = GetOrCreate(poolId);
-    if (!pool.Tracked) {
-        pool.Tracked = true;
-        if (pool.Config) {
-            Ctx.RegisterPool(pool.Watcher, pool.PathId);
+    if (pool.ListedPathId != pathId) {
+        pool.ListedPathId = pathId;
+        if (pool.Config && pool.PathId == pathId) {
+            Ctx.RegisterPool(pool.Watcher, pathId);
         }
+    }
+}
+
+void TPoolsTracker::Untrack(const TString& poolId) {
+    auto& pool = Pools.at(poolId);
+    pool.ListedPathId = {};
+    // Directory and pool notifications can arrive in either order.
+    // Keep subscribers until the pool watcher confirms deletion.
+    if (pool.Deleted) {
+        StopWatcher(pool);
+        Pools.erase(poolId);
     }
 }
 
@@ -66,7 +77,7 @@ void TPoolsTracker::OnPoolUpdate(const TString& poolId, TPathId domainKey, TPath
     pool.Deleted = false;
     if (pool.PathId != pathId) {
         pool.PathId = pathId;
-        if (pool.Tracked) {
+        if (pool.ListedPathId == pathId) {
             Ctx.RegisterPool(pool.Watcher, pathId);
         }
     }
@@ -89,7 +100,7 @@ void TPoolsTracker::OnPoolDelete(const TString& poolId, TPathId pathId) {
     }
     pool.Config.reset();
     NotifyPoolSettingsChanged(poolId, pool);
-    if (pool.Tracked) {
+    if (pool.ListedPathId) {
         // The scheduler subscribes again after the next TEvAddPool.
         pool.Subscribers.clear();
         pool.Deleted = true;
@@ -102,7 +113,7 @@ void TPoolsTracker::OnPoolDelete(const TString& poolId, TPathId pathId) {
 
 const NResourcePool::TPoolSettings* TPoolsTracker::GetRegistrationConfig(const TString& poolId, TPathId pathId) const {
     const auto& pool = Pools.at(poolId);
-    return pool.Tracked && pool.Config && pool.PathId == pathId ? &*pool.Config : nullptr;
+    return pool.ListedPathId == pathId && pool.Config && pool.PathId == pathId ? &*pool.Config : nullptr;
 }
 
 void TPoolsTracker::StopWatcher(TPool& pool) {

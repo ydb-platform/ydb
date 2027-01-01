@@ -46,6 +46,7 @@ struct TEvPrivate {
 
         EvRetryPoolSubscription,
         EvResourcePoolsEnabled,
+        EvPoolCheckTimeout,
 
         EvEnd
     };
@@ -104,6 +105,15 @@ struct TEvPrivate {
 
         const bool Enabled;
         const bool EnabledOnServerless;
+    };
+
+    struct TEvPoolCheckTimeout: public NActors::TEventLocal<TEvPoolCheckTimeout, EvPoolCheckTimeout> {
+        explicit TEvPoolCheckTimeout(const TString& databaseId)
+            : DatabaseId(databaseId)
+        {
+        }
+
+        const TString DatabaseId;
     };
 
     struct TEvRetryPoolSubscription: public NActors::TEventLocal<TEvRetryPoolSubscription, EvRetryPoolSubscription> {

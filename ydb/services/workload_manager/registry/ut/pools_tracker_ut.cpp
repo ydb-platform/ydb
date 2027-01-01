@@ -35,8 +35,8 @@ Y_UNIT_TEST_SUITE(PoolsTracker) {
         UNIT_ASSERT_VALUES_EQUAL(notification.PoolId, "p");
         UNIT_ASSERT(notification.Subscriber == Subscriber);
         UNIT_ASSERT(Ctx.Registrations.empty());
-        Pools.Track("p");
-        Pools.Track("p");
+        Pools.Track("p", Pool);
+        Pools.Track("p", Pool);
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 25;
         Pools.OnPoolUpdate("p", Domain, Pool, settings);
@@ -48,8 +48,8 @@ Y_UNIT_TEST_SUITE(PoolsTracker) {
         UNIT_ASSERT_VALUES_EQUAL(config->TotalCpuLimitPercentPerNode, 25);
     }
 
-    Y_UNIT_TEST_F(ShouldKeepTrackingDeletedPool, TPoolsFixture) {
-        Pools.Track("p");
+    Y_UNIT_TEST_F(ShouldKeepWatcherUntilDirectoryConfirmsDeletion, TPoolsFixture) {
+        Pools.Track("p", Pool);
         Pools.OnPoolUpdate("p", { 1, 9 }, Pool, {});
         UNIT_ASSERT(Ctx.Registrations.empty());
         Pools.OnPoolUpdate("p", Domain, Pool, {});
@@ -62,11 +62,16 @@ Y_UNIT_TEST_SUITE(PoolsTracker) {
         UNIT_ASSERT_VALUES_EQUAL(Ctx.Notifications.size(), 3);
         UNIT_ASSERT(Ctx.Notifications[0].Config);
         UNIT_ASSERT(!Ctx.Notifications[1].Config && !Ctx.Notifications[2].Config);
+        Pools.Track("p", { 2, 22 });
         Pools.OnPoolUpdate("p", Domain, { 2, 22 }, {});
         UNIT_ASSERT_VALUES_EQUAL(Ctx.Notifications.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(Ctx.Registrations.size(), 2);
         UNIT_ASSERT(!Pools.GetRegistrationConfig("p", Pool));
         UNIT_ASSERT(Ctx.Stopped.empty());
+        Pools.OnPoolDelete("p", { 2, 22 });
+        Pools.Untrack("p");
+        UNIT_ASSERT(Pools.Empty());
+        UNIT_ASSERT_VALUES_EQUAL(Ctx.Stopped.size(), 1);
     }
 
     Y_UNIT_TEST_F(ShouldReplaceWatcherWhenOwnerChanges, TPoolsFixture) {

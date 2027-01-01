@@ -11,9 +11,9 @@
 #include <ydb/library/yql/utils/actor_log/log.h>
 #include <ydb/services/metadata/service.h>
 #include <ydb/services/workload_manager/actors/actors.h>
-#include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
 #include <ydb/services/workload_manager/service/service.h>
+#include <ydb/services/workload_manager/state/workload_manager_state_actor.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
 namespace NKikimr::NWorkloadManager {

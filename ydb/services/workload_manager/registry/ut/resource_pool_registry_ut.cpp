@@ -9,7 +9,7 @@
 
 #include <ydb/public/api/grpc/ydb_scripting_v1.grpc.pb.h>
 #include <ydb/services/workload_manager/actors/actors.h>
-#include <ydb/services/workload_manager/registry/resource_pool_registry.h>
+#include <ydb/services/workload_manager/registry/resource_pool_registry_actor.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
 namespace NKikimr::NWorkloadManager {
@@ -77,11 +77,129 @@ private:
     Tests::TServer::TPtr Server;
 };
 
+class TTenantRegistry {
+public:
+    explicit TTenantRegistry(bool serverless)
+        : Ydb(TYdbSetupSettings().CreateSampleTenants(true).CreateSamplePool(false).EnableResourcePoolsOnServerless(true).Create())
+        , Runtime(*Ydb->GetRuntime())
+        , Database(serverless ? Ydb->GetSettings().GetServerlessTenantName() : Ydb->GetSettings().GetDedicatedTenantName())
+        , DatabaseId(Ydb->FetchDatabase(Database)->Get()->DatabaseId)
+        , NodeIndex(serverless ? Ydb->GetServerlessTenantInfo().NodeIdx : Ydb->GetDedicatedTenantInfo().NodeIdx)
+        , Registry(Runtime.Register(CreateResourcePoolRegistryActor()))
+        , Edge(Runtime.AllocateEdgeActor())
+        , Scheduler(NKqp::MakeKqpSchedulerServiceId(Runtime.GetNodeId(0)))
+        , Original(Runtime.GetLocalServiceId(Scheduler))
+    {
+        UNIT_ASSERT(Original);
+        Runtime.RegisterService(Scheduler, Runtime.Register(new TSchedulerProbe(Original, Edge, Registry)));
+    }
+
+    ~TTenantRegistry() {
+        Runtime.RegisterService(Scheduler, Original);
+        Runtime.Send(Registry, Edge, new TEvents::TEvPoison);
+    }
+
+    void Track() {
+        Runtime.Send(Registry, Edge, new TEvTrackDatabase(DatabaseId));
+    }
+
+    void CreatePool(const TString& name, int limit) {
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = limit;
+        Ydb->CreateResourcePool(DatabaseId, name, settings);
+    }
+
+    void Ddl(const TString& sql) {
+        const auto result = Ydb->ExecuteQuery(sql, TQueryRunnerSettings().PoolId("").Database(Database).NodeIndex(NodeIndex));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
+    }
+
+    void ExpectStatus(const TString& name, EPoolStatus expected) {
+        IYdbSetup::WaitFor(FUTURE_WAIT_TIMEOUT, "pool existence", [&](TString& error) {
+            Runtime.Send(Registry, Edge, new TEvCheckPoolExists(DatabaseId, name, TMonotonic::Now() + FUTURE_WAIT_TIMEOUT));
+            auto reply = Runtime.GrabEdgeEvent<TEvCheckPoolExistsResponse>(Edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT(reply->Get()->Status != EPoolStatus::Unavailable);
+            error = TStringBuilder() << "Unexpected status for " << name << ": " << static_cast<int>(reply->Get()->Status);
+            return reply->Get()->Status == expected;
+        });
+    }
+
+    void ExpectMissingDirectory() {
+        auto result = NKqp::Navigate(Runtime, Edge, Database + "/.metadata/workload_manager/pools", NSchemeCache::TSchemeCacheNavigate::OpPath);
+        UNIT_ASSERT(result && result->ResultSet.size() == 1);
+        UNIT_ASSERT(result->ResultSet.front().Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown);
+    }
+
+    void ExpectRegistrations(THashMap<TString, double> expected) {
+        while (!expected.empty()) {
+            auto added = Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(Edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(added);
+            const auto& msg = *added->Get();
+            UNIT_ASSERT_VALUES_EQUAL(msg.DatabaseId, DatabaseId);
+            const auto* limit = expected.FindPtr(msg.PoolId);
+            UNIT_ASSERT_C(limit, "Unexpected registration for " << msg.PoolId);
+            UNIT_ASSERT_VALUES_EQUAL(msg.Params.TotalCpuLimitPercentPerNode, *limit);
+            expected.erase(msg.PoolId);
+        }
+    }
+
+private:
+    TIntrusivePtr<IYdbSetup> Ydb;
+    TTestActorRuntime& Runtime;
+    const TString Database;
+    const TString DatabaseId;
+    const ui32 NodeIndex;
+    const TActorId Registry;
+    const TActorId Edge;
+    const TActorId Scheduler;
+    const TActorId Original;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
+    Y_UNIT_TEST(ShouldCheckPoolExistsWithIndependentDeadlines) {
+        TRegistryServer server;
+        auto& runtime = server.Runtime();
+        server.Ddl("CREATE RESOURCE POOL check_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        const auto registry = runtime.Register(CreateResourcePoolRegistryActor());
+        runtime.EnableScheduleForActor(registry);
+        const auto edge = runtime.AllocateEdgeActor();
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [&](const auto& ev) {
+            return ev->Recipient == registry && ev->Get()->Path == "/Root/.metadata/workload_manager/pools";
+        });
+        auto check = [&](const TString& poolId, ui64 cookie, TDuration timeout) {
+            auto* request = new TEvCheckPoolExists("/Root", poolId, runtime.GetCurrentMonotonicTime() + timeout);
+            runtime.Send(new IEventHandle(registry, edge, request, 0, cookie), 0, /*viaActorSystem=*/true);
+        };
+        auto expect = [&](ui64 cookie, EPoolStatus status) {
+            auto reply = runtime.GrabEdgeEvent<TEvCheckPoolExistsResponse>(edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(reply);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, cookie);
+            UNIT_ASSERT(reply->Get()->Status == status);
+        };
+        check("check_pool", 1, TDuration::Seconds(1));
+        check("check_pool", 2, TDuration::Seconds(10));
+        runtime.WaitFor("blocked listing", [&] {
+            return !updates.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        expect(1, EPoolStatus::Unavailable);
+        updates.Stop().Unblock();
+        expect(2, EPoolStatus::Ready);
+        // The request expires in transit even though the directory is already loaded.
+        const auto deadline = runtime.GetCurrentMonotonicTime() + TDuration::Seconds(1);
+        auto expired = MakeHolder<TEvCheckPoolExists>("/Root", "check_pool", deadline);
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        runtime.Send(new IEventHandle(registry, edge, expired.Release(), 0, 3), 0, /*viaActorSystem=*/true);
+        expect(3, EPoolStatus::Unavailable);
+        check("missing", 4, TDuration::Seconds(1));
+        expect(4, EPoolStatus::NonExists);
+        runtime.Send(registry, edge, new TEvents::TEvPoison);
+    }
+
     Y_UNIT_TEST(ShouldRegisterCreatedAndRecreatedPool) {
-        auto ydb = TYdbSetupSettings().NodeCount(1).Create();
+        auto ydb = TYdbSetupSettings().NodeCount(1).CreateSamplePool(false).Create();
         auto& runtime = *ydb->GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
         const auto node = runtime.GetNodeId(0);
@@ -95,8 +213,8 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, registry)));
         const TString databaseId = "/Root";
         const TString poolId = "registry_test";
-        runtime.Send(registry, edge, new TEvTrackPool(databaseId, poolId));
-        runtime.Send(registry, edge, new TEvTrackPool(databaseId, poolId));
+        runtime.Send(registry, edge, new TEvTrackDatabase(databaseId));
+        runtime.Send(registry, edge, new TEvTrackDatabase(databaseId));
 
         auto expectReadLimit = [&](std::optional<TDuration> expected) {
             ydb->WaitFor(FUTURE_WAIT_TIMEOUT, "scheduler pool update", [&](TString& error) {
@@ -117,8 +235,9 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         };
 
         for (const int cpuLimit : { 50, 30 }) {
-            TSampleQueries::CheckSuccess(ydb->ExecuteQuery(
-                TStringBuilder() << "CREATE RESOURCE POOL registry_test WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=" << cpuLimit << ");"));
+            NResourcePool::TPoolSettings settings;
+            settings.TotalCpuLimitPercentPerNode = cpuLimit;
+            ydb->CreateResourcePool(databaseId, poolId, settings);
             auto event = runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(edge, FUTURE_WAIT_TIMEOUT);
             UNIT_ASSERT(event);
             UNIT_ASSERT_VALUES_EQUAL(event->Get()->DatabaseId, databaseId);
@@ -127,10 +246,91 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
             expectReadLimit(TDuration::MilliSeconds(cpuLimit * 10));
             ydb->ExecuteSchemeQuery("ALTER RESOURCE POOL registry_test SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=25);");
             expectReadLimit(TDuration::MilliSeconds(250));
-            TSampleQueries::CheckSuccess(ydb->ExecuteQuery("DROP RESOURCE POOL registry_test;"));
+            ydb->ExecuteSchemeQuery("DROP RESOURCE POOL registry_test;");
             expectReadLimit(std::nullopt);
         }
         runtime.RegisterService(scheduler, original);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldReportPoolExistence, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.ExpectStatus("test_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("test_pool", 20);
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+        tenant.Ddl("ALTER RESOURCE POOL test_pool SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=25);");
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+        tenant.Ddl("DROP RESOURCE POOL test_pool;");
+        tenant.ExpectStatus("test_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("test_pool", 30);
+        tenant.ExpectStatus("test_pool", EPoolStatus::Ready);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRegisterPoolWhenDirectoryAppears, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.ExpectMissingDirectory();
+        tenant.Track();
+        tenant.ExpectStatus("first_pool", EPoolStatus::NonExists);
+        tenant.CreatePool("first_pool", 20);
+        tenant.ExpectRegistrations({ { "first_pool", 20 } });
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRegisterPoolsOnceOnRepeatedRequests, Serverless) {
+        TTenantRegistry tenant(Serverless);
+        tenant.CreatePool("first_pool", 20);
+        tenant.CreatePool("second_pool", 30);
+        tenant.Track();
+        tenant.Track();
+
+        tenant.ExpectRegistrations({ { "first_pool", 20 }, { "second_pool", 30 } });
+
+        // A later CREATE marks the end of the initial registrations without a timed sleep.
+        tenant.Track();
+        tenant.CreatePool("last_pool", 40);
+        tenant.ExpectRegistrations({ { "last_pool", 40 } });
+    }
+
+    Y_UNIT_TEST(ShouldObserveFirstCreateAfterMissingDirectory) {
+        TRegistryServer server;
+        auto& runtime = server.Runtime();
+        const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(runtime.GetNodeId()));
+        const auto edge = runtime.AllocateEdgeActor();
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyDelete> missing(runtime, [&](const auto& ev) {
+            return ev->Recipient == registry && ev->Get()->Strong && ev->Get()->Path == "/Root/.metadata/workload_manager/pools";
+        });
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
+        runtime.WaitFor("missing directory", [&] {
+            return !missing.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        missing.Stop().Unblock();
+
+        NActors::TBlockEvents<NKqp::NScheduler::TEvAddPool> registrations(runtime, [&](const auto& ev) {
+            return ev->Sender == registry && ev->Get()->PoolId == "first_pool";
+        });
+        server.Ddl("CREATE RESOURCE POOL first_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        runtime.WaitFor("first pool registration", [&] {
+            return !registrations.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(registrations.front()->Get()->Params.TotalCpuLimitPercentPerNode, 20);
+    }
+
+    Y_UNIT_TEST(ShouldDiscoverAllExistingPoolsOnDemand) {
+        TRegistryServer server;
+        auto& runtime = server.Runtime();
+        server.Ddl("CREATE RESOURCE POOL first_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        server.Ddl("CREATE RESOURCE POOL second_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=30);");
+        const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(runtime.GetNodeId()));
+        const auto edge = runtime.AllocateEdgeActor();
+        NActors::TBlockEvents<NKqp::NScheduler::TEvAddPool> registrations(runtime, [&](const auto& ev) {
+            return ev->Sender == registry && (ev->Get()->PoolId == "first_pool" || ev->Get()->PoolId == "second_pool");
+        });
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
+        runtime.WaitFor("both pool registrations", [&] {
+            return registrations.size() >= 2;
+        }, FUTURE_WAIT_TIMEOUT);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 2);
+        UNIT_ASSERT(registrations.front()->Get()->PoolId != registrations.back()->Get()->PoolId);
     }
 
     Y_UNIT_TEST(ShouldDeferTrackingWhenResourcePoolsAreDisabled) {
@@ -143,7 +343,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         NActors::TBlockEvents<NKqp::NScheduler::TEvAddPool> registrations(runtime, [&](const auto& ev) {
             return ev->Sender == registry && ev->Get()->PoolId == "deferred_pool";
         });
-        runtime.Send(registry, edge, new TEvTrackPool("/Root", "deferred_pool"));
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
         runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", "deferred_pool"));
         auto update = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(update && !update->Get()->Config);
@@ -169,7 +369,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, [&](const auto& ev) {
             return ev->Recipient == registry && ev->Get()->Path == "/Root/.metadata/workload_manager/pools/restore_pool";
         });
-        runtime.Send(registry, edge, new TEvTrackPool("/Root", poolId));
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
         runtime.WaitFor("initial pool update", [&] {
             return !updates.empty();
         }, FUTURE_WAIT_TIMEOUT);
@@ -187,7 +387,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(!readLimit());
 
-        // Re-enable without another TrackPool, including after a fully registered pool was removed.
+        // Re-enable without another TrackDatabase, including after a fully registered pool was removed.
         for (size_t i = 0; i < 2; ++i) {
             server.SetEnabled(true);
             runtime.WaitFor("restored read quota", [&] {
@@ -200,7 +400,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         }
     }
 
-    Y_UNIT_TEST(ShouldNotifySubscribersWithoutExplicitTracking) {
+    Y_UNIT_TEST(ShouldTrackDatabaseOnPoolSubscription) {
         auto ydb = TYdbSetupSettings().Create();
         auto& runtime = *ydb->GetRuntime();
         const auto registry = MakeResourcePoolRegistryId(runtime.GetNodeId(0));
@@ -237,7 +437,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         const auto original = system->RegisterLocalService(scheduler, {});
         UNIT_ASSERT(original);
         for (const auto* poolId : { "retry_pool", "removed_pool" }) {
-            runtime.Send(registry, edge, new TEvTrackPool("/Root", poolId));
+            runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
             runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", poolId));
             auto info = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
             UNIT_ASSERT(info && info->Get()->Config);
@@ -335,18 +535,18 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
     Y_UNIT_TEST(ShouldHandleDatabaseRecreationWithoutDeleteNotification) {
         TRegistryServer server;
         auto& runtime = server.Runtime();
-        const auto registry = runtime.Register(CreateResourcePoolRegistry());
+        const auto registry = runtime.Register(CreateResourcePoolRegistryActor());
         const auto edge = runtime.AllocateEdgeActor();
         server.Ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
 
         using TUpdate = TSchemeBoardEvents::TEvNotifyUpdate;
         NActors::TBlockEvents<TUpdate> updates(runtime, [&](const auto& ev) {
-            return ev->Recipient == registry;
+            return ev->Recipient == registry && ev->Get()->Path != "/Root/.metadata/workload_manager/pools";
         });
         NActors::TBlockEvents<NKqp::NScheduler::TEvAddPool> registrations(runtime, [&](const auto& ev) {
             return ev->Sender == registry;
         });
-        runtime.Send(registry, edge, new TEvTrackPool("/Root", "generations"));
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
         runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", "generations"));
         runtime.WaitFor("database description", [&] {
             return !updates.empty();
@@ -368,6 +568,8 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         runtime.Send(registry, watcher, new TUpdate("/Root", std::move(current)));
         auto dropped = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(dropped && !dropped->Get()->Config);
+        UNIT_ASSERT(registrations.empty());
+        runtime.Send(registry, edge, new TEvTrackDatabase("/Root"));
         runtime.WaitFor("registration after generation change", [&] {
             return !registrations.empty();
         }, FUTURE_WAIT_TIMEOUT);
@@ -392,14 +594,23 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
             runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges(databaseId, "serverless_pool"));
             return runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
         };
-        runtime.Send(registry, edge, new TEvTrackPool(oldId, "serverless_pool"));
+        runtime.Send(registry, edge, new TEvTrackDatabase(oldId));
         auto stale = subscribe(oldId);
         UNIT_ASSERT(stale && !stale->Get()->Config);
+        const auto scheduler = NKqp::MakeKqpSchedulerServiceId(runtime.GetNodeId(0));
+        const auto original = runtime.GetLocalServiceId(scheduler);
+        runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, runtime.GetLocalServiceId(registry))));
+        runtime.Send(registry, edge, new TEvTrackDatabase(info->Get()->DatabaseId));
+        auto added = runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddPool>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(added);
+        UNIT_ASSERT_VALUES_EQUAL(added->Get()->DatabaseId, info->Get()->DatabaseId);
+        UNIT_ASSERT_VALUES_EQUAL(added->Get()->PoolId, "serverless_pool");
+        runtime.RegisterService(scheduler, original);
         auto current = subscribe(info->Get()->DatabaseId);
         UNIT_ASSERT(current && current->Get()->Config);
     }
 
-    Y_UNIT_TEST(ShouldRestorePoolRegistrationAfterTenantRecreation) {
+    Y_UNIT_TEST(ShouldRegisterRecreatedTenantOnNextRequest) {
         const TString unitKind = "test-recreated-db";
         const TString database = "/Root/test-recreated-db";
         auto ydb = TYdbSetupSettings()
@@ -414,7 +625,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         auto& runtime = *ydb->GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
         // Keep the registry on the static node across tenant deletion and recreation.
-        const auto registry = runtime.Register(CreateResourcePoolRegistry());
+        const auto registry = runtime.Register(CreateResourcePoolRegistryActor());
         const auto scheduler = NKqp::MakeKqpSchedulerServiceId(runtime.GetNodeId(0));
         const auto original = runtime.GetLocalServiceId(scheduler);
         runtime.RegisterService(scheduler, runtime.Register(new TSchedulerProbe(original, edge, registry)));
@@ -430,7 +641,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 20;
         ydb->CreateResourcePool(database, "my_pool", settings);
-        runtime.Send(registry, edge, new TEvTrackPool(database, "my_pool"));
+        runtime.Send(registry, edge, new TEvTrackDatabase(database));
         expectRegistration(20);
 
         const auto subscriber = runtime.AllocateEdgeActor();
@@ -444,10 +655,10 @@ Y_UNIT_TEST_SUITE(ResourcePoolRegistry) {
         auto confirmed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(confirmed && !confirmed->Get()->Config);
 
-        // A single TrackPool must survive recreation at the same dedicated database path.
         ydb->CreateDedicatedTenant(database, unitKind);
         settings.TotalCpuLimitPercentPerNode = 35;
         ydb->CreateResourcePool(database, "my_pool", settings);
+        runtime.Send(registry, edge, new TEvTrackDatabase(database));
         expectRegistration(35);
 
         runtime.RegisterService(scheduler, original);

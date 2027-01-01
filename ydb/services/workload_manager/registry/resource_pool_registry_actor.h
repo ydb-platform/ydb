@@ -5,6 +5,6 @@
 
 namespace NKikimr::NWorkloadManager {
 
-NActors::IActor* CreateResourcePoolRegistry();
+NActors::IActor* CreateResourcePoolRegistryActor();
 
 }   // namespace NKikimr::NWorkloadManager

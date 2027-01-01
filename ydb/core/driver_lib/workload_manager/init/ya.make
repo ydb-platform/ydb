@@ -10,9 +10,9 @@ PEERDIR(
     ydb/core/driver_lib/service_initializer
     ydb/library/actors/core
     ydb/services/workload_manager
-    ydb/services/workload_manager/actors
     ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
+    ydb/services/workload_manager/state
 )
 
 YQL_LAST_ABI_VERSION()

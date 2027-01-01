@@ -9,10 +9,6 @@ TDatabasesTracker::TDatabasesTracker(ITrackerContext& ctx)
 {
 }
 
-TDatabasesTracker::TDatabase& TDatabasesTracker::GetOrCreate(const TString& databaseId) {
-    return Databases.try_emplace(databaseId, Ctx, databaseId).first->second;
-}
-
 bool TDatabasesTracker::TPoolEnableSettings::IsEnabled(const TString& databaseId) const {
     return Enabled && (EnabledOnServerless || !IsServerlessDatabaseId(databaseId));
 }
@@ -21,27 +17,35 @@ void TDatabasesTracker::UpdateSettings(TPoolEnableSettings settings) {
     if (Settings == settings) {
         return;
     }
-    // RemoveIfEmpty may erase the current database, so advance before processing it.
-    for (auto it = Databases.begin(); it != Databases.end();) {
-        auto& [databaseId, db] = *it++;
+    for (auto& [databaseId, db] : Databases) {
         const bool active = settings.IsEnabled(databaseId);
         if (active == Settings.IsEnabled(databaseId)) {
             continue;
         }
         if (!active) {
-            db.Pools.ClearPools();
-            RemoveIfEmpty(databaseId);
-        } else if (!db.Deleted) {
-            db.RestoreTrackedPools();
+            db.Directory.Clear();
+        } else {
+            db.Directory.WatchDirectory();
         }
     }
     Settings = settings;
 }
 
-void TDatabasesTracker::TrackPool(const TString& databaseId, const TString& poolId) {
-    auto& db = GetOrCreate(databaseId);
-    if (db.TrackedPools.insert(poolId).second && Settings.IsEnabled(databaseId) && !db.Deleted) {
-        db.Pools.Track(poolId);
+TPoolsDirectoryTracker& TDatabasesTracker::TrackDatabase(const TString& databaseId) {
+    return Databases.try_emplace(databaseId, Ctx, databaseId).first->second.Directory;
+}
+
+bool TDatabasesTracker::CheckPoolExists(const TString& databaseId, const TPoolCheck& check) {
+    if (!Settings.IsEnabled(databaseId)) {
+        Ctx.ReplyPoolCheck(check, std::nullopt);
+        return false;
+    }
+    return TrackDatabase(databaseId).CheckPoolExists(check);
+}
+
+void TDatabasesTracker::ExpireChecks(const TString& databaseId, TMonotonic now) {
+    if (auto* db = Databases.FindPtr(databaseId)) {
+        db->Directory.ExpireChecks(now);
     }
 }
 
@@ -50,62 +54,39 @@ void TDatabasesTracker::Subscribe(const TString& databaseId, const TString& pool
         Ctx.NotifyPoolSettingsChanged(databaseId, poolId, subscriber, std::nullopt);
         return;
     }
-    auto& db = GetOrCreate(databaseId);
-    if (db.Deleted) {
-        // The scheduler confirms removal by subscribing a second time.
-        Ctx.NotifyPoolSettingsChanged(databaseId, poolId, subscriber, std::nullopt);
-        return;
-    }
-    db.Pools.Subscribe(poolId, subscriber);
+    TrackDatabase(databaseId).GetPoolsTracker().Subscribe(poolId, subscriber);
 }
 
-void TDatabasesTracker::OnDatabaseUpdate(const TString& databaseId, TPathId domainKey, ui64 schemeShardId) {
+void TDatabasesTracker::OnDatabaseUpdate(const TString& databaseId, std::optional<TDatabaseInfo> info) {
     auto& db = Databases.at(databaseId);
-    const auto previous = db.Pools.GetDomainKey();
+    const auto previous = db.Directory.GetPoolsTracker().GetDomainKey();
     // SchemeBoard may skip the deletion between two generations of the same name.
-    if (!db.Deleted && previous && previous != domainKey) {
+    if (!info || info->DatabaseId != databaseId || (previous && previous != info->DomainKey)) {
         OnDatabaseDelete(databaseId, {});
-        if (!Databases.contains(databaseId)) {
-            return;
-        }
+        return;
     }
-    db.Pools.StartWatching(domainKey, schemeShardId);
-    if (db.Deleted && Settings.IsEnabled(databaseId)) {
-        db.RestoreTrackedPools();
-    }
-    db.Deleted = false;
+    db.Directory.StartWatching(info->DomainKey, info->SchemeShardId, Settings.IsEnabled(databaseId));
 }
 
 void TDatabasesTracker::OnDatabaseDelete(const TString& databaseId, TPathId pathId) {
     auto& db = Databases.at(databaseId);
-    const auto key = db.Pools.GetDomainKey();
+    const auto key = db.Directory.GetPoolsTracker().GetDomainKey();
     if (pathId && key && pathId.OwnerId == key.OwnerId && pathId.LocalPathId < key.LocalPathId) {
         return;
     }
-    db.Deleted = true;
-    db.Pools.ClearPools();
-    if (IsServerlessDatabaseId(databaseId)) {
-        db.TrackedPools.clear();
-    }
-    RemoveIfEmpty(databaseId);
+    db.Directory.Clear();
+    Ctx.StopWatcher(db.Watcher);
+    Databases.erase(databaseId);
 }
 
-TPoolsTracker& TDatabasesTracker::GetPools(const TString& databaseId) {
-    return Databases.at(databaseId).Pools;
-}
-
-void TDatabasesTracker::RemoveIfEmpty(const TString& databaseId) {
-    auto it = Databases.find(databaseId);
-    if (it->second.Pools.Empty() && it->second.TrackedPools.empty()) {
-        Ctx.StopWatcher(it->second.Watcher);
-        Databases.erase(it);
-    }
+TPoolsDirectoryTracker& TDatabasesTracker::GetPoolsDirectoryTracker(const TString& databaseId) {
+    return Databases.at(databaseId).Directory;
 }
 
 void TDatabasesTracker::Clear() {
     for (auto& [_, db] : Databases) {
         Ctx.StopWatcher(db.Watcher);
-        db.Pools.ClearPools();
+        db.Directory.Clear();
     }
     Databases.clear();
 }

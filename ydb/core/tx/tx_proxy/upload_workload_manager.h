@@ -5,7 +5,7 @@
 #include <ydb/core/tx/data_events/workload_manager_context.h>
 
 #include <ydb/library/actors/core/events.h>
-#include <ydb/services/workload_manager/bulk_upsert_classifier.h>
+#include <ydb/services/workload_manager/classifiers/bulk_upsert_classifier.h>
 
 #include <util/generic/function_ref.h>
 

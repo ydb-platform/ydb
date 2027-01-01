@@ -8,12 +8,13 @@
 namespace NKikimr::NWorkloadManager::NPrivate {
 
 // Watches resource pools in one database, notifies subscribers of changes,
-// and requests CPU scheduler registration for explicitly tracked pools.
+// and requests CPU scheduler registration for pools discovered in the directory.
 class TPoolsTracker {
 public:
     TPoolsTracker(ITrackerContext& ctx, const TString& databaseId);
 
-    void Track(const TString& poolId);
+    void Track(const TString& poolId, TPathId pathId);
+    void Untrack(const TString& poolId);
     void Subscribe(const TString& poolId, TActorId subscriber);
     void StartWatching(TPathId domainKey, ui64 schemeShardId);
     void ClearPools();
@@ -23,8 +24,16 @@ public:
 
     const NResourcePool::TPoolSettings* GetRegistrationConfig(const TString& poolId, TPathId pathId) const;
 
+    const TString& GetDatabaseId() const noexcept {
+        return DatabaseId;
+    }
+
     TPathId GetDomainKey() const noexcept {
         return DomainKey;
+    }
+
+    ui64 GetSchemeShardId() const noexcept {
+        return SchemeShardId;
     }
 
     bool Empty() const noexcept {
@@ -37,7 +46,7 @@ private:
         TPathId PathId;
         std::optional<NResourcePool::TPoolSettings> Config;
         THashSet<TActorId> Subscribers;
-        bool Tracked = false;
+        TPathId ListedPathId;
         bool Deleted = false;
 
         void Clear() {

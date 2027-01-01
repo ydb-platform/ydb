@@ -10,8 +10,8 @@ PEERDIR(
     ydb/core/driver_lib/workload_manager/init
     ydb/core/protos
     ydb/library/actors/core
-    ydb/services/workload_manager/actors
     ydb/services/workload_manager/service
+    ydb/services/workload_manager/state
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg_dummy
 )

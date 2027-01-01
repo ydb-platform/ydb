@@ -8,6 +8,7 @@ namespace NKikimr::NWorkloadManager::NPrivate {
 
 struct TTestTrackerContext final: ITrackerContext {
     struct TWatch {
+        EWatchType Type;
         TActorId Id;
         TString DatabaseId;
         TString PoolId;
@@ -26,18 +27,32 @@ struct TTestTrackerContext final: ITrackerContext {
         TPathId PathId;
     };
 
+    struct TCheckResult {
+        TPoolCheck Check;
+        std::optional<bool> Exists;
+    };
+
+    TVector<TCheckResult> CheckResults;
     TVector<TWatch> Watches;
     TVector<TActorId> Stopped;
     TVector<TNotification> Notifications;
     TVector<TRegistration> Registrations;
 
     TActorId WatchDatabase(const TString& databaseId) override {
-        return WatchPool(databaseId, {}, 0);
+        return Watch(EWatchType::Database, databaseId, {}, 0);
+    }
+
+    TActorId WatchPoolsDirectory(const TString& databaseId, ui64 schemeShardId) override {
+        return Watch(EWatchType::PoolsDirectory, databaseId, {}, schemeShardId);
     }
 
     TActorId WatchPool(const TString& databaseId, const TString& poolId, ui64 schemeShardId) override {
+        return Watch(EWatchType::Pool, databaseId, poolId, schemeShardId);
+    }
+
+    TActorId Watch(EWatchType type, const TString& databaseId, const TString& poolId, ui64 schemeShardId) {
         const TActorId id(1, 0, Watches.size() + 1, 0);
-        Watches.push_back({ id, databaseId, poolId, schemeShardId });
+        Watches.push_back({ type, id, databaseId, poolId, schemeShardId });
         return id;
     }
 
@@ -48,6 +63,10 @@ struct TTestTrackerContext final: ITrackerContext {
     void NotifyPoolSettingsChanged(const TString& databaseId, const TString& poolId, TActorId subscriber,
         const std::optional<NResourcePool::TPoolSettings>& config) override {
         Notifications.push_back({ databaseId, poolId, subscriber, config });
+    }
+
+    void ReplyPoolCheck(const TPoolCheck& check, std::optional<bool> exists) override {
+        CheckResults.push_back({ check, exists });
     }
 
     void RegisterPool(TActorId watcher, TPathId pathId) override {

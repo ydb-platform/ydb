@@ -10,6 +10,8 @@
 
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <ranges>
+
 namespace NKikimr::NWorkloadManager {
 
 class TQueryClassifier: public IQueryClassifier, private TClassifierBase {
@@ -122,8 +124,9 @@ public:
 
         const auto& pending = std::get<TPendingCompilation>(*PreClassifyResult);
 
-        for (auto it = ClassifierView->lower_bound(pending.ResumeRank); it != ClassifierView->end(); ++it) {
-            const auto& settings = it->second.GetClassifierSettings();
+        const auto first = ClassifierView->lower_bound(pending.ResumeRank);
+        for (const auto& [_, classifier] : std::ranges::subrange(first, ClassifierView->end())) {
+            const auto& settings = classifier.GetClassifierSettings();
 
             if (!MatchesStatic(settings)) {
                 continue;
@@ -134,11 +137,11 @@ public:
             }
 
             if (settings.Action == NResourcePool::EClassifierAction::Reject) {
-                PostClassifyResult = MakeRejectFromClassifier(it->second);
+                PostClassifyResult = MakeRejectFromClassifier(classifier);
                 return *PostClassifyResult;
             }
 
-            if (TryResolve(it->second, PostClassifyResult)) {
+            if (TryResolve(classifier, PostClassifyResult)) {
                 return *PostClassifyResult;
             }
         }

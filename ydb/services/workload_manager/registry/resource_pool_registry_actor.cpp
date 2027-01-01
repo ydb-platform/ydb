@@ -1,5 +1,5 @@
 #include "databases_tracker.h"
-#include "resource_pool_registry.h"
+#include "resource_pool_registry_actor.h"
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/feature_flags.h>
@@ -25,7 +25,9 @@
 namespace NKikimr::NWorkloadManager {
 namespace {
 
-// TResourcePoolRegistry is intended to become the single source of truth
+using NPrivate::EWatchType;
+
+// TResourcePoolRegistryActor is intended to become the single source of truth
 // for resource pool configurations within WLM.
 //
 // Currently, it tracks resource pool changes via SchemeBoard and
@@ -36,11 +38,11 @@ namespace {
 // - Maintain an up-to-date snapshot of resource pools.
 // - Expose the snapshot to other WLM components.
 // - Replace pool subscriptions in the WLM service with the registry.
-// - Discover resource pools automatically via SchemeBoard.
-class TResourcePoolRegistry: public TActorBootstrapped<TResourcePoolRegistry>, private NPrivate::ITrackerContext {
+class TResourcePoolRegistryActor: public TActorBootstrapped<TResourcePoolRegistryActor>, private NPrivate::ITrackerContext {
     struct TWatchKey {
+        EWatchType Type;
         TString DatabaseId;
-        std::optional<TString> PoolId;
+        TString PoolId;
     };
 
     struct TPendingPool {
@@ -66,9 +68,32 @@ private:
         Databases.UpdateSettings({ ev->Get()->Enabled, ev->Get()->EnabledOnServerless });
     }
 
-    void Handle(TEvTrackPool::TPtr& ev) {
+    void Handle(TEvTrackDatabase::TPtr& ev) {
         const auto& msg = *ev->Get();
-        Databases.TrackPool(msg.DatabaseId, msg.PoolId);
+        Databases.TrackDatabase(msg.DatabaseId);
+    }
+
+    void Handle(TEvCheckPoolExists::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        const NPrivate::TPoolCheck check{ msg.PoolId, ev->Sender, ev->Cookie, msg.Deadline };
+        if (!msg.DatabaseId || !msg.PoolId || msg.Deadline <= TActivationContext::Monotonic()) {
+            return ReplyPoolCheck(check, std::nullopt);
+        }
+        if (Databases.CheckPoolExists(msg.DatabaseId, check)) {
+            Schedule(msg.Deadline, new TEvPrivate::TEvPoolCheckTimeout(msg.DatabaseId));
+        }
+    }
+
+    void Handle(TEvPrivate::TEvPoolCheckTimeout::TPtr& ev) {
+        Databases.ExpireChecks(ev->Get()->DatabaseId, TActivationContext::Monotonic());
+    }
+
+    void ReplyPoolCheck(const NPrivate::TPoolCheck& check, std::optional<bool> exists) override {
+        auto status = EPoolStatus::Unavailable;
+        if (exists && TActivationContext::Monotonic() < check.Deadline) {
+            status = *exists ? EPoolStatus::Ready : EPoolStatus::NonExists;
+        }
+        Send(check.ReplyTo, new TEvCheckPoolExistsResponse(status), 0, check.Cookie);
     }
 
     void Handle(TEvSubscribeOnPoolChanges::TPtr& ev) {
@@ -85,8 +110,7 @@ private:
         const auto type = self.GetPathType();
         if (type != NKikimrSchemeOp::EPathTypeSubDomain && type != NKikimrSchemeOp::EPathTypeExtSubDomain &&
             !(type == NKikimrSchemeOp::EPathTypeDir && self.GetPathId() == NSchemeShard::RootPathId)) {
-            Databases.OnDatabaseDelete(databaseId, {});
-            return;
+            return Databases.OnDatabaseUpdate(databaseId, std::nullopt);
         }
 
         const NSchemeCache::TDomainInfo domain(desc.GetDomainDescription());
@@ -94,23 +118,34 @@ private:
         if (!domain.DomainKey || !schemeShardId) {
             return;
         }
-        if (CreateDatabaseId(DatabaseIdToDatabase(databaseId), domain.IsServerless(), domain.DomainKey) != databaseId) {
-            Databases.OnDatabaseDelete(databaseId, {});
-            return;
-        }
-        Databases.OnDatabaseUpdate(databaseId, domain.DomainKey, schemeShardId);
+        Databases.OnDatabaseUpdate(
+            databaseId, NPrivate::TDatabasesTracker::TDatabaseInfo{
+                            .DatabaseId = CreateDatabaseId(DatabaseIdToDatabase(databaseId), domain.IsServerless(), domain.DomainKey),
+                            .DomainKey = domain.DomainKey,
+                            .SchemeShardId = schemeShardId,
+                        });
     }
 
     TActorId WatchDatabase(const TString& databaseId) override {
         auto watcher = Register(CreateSchemeBoardSubscriber(SelfId(), DatabaseIdToDatabase(databaseId)));
-        Watchers.emplace(watcher, TWatchKey{ databaseId, std::nullopt });
+        Watchers.emplace(watcher, TWatchKey{ EWatchType::Database, databaseId, {} });
+        return watcher;
+    }
+
+    static TString PoolsPath(const TString& databaseId) {
+        return TStringBuilder() << DatabaseIdToDatabase(databaseId) << "/.metadata/workload_manager/pools";
+    }
+
+    TActorId WatchPoolsDirectory(const TString& databaseId, ui64 schemeShardId) override {
+        auto watcher = Register(CreateSchemeBoardSubscriber(SelfId(), PoolsPath(databaseId), schemeShardId));
+        Watchers.emplace(watcher, TWatchKey{ EWatchType::PoolsDirectory, databaseId, {} });
         return watcher;
     }
 
     TActorId WatchPool(const TString& databaseId, const TString& poolId, ui64 schemeShardId) override {
-        const TString path = TStringBuilder() << DatabaseIdToDatabase(databaseId) << "/.metadata/workload_manager/pools/" << poolId;
+        const TString path = TStringBuilder() << PoolsPath(databaseId) << "/" << poolId;
         auto subscriber = Register(CreateSchemeBoardSubscriber(SelfId(), path, schemeShardId));
-        Watchers.emplace(subscriber, TWatchKey{ databaseId, poolId });
+        Watchers.emplace(subscriber, TWatchKey{ EWatchType::Pool, databaseId, poolId });
         return subscriber;
     }
 
@@ -135,17 +170,18 @@ private:
     void RegisterPoolsInScheduler() {
         const auto scheduler = NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId());
         EraseIf(PendingPools, [&](const TPendingPool& pending) {
-            const auto* key = MapFindPtr(Watchers, pending.Watcher);
+            const auto* key = Watchers.FindPtr(pending.Watcher);
             if (!key) {
                 return true;
             }
-            const auto& [databaseId, poolId] = *key;
-            const auto* config = Databases.GetPools(databaseId).GetRegistrationConfig(*poolId, pending.PathId);
+            const auto& [type, databaseId, poolId] = *key;
+            Y_DEBUG_ABORT_UNLESS(type == EWatchType::Pool);
+            const auto* config = Databases.GetPoolsTracker(databaseId).GetRegistrationConfig(poolId, pending.PathId);
             if (!config) {
                 return true;
             }
             // KQP may register the scheduler after the registry starts.
-            return Send(scheduler, new NKqp::NScheduler::TEvAddPool(databaseId, *poolId, *config));
+            return Send(scheduler, new NKqp::NScheduler::TEvAddPool(databaseId, poolId, *config));
         });
 
         if (PendingPools.empty()) {
@@ -156,45 +192,75 @@ private:
         }
     }
 
-    void Handle(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev) {
-        const auto& msg = *ev->Get();
-        const auto& result = msg.DescribeSchemeResult;
-        if (!result.HasStatus() || result.GetStatus() != NKikimrScheme::StatusSuccess) {
-            return;
-        }
-        const auto* key = MapFindPtr(Watchers, ev->Sender);
-        if (!key) {
-            return;
-        }
-        const auto& [databaseId, poolId] = *key;
-        if (!poolId) {
-            UpdateDatabase(databaseId, result);
-            return;
-        }
-        const auto pathId = msg.PathId ? msg.PathId : NSchemeBoard::GetPathId(result);
+    void UpdatePoolsDirectory(const TString& databaseId, TPathId pathId, const NKikimrScheme::TEvDescribeSchemeResult& result) {
         const auto& desc = result.GetPathDescription();
-        if (!pathId || !desc.HasResourcePoolDescription()) {
+        if (!pathId || !desc.GetSelf().GetCreateFinished() || desc.GetSelf().GetPathType() != NKikimrSchemeOp::EPathTypeDir) {
             return;
         }
+
+        NPrivate::TPoolsDirectoryTracker::TListing listing;
+        for (const auto& child : desc.GetChildren()) {
+            if (child.GetPathType() == NKikimrSchemeOp::EPathTypeResourcePool && child.GetCreateFinished()) {
+                listing.emplace(child.GetName(), TPathId(child.GetSchemeshardId(), child.GetPathId()));
+            }
+        }
+        const auto domainKey = TPathId::FromDomainKey(desc.GetDomainDescription().GetDomainKey());
+        Databases.GetPoolsDirectoryTracker(databaseId).OnUpdate(domainKey, pathId, std::move(listing));
+    }
+
+    void UpdateDatabasePool(
+        const TString& databaseId, const TString& poolId, TPathId pathId, const NKikimrScheme::TEvDescribeSchemeResult& result)
+    {
+        const auto& desc = result.GetPathDescription();
+        if (!pathId || !desc.GetSelf().GetCreateFinished() || !desc.HasResourcePoolDescription()) {
+            return;
+        }
+
         NResourcePool::TPoolSettings config;
         ParsePoolSettings(desc.GetResourcePoolDescription(), config);
         const auto domainKey = TPathId::FromDomainKey(desc.GetDomainDescription().GetDomainKey());
-        Databases.GetPools(databaseId).OnPoolUpdate(*poolId, domainKey, pathId, config);
+        Databases.GetPoolsTracker(databaseId).OnPoolUpdate(poolId, domainKey, pathId, config);
+    }
+
+    void Handle(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        const auto& result = msg.DescribeSchemeResult;
+        const auto* key = Watchers.FindPtr(ev->Sender);
+        if (!key || !result.HasStatus() || result.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return;
+        }
+
+        const auto& [type, databaseId, poolId] = *key;
+        const auto pathId = msg.PathId ? msg.PathId : NSchemeBoard::GetPathId(result);
+        switch (type) {
+            case EWatchType::Database:
+                return UpdateDatabase(databaseId, result);
+            case EWatchType::PoolsDirectory:
+                return UpdatePoolsDirectory(databaseId, pathId, result);
+            case EWatchType::Pool:
+                return UpdateDatabasePool(databaseId, poolId, pathId, result);
+        }
+        Y_ABORT("Unsupported watch type: %u", static_cast<unsigned>(type));
     }
 
     void Handle(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev) {
-        const auto* key = MapFindPtr(Watchers, ev->Sender);
+        const auto* key = Watchers.FindPtr(ev->Sender);
         if (!key || !ev->Get()->Strong) {
             return;
         }
+
         // StopWatcher erases the entry that owns these keys.
-        const auto [databaseId, poolId] = *key;
-        if (!poolId) {
-            Databases.OnDatabaseDelete(databaseId, ev->Get()->PathId);
-            return;
+        const auto [type, databaseId, poolId] = *key;
+        const auto pathId = ev->Get()->PathId;
+        switch (type) {
+            case EWatchType::Database:
+                return Databases.OnDatabaseDelete(databaseId, pathId);
+            case EWatchType::PoolsDirectory:
+                return Databases.GetPoolsDirectoryTracker(databaseId).OnDelete(pathId);
+            case EWatchType::Pool:
+                return Databases.GetPoolsTracker(databaseId).OnPoolDelete(poolId, pathId);
         }
-        Databases.GetPools(databaseId).OnPoolDelete(*poolId, ev->Get()->PathId);
-        Databases.RemoveIfEmpty(databaseId);
+        Y_ABORT("Unsupported watch type: %u", static_cast<unsigned>(type));
     }
 
     void PassAway() override {
@@ -204,7 +270,9 @@ private:
 
     STRICT_STFUNC(StateWork,
         hFunc(TEvPrivate::TEvResourcePoolsEnabled, Handle);
-        hFunc(TEvTrackPool, Handle);
+        hFunc(TEvTrackDatabase, Handle);
+        hFunc(TEvCheckPoolExists, Handle);
+        hFunc(TEvPrivate::TEvPoolCheckTimeout, Handle);
         hFunc(TEvSubscribeOnPoolChanges, Handle);
         sFunc(TEvents::TEvWakeup, RegisterPoolsInScheduler);
         hFunc(TSchemeBoardEvents::TEvNotifyUpdate, Handle);
@@ -220,8 +288,8 @@ private:
 
 }   // namespace
 
-IActor* CreateResourcePoolRegistry() {
-    return new TResourcePoolRegistry;
+IActor* CreateResourcePoolRegistryActor() {
+    return new TResourcePoolRegistryActor;
 }
 
 }   // namespace NKikimr::NWorkloadManager

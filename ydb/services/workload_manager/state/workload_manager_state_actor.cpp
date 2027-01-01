@@ -1,3 +1,4 @@
+#include "resource_pool_tracker.h"
 #include "workload_manager_state_actor.h"
 
 #include <ydb/core/base/appdata.h>
@@ -14,11 +15,8 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/services/metadata/service.h>
-#include <ydb/services/workload_manager/actors/resource_pool_tracker.h>
-#include <ydb/services/workload_manager/common/helpers.h>
 #include <ydb/services/workload_manager/common/service_id.h>
 #include <ydb/services/workload_manager/events.h>
-#include <ydb/services/workload_manager/gateway_internal.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
@@ -36,54 +34,6 @@ bool IsResourcePoolsOnServerlessEnabled(
     const NKikimrConfig::TFeatureFlags& featureFlags, const NKikimrConfig::TWorkloadManagerConfig& workloadManagerConfig) {
     return featureFlags.GetEnableResourcePoolsOnServerless() || workloadManagerConfig.GetEnabled();
 }
-
-}   // namespace
-
-bool NPrivate::TSnapshot::IsResourcePoolsEnabled(const TString& databaseId) const {
-    return EnableResourcePools && !databaseId.empty() && (EnableResourcePoolsOnServerless || !IsServerlessDatabaseId(databaseId));
-}
-
-void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, const TString& poolId) {
-    if (databaseId && poolId) {
-        const auto sender = NActors::TActivationContext::AsActorContext().SelfID;
-        NActors::TActivationContext::Send(
-            new NActors::IEventHandle(MakeResourcePoolRegistryId(sender.NodeId()), sender, new TEvTrackPool(databaseId, poolId)));
-    }
-}
-
-NPrivate::TSnapshotPtr NPrivate::TWorkloadManagerGateway::GetSnapshotForClassifier(const TString& databaseId, const TString& poolId) const {
-    TSnapshotPtr snapshot = Snapshot_;
-    if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
-        return {};
-    }
-
-    if (poolId && (!snapshot->Pools || !snapshot->Pools->contains(GetPoolKey(databaseId, poolId)))) {
-        NActors::TActivationContext::Send(
-            NActors::IEventHandle::Create(snapshot->StateActorId, {}, NActors::NewEvent<TEvEnsurePoolSubscribed>(databaseId, poolId)));
-    }
-    return snapshot;
-}
-
-IQueryClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateQueryClassifier(const TString& databaseId, TClassifyContext context)
-{
-    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId ? context.PoolId : NResourcePool::DEFAULT_POOL_ID);
-    if (!snapshot) {
-        return nullptr;
-    }
-    return CreateQueryClassifier(
-        snapshot->Pools, TClassifierConfigsView(snapshot->Classifiers, databaseId), databaseId, std::move(context), *AppData());
-}
-
-IClassifierPtr NPrivate::TWorkloadManagerGateway::TryCreateBulkUpsertClassifier(const TString& databaseId, TBulkUpsertContext context)
-{
-    auto snapshot = GetSnapshotForClassifier(databaseId, context.PoolId);
-    if (!snapshot) {
-        return nullptr;
-    }
-    return CreateBulkUpsertClassifier(snapshot->Pools, databaseId, std::move(context));
-}
-
-namespace {
 
 using namespace NActors;
 

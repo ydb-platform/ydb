@@ -338,7 +338,8 @@ NKikimrSchemeOp::TPartitionConfig PartitionConfigForIndexes(
 void SetImplTablePartitionConfig(
     const NKikimrSchemeOp::TPartitionConfig& baseTablePartitionConfig,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    NKikimrSchemeOp::TTableDescription& tableDescription)
+    NKikimrSchemeOp::TTableDescription& tableDescription,
+    const NKikimrSchemeOp::TPartitionConfig* partitionConfigOverride = nullptr)
 {
     if (indexTableDesc.HasUniformPartitionsCount()) {
         tableDescription.SetUniformPartitionsCount(indexTableDesc.GetUniformPartitionsCount());
@@ -348,7 +349,11 @@ void SetImplTablePartitionConfig(
         tableDescription.MutableSplitBoundary()->CopyFrom(indexTableDesc.GetSplitBoundary());
     }
 
-    *tableDescription.MutablePartitionConfig() = PartitionConfigForIndexes(baseTablePartitionConfig, indexTableDesc);
+    if (partitionConfigOverride) {
+        tableDescription.MutablePartitionConfig()->CopyFrom(*partitionConfigOverride);
+    } else {
+        *tableDescription.MutablePartitionConfig() = PartitionConfigForIndexes(baseTablePartitionConfig, indexTableDesc);
+    }
 }
 
 void FillIndexImplTableColumns(
@@ -443,12 +448,13 @@ auto CalcImplTableDescImpl(
     const auto& baseTable,
     const TTableColumns& implTableColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    ui32 uniqueKeySize)
+    ui32 uniqueKeySize,
+    const NKikimrSchemeOp::TPartitionConfig* partitionConfigOverride = nullptr)
 {
     NKikimrSchemeOp::TTableDescription implTableDesc;
     implTableDesc.SetName(NTableIndex::ImplTable);
     implTableDesc.SetIsRestore(GetIsRestore(baseTable));
-    SetImplTablePartitionConfig(GetPartitionConfig(baseTable), indexTableDesc, implTableDesc);
+    SetImplTablePartitionConfig(GetPartitionConfig(baseTable), indexTableDesc, implTableDesc, partitionConfigOverride);
     FillIndexImplTableColumns(GetColumns(baseTable), implTableColumns.Keys, implTableColumns.Columns, implTableDesc);
     if (indexTableDesc.HasReplicationConfig()) {
         implTableDesc.MutableReplicationConfig()->CopyFrom(indexTableDesc.GetReplicationConfig());
@@ -930,9 +936,10 @@ NKikimrSchemeOp::TTableDescription CalcImplTableDesc(
     const NSchemeShard::TTableInfo::TPtr& baseTableInfo,
     const TTableColumns& implTableColumns,
     const NKikimrSchemeOp::TTableDescription& indexTableDesc,
-    ui32 uniqueKeySize)
+    ui32 uniqueKeySize,
+    const NKikimrSchemeOp::TPartitionConfig* partitionConfigOverride)
 {
-    return CalcImplTableDescImpl(baseTableInfo, implTableColumns, indexTableDesc, uniqueKeySize);
+    return CalcImplTableDescImpl(baseTableInfo, implTableColumns, indexTableDesc, uniqueKeySize, partitionConfigOverride);
 }
 
 NKikimrSchemeOp::TTableDescription CalcImplTableDesc(

@@ -38,7 +38,7 @@ public:
                 TStringBuilder() << "Index build process with id <" << BuildId << "> not found"
             );
         }
-        const auto& indexBuildInfo = *indexBuildInfoPtr->get();
+        auto& indexBuildInfo = *indexBuildInfoPtr->get();
         if (indexBuildInfo.DomainPathId != domainPathId) {
             return Reply(
                 Ydb::StatusIds::NOT_FOUND,
@@ -51,6 +51,10 @@ public:
                 Ydb::StatusIds::PRECONDITION_FAILED,
                 TStringBuilder() << "Index build process with id <" << BuildId << "> hasn't been finished yet"
             );
+        }
+
+        if (indexBuildInfo.HasRebuildCleanupResources(*Self)) {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "GLOBAL SYNC rebuild still has cleanup resources");
         }
 
         NIceDb::TNiceDb db(txc.DB);

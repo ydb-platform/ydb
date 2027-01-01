@@ -2152,6 +2152,7 @@ private:
                 && indexDescription.Type != TIndexDescription::EType::GlobalSyncUnique) {
                 return false;
             }
+
             const auto& implTable = tableMeta->ImplTables[index];
 
             YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
@@ -2170,7 +2171,11 @@ private:
                 }
             }
 
-            return false;
+            // WriteOnly indexes may be missing rows that already exist in the base table.
+            return indexDescription.Type == TIndexDescription::EType::GlobalSync
+                && indexDescription.State == TIndexDescription::EIndexState::WriteOnly
+                && (mode == "update" || (mode == "upsert"
+                    && AnyColumnAffected(indexDescription.DataColumns, localDefaultColumns, mainKeyColumnsSet)));
         });
 
         // Without EnableIndexStreamWrite, RETURNING is handled by kqp/opt/physical/effects

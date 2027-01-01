@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
@@ -104,6 +105,14 @@ public:
                     if (pathId == parent.Base()->PathId) {
                         txState->SourcePathId.ToProto(remap->MutableSrcPathId());
                         txState->TargetPathId.ToProto(remap->MutableDstPathId());
+                        // Recover the destination state from the persisted move, including after a restart.
+                        const auto& targetIndex = *context.SS->Indexes.at(txState->TargetPathId);
+                        Y_ABORT_UNLESS(targetIndex.AlterData);
+                        const auto targetState = targetIndex.AlterData->State;
+                        if (targetState != context.SS->Indexes.at(txState->SourcePathId)->State) {
+                            notice->SetDstState(targetState);
+                        }
+
                         auto targetIndexName = context.SS->PathsById.at(txState->TargetPathId);
 
                         for (const auto& [_, childPathId] : path->GetChildren()) {
@@ -497,6 +506,16 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
     }
 
     TPath dstIndexPath = mainTablePath.Child(dstIndex);
+    const auto* rebuild = TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *srcIndexPath.Base());
+    const auto* routedBuild = tx.GetInternal() ? TIndexBuildInfo::FindByRebuildApplyTx(*context.SS, nextId.GetTxId()) : nullptr;
+    const auto* expectedBuild = routedBuild ? routedBuild : rebuild;
+    if (expectedBuild && (expectedBuild != rebuild || !tx.GetInternal()
+        || !expectedBuild->IsPublishingRebuild(nextId.GetTxId(), dstIndex)
+        || expectedBuild->LockTxId != TTxId(tx.GetLockGuard().GetOwnerTxId())
+        || context.SS->Indexes.at(srcIndexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateWriteOnly)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+            "Move does not match the GLOBAL SYNC rebuild")};
+    }
 
     {
         auto mainTableAlter = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
@@ -527,11 +546,20 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
             if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
+
+            if (rebuild && context.SS->Indexes.at(dstIndexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+                    "GLOBAL SYNC rebuild requires a Ready destination index")};
+            }
             AddDropIndex(result, nextId, dstIndexPath);
+        } else if (rebuild) {
+            return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
         }
     }
 
-    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), MoveTableIndexTask(srcIndexPath, dstIndexPath)));
+    auto moveIndex = MoveTableIndexTask(srcIndexPath, dstIndexPath);
+    moveIndex.SetInternal(rebuild != nullptr);
+    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), moveIndex));
 
     for(const auto& implTable : srcIndexPath.Base()->GetChildren()) {
         TString srcImplTableName = implTable.first;
@@ -544,7 +572,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
 
         TPath dstImplTable = dstIndexPath.Child(srcImplTableName);
 
-        result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcImplTable, dstImplTable)));
+        auto moveTable = MoveTableTask(srcImplTable, dstImplTable);
+        moveTable.SetInternal(rebuild != nullptr);
+        result.push_back(CreateMoveTable(NextPartId(nextId, result), moveTable));
         AddMoveSequences(nextId, result, srcImplTable, dstImplTable.PathString(), GetLocalSequences(context, srcImplTable));
     }
 

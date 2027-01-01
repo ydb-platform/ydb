@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -18,9 +19,14 @@ void MarkSrcDropped(NIceDb::TNiceDb& db,
                     TPath& srcPath)
 {
     Y_ABORT_UNLESS(txState.PlanStep);
+    const auto* rebuild = TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *srcPath.Base());
     srcPath->SetDropped(txState.PlanStep, operationId.GetTxId());
     context.SS->PersistDropStep(db, srcPath->PathId, txState.PlanStep, operationId);
-    context.SS->PersistRemoveTable(db, srcPath->PathId, context.Ctx);
+    if (rebuild) {
+        context.SS->PersistRemoveTableIndex(db, srcPath->PathId);
+    } else {
+        context.SS->PersistRemoveTable(db, srcPath->PathId, context.Ctx);
+    }
     context.SS->PersistUserAttributes(db, srcPath->PathId, srcPath->UserAttrs, nullptr);
 
     DecAliveChildrenDirect(operationId, srcPath.Parent().Base(), context);
@@ -353,6 +359,14 @@ public:
 
         TPath dstPath = TPath::Resolve(dstPathStr, context.SS);
         TPath dstParentPath = dstPath.Parent();
+        const auto* rebuild = TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *srcPath.Base());
+        if (rebuild && (!Transaction.GetInternal() || !dstParentPath.IsResolved()
+            || dstParentPath.Base()->PathId != rebuild->TablePathId
+            || !rebuild->IsPublishingRebuild(OperationId.GetTxId(), dstPath.LeafName()))) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Cannot move a GLOBAL SYNC rebuild replacement outside publication");
+            return result;
+        }
 
         {
             TPath::TChecker checks = dstParentPath.Check();
@@ -412,9 +426,11 @@ public:
             }
 
             if (checks) {
-                checks
-                    .DepthLimit()
-                    .IsValidLeafName(context.UserToken.Get());
+                // An internal rebuild replaces an existing private index path.
+                if (!rebuild) {
+                    checks.DepthLimit();
+                }
+                checks.IsValidLeafName(context.UserToken.Get());
             }
 
             if (!checks) {
@@ -471,7 +487,9 @@ public:
         auto newIndexData = TTableIndexInfo::NotExistedYet(srcIndexInfo->Type);
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
-
+        if (rebuild) {
+            newIndexData->AlterData->State = NKikimrSchemeOp::EIndexStateReady;
+        }
 
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, dstPath, context.SS, context.OnComplete);
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, srcPath, context.SS, context.OnComplete);

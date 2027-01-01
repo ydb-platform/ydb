@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -176,6 +177,13 @@ public:
         TString errStr;
         if (!context.SS->CheckLocks(parentPath.Base()->PathId, Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusMultipleModifications, errStr);
+            return result;
+        }
+
+        if (tableIndexAlter.GetState() != NKikimrSchemeOp::EIndexStateWriteOnly
+            && TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *dstPath.Base())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "A GLOBAL SYNC rebuild replacement can only be published by MoveIndex");
             return result;
         }
 

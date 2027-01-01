@@ -684,6 +684,8 @@ message TMoveIndex {
     optional uint64 TableSchemaVersion = 2;
 
     optional TRemapIndexPathId ReMapIndex = 3;
+    // State to publish with the destination path. Absent when the state is unchanged.
+    optional NKikimrSchemeOp.EIndexState DstState = 4;
 }
 
 

@@ -6039,6 +6039,22 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             {"schemeshard", Self->TabletID()},
         );
 
+        // Earlier GLOBAL SYNC rebuilds unlocked after rejecting cleanup. Reopen
+        // the persisted phase before setting up routes or resuming operations.
+        using EBuildState = TIndexBuildInfo::EState;
+        for (auto& [_, build] : Self->IndexBuilds) {
+            if (!build->IsGlobalSyncRebuild() || build->IsBroken) {
+                continue;
+            }
+            const bool cancelled = build->State == EBuildState::Cancelled || build->State == EBuildState::Cancellation_Unlocking;
+            if ((cancelled || build->State == EBuildState::Rejected || build->State == EBuildState::Rejection_Unlocking)
+                && (build->HasRebuildCleanupResources(*Self) || (build->IsFinished() && build->ApplyTxId))) {
+                build->State = cancelled ? EBuildState::Cancellation_Applying : EBuildState::Rejection_Applying;
+                build->EndTime = TInstant::Zero();
+                Self->PersistBuildIndexState(db, *build);
+            }
+        }
+
         // Read sequences
         {
             auto rowset = db.Table<Schema::Sequences>().Select();

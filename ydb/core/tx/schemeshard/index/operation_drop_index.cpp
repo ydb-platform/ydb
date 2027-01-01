@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
@@ -441,6 +442,16 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
 
         if (!checks) {
             return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
+        }
+    }
+
+    if (tx.GetInternal()) {
+        const auto* rebuild = TIndexBuildInfo::FindByRebuildApplyTx(*context.SS, nextId.GetTxId());
+        if (rebuild && (!rebuild->IsCleaningRebuild()
+            || TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *indexPath.Base()) != rebuild
+            || context.SS->HasTableSnapshot(rebuild->TablePathId, rebuild->InitiateTxId))) {
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+                "Cleanup does not match the GLOBAL SYNC rebuild")};
         }
     }
 

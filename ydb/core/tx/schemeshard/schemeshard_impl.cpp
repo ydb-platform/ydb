@@ -6045,6 +6045,7 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableBorrowedSplitCompaction = appData->FeatureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = appData->FeatureFlags.GetEnableMoveIndex();
     EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
+    EnableRebuildGlobalSyncIndexes = appData->FeatureFlags.GetEnableRebuildGlobalSyncIndexes();
     EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
     EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
@@ -6375,7 +6376,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvIndexBuilder::TEvListRequest, Handle);
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
-        HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
+        HFuncTraced(TEvPrivate::TEvProgressIndexBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
@@ -9213,6 +9214,7 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableBorrowedSplitCompaction = featureFlags.GetEnableBorrowedSplitCompaction();
     EnableMoveIndex = featureFlags.GetEnableMoveIndex();
     EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
+    EnableRebuildGlobalSyncIndexes = featureFlags.GetEnableRebuildGlobalSyncIndexes();
     EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
     EnableStatistics = featureFlags.GetEnableStatistics();
     EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();

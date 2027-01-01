@@ -6,6 +6,7 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -1107,6 +1108,11 @@ public:
             }
 
             auto pElem = context.SS->PathsById.at(pId);
+            if (TIndexBuildInfo::FindByRebuildReplacement(*context.SS, *pElem)) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications,
+                    "Cannot migrate a GLOBAL SYNC rebuild replacement before cleanup");
+                return result;
+            }
             if (allowedPathsToUpgrade.contains(pElem->PathType)) {
                 continue;
             }

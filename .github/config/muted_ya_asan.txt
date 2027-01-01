@@ -37,6 +37,7 @@ ydb/core/health_check/ut unittest.[*/*] chunk
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery07
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery08
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery09
+ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery19
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery20ScanTaskOverride
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery21
 ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
@@ -115,6 +116,7 @@ ydb/core/kqp/ut/tx KqpReadYourWrites.InsertThenUpdateThenDeleteAfterCommit_Snaps
 ydb/core/kqp/ut/tx KqpSinkMvcc.OlapMultiSinks
 ydb/core/kqp/ut/tx KqpSinkTx.BlindUpsertThenDeleteOnReturningKey+EnableIndexStreamWrite
 ydb/core/kqp/ut/tx KqpSinkTx.BlindUpsertThenDeleteOnReturningKey-EnableIndexStreamWrite
+ydb/core/kqp/ut/tx KqpSnapshotIsolation.ConflictWrite+IsOlap+FillTables
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationOnlineRO
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationReadCommittedRW
 ydb/core/kqp/ut/tx KqpTx.SchemeChangeIsolationSerializableRW
@@ -169,6 +171,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedDstDropBa
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedStreamDropBacksOff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.LateSiblingStreamDropFailureAdvancesBackoffOnce
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.RemovalErasesBarrierBeforeDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.TableDropDuringIndexRetryKeepsBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.BootstrapImportPreservesForeignTopicOnCascade
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
@@ -226,6 +229,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.NotFollowedI
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncSensors.SkippedTopicIsCountedAfterPausedRestart
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.CredentialsChangeRestartsPoller
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DeferredDoneCompletesWhenLastTargetRemoved
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DeferredDoneCompletesWhenLastTargetRemovedAcrossReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DeferredDoneKeepsWorkerError
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DescribeShowsHeldWorkerError
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTarget

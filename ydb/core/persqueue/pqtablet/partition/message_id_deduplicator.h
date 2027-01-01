@@ -52,6 +52,7 @@ private:
 
     bool HasChanges = false;
     std::deque<TMessage> Queue;
+    ui64 DeduplicationIdsBytes = 0; // total length of the ids in Queue
     absl::flat_hash_map<TString, ui64> Messages;
 
     struct TBucket {

@@ -139,3 +139,45 @@ TEST(TDeduplicatorTest, AddManyMessages_SameTime_DifferentBucket) {
 
     scenario.AssertWALLoad();
 }
+
+TEST(TDeduplicatorTest, MemoryUsageIncludesIds) {
+    constexpr size_t count = 100;
+    constexpr size_t extraLength = 128;
+
+    TestScenario shortIds;
+    TestScenario longIds;
+    EXPECT_EQ(shortIds.Deduplicator.GetMemoryUsage(), 0ul);
+
+    for (size_t i = 0; i < count; ++i) {
+        const TString id = TStringBuilder() << "message" << i;
+        EXPECT_FALSE(shortIds.AddMessage(id, i).has_value());
+        EXPECT_FALSE(longIds.AddMessage(id + TString(extraLength, 'x'), i).has_value());
+    }
+    const ui64 usage = longIds.Deduplicator.GetMemoryUsage();
+    EXPECT_EQ(usage, shortIds.Deduplicator.GetMemoryUsage() + count * extraLength);
+
+    // A duplicate is not stored
+    EXPECT_TRUE(shortIds.AddMessage("message0", count).has_value());
+    EXPECT_EQ(usage, shortIds.Deduplicator.GetMemoryUsage() + count * extraLength);
+
+    // Ids loaded from WAL are counted too
+    auto load = [](TestScenario& scenario, TMessageIdDeduplicator& target) {
+        scenario.CreateWAL();
+        for (auto& [key, wal] : scenario.WALs) {
+            target.ApplyWAL(std::move(key), std::move(wal));
+        }
+    };
+    TMessageIdDeduplicator loadedShort(shortIds.PartitionId, shortIds.TimeProvider, TDuration::Seconds(10));
+    TMessageIdDeduplicator loadedLong(longIds.PartitionId, longIds.TimeProvider, TDuration::Seconds(10));
+    load(shortIds, loadedShort);
+    load(longIds, loadedLong);
+    EXPECT_EQ(loadedLong.GetQueue().size(), count);
+    EXPECT_EQ(loadedLong.GetMemoryUsage(), loadedShort.GetMemoryUsage() + count * extraLength);
+
+    // Expired ids are not counted
+    for (auto* scenario : {&shortIds, &longIds}) {
+        scenario->TimeProvider->Tick(TDuration::Seconds(20));
+        EXPECT_EQ(scenario->Deduplicator.Compact(), count);
+    }
+    EXPECT_EQ(longIds.Deduplicator.GetMemoryUsage(), shortIds.Deduplicator.GetMemoryUsage());
+}

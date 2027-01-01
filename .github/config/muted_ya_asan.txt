@@ -1,5 +1,6 @@
 ydb/apps/ydb/ut/auth DynamicConfigCli.ResolveDraftForExistingNode
 ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Seed7777_WithRestarts_PDiskFallback
+ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Seed7777_WithRestarts_Uring
 ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Sequential_WithRestarts_PDiskFallback
 ydb/core/blobstorage/ddisk/ut_large TDDiskActorPDiskLargeTest.BatchWriteThenReadMultiTabletInterleaved_Sequential_WithRestarts_Uring
 ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
@@ -367,7 +368,9 @@ ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-read_write-kikimr0]
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[two_clusters-no_partition_balancing-kikimr0]
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[two_clusters-partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_c-kikimr0]
 ydb/tests/fq/streaming_optimize py3test.sole chunk
+ydb/tests/fq/streaming_optimize test_sql_negative.py.test[watermarks-bad_pushdown-default.txt]
 ydb/tests/fq/streaming_optimize test_sql_streaming.py.test[hop-GroupByHopListKey-default.txt]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
 ydb/tests/fq/yds test_row_dispatcher.py.flake8

@@ -212,6 +212,9 @@ message TReplicationConfig {
     // Immutable after CREATE.
     optional string ConsumerName = 14;
 
+    // The controller records this at CREATE so target discovery can resume after a restart.
+    optional bool ReplicateChangefeeds = 17 [default = false];
+
     reserved 6; // InitialSync
 }
 

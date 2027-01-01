@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -84,6 +86,10 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
     const auto streamState = target.GetStreamState();
     auto* child = TTargetCdcTopic::Cast(&target);
     if (dstState == TReplication::EDstState::Done) {
+        if (desiredState == TReplication::EState::Done) {
+            return child || !replication.GetCdcChildren(target.GetId()).empty();
+        }
+
         // A skipped feed still has to remove its source consumer.
         return child && streamState == TReplication::EStreamState::Removing;
     }
@@ -394,6 +400,20 @@ public:
 
         if (record.HasLocation()) {
             Replication->SetLocation(record.GetLocation());
+        }
+
+        if (alter && desiredState == TReplication::EState::Done
+            && record.GetSwitchState().GetDone().GetFailoverMode()
+                == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
+        {
+            for (auto* target : Replication->GetTargets()) {
+                if (auto* cdc = TTargetCdcTopic::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
+                    db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
+                        NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()),
+                        NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                        NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                }
+            }
         }
 
         if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {

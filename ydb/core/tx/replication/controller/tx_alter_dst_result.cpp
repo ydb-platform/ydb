@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -64,10 +66,26 @@ public:
             return true;
         }
 
+        NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             const bool removing = Replication->GetState() == TReplication::EState::Removing;
-            if (removing) {
+            if (auto* cdc = TTargetCdcTopic::Cast(target); cdc
+                && (removing || Replication->GetDesiredState() == TReplication::EState::Done))
+            {
+                if (!cdc->OnDstAltered(ctx)) {
+                    Replication.Reset();
+                    return true;
+                }
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
+            } else if (removing) {
                 target->SetDstState(TReplication::EDstState::Done);
+            } else if (target->GetDstState() == TReplication::EDstState::PreparingCdc
+                && Replication->GetDesiredState() == TReplication::EState::Done)
+            {
+                // A deferred FORCE DONE can overlap setup. Detach still has to wait for the mirrors.
+                target->Shutdown(ctx);
+                target->SetDstState(TReplication::EDstState::Alter);
             } else {
                 target->SetDstState(NextState(Replication->GetDesiredState()));
             }
@@ -82,6 +100,16 @@ public:
             YDB_LOG_NOTICE_CTX(ctx, "Target dst altered",
                 {"rid", rid},
                 {"tid", tid});
+
+            if (target->GetDstState() == TReplication::EDstState::Done) {
+                for (auto* child : Replication->GetCdcChildren(tid)) {
+                    if (child->FinishPrepared()) {
+                        db.Table<Schema::Targets>().Key(rid, child->GetId()).Update(
+                            NIceDb::TUpdate<Schema::Targets::DstState>(child->GetDstState()),
+                            NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
+                    }
+                }
+            }
 
             // A deferred schema-sync alter completes only through TTxResumeDeferredAlter.
             const bool deferred = (IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid))
@@ -126,7 +154,6 @@ public:
                 {"error", Ev->Get()->Error});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
@@ -139,7 +166,7 @@ public:
 
         const auto desiredState = Replication->GetDesiredState();
         const bool progressCdcParent = TTargetCdcTopic::Cast(target) && Ev->Get()->IsSuccess()
-            && desiredState == TReplication::EState::Ready;
+            && (desiredState == TReplication::EState::Ready || desiredState == TReplication::EState::Done);
         if (!progressCdcParent && Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Removing)
         {

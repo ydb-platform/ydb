@@ -164,7 +164,8 @@ class TReplication::TImpl: public TLagProvider {
             case NKikimrReplication::TReplicationConfig::kSpecific:
             case NKikimrReplication::TReplicationConfig::kTransferSpecific:
                 TargetDiscovererRevision = CredentialsRevision;
-                TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config));
+                TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config,
+                    Config.GetReplicateChangefeeds() ? PathId : TPathId{}, ++DiscoveryRevision));
                 break;
 
             default:
@@ -351,11 +352,13 @@ class TReplication::TImpl: public TLagProvider {
     }
 
 public:
-    explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
+    explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+            TString&& database, ui32 controllerGeneration)
         : ReplicationId(id)
         , PathId(pathId)
         , Config(std::move(config))
         , Database(std::move(database))
+        , DiscoveryRevision(static_cast<ui64>(controllerGeneration) << 32)
     {
     }
 
@@ -410,6 +413,7 @@ public:
             Erase(parent->second, cdc);
             if (parent->second.empty()) {
                 CdcChildren.erase(parent);
+                CheckChangefeedRegistration = CdcChildren.empty();
             }
         }
 
@@ -530,9 +534,14 @@ public:
             }
             if (!Targets) {
                 return DiscoverTargets(ctx);
-            } else {
-                return ProgressTargets(ctx);
             }
+
+            // Reconcile after the last skipped feed is removed, also on recovery after that commit.
+            if (CheckChangefeedRegistration && Config.GetReplicateChangefeeds() && CdcChildren.empty()) {
+                CheckChangefeedRegistration = false;
+                ChangefeedReporter = ctx.Register(CreateChangefeedCleanupReporter(ReplicationId, PathId, ++DiscoveryRevision));
+            }
+            return ProgressTargets(ctx);
         case EState::Removing:
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
@@ -551,7 +560,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &ChangefeedReporter, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -600,6 +609,7 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+        config.SetReplicateChangefeeds(Config.GetReplicateChangefeeds());
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {
@@ -711,6 +721,7 @@ private:
     bool HeldRecheckScheduled = false;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
+    ui64 DiscoveryRevision;
     ui64 CredentialsRevision = 0;
     ui64 SecretResolverRevision = 0;
     bool SecretResolverForRemove = false;
@@ -733,16 +744,20 @@ private:
     bool SchemaRoundScheduled = false;
     bool SchemaRoundRequested = false;
     TActorId SchemaSyncReporter;
+    TActorId ChangefeedReporter;
+    bool CheckChangefeedRegistration = true;
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
-    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database))
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config,
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, NKikimrReplication::TReplicationConfig(config), TString(database), controllerGeneration)
 {
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database)))
+TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration)
+    : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database), controllerGeneration))
 {
 }
 
@@ -752,8 +767,9 @@ static auto ParseConfig(const TString& config) {
     return cfg;
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
-    : TReplication(id, pathId, ParseConfig(config), TString(database))
+TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config,
+        const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, ParseConfig(config), TString(database), controllerGeneration)
 {
 }
 
@@ -833,6 +849,7 @@ void TReplication::FinishTargetDiscovery() {
     // An empty successful discovery must also be consumed: Progress must not
     // immediately launch another discoverer after retiring the replying actor.
     Impl->TargetDiscoveryComplete = true;
+    Impl->CheckChangefeedRegistration = false;
 }
 
 void TReplication::Shutdown(const TActorContext& ctx) {

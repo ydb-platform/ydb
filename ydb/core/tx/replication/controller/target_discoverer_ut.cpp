@@ -3,6 +3,7 @@
 #include "target_table.h"
 #include "target_transfer.h"
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -10,6 +11,8 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <ydb/public/api/protos/ydb_table.pb.h>
@@ -106,12 +109,41 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Kind, TReplication::ETargetKind::Table);
     }
 
+    void RegisterChangefeeds(TTestActorRuntime& runtime, const TActorId& parent, const TActorId& actor, const TPathId& owner) {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(parent);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = parent;
+        runtime.EnableScheduleForActor(actor);
+        runtime.Send(actor, parent, new TEvTxUserProxy::TEvAllocateTxIdResult(99, services, {}));
+        runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(parent);
+        runtime.Send(actor, parent, new TEvSS::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusMultipleModifications, 99, owner.OwnerId));
+
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(parent, TDuration::Seconds(5)));
+        runtime.Send(actor, parent, new TEvTxUserProxy::TEvAllocateTxIdResult(100, services, {}));
+
+        const auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(), TEvSS::TEvModifySchemeTransaction::EventType);
+        const auto* request = static_cast<const TEvSS::TEvModifySchemeTransaction*>(proposal->Get()->Ev.Get());
+        const auto& alter = request->Record.GetTransaction(0).GetAlterReplication();
+        UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(alter.GetPathId()), owner);
+        UNIT_ASSERT(alter.GetManagesChangefeeds());
+
+        runtime.Send(actor, parent, new TEvSS::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusAccepted, 100, owner.OwnerId));
+        const auto notify = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(notify->Get()->Ev->Type(), TEvSS::TEvNotifyTxCompletion::EventType);
+        runtime.Send(actor, parent, new TEvSS::TEvNotifyTxCompletionResult(100));
+    }
+
     TEvPrivate::TEvDiscoveryTargetsResult::TPtr DiscoverTable(Ydb::Table::DescribeTableResult table,
-            const NKikimrReplication::TReplicationConfig& config, bool scanFirst = false) {
+            const NKikimrReplication::TReplicationConfig& config, bool expectRegistration, bool scanFirst = false) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto parent = runtime.AllocateEdgeActor();
         const auto proxy = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeTxProxyID(), parent);
         const TPathId owner{1, 2};
 
         auto observer = runtime.AddObserver<TEvYdbProxy::TEvAlterTopicRequest>([](auto&) {
@@ -134,6 +166,9 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             describe({}, NYdb::EStatus::OVERLOADED);
         }
         describe(std::move(table));
+        if (expectRegistration) {
+            RegisterChangefeeds(runtime, parent, actor, owner);
+        }
         return runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
     }
 
@@ -162,7 +197,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
         config.MutableConsistencySettings()->MutableRow();
 
-        const auto result = DiscoverTable(std::move(table), config, /* scanFirst */ true);
+        const auto result = DiscoverTable(std::move(table), config, true, /* scanFirst */ true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         const auto& targets = result->Get()->ToAdd;
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);
@@ -237,7 +272,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         config.MutableSrcConnectionParams()->ClearEndpoint();
         config.MutableConsistencySettings()->MutableRow();
 
-        const auto result = DiscoverTable(TableWithChangefeed(), config);
+        const auto result = DiscoverTable(TableWithChangefeed(), config, false);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);
         const auto& target = result->Get()->ToAdd.front();
@@ -254,7 +289,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             (*table.mutable_changefeeds(0)->mutable_attributes())["__async_replication"] = "";
         }
 
-        const auto result = DiscoverTable(std::move(table), config);
+        const auto result = DiscoverTable(std::move(table), config, /* expectRegistration */ false);
         if (Internal) {
             UNIT_ASSERT(result->Get()->IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.size(), 1);

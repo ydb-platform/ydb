@@ -1,3 +1,4 @@
+#include "dst_scheme_tx_actor.h"
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
@@ -11,9 +12,13 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -180,7 +185,8 @@ bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
     });
 }
 
-class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
+class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
+    friend class TDstSchemeTxActor<TTargetDiscoverer>;
 
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
@@ -477,6 +483,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             ValidateAndDeduplicateTargets();
         }
 
+        if (Failed.empty() && !Paths.empty() && CanMirrorChangefeeds()) {
+            return AllocateTxId();
+        }
+        Reply();
+    }
+
+    void Reply() {
         if (Failed) {
             Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(Failed)));
         } else {
@@ -484,6 +497,67 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
 
         PassAway();
+    }
+
+    void OnTxIdAllocated() {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterReplication);
+        tx.SetInternal(true);
+        auto& alter = *tx.MutableAlterReplication();
+        CdcOwner.ToProto(alter.MutablePathId());
+        alter.SetManagesChangefeeds(AnyOf(ToAdd, [](const auto& target) { return !target.CdcStreams.empty(); }));
+        alter.SetChangefeedDiscoveryRevision(DiscoveryRevision);
+
+        ExecuteSchemeTx(tx);
+    }
+
+    void OnSchemeTxResult(const NKikimrScheme::TEvModifySchemeTransactionResult& record) {
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            return Reply();
+        case NKikimrScheme::StatusAccepted:
+            return SubscribeTx(TxId);
+        case NKikimrScheme::StatusMultipleModifications:
+        case NKikimrScheme::StatusNotAvailable:
+        case NKikimrScheme::StatusResourceExhausted:
+            return RetryRegistration();
+        default:
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue(record.GetReason());
+            Failed.emplace_back(Paths.front().second, NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
+            return Reply();
+        }
+    }
+
+    void OnSchemeTxComplete() {
+        Reply();
+    }
+
+    void RetryRegistration() {
+        if (std::exchange(TxId, 0)) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        }
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr&) {
+        if (CurrentStateFunc() == &TThis::StateExecuteSchemeTx) {
+            AllocateTxId();
+        }
+    }
+
+    STATEFN(StateBase) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvents::TEvWakeup, Handle);
+            sFunc(TEvPipeCache::TEvDeliveryProblem, RetryRegistration);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(CdcOwner.OwnerId));
+        }
+        TActorBootstrapped<TTargetDiscoverer>::PassAway();
     }
 
     void ListDirectory(const std::pair<TString, TString>& path) {
@@ -625,12 +699,14 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner)
+        const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner, ui64 discoveryRevision)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
         , CdcOwner(cdcOwner)
+        , SchemeShardId(cdcOwner.OwnerId)
+        , DiscoveryRevision(discoveryRevision)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -679,6 +755,8 @@ private:
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
     const TPathId CdcOwner;
+    const ui64 SchemeShardId;
+    const ui64 DiscoveryRevision;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -702,9 +780,9 @@ private:
 }; // TTargetDiscoverer
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner)
+    const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner, ui64 discoveryRevision)
 {
-    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner);
+    return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner, discoveryRevision);
 }
 
 }

@@ -9,6 +9,17 @@ namespace NKikimr::NReplication::NController {
 
 struct TTopicMirrorSettings;
 
+enum class ECdcOperation {
+    None,
+    CompleteSetup,
+    Detach,
+};
+
+struct TCdcDetachStream {
+    TPathId PathId;
+    bool Activate;
+};
+
 struct TDstAltererSettings {
     TRequired<TActorId> Parent;
     TRequired<ui64> SchemeShardId;
@@ -18,8 +29,8 @@ struct TDstAltererSettings {
     TRequired<TPathId> DstPathId;
     TRequired<TReplication::EState> DesiredState;
     TPathId ReplicationPathId;
-    TVector<TPathId> CdcStreams;
-    bool CompletingCdcSetup = false;
+    TVector<TCdcDetachStream> CdcStreams;
+    ECdcOperation CdcOperation = ECdcOperation::None;
 };
 
 struct TDstTopicAltererSettings {

@@ -16,7 +16,7 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
-class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallbackReporter> {
+class TReplicationSettingsReporter: public TActorBootstrapped<TReplicationSettingsReporter> {
     void AllocateTxId() {
         TxId = 0;
         Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
@@ -65,7 +65,15 @@ class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallback
         }
 
         const auto& desc = record.GetPathDescription();
-        if (!desc.GetReplicationDescription().GetConfig().GetSchemaSync().GetEnabled()) {
+        const auto& replication = desc.GetReplicationDescription();
+        if (ChangefeedRevision) {
+            if (!replication.GetManagesChangefeeds()
+                || replication.GetState().HasDone()
+                || replication.GetChangefeedDiscoveryRevision() >= ChangefeedRevision)
+            {
+                return Finish();
+            }
+        } else if (!replication.GetConfig().GetSchemaSync().GetEnabled()) {
             return Finish();
         }
 
@@ -77,7 +85,13 @@ class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallback
         auto& alter = *tx.MutableAlterReplication();
         alter.SetName(desc.GetSelf().GetName());
         PathId.ToProto(alter.MutablePathId());
-        alter.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+        if (ChangefeedRevision) {
+            alter.SetManagesChangefeeds(false);
+            alter.SetChangefeedDiscoveryRevision(ChangefeedRevision);
+        } else {
+            alter.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+        }
+
         auto& condition = *tx.AddApplyIf();
         condition.SetPathId(PathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
@@ -130,8 +144,15 @@ class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallback
         }
     }
 
+    void PassAway() override {
+        if (PipeCache) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+        }
+        TActorBootstrapped<TReplicationSettingsReporter>::PassAway();
+    }
+
     void Finish() {
-        YDB_LOG_INFO("Schema sync fallback reported");
+        YDB_LOG_INFO("Replication settings synchronized");
         PassAway();
     }
 
@@ -153,10 +174,11 @@ public:
         return NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_ALTERER;
     }
 
-    explicit TSchemaSyncFallbackReporter(ui64 rid, ui64 schemeShardId, const TPathId& pathId)
+    explicit TReplicationSettingsReporter(ui64 rid, ui64 schemeShardId, const TPathId& pathId, ui64 changefeedRevision)
         : SchemeShardId(schemeShardId)
         , PathId(pathId)
-        , LogPrefix(CreateActorLogPrefix("SchemaSyncFallbackReporter", rid))
+        , ChangefeedRevision(changefeedRevision)
+        , LogPrefix(CreateActorLogPrefix("ReplicationSettingsReporter", rid))
     {
     }
 
@@ -177,16 +199,21 @@ public:
 private:
     const ui64 SchemeShardId;
     const TPathId PathId;
+    const ui64 ChangefeedRevision;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
     TActorId PipeCache;
     static constexpr auto RetryInterval = TDuration::Seconds(10);
 
-}; // TSchemaSyncFallbackReporter
+}; // TReplicationSettingsReporter
 
 IActor* CreateSchemaSyncFallbackReporter(ui64 rid, ui64 schemeShardId, const TPathId& pathId) {
-    return new TSchemaSyncFallbackReporter(rid, schemeShardId, pathId);
+    return new TReplicationSettingsReporter(rid, schemeShardId, pathId, 0);
+}
+
+IActor* CreateChangefeedCleanupReporter(ui64 rid, const TPathId& pathId, ui64 revision) {
+    return new TReplicationSettingsReporter(rid, pathId.OwnerId, pathId, revision);
 }
 
 }

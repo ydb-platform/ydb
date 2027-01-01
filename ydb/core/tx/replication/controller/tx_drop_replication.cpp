@@ -1,4 +1,7 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -63,8 +66,9 @@ public:
             return true;
         }
 
+        const bool abandonSource = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
         if (Replication->GetState() == TReplication::EState::Removing) {
-            if (record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON) {
+            if (abandonSource) {
                 NIceDb::TNiceDb db(txc.DB);
                 // An older controller may have admitted this FORCE as ordinary DROP.
                 for (auto* target : Replication->GetTargets()) {
@@ -115,6 +119,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
         );
 
+        const bool cascade = record.GetCascade();
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
             if (!target) {
@@ -125,26 +130,45 @@ public:
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
-            target->Shutdown(ctx);
-
-            target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
-                ? TReplication::EStreamState::Removed
-                : TReplication::EStreamState::Removing);
+            auto* child = TTargetCdcTopic::Cast(target);
+            const bool initializingCdc = child && child->PrepareDropDuringCreation(cascade, abandonSource, ctx);
+            if (!initializingCdc) {
+                target->Shutdown(ctx);
+                target->SetStreamState(abandonSource ? TReplication::EStreamState::Removed : TReplication::EStreamState::Removing);
+            }
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
-            const bool topic = target->GetKind() == TReplication::ETargetKind::Topic;
-            if (!record.GetCascade() && !topic) {
+            if (initializingCdc) {
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
                 continue;
             }
 
-            // Preserve a topic that existed before switchover attached it.
-            const bool detachTopic = topic && (!record.GetCascade() || IsSwitchover(Replication->GetConfig()));
-            target->SetDstState(detachTopic ? TReplication::EDstState::Alter : TReplication::EDstState::Removing);
+            if (child && !cascade) {
+                if (!child->PrepareDirectDrop()) {
+                    continue;
+                }
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
+            } else if (child) {
+                // CASCADE drops the feed with the parent table.
+                target->SetDstState(TReplication::EDstState::Done);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
+                const bool removeTopic = cascade && !IsSwitchover(Replication->GetConfig());
+                target->SetDstState(removeTopic ? TReplication::EDstState::Removing : TReplication::EDstState::Alter);
+            } else if (cascade) {
+                target->SetDstState(TReplication::EDstState::Removing);
+            } else if (!Replication->GetCdcChildren(tid).empty()) {
+                // Direct DROP keeps the parent read-only.
+                target->SetDstState(TReplication::EDstState::Done);
+            } else {
+                continue;
+            }
+
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-            );
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         }
 
         YDB_LOG_NOTICE_CTX(ctx, "Drop replication",

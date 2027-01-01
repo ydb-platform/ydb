@@ -108,7 +108,8 @@ Y_UNIT_TEST_SUITE(TTestYqlToMiniKQLCompile) {
         UNIT_ASSERT(!!res[0].TableId);
         UNIT_ASSERT(res[0].TableId->HasSamePath(TTableId(1, 2)));
         UNIT_ASSERT_EQUAL(res[0].KeyColumnCount, 1);
-        UNIT_ASSERT_VALUES_EQUAL(res[0].Columns.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(res[0].Columns.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(res[0].Columns["key"].KeyPosition, 0);
         UNIT_ASSERT_VALUES_EQUAL(res[0].Columns["value"].Column, 56);
         UNIT_ASSERT_VALUES_EQUAL(res[0].Columns["value"].KeyPosition, -1);
         UNIT_ASSERT_VALUES_EQUAL(res[0].Columns["value"].AllowInplaceMode, (ui32)EInplaceUpdateMode::Min);

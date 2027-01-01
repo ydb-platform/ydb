@@ -82,11 +82,10 @@ PEERDIR(
     ydb/core/kesus/proxy
     ydb/core/kesus/tablet
     ydb/core/keyvalue
+    ydb/core/kqp/arrow_memory_pool
     ydb/core/kqp/common/dynamic_function_registry
     ydb/core/kqp/common/shutdown
     ydb/core/kqp/common/warmup
-    ydb/core/kqp/runtime
-    ydb/core/load_test
     ydb/core/log_backend
     ydb/core/memory_controller
     ydb/core/metering
@@ -99,11 +98,8 @@ PEERDIR(
     ydb/core/mon_alloc
     ydb/core/node_whiteboard
     ydb/core/path_aliasing
-    ydb/core/persqueue
     ydb/core/persqueue/common/proxy
-    ydb/core/persqueue/deferred_publish
     ydb/core/persqueue/pqtablet/blob
-    ydb/core/persqueue/public/write_sessions_quoter
     ydb/core/protos
     ydb/core/quoter
     ydb/core/raw_socket
@@ -119,7 +115,6 @@ PEERDIR(
     ydb/core/subsystems/actor_system_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring
     ydb/core/subsystems/inmemory_metrics_monitoring/metric_chart
-    ydb/core/sys_view
     ydb/core/sys_view/processor
     ydb/core/sys_view/service
     ydb/core/tablet
@@ -137,7 +132,6 @@ PEERDIR(
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard
     ydb/core/tx/schemeshard/sql_backup
-    ydb/core/tx/schemeshard/sql_backup/impl
     ydb/core/tx/sequenceproxy
     ydb/core/tx/sequenceshard
     ydb/core/tx/time_cast

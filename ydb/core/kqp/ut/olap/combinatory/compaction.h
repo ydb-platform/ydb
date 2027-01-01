@@ -88,9 +88,20 @@ public:
     }
 };
 
+/// Lets one compaction happen. The default planner, tiling-s, leaves a few small portions alone until asked, so a script
+/// that relies on it gives the request as the argument:
+///     ONE_COMPACTION:
+///     ALTER TABLE `/Root/ColumnTable` COMPACT
 class TOneCompactionCommand: public ICommand {
 private:
+    TString Request;
+
     virtual TConclusionStatus DoExecute(TKikimrRunner& kikimr) override;
+
+    virtual TConclusionStatus DoDeserializeProperties(const TPropertiesCollection& props) override {
+        Request = props.JoinFreeArguments("\n");
+        return TConclusionStatus::Success();
+    }
 
 public:
     TOneCompactionCommand() {

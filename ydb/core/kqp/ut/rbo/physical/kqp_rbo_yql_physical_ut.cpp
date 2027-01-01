@@ -185,8 +185,7 @@ void RunReplicateAggregationQueries(bool columnTables, const TString& table, con
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
     config->SetEnableNewRBO(true);
-    config->SetEnableFallbackOnRowTables(false);
-    config->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*config);
     config->SetAllowOlapDataQuery(true);
     TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
     auto db = kikimr.GetTableClient();
@@ -315,8 +314,7 @@ void TestMixedDistinctAggregationBeforeHashShuffle(bool columnTables) {
 void TestBlockHashCombine(bool columnTables) {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
     appConfig.MutableTableServiceConfig()->SetDqHashOperatorsUseBlocks(true);
 
@@ -735,8 +733,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MultiConsumerRowStorageSourceProducesDqPhyStage) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
         auto db = kikimr.GetTableClient();
@@ -1587,8 +1584,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1908,8 +1904,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -2040,8 +2035,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -2276,8 +2270,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetEnableNewRBO(true);
-        config->SetEnableFallbackOnRowTables(false);
-        config->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*config);
         config->SetAllowOlapDataQuery(true);
         config->SetDefaultHashShuffleFuncType(NKikimrConfig::TTableServiceConfig_EHashKind_HASH_V2);
         TKikimrRunner kikimr(settings);
@@ -2908,8 +2901,10 @@ PRAGMA ydb.OptimizerHints = '
             UNIT_ASSERT_C(CollectHashShuffleDescriptions(plan) == expected, plan);
         };
 
+        // With only 256 rows in a, CBO should choose a lookup into l
+        // and retain a.id's partitioning for the forced shuffle join.
         constexpr TStringBuf query = R"(
-            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
+            PRAGMA ydb.OptimizerHints = 'Rows(a # 256) JoinType(a l b Shuffle) JoinOrder((a l) b)';
             SELECT a.id, l.id, b.k
             FROM `/Root/a` AS a
             JOIN `/Root/l` AS l ON a.id = l.id
@@ -3308,17 +3303,24 @@ PRAGMA ydb.OptimizerHints = '
             JOIN `/Root/c` AS c ON a.k = c.k JOIN `/Root/p` AS p ON c.k = p.k;
         )", {.HashV2 = Enabled ? 4u : 5u, .MapPairs = Enabled ? 1u : 0u});
 
-        // With one map, CBO can keep either side. With two maps, the column
-        // scan constrains the earlier join regardless of CBO's preference.
+        // With one map, CBO prices both exchanges using rows and bytes.
+        // Make AB larger than C, then smaller, to exercise both placements.
+        // With two maps, the scan constrains the earlier join in both cases.
         check(R"(
             PRAGMA ydb.OptShuffleElimination = "true";
-            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100000000)';
+            PRAGMA ydb.OptimizerHints = '
+                JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)
+                Rows(a b # 5000000) Bytes(a b # 100000000)
+            ';
             SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
             JOIN `/Root/c` AS c ON a.k = c.id;
         )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 3});
         check(R"(
             PRAGMA ydb.OptShuffleElimination = "true";
-            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100)';
+            PRAGMA ydb.OptimizerHints = '
+                JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)
+                Rows(a b # 5) Bytes(a b # 100)
+            ';
             SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
             JOIN `/Root/c` AS c ON a.k = c.id;
         )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 2, .ColumnShard = 1});
@@ -3771,8 +3773,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -3850,8 +3851,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -3929,8 +3929,7 @@ PRAGMA ydb.OptimizerHints = '
 
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));

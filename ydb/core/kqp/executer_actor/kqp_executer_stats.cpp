@@ -254,14 +254,12 @@ void TTimeMultiSeriesStats::SetNonZero(TPartitionedStats& stats, ui32 taskIndex,
 template <typename T>
 void THistoryStats<T>::Append(T value) {
     Value = value;
-    AppendHistory();
+    AppendHistory(Now().MilliSeconds());
 }
 
 template <typename T>
-void THistoryStats<T>::AppendHistory() {
+void THistoryStats<T>::AppendHistory(ui64 nowMs) {
     if (HistorySampleCount) {
-        auto nowMs = Now().MilliSeconds();
-
         if (!History.empty() && History.back().first == nowMs) {
             History.back().second = Value;
             return;
@@ -1071,6 +1069,8 @@ void TQueryExecutionStats::FillStageDurationUs(NYql::NDqProto::TDqStageStats& st
 
 ui64 TQueryExecutionStats::EstimateCollectMem() {
     ui64 result = CollectCurrentQueryStats ? CurrentTaskStats.capacity() * sizeof(TCurrentTaskStats) : 0;
+    result += QueryMemory.ByManager.size() * sizeof(decltype(QueryMemory.ByManager)::value_type);
+    result += QueryMemory.Usage.History.capacity() * sizeof(decltype(QueryMemory.Usage.History)::value_type);
     for (auto& [_, stageStat] : StageStats) {
         result += stageStat.EstimateMem();
     }
@@ -1444,7 +1444,67 @@ TColumnResolverFactory TQueryExecutionStats::GetColumnResolverFactory() const {
     };
 }
 
-void TQueryExecutionStats::UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state) {
+void TQueryMemoryStats::Update(const NActors::TActorId& manager, const NYql::NDqProto::TDqQueryMemory& memory, ui64 nowMs) {
+    const TUsage current{memory.GetTaskMemoryBytes(), memory.GetExtraMemoryBytes(),
+        memory.GetChannelMemoryBytes(), memory.GetArrowMemoryBytes()};
+    const auto previous = std::exchange(ByManager[manager], current);
+    auto& total = Usage.Value;
+    total.Task = total.Task - previous.Task + current.Task;
+    total.Extra = total.Extra - previous.Extra + current.Extra;
+    total.Channel = total.Channel - previous.Channel + current.Channel;
+    total.Arrow = total.Arrow - previous.Arrow + current.Arrow;
+    if (!current.Total()) {
+        ByManager.erase(manager);
+    }
+
+    // A short query can start and release its reservations in the same millisecond.
+    // Keep the largest complete sample in that millisecond while always updating the live total.
+    if (!Usage.History.empty() && Usage.History.back().first == nowMs && Usage.History.back().second.Total() > total.Total()) {
+        return;
+    }
+    Usage.AppendHistory(nowMs);
+}
+
+void TQueryMemoryStats::Export(ui64 baseTimeMs, NYql::NDqProto::TDqExecutionStats& stats) {
+    Usage.Pack();
+    stats.ClearQueryMemoryUsageMB();
+    if (!baseTimeMs && !Usage.History.empty()) {
+        baseTimeMs = Usage.History.front().first;
+    }
+    auto append = [&](ui64 offsetMs, const TUsage& usage) {
+        auto& sample = *stats.AddQueryMemoryUsageMB();
+        sample.SetTimeMs(offsetMs);
+        sample.SetTaskMemoryMB((usage.Task + 512_KB) / 1_MB);
+        sample.SetExtraMemoryMB((usage.Extra + 512_KB) / 1_MB);
+        sample.SetChannelMemoryMB((usage.Channel + 512_KB) / 1_MB);
+        sample.SetArrowMemoryMB((usage.Arrow + 512_KB) / 1_MB);
+    };
+    // Startup reports can precede the first stage. Keep one reservation snapshot at offset zero.
+    const TUsage* startup = nullptr;
+    auto it = Usage.History.begin();
+    for (; it != Usage.History.end() && it->first <= baseTimeMs; ++it) {
+        if (!startup || it->second.Total() >= startup->Total()) {
+            startup = &it->second;
+        }
+    }
+    if (startup) {
+        append(0, *startup);
+    }
+    for (; it != Usage.History.end(); ++it) {
+        append(it->first - baseTimeMs, it->second);
+    }
+}
+
+void TQueryExecutionStats::UpdateNodeStats(const NActors::TActorId& manager, const NYql::NDqProto::TEvNodeState& state) {
+    if (state.HasQueryMemory()) {
+        QueryMemory.Usage.HistorySampleCount = HistorySampleCount;
+        QueryMemory.Update(manager, state.GetQueryMemory(), Now().MilliSeconds());
+    }
+    // Query-only reports (including releases) have no node-wide counters.
+    if (!CollectProfileStats(StatsMode) || (state.HasQueryMemory() && !state.HasMemQueryAllocated())) {
+        return;
+    }
+    const ui32 nodeId = manager.NodeId();
     auto [it, inserted] = NodeStats.try_emplace(nodeId);
     TNodeExecutionStats& nodeStats = it->second;
     if (inserted) {
@@ -1847,6 +1907,7 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                 }
             }
 
+            QueryMemory.Export(BaseTimeMs, stats);
             if (CollectProfileStats(StatsMode)) {
                 for (auto& [nodeId, nodeStat] : NodeStats) {
                     auto& nodeStats = *stats.AddNodes();

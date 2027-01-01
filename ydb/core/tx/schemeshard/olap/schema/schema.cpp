@@ -9,7 +9,10 @@ namespace {
 
 void AdvanceNextColumnIdPastIndexes(ui32& nextColumnId, const NKikimrSchemeOp::TColumnTableSchema& tableSchema) {
     for (const auto& indexProto : tableSchema.GetIndexes()) {
-        nextColumnId = Max(nextColumnId, indexProto.GetId() + 1);
+        // Preserve the allocation range for schemas containing a legacy maximum index id.
+        if (indexProto.GetId() != Max<ui32>()) {
+            nextColumnId = Max(nextColumnId, indexProto.GetId() + 1);
+        }
     }
 }
 
@@ -37,12 +40,32 @@ bool TOlapSchema::ValidateTtlSettings(
 }
 
 bool TOlapSchema::Update(const TOlapSchemaUpdate& schemaUpdate, IErrorCollector& errors) {
+    THashMap<ui32, TStringBuf> droppedColumns;
+    for (const auto& name : schemaUpdate.GetColumns().GetDropColumns()) {
+        if (const auto* column = Columns.GetByName(name)) {
+            droppedColumns.emplace(column->GetId(), name);
+        }
+    }
+
     if (!Columns.ApplyUpdate(schemaUpdate.GetColumns(), errors, NextColumnId)) {
         return false;
     }
 
+    // Upserts validate their own indexes; untouched legacy indexes must not block incremental cleanup.
     if (!Indexes.ApplyUpdate(*this, schemaUpdate.GetIndexes(), errors, NextColumnId)) {
         return false;
+    }
+
+    if (!droppedColumns.empty()) {
+        for (const auto& [_, index] : Indexes.GetIndexes()) {
+            for (ui32 columnId : index.GetIndexMeta()->GetColumnIds()) {
+                if (const auto* name = droppedColumns.FindPtr(columnId)) {
+                    errors.AddError(NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "Cannot drop column '" << *name << "' used by index '" << index.GetName() << "'");
+                    return false;
+                }
+            }
+        }
     }
 
     if (!Options.ApplyUpdate(schemaUpdate.GetOptions(), errors)) {
@@ -61,7 +84,9 @@ bool TOlapSchema::ParseFromProto(const NKikimrSchemeOp::TColumnTableSchema& tabl
     if (!Update(schemaDiff, errors)) {
         return false;
     }
-    ParseIndexesFromFullSchema(tableSchema);
+    if (!ParseIndexesFromFullSchema(tableSchema, errors)) {
+        return false;
+    }
     if (!Indexes.ValidateNoDuplicateMinMaxAndBloomFilterIndexes(*this, errors)) {
         return false;
     }
@@ -73,14 +98,18 @@ void TOlapSchema::ParseFromLocalDB(const NKikimrSchemeOp::TColumnTableSchema& ta
     Version = tableSchema.GetVersion();
 
     Columns.Parse(tableSchema);
-    Indexes.Parse(tableSchema);
+    TSimpleErrorCollector errors;
+    Y_ABORT_UNLESS(Indexes.Parse(tableSchema, errors), "%s", errors->GetErrorMessage().c_str());
     Options.Parse(tableSchema);
     AdvanceNextColumnIdPastIndexes(NextColumnId, tableSchema);
 }
 
-void TOlapSchema::ParseIndexesFromFullSchema(const NKikimrSchemeOp::TColumnTableSchema& tableSchema) {
-    Indexes.Parse(tableSchema);
+bool TOlapSchema::ParseIndexesFromFullSchema(const NKikimrSchemeOp::TColumnTableSchema& tableSchema, IErrorCollector& errors) {
+    if (!Indexes.Parse(tableSchema, errors) || !Indexes.ValidateForSchema(*this, errors)) {
+        return false;
+    }
     AdvanceNextColumnIdPastIndexes(NextColumnId, tableSchema);
+    return true;
 }
 
 void TOlapSchema::Serialize(NKikimrSchemeOp::TColumnTableSchema& tableSchemaExt) const {

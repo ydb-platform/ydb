@@ -12,6 +12,7 @@
 
 #include <library/cpp/testing/common/env.h>
 
+#include <cstdlib>
 #include <tuple>
 #include <vector>
 
@@ -439,6 +440,77 @@ void CheckIpcReconfiguration(int reconfigureMask)
         request.Cancel(TError("Test finished"));
     }
 }
+
+class TFairThrottlerTickTest
+    : public ::testing::TestWithParam<bool>
+{
+protected:
+    TFairThrottlerConfigPtr Config_ = New<TFairThrottlerConfig>();
+    IFairThrottlerPtr Leader_;
+    IFairThrottlerPtr Follower_;
+    IThroughputThrottlerPtr CompetingBucket_;
+
+    void SetUp() override
+    {
+        Config_->IpcPath = (GetOutputPath() / ToString(TGuid::Create())).GetPath();
+        Config_->TotalLimit = 1000;
+        Config_->DistributionPeriod = TDuration::MilliSeconds(100);
+        Config_->BucketAccumulationTicks = 1;
+
+        Leader_ = CreateFairThrottler(Config_, Logger, NProfiling::TProfiler{});
+        CompetingBucket_ = Leader_->CreateBucketThrottler("competing", New<TFairThrottlerBucketConfig>());
+        // Elect the leader before starting the follower.
+        ASSERT_TRUE(WaitFor(CompetingBucket_->Throttle(1).WithTimeout(TDuration::Seconds(5))).IsOK());
+        Follower_ = CreateFairThrottler(Config_, Logger, NProfiling::TProfiler{});
+    }
+
+    IThroughputThrottlerPtr CreateBucket(const TFairThrottlerBucketConfigPtr& config)
+    {
+        const auto& throttler = GetParam() ? Leader_ : Follower_;
+        return throttler->CreateBucketThrottler("bucket", config);
+    }
+
+    void WaitForQuota(const IThroughputThrottlerPtr& bucket, i64 expectedQuota)
+    {
+        // Converting a rate to a per-tick quota can introduce a rounding error.
+        constexpr i64 Tolerance = 1;
+        WaitForPredicate([&] {
+            return std::abs(bucket->GetAvailable() - expectedQuota) <= Tolerance;
+        });
+    }
+};
+
+TEST_P(TFairThrottlerTickTest, Limit)
+{
+    auto bucketConfig = New<TFairThrottlerBucketConfig>();
+    bucketConfig->Limit = 250;
+    auto bucket = CreateBucket(bucketConfig);
+
+    WaitForQuota(bucket, 25);
+}
+
+TEST_P(TFairThrottlerTickTest, Guarantee)
+{
+    // Keep the competing bucket hungry so no spare quota is distributed.
+    CompetingBucket_->Acquire(1_MB);
+    auto bucketConfig = New<TFairThrottlerBucketConfig>();
+    // Exclude the shared reserve from GetAvailable().
+    bucketConfig->Limit = Config_->TotalLimit;
+    bucketConfig->Guarantee = 250;
+    auto bucket = CreateBucket(bucketConfig);
+
+    WaitForQuota(bucket, 25);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TFairThrottlerTickTest,
+    TFairThrottlerTickTest,
+    ::testing::Bool(),
+    [] (const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "Leader" : "Follower";
+    });
+
+////////////////////////////////////////////////////////////////////////////////
 
 class TFairThrottlerIpcReconfigurationTest
     : public ::testing::TestWithParam<int>

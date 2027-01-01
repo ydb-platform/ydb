@@ -24,9 +24,8 @@ ELSE()
     TAG(sb:ttl=2)
 ENDIF()
 
-#FORK_TESTS()
-#FORK_SUBTESTS()
-#SPLIT_FACTOR(10)
+FORK_TESTS()
+SPLIT_FACTOR(2)
 
 DEPENDS(
     yql/essentials/tools/astdiff

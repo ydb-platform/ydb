@@ -267,6 +267,28 @@ Y_UNIT_TEST_SUITE(TContinuousBackupTests) {
         });
     }
 
+    Y_UNIT_TEST(ShouldKeepHashPartitioningWhenIncrementalBackupIsTakenAndKeyRangeEnabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions()
+            .EnableProtoSourceIdInfo(true)
+            .EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+        PrepareTakeIncrementalBackup(runtime, env, txId);
+
+        // when
+        TakeIncrementalBackup(runtime, env, txId, "IncrBackupImpl");
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/1_continuousBackupImpl"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+        });
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/1_continuousBackupImpl/streamImpl");
+        const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT(!config.GetSplitByPartitionKey());
+        UNIT_ASSERT(config.GetPartitionStrategy().GetPartitionStrategyType() == NKikimrPQ::TPQTabletConfig::DISABLED);
+    }
+
     Y_UNIT_TEST(DropAfterTakeIncrementalBackup) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));

@@ -676,7 +676,16 @@ TExprNode::TPtr NormalizeMemberNames(TExprNode::TPtr node, TExprContext& ctx, TP
         }
     }
 
-    return replaces.empty() ? node : ctx.ReplaceNodes(std::move(node), replaces);
+    if (replaces.empty()) {
+        return node;
+    }
+
+    // SELECT * creates a lambda per column. ReplaceNodes copies the entire replacement
+    // map at each lambda, while RemapExpr shares it across the traversal.
+    TExprNode::TPtr output;
+    const auto status = RemapExpr(node, output, replaces, ctx, TOptimizeExprSettings(nullptr));
+    Y_ENSURE(status.Level != IGraphTransformer::TStatus::Error && output, "Failed to normalize member names");
+    return output;
 }
 
 void SplitByAnd(TExprNode::TPtr node, TVector<TExprNode::TPtr>& predicates) {

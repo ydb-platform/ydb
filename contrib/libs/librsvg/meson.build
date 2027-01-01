@@ -1,6 +1,6 @@
 project('librsvg',
         'c',
-        version: '2.62.0', # Keep this in sync with Cargo.toml, doc/librsvg.toml, rsvg/Cargo.toml
+        version: '2.62.4', # Keep this in sync with Cargo.toml, doc/librsvg.toml, rsvg/Cargo.toml
         meson_version: '>= 1.3.0',
         default_options: [
         ]

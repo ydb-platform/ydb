@@ -5,6 +5,9 @@
 #include "dq_yt_reader_impl.h"
 #include "dq_yt_block_reader.h"
 #include "dq_yt_rpc_reader.h"
+#include "dq_yt_retrying_rpc_reader.h"
+
+#include <yt/yql/providers/yt/common/names/yql_names.h>
 
 namespace NYql::NDqs {
 
@@ -111,17 +114,59 @@ IComputationNode* WrapDqYtRead(TCallable& callable, NKikimr::NMiniKQL::IStatsReg
 #ifdef __linux__
     size_t inflight(AS_VALUE(TDataLiteral, callable.GetInput(6))->AsValue().Get<size_t>());
     if (inflight) {
+        const auto spec = NYT::NodeFromYsonString(inputSpec);
+        const bool retrying = spec.HasKey(YqlIOSpecUseRetryingRPCReader) && spec.ChildAsBool(YqlIOSpecUseRetryingRPCReader);
+        const auto sampling = samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode();
+        auto* itemType = static_cast<TType*>(callable.GetInput(5).GetNode());
         if (useBlocks) {
-            return CreateDqYtReadBlockWrapper(ctx, clusterUrl, token,
-                NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
-                inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats,
-                inflight, timeout, tableOffsets, optLLVM);
-        } else {
-            return new TDqYtReadWrapperRPC(ctx, clusterUrl, token,
-                NYT::NodeFromYsonString(inputSpec), samplingSpec ? NYT::NodeFromYsonString(samplingSpec) : NYT::TNode(),
-                inputGroups, static_cast<TType*>(callable.GetInput(5).GetNode()), tableNames, std::move(tables), jobStats,
-                inflight, timeout, tableOffsets, optLLVM);
+            return CreateDqYtReadBlockWrapper(
+                ctx,
+                clusterUrl,
+                token,
+                spec,
+                sampling,
+                inputGroups,
+                itemType,
+                tableNames,
+                std::move(tables),
+                jobStats,
+                inflight,
+                timeout,
+                tableOffsets,
+                optLLVM);
         }
+        if (retrying) {
+            return new NRetrying::TDqYtReadWrapperRPC(
+                ctx,
+                clusterUrl,
+                token,
+                spec,
+                sampling,
+                inputGroups,
+                itemType,
+                tableNames,
+                std::move(tables),
+                jobStats,
+                inflight,
+                timeout,
+                tableOffsets,
+                optLLVM);
+        }
+        return new TDqYtReadWrapperRPC(
+            ctx,
+            clusterUrl,
+            token,
+            spec,
+            sampling,
+            inputGroups,
+            itemType,
+            tableNames,
+            std::move(tables),
+            jobStats,
+            inflight,
+            timeout,
+            tableOffsets,
+            optLLVM);
     } else {
         YQL_ENSURE(!useBlocks);
         return new TDqYtReadWrapperHttp(ctx, clusterUrl, token,

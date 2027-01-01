@@ -314,13 +314,6 @@ private:
     std::shared_ptr<TModuleFactories> Factories;
 };
 
-class TLoadInitializer : public IKikimrServicesInitializer {
-public:
-    TLoadInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
-};
-
 class TFailureInjectionInitializer : public IKikimrServicesInitializer {
 public:
     TFailureInjectionInitializer(const TKikimrRunConfig& runConfig);
@@ -335,44 +328,9 @@ public:
     void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
 };
 
-class TPersQueueL2CacheInitializer : public IKikimrServicesInitializer {
-public:
-    TPersQueueL2CacheInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
 class TNetClassifierInitializer : public IKikimrServicesInitializer {
 public:
     TNetClassifierInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TPersQueueClusterTrackerInitializer : public IKikimrServicesInitializer {
-public:
-    TPersQueueClusterTrackerInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TPersQueueDirectReadCacheInitializer : public IKikimrServicesInitializer {
-public:
-    TPersQueueDirectReadCacheInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TWriteSessionsQuoterInitializer : public IKikimrServicesInitializer {
-public:
-    TWriteSessionsQuoterInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TTopicDeferredPublishRegistryInitializer : public IKikimrServicesInitializer {
-public:
-    TTopicDeferredPublishRegistryInitializer(const TKikimrRunConfig& runConfig);
 
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };

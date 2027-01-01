@@ -1588,6 +1588,10 @@
     "kind": "Agg"
   },
   {
+    "name": "Spark::array",
+    "kind": "Normal"
+  },
+  {
     "name": "Spark::array_exists",
     "kind": "Normal"
   },
@@ -1709,6 +1713,14 @@
   },
   {
     "name": "Spark::chr",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::coalesce",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::concat",
     "kind": "Normal"
   },
   {
@@ -2037,6 +2049,10 @@
   },
   {
     "name": "Spark::radians",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::raise_error",
     "kind": "Normal"
   },
   {

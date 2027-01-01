@@ -4976,6 +4976,13 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_expr-spark_func_/sql.yql"
         }
     ],
+    "test_sql2yql.test[expr-spark_special_functions]": [
+        {
+            "checksum": "28eabd13877dc93b390bedda1e2462e6",
+            "size": 1997,
+            "uri": "https://{canondata_backend}/1937429/d94529326598fefa95a5b54bdee32772bbf624c5/resource.tar.gz#test_sql2yql.test_expr-spark_special_functions_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[expr-spreadmembers_null]": [
         {
             "checksum": "01e52abc3971138e91babf13e4708564",
@@ -12760,6 +12767,20 @@
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_simple_pg-to_date_/sql.yql"
         }
     ],
+    "test_sql2yql.test[spark_catalog-aggregates]": [
+        {
+            "checksum": "a8b69c4af1fb6823673bb8c31037dcfe",
+            "size": 34100,
+            "uri": "https://{canondata_backend}/1817427/dfa173600560cfe5b8ceb36da4437affc4b4800f/resource.tar.gz#test_sql2yql.test_spark_catalog-aggregates_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[spark_catalog-functions]": [
+        {
+            "checksum": "be84c5e8fdce2747461fba4bcfab198c",
+            "size": 35113,
+            "uri": "https://{canondata_backend}/1937429/d94529326598fefa95a5b54bdee32772bbf624c5/resource.tar.gz#test_sql2yql.test_spark_catalog-functions_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[subselect-aggregate]": [
         {
             "checksum": "0167e9d0182dc92f63c21d8a87b72c42",
@@ -12982,6 +13003,62 @@
             "checksum": "7b52e62f76aceb26c896d539c9d3ece6",
             "size": 1148,
             "uri": "https://{canondata_backend}/1773845/2c55630edcce84ba5ed3a6263734db0c358ba24d/resource.tar.gz#test_sql2yql.test_udf-generic_udf_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_alias]": [
+        {
+            "checksum": "4289f0dcd28cc0242763dafc0c595d43",
+            "size": 1153,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_alias_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_blocks]": [
+        {
+            "checksum": "9d88ae82d955cda673d31789e5e42abe",
+            "size": 1161,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_blocks_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_max_lang]": [
+        {
+            "checksum": "0093ef0037bbdd1225a7a7b8c8fb5832",
+            "size": 1172,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_max_lang_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_min_lang]": [
+        {
+            "checksum": "ffdb7efe697aa524ef62d964f7173afc",
+            "size": 1172,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_min_lang_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_run_config]": [
+        {
+            "checksum": "3766dbaa05ac228cabbfaf40aab3efe9",
+            "size": 1163,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_run_config_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_signature]": [
+        {
+            "checksum": "79e4b36ec353539ae5334715ffc0c164",
+            "size": 1179,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_signature_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_strict]": [
+        {
+            "checksum": "f5439ca90e1ee56be5a907ca0f74eabf",
+            "size": 1136,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_strict_/sql.yql"
+        }
+    ],
+    "test_sql2yql.test[udf-invalid_cached_user_type]": [
+        {
+            "checksum": "b3386fa72108a051fc2a564e04c2fa45",
+            "size": 1160,
+            "uri": "https://{canondata_backend}/1600758/b52583415aa20fe2c84fc851e57806fe4e0b9bae/resource.tar.gz#test_sql2yql.test_udf-invalid_cached_user_type_/sql.yql"
         }
     ],
     "test_sql2yql.test[udf-logger_resolve]": [
@@ -17974,6 +18051,11 @@
             "uri": "file://test_sql_format.test_expr-spark_func_/formatted.sql"
         }
     ],
+    "test_sql_format.test[expr-spark_special_functions]": [
+        {
+            "uri": "file://test_sql_format.test_expr-spark_special_functions_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[expr-spreadmembers_null]": [
         {
             "uri": "file://test_sql_format.test_expr-spreadmembers_null_/formatted.sql"
@@ -22009,6 +22091,16 @@
             "uri": "file://test_sql_format.test_simple_pg-to_date_/formatted.sql"
         }
     ],
+    "test_sql_format.test[spark_catalog-aggregates]": [
+        {
+            "uri": "file://test_sql_format.test_spark_catalog-aggregates_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[spark_catalog-functions]": [
+        {
+            "uri": "file://test_sql_format.test_spark_catalog-functions_/formatted.sql"
+        }
+    ],
     "test_sql_format.test[subselect-aggregate]": [
         {
             "uri": "file://test_sql_format.test_subselect-aggregate_/formatted.sql"
@@ -22167,6 +22259,46 @@
     "test_sql_format.test[udf-generic_udf]": [
         {
             "uri": "file://test_sql_format.test_udf-generic_udf_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_alias]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_alias_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_blocks]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_blocks_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_max_lang]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_max_lang_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_min_lang]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_min_lang_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_run_config]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_run_config_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_signature]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_signature_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_strict]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_strict_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[udf-invalid_cached_user_type]": [
+        {
+            "uri": "file://test_sql_format.test_udf-invalid_cached_user_type_/formatted.sql"
         }
     ],
     "test_sql_format.test[udf-logger_resolve]": [

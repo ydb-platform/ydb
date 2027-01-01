@@ -79,6 +79,32 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
             NYql::NConnector::NApi::TPredicate{}));
     }
 
+    Y_UNIT_TEST(LookupComparisonsKeepRowGroup) {
+        const auto stats = BuildTimestampStats(TInstant::MicroSeconds(10), TInstant::MicroSeconds(20));
+        const TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns{ { "ts", stats } };
+        const auto scalar = BuildPredicate(ComparisonPredicate("ts", "EQ", "TIMESTAMP", "int64_value: 2"));
+        UNIT_ASSERT(!MatchPredicate(columns, scalar));
+
+        // Unknown must keep the group even under negation.
+        const auto assertUnknown = [&](const NYql::NConnector::NApi::TPredicate& predicate) {
+            NYql::NConnector::NApi::TPredicate negated;
+            *negated.mutable_negation()->mutable_operand() = predicate;
+            UNIT_ASSERT_C(MatchPredicate(columns, predicate), predicate.DebugString());
+            UNIT_ASSERT_C(MatchPredicate(columns, negated), negated.DebugString());
+        };
+        for (const TString lookup : { "list_lookup", "dict_lookup" }) {
+            const TString expr = TStringBuilder() << lookup << " { collection { column: \"events\" } index { column: \"idx\" } }";
+            auto predicate = scalar;
+            auto* comparison = predicate.mutable_comparison();
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(expr, comparison->mutable_left_value()));
+            assertUnknown(predicate);
+            comparison->mutable_left_value()->Swap(comparison->mutable_right_value());
+            assertUnknown(predicate);
+            *comparison->mutable_left_value() = scalar.comparison().left_value();
+            assertUnknown(predicate);
+        }
+    }
+
     Y_UNIT_TEST(Between) {
         UNIT_ASSERT(MatchPredicate(
             TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1",

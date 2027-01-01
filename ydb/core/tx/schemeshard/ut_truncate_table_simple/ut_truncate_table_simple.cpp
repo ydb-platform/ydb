@@ -459,7 +459,7 @@ Y_UNIT_TEST_SUITE(TruncateTable) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(TruncateColumnTableWithTieringFails) {
+    Y_UNIT_TEST(TruncateColumnTableWithTiering) {
         TTestBasicRuntime runtime;
         TTestEnvOptions options;
         options.EnableTieringInColumnShard(true);
@@ -503,12 +503,11 @@ Y_UNIT_TEST_SUITE(TruncateTable) {
             }
         )");
         env.TestWaitNotification(runtime, txId);
+
+        TestTruncateTable(runtime, ++txId, "/MyRoot", "TestTable");
+        env.TestWaitNotification(runtime, txId);
         TestLs(runtime, "/MyRoot/TestTable", false,
             NLs::HasColumnTableTtlSettingsTier("timestamp", TDuration::Seconds(360), "/MyRoot/Tier1"));
-
-        TestTruncateTable(runtime, ++txId, "/MyRoot", "TestTable",
-            {{NKikimrScheme::StatusPreconditionFailed, "Cannot truncate column table with tiering"}});
-        env.TestWaitNotification(runtime, txId);
     }
 
     Y_UNIT_TEST(TruncateReadOnlyTableFails) {

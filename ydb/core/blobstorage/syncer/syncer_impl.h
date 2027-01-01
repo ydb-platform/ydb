@@ -138,6 +138,7 @@ namespace NKikimr::NGroupSyncer {
         void ProcessRestoreQueue();
         TSourceBlobFlags TakeSourceBlobFlags(const TLogoBlobID& id);
         bool ScansBlobs() const; // whether the current step merges blobs
+        bool ChecksTargetData() const; // whether the data of every source blob gets checked in the target
         void CountToCopy(const TLogoBlobID& id);
         void CountCopied(const TLogoBlobID& id);
 
@@ -165,6 +166,11 @@ namespace NKikimr::NGroupSyncer {
         std::optional<std::tuple<ui64, ui8>> LastMergedBarriers;
         std::optional<std::tuple<TLogoBlobID>> LastMergedBlobs;
 
+        // The next page of a side is requested before its items run out, otherwise the sides would take turns loading pages as
+        // soon as they differ. A page has about this many items, so a side holds about two pages at most.
+        static constexpr size_t MaxItemsToReadAhead = 10'000;
+
+        void ReadAhead();
         void IssueAssimilateRequest(bool toTargetGroup);
         void Handle(TEvBlobStorage::TEvAssimilateResult::TPtr ev);
     };

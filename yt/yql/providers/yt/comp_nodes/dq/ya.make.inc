@@ -38,6 +38,7 @@ IF(LINUX)
         dq_yt_writer.cpp
         stream_decoder.cpp
         dq_yt_rpc_reader.cpp
+        dq_yt_retrying_rpc_reader.cpp
         dq_yt_rpc_helpers.cpp
         dq_yt_block_reader.cpp
     )

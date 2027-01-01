@@ -7,7 +7,7 @@
 #include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
-#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
@@ -90,8 +90,6 @@
 
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/security/login_page.h>
-#include <ydb/core/sys_view/factory.h>
-#include <ydb/core/tx/schemeshard/sql_backup/impl/factory.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
@@ -1639,29 +1637,12 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
     }
     AppData->DataShardExportFactory = ModuleFactories ? ModuleFactories->DataShardExportFactory.get() : nullptr;
     AppData->SqsEventsWriterFactory = ModuleFactories ? ModuleFactories->SqsEventsWriterFactory.get() : nullptr;
-    if (ModuleFactories && !ModuleFactories->PersQueueMirrorReaderFactory && runConfig.AppConfig.GetFeatureFlags().GetEnableInsecureMirrorFactory()) {
-        ModuleFactories->PersQueueMirrorReaderFactory =
-             std::make_shared<NKikimr::NPQ::TPersQueueInsecureMirrorReaderFactory>();
-    }
     AppData->PersQueueMirrorReaderFactory = ModuleFactories ? ModuleFactories->PersQueueMirrorReaderFactory.get() : nullptr;
     AppData->PersQueueGetReadSessionsInfoWorkerFactory = ModuleFactories ? ModuleFactories->PQReadSessionsInfoWorkerFactory.get() : nullptr;
     AppData->IoContextFactory = ModuleFactories ? ModuleFactories->IoContextFactory.get() : nullptr;
     AppData->SchemeOperationFactory = ModuleFactories ? ModuleFactories->SchemeOperationFactory.get() : nullptr;
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their system-view scan factory.
-    if (!ModuleFactories) {
-        ModuleFactories = std::make_shared<TModuleFactories>();
-    }
-    if (!ModuleFactories->SystemViewScanFactory) {
-        ModuleFactories->SystemViewScanFactory.reset(NSysView::CreateSystemViewScanFactory());
-    }
-    AppData->SystemViewScanFactory = ModuleFactories->SystemViewScanFactory.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their SQL backup provider.
-    if (!ModuleFactories->SqlBackupProvider) {
-        ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
-    }
-    AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
+    AppData->SystemViewScanFactory = ModuleFactories ? ModuleFactories->SystemViewScanFactory.get() : nullptr;
+    AppData->SqlBackupProvider = ModuleFactories ? ModuleFactories->SqlBackupProvider.get() : nullptr;
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;
@@ -2142,18 +2123,6 @@ void TKikimrRunner::InitializeActorSystem(
     if (ModuleServiceInitializers) {
         ModuleServiceInitializers->OnActorSystemCreated(ActorSystem.Get());
     }
-
-    if (runConfig.AppConfig.HasPQConfig()) {
-        const auto& pqConfig = runConfig.AppConfig.GetPQConfig();
-        if (pqConfig.GetEnabled() && pqConfig.GetMirrorConfig().GetEnabled()) {
-            if (AppData->PersQueueMirrorReaderFactory) {
-                AppData->PersQueueMirrorReaderFactory->Initialize(
-                    ActorSystem.Get(),
-                    pqConfig.GetMirrorConfig().GetPQLibSettings()
-                );
-            }
-        }
-    }
 }
 
 void TKikimrRunner::RecordEmptyDomainSensor() {
@@ -2244,17 +2213,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (serviceMask.EnableSecurityServices) {
         sil->AddServiceInitializer(new TSecurityServicesInitializer(runConfig, ModuleFactories));
     }
-    if (serviceMask.EnablePersQueueClusterTracker) {
-        sil->AddServiceInitializer(new TPersQueueClusterTrackerInitializer(runConfig));
-    }
-
-    sil->AddServiceInitializer(new TWriteSessionsQuoterInitializer(runConfig));
-    sil->AddServiceInitializer(new TTopicDeferredPublishRegistryInitializer(runConfig));
-
-    if (serviceMask.EnablePersQueueDirectReadCache) {
-        sil->AddServiceInitializer(new TPersQueueDirectReadCacheInitializer(runConfig));
-    }
-
     if (serviceMask.EnableIcNodeCacheService) {
         sil->AddServiceInitializer(new TIcNodeCacheServiceInitializer(runConfig));
     }
@@ -2293,14 +2251,8 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
     if (serviceMask.EnableViewerService) {
         sil->AddServiceInitializer(new TViewerInitializer(runConfig, ModuleFactories));
     }
-    if (serviceMask.EnableLoadService) {
-        sil->AddServiceInitializer(new TLoadInitializer(runConfig));
-    }
     if (serviceMask.EnableFailureInjectionService) {
         sil->AddServiceInitializer(new TFailureInjectionInitializer(runConfig));
-    }
-    if (serviceMask.EnablePersQueueL2Cache) {
-        sil->AddServiceInitializer(new TPersQueueL2CacheInitializer(runConfig));
     }
     if (serviceMask.EnableNetClassifier) {
         sil->AddServiceInitializer(new TNetClassifierInitializer(runConfig));

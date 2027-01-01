@@ -177,19 +177,23 @@ namespace NKikimr::NStorage {
                     diskMode = NPDisk::NSectorMap::DiskModeFromString(splitted[3]);
                 }
 
-                auto& maps = Cfg->SectorMaps;
-                if (auto it = maps.find(path); it == maps.end()) {
-                    const auto compression = NPDisk::NSectorMap::TryGetCompressionFromPath(path);
+                const auto [it, inserted] = Cfg->SectorMaps.try_emplace(path);
+                TIntrusivePtr<NPDisk::TSectorMap>& map = it->second;
+                if (inserted) {
+                    const std::optional<NPDisk::NSectorMap::ECompression> compression =
+                        NPDisk::NSectorMap::TryGetCompressionFromPath(path);
                     Y_ABORT_UNLESS(compression, "Invalid SectorMap compression in path: %s", path.c_str());
-                    maps[path] = new NPDisk::TSectorMap(size, diskMode, *compression);
-                    maps[path]->ZeroInit(1000); // Format PDisk
+                    map = MakeIntrusive<NPDisk::TSectorMap>(size, diskMode, *compression);
+                    map->ZeroInit(1000); // Format PDisk
                 }
 
-                const auto& map = maps[path];
                 bool found = false;
                 for (const auto& drive : MockDevicesConfig.GetDevices()) {
                     if (drive.GetPath() == path) {
-                        map->Serial = drive.GetSerialNumber();
+                        // PDisk may already be reading the serial of an existing map during startup.
+                        if (inserted) {
+                            map->Serial = drive.GetSerialNumber();
+                        }
                         found = true;
                         break;
                     }

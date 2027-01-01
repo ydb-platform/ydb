@@ -420,8 +420,13 @@ void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActo
 
 void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
     if (auto replication = Find(ev->Get()->ReplicationId)) {
-        if (ev->Get()->Request) {
+        if (ev->Get()->HeldRecheck) {
             replication->OnHeldRecheck();
+            // A round may have released the holds since: a stale recheck must not force a walk.
+            if (replication->HasHeldTargets()) {
+                replication->RequestSchemaRound();
+            }
+        } else if (ev->Get()->Request) {
             replication->RequestSchemaRound();
         } else {
             replication->OnSchemaRoundTimer();

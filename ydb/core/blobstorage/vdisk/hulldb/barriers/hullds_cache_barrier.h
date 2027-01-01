@@ -62,8 +62,7 @@ namespace NKikimr {
                 if (!key.Hard && hullDs->Barriers->AreSoftBarriersSuspended()) {
                     return true;
                 }
-                if (!hullDs->HullCtx->GCOnlySynced || memRec.Ingress.IsQuorum(hullDs->HullCtx->IngressCache.Get()) ||
-                        key.Hard) {
+                if (!hullDs->HullCtx->GCOnlySynced || key.Hard || memRec.Ingress.IsQuorum(snapshot.GetGroupInfo())) {
                     Update(key.TabletId, key.Channel, key.Hard, memRec.CollectGen, memRec.CollectStep);
                 }
                 return true;

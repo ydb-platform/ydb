@@ -3,7 +3,7 @@
 namespace NKikimr::NConveyorComposite {
 
 TProcessGuard TServiceOperator::StartProcess(const ESpecialTaskCategory category, const TString& scopeId, const ui64 externalProcessId,
-    const TCPULimitsConfig& cpuLimits, const ui64 txId,
+    const TCPULimitsConfig& cpuLimits, const std::optional<ui64> txId,
     const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool, const bool useBatchPool) {
     if (TSelf::IsEnabled() && NActors::TlsActivationContext) {
         auto& context = NActors::TActorContext::AsActorContext();

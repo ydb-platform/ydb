@@ -12,6 +12,8 @@
 
 #include <library/cpp/object_factory/object_factory.h>
 
+#include <set>
+
 namespace NYql::NNodes {
 class TExprBase;
 }
@@ -58,7 +60,7 @@ protected:
     virtual TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> DoBuildIndexOptional(
         const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data, const ui32 recordsCount,
         const TIndexInfo& indexInfo) const = 0;
-    virtual bool DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) = 0;
+    virtual TConclusionStatus DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) = 0;
     virtual void DoSerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const = 0;
     virtual TConclusionStatus DoCheckModificationCompatibility(const IIndexMeta& newMeta) const = 0;
 
@@ -78,9 +80,17 @@ public:
         return false;
     }
 
-    virtual std::optional<ui32> GetSingleColumnId() const {
+    virtual const std::set<ui32>& GetColumnIds() const = 0;
+
+    std::optional<ui32> GetSingleColumnId() const {
+        const auto& columnIds = GetColumnIds();
+        if (columnIds.size() == 1) {
+            return *columnIds.begin();
+        }
         return std::nullopt;
     }
+
+    virtual TConclusionStatus ValidateForSchema(const NSchemeShard::TOlapSchema& schema) const = 0;
 
     // Ngram size when this index can serve a probe with the given case mode. Empty for every other index.
     virtual std::optional<ui32> GetCompatibleBloomNgramSize(const bool /*caseSensitive*/) const {
@@ -135,7 +145,7 @@ public:
     TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> BuildIndexOptional(
         const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>>& data, const ui32 recordsCount, const TIndexInfo& indexInfo) const;
 
-    bool DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto);
+    TConclusionStatus DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto);
     void SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto) const;
 
     virtual TString GetClassName() const = 0;

@@ -20,6 +20,7 @@
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
@@ -219,8 +220,9 @@ void CreateOriginalRowsHintTables(TKikimrRunner& kikimr) {
 NKikimrConfig::TAppConfig CreateExpressionPrintingTestAppConfig() {
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-    appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+    appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
+    appConfig.MutableTableServiceConfig()->SetEnableBlockHashJoinMark(true);
+    DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
     return appConfig;
 }
 
@@ -237,6 +239,15 @@ void CreateExpressionPrintingTestTables(TKikimrRunner& kikimr) {
         CREATE TABLE `/Root/bar` (
             id Int64 NOT NULL,
             c Int64,
+            primary key(id)
+        );
+
+        CREATE TABLE `/Root/baz` (
+            id Int64 NOT NULL,
+            b Int64,
+            c Int64,
+            s Utf8,
+            d Date,
             primary key(id)
         );
     )").GetValueSync();
@@ -870,7 +881,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"IN over a list parameter", "sc_row", "DECLARE $list AS List<Int64>; SELECT * FROM `/Root/sc_row` WHERE a IN $list;", {}, "in_ranges(a, $list, limit=10000)"},
             {"Tuple IN over a parameter", "sc_row", "DECLARE $pairs AS List<Tuple<Int64, Int64>>; SELECT * FROM `/Root/sc_row` WHERE (a, b) IN $pairs;", {}, "in_ranges((a, b), $pairs, limit=10000)"},
             {"Tuple IN over a parameter in another order", "sc_row", "DECLARE $pairs AS List<Tuple<Int64, Int64>>; SELECT * FROM `/Root/sc_row` WHERE (b, a) IN $pairs;", {}, "in_ranges((b, a), $pairs, limit=10000)"},
-            {"IN over a transformed list parameter", "sc_row", "DECLARE $list AS List<Int64>; SELECT * FROM `/Root/sc_row` WHERE a IN ListTake($list, 1);", {}, "in_ranges(a, f1($list), limit=10000)"},
+            {"IN over a transformed list parameter", "sc_row", "DECLARE $list AS List<Int64>; SELECT * FROM `/Root/sc_row` WHERE a IN ListTake($list, 1);", {}, "in_ranges(a, Take($list, 1), limit=10000)"},
             {"Condition that does not depend on the row", "sc_row", "DECLARE $flag AS Bool; SELECT * FROM `/Root/sc_row` WHERE a = 1 OR $flag;", {}, "a ∈ {1} ∪ if($flag, a ∈ (-∞, +∞), ∅)"},
 
             {"Fraction on an integer key: equal", "sc_row", "SELECT * FROM `/Root/sc_row` WHERE a = 1.5;", {}, "a ∈ {1.5}"},
@@ -919,7 +930,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"Tuple IN projects reordered columns", "sc_projection", "DECLARE $triples AS List<Tuple<Int32, Int32, Int32>>; SELECT * FROM `/Root/sc_projection` WHERE (c, a, b) IN $triples;", {}, "in_ranges((a, b), project($triples, 1, 2), limit=10000)"},
             {"Tuple IN projects a repeated column", "sc_projection", "DECLARE $triples AS List<Tuple<Int32, Int32, Int32>>; SELECT * FROM `/Root/sc_projection` WHERE (a, a, b) IN $triples;", {}, "in_ranges((a, b), project($triples, 0, 2), limit=10000)"},
             {"Tuple IN on three key columns", "sc_triple", "DECLARE $triples AS List<Tuple<Int32, Int32, Int32>>; SELECT * FROM `/Root/sc_triple` WHERE (a, b, c) IN $triples;", {}, "in_ranges((a, b, c), $triples, limit=10000)"},
-            {"Computed parameter bound", "sc_row", "DECLARE $p AS Int64; SELECT * FROM `/Root/sc_row` WHERE a > $p + 1;", {}, "a ∈ (f1($p), +∞)"},
+            {"Computed parameter bound", "sc_row", "DECLARE $p AS Int64; SELECT * FROM `/Root/sc_row` WHERE a > $p + 1;", {}, "a ∈ ($p + 1, +∞)"},
             {"Runtime IN with a constrained suffix", "sc_row", "DECLARE $list AS List<Int64>; SELECT * FROM `/Root/sc_row` WHERE a IN $list AND b = 7;", {}, "range_product(in_ranges(a, $list, limit=10000), b ∈ {7}, limit=10000)"},
             {"Product of runtime IN lists", "sc_row", "DECLARE $xs AS List<Int64>; DECLARE $ys AS List<Int64>; SELECT * FROM `/Root/sc_row` WHERE a IN $xs AND b IN $ys;", {}, "range_product(in_ranges(a, $xs, limit=10000), in_ranges(b, $ys, limit=10000), limit=10000)"},
         };
@@ -959,12 +970,15 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto schema = tableSession.ExecuteSchemeQuery(
             "CREATE TABLE `/Root/unknowns` (a Int64 NOT NULL, PRIMARY KEY (a));").GetValueSync();
         UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
-        const auto result = testContext.GetSession().ExecuteQuery(R"(
-            PRAGMA YqlSelect = 'force';
-            DECLARE $p AS Int64;
-            SELECT * FROM `/Root/unknowns` WHERE a > $p + 1;
-            SELECT * FROM `/Root/unknowns` WHERE a > $p + 2;
-        )", NYdb::NQuery::TTxControl::NoTx(),
+        // The computed bounds are printable. Oversized typed literals still need
+        // distinct opaque names, stable across the two views of each result set.
+        TStringBuilder query;
+        query << "PRAGMA YqlSelect = 'force'; DECLARE $p AS Int64;\n";
+        for (size_t i = 1; i <= 2; ++i) {
+            query << "SELECT a, Json('\"" << TString(5000, i == 1 ? 'x' : 'y') << "\"') AS payload "
+                  << "FROM `/Root/unknowns` WHERE a > $p + " << i << ";\n";
+        }
+        const auto result = testContext.GetSession().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
             NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const TString plan{*result.GetStats()->GetPlan()};
@@ -978,7 +992,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 const auto* read = FindOperatorByStringField(results[i], "Name", "TableRangeScan");
                 UNIT_ASSERT_C(read, plan);
                 UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*read, "ReadRangesExpression"),
-                    TStringBuilder() << "a ∈ (f" << i + 1 << "($p), +∞)", plan);
+                    TStringBuilder() << "a ∈ ($p + " << i + 1 << ", +∞)", plan);
+                const TString projection = TStringBuilder() << "Map [payload := f" << i + 1 << "(…)]";
+                UNIT_ASSERT_C(FindOperatorByStringField(results[i], "Name", projection), plan);
                 UNIT_ASSERT(!read->Has("ReadRanges"));
                 UNIT_ASSERT_VALUES_EQUAL(read->GetMapSafe().at("ReadRangesKeys").GetArraySafe().size(), 1);
             }
@@ -1651,9 +1667,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(limitOp, plan);
 
         const auto mapName = GetStringField(*mapOp, "Name");
-        UNIT_ASSERT_C(mapName == "Map [next_id := /Root/foo.id + 1]", plan);
+        UNIT_ASSERT_C(mapName == "Map [next_id := `/Root/foo`.id + 1]", plan);
         const auto predicate = GetStringField(*filterOp, "Predicate");
-        UNIT_ASSERT_C(predicate == "/Root/foo.b > 10", plan);
+        UNIT_ASSERT_C(predicate == "`/Root/foo`.b > 10", plan);
         UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*limitOp, "Limit"), "3", plan);
 
         // A unique public name needs no final output-renaming OrderedMap,
@@ -1693,7 +1709,239 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto* joinOp = FindOperatorByStringField(simplifiedPlan, "JoinKind", "Inner");
         UNIT_ASSERT_C(joinOp, plan);
         const auto condition = GetStringField(*joinOp, "Condition");
-        UNIT_ASSERT_C(condition.Contains("id") && condition.Contains(" = "), plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(condition, "t1.id = t2.id", plan);
+        UNIT_ASSERT_VALUES_EQUAL_C((*joinOp)["Filters"].GetArraySafe().size(), 1, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C((*joinOp)["Filters"].GetArraySafe()[0].GetStringSafe(), "t1.b < t2.c", plan);
+    }
+
+    Y_UNIT_TEST(ExplainCorrelatedInConditions) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT `left side`.b IN (
+                SELECT `right side`.c FROM `/Root/bar` AS `right side`
+                WHERE `right side`.id = `left side`.id
+            ) AS matched FROM `/Root/foo` AS `left side`;
+        )");
+        const auto simplified = GetSimplifiedPlan(plan);
+        const auto* join = FindOperatorByStringField(simplified, "JoinKind", "LeftMark");
+        UNIT_ASSERT_C(join, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*join, "Condition"), "`left side`.id = `right side`.id", plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*join, "MarkCondition"), "`left side`.b = `right side`.c", plan);
+    }
+
+    Y_UNIT_TEST(ExplainParameterizedReadLimit) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            DECLARE $n AS Uint64;
+            SELECT id FROM `/Root/foo` LIMIT $n;
+        )");
+        const auto simplified = GetSimplifiedPlan(plan);
+        const auto* read = FindOperatorByStringField(simplified, "Table", "foo");
+        UNIT_ASSERT_C(read, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*read, "Limit"), "$n", plan);
+
+        const auto page = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            DECLARE $n AS Uint64;
+            SELECT t.b FROM `/Root/baz` AS t WHERE t.id >= 5 LIMIT 8 OFFSET $n;
+        )");
+        const auto pagePlan = GetSimplifiedPlan(page);
+        const auto& range = FindRequiredOperatorByStringField(pagePlan, "Table", "baz");
+        UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(range, "Limit"), "SaturatingAdd(8, $n)", page);
+    }
+
+    Y_UNIT_TEST(ExplainParameterSpellingAcrossOperators) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            DECLARE $`lower bound` AS Int64;
+            SELECT t.id FROM `/Root/baz` AS t WHERE t.id >= $`lower bound` AND t.b != $`lower bound`;
+        )");
+        const auto simplified = GetSimplifiedPlan(plan);
+        UNIT_ASSERT_C(FindOperatorByStringField(simplified, "Predicate", "t.b != $`lower bound`"), plan);
+        const auto* read = FindOperatorByStringField(simplified, "Table", "baz");
+        UNIT_ASSERT_C(read, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C((*read)["ReadRanges"].GetArraySafe().at(0).GetStringSafe(),
+            "[{id: $`lower bound`}, {id: +∞})", plan);
+
+        const auto page = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            DECLARE $`skip rows` AS Uint64;
+            SELECT id FROM `/Root/baz` AS t ORDER BY t.b LIMIT 10 OFFSET $`skip rows`;
+        )");
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(page, &json, true));
+        for (const TStringBuf view : {"Plan", "SimplifiedPlan"}) {
+            const auto& limit = FindRequiredOperatorByStringField(json[view], "Offset", "$`skip rows`");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(limit, "Limit"), "10", view);
+            const auto& sort = FindRequiredOperatorByStringField(json[view], "Name", "TopSort");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(sort, "Limit"), "SaturatingAdd(10, $`skip rows`)", view);
+            UNIT_ASSERT_C(FindOperatorByStringField(json[view], "Name", "Map [pass-through]"), page);
+        }
+    }
+
+    Y_UNIT_TEST(ExplainLoweredMembership) {
+        TExplainPlanTestContext testContext;
+        // Pushing just the first conjunct into a column table leaves a
+        // dictionary lookup in the residual filter. Exercise both key widths.
+        const std::pair<TStringBuf, TStringBuf> cases[] = {
+            {"t.b IN (1l, 2l, 3l, 4l, 5l, 6l)", "t.b IN (1, 2, 3, 4, 5, 6)"},
+            {"t.b NOT IN (1, 2, 3, 4, 5, 6)", "t.b NOT IN (1, 2, 3, 4, 5, 6)"},
+            {"t.b IN (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)", "t.b IN (1.0, 2.0, 3.0, 4.0, 5.0, 6.0)"},
+            {"(t.a + 1) IN (1l, 2l, 3l, 4l, 5l, 6l)", "t.a + 1 IN (1, 2, 3, 4, 5, 6)"},
+            {"Coalesce(t.b, 0) IN (1l, 2l, 3l, 4l, 5l, 6l)", "Coalesce(t.b, 0) IN (1, 2, 3, 4, 5, 6)"},
+            {"(t.b IN (1l, 2l, 3l, 4l, 5l, 6l)) IS NULL", "(t.b IN (1, 2, 3, 4, 5, 6)) IS NULL"},
+            {"t.b NOT IN $keys", "t.b NOT IN $keys"},
+            {"t.b IN (1, 2, 3, 4, 5, 6) OR t.b = 8", "t.b IN (1, 2, 3, 4, 5, 6) OR t.b = 8"},
+            {"t.b IN (1l, 2l, 3l, 4l, 5l, 6l, 7l, 8l, 9l, 10l, 11l, 12l, 13l, 14l, 15l, 16l, 17l, 18l)",
+                "t.b IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, ... (2 more))"},
+        };
+        for (const auto& [where, expected] : cases) {
+            const auto plan = ExecuteExplain(testContext.GetSession(), TStringBuilder()
+                << "PRAGMA YqlSelect = 'force'; "
+                << (where.Contains("$keys") ? "DECLARE $keys AS List<Int64>; " : "")
+                << "SELECT t.a FROM `/Root/t1` AS t WHERE t.c > 0 AND (" << where << ");");
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(plan, &json, true));
+            for (const TStringBuf view : {"Plan", "SimplifiedPlan"}) {
+                const auto& filter = FindRequiredOperatorByStringField(json[view], "Name", "Filter");
+                UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(filter, "Predicate"), expected, plan);
+            }
+        }
+    }
+
+    // How SQL predicates look in explain after translation to YQL. Filters on non-key
+    // columns stay in a Filter instead of becoming read ranges.
+    Y_UNIT_TEST(ExplainExpressionPrintingPredicates) {
+        const std::pair<TString, TString> cases[] = {
+            {"t.b > 10 AND (t.c < 5 OR t.s = 'x')", R"(t.b > 10 AND (t.c < 5 OR t.s = "x"))"},
+            {"t.b % 2 = 0 OR t.c IS NULL", "t.b % 2 = 0 OR t.c IS NULL"},
+            {"NOT (t.b > 1 OR t.c > 1)", "NOT (t.b > 1 OR t.c > 1)"},
+            {"t.b + t.c * 2 > 10", "t.b + t.c * 2 > 10"},
+            {"(t.b + t.c) * 2 > 10", "(t.b + t.c) * 2 > 10"},
+            {"t.b - (t.c - 1) > 0", "t.b - (t.c - 1) > 0"},
+            {"-t.b > 1", "-t.b > 1"},
+            {"t.b IN (1, 2, 3)", "t.b IN (1, 2, 3)"},
+            {"t.b = 3 OR t.b = 1 OR t.b = 9", "t.b IN (3, 1, 9)"},
+            {"t.b = 1 OR t.c = 2 OR t.b = 3", "t.b = 1 OR t.c = 2 OR t.b = 3"},
+            {"t.b = 1 OR t.b = 2.5 OR t.b = 3", "t.b = 1 OR t.b = 2.5 OR t.b = 3"},
+            {"NULLIF(t.b, t.c) > 0", "NULLIF(t.b, t.c) > 0"},
+            {"IF(t.b = t.c, NULL, t.c) > 0", "If(t.b = t.c, NULL, t.c) > 0"},
+            {"t.b NOT IN (1, 2)", "t.b NOT IN (1, 2)"},
+            {"t.s IS NULL", "t.s IS NULL"},
+            {"t.s = 'Зима ☃'u", R"(t.s = "Зима ☃")"},
+            {"t.s == 'a == b'u", R"(t.s = "a == b")"},
+            {"(t.b, t.c) IN ((1, 2), (3, 4))", "(t.b, t.c) IN ((1, 2), (3, 4))"},
+            {"(CAST(t.b AS Uint64) & 7ul) = 2ul", "(CAST(t.b AS Uint64?) & 7) = 2"},
+            {"Re2::Match('a.*')(t.s)", R"(Re2::Match("a.*")(ToString(t.s)))"},
+            {"Re2::Match('ab+', Re2::Options(false AS CaseSensitive))(t.s)",
+                R"(Re2::Match("ab+", Re2::Options(false AS CaseSensitive))(ToString(t.s)))"},
+            {"t.s IS NOT NULL", "t.s IS NOT NULL"},
+            {"t.b BETWEEN 1 AND 5", "t.b BETWEEN 1 AND 5"},
+            {"t.b = 1 OR t.b = 2", "t.b IN (1, 2)"},
+            {"t.b >= 1 AND t.b < 5", "t.b >= 1 AND t.b < 5"},
+            {"t.b >= 1 AND t.c <= 5", "t.b >= 1 AND t.c <= 5"},
+            {"Math::Abs(t.b) > 10", "Math::Abs(Convert(t.b, Double)) > 10"},
+            {"COALESCE(t.b, 0) < 5", "Coalesce(t.b, 0) < 5"},
+            {"CASE WHEN t.b > 0 THEN t.c ELSE 0 END > 1", "If(t.b > 0, t.c, 0) > 1"},
+            {"t.d > Date('2020-01-01')", R"(t.d > Date("2020-01-01"))"},
+            {"t.s || 'x' = 'yx'", R"(t.s || "x" = "yx")"},
+            {"t.s LIKE 'ab%'", R"(StartsWith(t.s, "ab"))"},
+            {"t.s LIKE '%ab'", R"(EndsWith(t.s, "ab"))"},
+            {"t.s LIKE '%ab%'", R"(StringContains(t.s, "ab"))"},
+            {"t.s LIKE 'ab%c_'", R"(StartsWith(t.s, "ab") AND t.s LIKE "ab%c_")"},
+            {"t.s ILIKE 'ab%c_'", R"(t.s ILIKE "ab%c_")"},
+            {"String::Contains(t.s, 'ab')", R"(String::Contains(ToString(t.s), "ab"))"},
+            {"CAST(t.b AS String) = '1'", R"(CAST(t.b AS String?) = "1")"},
+            {"t.b IS DISTINCT FROM t.c", "t.b IS DISTINCT FROM t.c"},
+        };
+
+        TExpressionPrintingTestContext testContext;
+        TStringBuilder mismatches;
+        for (const auto& [where, expected] : cases) {
+            const auto plan = ExecuteExplain(testContext.GetSession(), TStringBuilder()
+                << "PRAGMA YqlSelect = 'force';\n"
+                << "SELECT t.id FROM `/Root/baz` AS t WHERE " << where << ";");
+            const auto simplifiedPlan = GetSimplifiedPlan(plan);
+            const auto* filterOp = FindOperatorByNamePrefix(simplifiedPlan, "Filter");
+            const auto predicate = filterOp ? GetStringField(*filterOp, "Predicate") : TString("<no Filter>");
+            if (predicate != expected) {
+                mismatches << "\n" << where << "\n  expected: " << expected << "\n  actual:   " << predicate;
+            }
+        }
+        // Explaining is slow, so report all mismatches at once.
+        UNIT_ASSERT_C(mismatches.empty(), mismatches);
+    }
+
+    Y_UNIT_TEST(ExplainWideProjection) {
+        TExpressionPrintingTestContext testContext;
+        TStringBuilder query;
+        query << "PRAGMA YqlSelect = 'force'; SELECT ";
+        for (int i = 1; i <= 40; ++i) {
+            query << (i == 1 ? "" : ", ") << "t.b + " << i << " AS x" << i;
+        }
+        const auto plan = ExecuteExplain(testContext.GetSession(), query << " FROM `/Root/baz` AS t;");
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(plan, &json, true));
+        for (const TStringBuf view : {"Plan", "SimplifiedPlan"}) {
+            const auto* map = FindOperatorByNamePrefix(json[view], "Map [");
+            UNIT_ASSERT_C(map, view);
+            const auto name = GetStringField(*map, "Name");
+            UNIT_ASSERT_C(name.StartsWith("Map [x1 := t.b + 1, ") && name.EndsWith("... (32 more)]"), name);
+            UNIT_ASSERT_C(name.size() <= 512, name);
+        }
+
+        // A single large value must not hide a small assignment after it.
+        TStringBuilder wide;
+        wide << "PRAGMA YqlSelect = 'force'; SELECT AsList(";
+        for (int i = 0; i < 16; ++i) {
+            wide << (i ? ", " : "") << "t.s || '" << i << "-" << TString(40, 'x') << "'";
+        }
+        const auto widePlan = ExecuteExplain(testContext.GetSession(), wide
+            << ") AS long_value, t.id + 1 AS next_id FROM `/Root/baz` AS t;");
+        UNIT_ASSERT_C(FindOperatorByStringField(GetSimplifiedPlan(widePlan), "Name",
+            "Map [long_value := …, next_id := t.id + 1]"), widePlan);
+    }
+
+    Y_UNIT_TEST(ExplainExpressionElisionAcrossViews) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), TStringBuilder()
+            << "PRAGMA YqlSelect = 'force'; SELECT t.id FROM `/Root/baz` AS t WHERE t.s == '"
+            << TString(70 * 1024, 'x') << "';");
+        NJson::TJsonValue json;
+        UNIT_ASSERT(NJson::ReadJsonTree(plan, &json, true));
+        for (const TStringBuf view : {"Plan", "SimplifiedPlan"}) {
+            const auto* filter = FindOperatorByNamePrefix(json[view], "Filter");
+            UNIT_ASSERT_C(filter, view);
+            const TString expected = TStringBuilder() << "t.s = \"" << TString(32, 'x') << "\"…\"" << TString(16, 'x') << "\" (71680 bytes)";
+            UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*filter, "Predicate"), expected, view);
+        }
+    }
+
+    Y_UNIT_TEST(ExplainQuotedBindings) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT `a.x`.b + `b.y`.c AS `new total`
+            FROM `/Root/foo` AS `a.x` INNER JOIN `/Root/bar` AS `b.y` ON `a.x`.id = `b.y`.id;
+        )");
+        const auto simplified = GetSimplifiedPlan(plan);
+        UNIT_ASSERT_C(FindOperatorByStringField(simplified, "Condition", "`a.x`.id = `b.y`.id"), plan);
+        UNIT_ASSERT_C(FindOperatorByStringField(simplified, "Name", "Map [`new total` := `a.x`.b + `b.y`.c]"), plan);
+    }
+
+    Y_UNIT_TEST(ExplainReservedAlias) {
+        TExpressionPrintingTestContext testContext;
+        const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT `not`.id FROM `/Root/baz` AS `not` WHERE `not`.b > 1;
+        )");
+        const auto simplifiedPlan = GetSimplifiedPlan(plan);
+        const auto* filterOp = FindOperatorByNamePrefix(simplifiedPlan, "Filter");
+        UNIT_ASSERT_C(filterOp, plan);
+        UNIT_ASSERT_VALUES_EQUAL(GetStringField(*filterOp, "Predicate"), "`not`.b > 1");
     }
 
     Y_UNIT_TEST(ExplainExpressionPrintingJoinFilters) {

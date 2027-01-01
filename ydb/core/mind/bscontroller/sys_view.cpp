@@ -375,8 +375,23 @@ void TBlobStorageController::ForwardToSystemViewsCollector(STATEFN_SIG) {
     TActivationContext::Forward(ev, SystemViewsCollectorId);
 }
 
-void TBlobStorageController::Handle(TEvPrivate::TEvUpdateSystemViews::TPtr&) {
+void TBlobStorageController::Handle(TEvPrivate::TEvUpdateSystemViews::TPtr& ev) {
     UpdateSystemViews();
+    if (ev->Get()->Periodic) {
+        ScheduleSystemViewsUpdate();
+    } else {
+        SystemViewsUpdateRequested = false;
+    }
+}
+
+void TBlobStorageController::ScheduleSystemViewsUpdate() {
+    Schedule(UpdateSystemViewsPeriod, NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>(true));
+}
+
+void TBlobStorageController::RequestSystemViewsUpdate() {
+    if (!std::exchange(SystemViewsUpdateRequested, true)) {
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>(false));
+    }
 }
 
 void CopyInfo(NKikimrSysView::TPDiskInfo* info, const THolder<TBlobStorageController::TPDiskInfo>& pDiskInfo,
@@ -854,8 +869,6 @@ void TBlobStorageController::UpdateSystemViews() {
 
         Send(SystemViewsCollectorId, update.release());
     }
-
-    Schedule(UpdateSystemViewsPeriod, NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>());
 }
 
 } // NKikimr::NBsController

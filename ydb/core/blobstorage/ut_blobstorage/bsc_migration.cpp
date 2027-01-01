@@ -11,7 +11,7 @@
 Y_UNIT_TEST_SUITE(BSCMigration) {
     using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
 
-    void AssertDatabaseSpaceThresholds(TEnvironmentSetup& env, TColor::E block, TColor::E unblock) {
+    void AssertDatabaseSpaceSettings(TEnvironmentSetup& env, TColor::E block, TColor::E unblock, bool separateErrors) {
         NKikimrBlobStorage::TConfigRequest request;
         request.AddCommand()->MutableReadSettings();
         const auto response = env.Invoke(request);
@@ -22,14 +22,27 @@ Y_UNIT_TEST_SUITE(BSCMigration) {
         UNIT_ASSERT_VALUES_EQUAL(settings.DatabaseSpaceUnblockColorSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(settings.GetDatabaseSpaceBlockColor(0), block);
         UNIT_ASSERT_VALUES_EQUAL(settings.GetDatabaseSpaceUnblockColor(0), unblock);
+        UNIT_ASSERT_VALUES_EQUAL(settings.EnableSeparateDatabaseSpaceErrorsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(settings.GetEnableSeparateDatabaseSpaceErrors(0), separateErrors);
     }
 
     Y_UNIT_TEST(DatabaseSpaceThresholdsForNewCluster) {
         TEnvironmentSetup env{{.NodeCount = 1}};
-        AssertDatabaseSpaceThresholds(env, TColor::YELLOW, TColor::LIGHT_YELLOW);
+        AssertDatabaseSpaceSettings(env, TColor::YELLOW, TColor::LIGHT_YELLOW, true);
 
         env.RebootTablet(env.TabletId, TDuration::Seconds(5));
-        AssertDatabaseSpaceThresholds(env, TColor::YELLOW, TColor::LIGHT_YELLOW);
+        AssertDatabaseSpaceSettings(env, TColor::YELLOW, TColor::LIGHT_YELLOW, true);
+    }
+
+    Y_UNIT_TEST(SeparateDatabaseSpaceErrorsDisabledInConfig) {
+        TEnvironmentSetup env{{
+            .NodeCount = 1,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& conf) {
+                conf.BlobStorageConfig->MutableBscSettings()->SetEnableSeparateDatabaseSpaceErrors(false);
+            },
+        }};
+        env.Sim(TDuration::Seconds(5));
+        AssertDatabaseSpaceSettings(env, TColor::YELLOW, TColor::LIGHT_YELLOW, false);
     }
 
     Y_UNIT_TEST(DatabaseSpaceThresholdsForExistingCluster) {
@@ -39,7 +52,7 @@ Y_UNIT_TEST_SUITE(BSCMigration) {
         env.Runtime->GetNode(env.Settings.ControllerNodeId)->AppData->FunctionRegistry = functionRegistry.Get();
         env.CreateBoxAndPool(1, 1);
 
-        // Existing clusters have a State row, but no persisted database space thresholds.
+        // Simulate a State row without any database space settings.
         const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
         auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
         request->Record.MutableProgram()->MutableProgram()->SetText(R"(
@@ -47,7 +60,7 @@ Y_UNIT_TEST_SUITE(BSCMigration) {
                 (return (AsList
                     (UpdateRow 'State
                         '('('FixedKey (Bool 'true)))
-                        '('('DatabaseSpaceBlockColor) '('DatabaseSpaceUnblockColor)))
+                        '('('DatabaseSpaceBlockColor) '('DatabaseSpaceUnblockColor) '('EnableSeparateDatabaseSpaceErrors)))
                 ))
             )
         )");
@@ -57,25 +70,36 @@ Y_UNIT_TEST_SUITE(BSCMigration) {
             response->Get()->Record.DebugString());
 
         env.RebootTablet(env.TabletId, TDuration::Seconds(5));
-        AssertDatabaseSpaceThresholds(env, TColor::GREEN, TColor::GREEN);
+        AssertDatabaseSpaceSettings(env, TColor::GREEN, TColor::GREEN, false);
 
         env.RebootTablet(env.TabletId, TDuration::Seconds(5));
-        AssertDatabaseSpaceThresholds(env, TColor::GREEN, TColor::GREEN);
+        AssertDatabaseSpaceSettings(env, TColor::GREEN, TColor::GREEN, false);
+
+        // A cluster may already have blocking enabled with no stored reporting mode.
+        NKikimrBlobStorage::TConfigRequest update;
+        auto* settings = update.AddCommand()->MutableUpdateSettings();
+        settings->AddDatabaseSpaceBlockColor(TColor::YELLOW);
+        settings->AddDatabaseSpaceUnblockColor(TColor::LIGHT_YELLOW);
+        const auto result = env.Invoke(update);
+        UNIT_ASSERT_C(result.GetSuccess(), result.GetErrorDescription());
+        env.RebootTablet(env.TabletId, TDuration::Seconds(5));
+        AssertDatabaseSpaceSettings(env, TColor::YELLOW, TColor::LIGHT_YELLOW, false);
     }
 
     Y_UNIT_TEST(DatabaseSpaceThresholdsPreserveExplicitSettings) {
         TEnvironmentSetup env{{.NodeCount = 1}};
-        for (const auto [block, unblock] : {std::pair{TColor::RED, TColor::ORANGE},
-                std::pair{TColor::GREEN, TColor::GREEN}}) {
+        for (const auto& [block, unblock, separateErrors] : {std::tuple{TColor::RED, TColor::ORANGE, true},
+                std::tuple{TColor::GREEN, TColor::GREEN, false}}) {
             NKikimrBlobStorage::TConfigRequest request;
             auto* settings = request.AddCommand()->MutableUpdateSettings();
             settings->AddDatabaseSpaceBlockColor(block);
             settings->AddDatabaseSpaceUnblockColor(unblock);
+            settings->AddEnableSeparateDatabaseSpaceErrors(separateErrors);
             const auto response = env.Invoke(request);
             UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
 
             env.RebootTablet(env.TabletId, TDuration::Seconds(5));
-            AssertDatabaseSpaceThresholds(env, block, unblock);
+            AssertDatabaseSpaceSettings(env, block, unblock, separateErrors);
         }
     }
 

@@ -35,22 +35,28 @@ TExprBase BuildOptionalIf(const TExprBase& predicate, const TExprBase& value, TE
     // clang-format on
 }
 
+// The storage projection and the row consumed by the join must agree.
+// Filters and residual equalities can use columns that are dead above the join.
+TUnorderedIUs GetFetchedColumns(const TOpTableLookup& lookup) {
+    auto required = GetLiveOut(&lookup);
+    if (lookup.IsJoin()) {
+        required.UnionWith(lookup.GetUniqueRawInputIUs());
+        required.UnionWith(lookup.ResidualJoinKeys.Right());
+    }
+    required.IntersectWith(lookup.GetColumns());
+    return required;
+}
+
 } // anonymous namespace
 
 namespace NKikimr::NKqp::NLookupJoinBuilder {
 
 TLookupProjection BuildLookupProjection(const TOpTableLookup& lookup, const TPhysicalNames& names,
                                         const TInfoUnitRegistry& registry, TExprContext& ctx) {
-    // A lookup join can still use fetched columns in its filter or residual keys.
-    // For ordinary lookups only the columns consumed above the lookup are needed.
-    const auto& liveOut = GetLiveOut(&lookup);
     TVector<TExprNode::TPtr> columns;
     TVector<std::pair<TString, TString>> renames;
     THashSet<TString> fetched;
-    for (const auto id : lookup.GetColumns()) {
-        if (!lookup.IsJoin() && !liveOut.Contains(id)) {
-            continue;
-        }
+    for (const auto id : GetFetchedColumns(lookup)) {
         const auto column = registry.Get(id).GetColumnName();
         if (fetched.insert(column).second) {
             columns.push_back(ctx.NewAtom(lookup.Pos, column));
@@ -253,7 +259,7 @@ TExprNode::TPtr BuildKeysFromInputLookupType(const TOpTableLookup& inputLookup, 
     const auto* tupleType = inputLookup.Type->Cast<TListExprType>()->GetItemType()->Cast<TTupleExprType>();
     const auto* fetchedRowType = tupleType->GetItems()[1]->Cast<TOptionalExprType>()->GetItemType()->Cast<TStructExprType>();
     TVector<const TItemExprType*> keyItems;
-    for (const auto id : inputLookup.GetColumns()) {
+    for (const auto id : GetFetchedColumns(inputLookup)) {
         // The logical type of a lookup names its fetched columns by information-unit ID.
         const auto* type = fetchedRowType->FindItemType(ToString(id));
         Y_ENSURE(type, "Type of the fetched column " << names.Get(id) << " is not available");
@@ -278,7 +284,7 @@ TExprNode::TPtr TPhysicalIndexLookupJoinBuilder::BuildRenamedRow(const TExprBase
     const auto row = Build<TCoArgument>(Ctx, Pos).Name("lookup_join_right_row").Done();
     TVector<TExprBase> members;
     needsRename = false;
-    for (const auto id : lookup.GetColumns()) {
+    for (const auto id : GetFetchedColumns(lookup)) {
         const auto column = Registry.Get(id).GetColumnName();
         const auto& name = Names.Get(id);
         needsRename = needsRename || name != column;

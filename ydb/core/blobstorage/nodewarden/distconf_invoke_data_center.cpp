@@ -123,11 +123,16 @@ namespace NKikimr::NStorage {
         auto& check = DataCenterCheck.emplace();
         const auto& groups = base.GetBlobStorageConfig().GetServiceSet().GetGroups();
         const auto& targets = next.GetBlobStorageConfig().GetServiceSet().GetGroups();
-        Y_ABORT_UNLESS(groups.size() == targets.size());
+        if (groups.size() != targets.size()) {
+            throw TExError() << "Static group count changed from " << groups.size() << " to " << targets.size();
+        }
         for (int i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
             const auto& target = targets[i];
-            Y_ABORT_UNLESS(group.GetGroupID() == target.GetGroupID());
+            if (group.GetGroupID() != target.GetGroupID()) {
+                throw TExError() << "Expected static group " << group.GetGroupID() << " at index " << i
+                    << ", got " << target.GetGroupID();
+            }
             if (group.GetGroupGeneration() == target.GetGroupGeneration()) {
                 continue;
             }

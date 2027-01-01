@@ -72,6 +72,7 @@ const TStringBuf CurrentYtClusterShortcut = "current";
 
 const TStringBuf YqlIOSpecTables = "tables";
 const TStringBuf YqlIOSpecRegistry = "registry";
+const TStringBuf YqlIOSpecUseRetryingRPCReader = "use_retrying_rpc_reader";
 
 const TStringBuf SecurityTagsName = "security_tags";
 

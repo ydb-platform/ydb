@@ -76,7 +76,9 @@ const TString& TPartitionSessionState::GetRegistrationId() const
     return RegistrationId;
 }
 
-TResultOrError<TString> TPartitionSessionState::Mount(const TString& clientId)
+TResultOrError<TString> TPartitionSessionState::Mount(
+    const TString& clientId,
+    ui64 mountSeqNumber)
 {
     if (Stopped) {
         return PartitionStopped();
@@ -85,16 +87,21 @@ TResultOrError<TString> TPartitionSessionState::Mount(const TString& clientId)
         return MakeError(E_ARGUMENT, "MountVolume requires ClientId");
     }
     if (Handler) {
-        if (ClientId != clientId) {
+        if (ClientId == clientId && MountSeqNumber == mountSeqNumber) {
+            return SessionId;
+        }
+        if (mountSeqNumber <= MountSeqNumber) {
             return MakeError(
                 E_BS_MOUNT_CONFLICT,
-                "NBS2 disk is mounted by another client");
+                ClientId == clientId
+                    ? "Stale NBS2 mount sequence number"
+                    : "NBS2 disk is mounted by another client");
         }
-        return SessionId;
     }
 
     ClientId = clientId;
     SessionId = CreateGuidAsString();
+    MountSeqNumber = mountSeqNumber;
     Handler = CreateDefaultDeviceHandlerFactory()->CreateDeviceHandler({
         .Storage = Storage,
         .DiskId = IoGeometry->DiskId,
@@ -127,6 +134,7 @@ NProto::TError TPartitionSessionState::Unmount(
     }
     ClientId.clear();
     SessionId.clear();
+    MountSeqNumber = 0;
     Handler.reset();
     return {};
 }
@@ -137,6 +145,7 @@ void TPartitionSessionState::Stop()
     Stopped = true;
     ClientId.clear();
     SessionId.clear();
+    MountSeqNumber = 0;
     Handler.reset();
 }
 
@@ -145,7 +154,7 @@ TResultOrError<TPartitionIoBackend> TPartitionSessionState::AcquireIoBackend(
     const TString& sessionId) const
 {
     // TODO: Persist session/writer state and coordinate revocation with already
-    // admitted writes before enabling writer handoff or restart recovery.
+    // admitted writes; I/O admitted before a writer handoff may still complete.
     if (Stopped) {
         return PartitionStopped();
     }

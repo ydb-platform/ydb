@@ -81,7 +81,6 @@
 
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/test_tablet/test_tablet.h>
-#include <ydb/core/load_test/nbs_dbg_like_load_tablet.h>
 #include <ydb/core/test_tablet/state_server_interface.h>
 
 #include <ydb/core/blob_depot/blob_depot.h>
@@ -97,9 +96,6 @@
 #include <ydb/core/kafka_proxy/kafka_transactions_coordinator.h>
 
 #include <ydb/core/kqp/common/warmup/warmup.h>
-
-#include <ydb/core/load_test/service_actor.h>
-
 
 #include <ydb/core/metering/metering.h>
 
@@ -131,13 +127,8 @@
 
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
-#include <ydb/core/persqueue/pq.h>
-#include <ydb/core/persqueue/deferred_publish/registry_actor.h>
-#include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
-
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/protos/console_config.pb.h>
-#include <ydb/core/protos/node_limits.pb.h>
 #include <ydb/core/protos/compile_service_config.pb.h>
 #include <ydb/core/protos/memory_controller_config.pb.h>
 
@@ -1498,15 +1489,12 @@ void TLocalServiceInitializer::InitializeServices(
     addToLocalConfig(TTabletTypes::SchemeShard, &CreateFlatTxSchemeShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::DataShard, &CreateDataShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::KeyValue, &CreateKeyValueFlat, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::PersQueue, &CreatePersQueue, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::PersQueueReadBalancer, &CreatePersQueueReadBalancer, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::Coordinator, &CreateFlatTxCoordinator, TMailboxType::Revolving, importantPoolId);
     addToLocalConfig(TTabletTypes::Mediator, &CreateTxMediator, TMailboxType::Revolving, importantPoolId);
     addToLocalConfig(TTabletTypes::Kesus, &NKesus::CreateKesusTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::Hive, &CreateDefaultHive, TMailboxType::ReadAsFilled, importantPoolId);
     addToLocalConfig(TTabletTypes::SysViewProcessor, &NSysView::CreateSysViewProcessor, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::TestShard, &NTestShard::CreateTestShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
-    addToLocalConfig(TTabletTypes::NbsLoadTablet, &NKikimr::NNbsDbgLike::CreateNbsDbgLikeLoadTablet, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::SequenceShard, &NSequenceShard::CreateSequenceShard, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::ReplicationController, &NReplication::CreateController, TMailboxType::ReadAsFilled, appData->UserPoolId);
     addToLocalConfig(TTabletTypes::BlobDepot, &NBlobDepot::CreateBlobDepot, TMailboxType::ReadAsFilled, appData->UserPoolId);
@@ -2260,7 +2248,8 @@ void TStatsCollectorInitializer::InitializeServices(
         IActor* statsCollector = CreateStatsCollector(
                 1, // seconds
                 *setup,
-                appData->Counters);
+                appData->Counters,
+                Config.GetActorSystemConfig().GetExcludeSpinFromPoolUsage());
         setup->LocalServices.emplace_back(
             TActorId(),
             TActorSetupCmd(
@@ -2379,18 +2368,6 @@ void TViewerInitializer::InitializeServices(
                                                                                       appData->BatchPoolId)));
 }
 
-// TLoadInitializer
-
-TLoadInitializer::TLoadInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TLoadInitializer::InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) {
-    IActor *bsActor = CreateLoadTestActor(appData->Counters);
-    setup->LocalServices.emplace_back(MakeLoadServiceID(NodeId), TActorSetupCmd(bsActor, TMailboxType::HTSwap, appData->UserPoolId));
-    // FIXME: correct service id
-}
-
 // TFailureInjectionInitializer
 
 TFailureInjectionInitializer::TFailureInjectionInitializer(const TKikimrRunConfig& runConfig)
@@ -2416,49 +2393,6 @@ void TMonPersistentBufferInitializer::InitializeServices(NActors::TActorSystemSe
         TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId));
 }
 
-// TPersQueueL2CacheInitializer
-
-TPersQueueL2CacheInitializer::TPersQueueL2CacheInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TPersQueueL2CacheInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    static const ui64 DEFAULT_PQ_L2_MAX_SIZE_MB =
-        NKikimrNodeLimits::TNodeLimitsConfig_TPersQueueNodeConfig::default_instance().GetSharedCacheSizeMb();
-    static const TDuration DEFAULT_PQ_L2_KEEP_TIMEOUT = TDuration::Seconds(10);
-
-    NPQ::TCacheL2Parameters params;
-    params.MaxSizeMB = DEFAULT_PQ_L2_MAX_SIZE_MB;
-    params.KeepTime = DEFAULT_PQ_L2_KEEP_TIMEOUT;
-
-    if (Config.HasBootstrapConfig() && Config.GetBootstrapConfig().HasNodeLimits()) {
-        auto nodeLimits = Config.GetBootstrapConfig().GetNodeLimits();
-        if (nodeLimits.HasPersQueueNodeConfig()) {
-            auto cfg = nodeLimits.GetPersQueueNodeConfig();
-            if (cfg.HasSharedCacheSizeMb())
-                params.MaxSizeMB = cfg.GetSharedCacheSizeMb();
-            if (cfg.HasCacheKeepTimeSec())
-                params.KeepTime = TDuration::Seconds(cfg.GetCacheKeepTimeSec());
-        }
-    }
-
-    if (Config.HasPQConfig() && Config.GetPQConfig().HasPersQueueNodeConfig()) {
-        auto cfg = Config.GetPQConfig().GetPersQueueNodeConfig();
-        if (cfg.HasSharedCacheSizeMb())
-            params.MaxSizeMB = cfg.GetSharedCacheSizeMb();
-        if (cfg.HasCacheKeepTimeSec())
-            params.KeepTime = TDuration::Seconds(cfg.GetCacheKeepTimeSec());
-    }
-
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
-    TIntrusivePtr<::NMonitoring::TDynamicCounters> pqCacheGroup = tabletGroup->GetSubgroup("type", "PQ_CACHE");
-
-    IActor* actor = NPQ::CreateNodePersQueueL2Cache(params, pqCacheGroup);
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-        NPQ::MakePersQueueL2CacheID(),
-        TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
 // TNetClassifierInitializer
 
 TNetClassifierInitializer::TNetClassifierInitializer(const TKikimrRunConfig& runConfig)
@@ -2470,54 +2404,6 @@ void TNetClassifierInitializer::InitializeServices(NActors::TActorSystemSetup* s
 
     setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
         NNetClassifier::MakeNetClassifierID(),
-        TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-// TPersQueueClusterTracker
-
-TPersQueueClusterTrackerInitializer::TPersQueueClusterTrackerInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TPersQueueClusterTrackerInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    IActor* actor = NPQ::NClusterTracker::CreateClusterTracker();
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-        NPQ::NClusterTracker::MakeClusterTrackerID(),
-        TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-// TPersQueueDirectReadCache
-
-TPersQueueDirectReadCacheInitializer::TPersQueueDirectReadCacheInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TPersQueueDirectReadCacheInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    IActor* actor = NPQ::CreatePQDReadCacheService(appData->Counters);
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-        NPQ::MakePQDReadCacheServiceActorId(),
-        TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-TWriteSessionsQuoterInitializer::TWriteSessionsQuoterInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TWriteSessionsQuoterInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    IActor* actor = NPQ::CreateWriteSessionsQuoter();
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-        NPQ::MakeWriteSessionsQuoterId(),
-        TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
-}
-
-TTopicDeferredPublishRegistryInitializer::TTopicDeferredPublishRegistryInitializer(const TKikimrRunConfig& runConfig)
-    : IKikimrServicesInitializer(runConfig)
-{}
-
-void TTopicDeferredPublishRegistryInitializer::InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) {
-    IActor* actor = NPQ::NDeferredPublish::CreateDeferredPublishRegistryActor();
-    setup->LocalServices.push_back(std::pair<TActorId, TActorSetupCmd>(
-        NPQ::NDeferredPublish::MakeDeferredPublishRegistryActorId(),
         TActorSetupCmd(actor, TMailboxType::HTSwap, appData->UserPoolId)));
 }
 

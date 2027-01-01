@@ -1,11 +1,15 @@
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/node_service/kqp_query_control_plane.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/rm_service/kqp_resource_estimation.h>
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/library/plan2svg/plan2svg.h>
+#include <ydb/library/yql/dq/comp_nodes/operator_memory_quota/dq_operator_memory_quota.h>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -260,6 +264,67 @@ Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
         checkRejection(nodeService, 2);
         forwarded.Stop().Unblock();
         checkRejection(queryManager, 1);
+    }
+
+    Y_UNIT_TEST(ArrowReservationInQueryPlan) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto executer = runtime.AllocateEdgeActor();
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
+        auto state = std::make_shared<TNodeState>();
+        auto rm = GetKqpResourceManager(runtime.GetNodeId());
+        auto factory = std::make_shared<TThrowingComputeActorFactory>(0, false);
+        std::shared_ptr<NComputeActor::IKqpNodeComputeActorFactory> caFactory = factory;
+        const auto manager = runtime.Register(CreateKqpQueryManager(counters, state, rm, caFactory, false, false));
+        bool cancelled = false;
+        TActorId registeredManager;
+        UNIT_ASSERT(state->AddRequest(executer, manager, cancelled, registeredManager));
+
+        auto start = MakeHolder<TEvKqpNode::TEvStartKqpTasksRequest>();
+        start->Record.SetTxId(TxId);
+        start->Record.SetStartAllOrFail(true);
+        start->Record.MutableRuntimeSettings()->SetStatsMode(NYql::NDqProto::DQ_STATS_MODE_FULL);
+        start->Record.AddTasks()->SetId(1);
+        runtime.Send(new IEventHandle(manager, executer, start.Release()));
+        using TReport = NYql::NDq::TEvDqCompute::TEvNodeState;
+        auto initial = runtime.GrabEdgeEventRethrow<TReport>(executer, TDuration::Seconds(5));
+        UNIT_ASSERT(initial && initial->Get()->Record.HasQueryMemory());
+        UNIT_ASSERT_VALUES_EQUAL(initial->Get()->Record.GetQueryMemory().GetArrowMemoryBytes(), 0);
+
+        // Bind the manager supplied to the compute actor and sample after a real pool allocation.
+        auto* pool = NMiniKQL::GetQuotedArrowMemoryPool();
+        uint8_t* buffer = nullptr;
+        {
+            NYql::NDq::TDqArrowMemoryQuotaScope scope(factory->CreationState->ArrowQuota.lock());
+            UNIT_ASSERT(pool->Allocate(2_MB + 1, &buffer).ok());
+        }
+        runtime.Send(new IEventHandle(manager, executer, new TEvents::TEvWakeup()));
+        auto report = runtime.GrabEdgeEventRethrow<TReport>(executer, TDuration::Seconds(5));
+        pool->Free(buffer, 2_MB + 1);
+        UNIT_ASSERT(report);
+        UNIT_ASSERT_VALUES_EQUAL(report->Get()->Record.GetQueryMemory().GetArrowMemoryBytes(), 3_MB);
+
+        const TVector<IKqpGateway::TPhysicalTxData> transactions;
+        const NKikimrConfig::TTableServiceConfig::TAggregationConfig aggregation;
+        TKqpTasksGraph graph("/Root", transactions, nullptr, {}, aggregation, nullptr, {}, nullptr, false);
+        TQueryExecutionStats stats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL, &graph, nullptr, 0);
+        NYql::NDqProto::TDqExecutionStats result;
+        runtime.RunCall([&] {
+            stats.UpdateNodeStats(report->Sender, report->Get()->Record);
+            stats.ExportExecStats(result);
+            return true;
+        });
+        const auto text = AddExecStatsToTxPlan(R"({"Plans":[{"Node Type":"ResultSet"}]})", result, false);
+        NJson::TJsonValue plan;
+        UNIT_ASSERT(NJson::ReadJsonTree(text, &plan, true));
+        UNIT_ASSERT_VALUES_EQUAL(plan["Plans"][0]["QueryMemoryUsageMB"]["ArrowMemoryMB"][0].GetUIntegerSafe(), 3);
+        NPlan2Svg::TPlanVisualizer viz;
+        viz.LoadPlans(plan);
+        UNIT_ASSERT_STRING_CONTAINS(viz.PrintSvg(), "Arrow peak 3.00MB");
+
+        runtime.Send(new IEventHandle(factory->CreationState->StartedActors.at(0), executer,
+            new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::ABORTED, "Test cleanup")));
+        CheckResourcesReleased(runtime, *factory->CreationState, 1);
     }
 
     Y_UNIT_TEST_TWIN(NodeServiceFailure, UnknownException) {

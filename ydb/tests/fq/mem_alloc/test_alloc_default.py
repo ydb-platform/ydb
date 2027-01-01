@@ -27,7 +27,7 @@ class TestAlloc:
     def test_default_limits(self, kikimr, memory_query):
         wait_memory_released(kikimr)
         io = memory_query('select_default_limits')
-        query = io.create(f'INSERT INTO {io.output} SELECT Data FROM {io.input};')
+        query = io.create('INSERT INTO {output} SELECT Data FROM {source};')
         actors = total_metric(kikimr, 'RM/ComputeActors')
         assert actors > 0
         assert total_metric(kikimr, 'RM/ExternalMemory') == actors * DEFAULT_LIMIT, memory_metrics(kikimr)

@@ -51,19 +51,34 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
+bool IsAsyncReplicationStream(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
+    return AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
+        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
+    });
+}
+
+bool SupportsKeyRangePartitioning(const NKikimrSchemeOp::TCreateCdcStream& op) {
+    const auto& streamDesc = op.GetStreamDescription();
+    if (IsAsyncReplicationStream(streamDesc)) {
+        return IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
+    }
+
+    const bool isAutoPartitioningDisabled = op.HasTopicAutoPartitioning() && !op.GetTopicAutoPartitioning();
+    return !isAutoPartitioningDisabled;
+}
+
 bool ShouldUseKeyRangePartitioning(
-    const NKikimrSchemeOp::TCdcStreamDescription& streamDesc,
+    const NKikimrSchemeOp::TCreateCdcStream& op,
     ui64 tablePartitionCount,
     ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags)
 {
-    if (!featureFlags.GetEnableCdcKeyRangePartitioning()
-        || !IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning"))
-    {
+    if (!featureFlags.GetEnableCdcKeyRangePartitioning() || !SupportsKeyRangePartitioning(op)) {
         return false;
     }
 
-    const bool requiresKeyRange = streamDesc.GetResolvedTimestampsIntervalMs() > 0;
+    const auto& streamDesc = op.GetStreamDescription();
+    const bool requiresKeyRange = IsAsyncReplicationStream(streamDesc) && streamDesc.GetResolvedTimestampsIntervalMs() > 0;
     const TCdcPqPartParams keyRangeParams{.TotalGroupCount = static_cast<ui32>(tablePartitionCount)};
     return requiresKeyRange || keyRangeParams.ShardsToCreate() <= maxShardsInPath;
 }
@@ -758,13 +773,28 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     ui64 maxShardsInPath,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), tablePartitionCount, maxShardsInPath, featureFlags)) {
+    if (!ShouldUseKeyRangePartitioning(op, tablePartitionCount, maxShardsInPath, featureFlags)) {
         return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
-    if (op.HasTopicPartitions() || op.GetTopicAutoPartitioning()) {
+    const bool isAsyncReplication = IsAsyncReplicationStream(op.GetStreamDescription());
+    if (isAsyncReplication && (op.HasTopicPartitions() || op.GetTopicAutoPartitioning())) {
         return {std::nullopt,
             "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range partitioning"};
+    }
+
+    if (op.GetTopicPartitions() > tablePartitionCount) {
+        return {std::nullopt, TStringBuilder()
+            << "Topic partitions count must not exceed the number of table partitions for changefeeds with key range partitioning"
+            << ": specified: " << op.GetTopicPartitions()
+            << ", max: " << tablePartitionCount};
+    }
+
+    if (op.HasMaxPartitionCount() && op.GetMaxPartitionCount() < tablePartitionCount) {
+        return {std::nullopt, TStringBuilder()
+            << "Topic max partitions count must not be less than the number of table partitions for changefeeds with key range partitioning"
+            << ": specified: " << op.GetMaxPartitionCount()
+            << ", min: " << tablePartitionCount};
     }
 
     return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
@@ -782,13 +812,16 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), tablePartitionCount, maxShardsInPath, featureFlags)) {
+    if (ShouldUseKeyRangePartitioning(op, tablePartitionCount, maxShardsInPath, featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
+        const ui64 maxPartitionCount = op.HasMaxPartitionCount()
+            ? std::min<ui64>(op.GetMaxPartitionCount(), maxPartitionCountLimit)
+            : maxPartitionCountLimit;
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,
             .KeyRangeAutoPartitioning = true,
             .MinPartitionCount = totalGroupCount,
-            .MaxPartitionCount = static_cast<ui32>(std::max<ui64>(totalGroupCount, maxPartitionCountLimit)),
+            .MaxPartitionCount = static_cast<ui32>(std::max<ui64>(totalGroupCount, maxPartitionCount)),
         };
     }
 
@@ -1177,14 +1210,12 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     }
 
     const auto acceptExisted = !tx.GetFailOnExist();
-    const auto& op = tx.GetCreateCdcStream();
+    auto op = tx.GetCreateCdcStream();
     const auto& tableName = op.GetTableName();
     const auto& streamDesc = op.GetStreamDescription();
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
-    const bool isAsyncReplication = AnyOf(streamDesc.GetUserAttributes(), [](const auto& attribute) {
-        return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
-    });
+    const bool isAsyncReplication = IsAsyncReplicationStream(streamDesc);
 
     const auto access = GetStreamAccess(tx);
     const auto checksResult = DoNewStreamPathChecks(
@@ -1245,6 +1276,15 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Topic partitions count must be greater than 0")};
     }
 
+    if (access.ExpectedOwner) {
+        op.SetTopicAutoPartitioning(false);
+    } else if (AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()
+        && op.HasTopicAutoPartitioning() && !op.GetTopicAutoPartitioning())
+    {
+        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
+            "Topic auto partitioning cannot be disabled for changefeeds with key range partitioning")};
+    }
+
     if (op.TopicPartitionBoundariesSize()) {
         if (!tx.GetInternal() || isAsyncReplication) {
             return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
@@ -1289,6 +1329,17 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
 
     Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
     auto table = context.SS->Tables.at(tablePath.Base()->PathId);
+
+    const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, table->GetPartitions().size(),
+        tablePath.DomainInfo()->GetSchemeLimits().MaxShardsInPath, AppData()->FeatureFlags);
+    if (!partitioningMode) {
+        return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, partitioningModeError)};
+    }
+
+    if (*partitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange) {
+        op.ClearTopicPartitions();
+        op.ClearTopicAutoPartitioning();
+    }
 
     TVector<TString> boundaries;
     if (!FillBoundaries(*table, op, boundaries, errStr)) {

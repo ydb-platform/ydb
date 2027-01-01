@@ -754,6 +754,7 @@ public:
         TGroupLatencyStats LatencyStats;
         TBoxStoragePoolId StoragePoolId;
         mutable TStorageStatusFlags StatusFlags;
+        mutable i64 PoolAvailableSize = 0; // last contribution to the pool gauge
 
         TActorId VirtualGroupSetupMachineId;
 
@@ -968,6 +969,7 @@ public:
 
         static unsigned __int128 ScaleGroupResource(ui64 value, size_t numVDisks, TBlobStorageGroupType type);
         ui64 ScaleGroupResource(ui64 value) const;
+        i64 CalculatePoolAvailableSize() const;
 
         bool FillInGroupParameters(NKikimrBlobStorage::TGroupMetrics::TGroupParameters *params,
             TBlobStorageController *self) const;
@@ -1991,7 +1993,13 @@ private:
             EvReconcileDataCenterStates,
         };
 
-        struct TEvUpdateSystemViews : public TEventLocal<TEvUpdateSystemViews, EvUpdateSystemViews> {};
+        struct TEvUpdateSystemViews : public TEventLocal<TEvUpdateSystemViews, EvUpdateSystemViews> {
+            const bool Periodic;
+
+            explicit TEvUpdateSystemViews(bool periodic)
+                : Periodic(periodic)
+            {}
+        };
         struct TEvUpdateSelfHealCounters : TEventLocal<TEvUpdateSelfHealCounters, EvUpdateSelfHealCounters> {};
 
         struct TEvDropDonor : TEventLocal<TEvDropDonor, EvDropDonor> {
@@ -2018,6 +2026,7 @@ private:
     std::unordered_set<TGroupId, THash<TGroupId>> SysViewChangedGroups;
     std::unordered_set<TBoxStoragePoolId, THash<TBoxStoragePoolId>> SysViewChangedStoragePools;
     bool SysViewChangedSettings = false;
+    bool SystemViewsUpdateRequested = false; // by RequestSystemViewsUpdate, and it hasn't run yet
     bool ReportPhantomsOnlyVDisksAsReady = false; // last seen feature flag value affecting VSlots in system views
 
     void SubscribeToFeatureFlags();
@@ -2025,6 +2034,10 @@ private:
 
     IActor* CreateSystemViewsCollector();
     void UpdateSystemViews();
+    void ScheduleSystemViewsUpdate();
+
+    // Publishes the changes without waiting for the periodic update. All requests made before the update runs share it.
+    void RequestSystemViewsUpdate();
 
     struct TValidateConfigUpdatesParameters {
         bool FromGroupStateActor = false;
@@ -2051,6 +2064,7 @@ private:
     void CommitSelfHealUpdates(TConfigState& state);
     void CommitScrubUpdates(TConfigState& state, TTransactionContext& txc);
     void CommitStoragePoolStatUpdates(TConfigState& state);
+    void UpdateGroupAvailableSize(const TGroupInfo* previous, const TGroupInfo* current);
     void CommitDatabaseSpaceUpdates(TConfigState& state, NIceDb::TNiceDb& db);
     void CommitSysViewUpdates(TConfigState& state);
     void CommitShredUpdates(TConfigState& state);
@@ -2822,6 +2836,8 @@ private:
     void FillBridgeSyncNodeRate(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update);
     void HandleRetrySyncers();
 
+    // the target is going away: it is a part being dropped (see TGroupInfo::IsBridgePartDropped), or it is deleted already
+    bool IsSyncTargetDropped(const TSyncerState& syncerState);
     void SerializeSyncers(TNodeId nodeId, NKikimrBlobStorage::TEvControllerNodeServiceSetUpdate *update,
         TSet<TGroupId>& groupIdsToRead);
 
@@ -3057,6 +3073,7 @@ public:
         InitializeSelfHealState();
         PushStaticGroupsToSelfHeal();
         UpdateSystemViews();
+        ScheduleSystemViewsUpdate();
         UpdateSelfHealCounters();
         SignalTabletActive(TActivationContext::AsActorContext());
         GroupStateActorId = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));

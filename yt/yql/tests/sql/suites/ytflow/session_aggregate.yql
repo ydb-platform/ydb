@@ -1,0 +1,26 @@
+/* sort outputs */
+
+use plato;
+
+pragma Engine = "ytflow";
+
+pragma Ytflow.Cluster = "plato";
+pragma Ytflow.PipelineDirectory = "pipelines";
+pragma Ytflow.PipelineName = "test";
+
+insert into Output
+select
+    key,
+    category,
+    SessionStart() as session_start,
+    sum(value) as sum_values,
+    count(*) as count_values,
+    avg(value) as avg_values,
+    sum_if(value, value > 10) as sum_if_values,
+    count_if(value > 10) as count_if_values,
+    ListSort(aggregate_list(Unwrap(value))) as list_values
+from Input
+group by
+    key,
+    category,
+    SessionWindow(Unwrap(cast(Datetime::FromSeconds(Unwrap(ts)) as Timestamp)), Interval("PT5S"));

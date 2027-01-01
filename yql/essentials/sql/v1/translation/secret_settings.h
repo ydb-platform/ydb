@@ -35,6 +35,15 @@ static const TVector<TSecretSettingsNames> REPLICATION_AND_TRANSFER_SECRETS_SETT
     TSecretSettingsNames("initial_token_secret"),
 };
 
+enum class ESecretSettingOwner {
+    AsyncReplication,
+    Transfer,
+};
+
+bool ValidateAlterInitialTokenSecretPath(
+    TContext& ctx, TPosition valuePos, ESecretSettingOwner owner,
+    const TString& key, const TNodePtr& value, const std::map<TString, TNodePtr>& settings);
+
 /**
  * Verifies that paired secrets settings, passed in @nameAndPathSettingsNames param, are mutually exclusive
  * Adds @tablePathPrefix value to secret path if path is not absolute

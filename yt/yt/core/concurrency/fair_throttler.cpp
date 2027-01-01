@@ -32,9 +32,6 @@ void TFairThrottlerConfig::Register(TRegistrar registrar)
 
     registrar.Parameter("ipc_path", &TThis::IpcPath)
         .Default();
-
-    registrar.Parameter("use_shmem", &TThis::UseShmem)
-        .Default(false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -528,7 +525,7 @@ public:
         , UpdateInvoker_(std::move(updateInvoker))
         , Config_(std::move(config))
         , Ipc_(Config_->IpcPath
-            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Config_->UseShmem, Logger)
+            ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Logger)
             : nullptr)
         , SharedBucket_(New<TSharedBucket>(
             Config_->GlobalAccumulationTicks,
@@ -561,12 +558,12 @@ public:
         const THashMap<std::string, TFairThrottlerBucketConfigPtr>& buckets) final
     {
         auto guard = Guard(Lock_);
-        bool ipcChanged = Config_->IpcPath != config->IpcPath || Config_->UseShmem != config->UseShmem;
+        bool ipcChanged = Config_->IpcPath != config->IpcPath;
         auto ipc = Ipc_;
         auto sharedBucket = SharedBucket_;
         if (ipcChanged) {
             ipc = config->IpcPath
-                ? CreateFairThrottlerFileIpc(*config->IpcPath, config->UseShmem, Logger)
+                ? CreateFairThrottlerFileIpc(*config->IpcPath, Logger)
                 : nullptr;
             sharedBucket = New<TSharedBucket>(
                 config->GlobalAccumulationTicks,
@@ -587,8 +584,7 @@ public:
         if (ipcChanged) {
             IsLeader_ = !Ipc_;
             YT_TLOG_INFO("Fair throttler IPC reconfigured")
-                .With("IpcPath", config->IpcPath)
-                .With("UseShmem", config->UseShmem);
+                .With("IpcPath", config->IpcPath);
         }
         Config_ = std::move(config);
     }
@@ -659,6 +655,8 @@ private:
 
     void DoUpdateLeader()
     {
+        const auto periodSeconds = Config_->DistributionPeriod.SecondsFloat();
+
         std::vector<double> weights;
         weights.reserve(Buckets_.size());
 
@@ -678,15 +676,14 @@ private:
             weights.push_back(bucket.Config->Weight);
 
             if (auto limit = bucket.Config->GetLimit(Config_->TotalLimit)) {
-                limits.push_back(*limit * Config_->DistributionPeriod.SecondsFloat());
+                limits.push_back(*limit * periodSeconds);
             } else {
                 limits.emplace_back();
             }
 
-            auto guarantee = bucket.Config->GetGuarantee(Config_->TotalLimit);
             auto demand = state.Usage + state.Overdraft + state.QueueSize;
-            if (guarantee && *guarantee > demand) {
-                demand = *guarantee;
+            if (auto guarantee = bucket.Config->GetGuarantee(Config_->TotalLimit)) {
+                demand = std::max(demand, i64(*guarantee * periodSeconds));
             }
 
             demands.push_back(demand);
@@ -705,7 +702,7 @@ private:
                 weights.push_back(state->Weight.load());
 
                 if (auto limit = state->Limit.load(); limit != -1) {
-                    limits.push_back(limit);
+                    limits.push_back(limit * periodSeconds);
                 } else {
                     limits.emplace_back();
                 }
@@ -714,7 +711,7 @@ private:
             }
         }
 
-        auto tickLimit = i64(Config_->TotalLimit * Config_->DistributionPeriod.SecondsFloat());
+        auto tickLimit = i64(Config_->TotalLimit * periodSeconds);
         auto tickIncome = ComputeFairDistribution(tickLimit, weights, demands, limits);
         auto infiniteDemands = std::vector<i64>(weights.size(), tickLimit);
         auto guaranteedQuotas = ComputeFairDistribution(tickLimit, weights, infiniteDemands, limits);
@@ -783,6 +780,8 @@ private:
 
     void DoUpdateFollower()
     {
+        const auto periodSeconds = Config_->DistributionPeriod.SecondsFloat();
+
         THashMap<std::string, i64> bucketIncome;
         THashMap<std::string, i64> bucketUsage;
         THashMap<std::string, i64> bucketDemands;
@@ -797,10 +796,9 @@ private:
             ipcState->Limit = bucket.Config->GetLimit(Config_->TotalLimit).value_or(-1);
 
             auto bucketState = bucket.Throttler->Peek();
-            auto guarantee = bucket.Config->GetGuarantee(Config_->TotalLimit);
             auto demand = bucketState.Usage + bucketState.Overdraft + bucketState.QueueSize;
-            if (guarantee && *guarantee > demand) {
-                demand = *guarantee;
+            if (auto guarantee = bucket.Config->GetGuarantee(Config_->TotalLimit)) {
+                demand = std::max(demand, i64(*guarantee * periodSeconds));
             }
 
             ipcState->Demand = demand;
@@ -855,6 +853,17 @@ private:
     }
 
     void UpdateLimits(TInstant at)
+    {
+        try {
+            DoUpdateLimits(at);
+        } catch (const std::exception& ex) {
+            // A failed update can leave the leader holding the lock without ever distributing quota again.
+            YT_TLOG_FATAL("Failed to update fair throttler limits")
+                .With("Exception", ex.what());
+        }
+    }
+
+    void DoUpdateLimits(TInstant at)
     {
         auto guard = Guard(Lock_);
 

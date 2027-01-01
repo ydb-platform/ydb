@@ -79,10 +79,13 @@ class LogbrokerFederation(object):
         ydb_cluster_names=("cluster_a", "cluster_b"),
         MockFederationDiscovery: bool = False,
         preinstalled_accounts=PRE_INSTALLED_ACCOUNTS,
+        *,
+        max_topics_per_account: int = 10,
     ):
         logger.info("Setup federation recipe")
         assert len(ydb_cluster_names) > 0
         self.__preinstalled_accounts = tuple(preinstalled_accounts)
+        self.__max_topics_per_account = max_topics_per_account
         self.__clusters = {}
         self.__cluster_ports = {}
         self.__port_allocators = {}
@@ -451,10 +454,10 @@ class LogbrokerFederation(object):
                          FolderId, SwitchedToDatabase, AbcFolderId, MonitoringProjectId,
                          CreationTimeMs, ModificationTimeMs, CreatedBy, ModifiedBy)
                     VALUES
-                        ('default', 10, 100, 10, 1, 20, 10, 3, 100, 1, 10, 10,
+                        ('default', 10, 100, {max_topics}, 1, 20, 10, 3, 100, 1, 10, 10,
                          0, false, '', false, '', '',
                          {now_ms}, {now_ms}, 'admin', 'admin');
-                """.format(now_ms=now_ms))
+                """.format(max_topics=self.__max_topics_per_account, now_ms=now_ms))
 
                 pool.execute_with_retries("""
                     --!syntax_v1
@@ -509,11 +512,11 @@ class LogbrokerFederation(object):
                              CreationTimeMs, ModificationTimeMs, CreatedBy, ModifiedBy)
                         VALUES
                             ('{name}', 'admin', 'default',
-                             10, 100, 10, 1, 20, 10, 3, 100, 1, 10, 10,
+                             10, 100, {max_topics}, 1, 20, 10, 3, 100, 1, 10, 10,
                              0, false, '', true, '', '',
                              'abc_service', 1, '{name}', '',
                              {now_ms}, {now_ms}, 'admin', 'admin');
-                    """.format(name=account_name, now_ms=now_ms))
+                    """.format(name=account_name, max_topics=self.__max_topics_per_account, now_ms=now_ms))
 
                 cluster_names = list(self.__cluster_ports.keys())
                 for cluster_name, cluster_port in self.__cluster_ports.items():

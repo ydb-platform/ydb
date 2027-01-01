@@ -3,7 +3,7 @@
 
 #include <ydb/core/cms/console/validators/registry.h>
 #include <ydb/core/driver_lib/columnshard/init/initializers.h>
-#include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
+#include <ydb/core/kqp/arrow_memory_pool/kqp_arrow_memory_pool.h>
 #include <ydb/core/mind/local.h>
 #include <ydb/core/protos/alloc.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>

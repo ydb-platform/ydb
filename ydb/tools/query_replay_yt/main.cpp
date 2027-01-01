@@ -181,7 +181,8 @@ public:
         }
 
         AppData.Reset(new NKikimr::TAppData(0, 0, 0, 0, {}, TypeRegistry.Get(), FunctionRegistry.Get(), nullptr, nullptr));
-        AppData->Counters = MakeIntrusive<NMonitoring::TDynamicCounters>(new NMonitoring::TDynamicCounters());
+        AppData->Counters = MakeIntrusive<NMonitoring::TDynamicCounters>(
+            NMonitoring::TCountableBase::EVisibility::Unspecified);
         auto setup = BuildActorSystemSetup(ActorSystemThreadsCount);
         ActorSystem.Reset(new TActorSystem(setup, AppData.Get()));
         ActorSystem->Start();

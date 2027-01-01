@@ -211,6 +211,7 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
         streamDescription.SetName(newStreamName);
         streamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
         streamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+        createCdcStreamOp.SetTopicAutoPartitioning(false);
 
         rotateCdcStreamOp.MutableNewStream()->CopyFrom(createCdcStreamOp);
 

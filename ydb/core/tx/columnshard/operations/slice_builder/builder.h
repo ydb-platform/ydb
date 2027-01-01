@@ -14,7 +14,7 @@ private:
     const ui64 TabletId;
     std::shared_ptr<arrow::RecordBatch> OriginalBatch;
     std::optional<std::vector<NArrow::TSerializedBatch>> BuildSlices();
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
     void ReplyError(const TString& message, const NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass errorClass);
 
 protected:
@@ -26,9 +26,10 @@ public:
         return "Write::ConstructBlobs::Slices";
     }
 
-    TBuildSlicesTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<arrow::RecordBatch>& batch, const TWritingContext& context)
+    TBuildSlicesTask(
+        NEvWrite::TWriteData&& writeData, const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<TWritingContext>& context)
         : WriteData(std::move(writeData))
-        , TabletId(context.GetTabletId())
+        , TabletId(context->GetTabletId())
         , OriginalBatch(batch)
         , Context(context)
     {

@@ -1,5 +1,5 @@
 diff --git a/rsvg/Cargo.toml b/rsvg/Cargo.toml
-index aeb4dda..0821c40 100644
+index 856a4ae..6c6bf3f 100644
 --- a/rsvg/Cargo.toml
 +++ b/rsvg/Cargo.toml
 @@ -82,20 +82,6 @@ xml5ever.workspace = true

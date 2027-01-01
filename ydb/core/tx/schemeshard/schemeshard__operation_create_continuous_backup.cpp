@@ -76,6 +76,7 @@ TVector<ISubOperation::TPtr> CreateNewContinuousBackup(TOperationId opId, const 
     streamDescription.SetName(streamName);
     streamDescription.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
     streamDescription.SetFormat(NKikimrSchemeOp::ECdcStreamFormatProto);
+    createCdcStreamOp.SetTopicAutoPartitioning(false);
 
     TVector<ISubOperation::TPtr> result;
 

@@ -20,6 +20,7 @@ SRCS(
 PEERDIR(
     ydb/core/actorlib_impl
     ydb/core/base
+    ydb/core/kqp/arrow_memory_pool
     ydb/core/kqp/common/events
     ydb/core/kqp/common/stats
     ydb/core/kqp/federated_query
@@ -31,7 +32,6 @@ PEERDIR(
     ydb/core/tx/datashard
     ydb/core/tx/scheme_cache
     ydb/library/formats/arrow
-    ydb/library/formats/arrow/common
     ydb/library/formats/arrow/protos
     ydb/library/yql/dq/actors/compute
     ydb/library/yql/dq/actors/input_transforms

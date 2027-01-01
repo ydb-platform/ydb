@@ -10,11 +10,13 @@ using namespace NTest;
 namespace {
 
 template <typename T, typename V>
-void TestNthKernelFuzzied(T tuple, ui32 idx, V expected) {
-    TBlockHelper().TestKernelFuzzied(tuple, expected,
-                                     [&](TSetup<false>& setup, TRuntimeNode tuple) {
-                                         return setup.PgmBuilder->BlockNth(tuple, idx);
-                                     });
+void TestBlockNth(const T& tuple, ui32 index, const V& expected) {
+    TBlockHelper().TestBlockOperation(
+        expected,
+        [index](TSetup<false>& setup, TRuntimeNode tuple) {
+            return setup.PgmBuilder->BlockNth(tuple, index);
+        },
+        tuple);
 }
 
 } // namespace
@@ -22,26 +24,26 @@ void TestNthKernelFuzzied(T tuple, ui32 idx, V expected) {
 Y_UNIT_TEST_SUITE(TMiniKQLBlockNthTest) {
 
 Y_UNIT_TEST(NotOptTupleNotOptElementTest) {
-    TestNthKernelFuzzied(TupleZip(TVector<ui32>{1, 2, 3, 4}), 0, TVector<ui32>{1, 2, 3, 4});
-    TestNthKernelFuzzied(TupleZip(TVector<ui32>{1}), 0, TVector<ui32>{1});
+    TestBlockNth(TupleZip(TVector<ui32>{1, 2, 3, 4}), 0, TVector<ui32>{1, 2, 3, 4});
+    TestBlockNth(TupleZip(TVector<ui32>{1}), 0, TVector<ui32>{1});
 }
 
 Y_UNIT_TEST(NotOptTupleOptElementTest) {
-    TestNthKernelFuzzied(TupleZip(TVector<TMaybe<ui32>>{1, 2, Nothing(), 4}), 0, TVector<TMaybe<ui32>>{1, 2, Nothing(), 4});
+    TestBlockNth(TupleZip(TVector<TMaybe<ui32>>{1, 2, Nothing(), 4}), 0, TVector<TMaybe<ui32>>{1, 2, Nothing(), 4});
 }
 
 Y_UNIT_TEST(OptTupleNotOptElementTest) {
     auto tuple = TupleZip(TVector<ui32>{1, 2, 3, 4});
     TVector<TMaybe<std::tuple<ui32>>> optTuple(tuple.begin(), tuple.end());
     optTuple[1] = Nothing();
-    TestNthKernelFuzzied(optTuple, 0, TVector<TMaybe<ui32>>{1, Nothing(), 3, 4});
+    TestBlockNth(optTuple, 0, TVector<TMaybe<ui32>>{1, Nothing(), 3, 4});
 }
 
 Y_UNIT_TEST(OptTupleOptElementTest) {
     auto tuple = TupleZip(TVector<TMaybe<ui32>>{1, 2, 3, Nothing()});
     TVector<TMaybe<std::tuple<TMaybe<ui32>>>> optTuple(tuple.begin(), tuple.end());
     optTuple[1] = Nothing();
-    TestNthKernelFuzzied(optTuple, 0, TVector<TMaybe<ui32>>{1, Nothing(), 3, Nothing()});
+    TestBlockNth(optTuple, 0, TVector<TMaybe<ui32>>{1, Nothing(), 3, Nothing()});
 }
 
 Y_UNIT_TEST(OptTupleDoubleOptElementTest) {
@@ -59,7 +61,7 @@ Y_UNIT_TEST(OptTupleDoubleOptElementTest) {
                                            TMaybe<TMaybe<ui32>>{Nothing()},
                                            Nothing()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(NotOptTupleDoubleOptElementTest) {
@@ -69,7 +71,7 @@ Y_UNIT_TEST(NotOptTupleDoubleOptElementTest) {
                                                   Nothing()};
 
     auto tuple = TupleZip(doubleOptValues);
-    TestNthKernelFuzzied(tuple, 0, doubleOptValues);
+    TestBlockNth(tuple, 0, doubleOptValues);
 }
 
 Y_UNIT_TEST(OptTupleNotOptSingularVoidTest) {
@@ -83,7 +85,7 @@ Y_UNIT_TEST(OptTupleNotOptSingularVoidTest) {
     // Expected result: optional TSingularVoid with one element being Nothing
     TVector<TMaybe<TSingularVoid>> expected{TSingularVoid(), Nothing(), TSingularVoid(), TSingularVoid()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleNotOptSingularNullTest) {
@@ -97,7 +99,7 @@ Y_UNIT_TEST(OptTupleNotOptSingularNullTest) {
     // Expected result: optional TSingularNull with one element being Nothing
     TVector<TSingularNull> expected{TSingularNull(), TSingularNull(), TSingularNull(), TSingularNull()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleOptSingularVoidTest) {
@@ -112,7 +114,7 @@ Y_UNIT_TEST(OptTupleOptSingularVoidTest) {
     // Expected result: optional TSingularVoid with two elements being Nothing
     TVector<TMaybe<TSingularVoid>> expected{TSingularVoid(), Nothing(), Nothing(), TSingularVoid()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleOptSingularNullTest) {
@@ -127,7 +129,7 @@ Y_UNIT_TEST(OptTupleOptSingularNullTest) {
     // Expected result: optional TSingularNull with two elements being Nothing
     TVector<TMaybe<TSingularNull>> expected{TSingularNull(), Nothing(), Nothing(), TSingularNull()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleDoubleOptSingularVoidTest) {
@@ -148,7 +150,7 @@ Y_UNIT_TEST(OptTupleDoubleOptSingularVoidTest) {
         TMaybe<TMaybe<TSingularVoid>>{Nothing()},
         Nothing()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleDoubleOptSingularNullTest) {
@@ -169,7 +171,7 @@ Y_UNIT_TEST(OptTupleDoubleOptSingularNullTest) {
         TMaybe<TMaybe<TSingularNull>>{Nothing()},
         Nothing()};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(NotOptTupleDoubleOptSingularVoidTest) {
@@ -183,7 +185,7 @@ Y_UNIT_TEST(NotOptTupleDoubleOptSingularVoidTest) {
     auto tuple = TupleZip(doubleOptValues);
 
     // Test with non-optional tuple
-    TestNthKernelFuzzied(tuple, 0, doubleOptValues);
+    TestBlockNth(tuple, 0, doubleOptValues);
 }
 
 Y_UNIT_TEST(NotOptTupleDoubleOptSingularNullTest) {
@@ -197,7 +199,7 @@ Y_UNIT_TEST(NotOptTupleDoubleOptSingularNullTest) {
     auto tuple = TupleZip(doubleOptValues);
 
     // Test with non-optional tuple
-    TestNthKernelFuzzied(tuple, 0, doubleOptValues);
+    TestBlockNth(tuple, 0, doubleOptValues);
 }
 
 Y_UNIT_TEST(TupleSingularNullTest) {
@@ -206,7 +208,7 @@ Y_UNIT_TEST(TupleSingularNullTest) {
     auto tuple = TupleZip(values);
 
     // Test with non-optional tuple
-    TestNthKernelFuzzied(tuple, 0, values);
+    TestBlockNth(tuple, 0, values);
 }
 
 Y_UNIT_TEST(OptTupleSingularNullTest) {
@@ -216,12 +218,12 @@ Y_UNIT_TEST(OptTupleSingularNullTest) {
     // Convert to optional tuple and make one element null
     TVector<TMaybe<std::tuple<TSingularNull>>> optTuple(tuple.begin(), tuple.end());
     optTuple[1] = Nothing();
-    TestNthKernelFuzzied(optTuple, 0, values);
+    TestBlockNth(optTuple, 0, values);
 }
 
 Y_UNIT_TEST(TupleTaggedIntTest) {
     auto values = TagVector<ETag::A>(TVector<ui32>{1, 2, 3, 4});
-    TestNthKernelFuzzied(TupleZip(values), 0, values);
+    TestBlockNth(TupleZip(values), 0, values);
 }
 
 Y_UNIT_TEST(OptTupleTaggedTest) {
@@ -240,7 +242,7 @@ Y_UNIT_TEST(OptTupleTaggedTest) {
         TTagged<ui32, ETag::A>(3),
         TTagged<ui32, ETag::A>(4)};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleTaggedOptTest) {
@@ -259,7 +261,7 @@ Y_UNIT_TEST(OptTupleTaggedOptTest) {
         TTagged<TMaybe<ui32>, ETag::A>(Nothing()),
         TTagged<TMaybe<ui32>, ETag::A>(4)};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleTaggedSingularTest) {
@@ -278,7 +280,7 @@ Y_UNIT_TEST(OptTupleTaggedSingularTest) {
         TTagged<TSingularVoid, ETag::A>(TSingularVoid()),
         TTagged<TSingularVoid, ETag::A>(TSingularVoid())};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTupleOptTaggedTest) {
@@ -302,7 +304,7 @@ Y_UNIT_TEST(OptTupleOptTaggedTest) {
         Nothing(),
         TMaybe<TTagged<ui32, ETag::A>>{TMaybe<TTagged<ui32, ETag::A>>{TTagged<ui32, ETag::A>(4)}}};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 Y_UNIT_TEST(OptTuplePgIntTest) {
@@ -317,7 +319,7 @@ Y_UNIT_TEST(OptTuplePgIntTest) {
     // Expected result: optional TPgInt with one element being Nothing
     TVector<TPgInt> expected{TPgInt(1), TPgInt(), TPgInt(), TPgInt(4)};
 
-    TestNthKernelFuzzied(optTuple, 0, expected);
+    TestBlockNth(optTuple, 0, expected);
 }
 
 } // Y_UNIT_TEST_SUITE(TMiniKQLBlockNthTest)

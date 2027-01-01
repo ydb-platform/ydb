@@ -3,7 +3,6 @@
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/protos/kqp.pb.h>
 
-#include <yql/essentials/ast/yql_expr.h>
 #include <ydb/library/yql/dq/common/dq_serialized_batch.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>

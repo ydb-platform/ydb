@@ -42,6 +42,39 @@ private:
     mutable std::mutex Mutex;
 };
 
+class TPayloadCell: public TBaseFixture::ICell {
+public:
+    static constexpr char Type[] = "[StructType; [[id; [DataType; String]]; [note; [OptionalType; [DataType; String]]]]]";
+
+    TPayloadCell(TString id, std::optional<TString> note)
+        : Id(std::move(id))
+        , Note(std::move(note))
+    {
+    }
+
+    TString GetType() const override {
+        return Type;
+    }
+
+    void Validate(const NYql::NUdf::TUnboxedValue& value) const override {
+        const auto id = value.GetElement(0);
+        UNIT_ASSERT_VALUES_EQUAL(TString(id.AsStringRef()), Id);
+        const auto note = value.GetElement(1);
+        UNIT_ASSERT_VALUES_EQUAL(bool(note), Note.has_value());
+        if (note) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(note.AsStringRef()), *Note);
+        }
+    }
+
+private:
+    const TString Id;
+    const std::optional<TString> Note;
+};
+
+TBaseFixture::TRow PayloadRow(const TString& id, const std::optional<TString>& note = {}) {
+    return TBaseFixture::TRow().AddCell(MakeIntrusive<TPayloadCell>(id, note), false);
+}
+
 class TFormatHandlerFixture: public TBaseFixture {
 public:
     using TBase = TBaseFixture;
@@ -320,6 +353,7 @@ public:
     TCallback BatchCheck(TVector<TMessages> records) const {
         return [this, expectedIndex = 0ull, expectedMessages = std::move(records)](
                    NActors::TActorId clientId, TQueue<TDataBatch>&& data) mutable {
+            UNIT_ASSERT_C(!data.empty(), "Data notification without a serialized batch for client " << clientId);
             while (!data.empty()) {
                 auto batch = std::move(data.front());
                 auto& actualMessages = batch.SerializedData;
@@ -699,6 +733,58 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         ParseRecords({
             GetRecord(firstOffset + 2, input[2]),
         });
+    }
+
+    Y_UNIT_TEST_F(StructuredSchemaCompatibility, TFormatHandlerFixture) {
+        const TVector<TSchemaColumn> schema = { { "payload", TPayloadCell::Type } };
+        const TMessages before = { { 42 }, {}, { PayloadRow("first", "original") } };
+        const TMessages after = { { 43 }, {}, { PayloadRow("second") } };
+        CheckSuccess(MakeClient(schema, "", "", BatchCheck({ before, after }), 2));
+        ParseRecords({ GetRecord(42, R"({"payload":{"id":"first","note":"original"}})") });
+
+        for (const auto* incompatible : {
+                 "[StructType; [[id; [DataType; String]]]]",
+                 "[StructType; [[id; [DataType; String]]; [note; [OptionalType; [DataType; Uint64]]]]]",
+             }) {
+            CheckError(MakeClient({ { "payload", incompatible } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
+                "current type for column `payload`");
+        }
+
+        // A matching reader can still join, and each reader gets its own batch.
+        CheckSuccess(MakeClient(schema, "", "", BatchCheck({ after }), 1));
+        ParseRecords({ GetRecord(43, R"({"payload":{"id":"second"}})") });
+    }
+
+    Y_UNIT_TEST_F(StructuredMessageRecovery, TFormatHandlerFixture) {
+        TCountersDesc counters;
+        CreateFormatHandler({
+                                .FunctionRegistry = FunctionRegistry,
+                                .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .SkipErrors = true },
+                                .FiltersConfig = { .CompileServiceId = CompileService },
+                            },
+            { .ParsingFormat = "json_each_row" }, counters);
+        const auto partitionErrors = counters.CountersSubgroup->GetSubgroup("format", "json_each_row")->GetCounter("ParsingErrors", true);
+        const auto groupErrors = counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true);
+        const TVector<TMessages> expected = {
+            { { 42, 42, 44 }, {}, { PayloadRow("first", "kept"), PayloadRow("second"), PayloadRow("third", "") } },
+            { { 47 }, {}, { PayloadRow("last") } },
+        };
+        CheckSuccess(MakeClient({ { "payload", TPayloadCell::Type } }, "", "", BatchCheck(expected), ExpectedFilteredRows(expected)));
+
+        // A truncated message forces a retry by message. Count the rejected row only once.
+        ParseRecords({
+            GetRecord(42, R"({"payload":{"id":"first","note":"kept"}}{"payload":{"note":"stale","id":42}}{"payload":{"id":"second"}})"),
+            GetRecord(43, R"({"payload":{"id":"unfinished")"), GetRecord(44, R"({"payload":{"id":"third","note":""}})"),
+        });
+        UNIT_ASSERT_VALUES_EQUAL(partitionErrors->Val(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(groupErrors->Val(), 2);
+
+        // The two fragments form a valid object only if message boundaries are lost.
+        // The fixture expects the client offset to advance even though neither produces a row.
+        ParseRecords({ GetRecord(45, R"({"payload":{"id":)"), GetRecord(46, R"("split"}})") });
+        UNIT_ASSERT_VALUES_EQUAL(partitionErrors->Val(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(groupErrors->Val(), 4);
+        ParseRecords({ GetRecord(47, R"({"payload":{"id":"last"}})") });
     }
 
     Y_UNIT_TEST_F(ClientValidation, TFormatHandlerFixture) {

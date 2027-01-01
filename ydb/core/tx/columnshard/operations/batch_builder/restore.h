@@ -9,6 +9,21 @@
 
 namespace NKikimr::NOlap {
 
+// Counts the stored rows a write has read back in the node-wide bytes of writes in flight, so that the next writes see the node as loaded.
+// The current write is never rejected by it.
+class TRestoredDataMemoryGuard: TNonCopyable {
+private:
+    ui64 Bytes = 0;
+
+public:
+    void Add(const ui64 bytes);
+    void Release();
+
+    ~TRestoredDataMemoryGuard() {
+        Release();
+    }
+};
+
 class TModificationRestoreTask: public NDataReader::IRestoreTask, public NColumnShard::TMonitoringObjectsCounter<TModificationRestoreTask> {
 private:
     using TBase = NDataReader::IRestoreTask;
@@ -16,8 +31,9 @@ private:
     NEvWrite::TWriteData WriteData;
     std::shared_ptr<IMerger> Merger;
     NArrow::TContainerWithIndexes<arrow::RecordBatch> IncomingData;
-    const TWritingContext Context;
+    const std::shared_ptr<TWritingContext> Context;
     const EReadMode ReadMode;
+    TRestoredDataMemoryGuard RestoredDataMemory;
     virtual std::unique_ptr<TEvColumnShard::TEvInternalScan> DoBuildRequestInitiator() const override;
 
     using EErrorClass = NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass;
@@ -30,17 +46,18 @@ private:
 
 public:
     virtual bool IsActive() const override {
-        return Context.IsActive();
+        return Context->IsActive();
     }
 
     virtual TString GetErrorMessage() const override {
-        return Context.GetErrorMessage();
+        return Context->GetErrorMessage();
     }
 
     virtual TDuration GetTimeout() const override;
 
     TModificationRestoreTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<IMerger>& merger,
-        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const EReadMode readMode);
+        const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const std::shared_ptr<TWritingContext>& context,
+        const EReadMode readMode);
 };
 
 }   // namespace NKikimr::NOlap

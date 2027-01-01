@@ -28,6 +28,34 @@ void RunTypeCheck(TStringBuf sql, bool expectSuccess, TLangVersion langver = Min
 
 Y_UNIT_TEST_SUITE(TLinterUdfTests) {
 
+// YQL-21975: Remove the guard after rebuilding the FastCheck ABI.
+#ifndef YQL_FASTCHECK_PREBUILT
+Y_UNIT_TEST(TypeCheckCachedPiWrongReturnType) {
+    RunTypeCheck(R"sql(
+        $pi = Yql::Udf(AsAtom("Math.Pi"), Void(), Void(), AsAtom(""),
+            Callable<()->Uint64>, VoidType(), AsAtom(""), AsTuple(AsTuple(AsAtom("strict"))));
+        SELECT FormatType(TypeOf($pi))
+    )sql", /*expectSuccess=*/false);
+}
+#endif
+
+Y_UNIT_TEST(TypeCheckCachedParseJson) {
+    RunTypeCheck(R"sql(
+        $signature = Yql::ParseType(AsAtom("Callable<(Json{Flags:AutoMap},[Resource<'Yson2.Options'>?])->Resource<'Yson2.Node'>>"));
+        $parse = Yql::Udf(AsAtom("Yson2.ParseJson"), Void(), Void(), AsAtom(""),
+            $signature, VoidType(), AsAtom(""), AsTuple(AsTuple(AsAtom("strict"))));
+        SELECT FormatType(TypeOf($parse))
+    )sql", /*expectSuccess=*/true);
+}
+
+Y_UNIT_TEST(TypeCheckParseJsonOverloads) {
+    RunTypeCheck(R"sql(
+        $json = Yql::Udf(AsAtom("Yson2.ParseJson"), Void(), Tuple<Tuple<Json>>);
+        $default = Yql::Udf(AsAtom("Yson2.ParseJson"));
+        SELECT FormatType(TypeOf($json)), FormatType(TypeOf(EnsureType($default("{}"), Resource<'Yson2.Node'>?)))
+    )sql", /*expectSuccess=*/true);
+}
+
 Y_UNIT_TEST(TypeCheckPireMultiMatchOk) {
     RunTypeCheck(R"sql(
         $fn = Pire::MultiMatch("a.*\nb.*");

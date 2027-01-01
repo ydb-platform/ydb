@@ -3,6 +3,7 @@ PY3_LIBRARY()
     PY_SRCS (
         column_table_helper.py
         cut_history.py
+        move_data.py
         range_allocator.py
         s3_client.py
         thread_helper.py

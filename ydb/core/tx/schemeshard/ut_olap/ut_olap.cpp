@@ -375,6 +375,9 @@ void StoreStatsSmallBlobsQuotaImpl(bool checkCount) {
     // small steps - instead of merging everything in a single task. That gradual descent, combined with the
     // wide soft..hard band, is what lets usage be observed inside the band on the way down (transition 3).
     appData.ColumnShardConfig.SetCompactionMemoryLimit(1);
+    // The test is built on that planner: the default one, tiling-s, counts this many overlapping portions with compaction
+    // off as an overload and holds the writes.
+    appData.ColumnShardConfig.SetDefaultCompactionPreset("tiling++");
 
     // Use the local scan-snapshot guard (not the registry one) so the cleanup floor is simply
     // GetOutdatedStep() - MaxReadStaleness, i.e. it tracks the plan step directly. The registry guard's
@@ -2480,7 +2483,7 @@ Y_UNIT_TEST_SUITE(TOlap) {
             TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
                 Name: "ColumnTable"
                 AlterSchema { Options { ResetOptions: "DEDUPLICATION_ENABLED" )" << options << R"( } }
-            )", {{NKikimrScheme::StatusSchemeError, reason}});
+            )", {{NKikimrScheme::StatusInvalidParameter, reason}});
             UNIT_ASSERT_VALUES_EQUAL(describeOptions().SerializeAsString(), optionsBeforeRejected);
         }
 
@@ -4427,6 +4430,116 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         }
     }
 
+    Y_UNIT_TEST(AlterColumnTableErrorStatus) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                Columns { Name: "data" Type: "Utf8" }
+                KeyColumnNames: "timestamp"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString invalidSubColumnIndex = R"(
+            Name: "Table"
+            AlterSchema {
+                UpsertIndexes {
+                    Name: "bloom_data"
+                    ClassName: "BLOOM_FILTER"
+                    BloomFilter {
+                        ColumnNames: ["data"]
+                        FalsePositiveProbability: 0.1
+                        DataExtractor {
+                            ClassName: "SUB_COLUMN"
+                            SubColumn { SubColumnName: "field" }
+                        }
+                    }
+                }
+            }
+        )";
+
+        for (const bool existingIndex : {false, true}) {
+            if (existingIndex) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                    AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.1));
+                env.TestWaitNotification(runtime, txId);
+            }
+
+            // Parsing and schema validation must both preserve StatusInvalidParameter.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "data", 0.0),
+                {{NKikimrScheme::StatusInvalidParameter, "update parse error: Invalid index 'bloom_data': false_positive_probability"}});
+            env.TestWaitNotification(runtime, txId);
+
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", invalidSubColumnIndex,
+                {{NKikimrScheme::StatusInvalidParameter,
+                    "schema update error: Invalid index 'bloom_data': Sub-column indexes require a JsonDocument column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            // Errors without an explicit status must still be reported as scheme errors.
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot",
+                AlterUpsertBloomFilterIndex("Table", "bloom_data", "missing_column", 0.1),
+                {{NKikimrScheme::StatusSchemeError, "no column with name missing_column"}});
+            env.TestWaitNotification(runtime, txId);
+
+            // Explicit invalid parameters from columns and options propagate in mixed ALTER requests too.
+            const TVector<std::pair<TString, TString>> invalidSchemaChanges = {
+                {R"(DropColumns { Name: "data" } DropColumns { Name: "data" })", "Duplicated column for drop"},
+                {R"(Options { ResetOptions: "UNKNOWN" })", "unknown option 'UNKNOWN'"},
+            };
+            for (const auto& [change, reason] : invalidSchemaChanges) {
+                TestAlterColumnTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
+                    Name: "Table"
+                    AlterSchema {
+                        UpsertIndexes {
+                            Name: "bloom_data"
+                            ClassName: "BLOOM_FILTER"
+                            BloomFilter {
+                                ColumnNames: ["data"]
+                                FalsePositiveProbability: 0.1
+                            }
+                        }
+                )" << change << "}", {{NKikimrScheme::StatusInvalidParameter, reason}});
+                env.TestWaitNotification(runtime, txId);
+            }
+
+            auto descr = DescribePath(runtime, "/MyRoot/Table");
+            const auto& schema = descr.GetPathDescription().GetColumnTableDescription().GetSchema();
+            UNIT_ASSERT_VALUES_EQUAL(schema.IndexesSize(), existingIndex ? 1 : 0);
+            if (existingIndex) {
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetName(), "bloom_data");
+                UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes(0).GetBloomFilter().GetFalsePositiveProbability(), 0.1);
+            }
+        }
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table")",
+            {{NKikimrScheme::StatusSchemeError, "no data for update"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // StatusAlreadyExists from parsing or applying an update must not turn a rejected ALTER into success.
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                AddColumns { Name: "extra" Type: "Utf8" }
+                AddColumns { Name: "extra" Type: "Utf8" }
+            }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'extra' duplication for add"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { AddColumns { Name: "data" Type: "Utf8" } }
+        )", {{NKikimrScheme::StatusSchemeError, "column 'data' already exists"}});
+        env.TestWaitNotification(runtime, txId);
+    }
+
     Y_UNIT_TEST(LocalIndexesWithoutSchemeObjects) {
         // Verify that bloom filter indexes work correctly without EnableLocalIndexAsSchemeObject.
         // Column table bloom filters should be created in the column shard schema,
@@ -4540,16 +4653,30 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
     // restarts, existing column table local indexes get scheme objects created automatically
     // by the LocalIndexMigrator actor running standard schema operations.
     // Tests both CREATE TABLE inline indexes and ALTER TABLE added indexes.
-    Y_UNIT_TEST(LocalIndexMigration) {
+    // Test MinMax separately because it does not allow changing metadata.
+    Y_UNIT_TEST_TWIN(LocalIndexMigration, IsMinMax) {
         TTestBasicRuntime runtime;
         TTestEnvOptions options;
         TTestEnv env(runtime, options);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
         // Start with flag=false: no scheme objects created
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
         ui64 txId = 100;
 
         // Table 1: index created via inline schema in CREATE TABLE
-        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+        const char* inlineIndex = IsMinMax ? R"(
+            ClassName: "MIN_MAX"
+            StorageId: "__DEFAULT"
+            InheritPortionStorage: true
+            MinMaxIndex { ColumnId: 2 }
+        )" : R"(
+            ClassName: "BLOOM_FILTER"
+            BloomFilter {
+                ColumnIds: [2]
+                FalsePositiveProbability: 0.01
+            }
+        )";
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
             Name: "MigrationTableCreate"
             ColumnShardCount: 1
             Schema {
@@ -4559,15 +4686,11 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
                 KeyColumnNames: "timestamp"
                 Indexes {
                     Id: 4
-                    Name: "bloom_key"
-                    ClassName: "BLOOM_FILTER"
-                    BloomFilter {
-                        ColumnIds: [2]
-                        FalsePositiveProbability: 0.01
-                    }
+                    Name: "key_idx"
+                    %s
                 }
             }
-        )");
+        )", inlineIndex));
         env.TestWaitNotification(runtime, txId);
 
         // Table 2: indexes created via ALTER TABLE
@@ -4582,8 +4705,10 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        TestAlterColumnTable(runtime, ++txId, "/MyRoot",
-            AlterUpsertBloomFilterIndex("MigrationTableAlter", "bloom_data", "data", 0.05));
+        const auto alterIndex = IsMinMax
+            ? AlterUpsertMinMaxIndex("MigrationTableAlter", "data_idx", "data")
+            : AlterUpsertBloomFilterIndex("MigrationTableAlter", "data_idx", "data", 0.05);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", alterIndex);
         env.TestWaitNotification(runtime, txId);
 
         // Before migration: no scheme object children on either table
@@ -4596,13 +4721,18 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(0)});
         }
 
+        const auto createIndexBefore = DescribePrivatePath(runtime, "/MyRoot/MigrationTableCreate")
+            .GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString();
+        const auto alterIndexBefore = DescribePrivatePath(runtime, "/MyRoot/MigrationTableAlter")
+            .GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString();
+
         // Enable flag and restart SchemeShard to trigger migrator actor
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
         TActorId sender = runtime.AllocateEdgeActor();
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
 
         // The migrator runs schema operations asynchronously; allow time for
-        // TEvAllocateTxId / TEvModifySchemeTransaction / TEvNotifyTxCompletion round-trips.
+        // TxId allocation, local index registration and transaction completion.
         runtime.SimulateSleep(TDuration::Seconds(5));
 
         // After migration: inline-created index appears as scheme object
@@ -4610,24 +4740,35 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableCreate");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(1)});
             const auto& children = descr.GetPathDescription().GetChildren();
-            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "bloom_key");
+            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "key_idx");
             UNIT_ASSERT_VALUES_EQUAL(children[0].GetPathType(), NKikimrSchemeOp::EPathTypeTableIndex);
         }
 
-        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "bloom_key",
-            NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"key"});
+        const auto indexType = IsMinMax ? NKikimrSchemeOp::EIndexTypeLocalMinMax : NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "key_idx", indexType, {"key"});
 
         // After migration: ALTER-created index appears as scheme object
         {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableAlter");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(1)});
             const auto& children = descr.GetPathDescription().GetChildren();
-            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "bloom_data");
+            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "data_idx");
             UNIT_ASSERT_VALUES_EQUAL(children[0].GetPathType(), NKikimrSchemeOp::EPathTypeTableIndex);
         }
 
-        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableAlter", "bloom_data",
-            NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"data"});
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableAlter", "data_idx", indexType, {"data"});
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(runtime, "/MyRoot/MigrationTableCreate")
+            .GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString(), createIndexBefore);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(runtime, "/MyRoot/MigrationTableAlter")
+            .GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString(), alterIndexBefore);
+
+        if (IsMinMax) {
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", alterIndex);
+            env.TestWaitNotification(runtime, txId);
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertMinMaxIndex("MigrationTableAlter", "data_idx", "timestamp"),
+                {{NKikimrScheme::StatusSchemeError, "min_max index is not modifiable"}});
+            env.TestWaitNotification(runtime, txId);
+        }
 
         // Restart again to verify migration is idempotent (no duplicate scheme objects)
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
@@ -4646,7 +4787,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "MigrationTableCreate"
             AlterSchema {
-                DropIndexes: ["bloom_key"]
+                DropIndexes: ["key_idx"]
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -4655,6 +4796,101 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableCreate");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(0)});
         }
+    }
+
+    static void CreateLegacyIndexTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.01));
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    static bool IsColumnIndexMigrationProposal(const TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        return record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()
+            && record.GetTransaction(0).GetAlterColumnTable().GetAlterSchema().UpsertIndexesSize();
+    }
+
+    Y_UNIT_TEST_TWIN(LocalIndexMigrationSkipsDroppedIndex, RecreateIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        ui64 txId = 100;
+        CreateLegacyIndexTable(runtime, env, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> migration(runtime, IsColumnIndexMigrationProposal);
+        flags.SetEnableLocalIndexAsSchemeObject(true);
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("local index migration proposal", [&] { return !migration.empty(); });
+        const auto migrationTxId = migration.front()->Get()->Record.GetTxId();
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" AlterSchema { DropIndexes: "value_idx" })");
+        env.TestWaitNotification(runtime, txId);
+        if (RecreateIndex) {
+            flags.SetEnableLocalIndexAsSchemeObject(false);
+            TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.05));
+            env.TestWaitNotification(runtime, txId);
+            flags.SetEnableLocalIndexAsSchemeObject(true);
+        }
+
+        const auto before = DescribePrivatePath(runtime, "/MyRoot/Table");
+        std::optional<NKikimrScheme::EStatus> migrationStatus;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTxId() == migrationTxId) {
+                migrationStatus = record.GetStatus();
+            }
+        });
+        migration.Stop().Unblock();
+        runtime.WaitFor("local index migration result", [&] { return migrationStatus.has_value(); });
+        UNIT_ASSERT_VALUES_EQUAL(*migrationStatus, NKikimrScheme::StatusPreconditionFailed);
+        runtime.SimulateSleep(TDuration::Seconds(5));
+        const auto after = DescribePrivatePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString(),
+            before.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().ChildrenSize(), 0);
+    }
+
+    Y_UNIT_TEST(LocalIndexMigrationRetriesAfterAlter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateLegacyIndexTable(runtime, env, txId);
+        const auto indexBefore = DescribePrivatePath(runtime, "/MyRoot/Table")
+            .GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString();
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> migration(runtime, IsColumnIndexMigrationProposal);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("local index migration proposal", [&] { return !migration.empty(); });
+        const auto& first = migration.front()->Get()->Record.GetTransaction(0);
+        UNIT_ASSERT_VALUES_EQUAL(first.ApplyIfSize(), 1);
+        const auto firstVersion = first.GetApplyIf(0).GetPathVersion();
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" AlterSchema { AddColumns { Name: "extra" Type: "Int64" } })");
+        env.TestWaitNotification(runtime, txId);
+        migration.Unblock(1);
+        runtime.WaitFor("retried local index migration proposal", [&] { return !migration.empty(); });
+        const auto& retry = migration.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetTransaction(0).ApplyIfSize(), 1);
+        UNIT_ASSERT_GT(retry.GetTransaction(0).GetApplyIf(0).GetPathVersion(), firstVersion);
+        const auto retryTxId = retry.GetTxId();
+        migration.Stop().Unblock();
+        env.TestWaitNotification(runtime, retryTxId);
+
+        const auto after = DescribePrivatePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT(ColumnTableHasColumn(after, "extra"));
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetColumnTableDescription().GetSchema().GetIndexes(0).SerializeAsString(), indexBefore);
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "value_idx", NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"value"});
     }
 
     // Test migration with many local indexes (more than DefaultBatchSize of 20)
@@ -5252,6 +5488,171 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
 
         TestDropExternalDataSource(runtime, ++txId, "/MyRoot", "Tier1");
         env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(DropIndexedColumnRequiresDroppingItsIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertMinMaxIndex("Table", "value_max", "value"));
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropColumns { Name: "value" } }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot drop column 'value' used by index 'value_max'"}});
+        UNIT_ASSERT(ColumnTableHasColumn(DescribePrivatePath(runtime, "/MyRoot/Table"), "value"));
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathExist});
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                DropColumns { Name: "value" }
+                DropIndexes: "value_max"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(!ColumnTableHasColumn(DescribePrivatePath(runtime, "/MyRoot/Table"), "value"));
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_max"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(DropIndexedStoreColumnRequiresDroppingItsIndex) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", defaultTableSchema);
+        env.TestWaitNotification(runtime, txId);
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema {
+                    UpsertIndexes {
+                        Name: "data_max" ClassName: "MIN_MAX"
+                        StorageId: "__LOCAL_METADATA" InheritPortionStorage: false
+                        MinMaxIndex { ColumnName: "data" }
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto before = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(before.IndexesSize(), 1);
+
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema { DropColumns { Name: "data" } }
+            }
+        )", {{NKikimrScheme::StatusSchemeError, "Cannot drop column 'data' used by index 'data_max'"}});
+        const auto afterRejected = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(afterRejected.SerializeAsString(), before.SerializeAsString());
+
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", R"(
+            Name: "OlapStore"
+            AlterSchemaPresets {
+                Name: "default"
+                AlterSchema {
+                    DropColumns { Name: "data" }
+                    DropIndexes: "data_max"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto after = DescribePath(runtime, "/MyRoot/OlapStore")
+            .GetPathDescription().GetColumnStoreDescription().GetSchemaPresets(0).GetSchema();
+        UNIT_ASSERT_VALUES_EQUAL(after.ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetColumns(0).GetName(), "timestamp");
+        UNIT_ASSERT_VALUES_EQUAL(after.IndexesSize(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(DropLocalIndexWithoutSchemeObject, IsMinMax) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        ui64 txId = 100;
+
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            ColumnShardCount: 1
+            Schema {
+                Columns { Name: "key" Type: "Uint64" NotNull: true }
+                Columns { Name: "value" Type: "Int64" }
+                KeyColumnNames: "key"
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto addIndexRequest = IsMinMax
+            ? AlterUpsertMinMaxIndex("Table", "value_idx", "value")
+            : AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.01);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", addIndexRequest);
+        env.TestWaitNotification(runtime, txId);
+
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table"), {NLs::ChildrenCount(0), NLs::ColumnTableIndexesCount(1)});
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropIndexes: "value_idx" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema { DropColumns { Name: "value" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto description = DescribePrivatePath(runtime, "/MyRoot/Table");
+        TestDescribeResult(description, {NLs::ChildrenCount(0), NLs::ColumnTableIndexesCount(0)});
+        UNIT_ASSERT(!ColumnTableHasColumn(description, "value"));
+    }
+
+    Y_UNIT_TEST(RejectMoveAndDropLegacyIndexDestination) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableMoveIndex(true));
+        ui64 txId = 100;
+        CreateLegacyIndexTable(runtime, env, txId);
+
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "key_idx", "key", 0.01));
+        env.TestWaitNotification(runtime, txId);
+
+        const auto before = DescribePrivatePath(runtime, "/MyRoot/Table");
+        TestDescribeResult(before, {NLs::ChildrenCount(1), NLs::ColumnTableIndexesCount(2)});
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            AlterSchema {
+                MoveIndex { SourceName: "key_idx" DestinationName: "value_idx" ReplaceDestination: true }
+                DropIndexes: "value_idx"
+            }
+        )", {NKikimrScheme::StatusSchemeError});
+        const auto after = DescribePrivatePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString(),
+            before.GetPathDescription().GetColumnTableDescription().GetSchema().SerializeAsString());
+        TestDescribeResult(after, {NLs::ChildrenCount(1), NLs::ColumnTableIndexesCount(2)});
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "key_idx", EIndexTypeLocalBloomFilter, {"key"});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/value_idx"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST(AlterOwnerAfterReadOnlyCopy) {

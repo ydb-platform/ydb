@@ -51,7 +51,7 @@ void TBuildSlicesTask::ReplyError(const TString& message, const NColumnShard::TE
     TWritingBuffer buffer(writeDataPtr->GetBlobsAction(), { std::make_shared<TWriteAggregation>(*writeDataPtr) });
     auto result =
         NColumnShard::TEvPrivate::TEvWriteBlobsResult::Error(NKikimrProto::EReplyStatus::CORRUPTED, std::move(buffer), message, errorClass);
-    TActorContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+    TActorContext::AsActorContext().Send(Context->GetTabletActorId(), result.release());
 }
 
 void TBuildSlicesTask::DoOnCannotExecute(const TString& reason) {
@@ -134,13 +134,13 @@ public:
 void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
     const YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
               {"tabletId", TabletId},
-              {"parentId", Context.GetTabletActorId()},
+              {"parentId", Context->GetTabletActorId()},
               {"writeId", WriteData.GetWriteMeta().GetWriteId()},
               {"pathId", WriteData.GetWriteMeta().GetPathId()});
-    if (!Context.IsActive()) {
+    if (!Context->IsActive()) {
         YDB_LOG_WARN("",
             {"event", "abort_execution"});
-        ReplyError(TStringBuilder{} << "execution aborted, reason " << Context.GetErrorMessage(),
+        ReplyError(TStringBuilder{} << "execution aborted, reason " << Context->GetErrorMessage(),
             NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Internal);
         return;
     }
@@ -158,12 +158,12 @@ void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
         NColumnShard::TrackWriteToBlobStorage(WriteData.GetWriteMeta(), TDuration::Zero(), 0, true);
         auto result = std::make_unique<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(
             NKikimrProto::EReplyStatus::OK, nullptr, std::move(pack));
-        NActors::TActivationContext::AsActorContext().Send(Context.GetTabletActorId(), result.release());
+        NActors::TActivationContext::AsActorContext().Send(Context->GetTabletActorId(), result.release());
     } else {
         std::shared_ptr<arrow::RecordBatch> pkBatch =
-            NArrow::TColumnOperator().Extract(OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
-        auto batches = NArrow::NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(
-            OriginalBatch, Context.GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), WriteData.GetData()->GetSeparationPoints());
+            NArrow::TColumnOperator().Extract(OriginalBatch, Context->GetActualSchema()->GetIndexInfo().GetPrimaryKey()->fields());
+        auto batches = NArrow::NMerger::TRWSortableBatchPosition::SplitByBordersInIntervalPositions(OriginalBatch,
+            Context->GetActualSchema()->GetIndexInfo().GetPrimaryKey()->field_names(), WriteData.GetData()->GetSeparationPoints());
         if (batches.IsFail()) {
             ReplyError(batches.GetErrorMessage(), NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Internal);
             return;
@@ -176,9 +176,9 @@ void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
                 continue;
             }
             ISnapshotSchema::TWriteBlobPrepareStats prepareStats;
-            auto portionConclusion =
-                Context.GetActualSchema()->PrepareForWrite(Context.GetActualSchema(), WriteData.GetWriteMeta().GetPathId().InternalPathId, batch,
-                    WriteData.GetWriteMeta().GetModificationType(), Context.GetStoragesManager(), Context.GetSplitterCounters(), &prepareStats);
+            auto portionConclusion = Context->GetActualSchema()->PrepareForWrite(Context->GetActualSchema(),
+                WriteData.GetWriteMeta().GetPathId().InternalPathId, batch, WriteData.GetWriteMeta().GetModificationType(),
+                Context->GetStoragesManager(), Context->GetSplitterCounters(), &prepareStats);
             totalStats.DataDuration += prepareStats.DataDuration;
             totalStats.DataBytes += prepareStats.DataBytes;
             totalStats.IndexDuration += prepareStats.IndexDuration;
@@ -194,11 +194,11 @@ void TBuildSlicesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
         NColumnShard::TrackWritePrepareBlobs(
             WriteData.GetWriteMeta(), totalStats.DataDuration, totalStats.DataBytes, totalStats.IndexDuration, totalStats.IndexBytes);
         auto writeController = std::make_shared<NOlap::TPortionWriteController>(
-            Context.GetTabletActorId(), WriteData.GetBlobsAction(), wResult, std::move(portions));
+            Context->GetTabletActorId(), WriteData.GetBlobsAction(), wResult, std::move(portions));
         WriteData.GetWriteMetaPtr()->OnStage(NEvWrite::EWriteStage::SlicesReady);
         if (WriteData.GetBlobsAction()->NeedDraftTransaction()) {
             TActorContext::AsActorContext().Send(
-                Context.GetTabletActorId(), std::make_unique<NColumnShard::TEvPrivate::TEvWriteDraft>(writeController));
+                Context->GetTabletActorId(), std::make_unique<NColumnShard::TEvPrivate::TEvWriteDraft>(writeController));
         } else {
             TActorContext::AsActorContext().Register(NColumnShard::CreateWriteActor(TabletId, writeController, TInstant::Max()));
         }

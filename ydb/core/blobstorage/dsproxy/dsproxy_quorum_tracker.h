@@ -11,6 +11,7 @@ namespace NKikimr {
 
         const TBlobStorageGroupInfo *Info;
         const EQuorum Quorum;
+        TIntrusivePtr<TBlobStorageGroupInfo> Promotion;
 
         // a set of disks that replied successfully (with OK)
         TBlobStorageGroupInfo::TGroupVDisks SuccessfulDisks;
@@ -44,6 +45,22 @@ namespace NKikimr {
             , NumResendsRemain(Info->GetTotalVDisksNum())
             , NumStatusRemain(2 * Info->GetTotalVDisksNum())
         {}
+
+        // Both configurations must see the same set of fresh replies, including after
+        // cooldown checks and recovery epoch changes invalidate individual replies.
+        bool RequirePromotionQuorum() {
+            const auto& state = Info->GetMirror3dcState();
+            const auto next = RecoveringComplete({state.State, state.FailRealmStates});
+            if (Info->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || !next) {
+                return false;
+            }
+            TBlobStorageGroupInfo::TDynamicInfo dynamic(Info->GroupID, Info->GroupGeneration);
+            dynamic.Mirror3dcState = {next->State, next->Realms};
+            dynamic.ServiceIdForOrderNumber.resize(Info->GetTotalVDisksNum());
+            Promotion = MakeIntrusive<TBlobStorageGroupInfo>(Info->PickTopology(), std::move(dynamic), TString(),
+                TMaybe<TKikimrScopeId>(), NPDisk::DEVICE_TYPE_UNKNOWN);
+            return true;
+        }
 
         // Metadata writes require a quorum of their recipients.
         void ExcludeDisk(const TVDiskID& disk) {
@@ -89,9 +106,13 @@ namespace NKikimr {
         }
 
         NKikimrProto::EReplyStatus CalculateStatus() {
-            return !Info->CheckFailureModelForGroup(ErroneousDisks, Quorum) ? NKikimrProto::ERROR
-                : Info->CheckQuorumForGroup(SuccessfulDisks, Quorum) ? NKikimrProto::OK
-                : NKikimrProto::UNKNOWN;
+            if (!Info->CheckFailureModelForGroup(ErroneousDisks, Quorum)
+                    || (Promotion && !Promotion->CheckFailureModelForGroup(ErroneousDisks, Quorum))) {
+                return NKikimrProto::ERROR;
+            }
+            return Info->CheckQuorumForGroup(SuccessfulDisks, Quorum)
+                && (!Promotion || Promotion->CheckQuorumForGroup(SuccessfulDisks, Quorum))
+                ? NKikimrProto::OK : NKikimrProto::UNKNOWN;
         }
 
         // Has to be called right before sending any request answered through ProcessReplyWithCooldown. The successful response

@@ -15,6 +15,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/arrow_memory_pool
     ydb/core/kqp/common
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/ut/common

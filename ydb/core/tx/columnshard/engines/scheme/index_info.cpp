@@ -16,11 +16,24 @@
 
 #include <util/string/join.h>
 
+#include <algorithm>
 #include <numeric>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NOlap {
+
+namespace {
+
+// Legacy broken schemas may retain indexes on dropped columns.
+// Retain the metadata to locate stored chunks and skip index construction and reuse for such indexes.
+bool HasAllIndexColumns(const TIndexInfo& schema, const NIndexes::IIndexMeta& index) {
+    return std::ranges::all_of(index.GetColumnIds(), [&schema](ui32 columnId) {
+        return schema.HasColumnId(columnId);
+    });
+}
+
+}   // namespace
 
 std::optional<ui32> TIndexInfo::GetBloomNgramSize(const ui32 columnId, const bool caseSensitive) const {
     std::optional<ui32> minSize;
@@ -522,7 +535,7 @@ std::shared_ptr<arrow::Scalar> TIndexInfo::GetColumnExternalDefaultValueVerified
 
 NKikimr::TConclusionStatus TIndexInfo::ReuseIndexChunks(std::vector<std::shared_ptr<IPortionDataChunk>> chunks, const ui32 indexId,
     const std::shared_ptr<IStoragesManager>& operators, const ui32 recordsCount, const TString& specialTier, TSecondaryData& result) const {
-    if (chunks.empty()) {
+    if (chunks.empty() || !HasAllIndexColumns(*this, GetIndexVerified(indexId).GetObjectVerified())) {
         return TConclusionStatus::Success();
     }
     ui32 checkRecordsCount = 0;
@@ -557,6 +570,9 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
     auto it = Indexes.find(indexId);
     YDB_LOG_VERIFY(it != Indexes.end());
     auto& index = it->second;
+    if (!HasAllIndexColumns(*this, index.GetObjectVerified())) {
+        return TConclusionStatus::Success();
+    }
     TMemoryProfileGuard mpg("IndexConstruction::" + index->GetIndexName());
     TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> indexChunkConclusion =
         index->BuildIndexOptional(originalData, recordsCount, *this);
@@ -581,6 +597,10 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
 }
 
 std::shared_ptr<NIndexes::NMinMax::TIndexMeta> TIndexInfo::GetIndexMetaMinMax(const ui32 columnId) const {
+    // Legacy min/max chunks cannot be decoded if their column is missing from the schema.
+    if (!HasColumnId(columnId)) {
+        return nullptr;
+    }
     for (auto&& i : Indexes) {
         if (i.second->GetClassName() != NIndexes::NMinMax::TIndexMeta::GetClassNameStatic()) {
             continue;
@@ -834,12 +854,16 @@ ui32 TIndexInfo::GetColumnIndexVerified(const ui32 id) const {
 std::vector<std::shared_ptr<NIndexes::TSkipIndex>> TIndexInfo::FindSkipIndexes(
     const NIndexes::NRequest::TOriginalDataAddress& originalDataAddress, const NArrow::NSSA::TIndexCheckOperation& op) const {
     std::vector<std::shared_ptr<NIndexes::TSkipIndex>> result;
+    // Legacy indexes on dropped columns cannot be used to prune rows.
+    if (!HasColumnId(originalDataAddress.GetColumnId())) {
+        return result;
+    }
     for (auto&& [_, i] : Indexes) {
         if (!i->IsSkipIndex()) {
             continue;
         }
         auto skipIndex = std::static_pointer_cast<NIndexes::TSkipIndex>(i.GetObjectPtrVerified());
-        if (skipIndex->IsAppropriateFor(originalDataAddress, op)) {
+        if (skipIndex->IsAppropriateFor(originalDataAddress, op) && HasAllIndexColumns(*this, *skipIndex)) {
             result.emplace_back(skipIndex);
         }
     }

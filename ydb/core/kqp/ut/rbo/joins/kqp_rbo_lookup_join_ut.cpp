@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/kqp_rbo_yql_plan_helpers.h>
 #include <ydb/public/lib/ydb_cli/common/format.h>
@@ -228,7 +229,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -464,7 +464,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -600,7 +599,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(AllPointPrefixes);
@@ -712,7 +710,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -829,7 +826,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -1247,6 +1243,63 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         AssertTableReads(limited, "/Root/pairs", 2);
     }
 
+    Y_UNIT_TEST_TWIN(ReverseSemiJoinFilteredPrefix, NewRbo) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true, NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE reports (component_id Int32, flow_id Int32, id Int32, PRIMARY KEY (component_id, flow_id, id));
+            CREATE TABLE stages (component_id Int32, flow_id Int32, seq Int32, ts Int32, PRIMARY KEY (component_id, flow_id, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO reports (component_id, flow_id, id) VALUES
+                (1, 10, 1), (1, 10, 2), (1, NULL, 3), (2, 20, 4);
+            REPLACE INTO stages (component_id, flow_id, seq, ts) VALUES
+                (1, 10, 1, 10), (1, 10, 2, 20), (1, 10, 3, 30),
+                (1, 20, 4, 20), (1, NULL, 5, 20), (2, 10, 6, 20);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // Both directions admit a lookup. Only one distinct non-null flow should be
+        // probed, fetching all three stages before the timestamp filter drops one.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT seq FROM stages
+            WHERE component_id = 1 AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1)
+                AND ts BETWEEN 10 AND 20
+            ORDER BY seq;
+        )", "[[[1]];[[2]]]");
+        AssertTableReads(result, "/Root/reports", 3);
+        AssertTableReads(result, "/Root/stages", 3);
+
+        NJson::TJsonValue plan;
+        UNIT_ASSERT(NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true));
+        const auto scan = FindPlanNodeByKv(plan, "Name", "TableRangeScan");
+        UNIT_ASSERT_VALUES_EQUAL_C(scan["Path"], "/Root/reports", plan);
+
+        if (NewRbo) {
+            // Only the new RBO profile contains the per-table read columns.
+            UNIT_ASSERT_C(plan["tables"].IsArray(), plan);
+            const auto stages = FindPlanNodeByKv(plan["tables"], "name", "/Root/stages");
+            const auto& columns = stages["reads"][0]["columns"].GetArraySafe();
+            UNIT_ASSERT_C(!IsIn(columns, "component_id"), plan);
+            UNIT_ASSERT_C(IsIn(columns, "ts"), plan);
+        }
+
+        // A projected prefix is live even though the lookup enforces its value.
+        ExecQueryAndTestResult(session, R"(
+            SELECT component_id, seq FROM stages
+            WHERE component_id = 1 AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1)
+            ORDER BY seq;
+        )", "[[[1];[1]];[[1];[2]];[[1];[3]]]");
+
+        // A range on the next key is not enforced by the component prefix.
+        ExecQueryAndTestResult(session, R"(
+            SELECT seq FROM stages
+            WHERE component_id = 1 AND flow_id > 10
+                AND flow_id IN (SELECT flow_id FROM reports WHERE component_id = 1);
+        )", "[]");
+    }
+
     Y_UNIT_TEST_TWIN(LeftLookupByNonCoveringIndex, CookieV2) {
         auto settings = StreamLookupSettings(/*streamLookup=*/true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamLookupJoinCookieV2(CookieV2);
@@ -1391,6 +1444,13 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         check("SELECT COUNT(*) FROM dst WHERE k IN (SELECT a FROM src)", "[[2u]]", "/Root/dst", 2);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM src WHERE b = 2u)", "[[[10u]]]", "/Root/dst", 1);
         check("SELECT v FROM dst WHERE k IN (SELECT a FROM empty_keys)", "[]", "/Root/dst", 0);
+        // A probe on the first key returns every suffix, including NULL. Keep
+        // the residual filter even when there is no fixed prefix before the key.
+        check("SELECT v FROM pairs WHERE a IN (SELECT a FROM src) AND v >= 3u ORDER BY v",
+              "[[[3u]];[[4u]];[[5u]]]", "/Root/pairs", 5);
+        // A bounded read of a must not be widened to all values from src.
+        check("SELECT v FROM pairs WHERE a IN (SELECT a FROM src) AND a >= 2ul ORDER BY v",
+              "[[[3u]];[[4u]];[[5u]]]", "/Root/pairs", 3);
         check("SELECT p.v FROM pairs AS p WHERE EXISTS (SELECT 1 FROM src AS s WHERE p.b = s.b AND p.a = s.a) ORDER BY p.v",
               "[[[1u]];[[2u]];[[3u]]]", "/Root/pairs", 3);
         // A primary key lookup alone cannot enforce the extra equality on v.
@@ -1465,7 +1525,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
         TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
@@ -1620,7 +1679,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(CostBased ? 4 : 3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookup);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -1747,7 +1805,6 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(3);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -1829,10 +1886,8 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
         appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-        appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
         appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
         appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
@@ -2106,6 +2161,17 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 ORDER BY a;
             )", 2},
 
+            // The first join makes t1.b and t5.b interchangeable. Probing
+            // t2.a with both would turn a single key into a repeated key.
+            {"one lookup key after transitive closure", R"(
+                PRAGMA ydb.OptimizerHints = 'JoinOrder((t1 t5) t2) Rows(t1 # 7) Bytes(t1 # 252) Rows(t5 # 3) Bytes(t5 # 108) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS first_id, t5.a AS second_id, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t5` AS t5 ON t1.b = t5.b
+                    INNER JOIN `/Root/t2` AS t2 ON t5.b = t2.a
+                ORDER BY first_id, second_id;
+            )", 1},
+
             {"lookup probed by a column of a previous lookup", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c, t4.b AS t4b
@@ -2368,13 +2434,11 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         auto runQueries = [&](bool newRbo) {
             NKikimrConfig::TAppConfig appConfig;
             appConfig.MutableTableServiceConfig()->SetEnableNewRBO(newRbo);
-            appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+            DisableRowTableDmlFallbacks(*appConfig.MutableTableServiceConfig());
             if (!PhysicalStagePeephole) {
                 appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
             }
-            appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
             appConfig.MutableTableServiceConfig()->SetDefaultCostBasedOptimizationLevel(4);
-            appConfig.MutableTableServiceConfig()->SetDefaultEnableShuffleElimination(false);
             appConfig.MutableTableServiceConfig()->SetEnablePruneKeyColumns(true);
             appConfig.MutableTableServiceConfig()->SetEnableAutoIndexSelectionForIndexLookupJoin(true);
             appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/tx/columnshard/blobs_action/common/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
@@ -94,6 +95,8 @@ inline bool ConvertOlapIndexToRequested(
     NKikimrSchemeOp::TOlapIndexRequested& dst)
 {
     dst.SetName(src.GetName());
+    dst.SetStorageId(src.GetStorageId() ? src.GetStorageId() : NKikimr::NOlap::NBlobOperations::TGlobal::DefaultStorageId);
+    dst.SetInheritPortionStorage(src.GetInheritPortionStorage());
     if (src.HasClassName()) {
         dst.SetClassName(src.GetClassName());
     }
@@ -151,6 +154,9 @@ inline bool ConvertOlapIndexToRequested(
             if (src.GetBloomNGrammFilter().HasCaseSensitive()) {
                 nf->SetCaseSensitive(src.GetBloomNGrammFilter().GetCaseSensitive());
             }
+            if (src.GetBloomNGrammFilter().HasFalsePositiveProbability()) {
+                nf->SetFalsePositiveProbability(src.GetBloomNGrammFilter().GetFalsePositiveProbability());
+            }
             if (src.GetBloomNGrammFilter().HasDataExtractor()) {
                 *nf->MutableDataExtractor() = src.GetBloomNGrammFilter().GetDataExtractor();
             }
@@ -161,16 +167,17 @@ inline bool ConvertOlapIndexToRequested(
         }
         case NKikimrSchemeOp::TOlapIndexDescription::kMinMaxIndex: {
             NKikimrSchemeOp::TRequestedMinMaxIndex* min_max = dst.MutableMinMaxIndex();
-            if (src.GetMinMaxIndex().HasColumnId()) {
-                auto it = columnIdToName.find(src.GetMinMaxIndex().GetColumnId());
-                if (it == columnIdToName.end()) {
-                    YDB_LOG_ERROR("ConvertOlapIndexToRequested: MinMaxIndex column ID not found in columnIdToName map for index",
-                        {"columnId", src.GetMinMaxIndex().GetColumnId()},
-                        {"index", src.GetName()},
-                    );
-                    return false;
-                }
-                min_max->SetColumnName(it->second);
+            const auto it = columnIdToName.find(src.GetMinMaxIndex().GetColumnId());
+            if (it == columnIdToName.end()) {
+                YDB_LOG_ERROR("ConvertOlapIndexToRequested: MinMaxIndex column ID not found in columnIdToName map for index",
+                    {"columnId", src.GetMinMaxIndex().GetColumnId()},
+                    {"index", src.GetName()},
+                );
+                return false;
+            }
+            min_max->SetColumnName(it->second);
+            if (src.GetMinMaxIndex().HasDataExtractor()) {
+                *min_max->MutableDataExtractor() = src.GetMinMaxIndex().GetDataExtractor();
             }
             return true;
         }
@@ -371,97 +378,6 @@ inline bool ConvertAlteringConfigToCreationConfig(
     }
 
     return true;
-}
-
-inline bool ConvertCreationConfigToRequested(
-    const NKikimrSchemeOp::TIndexCreationConfig& config,
-    NKikimrSchemeOp::TOlapIndexRequested& requested)
-{
-    requested.SetName(config.GetName());
-
-    switch (config.GetType()) {
-        case NKikimrSchemeOp::EIndexTypeLocalBloomFilter: {
-            requested.SetClassName("BLOOM_FILTER");
-            auto* bf = requested.MutableBloomFilter();
-            if (config.HasBloomFilterDescription()) {
-                const auto& desc = config.GetBloomFilterDescription();
-                if (desc.HasFalsePositiveProbability()) {
-                    bf->SetFalsePositiveProbability(desc.GetFalsePositiveProbability());
-                }
-                if (desc.HasDataExtractor()) {
-                    *bf->MutableDataExtractor() = desc.GetDataExtractor();
-                }
-                if (desc.HasBitsStorage()) {
-                    *bf->MutableBitsStorage() = desc.GetBitsStorage();
-                }
-            }
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                bf->AddColumnNames(colName);
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter: {
-            requested.SetClassName("BLOOM_NGRAMM_FILTER");
-            auto* ng = requested.MutableBloomNGrammFilter();
-            if (config.HasBloomNGrammFilterDescription()) {
-                const auto& desc = config.GetBloomNGrammFilterDescription();
-                if (desc.HasNGrammSize()) {
-                    ng->SetNGrammSize(desc.GetNGrammSize());
-                }
-                if (desc.HasFilterSizeBytes()) {
-                    ng->SetFilterSizeBytes(desc.GetFilterSizeBytes());
-                }
-                if (desc.HasHashesCount()) {
-                    ng->SetHashesCount(desc.GetHashesCount());
-                }
-                if (desc.HasRecordsCount()) {
-                    ng->SetRecordsCount(desc.GetRecordsCount());
-                }
-                if (desc.HasCaseSensitive()) {
-                    ng->SetCaseSensitive(desc.GetCaseSensitive());
-                }
-                if (desc.HasFalsePositiveProbability()) {
-                    ng->SetFalsePositiveProbability(desc.GetFalsePositiveProbability());
-                }
-                if (desc.HasDataExtractor()) {
-                    *ng->MutableDataExtractor() = desc.GetDataExtractor();
-                }
-                if (desc.HasBitsStorage()) {
-                    *ng->MutableBitsStorage() = desc.GetBitsStorage();
-                }
-            }
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                ng->SetColumnName(colName);
-                break; // Only one column for ngram filter
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalMinMax: {
-            requested.SetClassName(NKikimr::NOlap::NIndexes::NMinMax::kMinMaxClassName);
-            auto* min_max = requested.MutableMinMaxIndex();
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                min_max->SetColumnName(colName);
-                break; // Only one column for min_max index
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch: {
-            // Class name must match NOlap::NIndexes::NCountMinSketch::TIndexMeta::GetClassNameStatic()
-            requested.SetClassName("COUNT_MIN_SKETCH");
-            auto* sketch = requested.MutableCountMinSketch();
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                sketch->AddColumnNames(colName);
-            }
-            return true;
-        }
-        default:
-            YDB_LOG_ERROR("ConvertCreationConfigToRequested: unimplemented index type",
-                {"type", EIndexType_Name(config.GetType())},
-            );
-            return false;
-    }
-
-    return false;
 }
 
 } // namespace NKikimr::NSchemeShard::NOlap

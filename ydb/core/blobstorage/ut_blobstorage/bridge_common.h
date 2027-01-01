@@ -197,6 +197,29 @@ namespace NBridgeTest {
         }
     };
 
+    // sends the config request, which doesn't get committed until the returned hold is released; the response is filled in then
+    inline TEventHold& InvokeWithHeldCommit(TEnvironmentSetup& env, TFilterChain& chain,
+            const NKikimrBlobStorage::TConfigRequest& configRequest,
+            std::optional<NKikimrBlobStorage::TConfigResponse>& response) {
+        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
+        request->Record.MutableRequest()->CopyFrom(configRequest);
+        auto& commits = chain.AddHold([tabletId = env.TabletId](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvPut &&
+                ev.Get<TEvBlobStorage::TEvPut>()->Id.TabletID() == tabletId;
+        });
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        chain.Add([&response, edge](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetRecipientRewrite() != edge) {
+                return true;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerConfigResponse) {
+                response = ev->Get<TEvBlobStorage::TEvControllerConfigResponse>()->Record.GetResponse();
+            }
+            return false; // edge actor gets only the events it is waiting for
+        });
+        env.Runtime->SendToPipe(env.TabletId, edge, request.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
+        return commits;
+    }
+
     struct TBlockReads {
         TSet<ui32> Tablet, GroupFence;
 
@@ -277,12 +300,14 @@ namespace NBridgeTest {
 
     class TDataChecker {
         TEnvironmentSetup& Env;
+        const size_t MinBlobSize;
         ui32 Step = 1;
         std::vector<std::tuple<ui32, TLogoBlobID, TString>> Written;
 
     public:
-        TDataChecker(TEnvironmentSetup& env)
+        TDataChecker(TEnvironmentSetup& env, size_t minBlobSize = 0)
             : Env(env)
+            , MinBlobSize(minBlobSize)
         {}
 
         void Write(ui32 groupId, ui32 nodeId = 1) {
@@ -294,7 +319,8 @@ namespace NBridgeTest {
 
         // send put without waiting for its result, which is to be checked by the caller
         void SendPut(ui32 groupId, TActorId edge) {
-            const TString data = TStringBuilder() << "data for step " << Step;
+            TString data = TStringBuilder() << "data for step " << Step;
+            data.resize(Max(data.size(), MinBlobSize), 'x');
             const TLogoBlobID id(100500, 1, Step++, 0, data.size(), 0);
             Env.Runtime->WrapInActorContext(edge, [&] {
                 SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
@@ -852,6 +878,13 @@ namespace NBridgeTest {
     inline void SetBridgeSyncMaxSyncers(TEnvironmentSetup& env, ui32 maxSyncers) {
         NKikimrBlobStorage::TConfigRequest request;
         request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncMaxSyncers(maxSyncers);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    }
+
+    inline void SetBridgeSyncTotalRate(TEnvironmentSetup& env, ui64 total) {
+        NKikimrBlobStorage::TConfigRequest request;
+        request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncTotalRateBytesPerSecond(total);
         const auto response = env.Invoke(request);
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
     }

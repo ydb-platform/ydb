@@ -3,7 +3,6 @@
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
 
 namespace NKikimr::NOlap::NWritingPortions {
 
@@ -61,11 +60,12 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
     SumSize += evBase->GetWriteData()->GetSize();
     const auto& pathId = evBase->GetWriteData()->GetWriteMeta().GetPathId().InternalPathId;
     const ui64 schemaVersion = evBase->GetContext()->GetActualSchema()->GetVersion();
-    TAggregationId aggrId(pathId, schemaVersion, evBase->GetWriteData()->GetWriteMeta().GetModificationType(), isBulkUpsert);
+    TAggregationId aggrId(pathId, schemaVersion, evBase->GetWriteData()->GetWriteMeta().GetModificationType(), isBulkUpsert,
+        evBase->GetContext()->GetSchedulerPool());
     auto it = Aggregations.find(aggrId);
     if (it == Aggregations.end()) {
         it = Aggregations
-                 .emplace(aggrId, TWriteAggregation(*evBase->GetContext(), pathId, evBase->GetWriteData()->GetWriteMeta().GetModificationType()))
+                 .emplace(aggrId, TWriteAggregation(evBase->GetContext(), pathId, evBase->GetWriteData()->GetWriteMeta().GetModificationType()))
                  .first;
     } else {
         it->second.MergeContext(*evBase->GetContext());
@@ -86,10 +86,10 @@ void TActor::Handle(TEvAddInsertedDataToBuffer::TPtr& ev) {
 
 void TWriteAggregation::Flush(const ui64 tabletId) {
     if (Units.size()) {
-        Context.GetWritingCounters()->OnAggregationWrite(Units.size(), SumSize);
+        Context->GetWritingCounters()->OnAggregationWrite(Units.size(), SumSize);
         std::shared_ptr<NConveyor::ITask> task =
             std::make_shared<TBuildPackSlicesTask>(std::move(Units), Context, PathId, tabletId, ModificationType);
-        NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
+        Context->SendTaskToExecute(task);
         Units.clear();
         SumSize = 0;
     }

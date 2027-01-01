@@ -325,7 +325,9 @@ std::optional<TKeyMatch> MatchReverseSemiJoinKeys(const TOpJoin& join, const TOp
     auto reversedKeys = join.JoinKeys;
     reversedKeys.SwapSides();
     auto keys = MatchKeyPrefix(reversedKeys, read, keyColumns, prefixLen, registry, /*repeatedColumns=*/false);
-    if (!keys || prefixLen + keys->LookupKeys.size() != keyColumns.size() || !keys->PrefixKeys.empty() || !keys->ResidualKeys.empty()) {
+    // Distinct values of a contiguous key prefix select disjoint sets of rows.
+    // Every join equality must participate in the probe.
+    if (!keys || !keys->PrefixKeys.empty() || !keys->ResidualKeys.empty()) {
         return std::nullopt;
     }
     if (!PrepareProbeTypes(*join.GetRightInput(), read, keys->LookupKeys, ctx)) {
@@ -334,16 +336,21 @@ std::optional<TKeyMatch> MatchReverseSemiJoinKeys(const TOpJoin& join, const TOp
     return keys;
 }
 
-// A cast can make a forward lookup possible at the cost of scanning the entire left table.
-// Keep the reverse lookup for mixed-type IN keys unless the left read is already restricted.
 bool PreferReverseSemiJoin(const TOpJoin& join, TExprContext& ctx) {
+    // When both sides can be probed, drive the lookup with the filtered IN subquery.
+    const auto& right = join.GetRightInput();
+    if (right->Kind == EOperator::Filter || (right->Kind == EOperator::Source && CastOperator<TOpRead>(*right).HasRanges())) {
+        return true;
+    }
+
+    // A cast can make a forward lookup possible at the cost of scanning the entire left table.
     const auto& left = join.GetLeftInput();
     if (left->Kind != EOperator::Source || HasReadModifiers(CastOperator<TOpRead>(*left))) {
         return false;
     }
 
     for (const auto& [leftIU, rightIU, equalNulls] : join.JoinKeys.Items()) {
-        if (StripOptional(left->GetIUType(leftIU, ctx)) != StripOptional(join.GetRightInput()->GetIUType(rightIU, ctx))) {
+        if (StripOptional(left->GetIUType(leftIU, ctx)) != StripOptional(right->GetIUType(rightIU, ctx))) {
             return true;
         }
     }
@@ -371,9 +378,14 @@ std::pair<TIntrusivePtr<TOpAggregate>, TOpTableLookup::TLookupKeys> MakeDistinct
     return {std::move(distinct), std::move(lookupKeys)};
 }
 
-// Each distinct right key selects at most one left row by full primary key, preserving LeftSemi semantics.
+// Probe the left table once per distinct non-null right key, returning every matching left row.
 TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool materializeKeys, TRBOContext& ctx, TPlanProps& props) {
-    const auto& left = join.GetLeftInput();
+    auto left = join.GetLeftInput();
+    TIntrusivePtr<TOpFilter> leftFilter;
+    if (left->Kind == EOperator::Filter && left->Parents.size() == 1) {
+        leftFilter = CastOperator<TOpFilter>(left);
+        left = leftFilter->GetInput();
+    }
     if (left->Kind != EOperator::Source || left->Parents.size() > 1) {
         return nullptr;
     }
@@ -391,27 +403,37 @@ TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool mate
         return nullptr;
     }
 
-    // Distinct IN keys must complete the primary key after at most one fixed prefix.
-    // Recheck the read predicate on fetched rows, including any parts not used by the prefix.
     auto prefix = GetLookupPrefix(*target, ctx);
-    if (read.RangeInfo && !prefix) {
-        return nullptr;
-    }
-    bool supported = true;
-    const auto filter = BuildFetchedRowFilter(read, nullptr, ctx.UdfDeterminism, supported);
-    if (!supported) {
-        return nullptr;
-    }
-
     auto keys = MatchReverseSemiJoinKeys(join, read, target->Metadata->KeyColumnNames, prefix ? prefix->Columns.size() : 0,
                                          props.InfoUnitRegistry, ctx.ExprCtx);
     if (!keys) {
         return nullptr;
     }
 
+    // Keep an existing bound on the leading key. A constant predicate can also
+    // produce a full range without constraining that column.
+    if (!prefix && read.OriginalPredicate && read.OriginalPredicate->GetRawInputIUs().Contains(keys->LookupKeys.front().RightIU)) {
+        return nullptr;
+    }
+
+    // Validate the full predicate, including repeatability. Range extraction
+    // already included the residual filter in the original predicate.
+    const bool residual = leftFilter && leftFilter->PartiallyPushedDown && read.OriginalPredicate;
+    bool supported = true;
+    auto filter = BuildFetchedRowFilter(read, residual ? nullptr : leftFilter.Get(), ctx.UdfDeterminism, supported);
+    if (!supported) {
+        return nullptr;
+    }
+
     auto keyRows = PrepareLookupKeys(join.GetRightInput(), keys->LookupKeys, join.Pos, ctx.ExprCtx, props);
     auto [distinct, lookupKeys] = MakeDistinctLookupKeys(std::move(keyRows), keys->LookupKeys, join.Pos, ctx.ExprCtx, props);
     if (prefix) {
+        // A point prefix covering the entire scan range enforces the same bounds.
+        // Keep only the filter above the read. A range on a later key still needs
+        // the complete predicate because the lookup does not enforce that range.
+        if (read.RangeInfo->PointPrefixLen == prefix->Columns.size() && read.RangeInfo->UsedPrefixLen == prefix->Columns.size()) {
+            filter = leftFilter ? std::optional(leftFilter->GetFilterExpression()) : std::nullopt;
+        }
         // The key stream has one row per distinct value, so an inner lookup preserves IN semantics.
         auto lookup = MakeIntrusive<TOpTableLookup>(std::move(distinct), join.Pos, read.GetTable(), read.GetColumns(),
                                                     std::move(lookupKeys), "Inner", filter, prefix);
@@ -429,6 +451,9 @@ TIntrusivePtr<IOperator> TryReverseSemiJoinLookup(const TOpJoin& join, bool mate
 
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Rewriting a left semi join into a lookup of "
                                  << target->Metadata->Name << " by distinct right keys";
+    if (filter) {
+        return MakeIntrusive<TOpFilter>(std::move(lookup), join.Pos, *filter);
+    }
     return lookup;
 }
 

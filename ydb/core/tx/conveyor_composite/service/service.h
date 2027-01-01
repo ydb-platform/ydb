@@ -18,6 +18,7 @@
 
 #include <optional>
 #include <queue>
+#include <utility>
 
 namespace NKikimr::NConveyorComposite {
 class TTasksManager;
@@ -28,6 +29,21 @@ private:
     const TString ConveyorName = "common";
     std::shared_ptr<TTasksManager> Manager;
     TCounters Counters;
+
+    using TFullPoolId = NKqp::NScheduler::NHdrf::TFullPoolId;
+    using TSchedulerQueryGroupKey = std::pair<ESpecialTaskCategory, TFullPoolId>;
+    struct TSchedulerQueryGroup {
+        ui64 SchedulerQueryId;
+        ui64 AssignedProcesses = 0;
+    };
+
+    // Only the current group accepts new processes. Older groups drain in TQueryRegistry.
+    THashMap<TSchedulerQueryGroupKey, TSchedulerQueryGroup> SchedulerQueryGroups;
+    THashMap<ui64, TSchedulerQueryGroupKey> SchedulerQueryGroupKeys;
+
+    TSchedulerQueryIdentity ResolveSchedulerQueryIdentity(const TEvExecution::TEvRegisterProcess& event);
+    ui64 AssignSchedulerQueryId(ESpecialTaskCategory category, const TFullPoolId& pool, ui64 processId);
+    void ForgetSchedulerQueryId(ui64 queryId);
 
     bool IsUpdateInProcess = false;
     void HandleMain(TEvExecution::TEvNewTask::TPtr& ev);

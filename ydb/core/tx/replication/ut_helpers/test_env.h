@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/grpc_services/base/base.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
@@ -368,6 +369,46 @@ public:
     template <typename TEvResponse>
     auto Send(ui64 tabletId, THolder<IEventBase> ev) {
         return Send<TEvResponse>(tabletId, ev.Release());
+    }
+
+    // a pipe connects only after the tablet signals active
+    void WaitTabletActive(ui64 tabletId, ui64 minGeneration = 0, TDuration timeout = TDuration::Seconds(30)) {
+        auto& runtime = *Server.GetRuntime();
+        const bool real = runtime.IsRealThreads();
+        const auto now = [&] { return real ? TInstant::Now() : runtime.GetCurrentTime(); };
+        const auto deadline = now() + timeout;
+        TString last = "no reply";
+        while (now() < deadline) {
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto pipe = runtime.Register(NTabletPipe::CreateClient(edge, tabletId));
+            // simTimeout is ignored with real threads, so bound each attempt by a wakeup
+            auto* wakeup = new IEventHandle(edge, edge, new TEvents::TEvWakeup());
+            if (real) {
+                runtime.GetActorSystem(0)->Schedule(TDuration::Seconds(1), wakeup);
+            } else {
+                runtime.Schedule(wakeup, TDuration::Seconds(1));
+            }
+            TAutoPtr<IEventHandle> ev;
+            runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& event) {
+                ev = event;
+                return true;
+            }, {edge});
+            runtime.Send(new IEventHandle(pipe, edge, new TEvents::TEvPoisonPill()));
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvClientConnected) {
+                const auto* msg = ev->Get<TEvTabletPipe::TEvClientConnected>();
+                if (msg->Status == NKikimrProto::OK && msg->Generation >= minGeneration) {
+                    return;
+                }
+                last = TStringBuilder() << NKikimrProto::EReplyStatus_Name(msg->Status) << ", generation " << msg->Generation;
+                if (real) {
+                    Sleep(TDuration::MilliSeconds(100));
+                } else {
+                    runtime.SimulateSleep(TDuration::MilliSeconds(100));
+                }
+            }
+        }
+        UNIT_FAIL("tablet " << tabletId << " did not become active with generation >= " << minGeneration
+            << " within " << timeout << ", last attempt: " << last);
     }
 
     auto& GetRuntime() {

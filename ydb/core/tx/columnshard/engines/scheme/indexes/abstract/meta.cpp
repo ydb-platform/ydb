@@ -7,18 +7,18 @@
 
 namespace NKikimr::NOlap::NIndexes {
 
-bool IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
+TConclusionStatus IIndexMeta::DeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
     if (!proto.GetId()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect id - 0"});
-        return false;
+        return TConclusionStatus::Fail("Index id cannot be zero");
     }
     if (!proto.GetName()) {
         YDB_LOG_ERROR("",
             {"error", "cannot parse secondary data builder"},
             {"reason", "incorrect name - empty string"});
-        return false;
+        return TConclusionStatus::Fail("Index name cannot be empty");
     }
     IndexId = proto.GetId();
     IndexName = proto.GetName();
@@ -41,7 +41,11 @@ void IIndexMeta::SerializeToProto(NKikimrSchemeOp::TOlapIndexDescription& proto)
 
 NJson::TJsonValue IIndexMeta::SerializeDataToJson(const TString& iChunk, const TIndexInfo& indexInfo) const {
     NJson::TJsonValue result = NJson::JSON_MAP;
-    result.InsertValue("data", DoSerializeDataToJson(iChunk, indexInfo));
+    // Legacy index chunks may lack the column metadata required to decode their data.
+    auto data = DoSerializeDataToJson(iChunk, indexInfo);
+    if (data.IsDefined()) {
+        result.InsertValue("data", std::move(data));
+    }
     return result;
 }
 

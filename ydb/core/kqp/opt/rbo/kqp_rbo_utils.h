@@ -24,6 +24,10 @@ class TExpression;
 void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
+// Stage propagation and DISTINCT expansion must split aggregates identically.
+bool IsSupportedRboAggregation(const TString& function);
+std::pair<TString, TString> SplitAggregationFunction(const TString& function);
+
 // Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.
 // Positions correspond; preserved input partitioning may use a different order or subset.
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);

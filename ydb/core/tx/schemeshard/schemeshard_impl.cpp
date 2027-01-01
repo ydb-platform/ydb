@@ -7,7 +7,6 @@
 
 #include "olap/bg_tasks/adapter/adapter.h"
 #include "olap/bg_tasks/events/global.h"
-#include "olap/operations/local_index_helpers.h"
 #include "schemeshard.h"
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
@@ -49,6 +48,7 @@
 #include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/random/random.h>
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
@@ -197,6 +197,31 @@ void TSchemeShard::CollectSysViewUpdates(const TActorContext& ctx) {
     }
 }
 
+bool TSchemeShard::IsUnderOrphanPlaceholder(TPathElement::TPtr path) const {
+    if (!HasOrphanPlaceholders) {
+        return false;
+    }
+    while (!path->IsOrphanPlaceholder) {
+        const auto* parent = path->PathId == RootPathId() ? nullptr : PathsById.FindPtr(path->ParentPathId);
+        if (!parent) {
+            return false;
+        }
+        path = *parent;
+    }
+    return true;
+}
+
+bool TSchemeShard::IsUnresolvedLocalIndex(const TPathId& pathId) const {
+    const auto& path = PathsById.at(pathId);
+    const auto* index = Indexes.FindPtr(pathId);
+    if (!path->IsTableIndex() || path->Dropped() || !index || (*index)->Type != NKikimrSchemeOp::EIndexTypeInvalid) {
+        return false;
+    }
+    return AllOf(path->GetChildren(), [&](const auto& child) {
+        return PathsById.at(child.second)->Dropped();
+    });
+}
+
 void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
     if (!AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject()) {
         return;
@@ -216,7 +241,6 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
         }
 
         const TPathElement::TPtr tablePath = PathsById.at(tablePathId);
-        const auto columnIdToName = NOlap::BuildColumnIdToNameMap(schema);
         const TString workingDir = TPath::Init(tablePathId, this).PathString();
 
         YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: processing table",
@@ -237,24 +261,13 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
                     continue;
                 }
             }
-
-
-            NKikimrSchemeOp::TIndexCreationConfig indexConfig;
-            if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
-                YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator skip index: failed to build creation config",
-                    {"table", workingDir},
-                    {"index", indexName},
-                );
-                continue;
-            }
-
             YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: adding index",
                 {"table", workingDir},
                 {"index", indexName},
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
+                .Index = TLocalIndexMigrationItem::TColumnTableIndex{tablePathId, indexProto.GetId(), indexName},
             });
         }
     }
@@ -289,6 +302,17 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
         }
 
         const TString workingDir = path.PathString();
+
+        // An index that lost its metadata may own any unclaimed prefix
+        const bool hasUnresolvedIndex = AnyOf(tablePath->GetChildren(), [&](const auto& child) {
+            return IsUnresolvedLocalIndex(child.second);
+        });
+        if (hasUnresolvedIndex) {
+            YDB_LOG_NOTICE_CTX(ctx, "CollectLocalIndexMigrations: skipping row bloom prefixes (table has an index without metadata)",
+                {"table", workingDir},
+            );
+            continue;
+        }
 
         for (const auto& prefix : partitionConfig.GetByKeyFilterPrefixes()) {
             const ui32 prefixLen = prefix.GetPrefixLength();
@@ -348,8 +372,7 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
-                .IsColumnTable = false,
+                .Index = std::move(indexConfig),
             });
         }
     }
@@ -433,6 +456,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     }
 
     StartIndexShadowDataRepair(ctx, std::move(opts.TablesWithShadowData));
+    StartOrphanedIndexesDrop(ctx, std::move(opts.TablesWithOrphanedIndexes));
 
     InitializeStatistics(ctx);
 
@@ -5943,6 +5967,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     if (IndexShadowDataRepairerId) {
         ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
+    }
+    if (OrphanedIndexesDropperId) {
+        ctx.Send(OrphanedIndexesDropperId, new TEvents::TEvPoisonPill());
     }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());

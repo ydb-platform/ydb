@@ -316,12 +316,6 @@ public:
                     "TRUNCATE TABLE is not supported for column tables in a column store");
                 return result;
             }
-
-            if (!tableInfo->GetUsedTiers().empty()) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot truncate column table with tiering");
-                return result;
-            }
         }
 
         {

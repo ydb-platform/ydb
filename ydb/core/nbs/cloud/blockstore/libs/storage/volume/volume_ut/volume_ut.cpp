@@ -408,6 +408,93 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeB));
     }
 
+    Y_UNIT_TEST(ShouldPreemptRegisteredClientByGreaterMountSeqNumber)
+    {
+        TVolumeTestEnv env;
+        env.ConfigureVolume();
+
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto pipeA = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+        const auto pipeB = env.Runtime.ConnectToPipe(
+            TVolumeTestEnv::VolumeTabletId,
+            edge,
+            0,
+            NTabletPipe::TClientConfig());
+
+        const auto addClient = [&](const TString& clientId,
+                                   const TActorId& pipe,
+                                   ui64 mountSeqNumber)
+        {
+            auto request = std::make_unique<TNbs1Volume::TEvAddClientRequest>();
+            request->Record.SetDiskId("test-volume");
+            request->Record.MutableHeaders()->SetClientId(clientId);
+            request->Record.SetMountSeqNumber(mountSeqNumber);
+
+            return SendVolumeRequest<TNbs1Volume::TEvAddClientResponse>(
+                       env,
+                       edge,
+                       pipe,
+                       std::move(request))
+                .GetError()
+                .GetCode();
+        };
+
+        const auto removeClient =
+            [&](const TString& clientId, const TActorId& pipe)
+        {
+            auto request =
+                std::make_unique<TNbs1Volume::TEvRemoveClientRequest>();
+            request->Record.SetDiskId("test-volume");
+            request->Record.MutableHeaders()->SetClientId(clientId);
+
+            return SendVolumeRequest<TNbs1Volume::TEvRemoveClientResponse>(
+                       env,
+                       edge,
+                       pipe,
+                       std::move(request))
+                .GetError()
+                .GetCode();
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeA, 1));
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeA, 1));
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-b", pipeB, 0));
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-b", pipeB, 1));
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-a", pipeA, 0));
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-b", pipeB, 2));
+        UNIT_ASSERT_VALUES_EQUAL(S_ALREADY, removeClient("client-a", pipeA));
+        UNIT_ASSERT_VALUES_EQUAL(
+            E_BS_MOUNT_CONFLICT,
+            addClient("client-a", pipeA, 1));
+
+        using TDisconnect = TEvTabletPipe::TEvServerDisconnected;
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(
+            [&](IEventHandle& ev)
+            {
+                return ev.GetTypeRewrite() == TDisconnect::EventType &&
+                       ev.Get<TDisconnect>()->ClientId == pipeB;
+            });
+
+        // The preempted client's pipe must not keep the new registration.
+        env.Runtime.ClosePipe(pipeB, edge, 0);
+        UNIT_ASSERT(env.Runtime.DispatchEvents(options, TDuration::Seconds(1)));
+
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, addClient("client-a", pipeA, 0));
+    }
+
     Y_UNIT_TEST(ShouldRejectUnsupportedMountParameters)
     {
         TVector<NCompatProto::TAddClientRequest> invalid;
@@ -424,7 +511,6 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
 
         invalid.emplace_back().SetVolumeMountMode(
             static_cast<NCompatProto::EVolumeMountMode>(42));
-        invalid.emplace_back().SetMountSeqNumber(1);
         invalid.emplace_back().SetFillSeqNumber(1);
         invalid.emplace_back().SetFillGeneration(1);
         invalid.emplace_back().SetMountFlags(1);

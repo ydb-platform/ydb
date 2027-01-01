@@ -124,7 +124,7 @@ bool TLoginProvider::CheckPassword(const TString& user, const TString& password,
     return true;
 }
 
-TLoginProvider::TBasicResponse TLoginProvider::CreateUser(const TCreateUserRequest& request) {
+TLoginProvider::TBasicResponse TLoginProvider::CreateUser(const TCreateUserRequest& request, const std::function<TString()>& additionalCheck) {
     TBasicResponse response;
 
     if (!StrongCheckAllowedName(request.User)) {
@@ -142,9 +142,9 @@ TLoginProvider::TBasicResponse TLoginProvider::CreateUser(const TCreateUserReque
         }
     }
 
-    auto itUserCreate = Sids.emplace(request.User, TSidRecord{.Type = NLoginProto::ESidType::USER});
-    if (!itUserCreate.second) {
-        if (itUserCreate.first->second.Type == ESidType::USER) {
+    auto itUser = Sids.find(request.User);
+    if (itUser != Sids.end()) {
+        if (itUser->second.Type == ESidType::USER) {
             response.Error = "User already exists";
         } else {
             response.Error = "Account already exists";
@@ -152,6 +152,14 @@ TLoginProvider::TBasicResponse TLoginProvider::CreateUser(const TCreateUserReque
         return response;
     }
 
+    if (additionalCheck) {
+        response.Error = additionalCheck();
+        if (response.Error) {
+            return response;
+        }
+    }
+
+    auto itUserCreate = Sids.emplace(request.User, TSidRecord{.Type = NLoginProto::ESidType::USER});
     TSidRecord& user = itUserCreate.first->second;
     user.Name = request.User;
     user.CreatedAt = std::chrono::system_clock::now();
@@ -245,16 +253,17 @@ TLoginProvider::TRemoveUserResponse TLoginProvider::RemoveUser(const TString& us
     return response;
 }
 
-TLoginProvider::TBasicResponse TLoginProvider::CreateGroup(const TCreateGroupRequest& request) {
+TLoginProvider::TBasicResponse TLoginProvider::CreateGroup(const TCreateGroupRequest& request, const std::function<TString()>& additionalCheck) {
     TBasicResponse response;
 
     if (!CheckGroupNameAllowed(request.Options.StrongCheckName, request.Group)) {
         response.Error = "Name is not allowed";
         return response;
     }
-    auto itGroupCreate = Sids.emplace(request.Group, TSidRecord{.Type = ESidType::GROUP});
-    if (!itGroupCreate.second) {
-        if (itGroupCreate.first->second.Type == ESidType::GROUP) {
+
+    auto itGroup = Sids.find(request.Group);
+    if (itGroup != Sids.end()) {
+        if (itGroup->second.Type == ESidType::GROUP) {
             response.Error = "Group already exists";
         } else {
             response.Error = "Account already exists";
@@ -262,6 +271,14 @@ TLoginProvider::TBasicResponse TLoginProvider::CreateGroup(const TCreateGroupReq
         return response;
     }
 
+    if (additionalCheck) {
+        response.Error = additionalCheck();
+        if (response.Error) {
+            return response;
+        }
+    }
+
+    auto itGroupCreate = Sids.emplace(request.Group, TSidRecord{.Type = ESidType::GROUP});
     TSidRecord& group = itGroupCreate.first->second;
     group.Name = request.Group;
     group.CreatedAt = std::chrono::system_clock::now();
@@ -318,7 +335,7 @@ TLoginProvider::TBasicResponse TLoginProvider::RemoveGroupMembership(const TRemo
     return response;
 }
 
-TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGroupRequest& request) {
+TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGroupRequest& request, const std::function<TString()>& additionalCheck) {
     TRenameGroupResponse response;
 
     if (!CheckGroupNameAllowed(request.Options.StrongCheckName, request.NewName)) {
@@ -332,9 +349,9 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
         return response;
     }
 
-    auto itGroupCreate = Sids.emplace(request.NewName, TSidRecord{.Type = ESidType::GROUP});
-    if (!itGroupCreate.second) {
-        if (itGroupCreate.first->second.Type == ESidType::GROUP) {
+    auto itGroup = Sids.find(request.NewName);
+    if (itGroup != Sids.end()) {
+        if (itGroup->second.Type == ESidType::GROUP) {
             response.Error = "Group already exists";
         } else {
             response.Error = "Account already exists";
@@ -342,6 +359,14 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
         return response;
     }
 
+    if (additionalCheck) {
+        response.Error = additionalCheck();
+        if (response.Error) {
+            return response;
+        }
+    }
+
+    auto itGroupCreate = Sids.emplace(request.NewName, TSidRecord{.Type = ESidType::GROUP});
     TSidRecord& group = itGroupCreate.first->second;
     group.Name = request.NewName;
 

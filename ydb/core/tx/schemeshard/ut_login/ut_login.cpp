@@ -15,6 +15,8 @@
 #include <ydb/core/security/ldap_auth_provider/ldap_auth_provider.h>
 #include <ydb/core/security/ldap_auth_provider/test_utils/test_settings.h>
 
+#include <utility>
+
 using namespace NKikimr::NSchemeShard;
 using namespace NKikimr::NCertTestUtils;
 using namespace NSchemeShardUT_Private;
@@ -82,6 +84,81 @@ void TestIsAdmin(const TVector<TString>& admins, const TString& testUser, bool i
     auto describe = DescribePath(runtime, TTestTxConfig::SchemeShard, "/MyRoot");
     CheckToken(resultLogin.token(), describe, testUser);
     UNIT_ASSERT_VALUES_EQUAL(resultLogin.GetIsAdmin(), isAdmin);
+}
+
+void SetLoginTestAdmin(ui32, NKikimr::TAppData& appData) {
+    appData.AdministrationAllowedSIDs = {"admin@builtin"};
+}
+
+void TestAlterLogin(TTestActorRuntime& runtime, ui64 txId, const NKikimrSchemeOp::TAlterLogin& alterLogin, const TString& expectedError) {
+    auto request = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(txId, TTestTxConfig::SchemeShard);
+    request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+    auto* transaction = request->Record.AddTransaction();
+    transaction->SetWorkingDir("/MyRoot");
+    transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+    *transaction->MutableAlterLogin() = alterLogin;
+
+    AsyncSend(runtime, TTestTxConfig::SchemeShard, request.release());
+    TestModificationResults(runtime, txId, {{
+        expectedError ? NKikimrScheme::StatusPreconditionFailed : NKikimrScheme::StatusSuccess,
+        expectedError
+    }});
+}
+
+void CheckSidExists(TTestActorRuntime& runtime, const TString& sid, bool expected) {
+    NLogin::TLoginProvider provider;
+    const auto describe = DescribePath(runtime, "/MyRoot");
+    provider.UpdateSecurityState(describe.GetPathDescription().GetDomainDescription().GetSecurityState());
+    UNIT_ASSERT_VALUES_EQUAL(provider.Sids.contains(sid), expected);
+}
+
+void CheckCreateUser(TTestActorRuntime& runtime, ui64& txId, const TString& sid, const TString& expectedError) {
+    const auto hashes = MakeTestPasswordHashes("password1");
+    NKikimrSchemeOp::TAlterLogin alterLogin;
+    alterLogin.MutableCreateUser()->SetUser(sid);
+    alterLogin.MutableCreateUser()->SetHashedPassword(hashes.HashedPassword);
+    TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+    CheckSidExists(runtime, sid, expectedError.empty());
+    if (!expectedError) {
+        CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", sid);
+    }
+}
+
+void CheckCreateGroup(TTestActorRuntime& runtime, ui64& txId, const TString& sid, const TString& expectedError) {
+    NKikimrSchemeOp::TAlterLogin alterLogin;
+    alterLogin.MutableCreateGroup()->SetGroup(sid);
+    TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+    CheckSidExists(runtime, sid, expectedError.empty());
+    if (!expectedError) {
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", sid);
+    }
+}
+
+void CheckRenameGroup(TTestActorRuntime& runtime, ui64& txId, const TString& sid, const TString& expectedError) {
+    const TString source = "source" + sid;
+    const TString member = "member" + sid;
+    CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", source);
+    if (expectedError) {
+        const auto hashes = MakeTestPasswordHashes("password1");
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", member, hashes.HashedPassword);
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", member, source);
+    }
+
+    NKikimrSchemeOp::TAlterLogin alterLogin;
+    alterLogin.MutableRenameGroup()->SetGroup(source);
+    alterLogin.MutableRenameGroup()->SetNewName(sid);
+    TestAlterLogin(runtime, ++txId, alterLogin, expectedError);
+    CheckSidExists(runtime, sid, expectedError.empty());
+
+    const auto describe = DescribePath(runtime, "/MyRoot");
+    if (expectedError) {
+        TestDescribeResult(describe, {NLs::HasGroup(source, {member})});
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", source);
+        CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", member);
+    } else {
+        TestDescribeResult(describe, {NLs::HasGroup(sid, {}), NLs::HasNoGroup(source)});
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", sid);
+    }
 }
 
 }  // namespace NSchemeShardUT_Private
@@ -1064,5 +1141,114 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
         TestIsAdmin( /* admins */ {}, /* testUser */ "user1", /* isAdmin */ true);
         TestIsAdmin( /* admins */ {"user-admin"}, /* testUser */ "user1", /* isAdmin */ false);
         TestIsAdmin( /* admins */ {"user1"}, /* testUser */ "user1", /* isAdmin */ true);
+    }
+
+    Y_UNIT_TEST_FLAG(SidCollision_AllowedSids, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        runtime.AddAppDataInit(SetLoginTestAdmin);
+        TTestEnv env(runtime);
+        UNIT_ASSERT(!runtime.GetAppData().FeatureFlags.GetEnableStrictAclCollisionCheck());
+        runtime.GetAppData().FeatureFlags.SetEnableStrictAclCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        auto* securityConfig = runtime.GetAppData().DomainsConfig.MutableSecurityConfig();
+        securityConfig->AddAdministrationAllowedSIDs("reservedadmin");
+        securityConfig->AddMonitoringAllowedSIDs("reservedmonitor");
+        securityConfig->AddViewerAllowedSIDs("reservedviewer");
+        securityConfig->AddRegisterDynamicNodeAllowedSIDs("reservednode");
+        securityConfig->AddBootstrapAllowedSIDs("reservedbootstrap");
+        securityConfig->AddDatabaseAllowedSIDs("reserveddatabase");
+
+        const std::pair<const char*, const char*> testCases[] = {
+            std::pair{"reservedadmin", "AdministrationAllowedSIDs"},
+            std::pair{"reservedmonitor", "MonitoringAllowedSIDs"},
+            std::pair{"reservedviewer", "ViewerAllowedSIDs"},
+            std::pair{"reservednode", "RegisterDynamicNodeAllowedSIDs"},
+            std::pair{"reservedbootstrap", "BootstrapAllowedSIDs"},
+            std::pair{"reserveddatabase", "DatabaseAllowedSIDs"}
+        };
+        for (const auto& [sid, listName] : testCases) {
+            TString error;
+            if (CollisionCheck) {
+                error = TStringBuilder() << "Name " << sid << " is already referenced in " << listName;
+            }
+            CheckCreateUser(runtime, txId, sid, error);
+            CheckCreateGroup(runtime, txId, sid, error);
+            CheckRenameGroup(runtime, txId, sid, error);
+        }
+    }
+
+    Y_UNIT_TEST_FLAG(SidCollision_Owner, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        runtime.AddAppDataInit(SetLoginTestAdmin);
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableStrictAclCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        AsyncMkDir(runtime, ++txId, "/MyRoot", "Dir/Subdir");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", "", "reservedowner");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasOwner("reservedowner")});
+
+        const TString error = CollisionCheck
+            ? "Name reservedowner is already referenced as owner" : "";
+        CheckCreateUser(runtime, txId, "reservedowner", error);
+        CheckCreateGroup(runtime, txId, "reservedowner", error);
+        CheckRenameGroup(runtime, txId, "reservedowner", error);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasOwner("reservedowner")});
+
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", "", "root@builtin");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasOwner("root@builtin")});
+
+        CheckCreateUser(runtime, txId, "reservedowner", "");
+        CheckCreateGroup(runtime, txId, "reservedowner", "");
+        CheckRenameGroup(runtime, txId, "reservedowner", "");
+    }
+
+    Y_UNIT_TEST_FLAG(SidCollision_Acl, CollisionCheck) {
+        TTestBasicRuntime runtime;
+        runtime.AddAppDataInit(SetLoginTestAdmin);
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableStrictAclCollisionCheck(CollisionCheck);
+        ui64 txId = 100;
+
+        AsyncMkDir(runtime, ++txId, "/MyRoot", "Dir/Subdir");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+
+        NACLib::TDiffACL acl;
+        acl.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "reservedacl");
+        acl.AddAccess(NACLib::EAccessType::Deny, NACLib::GenericUse, "reserveddeny");
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", acl.SerializeAsString(), "");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasRight("+U:reservedacl"), NLs::HasRight("-U:reserveddeny")});
+
+        for (const TString sid : {"reservedacl", "reserveddeny"}) {
+            TString error;
+            if (CollisionCheck) {
+                error = TStringBuilder() << "Name " << sid << " is already referenced in ACL";
+            }
+            CheckCreateUser(runtime, txId, sid, error);
+            CheckCreateGroup(runtime, txId, sid, error);
+            CheckRenameGroup(runtime, txId, sid, error);
+        }
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasRight("+U:reservedacl"), NLs::HasRight("-U:reserveddeny")});
+
+        NACLib::TDiffACL removeAcl;
+        removeAcl.RemoveAccess(NACLib::EAccessType::Allow, NACLib::GenericUse, "reservedacl");
+        AsyncModifyACL(runtime, ++txId, "/MyRoot/Dir", "Subdir", removeAcl.SerializeAsString(), "");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dir/Subdir"),
+            {NLs::HasNoRight("+U:reservedacl"), NLs::HasRight("-U:reserveddeny")});
+
+        CheckCreateUser(runtime, txId, "reservedacl", "");
+        CheckCreateGroup(runtime, txId, "reservedacl", "");
+        CheckRenameGroup(runtime, txId, "reservedacl", "");
     }
 }

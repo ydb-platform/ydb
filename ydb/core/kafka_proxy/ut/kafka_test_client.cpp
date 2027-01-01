@@ -9,6 +9,7 @@
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/library/login/sasl/scram.h>
 
+#include <util/generic/algorithm.h>
 #include <util/random/random.h>
 
 #include <openssl/bio.h>
@@ -224,16 +225,41 @@ TMessagePtr<TSaslAuthenticateResponseData> TKafkaTestClient::SaslScramAuthentica
     return WriteAndRead<TSaslAuthenticateResponseData>(header, request);
 }
 
+template <typename T>
+static bool IsCoordinatorUnavailable(const TMessagePtr<T>& response) {
+    return response->ErrorCode == EKafkaErrors::COORDINATOR_NOT_AVAILABLE;
+}
+
+static bool IsCoordinatorUnavailable(const TMessagePtr<TDescribeGroupsResponseData>& response) {
+    return !response->Groups.empty() && AllOf(response->Groups, [](const auto& group) {
+        return group.ErrorCode == EKafkaErrors::COORDINATOR_NOT_AVAILABLE;
+    });
+}
+
+// Kafka metadata tables are created asynchronously on the first request.
+template <typename TRequest>
+static auto RetryWhileCoordinatorUnavailable(TRequest request) {
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    for (;;) {
+        auto response = request();
+        if (!IsCoordinatorUnavailable(response) || TInstant::Now() >= deadline) {
+            return response;
+        }
+        Sleep(TDuration::MilliSeconds(100));
+    }
+}
+
 TMessagePtr<TInitProducerIdResponseData> TKafkaTestClient::InitProducerId(const std::optional<TString>& transactionalId, ui64 txnTimeoutMs) {
     Cerr << ">>>>> TInitProducerIdRequestData\n";
-
-    TRequestHeaderData header = Header(NKafka::EApiKey::INIT_PRODUCER_ID, 4);
 
     TInitProducerIdRequestData request;
     request.TransactionalId = transactionalId;
     request.TransactionTimeoutMs = txnTimeoutMs;
 
-    return WriteAndRead<TInitProducerIdResponseData>(header, request);
+    return RetryWhileCoordinatorUnavailable([&] {
+        auto header = Header(NKafka::EApiKey::INIT_PRODUCER_ID, 4);
+        return WriteAndRead<TInitProducerIdResponseData>(header, request);
+    });
 }
 
 
@@ -314,7 +340,7 @@ TMessagePtr<TProduceResponseData> TKafkaTestClient::Produce(const TString& topic
     return WriteAndRead<TProduceResponseData>(header, request);
 }
 
-void TKafkaTestClient::ProduceAsync(const TTopicPartition& topicPartition,
+i32 TKafkaTestClient::ProduceAsync(const TTopicPartition& topicPartition,
                                                             const std::vector<std::pair<TString, TString>>& keyValueMessages,
                                                             ui32 baseSequence,
                                                             const std::optional<TProducerInstanceId>& producerInstanceId,
@@ -359,6 +385,7 @@ void TKafkaTestClient::ProduceAsync(const TTopicPartition& topicPartition,
     }
 
     Write(*So, &header, &request, false);
+    return header.CorrelationId;
 }
 
 TMessagePtr<TProduceResponseData> TKafkaTestClient::ReadLastResult(i32 customCorrelationId) {
@@ -411,8 +438,6 @@ TMessagePtr<TListOffsetsResponseData> TKafkaTestClient::ListOffsets(std::vector<
 TMessagePtr<TJoinGroupResponseData> TKafkaTestClient::JoinGroup(std::vector<TString>& topics, TString& groupId, TString protocolName, i32 heartbeatTimeout, bool emptyMetadata) {
     Cerr << ">>>>> TJoinGroupRequestData\n";
 
-    TRequestHeaderData header = Header(NKafka::EApiKey::JOIN_GROUP, 9);
-
     TJoinGroupRequestData request;
     request.GroupId = groupId;
     request.ProtocolType = "consumer";
@@ -442,7 +467,14 @@ TMessagePtr<TJoinGroupResponseData> TKafkaTestClient::JoinGroup(std::vector<TStr
     }
 
     request.Protocols.push_back(protocol);
-    return WriteAndRead<TJoinGroupResponseData>(header, request);
+    return JoinGroup(request);
+}
+
+TMessagePtr<TJoinGroupResponseData> TKafkaTestClient::JoinGroup(TJoinGroupRequestData& request) {
+    return RetryWhileCoordinatorUnavailable([&] {
+        auto header = Header(NKafka::EApiKey::JOIN_GROUP, 9);
+        return WriteAndRead<TJoinGroupResponseData>(header, request);
+    });
 }
 
 TMessagePtr<TSyncGroupResponseData> TKafkaTestClient::SyncGroup(TString& memberId, ui64 generationId, TString& groupId, std::vector<NKafka::TSyncGroupRequestData::TSyncGroupRequestAssignment> assignments, TString& protocolName) {
@@ -672,16 +704,16 @@ TMessagePtr<TListGroupsResponseData> TKafkaTestClient::ListGroups(const std::vec
 
 TMessagePtr<TDescribeGroupsResponseData> TKafkaTestClient::DescribeGroups(TDescribeGroupsRequestData& request) {
     Cerr << ">>>>> TDescribeGroupsResponseData\n";
-    TRequestHeaderData header = Header(NKafka::EApiKey::DESCRIBE_GROUPS, 5);
-    return WriteAndRead<TDescribeGroupsResponseData>(header, request);
+    return RetryWhileCoordinatorUnavailable([&] {
+        auto header = Header(NKafka::EApiKey::DESCRIBE_GROUPS, 5);
+        return WriteAndRead<TDescribeGroupsResponseData>(header, request);
+    });
 }
 
 TMessagePtr<TDescribeGroupsResponseData> TKafkaTestClient::DescribeGroups(const std::vector<std::optional<TString>>& groups) {
-    Cerr << ">>>>> TDescribeGroupsResponseData\n";
-    TRequestHeaderData header = Header(NKafka::EApiKey::DESCRIBE_GROUPS, 5);
     TDescribeGroupsRequestData request;
     request.Groups = groups;
-    return WriteAndRead<TDescribeGroupsResponseData>(header, request);
+    return DescribeGroups(request);
 }
 
 TMessagePtr<TFindCoordinatorResponseData> TKafkaTestClient::FindCoordinator(const TString& key, i8 keyType) {

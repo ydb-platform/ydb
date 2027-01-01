@@ -4592,7 +4592,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
     }
 
     Y_UNIT_TEST(KafkaBalancingAfterServerlessMigration) {
-        TInsecureTestServer testServer("1", false, true, false, true, true, false, true);
+        TInsecureTestServer testServer;
 
         TString topicName = "/Root/topic-0";
         ui64 totalPartitions = 24;
@@ -5074,7 +5074,6 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         i32 rebalanceTimeout = 5000;
         i32 illegalGeneration = 10001;
 
-        TRequestHeaderData headerAJoin = clientA.Header(NKafka::EApiKey::JOIN_GROUP, 9);
         TJoinGroupRequestData joinReq;
         joinReq.GroupId = groupId;
         joinReq.ProtocolType = protocolType;
@@ -5100,9 +5099,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
         TJoinGroupRequestData joinReqA = joinReq;
         joinReqA.GroupInstanceId = "instanceA";
 
-        clientA.WriteToSocket(headerAJoin, joinReqA);
-
-        auto joinRespA = clientA.ReadResponse<TJoinGroupResponseData>(headerAJoin);
+        auto joinRespA = clientA.JoinGroup(joinReqA);
 
         UNIT_ASSERT_VALUES_EQUAL(joinRespA->ErrorCode, (TKafkaInt16)EKafkaErrors::NONE_ERROR);
         const std::vector<TSyncGroupRequestData::TSyncGroupRequestAssignment> assignments = clientA.MakeRangeAssignment(joinRespA, totalPartitions);
@@ -5173,9 +5170,6 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
             TString protocolType = "consumer";
             TString protocolName = "range";
 
-
-            TRequestHeaderData headerAJoin = client.Header(NKafka::EApiKey::JOIN_GROUP, 9);
-
             TJoinGroupRequestData joinReq1;
             joinReq1.GroupId = consumerName;
             joinReq1.ProtocolType = protocolType;
@@ -5201,9 +5195,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
             TJoinGroupRequestData joinReqA = joinReq1;
             joinReqA.GroupInstanceId = "instanceA";
 
-            client.WriteToSocket(headerAJoin, joinReqA);
-
-            auto joinRespA = client.ReadResponse<TJoinGroupResponseData>(headerAJoin);
+            auto joinRespA = client.JoinGroup(joinReqA);
 
             UNIT_ASSERT_VALUES_EQUAL(joinRespA->ErrorCode, (TKafkaInt16)EKafkaErrors::NONE_ERROR);
 
@@ -5581,7 +5573,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
     }
 
     Y_UNIT_TEST(TransactionsFailAfterEnablingServerlessTransactionsFlagAtRuntime) {
-        TInsecureTestServer testServer("1", false, true);
+        TInsecureTestServer testServer(TTestServerSettings{.EnableKafkaServerlessTransactions = false});
         testServer.KikimrServer->GetRuntime()->SetLogPriority(NKikimrServices::PERSQUEUE, NActors::NLog::PRI_ERROR);
         TKafkaTestClient kafkaClient(testServer.Port);
         NYdb::NTopic::TTopicClient pqClient(*testServer.Driver);
@@ -5645,7 +5637,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
     }
 
     Y_UNIT_TEST(BalancerRequestFailsAfterEnablingServerlessTransactionsFlagAtRuntime) {
-        TInsecureTestServer testServer("1", false, true);
+        TInsecureTestServer testServer(TTestServerSettings{.EnableKafkaServerlessTransactions = false});
         testServer.KikimrServer->GetRuntime()->SetLogPriority(NKikimrServices::PERSQUEUE, NActors::NLog::PRI_ERROR);
 
         TString topicName = TStringBuilder() << "/Root/topic-" << RandomNumber<ui64>();
@@ -5716,13 +5708,13 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
             // to part 1
             // checking all ProduceRequests recreation if WriteId is reused
 
-            kafkaClient.ProduceAsync({outputTopicName, 1}, {{std::to_string(i + totalTxns), "987"}}, i, producerInstanceId, transactionalId);
-            kafkaClient.ProduceAsync({outputTopicName, 1}, {{std::to_string(i + totalTxns * 3), "111"}}, i, producerInstanceId, transactionalId);
+            const auto correlationId1 = kafkaClient.ProduceAsync({outputTopicName, 1}, {{std::to_string(i + totalTxns), "987"}}, i, producerInstanceId, transactionalId);
+            const auto correlationId2 = kafkaClient.ProduceAsync({outputTopicName, 1}, {{std::to_string(i + totalTxns * 3), "111"}}, i, producerInstanceId, transactionalId);
 
-            auto out1ProduceResponse = kafkaClient.ReadLastResult(11 * i + 4);
+            auto out1ProduceResponse = kafkaClient.ReadLastResult(correlationId1);
             UNIT_ASSERT_VALUES_EQUAL_C(out1ProduceResponse->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR, TStringBuilder() << "Txn " << i + 1);
 
-            auto out2ProduceResponse = kafkaClient.ReadLastResult(11 * i + 5);
+            auto out2ProduceResponse = kafkaClient.ReadLastResult(correlationId2);
             UNIT_ASSERT_VALUES_EQUAL_C(out2ProduceResponse->Responses[0].PartitionResponses[0].ErrorCode, EKafkaErrors::NONE_ERROR, TStringBuilder() << "Txn " << i + 1);
 
             // init consumer
@@ -6293,7 +6285,7 @@ Y_UNIT_TEST_SUITE(KafkaProtocol) {
     }
 
     Y_UNIT_TEST(ProducerFencedInTransactionScenario) {
-        TInsecureTestServer testServer("1", false, true);
+        TInsecureTestServer testServer;
         TKafkaTestClient kafkaClient(testServer.Port);
         NYdb::NTopic::TTopicClient pqClient(*testServer.Driver);
         // use random values to avoid parallel execution problems

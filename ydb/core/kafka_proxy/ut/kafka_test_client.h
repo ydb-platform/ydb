@@ -106,7 +106,7 @@ class TKafkaTestClient {
                                                   ui32 baseSequence = 0,
                                                   const std::optional<TProducerInstanceId>& producerInstanceId = {},
                                                   const std::optional<TString>& transactionalId = {});
-        void ProduceAsync(const TTopicPartition& topicPartition,
+        i32 ProduceAsync(const TTopicPartition& topicPartition,
                             const std::vector<std::pair<TString, TString>>& keyValueMessages,
                             ui32 baseSequence,
                             const std::optional<TProducerInstanceId>& producerInstanceId,
@@ -116,6 +116,7 @@ class TKafkaTestClient {
 
         TMessagePtr<TListOffsetsResponseData> ListOffsets(std::vector<std::pair<i32,i64>>& partitions, const TString& topic, i8 isolationLevel = 0);
 
+        TMessagePtr<TJoinGroupResponseData> JoinGroup(TJoinGroupRequestData& request);
         TMessagePtr<TJoinGroupResponseData> JoinGroup(std::vector<TString>& topics, TString& groupId, TString protocolName, i32 heartbeatTimeout = 1000000, bool emptyMetadata = false);
 
         TMessagePtr<TSyncGroupResponseData> SyncGroup(TString& memberId, ui64 generationId, TString& groupId, std::vector<NKafka::TSyncGroupRequestData::TSyncGroupRequestAssignment> assignments, TString& protocolName);

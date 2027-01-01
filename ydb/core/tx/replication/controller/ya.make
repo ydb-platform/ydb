@@ -100,6 +100,7 @@ SRCS(
     worker_lag_expiry_queue.cpp
 )
 
+GENERATE_ENUM_SERIALIZATION(private_events.h)
 GENERATE_ENUM_SERIALIZATION(replication.h)
 
 END()

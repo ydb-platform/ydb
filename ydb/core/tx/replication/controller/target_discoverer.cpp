@@ -154,7 +154,7 @@ TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, c
     return {};
 }
 
-NKikimrSchemeOp::TModifyScheme MakeChangefeedRegistration(TPathId owner, ui64 revision, bool enabled) {
+NKikimrSchemeOp::TModifyScheme MakeChangefeedRegistration(const TPathId& owner, ui64 revision, bool enabled) {
     NKikimrSchemeOp::TModifyScheme tx;
     tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterReplication);
     tx.SetInternal(true);
@@ -595,7 +595,10 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    static constexpr ui64 ScanWakeup = 1;
+    enum EWakeupTag : ui64 {
+        RetryWakeup = 0,
+        ScanWakeup = 1,
+    };
 
     void RetryScan(ui32 idx) {
         if (ScanRetries.empty()) {
@@ -606,7 +609,7 @@ class TTargetDiscoverer: public TChangefeedDiscovery<TTargetDiscoverer> {
 
     void ScheduleRetry() {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
+            Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(RetryWakeup));
         }
     }
 
@@ -655,7 +658,7 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
+        const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner, ui64 discoveryRevision)
         : TChangefeedDiscovery(cdcOwner, discoveryRevision)
         , Parent(parent)
         , ReplicationId(rid)
@@ -731,7 +734,7 @@ private:
 }; // TTargetDiscoverer
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner, ui64 discoveryRevision)
+    const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner, ui64 discoveryRevision)
 {
     return new TTargetDiscoverer(parent, rid, proxy, config, cdcOwner, discoveryRevision);
 }

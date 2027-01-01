@@ -91,6 +91,7 @@ TEvPrivate::TEvCreateDstResult::~TEvCreateDstResult() = default;
 TString TEvPrivate::TEvCreateDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody()
         << " DstPathId: " << DstPathId
+        << " CdcFailure: " << CdcFailure
     << " }";
 }
 

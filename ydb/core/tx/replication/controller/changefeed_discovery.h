@@ -8,7 +8,7 @@
 
 namespace NKikimr::NReplication::NController {
 
-NKikimrSchemeOp::TModifyScheme MakeChangefeedRegistration(TPathId owner, ui64 revision, bool enabled);
+NKikimrSchemeOp::TModifyScheme MakeChangefeedRegistration(const TPathId& owner, ui64 revision, bool enabled);
 
 // Register the handoff requirement before the controller persists the discovered targets.
 template <typename TDerived>
@@ -16,7 +16,7 @@ class TChangefeedDiscovery: public TDstSchemeTxActor<TDerived> {
     friend class TDstSchemeTxActor<TDerived>;
 
 protected:
-    TChangefeedDiscovery(TPathId owner, ui64 revision)
+    TChangefeedDiscovery(const TPathId& owner, ui64 revision)
         : CdcOwner(owner)
         , SchemeShardId(owner.OwnerId)
         , DiscoveryRevision(revision)

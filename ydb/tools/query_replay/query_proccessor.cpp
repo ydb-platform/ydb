@@ -78,7 +78,7 @@ public:
     void Handle(TQueryReplayEvents::TEvQueryResolveResult::TPtr& ev) {
         if (!ev->Get()->DataQueryResult.IsSuccess()) {
             Cerr << "Failed to resolve query data " << ev->Get()->DataQueryResult.GetIssues().ToString() << Endl;
-            Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(false));
+            Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(TQueryReplayEvents::QrInternalError));
             PassAway();
             return;
         }
@@ -87,7 +87,7 @@ public:
         TResultSetParser parser(resultSet);
         if (!parser.TryNextRow()) {
             Cout << "Query data not foud " << QueryId << Endl;
-            Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(true));
+            Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(TQueryReplayEvents::Success));
             PassAway();
             return;
         }
@@ -171,11 +171,12 @@ public:
     }
 
     void Handle(TQueryReplayEvents::TEvCompileResponse::TPtr& ev) {
-        if (ev->Get()->Status != TQueryReplayEvents::Success) {
-            WriteQueryStats(ev->Get()->Status, ev->Get()->Message);
+        const auto status = ev->Get()->Status;
+        if (status != TQueryReplayEvents::Success && status != TQueryReplayEvents::SkippedIndexSchemaRace) {
+            WriteQueryStats(status, ev->Get()->Message);
         }
 
-        Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(ev->Get()->Success));
+        Send(OwnerId, new TQueryReplayEvents::TEvQueryProcessorResult(status));
     }
 
 public:

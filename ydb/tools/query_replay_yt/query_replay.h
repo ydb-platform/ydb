@@ -99,6 +99,7 @@ struct TQueryReplayEvents {
         WriteColumnsMismatch,
         UncategorizedPlanMismatch,
         MissingTableMetadata,
+        SkippedIndexSchemaRace,
         UncategorizedFailure,
         // Abort of the replay tool itself (YQL_ENSURE / yexception), not a product error.
         QrInternalError,

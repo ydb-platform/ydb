@@ -64,12 +64,14 @@ struct TQueryReplayStats {
     std::atomic<ui32> TotalQueries;
     std::atomic<ui32> CompilationErrors;
     std::atomic<ui32> CompilationSuccess;
+    std::atomic<ui32> SkippedIndexSchemaRaces;
     std::atomic<bool> ReplayComplete;
 
     TQueryReplayStats()
         : TotalQueries(0)
         , CompilationErrors(0)
         , CompilationSuccess(0)
+        , SkippedIndexSchemaRaces(0)
         , ReplayComplete(false)
     {
     }
@@ -78,20 +80,20 @@ struct TQueryReplayStats {
         TotalQueries.fetch_add(val);
     }
 
-    void OnSuccess() {
-        ++CompilationSuccess;
-    }
-
-    void OnFailure() {
-        ++CompilationErrors;
-    }
-
     ui32 GetTotalCount() {
         return TotalQueries.load();
     }
 
     ui32 GetCompletedCount() {
+        return GetSuccessCount() + GetErrorsCount() + GetSkippedIndexSchemaRaceCount();
+    }
+
+    ui32 GetSuccessCount() {
         return CompilationSuccess.load();
+    }
+
+    ui32 GetSkippedIndexSchemaRaceCount() {
+        return SkippedIndexSchemaRaces.load();
     }
 
     ui32 GetErrorsCount() {
@@ -138,15 +140,6 @@ struct TQueryReplayEvents {
         }
     };
 
-    struct TEvQueryProcessorResult: public NActors::TEventLocal<TEvQueryProcessorResult, EvQueryProcessorResult> {
-        bool Success;
-
-        TEvQueryProcessorResult(bool success)
-            : Success(success)
-        {
-        }
-    };
-
     struct TEvQueryResolveResult: public NActors::TEventLocal<TEvQueryResolveResult, EvQueryResolveResult> {
         NYdb::NTable::TDataQueryResult DataQueryResult;
 
@@ -160,6 +153,7 @@ struct TQueryReplayEvents {
         Success,
         CompileError,
         CompileTimeout,
+        SkippedIndexSchemaRace,
         TableMissing,
         ExtraReadingOldEngine,
         ExtraReadingNewEngine,
@@ -174,15 +168,18 @@ struct TQueryReplayEvents {
         Unspecified,
     };
 
-    struct TEvCompileResponse: public NActors::TEventLocal<TEvCompileResponse, EvCompileResponse> {
-        bool Success;
-        TCheckQueryPlanStatus Status = Unspecified;
-        TString Message;
+    struct TEvQueryProcessorResult: public NActors::TEventLocal<TEvQueryProcessorResult, EvQueryProcessorResult> {
+        TCheckQueryPlanStatus Status;
 
-        TEvCompileResponse(bool success)
-            : Success(success)
+        explicit TEvQueryProcessorResult(TCheckQueryPlanStatus status)
+            : Status(status)
         {
         }
+    };
+
+    struct TEvCompileResponse: public NActors::TEventLocal<TEvCompileResponse, EvCompileResponse> {
+        TCheckQueryPlanStatus Status = Unspecified;
+        TString Message;
     };
 };
 

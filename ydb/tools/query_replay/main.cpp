@@ -170,7 +170,8 @@ int main(int argc, char** argv) {
 
     app.Stop();
     Cout << "Total run queries: " << app.QueryReplayStats->GetTotalCount() << Endl;
-    Cout << "Successful queries: " << app.QueryReplayStats->GetCompletedCount() << Endl;
+    Cout << "Successful queries: " << app.QueryReplayStats->GetSuccessCount() << Endl;
+    Cout << "Skipped index schema races: " << app.QueryReplayStats->GetSkippedIndexSchemaRaceCount() << Endl;
     Cout << "Failed queries: " << app.QueryReplayStats->GetErrorsCount() << Endl;
 
     return (ShouldContinue.GetReturnCode() != 0 || app.QueryReplayStats->GetErrorsCount() > 0) ? 1 : 0;

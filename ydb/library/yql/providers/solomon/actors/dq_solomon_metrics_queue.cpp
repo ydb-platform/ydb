@@ -17,21 +17,7 @@
 
 #include <algorithm>
 
-#define LOG_E(name, stream)                                                   \
-    LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, \
-        name << ": " << this->SelfId() << ", queued metrics: " << this->Metrics.size() << ". " << stream)
-#define LOG_W(name, stream)                                                  \
-    LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, \
-        name << ": " << this->SelfId() << ", queued metrics: " << this->Metrics.size() << ". " << stream)
-#define LOG_I(name, stream)                                                  \
-    LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, \
-        name << ": " << this->SelfId() << ", queued metrics: " << this->Metrics.size() << ". " << stream)
-#define LOG_D(name, stream)                                                   \
-    LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, \
-        name << ": " << this->SelfId() << ", queued metrics: " << this->Metrics.size() << ". " << stream)
-#define LOG_T(name, stream)                                                   \
-    LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, \
-        name << ": " << this->SelfId() << ", queued metrics: " << this->Metrics.size() << ". " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -114,7 +100,10 @@ public:
     void Bootstrap() {
         Schedule(PoisonTimeout, new NActors::TEvents::TEvPoison());
 
-        LOG_I("TDqSolomonMetricsQueueActor", "Bootstrap there are metrics to list, consumersCount=" << ConsumersCount);
+        YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued Bootstrap there are metrics to list",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"consumersCount", ConsumersCount});
         Become(&TDqSolomonMetricsQueueActor::ThereAreMetricsToListState);
 
         NSo::TSelectors selectors;
@@ -340,13 +329,19 @@ private:
         ConnectedConsumers.insert(ev->Sender);
         if (const auto [it, inserted] = UpdatedConsumers.emplace(ev->Sender); inserted) {
             const ui64 delta = ev->Get()->Record.GetConsumersCountDelta();
-            LOG_D("TDqSolomonMetricsQueueActor",
-                "HandleUpdateConsumersCount Reducing ConsumersCount by " << delta << ", received from " << ev->Sender);
+            YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued HandleUpdateConsumersCount Reducing ConsumersCount by received",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()},
+                {"delta", delta},
+                {"#_ev->Sender", ev->Sender});
             if (delta <= ConsumersCount) {
                 ConsumersCount -= delta;
             } else {
-                LOG_E("TDqSolomonMetricsQueueActor",
-                    "HandleUpdateConsumersCount delta=" << delta << " exceeds ConsumersCount=" << ConsumersCount << ", clamping to 0");
+                YDB_LOG_ERROR("TDqSolomonMetricsQueueActor queued HandleUpdateConsumersCount exceeds clamping to 0",
+                    {"#_this->SelfId", this->SelfId()},
+                    {"metrics", this->Metrics.size()},
+                    {"delta", delta},
+                    {"consumersCount", ConsumersCount});
                 ConsumersCount = 0;
             }
         }
@@ -359,17 +354,23 @@ private:
         }
         ConnectedConsumers.insert(ev->Sender);
         if (HasEnoughToSend()) {
-            LOG_I("TDqSolomonMetricsQueueActor", "HandleGetNextBatch has enough metrics to send, trying to send them");
+            YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued HandleGetNextBatch has enough metrics to send, trying to send them",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()});
             TrySendMetrics(ev->Sender, ev->Get()->Record.GetTransportMeta());
         } else {
-            LOG_I("TDqSolomonMetricsQueueActor", "HandleGetNextBatch doesn't have enough to send, trying to fetch");
+            YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued HandleGetNextBatch doesn't have enough to send, trying to fetch",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()});
             ScheduleRequest(ev->Sender, ev->Get()->Record.GetTransportMeta());
             TryFetch();
         }
     }
 
     void HandleNextLabelsListingChunkReceived(TEvPrivatePrivate::TEvNextLabelsListingChunkReceived::TPtr& ev) {
-        LOG_D("TDqSolomonMetricsQueueActor", "HandleNextLabelsListingChunkReceived");
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued HandleNextLabelsListingChunkReceived",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         auto& batch = *ev->Get();
         CurrentInflight--;
         DownloadedBytes += batch.Response.DownloadedBytes;
@@ -433,7 +434,9 @@ private:
     }
 
     void HandleNextMetricsListingChunkReceived(TEvPrivatePrivate::TEvNextMetricsListingChunkReceived::TPtr& ev) {
-        LOG_D("TDqSolomonMetricsQueueActor", "HandleNextMetricsListingChunkReceived");
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued HandleNextMetricsListingChunkReceived",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         auto& batch = *ev->Get();
         CurrentInflight--;
         DownloadedBytes += batch.Response.DownloadedBytes;
@@ -451,7 +454,9 @@ private:
     }
 
     void HandleRoundRobinStageTimeout() {
-        LOG_T("TDqSolomonMetricsQueueActor", "Handle round robin stage timeout");
+        YDB_LOG_TRACE("TDqSolomonMetricsQueueActor queued Handle round robin stage timeout",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         if (!RoundRobinStageFinished) {
             RoundRobinStageFinished = true;
             AnswerPendingRequests();
@@ -464,10 +469,14 @@ private:
         // consumers are alive, we can safely ignore the timeout and let the normal
         // shutdown path run.
         if (ConnectedConsumers.size() == ConsumersCount) {
-            LOG_D("TDqSolomonMetricsQueueActor", "HandlePoison: consumers are active, ignoring PoisonTimeout");
+            YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued HandlePoison: consumers are active, ignoring PoisonTimeout",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()});
             return;
         }
-        LOG_I("TDqSolomonMetricsQueueActor", "HandlePoison: no consumer messages received, shutting down");
+        YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued HandlePoison: no consumer messages received, shutting down",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         AnswerPendingRequests();
         PassAway();
     }
@@ -477,7 +486,9 @@ private:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        LOG_T("TDqSolomonMetricsQueueActor", "HandleGetNextBatchForEmptyState giving away rest of Objects");
+        YDB_LOG_TRACE("TDqSolomonMetricsQueueActor queued HandleGetNextBatchForEmptyState giving away rest of Objects",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         TrySendMetrics(ev->Sender, ev->Get()->Record.GetTransportMeta());
     }
 
@@ -486,7 +497,9 @@ private:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        LOG_D("TDqSolomonMetricsQueueActor", "HandleGetNextBatchForErrorState sending issues");
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued HandleGetNextBatchForErrorState sending issues",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         GetConsumerQueue(ev->Sender).Send(new TEvSolomonProvider::TEvMetricsReadError(*MaybeIssues, ev->Get()->Record.GetTransportMeta()));
         TryFinish(ev->Sender, ev->Get()->Record.GetTransportMeta().GetSeqNo());
     }
@@ -495,8 +508,12 @@ private:
         if (!CheckConsumerEvent(ev)) {
             return;
         }
-        LOG_I("TDqSolomonMetricsQueueActor", "HandleConsumerFinished from " << ev->Sender << ", " << FinishedConsumers.size() + 1 << "/"
-                                                                            << ConsumersCount << " consumers finished");
+        YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued HandleConsumerFinished from / consumers finished",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"#_ev->Sender", ev->Sender},
+            {"#_FinishedConsumers.size() + 1", FinishedConsumers.size() + 1},
+            {"consumersCount", ConsumersCount});
         ConnectedConsumers.insert(ev->Sender);
         FinishedConsumers.insert(ev->Sender);
         MaybeFinish();
@@ -506,7 +523,10 @@ private:
         for (auto& [consumer, queue] : ConsumerQueues) {
             queue.Events.Unsubscribe();
         }
-        LOG_I("TDqSolomonMetricsQueueActor", "PassAway, processed " << ProcessedMetrics << " metrics");
+        YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued PassAway, processed metrics",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"processedMetrics", ProcessedMetrics});
         // Explicitly cancel all in-flight gRPC requests before the actor dies.
         // ~TSolomonAccessorClient() calls GrpcClient->Stop() which drains the
         // completion queue; doing it here ensures cancellation happens before
@@ -517,16 +537,23 @@ private:
 
     void TransitToErrorState() {
         Y_ENSURE(MaybeIssues.Defined());
-        LOG_I("TDqSolomonMetricsQueueActor", "TransitToErrorState an error occurred, sending issues");
+        YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued TransitToErrorState an error occurred, sending issues",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         AnswerPendingRequests();
         Metrics.clear();
         Become(&TDqSolomonMetricsQueueActor::AnErrorOccurredState);
     }
 
     void SaveRetrievedResults(const NSo::TListMetricsResponse& response) {
-        LOG_T("TDqSolomonMetricsQueueActor", "SaveRetrievedResults");
+        YDB_LOG_TRACE("TDqSolomonMetricsQueueActor queued SaveRetrievedResults",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
 
-        LOG_D("TDqSolomonMetricsQueueActor", "SaveRetrievedResults saving: " << response.Result.Metrics.size() << " metrics");
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued SaveRetrievedResults metrics",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"saving", response.Result.Metrics.size()});
         for (const auto& metric : response.Result.Metrics) {
             NSo::MetricQueue::TMetric protoMetric;
             protoMetric.SetType(metric.Type);
@@ -537,13 +564,19 @@ private:
 
     bool TryFetch() {
         if (CurrentInflight >= MaxApiInflight) {
-            LOG_D("TDqSolomonMetricsQueueActor",
-                "TryFetch can't start fetching, have " << CurrentInflight << " inflight requests, current limit: " << MaxApiInflight);
+            YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued TryFetch can't start fetching, have inflight requests, current",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()},
+                {"currentInflight", CurrentInflight},
+                {"limit", MaxApiInflight});
             return false;
         }
 
         if (PendingLabelRequests.empty() && PendingListingRequests.empty()) {
-            LOG_D("TDqSolomonMetricsQueueActor", "TryFetch doesn't have anything to fetch yet, current inflight: " << CurrentInflight);
+            YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued TryFetch doesn't have anything to fetch yet, current",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()},
+                {"inflight", CurrentInflight});
 
             if (!CurrentInflight) {
                 Become(&TDqSolomonMetricsQueueActor::NoMoreMetricsState);
@@ -553,12 +586,17 @@ private:
         }
 
         if (Metrics.size() >= PrefetchSize) {
-            LOG_D("TDqSolomonMetricsQueueActor",
-                "TryFetch can't start fetching, have " << Metrics.size() << " metrics stored, current limit: " << PrefetchSize);
+            YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued TryFetch can't start fetching, have metrics stored, current",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()},
+                {"#_Metrics.size", Metrics.size()},
+                {"limit", PrefetchSize});
             return false;
         }
 
-        LOG_D("TDqSolomonMetricsQueueActor", "TryFetch fetching metrics");
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued TryFetch fetching metrics",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()});
         Fetch();
         return true;
     }
@@ -646,10 +684,14 @@ private:
 
     void TrySendMetrics(const NActors::TActorId& consumer, const NDqProto::TMessageTransportMeta& transportMeta) {
         if (CanSendToConsumer(consumer)) {
-            LOG_I("TDqSolomonMetricsQueueActor", "TrySendMetrics can send metrics to consumer");
+            YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued TrySendMetrics can send metrics to consumer",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()});
             SendMetrics(consumer, transportMeta);
         } else {
-            LOG_I("TDqSolomonMetricsQueueActor", "TrySendMetrics can't send metrics to consumer, scheduling request");
+            YDB_LOG_INFO("TDqSolomonMetricsQueueActor queued TrySendMetrics can't send metrics to consumer, scheduling request",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()});
             ScheduleRequest(consumer, transportMeta);
         }
     }
@@ -667,7 +709,11 @@ private:
         while (TryFetch()) {
         }
 
-        LOG_D("TDqSolomonMetricsQueueActor", "SendMetrics Sending " << result.size() << " metrics to consumer with id " << consumer);
+        YDB_LOG_DEBUG("TDqSolomonMetricsQueueActor queued SendMetrics Sending metrics to consumer with id",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"#_result.size", result.size()},
+            {"consumer", consumer});
         GetConsumerQueue(consumer).Send(
             new TEvSolomonProvider::TEvMetricsBatch(std::move(result), HasNoMoreItems(), DownloadedBytes, transportMeta));
         DownloadedBytes = 0;
@@ -689,10 +735,17 @@ private:
     }
 
     void TryFinish(const NActors::TActorId& consumer, ui64 seqNo) {
-        LOG_T("TDqSolomonMetricsQueueActor",
-            "TryFinish from consumer " << consumer << ", " << FinishedConsumers.size() << " consumers already finished, seqNo=" << seqNo);
+        YDB_LOG_TRACE("TDqSolomonMetricsQueueActor queued TryFinish from consumer consumers already finished",
+            {"#_this->SelfId", this->SelfId()},
+            {"metrics", this->Metrics.size()},
+            {"consumer", consumer},
+            {"#_FinishedConsumers.size", FinishedConsumers.size()},
+            {"seqNo", seqNo});
         if (auto it = FinishingConsumerToLastSeqNo.find(consumer); it != FinishingConsumerToLastSeqNo.end()) {
-            LOG_T("TDqSolomonMetricsQueueActor", "TryFinish FinishingConsumerToLastSeqNo=" << FinishingConsumerToLastSeqNo[consumer]);
+            YDB_LOG_TRACE("TDqSolomonMetricsQueueActor queued TryFinish",
+                {"#_this->SelfId", this->SelfId()},
+                {"metrics", this->Metrics.size()},
+                {"finishingConsumerToLastSeqNo", FinishingConsumerToLastSeqNo[consumer]});
             if (it->second < seqNo || SelfId().NodeId() == consumer.NodeId()) {
                 FinishedConsumers.insert(consumer);
                 MaybeFinish();

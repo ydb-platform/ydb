@@ -2,11 +2,7 @@
 
 #include <ydb/library/actors/core/log.h>
 
-#define LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << "Watermarks. " << s)
-#define LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << "Watermarks. " << s)
-#define LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << "Watermarks. " << s)
-#define LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << "Watermarks. " << s)
-#define LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << "Watermarks. " << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -33,27 +29,41 @@ void TDqComputeActorWatermarks::RegisterAsyncInput(ui64 inputId, TDuration idleT
 
 void TDqComputeActorWatermarks::RegisterInput(ui64 inputId, bool isChannel, TDuration idleTimeout, TInstant systemTime)
 {
-    LOG_D("Register " << (isChannel ? "channel" : "async input") << " " << inputId << ", idle timeout: " << idleTimeout);
+    YDB_LOG_DEBUG("Watermarks. Register idle",
+        {"logPrefix", GetLogPrefix()},
+        {"#_num_0", (isChannel ? "channel" : "async input")},
+        {"inputId", inputId},
+        {"timeout", idleTimeout});
     auto registered = Impl.RegisterInput(TInputKey{ inputId, isChannel }, systemTime, idleTimeout);
     if (!registered) {
-        LOG_E("Repeated registration " << inputId << " " << (isChannel ? "channel" : "async input"));
+        YDB_LOG_ERROR("Watermarks. Repeated registration",
+            {"logPrefix", GetLogPrefix()},
+            {"inputId", inputId},
+            {"#_num_0", (isChannel ? "channel" : "async input")});
     }
 }
 
 void TDqComputeActorWatermarks::UnregisterInputChannel(ui64 inputId, bool silent) {
-    LOG_D("Unregister input channel " << inputId);
+    YDB_LOG_DEBUG("Watermarks. Unregister input channel",
+        {"logPrefix", GetLogPrefix()},
+        {"inputId", inputId});
     UnregisterInput(inputId, true, silent);
 }
 
 void TDqComputeActorWatermarks::UnregisterAsyncInput(ui64 inputId, bool silent) {
-    LOG_D("Unregister async input " << inputId);
+    YDB_LOG_DEBUG("Watermarks. Unregister async input",
+        {"logPrefix", GetLogPrefix()},
+        {"inputId", inputId});
     UnregisterInput(inputId, false, silent);
 }
 
 void TDqComputeActorWatermarks::UnregisterInput(ui64 inputId, bool isChannel, bool silent) {
     auto result = Impl.UnregisterInput(TInputKey{ inputId, isChannel });
     if (!result && !silent) {
-        LOG_E("Unregistered " << (isChannel ? "input channel" : "async input") << " " << inputId << " was not found");
+        YDB_LOG_ERROR("Watermarks. Unregistered was not found",
+            {"logPrefix", GetLogPrefix()},
+            {"#_num_0", (isChannel ? "input channel" : "async input")},
+            {"inputId", inputId});
     }
 }
 
@@ -66,7 +76,11 @@ bool TDqComputeActorWatermarks::NotifyAsyncInputWatermarkReceived(ui64 inputId, 
 }
 
 bool TDqComputeActorWatermarks::NotifyInputWatermarkReceived(ui64 inputId, bool isChannel, TInstant watermark, TInstant systemTime) {
-    LOG_T((isChannel ? "Channel " : "Async input ") << inputId << " notified about watermark " << watermark);
+    YDB_LOG_TRACE("Watermarks. notified about watermark",
+        {"logPrefix", GetLogPrefix()},
+        {"#_num_0", (isChannel ? "Channel " : "Async input ")},
+        {"inputId", inputId},
+        {"watermark", watermark});
     if (MaxWatermark < watermark) {
         MaxWatermark = watermark;
     }
@@ -85,15 +99,23 @@ bool TDqComputeActorWatermarks::NotifyWatermarkWasSent(TInstant watermark) {
         return TStringBuilder() << "Output notified about watermark '" << watermark << "'";
     };
 
-    LOG_T(logPrefix());
+    YDB_LOG_TRACE("Watermarks",
+        {"logPrefix", GetLogPrefix()},
+        {"logPrefix", logPrefix()});
 
     if (watermark < PendingWatermark) {
-        LOG_D(logPrefix() << " before '" << PendingWatermark << "'");
+        YDB_LOG_DEBUG("Watermarks. before",
+            {"logPrefix", GetLogPrefix()},
+            {"logPrefix", logPrefix()},
+            {"pendingWatermark", PendingWatermark});
         return false;
     }
 
     if (watermark > PendingWatermark) {
-        LOG_E(logPrefix() << " when '" << PendingWatermark << "' was expected");
+        YDB_LOG_ERROR("Watermarks. when was expected",
+            {"logPrefix", GetLogPrefix()},
+            {"logPrefix", logPrefix()},
+            {"pendingWatermark", PendingWatermark});
         // We will try to ignore this error, but something strange happened
         return false;
     }
@@ -134,7 +156,9 @@ bool TDqComputeActorWatermarks::ProcessIdlenessCheck(TInstant notifyTime) {
 }
 
 void TDqComputeActorWatermarks::PopPendingWatermark() {
-    LOG_T("Watermark " << *PendingWatermark << " was popped. ");
+    YDB_LOG_TRACE("Watermarks. Watermark was popped",
+        {"logPrefix", GetLogPrefix()},
+        {"#_*PendingWatermark", *PendingWatermark});
     PendingWatermark = Nothing();
 }
 

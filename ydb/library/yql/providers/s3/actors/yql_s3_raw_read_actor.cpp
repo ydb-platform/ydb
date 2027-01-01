@@ -14,21 +14,7 @@
 
 #include <queue>
 
-#define LOG_E(name, stream) \
-    LOG_ERROR_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_W(name, stream) \
-    LOG_WARN_S(             \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_I(name, stream) \
-    LOG_INFO_S(             \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_D(name, stream) \
-    LOG_DEBUG_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_T(name, stream) \
-    LOG_TRACE_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -109,8 +95,12 @@ public:
                 Credentials, Pattern, PatternVariant, NYql::NS3Lister::ES3PatternType::Wildcard, AllowLocalFiles));
         }
 
-        LOG_D("TS3ReadActor",
-            "Bootstrap" << ", InputIndex: " << InputIndex << ", FileQueue: " << FileQueueActor << (UseRuntimeListing ? " (remote)" : " (local"));
+        YDB_LOG_DEBUG("TS3ReadActor Bootstrap",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"inputIndex", InputIndex},
+            {"fileQueue", FileQueueActor},
+            {"#_num_0", (UseRuntimeListing ? " (remote)" : " (local")});
 
         FileQueueEvents.Init(TxId, SelfId(), SelfId(), /* eventQueueId */ 0, /* keepAlive */ false, /* useConnect */ true, /* ordered */ false);
         FileQueueEvents.OnNewRecipientId(FileQueueActor);
@@ -156,7 +146,12 @@ public:
         auto id = object.GetPathIndex();
         const TString requestId = CreateGuidAsString();
         const auto& authInfo = Credentials.GetAuthInfo();
-        LOG_D("TS3ReadActor", "Download: " << url << ", ID: " << id << ", request id: [" << requestId << "]");
+        YDB_LOG_DEBUG("TS3ReadActor request id",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"download", url},
+            {"ID", id},
+            {"requestId", requestId});
         Gateway->Download(NS3Util::UrlEscapeRet(url), IHTTPGateway::MakeYcHeaders(requestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(),
                                                           authInfo.GetAwsSigV4()), 0U, std::min(object.GetSize(), SizeLimit),
             std::bind(&TS3ReadActor::OnDownloadFinished, ActorSystem, SelfId(), requestId, std::placeholders::_1, id, object.GetPath()), {},
@@ -243,7 +238,10 @@ private:
         ListedFiles += objectBatch.GetObjectPaths().size();
         IsFileQueueEmpty = objectBatch.GetNoMoreFiles();
         if (IsFileQueueEmpty && !IsConfirmedFileQueueFinish) {
-            LOG_D("TS3ReadActor", "Confirm finish to " << FileQueueActor);
+            YDB_LOG_DEBUG("TS3ReadActor Confirm finish",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"fileQueueActor", FileQueueActor});
             SendPathBatchRequest();
             IsConfirmedFileQueueFinish = true;
         }
@@ -266,13 +264,19 @@ private:
 
         IsFileQueueEmpty = true;
         if (!IsConfirmedFileQueueFinish) {
-            LOG_D("TS3ReadActor", "Confirm finish (with errors) to " << FileQueueActor);
+            YDB_LOG_DEBUG("TS3ReadActor Confirm finish (with errors)",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"fileQueueActor", FileQueueActor});
             SendPathBatchRequest();
             IsConfirmedFileQueueFinish = true;
         }
         TIssues issues;
         IssuesFromMessage(result->Get()->Record.GetIssues(), issues);
-        LOG_E("TS3ReadActor", "Error while object listing, details: TEvObjectPathReadError: " << issues.ToOneLineString());
+        YDB_LOG_ERROR("TS3ReadActor Error while object listing, details",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"TEvObjectPathReadError", issues.ToOneLineString()});
         issues = NS3Util::AddParentIssue(TStringBuilder{} << "Error while object listing", std::move(issues));
         OnFatalError(std::move(issues), result->Get()->Record.GetFatalCode());
     }
@@ -346,8 +350,14 @@ private:
         const auto path = result->Get()->Path;
         const auto httpCode = result->Get()->Result.HttpResponseCode;
         const auto requestId = result->Get()->RequestId;
-        LOG_D("TS3ReadActor", "ID: " << id << ", Path: " << path << ", read size: " << result->Get()->Result.size()
-                                     << ", HTTP response code: " << httpCode << ", request id: [" << requestId << "]");
+        YDB_LOG_DEBUG("TS3ReadActor read HTTP response request id",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"ID", id},
+            {"path", path},
+            {"size", result->Get()->Result.size()},
+            {"code", httpCode},
+            {"requestId", requestId});
         if (200 == httpCode || 206 == httpCode) {
             auto size = result->Get()->Result.size();
 
@@ -394,8 +404,13 @@ private:
         auto id = result->Get()->PathIndex;
         const auto requestId = result->Get()->RequestId;
         const auto path = result->Get()->Path;
-        LOG_W("TS3ReadActor", "Error while reading file " << path << ", details: ID: " << id << ", TEvReadError: "
-                                                          << result->Get()->Error.ToOneLineString() << ", request id: [" << requestId << "]");
+        YDB_LOG_WARN("TS3ReadActor Error while reading file details: request id",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"path", path},
+            {"ID", id},
+            {"TEvReadError", result->Get()->Error.ToOneLineString()},
+            {"requestId", requestId});
         auto issues =
             NS3Util::AddParentIssue(TStringBuilder{} << "Error while reading file " << path << " with request id [" << requestId << "]",
                 TIssues{ result->Get()->Error });
@@ -407,17 +422,25 @@ private:
     }
 
     void Handle(NActors::TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
-        LOG_T("TS3ReadActor", "Handle disconnected FileQueue " << ev->Get()->NodeId);
+        YDB_LOG_TRACE("TS3ReadActor Handle disconnected FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         FileQueueEvents.HandleNodeDisconnected(ev->Get()->NodeId);
     }
 
     void Handle(NActors::TEvInterconnect::TEvNodeConnected::TPtr& ev) {
-        LOG_T("TS3ReadActor", "Handle connected FileQueue " << ev->Get()->NodeId);
+        YDB_LOG_TRACE("TS3ReadActor Handle connected FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         FileQueueEvents.HandleNodeConnected(ev->Get()->NodeId);
     }
 
     void Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
-        LOG_T("TS3ReadActor", "Handle undelivered FileQueue ");
+        YDB_LOG_TRACE("TS3ReadActor Handle undelivered FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         if (FileQueueEvents.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
             return;
         }
@@ -430,7 +453,9 @@ private:
 
     // IActor & IDqComputeActorAsyncInput
     void PassAway() override {   // Is called from Compute Actor
-        LOG_D("TS3ReadActor", "PassAway");
+        YDB_LOG_DEBUG("TS3ReadActor PassAway",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
 
         if (Counters) {
             QueueDataSize->Sub(QueueTotalDataSize);

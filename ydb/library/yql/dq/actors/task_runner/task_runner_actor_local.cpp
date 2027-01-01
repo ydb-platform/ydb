@@ -22,13 +22,9 @@
 #include <ydb/library/yql/dq/actors/spilling/spiller_factory.h>
 #include <yql/essentials/minikql/mkql_watermark.h>
 
-#define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::DQ_TASK_RUNNER, "SelfId: " << SelfId() << ", TxId: " << TxId << ", task: " << TaskId << ". " << stream)
-#define LOG_W(stream) LOG_WARN_S (*TlsActivationContext, NKikimrServices::DQ_TASK_RUNNER, "SelfId: " << SelfId() << ", TxId: " << TxId << ", task: " << TaskId << ". " << stream)
-#define LOG_I(stream) LOG_INFO_S (*TlsActivationContext, NKikimrServices::DQ_TASK_RUNNER, "SelfId: " << SelfId() << ", TxId: " << TxId << ", task: " << TaskId << ". " << stream)
-#define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::DQ_TASK_RUNNER, "SelfId: " << SelfId() << ", TxId: " << TxId << ", task: " << TaskId << ". " << stream)
-#define LOG_T(stream) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::DQ_TASK_RUNNER, "SelfId: " << SelfId() << ", TxId: " << TxId << ", task: " << TaskId << ". " << stream)
-
 using namespace NActors;
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::DQ_TASK_RUNNER
 
 namespace NYql::NDq {
 
@@ -206,7 +202,11 @@ private:
                         TaskRunner->GetSink(sinkId)->Push(NDqProto::TCheckpoint(ev->Get()->CheckpointRequest->Checkpoint));
                     }
                 } catch (const std::exception& e) {
-                    LOG_E("Failed to save state: " << e.what());
+                    YDB_LOG_ERROR("Failed to save state",
+                        {"selfId", SelfId()},
+                        {"txId", TxId},
+                        {"taskId", TaskId},
+                        {"ex", e.what()});
                     mkqlProgramState = nullptr;
                 }
                 StartResumeByCheckpoint();
@@ -302,7 +302,11 @@ private:
         auto wasFinished = ev->Get()->WasFinished;
         if (wasFinished) {
             channel->Finish();
-            LOG_I("output channel with id [" << channelId << "] finished prematurely");
+            YDB_LOG_INFO("Output channel finished prematurely",
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"channelId", channelId});
         }
         int maxChunks = std::numeric_limits<int>::max();
         bool changed = false;
@@ -370,7 +374,11 @@ private:
 
     void MaybeResumeByCheckpoint() {
         if (UnsentCheckpoints > 0) {
-            LOG_T("Pending " << UnsentCheckpoints << " checkpoints to be sent");
+            YDB_LOG_TRACE("Pending checkpoints to be sent",
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"unsentCheckpoints", UnsentCheckpoints});
             return;
         }
         for (const auto& inputId : InputsWithCheckpoints) {
@@ -419,7 +427,11 @@ private:
         ParentId = ev->Sender;
         auto settings = NDq::TDqTaskSettings(&ev->Get()->Task);
         TaskRunner = Factory(Alloc, settings, ev->Get()->StatsMode, [this](const TString& message) {
-            LOG_D(message);
+            YDB_LOG_TRACE(message,
+                {"selfId", SelfId()},
+                {"txId", TxId},
+                {"taskId", TaskId},
+                {"unsentCheckpoints", UnsentCheckpoints});
         });
 
         auto& inputs = settings.GetInputs();
@@ -520,7 +532,11 @@ private:
         } else {
             err << ", quota manager NOT assigned";
         }
-        LOG_E("TMemoryLimitExceededException: " << err);
+        YDB_LOG_ERROR("TMemoryLimitExceededException",
+            {"selfId", SelfId()},
+            {"txId", TxId},
+            {"taskId", TaskId},
+            {"err", err});
         TIssue issue(err);
         SetIssueCode(TIssuesIds::KIKIMR_PRECONDITION_FAILED, issue);
         return MakeHolder<TEvDq::TEvAbortExecution>(isHardLimit ? NYql::NDqProto::StatusIds::LIMIT_EXCEEDED : NYql::NDqProto::StatusIds::OVERLOADED, TVector<TIssue>{issue});

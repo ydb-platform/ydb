@@ -85,49 +85,9 @@
 #include <ydb/library/yql/udfs/common/clickhouse/client/src/Processors/Formats/Impl/ArrowBufferedStreams.h>
 #include <ydb/library/yql/udfs/common/clickhouse/client/src/Processors/Formats/InputStreamFromInputFormat.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
+
 #endif
-
-#define LOG_E(name, stream) \
-    LOG_ERROR_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_W(name, stream) \
-    LOG_WARN_S(             \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_I(name, stream) \
-    LOG_INFO_S(             \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_D(name, stream) \
-    LOG_DEBUG_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_T(name, stream) \
-    LOG_TRACE_S(            \
-        *NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-
-#define LOG_CORO_E(stream)                                                                                             \
-    LOG_ERROR_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_W(stream)                                                                                             \
-    LOG_WARN_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                        \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_I(stream)                                                                                             \
-    LOG_INFO_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                        \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_D(stream)                                                                                             \
-    LOG_DEBUG_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_T(stream)                                                                                             \
-    LOG_TRACE_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
 
 namespace NYql::NDq {
 
@@ -216,10 +176,16 @@ public:
             Schedule(PoisonTimeout, new NActors::TEvents::TEvPoison());
         }
         if (Directories.empty()) {
-            LOG_I("TS3FileQueueActor", "Bootstrap there is no directories to list, consumersCount=" << ConsumersCount);
+            YDB_LOG_INFO("TS3FileQueueActor Bootstrap there is no directories to list",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"consumersCount", ConsumersCount});
             Become(&TS3FileQueueActor::NoMoreDirectoriesState);
         } else {
-            LOG_I("TS3FileQueueActor", "Bootstrap there are directories to list, consumersCount=" << ConsumersCount);
+            YDB_LOG_INFO("TS3FileQueueActor Bootstrap there are directories to list",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"consumersCount", ConsumersCount});
             TryPreFetch();
             Become(&TS3FileQueueActor::ThereAreDirectoriesToListState);
         }
@@ -257,11 +223,15 @@ public:
         }
         ConnectedConsumers.insert(ev->Sender);
         if (HasEnoughToSend()) {
-            LOG_D("TS3FileQueueActor", "HandleGetNextBatch sending right away");
+            YDB_LOG_DEBUG("TS3FileQueueActor HandleGetNextBatch sending right away",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             TrySendObjects(ev->Sender, ev->Get()->Record.GetTransportMeta());
             TryPreFetch();
         } else {
-            LOG_D("TS3FileQueueActor", "HandleGetNextBatch have not enough objects cached. Start fetching");
+            YDB_LOG_DEBUG("TS3FileQueueActor HandleGetNextBatch have not enough objects cached. Start fetching",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             ScheduleRequest(ev->Sender, ev->Get()->Record.GetTransportMeta());
             TryFetch();
         }
@@ -270,14 +240,20 @@ public:
     void HandleNextListingChunkReceived(TEvPrivatePrivate::TEvNextListingChunkReceived::TPtr& ev) {
         Y_ENSURE(FetchingInProgress());
         ListingFuture = Nothing();
-        LOG_D("TS3FileQueueActor", "HandleNextListingChunkReceived");
+        YDB_LOG_DEBUG("TS3FileQueueActor HandleNextListingChunkReceived",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         if (SaveRetrievedResults(ev->Get()->ListingResult)) {
             AnswerPendingRequests(true);
             if (!HasPendingRequests) {
-                LOG_D("TS3FileQueueActor", "HandleNextListingChunkReceived no pending requests. Trying to prefetch");
+                YDB_LOG_DEBUG("TS3FileQueueActor HandleNextListingChunkReceived no pending requests. Trying to prefetch",
+                    {"#_this->SelfId", this->SelfId()},
+                    {"txId", TxId});
                 TryPreFetch();
             } else {
-                LOG_D("TS3FileQueueActor", "HandleNextListingChunkReceived there are pending requests. Fetching more objects");
+                YDB_LOG_DEBUG("TS3FileQueueActor HandleNextListingChunkReceived there are pending requests. Fetching more objects",
+                    {"#_this->SelfId", this->SelfId()},
+                    {"txId", TxId});
                 TryFetch();
             }
         } else {
@@ -291,14 +267,19 @@ public:
     }
 
     bool SaveRetrievedResults(const NS3Lister::TListResult& listingResult) {
-        LOG_T("TS3FileQueueActor", "SaveRetrievedResults");
+        YDB_LOG_TRACE("TS3FileQueueActor SaveRetrievedResults",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         if (std::holds_alternative<NS3Lister::TListError>(listingResult)) {
             MaybeIssues = std::get<NS3Lister::TListError>(listingResult).Issues;
             return false;
         }
 
         auto listingChunk = std::get<NS3Lister::TListEntries>(listingResult);
-        LOG_D("TS3FileQueueActor", "SaveRetrievedResults saving: " << listingChunk.Objects.size() << " entries");
+        YDB_LOG_DEBUG("TS3FileQueueActor SaveRetrievedResults entries",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"saving", listingChunk.Objects.size()});
         Y_ENSURE(listingChunk.Directories.empty());
         for (auto& object : listingChunk.Objects) {
             if (object.Path.EndsWith('/')) {
@@ -309,12 +290,18 @@ public:
             if (bytesUsed > FileSizeLimit) {
                 auto errorMessage = TStringBuilder()
                                     << "Size of object " << object.Path << " = " << object.Size << " and exceeds limit = " << FileSizeLimit;
-                LOG_E("TS3FileQueueActor", errorMessage);
+                YDB_LOG_ERROR("TS3FileQueueActor",
+                    {"#_this->SelfId", this->SelfId()},
+                    {"txId", TxId},
+                    {"errorMessage", errorMessage});
                 MaybeIssues = TIssues{ TIssue{ errorMessage } };
                 FatalCode = NYql::NDqProto::StatusIds::PRECONDITION_FAILED;
                 return false;
             }
-            LOG_T("TS3FileQueueActor", "SaveRetrievedResults adding path: " << object.Path);
+            YDB_LOG_TRACE("TS3FileQueueActor SaveRetrievedResults adding",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"path", object.Path});
             NS3::FileQueue::TObjectPath objectPath;
             objectPath.SetPath(object.Path);
             objectPath.SetSize(bytesUsed);
@@ -330,14 +317,18 @@ public:
     }
 
     void TransitToNoMoreDirectoriesToListState() {
-        LOG_I("TS3FileQueueActor", "TransitToNoMoreDirectoriesToListState no more directories to list");
+        YDB_LOG_INFO("TS3FileQueueActor TransitToNoMoreDirectoriesToListState no more directories to list",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         AnswerPendingRequests();
         Become(&TS3FileQueueActor::NoMoreDirectoriesState);
     }
 
     void TransitToErrorState() {
         Y_ENSURE(MaybeIssues.Defined());
-        LOG_I("TS3FileQueueActor", "TransitToErrorState an error occurred sending ");
+        YDB_LOG_INFO("TS3FileQueueActor TransitToErrorState an error occurred sending",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         AnswerPendingRequests();
         Objects.clear();
         Directories.clear();
@@ -373,7 +364,9 @@ public:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        LOG_T("TS3FileQueueActor", "HandleGetNextBatchForEmptyState Giving away rest of Objects");
+        YDB_LOG_TRACE("TS3FileQueueActor HandleGetNextBatchForEmptyState Giving away rest of Objects",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         TrySendObjects(ev->Sender, ev->Get()->Record.GetTransportMeta());
     }
 
@@ -404,7 +397,9 @@ public:
             return;
         }
         ConnectedConsumers.insert(ev->Sender);
-        LOG_D("TS3FileQueueActor", "HandleGetNextBatchForErrorState Giving away rest of Objects");
+        YDB_LOG_DEBUG("TS3FileQueueActor HandleGetNextBatchForErrorState Giving away rest of Objects",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         GetConsumerQueue(ev->Sender).Send(new TEvS3Provider::TEvObjectPathReadError(*MaybeIssues, FatalCode,
             ev->Get()->Record.GetTransportMeta()));
         TryFinish(ev->Sender, ev->Get()->Record.GetTransportMeta().GetSeqNo());
@@ -547,8 +542,11 @@ public:
         }
         ConnectedConsumers.insert(ev->Sender);
         if (!UpdatedConsumers.contains(ev->Sender)) {
-            LOG_D("TS3FileQueueActor", "HandleUpdateConsumersCount Reducing ConsumersCount by " << ev->Get()->Record.GetConsumersCountDelta()
-                                                                                                << ", recieved from " << ev->Sender);
+            YDB_LOG_DEBUG("TS3FileQueueActor HandleUpdateConsumersCount Reducing ConsumersCount by recieved",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"#_ev->Get()->Record.GetConsumersCountDelta", ev->Get()->Record.GetConsumersCountDelta()},
+                {"#_ev->Sender", ev->Sender});
             UpdatedConsumers.insert(ev->Sender);
             ConsumersCount -= ev->Get()->Record.GetConsumersCountDelta();
         }
@@ -556,7 +554,9 @@ public:
     }
 
     void HandleRoundRobinStageTimeout() {
-        LOG_T("TS3FileQueueActor", "Handle start stage timeout");
+        YDB_LOG_TRACE("TS3FileQueueActor Handle start stage timeout",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         if (!RoundRobinStageFinished) {
             RoundRobinStageFinished = true;
             AnswerPendingRequests();
@@ -571,13 +571,19 @@ public:
         // A local queue (runtime listing off) has no PoisonTimeout: its only poison sender is
         // the owning read actor, which stops the queue when it passes away.
         if (UseRuntimeListing && ConnectedConsumers.size() >= ConsumersCount) {
-            LOG_D("TS3FileQueueActor", "HandlePoison: consumers are active, ignoring PoisonTimeout");
+            YDB_LOG_DEBUG("TS3FileQueueActor HandlePoison: consumers are active, ignoring PoisonTimeout",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             return;
         }
         if (UseRuntimeListing) {
-            LOG_I("TS3FileQueueActor", "HandlePoison: no consumer messages received, shutting down");
+            YDB_LOG_INFO("TS3FileQueueActor HandlePoison: no consumer messages received, shutting down",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
         } else {
-            LOG_I("TS3FileQueueActor", "HandlePoison: owner passed away, shutting down");
+            YDB_LOG_INFO("TS3FileQueueActor HandlePoison: owner passed away, shutting down",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
         }
         AnswerPendingRequests();
         PassAway();
@@ -587,7 +593,9 @@ public:
         for (auto& [consumer, queue] : ConsumerQueues) {
             queue.Events.Unsubscribe();
         }
-        LOG_D("TS3FileQueueActor", "PassAway");
+        YDB_LOG_DEBUG("TS3FileQueueActor PassAway",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         TBase::PassAway();
     }
 
@@ -613,7 +621,11 @@ private:
             ObjectsTotalSize -= totalSize;
         }
 
-        LOG_T("TS3FileQueueActor", "SendObjects Sending " << result.size() << " objects to consumer with id " << consumer);
+        YDB_LOG_TRACE("TS3FileQueueActor SendObjects Sending objects to consumer with id",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_result.size", result.size()},
+            {"consumer", consumer});
         GetConsumerQueue(consumer).Send(new TEvS3Provider::TEvObjectPathBatch(std::move(result), HasNoMoreItems(), transportMeta));
 
         if (HasNoMoreItems()) {
@@ -654,18 +666,24 @@ private:
 
     bool TryFetch() {
         if (FetchingInProgress()) {
-            LOG_D("TS3FileQueueActor", "TryFetch fetching already in progress");
+            YDB_LOG_DEBUG("TS3FileQueueActor TryFetch fetching already in progress",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             return true;
         }
 
         if (MaybeLister.Defined() && (*MaybeLister)->HasNext()) {
-            LOG_D("TS3FileQueueActor", "TryFetch fetching from current lister");
+            YDB_LOG_DEBUG("TS3FileQueueActor TryFetch fetching from current lister",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             Fetch();
             return true;
         }
 
         if (!Directories.empty()) {
-            LOG_D("TS3FileQueueActor", "TryFetch fetching from new lister");
+            YDB_LOG_DEBUG("TS3FileQueueActor TryFetch fetching from new lister",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
 
             auto object = Directories.back();
             Directories.pop_back();
@@ -679,7 +697,9 @@ private:
             return true;
         }
 
-        LOG_D("TS3FileQueueActor", "TryFetch couldn't start fetching");
+        YDB_LOG_DEBUG("TS3FileQueueActor TryFetch couldn't start fetching",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         MaybeLister = Nothing();
         TransitToNoMoreDirectoriesToListState();
         return false;
@@ -738,10 +758,17 @@ private:
     }
 
     void TryFinish(const NActors::TActorId& consumer, ui64 seqNo) {
-        LOG_T("TS3FileQueueActor",
-            "TryFinish from consumer " << consumer << ", " << FinishedConsumers.size() << " consumers already finished, seqNo=" << seqNo);
+        YDB_LOG_TRACE("TS3FileQueueActor TryFinish from consumer consumers already finished",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"consumer", consumer},
+            {"#_FinishedConsumers.size", FinishedConsumers.size()},
+            {"seqNo", seqNo});
         if (FinishingConsumerToLastSeqNo.contains(consumer)) {
-            LOG_T("TS3FileQueueActor", "TryFinish FinishingConsumerToLastSeqNo=" << FinishingConsumerToLastSeqNo[consumer]);
+            YDB_LOG_TRACE("TS3FileQueueActor TryFinish",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"finishingConsumerToLastSeqNo", FinishingConsumerToLastSeqNo[consumer]});
             if (FinishingConsumerToLastSeqNo[consumer] < seqNo || SelfId().NodeId() == consumer.NodeId()) {
                 FinishedConsumers.insert(consumer);
                 MaybeFinish();

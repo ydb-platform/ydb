@@ -11,24 +11,13 @@
 
 #include <util/generic/set.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
+
 namespace NYql::NDq {
 
 using namespace NActors;
 
 namespace {
-
-#define LOG_D(s) \
-    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId_ << ". " << s)
-#define LOG_I(s) \
-    LOG_INFO_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ". " << s)
-#define LOG_E(s) \
-    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, "TxId: " << TxId_ << ". " << s)
-#define LOG_C(s) \
-    LOG_CRIT_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ". " << s)
-#define LOG_W(s) \
-    LOG_WARN_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId << ". " << s)
-#define LOG_T(s) \
-    LOG_TRACE_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, "TxId: " << TxId_ << ". " << s)
 
 class TDqComputeStorageActor : public NActors::TActorBootstrapped<TDqComputeStorageActor>,
                                public IDqComputeStorageActor
@@ -76,7 +65,9 @@ protected:
     void FailWithError(const TString& error) {
         if (!ErrorCallback_) Y_ABORT("Error: %s", error.c_str());
 
-        LOG_E("Error: " << error);
+        YDB_LOG_ERROR("",
+            {"txId", TxId_},
+            {"error", error});
         ErrorCallback_(TStringBuilder() << "[Compute spilling]" << error);
         SendInternal(SpillingActorId_, new TEvents::TEvPoison);
         PassAway();
@@ -154,7 +145,9 @@ private:
 
     void HandleWork(TEvDqSpilling::TEvWriteResult::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_T("[TEvWriteResult] blobId: " << msg.BlobId);
+        YDB_LOG_TRACE("[TEvWriteResult]",
+            {"txId", TxId_},
+            {"blobId", msg.BlobId});
 
 
         auto it = WritingBlobs_.find(msg.BlobId);
@@ -187,7 +180,10 @@ private:
 
     void HandleWork(TEvDqSpilling::TEvReadResult::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_T("[TEvReadResult] blobId: " << msg.BlobId << ", size: " << msg.Blob.size());
+        YDB_LOG_TRACE("[TEvReadResult]",
+            {"txId", TxId_},
+            {"blobId", msg.BlobId},
+            {"size", msg.Blob.size()});
 
         // Deletion is read without fetching the results. So, after the deletion library sends TEvReadResult event
         // Check if the intention was to delete and complete correct future in this case.

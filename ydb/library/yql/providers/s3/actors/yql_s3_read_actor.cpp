@@ -95,44 +95,9 @@
 #include <ydb/library/yql/udfs/common/clickhouse/client/src/Processors/Formats/Impl/ArrowBufferedStreams.h>
 #include <ydb/library/yql/udfs/common/clickhouse/client/src/Processors/Formats/InputStreamFromInputFormat.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
+
 #endif
-
-#define LOG_E(name, stream) \
-    LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_W(name, stream) \
-    LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_I(name, stream) \
-    LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_D(name, stream) \
-    LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-#define LOG_T(name, stream) \
-    LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, name << ": " << this->SelfId() << ", TxId: " << TxId << ". " << stream)
-
-#define LOG_CORO_E(stream)                                                                                             \
-    LOG_ERROR_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_W(stream)                                                                                             \
-    LOG_WARN_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                        \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_I(stream)                                                                                             \
-    LOG_INFO_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                        \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_D(stream)                                                                                             \
-    LOG_DEBUG_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
-#define LOG_CORO_T(stream)                                                                                             \
-    LOG_TRACE_S(GetActorContext(), NKikimrServices::KQP_COMPUTE,                                                       \
-        "TS3ReadCoroImpl: " << SelfActorId << ", CA: " << ComputeActorId << ", TxId: " << TxId << " [" << Path         \
-                            << "]. RETRY{ Offset: " << RetryStuff->Offset << ", Delay: " << RetryStuff->NextRetryDelay \
-                            << ", RequestId: " << RetryStuff->RequestId << "}. " << stream)
 
 #define THROW_ARROW_NOT_OK(code, status)                                                               \
     do {                                                                                               \
@@ -548,7 +513,14 @@ public:
     }
 
     void RunClickHouseParserOverHttp() {
-        LOG_CORO_D("RunClickHouseParserOverHttp");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverHttp",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
 
         std::unique_ptr<NDB::ReadBuffer> coroBuffer = AsyncDecompressing
                                                           ? std::unique_ptr<NDB::ReadBuffer>(std::make_unique<TCoroDecompressorBuffer>(this))
@@ -560,7 +532,16 @@ public:
         IHttpRequestContext::TPtr context;
         if (Work) {
             const auto scope = Work->GetWorkScope();
-            LOG_CORO_D("S3 Download: db=" << scope.Namespace << " pool=" << scope.Name);
+            YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ S3 Download",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"db", scope.Namespace},
+                {"pool", scope.Name});
             context = MakeIntrusive<TDefaultHttpRequestContext>(scope);
         }
         DownloadStart(RetryStuff, GetActorSystem(), SelfActorId, ParentActorId, PathIndex, HttpInflightSize, std::move(context));
@@ -608,16 +589,37 @@ public:
             }
 
             if (isCancelled) {
-                LOG_CORO_D("RunClickHouseParserOverHttp - STOPPED ON SATURATION");
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverHttp - STOPPED ON SATURATION",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId});
                 break;
             }
         }
 
-        LOG_CORO_D("RunClickHouseParserOverHttp - FINISHED");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverHttp - FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
     }
 
     void RunClickHouseParserOverFile() {
-        LOG_CORO_D("RunClickHouseParserOverFile");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverFile",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
         YQL_ENSURE(!AsyncDecompressing, "Async decompression is not supported for file input");
 
         TString fileName = Url.substr(7) + Path;
@@ -651,13 +653,27 @@ public:
                 StartCycleCount = GetCycleCountFast();
             }
             if (isCancelled) {
-                LOG_CORO_D("RunClickHouseParserOverFile STOPPED ON SATURATION");
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverFile STOPPED ON SATURATION",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId});
                 break;
             }
         }
         IngressBytes += GetFileLength(fileName);
 
-        LOG_CORO_D("RunClickHouseParserOverFile FINISHED");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunClickHouseParserOverFile FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
     }
 
     struct TReadCache {
@@ -721,19 +737,48 @@ public:
         IHttpRequestContext::TPtr context;
         if (Work) {
             const auto scope = Work->GetWorkScope();
-            LOG_CORO_D("S3 GetOrCreate: db=" << scope.Namespace << " pool=" << scope.Name);
+            YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ S3 GetOrCreate",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"db", scope.Namespace},
+                {"pool", scope.Name});
             context = MakeIntrusive<TDefaultHttpRequestContext>(scope);
         }
         RetryStuff->Gateway->Download(RetryStuff->Url, RetryStuff->Headers, range.Offset, range.Length,
             std::bind(&OnResult, GetActorSystem(), SelfActorId, range, ++RangeCookie, std::placeholders::_1), {}, RetryStuff->RetryPolicy,
             std::move(context));
-        LOG_CORO_D("Download STARTED [" << range.Offset << "-" << range.Length << "], cookie: " << RangeCookie);
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ Download STARTED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"#_range.Offset", range.Offset},
+            {"#_range.Length", range.Length},
+            {"cookie", RangeCookie});
         auto& result = RangeCache[range];
         if (result.Cookie) {
             // may overwrite old range in case of desync?
             if (result.RowGroupIndex) {
-                LOG_CORO_W("RangeInfo DISCARDED [" << range.Offset << "-" << range.Length << "], cookie: " << RangeCookie << ", rowGroup "
-                                                   << *result.RowGroupIndex);
+                YDB_LOG_WARN_CTX(GetActorContext(), "RETRY{ RangeInfo DISCARDED rowGroup",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"#_range.Offset", range.Offset},
+                    {"#_range.Length", range.Length},
+                    {"cookie", RangeCookie},
+                    {"#_*result.RowGroupIndex", *result.RowGroupIndex});
                 DecreaseRowGroupInflight(*result.RowGroupIndex);
             }
         }
@@ -763,19 +808,48 @@ public:
             ythrow TCodeLineException(NYql::NDqProto::StatusIds::INTERNAL_ERROR) << event.Get()->Issues.ToOneLineString();
         }
         auto readyRange = event.Get()->ReadRange;
-        LOG_CORO_D("Download FINISHED [" << readyRange.Offset << "-" << readyRange.Length << "], cookie: " << event.Cookie);
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ Download FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"#_readyRange.Offset", readyRange.Offset},
+            {"#_readyRange.Length", readyRange.Length},
+            {"cookie", event.Cookie});
         IngressBytes += readyRange.Length;
 
         auto it = RangeCache.find(readyRange);
 
         if (it == RangeCache.end()) {
-            LOG_CORO_W("Download completed for unknown/discarded range [" << readyRange.Offset << "-" << readyRange.Length << "]");
+            YDB_LOG_WARN_CTX(GetActorContext(), "RETRY{ Download completed for unknown/discarded range",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"#_readyRange.Offset", readyRange.Offset},
+                {"#_readyRange.Length", readyRange.Length});
             return;
         }
 
         if (it->second.Cookie != event.Cookie) {
-            LOG_CORO_W("Mismatched cookie for range [" << readyRange.Offset << "-" << readyRange.Length << "], received " << event.Cookie
-                                                       << ", expected " << it->second.Cookie);
+            YDB_LOG_WARN_CTX(GetActorContext(), "RETRY{ Mismatched cookie for range received expected",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"#_readyRange.Offset", readyRange.Offset},
+                {"#_readyRange.Length", readyRange.Length},
+                {"#_event.Cookie", event.Cookie},
+                {"#_it->second.Cookie", it->second.Cookie});
             return;
         }
 
@@ -784,7 +858,15 @@ public:
         it->second.Ready = true;
         if (it->second.RowGroupIndex) {
             if (!DecreaseRowGroupInflight(*it->second.RowGroupIndex)) {
-                LOG_CORO_D("RowGroup #" << *it->second.RowGroupIndex << " is READY");
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RowGroup is READY",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"#_*it->second.RowGroupIndex", *it->second.RowGroupIndex});
                 ReadyRowGroups.push(*it->second.RowGroupIndex);
             }
             ReadInflightSize[*it->second.RowGroupIndex] += size;
@@ -795,7 +877,16 @@ public:
     }
 
     arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) {
-        LOG_CORO_D("ReadAt STARTED [" << position << "-" << nbytes << "]");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ ReadAt STARTED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"position", position},
+            {"nbytes", nbytes});
         TEvS3Provider::TReadRange range{ .Offset = position, .Length = nbytes };
         auto& cache = GetOrCreate(range);
 
@@ -817,7 +908,17 @@ public:
         TString data = cache.Data;
         RangeCache.erase(range);
 
-        LOG_CORO_D("ReadAt FINISHED [" << position << "-" << nbytes << "] #" << data.size());
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ ReadAt FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"position", position},
+            {"nbytes", nbytes},
+            {"#_data.size", data.size()});
 
         return arrow::Buffer::FromString(data);
     }
@@ -928,7 +1029,14 @@ public:
     }
 
     void RunCoroBlockArrowParserOverHttp() {
-        LOG_CORO_D("RunCoroBlockArrowParserOverHttp");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverHttp",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
 
         ui64 readerCount = 1;
 
@@ -1057,7 +1165,17 @@ public:
                 auto readyReaderIndex = RowGroupReaderIndex[readyGroupIndex];
                 RowGroupReaderIndex.erase(readyGroupIndex);
 
-                LOG_CORO_D("Decode RowGroup " << readyGroupIndex << " of " << numGroups << " from reader " << readyReaderIndex);
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ Decode RowGroup of from reader",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"readyGroupIndex", readyGroupIndex},
+                    {"numGroups", numGroups},
+                    {"readyReaderIndex", readyReaderIndex});
                 const int rowGroup = hasPredicate ? static_cast<int>(matchedRowGroups[readyGroupIndex]) : static_cast<int>(readyGroupIndex);
                 const auto result = ReadActorFactoryCfg.BatchedRowGroupDecode
                                         ? DecodeRowGroupBatched(*readers[readyReaderIndex], rowGroup, decodeContext)
@@ -1088,18 +1206,39 @@ public:
                     readers[readyReaderIndex].reset();
                 }
                 if (isCancelled) {
-                    LOG_CORO_D("RunCoroBlockArrowParserOverHttp - STOPPED ON SATURATION, downloaded " << SourceContext->GetDownloadedBytes()
-                                                                                                      << " bytes");
+                    YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverHttp - STOPPED ON SATURATION, downloaded bytes",
+                        {"TS3ReadCoroImpl", SelfActorId},
+                        {"CA", ComputeActorId},
+                        {"txId", TxId},
+                        {"path", Path},
+                        {"offset", RetryStuff->Offset},
+                        {"delay", RetryStuff->NextRetryDelay},
+                        {"requestId", RetryStuff->RequestId},
+                        {"#_SourceContext->GetDownloadedBytes", SourceContext->GetDownloadedBytes()});
                     break;
                 }
             }
         }
 
-        LOG_CORO_D("RunCoroBlockArrowParserOverHttp - FINISHED");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverHttp - FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
     }
 
     void RunCoroBlockArrowParserOverFile() {
-        LOG_CORO_D("RunCoroBlockArrowParserOverFile");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverFile",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
 
         std::shared_ptr<arrow::io::RandomAccessFile> arrowFile = std::make_shared<TRandomAccessFileTrafficCounter>(
             this, arrow::io::ReadableFile::Open((Url + Path).substr(7), arrow::default_memory_pool()).ValueOrDie());
@@ -1125,12 +1264,28 @@ public:
         for (int group = 0; group < fileReader->num_row_groups(); group++) {
             if (IsPaused()) {
                 CpuTime += GetCpuTimeDelta();
-                LOG_CORO_D("RunCoroBlockArrowParserOverFile - PAUSED " << SourceContext->GetValue());
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverFile - PAUSED",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"#_SourceContext->GetValue", SourceContext->GetValue()});
                 ActorStats->SetState(IS3ActorStats::EState::WaitingConsumer);
                 auto ev = WaitForSpecificEvent<TEvS3Provider::TEvContinue>(&TS3ReadCoroImpl::ProcessUnexpectedEvent);
                 ActorStats->SetState(IS3ActorStats::EState::Processing);
                 HandleEvent(*ev);
-                LOG_CORO_D("RunCoroBlockArrowParserOverFile - CONTINUE " << SourceContext->GetValue());
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverFile - CONTINUE",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"#_SourceContext->GetValue", SourceContext->GetValue()});
                 StartCycleCount = GetCycleCountFast();
             }
 
@@ -1162,12 +1317,26 @@ public:
             ThrowParquetNotOk(status);
             SourceContext->UpdateProgress(downloadedBytes, decodedBytes, table->num_rows());
             if (isCancelled) {
-                LOG_CORO_D("RunCoroBlockArrowParserOverFile - STOPPED ON SATURATION");
+                YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverFile - STOPPED ON SATURATION",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId});
                 break;
             }
         }
 
-        LOG_CORO_D("RunCoroBlockArrowParserOverFile - FINISHED");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ RunCoroBlockArrowParserOverFile - FINISHED",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
     }
 
     STRICT_STFUNC(StateFunc,
@@ -1222,7 +1391,16 @@ public:
         RetryStuff->SizeLimit -= InputBuffer.size();
         LastOffset = RetryStuff->Offset;
         LastData = InputBuffer;
-        LOG_CORO_T("TEvDownloadData (" << (deferred ? "deferred" : "instant") << "), size: " << InputBuffer.size());
+        YDB_LOG_TRACE_CTX(GetActorContext(), "RETRY{ TEvDownloadData",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"#_num_0", (deferred ? "deferred" : "instant")},
+            {"size", InputBuffer.size()});
         Send(ComputeActorId, NActors::NewEvent<IDqComputeActorAsyncInput::TEvNewAsyncInputDataArrived>(InputIndex));
     }
 
@@ -1260,7 +1438,15 @@ public:
         ResetDownloadAttempt();
         HttpResponseCode = ev->Get()->HttpResponseCode;
         CurlResponseCode = ev->Get()->CurlResponseCode;
-        LOG_CORO_D("TEvDownloadStart, Http code: " << HttpResponseCode);
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ TEvDownloadStart, Http",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"code", HttpResponseCode});
     }
 
     void Handle(TEvS3Provider::TEvDownloadData::TPtr& ev) {
@@ -1285,7 +1471,17 @@ public:
                     ErrorText.append(TruncatedSuffix);
                 }
             }
-            LOG_CORO_W("TEvDownloadData, ERROR: " << ErrorText << ", LastOffset: " << LastOffset << ", LastData: " << GetLastDataAsText());
+            YDB_LOG_WARN_CTX(GetActorContext(), "RETRY{ TEvDownloadData",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"ERROR", ErrorText},
+                {"lastOffset", LastOffset},
+                {"lastData", GetLastDataAsText()});
         }
     }
 
@@ -1326,7 +1522,15 @@ public:
 
         if (Issues) {
             RetryStuff->NextRetryDelay = RetryStuff->GetRetryState()->GetNextRetryDelay(CurlResponseCode, HttpResponseCode);
-            LOG_CORO_D("TEvDownloadFinish with Issues (try to retry): " << Issues.ToOneLineString());
+            YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ TEvDownloadFinish with Issues (try",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"#_retry)", Issues.ToOneLineString()});
             if (RetryStuff->NextRetryDelay) {
                 // inplace retry: report problem to TransientIssues and repeat
                 OnRetriableError(Issues);
@@ -1335,7 +1539,17 @@ public:
                 RetryStuff->RetryState = nullptr;
                 InputFinished = true;
                 FinishDecompressor();
-                LOG_CORO_W("ReadError: " << Issues.ToOneLineString() << ", LastOffset: " << LastOffset << ", LastData: " << GetLastDataAsText());
+                YDB_LOG_WARN_CTX(GetActorContext(), "RETRY{",
+                    {"TS3ReadCoroImpl", SelfActorId},
+                    {"CA", ComputeActorId},
+                    {"txId", TxId},
+                    {"path", Path},
+                    {"offset", RetryStuff->Offset},
+                    {"delay", RetryStuff->NextRetryDelay},
+                    {"requestId", RetryStuff->RequestId},
+                    {"readError", Issues.ToOneLineString()},
+                    {"lastOffset", LastOffset},
+                    {"lastData", GetLastDataAsText()});
                 throw TS3ReadError();   // Don't pass control to data parsing, because it may validate eof and show wrong issues about incorrect data format
             }
         }
@@ -1364,7 +1578,16 @@ public:
                 DeferredDataParts.swap(tmp);
             }
         } else {
-            LOG_CORO_D("TEvDownloadFinish, LastOffset: " << LastOffset << ", Error: " << ServerReturnedError);
+            YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ TEvDownloadFinish",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"lastOffset", LastOffset},
+                {"error", ServerReturnedError});
             InputFinished = true;
             if (ServerReturnedError) {
                 FinishDecompressor();
@@ -1377,7 +1600,14 @@ public:
     }
 
     void HandleEvent(TEvS3Provider::TEvContinue::THandle&) {
-        LOG_CORO_D("TEvContinue");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ TEvContinue",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
         SetDownstreamPause(false);
     }
 
@@ -1390,7 +1620,14 @@ public:
     }
 
     void Handle(TEvents::TEvPoison::TPtr&) {
-        LOG_CORO_D("TEvPoison");
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ TEvPoison",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId});
         RetryStuff->Cancel();
         FinishDecompressor();
         throw TS3ReadAbort();
@@ -1499,7 +1736,16 @@ private:
             ActorStats->OnExit(TMonotonic::Now());
         };
         ActorStats->SetState(IS3ActorStats::EState::Processing);
-        LOG_CORO_D("Run start: WorkFactory=" << (WorkFactory ? "set" : "null") << " Work=" << (Work ? "set" : "null"));
+        YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ Run start",
+            {"TS3ReadCoroImpl", SelfActorId},
+            {"CA", ComputeActorId},
+            {"txId", TxId},
+            {"path", Path},
+            {"offset", RetryStuff->Offset},
+            {"delay", RetryStuff->NextRetryDelay},
+            {"requestId", RetryStuff->RequestId},
+            {"workFactory", (WorkFactory ? "set" : "null")},
+            {"work", (Work ? "set" : "null")});
         if (Work) {
             Work->RegisterForResume(SelfActorId);
         }
@@ -1538,13 +1784,28 @@ private:
                     }
                 } catch (const TS3ReadError&) {
                     // Just to avoid parser error after transport failure
-                    LOG_CORO_D("S3 read ERROR");
+                    YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ S3 read ERROR",
+                        {"TS3ReadCoroImpl", SelfActorId},
+                        {"CA", ComputeActorId},
+                        {"txId", TxId},
+                        {"path", Path},
+                        {"offset", RetryStuff->Offset},
+                        {"delay", RetryStuff->NextRetryDelay},
+                        {"requestId", RetryStuff->RequestId});
                 } catch (const NDB::Exception& ex) {
                     Issues.AddIssue(TIssue(ex.message()));
                     FatalCode = NYql::NDqProto::StatusIds::BAD_REQUEST;
                     RetryStuff->Cancel();
                 } catch (const TCodeLineException& ex) {
-                    LOG_CORO_D(ex.what());
+                    YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{",
+                        {"TS3ReadCoroImpl", SelfActorId},
+                        {"CA", ComputeActorId},
+                        {"txId", TxId},
+                        {"path", Path},
+                        {"offset", RetryStuff->Offset},
+                        {"delay", RetryStuff->NextRetryDelay},
+                        {"requestId", RetryStuff->RequestId},
+                        {"#_ex.what", ex.what()});
                     Issues.AddIssue(ex.GetRawMessage());
                     FatalCode = static_cast<NYql::NDqProto::StatusIds::StatusCode>(ex.Code);
                     RetryStuff->Cancel();
@@ -1552,7 +1813,14 @@ private:
             }
         } catch (const TS3ReadAbort&) {
             // Poison handler actually
-            LOG_CORO_D("S3 read ABORT");
+            YDB_LOG_DEBUG_CTX(GetActorContext(), "RETRY{ S3 read ABORT",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId});
             // The owner stops us (LIMIT reached or it passes away): issues of an attempt that was
             // waiting for its retry were already reported as retriable and are not a failure.
             Issues.Clear();
@@ -1561,7 +1829,15 @@ private:
             RetryStuff->Cancel();
             return;
         } catch (const TCodeLineException& err) {
-            LOG_CORO_E(err.what());
+            YDB_LOG_ERROR_CTX(GetActorContext(), "RETRY{",
+                {"TS3ReadCoroImpl", SelfActorId},
+                {"CA", ComputeActorId},
+                {"txId", TxId},
+                {"path", Path},
+                {"offset", RetryStuff->Offset},
+                {"delay", RetryStuff->NextRetryDelay},
+                {"requestId", RetryStuff->RequestId},
+                {"#_err.what", err.what()});
             Issues.AddIssue(err.GetRawMessage());
             FatalCode = static_cast<NYql::NDqProto::StatusIds::StatusCode>(err.Code);
             RetryStuff->Cancel();
@@ -1778,7 +2054,10 @@ public:
     }
 
     void Bootstrap() {
-        LOG_D("TS3StreamReadActor", "Bootstrap WorkFactory=" << (WorkFactory ? "set" : "null"));
+        YDB_LOG_DEBUG("TS3StreamReadActor Bootstrap",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"workFactory", (WorkFactory ? "set" : "null")});
 
         // Arrow blocks are currently not limited by mem quoter, so we use rough buffer quotation
         // After exact mem control implementation, this allocation should be deleted
@@ -1852,7 +2131,11 @@ public:
         if (TaskCounters) {
             HttpInflightLimit->Add(Gateway->GetBuffersSizePerStream());
         }
-        LOG_D("TS3StreamReadActor", "RegisterCoro with path " << object.GetPath() << " with pathIndex " << pathIndex);
+        YDB_LOG_DEBUG("TS3StreamReadActor RegisterCoro with path with pathIndex",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_object.GetPath", object.GetPath()},
+            {"pathIndex", pathIndex});
 
         TActorId actorId;
         const auto& authInfo = Credentials.GetAuthInfo();
@@ -2056,7 +2339,9 @@ private:
     // IActor & IDqComputeActorAsyncInput
     void PassAway() override {   // Is called from Compute Actor
         if (Bootstrapped) {
-            LOG_D("TS3StreamReadActor", "PassAway");
+            YDB_LOG_DEBUG("TS3StreamReadActor PassAway",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             if (Counters) {
                 QueueBlockCount->Sub(Blocks.size());
                 QueueDataLimit->Sub(ReadActorFactoryCfg.DataInflight);
@@ -2070,7 +2355,10 @@ private:
             for (const auto& [actorId, stats] : CoroActors) {
                 Send(actorId, new TEvents::TEvPoison());
             }
-            LOG_T("TS3StreamReadActor", "PassAway FileQueue HasPendingEvents=" << FileQueueEvents.HasPendingEvents());
+            YDB_LOG_TRACE("TS3StreamReadActor PassAway FileQueue",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"hasPendingEvents", FileQueueEvents.HasPendingEvents()});
             FileQueueEvents.Unsubscribe();
             if (!UseRuntimeListing && FileQueueActor) {
                 // The local file queue is our child: it does not die with us on its own.
@@ -2081,7 +2369,9 @@ private:
 
             MemoryQuotaManager->FreeQuota(ReadActorFactoryCfg.DataInflight);
         } else {
-            LOG_W("TS3StreamReadActor", "PassAway w/o Bootstrap");
+            YDB_LOG_WARN("TS3StreamReadActor PassAway w/o Bootstrap",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
         }
 
         MemoryQuotaManager.reset();
@@ -2117,7 +2407,9 @@ private:
         ListedFiles += objectBatch.GetObjectPaths().size();
         IsFileQueueEmpty = objectBatch.GetNoMoreFiles();
         if (IsFileQueueEmpty && !IsConfirmedFileQueueFinish) {
-            LOG_T("TS3StreamReadActor", "Sending finish confirmation to FileQueue");
+            YDB_LOG_TRACE("TS3StreamReadActor Sending finish confirmation to FileQueue",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             SendPathBatchRequest();
             IsConfirmedFileQueueFinish = true;
         }
@@ -2125,7 +2417,10 @@ private:
             PathBatchQueue.emplace_back(std::make_move_iterator(objectBatch.MutableObjectPaths()->begin()),
                 std::make_move_iterator(objectBatch.MutableObjectPaths()->end()));
         }
-        LOG_D("TS3StreamReadActor", "HandleObjectPathBatch of size " << objectBatch.GetObjectPaths().size());
+        YDB_LOG_DEBUG("TS3StreamReadActor HandleObjectPathBatch of size",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_objectBatch.GetObjectPaths().size", objectBatch.GetObjectPaths().size()});
         while (TryRegisterCoro()) {
         }
 
@@ -2141,13 +2436,18 @@ private:
 
         IsFileQueueEmpty = true;
         if (!IsConfirmedFileQueueFinish) {
-            LOG_T("TS3StreamReadActor", "Sending finish confirmation to FileQueue");
+            YDB_LOG_TRACE("TS3StreamReadActor Sending finish confirmation to FileQueue",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId});
             SendPathBatchRequest();
             IsConfirmedFileQueueFinish = true;
         }
         TIssues issues;
         IssuesFromMessage(result->Get()->Record.GetIssues(), issues);
-        LOG_W("TS3StreamReadActor", "Error while object listing, details: TEvObjectPathReadError: " << issues.ToOneLineString());
+        YDB_LOG_WARN("TS3StreamReadActor Error while object listing, details",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"TEvObjectPathReadError", issues.ToOneLineString()});
         issues = NS3Util::AddParentIssue(TStringBuilder{} << "Error while object listing", std::move(issues));
         OnFatalError(std::move(issues), result->Get()->Record.GetFatalCode());
     }
@@ -2234,17 +2534,25 @@ private:
     }
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
-        LOG_T("TS3StreamReadActor", "Handle disconnected FileQueue " << ev->Get()->NodeId);
+        YDB_LOG_TRACE("TS3StreamReadActor Handle disconnected FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         FileQueueEvents.HandleNodeDisconnected(ev->Get()->NodeId);
     }
 
     void Handle(TEvInterconnect::TEvNodeConnected::TPtr& ev) {
-        LOG_T("TS3StreamReadActor", "Handle connected FileQueue " << ev->Get()->NodeId);
+        YDB_LOG_TRACE("TS3StreamReadActor Handle connected FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId},
+            {"#_ev->Get()->NodeId", ev->Get()->NodeId});
         FileQueueEvents.HandleNodeConnected(ev->Get()->NodeId);
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
-        LOG_T("TS3StreamReadActor", "Handle undelivered FileQueue ");
+        YDB_LOG_TRACE("TS3StreamReadActor Handle undelivered FileQueue",
+            {"#_this->SelfId", this->SelfId()},
+            {"txId", TxId});
         if (FileQueueEvents.HandleUndelivered(ev) != NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
             return;
         }
@@ -2270,7 +2578,10 @@ private:
 
         *RowsRemained = SubtractSaturating(*RowsRemained, consumedRows);
         if (*RowsRemained == 0) {
-            LOG_T("TS3StreamReadActor", "StopLoadsIfEnough(consumedRows = " << consumedRows << ") sends poison");
+            YDB_LOG_TRACE("TS3StreamReadActor StopLoadsIfEnough(consumedRows sends poison",
+                {"#_this->SelfId", this->SelfId()},
+                {"txId", TxId},
+                {"consumedRows", consumedRows});
             for (const auto& [actorId, stats] : CoroActors) {
                 Send(actorId, new TEvents::TEvPoison());
             }

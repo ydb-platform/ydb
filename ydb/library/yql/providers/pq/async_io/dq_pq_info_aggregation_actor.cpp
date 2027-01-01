@@ -8,13 +8,7 @@
 
 #include <library/cpp/protobuf/interop/cast.h>
 
-#define LOG_T(s) LOG_TRACE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_I(s) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_N(s) LOG_NOTICE_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_W(s) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
-#define LOG_C(s) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, GetLogPrefix() << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -66,7 +60,10 @@ class TDqPqInfoAggregationActor: public NActors::TActorWithExceptionHandler<TAct
             LastSentValue.SetCounterId(CounterId);
             ScheduleSend();
 
-            LOG_D("Created new counter, SendPeriod: " << SendPeriod << ", DeltaThreshold: " << DeltaThreshold);
+            YDB_LOG_DEBUG("Created new counter",
+                {"logPrefix", GetLogPrefix()},
+                {"sendPeriod", SendPeriod},
+                {"deltaThreshold", DeltaThreshold});
         }
 
         virtual ~TAggregatorBase() = default;
@@ -88,14 +85,22 @@ class TDqPqInfoAggregationActor: public NActors::TActorWithExceptionHandler<TAct
             const auto newValue = GetUpdateValue(value);
             const ui64 newSeqNo = value.GetSeqNo();
             const auto [it, inserted] = SenderValues.emplace(sender, TSenderInfo{ .Value = newValue, .SeqNo = newSeqNo });
-            LOG_D("Update counter, sender: " << sender << ", seq no: " << newSeqNo << ", new value: " << newValue
-                                             << ", old value: " << it->second.Value << ", is new: " << inserted);
+            YDB_LOG_DEBUG("Update counter, seq is",
+                {"logPrefix", GetLogPrefix()},
+                {"sender", sender},
+                {"no", newSeqNo},
+                {"newValue", newValue},
+                {"oldValue", it->second.Value},
+                {"new", inserted});
 
             std::optional<i64> oldValue;
             if (inserted) {
                 Y_VALIDATE(Self->Senders[sender].emplace(CounterId).second, "Duplicated CounterId: " << CounterId);
             } else if (it->second.SeqNo > newSeqNo) {
-                LOG_N("Skip update, seq no: " << newSeqNo << " < " << it->second.SeqNo);
+                YDB_LOG_NOTICE("Skip update, seq <",
+                    {"logPrefix", GetLogPrefix()},
+                    {"no", newSeqNo},
+                    {"#_it->second.SeqNo", it->second.SeqNo});
                 return;
             } else {
                 oldValue = it->second.Value;
@@ -115,7 +120,10 @@ class TDqPqInfoAggregationActor: public NActors::TActorWithExceptionHandler<TAct
             if (const auto aggValue = GetAggValue()) {
                 LastSentValue.SetScalar(*aggValue);
                 LastSentValue.SetSeqNo(LastSentValue.GetSeqNo() + 1);
-                LOG_D("Send value: " << LastSentValue.GetScalar() << ", seq no: " << LastSentValue.GetSeqNo());
+                YDB_LOG_DEBUG("Send seq",
+                    {"logPrefix", GetLogPrefix()},
+                    {"value", LastSentValue.GetScalar()},
+                    {"no", LastSentValue.GetSeqNo()});
 
                 for (const auto& [sender, _] : SenderValues) {
                     Self->Send(sender, new TPqInfoAggregationActorEvents::TEvOnAggregateUpdated(LastSentValue), IEventHandle::FlagTrackDelivery);
@@ -143,7 +151,10 @@ class TDqPqInfoAggregationActor: public NActors::TActorWithExceptionHandler<TAct
     private:
         bool TrySendValue() {
             if (const auto aggValue = GetAggValue()) {
-                LOG_D("Agg value: " << *aggValue << ", LastSentValue: " << LastSentValue.GetScalar());
+                YDB_LOG_DEBUG("Agg",
+                    {"logPrefix", GetLogPrefix()},
+                    {"value", *aggValue},
+                    {"lastSentValue", LastSentValue.GetScalar()});
 
                 if (!LastSentValue.HasScalar() || std::abs(*aggValue - LastSentValue.GetScalar()) > DeltaThreshold) {
                     Send();
@@ -246,7 +257,9 @@ public:
     );
 
     bool OnUnhandledException(const std::exception& e) final {
-        LOG_E("Unhandled exception: " << e.what());
+        YDB_LOG_ERROR("Unhandled",
+            {"logPrefix", GetLogPrefix()},
+            {"exception", e.what()});
         return true;
     }
 
@@ -255,8 +268,14 @@ private:
         const auto& sender = ev->Sender;
         const auto& record = ev->Get()->Record;
         const auto& counterId = record.GetCounterId();
-        LOG_D("Received TEvUpdateCounter from: " << sender << ", counter: " << counterId);
-        LOG_T("Received TEvUpdateCounter from: " << sender << ", data: " << record.ShortDebugString());
+        YDB_LOG_DEBUG("Received TEvUpdateCounter",
+            {"logPrefix", GetLogPrefix()},
+            {"from", sender},
+            {"counter", counterId});
+        YDB_LOG_TRACE("Received TEvUpdateCounter",
+            {"logPrefix", GetLogPrefix()},
+            {"from", sender},
+            {"data", record.ShortDebugString()});
 
         if (record.GetActionCase() == NPq::NProto::TEvDqPqUpdateCounterValue::ACTION_NOT_SET) {
             RemoveSender(sender);
@@ -284,11 +303,15 @@ private:
 
     void Handle(TPrivateEvents::TEvSendStatistics::TPtr& ev) {
         const auto& counterId = ev->Get()->CounterId;
-        LOG_T("Received TEvSendStatistics, counterId: " << counterId);
+        YDB_LOG_TRACE("Received TEvSendStatistics",
+            {"logPrefix", GetLogPrefix()},
+            {"counterId", counterId});
 
         const auto it = AggregateValues.find(counterId);
         if (it == AggregateValues.end()) {
-            LOG_I("Aggregate value not found for periodic send: " << counterId);
+            YDB_LOG_INFO("Aggregate value not found for periodic",
+                {"logPrefix", GetLogPrefix()},
+                {"send", counterId});
             return;
         }
 
@@ -299,24 +322,35 @@ private:
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         const auto& sender = ev->Sender;
         if (const auto reason = ev->Get()->Reason; reason != TEvents::TEvUndelivered::ReasonActorUnknown) {
-            LOG_W("Skip TEvUndelivered from: " << sender << ", reason: " << reason);
+            YDB_LOG_WARN("Skip TEvUndelivered",
+                {"logPrefix", GetLogPrefix()},
+                {"from", sender},
+                {"reason", reason});
             return;
         }
 
-        LOG_I("Received TEvUndelivered from: " << sender << ", actor unknown");
+        YDB_LOG_INFO("Received TEvUndelivered actor unknown",
+            {"logPrefix", GetLogPrefix()},
+            {"from", sender});
         RemoveSender(sender);
     }
 
     void Handle(TEvents::TEvPoison::TPtr& ev) {
-        LOG_I("Received TEvPoison from: " << ev->Sender);
+        YDB_LOG_INFO("Received TEvPoison",
+            {"logPrefix", GetLogPrefix()},
+            {"from", ev->Sender});
         PassAway();
     }
 
     void RemoveSender(const TActorId& sender) {
-        LOG_I("Received removing counters for sender: " << sender);
+        YDB_LOG_INFO("Received removing counters",
+            {"logPrefix", GetLogPrefix()},
+            {"sender", sender});
         const auto it = Senders.find(sender);
         if (it == Senders.end()) {
-            LOG_I("Sender not found for removing: " << sender);
+            YDB_LOG_INFO("Sender not found",
+                {"logPrefix", GetLogPrefix()},
+                {"removing", sender});
             return;
         }
 
@@ -325,7 +359,9 @@ private:
             Y_VALIDATE(counterIt != AggregateValues.end(), "Aggregate value not found: " << counterId);
 
             if (counterIt->second->Remove(sender)) {
-                LOG_I("Aggregate value removed: " << counterId);
+                YDB_LOG_INFO("Aggregate value",
+                    {"logPrefix", GetLogPrefix()},
+                    {"removed", counterId});
                 AggregateValues.erase(counterIt);
             }
         }

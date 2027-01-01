@@ -29,6 +29,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 #endif
 
 namespace NYql::NDq {
@@ -132,14 +134,6 @@ void CreateSpillingRoot(const TFsPath& root) {
 }
 #endif
 
-#define LOG_D(s) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, s)
-#define LOG_I(s) LOG_INFO_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, s)
-#define LOG_E(s) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_COMPUTE, s)
-#define LOG_C(s) LOG_CRIT_S(*TlsActivationContext,  NKikimrServices::KQP_COMPUTE, s)
-
-#define A_LOG_D(s) LOG_DEBUG_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, s)
-#define A_LOG_E(s) LOG_ERROR_S(*ActorSystem, NKikimrServices::KQP_COMPUTE, s)
-
 #define REMOVE_FILES 1
 
 // Local File Storage Events
@@ -187,7 +181,9 @@ public:
         ServiceActorId_ = MakeDqLocalFileSpillingServiceID(SelfId().NodeId());
         YQL_ENSURE(ServiceActorId_);
 
-        LOG_D("Register LocalFileSpillingActor " << SelfId() << " at service " << ServiceActorId_);
+        YDB_LOG_DEBUG("Register LocalFileSpillingActor at service",
+            {"selfId", SelfId()},
+            {"serviceActorId", ServiceActorId_});
         Send(ServiceActorId_, new TEvDqSpillingLocalFile::TEvOpenFile(TxId_, Details_, RemoveBlobsAfterRead_, SpillingType_), NActors::IEventHandle::FlagTrackDelivery);
 
         Become(&TDqLocalFileSpillingActor::WorkState);
@@ -349,7 +345,9 @@ public:
     void Bootstrap() {
         SpillingRoot_ = Config_.Root ? TFsPath(Config_.Root) : GetDefaultSpillingRoot();
         SessionRoot_ = SpillingRoot_ / MakeSpillingNodeDirName(SelfId().NodeId(), Username_, Config_.SpillingSessionId);
-        LOG_I("Init DQ local file spilling service at " << SessionRoot_ << ", actor: " << SelfId());
+        YDB_LOG_INFO("Init DQ local file spilling service",
+            {"sessionRoot", SessionRoot_},
+            {"actor", SelfId()});
 
         CreateSessionRoot(MaxStartupRetries);
     }
@@ -387,9 +385,12 @@ private:
             const TString root = SessionRoot_.GetPath();
             Counters_->StartupErrors->Inc();
             if (retriesLeft > 0) {
-                LOG_E("Cannot start DQ local file spilling service at " << root << ": " << e.what() << ". Retry "
-                    << (MaxStartupRetries - retriesLeft + 1) << "/" << MaxStartupRetries
-                    << " in " << StartupRetryDelay.Seconds() << "s");
+                YDB_LOG_ERROR("Cannot start DQ local file spilling service at Retry / in s",
+                    {"root", root},
+                    {"#_e.what", e.what()},
+                    {"#_(MaxStartupRetries - retriesLeft + 1)", (MaxStartupRetries - retriesLeft + 1)},
+                    {"maxStartupRetries", MaxStartupRetries},
+                    {"#_StartupRetryDelay.Seconds", StartupRetryDelay.Seconds()});
                 Schedule(StartupRetryDelay, new TEvPrivate::TEvRetryStart(retriesLeft - 1));
                 Become(&TDqLocalFileSpillingService::BrokenState);
                 return;
@@ -411,7 +412,8 @@ private:
                 CreateSessionRoot(ev->Get<TEvPrivate::TEvRetryStart>()->RetriesLeft);
                 break;
             default:
-                LOG_E("DQ local file spilling service is not started, send error to client " << ev->Sender);
+                YDB_LOG_ERROR("DQ local file spilling service is not started, send error to client",
+                    {"#_ev->Sender", ev->Sender});
                 Send(ev->Sender, new TEvDqSpilling::TEvError("Spilling service is not started"));
                 Counters_->ServiceNotStarted->Inc();
         }
@@ -433,12 +435,17 @@ private:
 
     void HandleWork(TEvDqSpillingLocalFile::TEvOpenFile::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[OpenFile] TxId: " << msg.TxId << ", desc: " << msg.Description << ", from: " << ev->Sender
-            << ", removeBlobsAfterRead: " << msg.RemoveBlobsAfterRead);
+        YDB_LOG_DEBUG("[OpenFile]",
+            {"txId", msg.TxId},
+            {"desc", msg.Description},
+            {"from", ev->Sender},
+            {"removeBlobsAfterRead", msg.RemoveBlobsAfterRead});
 
         auto it = Files_.find(ev->Sender);
         if (it != Files_.end()) {
-            LOG_E("[OpenFile] Can not open file: already exists. TxId: " << msg.TxId << ", desc: " << msg.Description);
+            YDB_LOG_ERROR("[OpenFile] Can not open file: already exists",
+                {"txId", msg.TxId},
+                {"desc", msg.Description});
 
             auto& tc = Counters_->GetTypeCounters(it->second.SpillingType);
             ReplyError(ev->Sender, "File already exists", tc);
@@ -455,16 +462,22 @@ private:
 
     void HandleWork(TEvDqSpillingLocalFile::TEvCloseFile::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[CloseFile] from: " << ev->Sender << ", error: " << msg.Error);
+        YDB_LOG_DEBUG("[CloseFile]",
+            {"from", ev->Sender},
+            {"error", msg.Error});
 
         auto it = Files_.find(ev->Sender);
         if (it == Files_.end()) {
-            LOG_E("[CloseFile] Can not close file: not found. From: " << ev->Sender << ", error: " << msg.Error);
+            YDB_LOG_ERROR("[CloseFile] Can not close file: not found",
+                {"from", ev->Sender},
+                {"error", msg.Error});
             return;
         }
 
         if (it->second.CloseAt) {
-            LOG_E("[CloseFile] Can not close file: closing. From: " << ev->Sender << ", error: " << msg.Error);
+            YDB_LOG_ERROR("[CloseFile] Can not close file: closing",
+                {"from", ev->Sender},
+                {"error", msg.Error});
             return;
         }
 
@@ -492,7 +505,7 @@ private:
             }
 
             if (!RunOp("CloseFile", std::move(closeOp), fd)) {
-                LOG_E("[CloseFile] Can not run operation");
+                YDB_LOG_ERROR("[CloseFile] Can not run operation");
                 FinishClose(it);
             }
         } else {
@@ -503,11 +516,13 @@ private:
 
     void HandleWork(TEvPrivate::TEvCloseFileResponse::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[CloseFileResponse] from: " << msg.Client);
+        YDB_LOG_DEBUG("[CloseFileResponse]",
+            {"from", msg.Client});
 
         auto it = Files_.find(msg.Client);
         if (it == Files_.end()) {
-            LOG_E("[CloseFileResponse] Can not find file from: " << msg.Client);
+            YDB_LOG_ERROR("[CloseFileResponse] Can not find file",
+                {"from", msg.Client});
             return;
         }
 
@@ -516,12 +531,17 @@ private:
 
     void HandleWork(TEvDqSpilling::TEvWrite::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[Write] from: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
+        YDB_LOG_DEBUG("[Write]",
+            {"from", ev->Sender},
+            {"blobId", msg.BlobId},
+            {"bytes", msg.Blob.Size()});
 
         auto it = Files_.find(ev->Sender);
         if (it == Files_.end()) {
-            LOG_E("[Write] File not found. "
-                << "From: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
+            YDB_LOG_ERROR("[Write] File not found",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId},
+                {"bytes", msg.Blob.Size()});
 
             Send(ev->Sender, new TEvDqSpilling::TEvError("File not found"));
             return;
@@ -531,16 +551,20 @@ private:
         auto& tc = Counters_->GetTypeCounters(fd.SpillingType);
 
         if (fd.CloseAt) {
-            LOG_E("[Write] File already closed. "
-                << "From: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
+            YDB_LOG_ERROR("[Write] File already closed",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId},
+                {"bytes", msg.Blob.Size()});
 
             ReplyError(ev->Sender, "File already closed", tc);
             return;
         }
 
         if (Config_.MaxFileSize && fd.TotalSize + msg.Blob.Size() > Config_.MaxFileSize) {
-            LOG_E("[Write] File size limit exceeded. "
-                << "From: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
+            YDB_LOG_ERROR("[Write] File size limit exceeded",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId},
+                {"bytes", msg.Blob.Size()});
 
             const auto usedMb = (fd.TotalSize + msg.Blob.Size()) / 1024 / 1024;
             const auto limitMb = Config_.MaxFileSize / 1024 / 1024;
@@ -551,8 +575,10 @@ private:
         }
 
         if (Config_.MaxTotalSize && TotalSize_ + msg.Blob.Size() > Config_.MaxTotalSize) {
-            LOG_E("[Write] Total size limit exceeded. "
-                << "From: " << ev->Sender << ", blobId: " << msg.BlobId << ", bytes: " << msg.Blob.Size());
+            YDB_LOG_ERROR("[Write] Total size limit exceeded",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId},
+                {"bytes", msg.Blob.Size()});
 
             const auto usedMb = (TotalSize_ + msg.Blob.Size()) / 1024 / 1024;
             const auto limitMb = Config_.MaxTotalSize / 1024 / 1024;
@@ -579,7 +605,8 @@ private:
             auto fname = TStringBuilder() << fd.TxId << "_" << fd.Description << "_" << fd.NextPartListIndex++;
             fp->FileName = (SessionRoot_ / fname).GetPath();
 
-            LOG_D("[Write] create new FilePart " << fp->FileName);
+            YDB_LOG_DEBUG("[Write] create new FilePart",
+                {"#_fp->FileName", fp->FileName});
             newFile = true;
         } else {
             fd.Parts.emplace(msg.BlobId, fp);
@@ -602,7 +629,8 @@ private:
 
         if (!RunOp("Write", std::move(writeOp), fd)) {
             TString error = "[Write] Can not run operation";
-            LOG_E(error);
+            YDB_LOG_ERROR("",
+                {"error", error});
 
             ReplyError(ev->Sender, error, tc);
             tc.QueueOverflowErrors->Inc();
@@ -611,12 +639,17 @@ private:
 
     void HandleWork(TEvPrivate::TEvWriteFileResponse::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[WriteFileResponse] from: " << msg.Client << ", blobId: " << msg.BlobId << ", error: " << msg.Error);
+        YDB_LOG_DEBUG("[WriteFileResponse]",
+            {"from", msg.Client},
+            {"blobId", msg.BlobId},
+            {"error", msg.Error});
 
         auto it = Files_.find(msg.Client);
         if (it == Files_.end()) {
-            LOG_E("[WriteFileResponse] Can not write file: not found. "
-                << "From: " << msg.Client << ", blobId: " << msg.BlobId << ", error: " << msg.Error);
+            YDB_LOG_ERROR("[WriteFileResponse] Can not write file: not found",
+                {"from", msg.Client},
+                {"blobId", msg.BlobId},
+                {"error", msg.Error});
 
             Send(msg.Client, new TEvDqSpilling::TEvError("Internal error"));
             return;
@@ -654,7 +687,9 @@ private:
                 fp->FileHandle.Swap(msg.NewFileHandle);
             }
         } else {
-            LOG_E("[WriteFileResponse] File part not found. From: " << msg.Client << ", blobId: " << msg.BlobId);
+            YDB_LOG_ERROR("[WriteFileResponse] File part not found",
+                {"from", msg.Client},
+                {"blobId", msg.BlobId});
             if (!fd.Error) {
                 fd.Error = "File part not found";
             }
@@ -675,7 +710,8 @@ private:
             Send(msg.Client, new TEvDqSpilling::TEvWriteResult(msg.BlobId));
         } else {
             TString error = "[WriteFileResponse] Can not run operation";
-            LOG_E(error);
+            YDB_LOG_ERROR("",
+                {"error", error});
 
             ReplyError(msg.Client, error, tc);
             tc.QueueOverflowErrors->Inc();
@@ -688,11 +724,15 @@ private:
 
     void HandleWork(TEvDqSpilling::TEvRead::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[Read] from: " << ev->Sender << ", blobId: " << msg.BlobId);
+        YDB_LOG_DEBUG("[Read]",
+            {"from", ev->Sender},
+            {"blobId", msg.BlobId});
 
         auto it = Files_.find(ev->Sender);
         if (it == Files_.end()) {
-            LOG_E("[Read] Can not read file: not found. From: " << ev->Sender << ", blobId: " << msg.BlobId);
+            YDB_LOG_ERROR("[Read] Can not read file: not found",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId});
 
             Send(ev->Sender, new TEvDqSpilling::TEvError("File not found"));
             return;
@@ -702,7 +742,9 @@ private:
         auto& tc = Counters_->GetTypeCounters(fd.SpillingType);
 
         if (fd.CloseAt) {
-            LOG_E("[Read] Can not read file: closed. From: " << ev->Sender << ", blobId: " << msg.BlobId);
+            YDB_LOG_ERROR("[Read] Can not read file: closed",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId});
 
             ReplyError(ev->Sender, "Closed", tc);
             return;
@@ -710,7 +752,9 @@ private:
 
         auto partIt = fd.Parts.find(msg.BlobId);
         if (partIt == fd.Parts.end()) {
-            LOG_E("[Read] Can not read file: part not found. From: " << ev->Sender << ", blobId: " << msg.BlobId);
+            YDB_LOG_ERROR("[Read] Can not read file: part not found",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId});
 
             ReplyError(ev->Sender, "File part not found", tc);
 
@@ -724,7 +768,9 @@ private:
 
         auto blobIt = fp->Blobs.find(msg.BlobId);
         if (blobIt == fp->Blobs.end()) {
-            LOG_E("[Read] Can not read file: blob not found in the part. From: " << ev->Sender << ", blobId: " << msg.BlobId);
+            YDB_LOG_ERROR("[Read] Can not read file: blob not found in the part",
+                {"from", ev->Sender},
+                {"blobId", msg.BlobId});
 
             ReplyError(ev->Sender, "Blob not found in the file part", tc);
 
@@ -761,7 +807,8 @@ private:
 
         if (!RunOp("Read", std::move(readOp), fd)) {
             TString error = "[Read] Can not run operation";
-            LOG_E(error);
+            YDB_LOG_ERROR("",
+                {"error", error});
 
             ReplyError(ev->Sender, error, tc);
             tc.QueueOverflowErrors->Inc();
@@ -770,13 +817,18 @@ private:
 
     void HandleWork(TEvPrivate::TEvReadFileResponse::TPtr& ev) {
         auto& msg = *ev->Get();
-        LOG_D("[ReadFileResponse] from: " << msg.Client << ", blobId: " << msg.BlobId << ", removed: " << msg.Removed
-            << ", error: " << msg.Error);
+        YDB_LOG_DEBUG("[ReadFileResponse]",
+            {"from", msg.Client},
+            {"blobId", msg.BlobId},
+            {"removed", msg.Removed},
+            {"error", msg.Error});
 
         auto it = Files_.find(msg.Client);
         if (it == Files_.end()) {
-            LOG_E("[ReadFileResponse] Can not read file: not found. "
-                << "From: " << msg.Client << ", blobId: " << msg.BlobId << ", error: " << msg.Error);
+            YDB_LOG_ERROR("[ReadFileResponse] Can not read file: not found",
+                {"from", msg.Client},
+                {"blobId", msg.BlobId},
+                {"error", msg.Error});
 
             Send(msg.Client, new TEvDqSpilling::TEvError("Internal error"));
             return;
@@ -832,7 +884,8 @@ private:
             Send(msg.Client, new TEvDqSpilling::TEvReadResult(msg.BlobId, std::move(msg.Blob)));
         } else {
             TString error = "[ReadFileResponse] Can not run operation";
-            LOG_E(error);
+            YDB_LOG_ERROR("",
+                {"error", error});
 
             ReplyError(msg.Client, error, tc);
             tc.QueueOverflowErrors->Inc();
@@ -929,7 +982,8 @@ private:
         const auto& msg = *ev->Get();
         const auto& root = msg.TmpRoot;
 
-        LOG_I("[RemoveOldTmp] removing at root: " << root);
+        YDB_LOG_INFO("[RemoveOldTmp] removing",
+            {"root", root});
 
         try {
             // Current format: <root>/spilling-tmp-<nodeId>-<sessionId>-<username>.
@@ -942,7 +996,8 @@ private:
             RemoveOwnOldFormatDirs(
                 GetDefaultSpillingRoot() / (TStringBuilder() << SpillingDirPrefix << msg.Username), msg.NodeId);
         } catch (const yexception& e) {
-            LOG_E("[RemoveOldTmp] removing failed due to: " << e.what());
+            YDB_LOG_ERROR("[RemoveOldTmp] removing failed due",
+                {"to", e.what()});
         }
     }
 
@@ -992,7 +1047,8 @@ private:
 
             const TStringBuf dirName = dirEntry.fts_name;
             if (shouldRemove(dirName)) {
-                LOG_D("[RemoveOldTmp] found old temporary at " << (dir / dirName));
+                YDB_LOG_DEBUG("[RemoveOldTmp] found old temporary",
+                    {"#_(dir / dirName)", (dir / dirName)});
                 toRemove.emplace_back(dirName);
             }
         }
@@ -1001,7 +1057,9 @@ private:
             try {
                 (dir / dirName).ForceDelete();
             } catch (const yexception& e) {
-                LOG_E("[RemoveOldTmp] failed to remove " << (dir / dirName) << ": " << e.what());
+                YDB_LOG_ERROR("[RemoveOldTmp] failed to remove",
+                    {"#_(dir / dirName)", (dir / dirName)},
+                    {"#_e.what", e.what()});
             }
         }
     }
@@ -1144,7 +1202,9 @@ private:
             resp->Client = Client;
             resp->WaitTime = now - Ts;
 
-            A_LOG_D("[CloseFile async] from: " << Client << ", waitTime: " << resp->WaitTime);
+            YDB_LOG_DEBUG_CTX(*ActorSystem, "[CloseFile async]",
+                {"from", Client},
+                {"waitTime", resp->WaitTime});
 
             for (auto& handle : FileHandles) {
                 handle.Reset();
@@ -1180,8 +1240,11 @@ private:
 
         void Process(void*) override {
             auto now = TInstant::Now();
-            A_LOG_D("[Write async] file: " << FileName << ", blobId: " << BlobId << ", bytes: " << Blob.Size()
-                << ", offset: " << (CreateFile ? 0 : GetFileLength(FileName)));
+            YDB_LOG_DEBUG_CTX(*ActorSystem, "[Write async]",
+                {"file", FileName},
+                {"blobId", BlobId},
+                {"bytes", Blob.Size()},
+                {"offset", (CreateFile ? 0 : GetFileLength(FileName))});
 
             auto resp = MakeHolder<TEvPrivate::TEvWriteFileResponse>();
             resp->Client = Client;
@@ -1199,7 +1262,9 @@ private:
                 TUnbufferedFileOutput fout(file);
                 Blob.CopyTo(fout);
             } catch (const yexception& e) {
-                A_LOG_E("[Write async] file: " << FileName << ", io error: " << e.what());
+                YDB_LOG_ERROR_CTX(*ActorSystem, "[Write async] io",
+                    {"file", FileName},
+                    {"error", e.what()});
                 resp->Error = e.what();
             }
             resp->WorkTime = TInstant::Now() - now;
@@ -1221,8 +1286,12 @@ private:
 
         void Process(void*) override {
             auto now = TInstant::Now();
-            A_LOG_D("[Read async] file: " << FileName << ", blobId: " << BlobId << ", offset: " << Offset
-                << ", size: " << Size << ", remove: " << (bool) RemoveFile);
+            YDB_LOG_DEBUG_CTX(*ActorSystem, "[Read async]",
+                {"file", FileName},
+                {"blobId", BlobId},
+                {"offset", Offset},
+                {"size", Size},
+                {"remove", (bool) RemoveFile});
 
             auto resp = MakeHolder<TEvPrivate::TEvReadFileResponse>();
             resp->Client = Client;
@@ -1248,8 +1317,11 @@ private:
                     resp->Removed = true;
                 }
             } catch (const yexception& e) {
-                A_LOG_E("[Read async] file: " << FileName << ", blobId: " << BlobId << ", offset: " << Offset
-                    << ", error: " << e.what());
+                YDB_LOG_ERROR_CTX(*ActorSystem, "[Read async]",
+                    {"file", FileName},
+                    {"blobId", BlobId},
+                    {"offset", Offset},
+                    {"error", e.what()});
                 resp->Error = e.what();
             }
             resp->WorkTime = TInstant::Now() - now;

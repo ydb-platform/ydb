@@ -47,14 +47,7 @@
 #include <queue>
 #include <variant>
 
-#define SRC_LOG_T(s) LOG_TRACE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_D(s) LOG_DEBUG_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_I(s) LOG_INFO_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_W(s) LOG_WARN_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_N(s) LOG_NOTICE_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_E(s) LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG_C(s) LOG_CRIT_S(*NActors::TlsActivationContext, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
-#define SRC_LOG(prio, s) LOG_LOG_S(*NActors::TlsActivationContext, prio, NKikimrServices::KQP_COMPUTE, LogPrefix << s)
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
 namespace NYql::NDq {
 
@@ -442,12 +435,18 @@ public:
 
     template <class TEventPtr>
     void IgnoreEvent(TEventPtr& ev) {
-        SRC_LOG_D("Ignore " << typeid(TEventPtr).name() << " from " << ev->Sender);
+        YDB_LOG_DEBUG("Ignore",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender});
     }
 
     template <class TEventPtr>
     void ReplyNoSession(TEventPtr& ev) {
-        SRC_LOG_D("Ignore (no session) " << typeid(TEventPtr).name() << " from " << ev->Sender);
+        YDB_LOG_DEBUG("Ignore (no session)",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender});
         SendNoSession(ev->Sender, ev->Cookie);
     }
 
@@ -553,9 +552,12 @@ TDqPqRdReadActor::TDqPqRdReadActor(ui64 inputIndex, TCollectStatsLevel statsLeve
     , EnableStreamingQueriesCounters(enableStreamingQueriesCounters)
     , CheckPartitionCountPeriod(checkPartitionCountPeriod)
 {
-    SRC_LOG_I("Start read actor, local row dispatcher "
-              << LocalRowDispatcherActorId.ToString() << ", metadatafields: " << JoinSeq(',', SourceParams.GetMetadataFields())
-              << ", partitions: " << JoinSeq(',', GetPartitionsToRead()) << ", skip json errors: " << SourceParams.GetSkipJsonErrors());
+    YDB_LOG_INFO("Start read actor, local row dispatcher skip json",
+        {"logPrefix", LogPrefix},
+        {"localRowDispatcherActorId", LocalRowDispatcherActorId},
+        {"metadatafields", JoinSeq(',', SourceParams.GetMetadataFields())},
+        {"partitions", JoinSeq(',', GetPartitionsToRead())},
+        {"errors", SourceParams.GetSkipJsonErrors()});
     if (Parent != this) {
         return;
     }
@@ -620,7 +622,9 @@ void TDqPqRdReadActor::InitChild() {
         }
     }
     StartingMessageTimestamp = Parent->StartingMessageTimestamp;
-    SRC_LOG_I("Send TEvCoordinatorChangesSubscribe to local RD (" << LocalRowDispatcherActorId << ")");
+    YDB_LOG_INFO("Send TEvCoordinatorChangesSubscribe to local RD",
+        {"logPrefix", LogPrefix},
+        {"localRowDispatcherActorId", LocalRowDispatcherActorId});
     Send(LocalRowDispatcherActorId, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe());
     // Schedule(TDuration::Seconds(PrintStatePeriodSec), new TEvPrivate::TEvPrintState());   // Logs (InternalState) is too big
 }
@@ -647,7 +651,9 @@ void TDqPqRdReadActor::ProcessGlobalState() {
                 return;
             }
             if (!CoordinatorActorId) {
-                SRC_LOG_I("Send TEvCoordinatorChangesSubscribe to local row dispatcher, self id " << SelfId());
+                YDB_LOG_INFO("Send TEvCoordinatorChangesSubscribe to local row dispatcher, self id",
+                    {"logPrefix", LogPrefix},
+                    {"selfId", SelfId()});
                 Send(LocalRowDispatcherActorId, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe());
                 State = EState::WAIT_COORDINATOR_ID;
             }
@@ -658,8 +664,11 @@ void TDqPqRdReadActor::ProcessGlobalState() {
             }
             auto partitionToRead = GetPartitionsToRead();
             auto cookie = ++CoordinatorRequestCookie;
-            SRC_LOG_I("Send TEvCoordinatorRequest to coordinator " << CoordinatorActorId->ToString()
-                                                                   << ", partIds: " << JoinSeq(", ", partitionToRead) << " cookie " << cookie);
+            YDB_LOG_INFO("Send TEvCoordinatorRequest to coordinator cookie",
+                {"logPrefix", LogPrefix},
+                {"#_CoordinatorActorId->ToString", CoordinatorActorId->ToString()},
+                {"partIds", JoinSeq(", ", partitionToRead)},
+                {"cookie", cookie});
             Send(*CoordinatorActorId, new NFq::TEvRowDispatcher::TEvCoordinatorRequest(SourceParams, partitionToRead),
                 IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession, cookie);
             LastReceivedPartitionDistribution.clear();
@@ -720,7 +729,9 @@ void TDqPqRdReadActor::SendStartSession(TSession& sessionInfo) {
         partitionOffsets[partitionId] = itNextOffset->second;
         str << itNextOffset->second << "),";
     }
-    SRC_LOG_I(str);
+    YDB_LOG_INFO("",
+        {"logPrefix", LogPrefix},
+        {"str", str});
 
     auto event = new NFq::TEvRowDispatcher::TEvStartSession(
         SourceParams, partitions, Token, partitionOffsets, StartingMessageTimestamp.MilliSeconds(), std::visit([](auto arg) {
@@ -733,7 +744,10 @@ void TDqPqRdReadActor::CommitState(const NDqProto::TCheckpoint& /*checkpoint*/) 
 }
 
 void TDqPqRdReadActor::StopSession(TSession& sessionInfo) {
-    SRC_LOG_I("Send StopSession to " << sessionInfo.RowDispatcherActorId << " generation " << sessionInfo.Generation);
+    YDB_LOG_INFO("Send StopSession to generation",
+        {"logPrefix", LogPrefix},
+        {"#_sessionInfo.RowDispatcherActorId", sessionInfo.RowDispatcherActorId},
+        {"#_sessionInfo.Generation", sessionInfo.Generation});
     auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStopSession>();
     *event->Record.MutableSource() = SourceParams;
     sessionInfo.EventsQueue.Send(event.release(), sessionInfo.Generation);
@@ -742,7 +756,8 @@ void TDqPqRdReadActor::StopSession(TSession& sessionInfo) {
 // IActor & IDqComputeActorAsyncInput
 void TDqPqRdReadActor::PassAway() {   // Is called from Compute Actor
     StopConsumerOffsetInitialization();
-    SRC_LOG_I("PassAway");
+    YDB_LOG_INFO("PassAway",
+        {"logPrefix", LogPrefix});
     Become(&TDqPqRdReadActor::IgnoreState);
     PrintInternalState();
     for (auto& [rowDispatcherActorId, sessionInfo] : Sessions) {
@@ -766,7 +781,9 @@ void TDqPqRdReadActor::PassAway() {   // Is called from Compute Actor
 i64 TDqPqRdReadActor::GetAsyncInputData(
     NKikimr::NMiniKQL::TUnboxedValueBatch& buffer, TMaybe<TInstant>& watermark, bool& /* finished */, i64 freeSpace) {
     Counters.GetAsyncInputData++;
-    SRC_LOG_T("GetAsyncInputData freeSpace = " << freeSpace);
+    YDB_LOG_TRACE("GetAsyncInputData freeSpace",
+        {"logPrefix", LogPrefix},
+        {"freeSpace", freeSpace});
     Init();
     if (InFlyAsyncInputData) {
         Metrics.InFlyAsyncInputData->Dec();
@@ -780,7 +797,10 @@ i64 TDqPqRdReadActor::GetAsyncInputData(
         const auto idleWatermark = WatermarkTracker->HandleIdleness(now);
 
         if (idleWatermark) {
-            SRC_LOG_D("SessionId: " << GetSessionId() << " Idleness watermark " << idleWatermark << " was produced");
+            YDB_LOG_DEBUG("Idleness watermark was produced",
+                {"logPrefix", LogPrefix},
+                {"sessionId", GetSessionId()},
+                {"idleWatermark", idleWatermark});
             if (ReadyBuffer.empty()) {
                 watermark = *idleWatermark;
             } else {
@@ -808,12 +828,19 @@ i64 TDqPqRdReadActor::GetAsyncInputData(
         usedSpace += readyBatch.UsedSpace;
         freeSpace -= readyBatch.UsedSpace;
         Partitions[readyBatch.PartitionKey].Offset = readyBatch.NextOffset;
-        SRC_LOG_T("NextOffset " << readyBatch.NextOffset);
+        YDB_LOG_TRACE("NextOffset",
+            {"logPrefix", LogPrefix},
+            {"#_readyBatch.NextOffset", readyBatch.NextOffset});
     } while (freeSpace > 0 && !ReadyBuffer.empty() && watermark.Empty());
 
     ReadyBufferSizeBytes -= usedSpace;
-    SRC_LOG_T("Return " << buffer.RowCount() << " rows, watermark " << watermark << ", buffer size " << ReadyBufferSizeBytes << ", free space "
-                        << freeSpace << ", result size " << usedSpace);
+    YDB_LOG_TRACE("Return rows, watermark buffer size free space result size",
+        {"logPrefix", LogPrefix},
+        {"#_buffer.RowCount", buffer.RowCount()},
+        {"watermark", watermark},
+        {"readyBufferSizeBytes", ReadyBufferSizeBytes},
+        {"freeSpace", freeSpace},
+        {"usedSpace", usedSpace});
 
     if (!ReadyBuffer.empty()) {
         NotifyCA();
@@ -843,7 +870,9 @@ void TDqPqRdReadActor::LoadState(const TSourceState& state) {
 void TDqPqRdReadActor::MaybeSchedulePartitionIdlenessCheck(TInstant systemTime) {
     Y_DEBUG_ABORT_UNLESS(WatermarkTracker);
     if (const auto nextIdleCheckAt = WatermarkTracker->PrepareIdlenessCheck(systemTime)) {
-        SRC_LOG_T("Next idleness check scheduled at " << *nextIdleCheckAt);
+        YDB_LOG_TRACE("Next idleness check scheduled",
+            {"logPrefix", LogPrefix},
+            {"#_*nextIdleCheckAt", *nextIdleCheckAt});
         Schedule(*nextIdleCheckAt, new TEvPrivate::TEvPartitionIdleness(*nextIdleCheckAt));
     }
 }
@@ -880,8 +909,12 @@ std::vector<ui64> TDqPqRdReadActor::GetPartitionsToRead() const {
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvStartSessionAck::TPtr& ev) {
     const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-    SRC_LOG_I("Received TEvStartSessionAck from " << ev->Sender << ", seqNo " << meta.GetSeqNo() << ", ConfirmedSeqNo "
-                                                  << meta.GetConfirmedSeqNo() << ", generation " << ev->Cookie);
+    YDB_LOG_INFO("Received TEvStartSessionAck from seqNo ConfirmedSeqNo generation",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_meta.GetSeqNo", meta.GetSeqNo()},
+        {"#_meta.GetConfirmedSeqNo", meta.GetConfirmedSeqNo()},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.StartSessionAck++;
     auto* session = FindAndUpdateSession(ev);
     if (!session) {
@@ -893,8 +926,11 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvStartSessionAck::TPtr& e
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvSessionError::TPtr& ev) {
     const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-    SRC_LOG_I(
-        "Received TEvSessionError from " << ev->Sender << ", seqNo " << meta.GetSeqNo() << ", ConfirmedSeqNo " << meta.GetConfirmedSeqNo());
+    YDB_LOG_INFO("Received TEvSessionError from seqNo ConfirmedSeqNo",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_meta.GetSeqNo", meta.GetSeqNo()},
+        {"#_meta.GetConfirmedSeqNo", meta.GetConfirmedSeqNo()});
     Counters.SessionError++;
 
     auto* session = FindAndUpdateSession(ev);
@@ -908,8 +944,12 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvSessionError::TPtr& ev) 
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvStatistics::TPtr& ev) {
     const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-    SRC_LOG_T("Received TEvStatistics from " << ev->Sender << ", seqNo " << meta.GetSeqNo() << ", ConfirmedSeqNo " << meta.GetConfirmedSeqNo()
-                                             << " generation " << ev->Cookie);
+    YDB_LOG_TRACE("Received TEvStatistics from seqNo ConfirmedSeqNo generation",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_meta.GetSeqNo", meta.GetSeqNo()},
+        {"#_meta.GetConfirmedSeqNo", meta.GetConfirmedSeqNo()},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.Statistics++;
     CpuMicrosec += ev->Get()->Record.GetCpuMicrosec();
     // all actors are on same mailbox, this method is not called after Parent stopped, safe to access directly
@@ -937,7 +977,10 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvStatistics::TPtr& ev) {
         if (!inserted) {
             itNextOffset->second = std::max(itNextOffset->second, offset);
         }
-        SRC_LOG_T("NextOffsetFromRD [" << partitionId << "]= " << itNextOffset->second);
+        YDB_LOG_TRACE("NextOffsetFromRD",
+            {"logPrefix", LogPrefix},
+            {"partitionId", partitionId},
+            {"#_]", itNextOffset->second});
         if (Parent->ReadyBuffer.empty()) {
             auto partitionKey = TPartitionKey{ Cluster, partitionId };
             Parent->Partitions[partitionKey].Offset = itNextOffset->second;
@@ -953,11 +996,15 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvGetInternalStateRequest:
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvCoordinatorDistributionReset::TPtr& ev) {
     if (CoordinatorActorId != ev->Sender) {
-        SRC_LOG_I("Ignore TEvCoordinatorDistributionReset, sender is not active coordinator (sender " << ev->Sender << ", current coordinator "
-                                                                                                      << CoordinatorActorId << ")");
+        YDB_LOG_INFO("Ignore TEvCoordinatorDistributionReset, sender is not active coordinator (sender current coordinator",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Sender", ev->Sender},
+            {"coordinatorActorId", CoordinatorActorId});
         return;
     }
-    SRC_LOG_I("Received TEvCoordinatorDistributionReset from " << ev->Sender);
+    YDB_LOG_INFO("Received TEvCoordinatorDistributionReset",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender});
     ReInit("Distribution changed");
     ScheduleProcessState();
 }
@@ -965,8 +1012,13 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvCoordinatorDistributionR
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvNewDataArrived::TPtr& ev) {
     auto partitionId = ev->Get()->Record.GetPartitionId();
     const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-    SRC_LOG_T("Received TEvNewDataArrived from " << ev->Sender << ", partition " << partitionId << ", seqNo " << meta.GetSeqNo()
-                                                 << ", ConfirmedSeqNo " << meta.GetConfirmedSeqNo() << " generation " << ev->Cookie);
+    YDB_LOG_TRACE("Received TEvNewDataArrived from partition seqNo ConfirmedSeqNo generation",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"partitionId", partitionId},
+        {"#_meta.GetSeqNo", meta.GetSeqNo()},
+        {"#_meta.GetConfirmedSeqNo", meta.GetConfirmedSeqNo()},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.NewDataArrived++;
 
     auto* session = FindAndUpdateSession(ev);
@@ -975,7 +1027,10 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvNewDataArrived::TPtr& ev
     }
     auto partitionIt = session->Partitions.find(partitionId);
     if (partitionIt == session->Partitions.end()) {
-        SRC_LOG_E("Received TEvNewDataArrived from " << ev->Sender << " with wrong partition id " << partitionId);
+        YDB_LOG_ERROR("Received TEvNewDataArrived from with wrong partition id",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Sender", ev->Sender},
+            {"partitionId", partitionId});
         Stop(NDqProto::StatusIds::INTERNAL_ERROR, { TIssue(TStringBuilder() << LogPrefix << "No partition with id " << partitionId) });
         return;
     }
@@ -984,53 +1039,70 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvNewDataArrived::TPtr& ev
 }
 
 void TDqPqRdReadActor::Handle(const NYql::NDq::TEvRetryQueuePrivate::TEvRetry::TPtr& ev) {
-    SRC_LOG_T("Received TEvRetry, EventQueueId " << ev->Get()->EventQueueId);
+    YDB_LOG_TRACE("Received TEvRetry, EventQueueId",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Get()->EventQueueId", ev->Get()->EventQueueId});
     Counters.Retry++;
 
     auto readActorIt = ReadActorByEventQueueId.find(ev->Get()->EventQueueId);
     if (readActorIt == ReadActorByEventQueueId.end()) {
-        SRC_LOG_D("Ignore TEvRetry, wrong EventQueueId " << ev->Get()->EventQueueId);
+        YDB_LOG_DEBUG("Ignore TEvRetry, wrong EventQueueId",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Get()->EventQueueId", ev->Get()->EventQueueId});
         return;
     }
 
     auto sessionIt = Sessions.find(readActorIt->second);
     if (sessionIt == Sessions.end()) {
-        SRC_LOG_D("Ignore TEvRetry, wrong read actor id " << readActorIt->second);
+        YDB_LOG_DEBUG("Ignore TEvRetry, wrong read actor id",
+            {"logPrefix", LogPrefix},
+            {"#_readActorIt->second", readActorIt->second});
         return;
     }
     sessionIt->second.EventsQueue.Retry();
 }
 
 void TDqPqRdReadActor::Handle(const NYql::NDq::TEvRetryQueuePrivate::TEvEvHeartbeat::TPtr& ev) {
-    SRC_LOG_T("TEvRetryQueuePrivate::TEvEvHeartbeat");
+    YDB_LOG_TRACE("TEvRetryQueuePrivate::TEvEvHeartbeat",
+        {"logPrefix", LogPrefix});
     Counters.PrivateHeartbeat++;
     auto readActorIt = ReadActorByEventQueueId.find(ev->Get()->EventQueueId);
     if (readActorIt == ReadActorByEventQueueId.end()) {
-        SRC_LOG_D("Ignore TEvEvHeartbeat, wrong EventQueueId " << ev->Get()->EventQueueId);
+        YDB_LOG_DEBUG("Ignore TEvEvHeartbeat, wrong EventQueueId",
+            {"logPrefix", LogPrefix},
+            {"#_ev->Get()->EventQueueId", ev->Get()->EventQueueId});
         return;
     }
 
     auto sessionIt = Sessions.find(readActorIt->second);
     if (sessionIt == Sessions.end()) {
-        SRC_LOG_D("Ignore TEvEvHeartbeat, wrong read actor id " << readActorIt->second);
+        YDB_LOG_DEBUG("Ignore TEvEvHeartbeat, wrong read actor id",
+            {"logPrefix", LogPrefix},
+            {"#_readActorIt->second", readActorIt->second});
         return;
     }
     auto& sessionInfo = sessionIt->second;
     bool needSend = sessionInfo.EventsQueue.Heartbeat();
     if (needSend) {
-        SRC_LOG_T("Send TEvEvHeartbeat");
+        YDB_LOG_TRACE("Send TEvEvHeartbeat",
+            {"logPrefix", LogPrefix});
         sessionInfo.EventsQueue.Send(new NFq::TEvRowDispatcher::TEvHeartbeat(), sessionInfo.Generation);
     }
 }
 
 void TDqPqRdReadActor::Handle(const NFq::TEvRowDispatcher::TEvHeartbeat::TPtr& ev) {
-    SRC_LOG_T("Received TEvHeartbeat from " << ev->Sender << ", generation " << ev->Cookie);
+    YDB_LOG_TRACE("Received TEvHeartbeat from generation",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.Heartbeat++;
     FindAndUpdateSession(ev);
 }
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvCoordinatorChanged::TPtr& ev) {
-    SRC_LOG_D("TEvCoordinatorChanged, new coordinator " << ev->Get()->CoordinatorActorId);
+    YDB_LOG_DEBUG("TEvCoordinatorChanged, new coordinator",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Get()->CoordinatorActorId", ev->Get()->CoordinatorActorId});
     Counters.CoordinatorChanged++;
 
     if (CoordinatorActorId && CoordinatorActorId == ev->Get()->CoordinatorActorId) {
@@ -1057,7 +1129,9 @@ void TDqPqRdReadActor::ScheduleProcessState() {
 }
 
 void TDqPqRdReadActor::ReInit(const TString& reason) {
-    SRC_LOG_I("ReInit state, reason " << reason);
+    YDB_LOG_INFO("ReInit state, reason",
+        {"logPrefix", LogPrefix},
+        {"reason", reason});
     // all actors are on same mailbox, this method is not called after Parent stopped, safe to access directly
     Parent->Metrics.ReInit->Inc();
 
@@ -1068,15 +1142,22 @@ void TDqPqRdReadActor::ReInit(const TString& reason) {
 }
 
 void TDqPqRdReadActor::Stop(NDqProto::StatusIds::StatusCode status, TIssues issues) {
-    SRC_LOG_E("Stop read actor, status: " << NYql::NDqProto::StatusIds_StatusCode_Name(status) << ", issues: " << issues.ToOneLineString());
+    YDB_LOG_ERROR("Stop read actor",
+        {"logPrefix", LogPrefix},
+        {"status", NYql::NDqProto::StatusIds_StatusCode_Name(status)},
+        {"issues", issues.ToOneLineString()});
     Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), status));
 }
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvCoordinatorResult::TPtr& ev) {
-    SRC_LOG_I("Received TEvCoordinatorResult from " << ev->Sender.ToString() << ", cookie " << ev->Cookie);
+    YDB_LOG_INFO("Received TEvCoordinatorResult from cookie",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.CoordinatorResult++;
     if (ev->Cookie != CoordinatorRequestCookie) {
-        SRC_LOG_W("Ignore TEvCoordinatorResult. wrong cookie");
+        YDB_LOG_WARN("Ignore TEvCoordinatorResult. wrong cookie",
+            {"logPrefix", LogPrefix});
         return;
     }
     if (!ev->Get()->Record.GetIssues().empty()) {
@@ -1098,7 +1179,9 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvCoordinatorResult::TPtr&
 }
 
 void TDqPqRdReadActor::HandleConnected(TEvInterconnect::TEvNodeConnected::TPtr& ev) {
-    SRC_LOG_D("EvNodeConnected " << ev->Get()->NodeId);
+    YDB_LOG_DEBUG("EvNodeConnected",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Get()->NodeId", ev->Get()->NodeId});
     Counters.NodeConnected++;
     for (auto& [rowDispatcherActorId, sessionInfo] : Sessions) {
         sessionInfo.EventsQueue.HandleNodeConnected(ev->Get()->NodeId);
@@ -1106,7 +1189,9 @@ void TDqPqRdReadActor::HandleConnected(TEvInterconnect::TEvNodeConnected::TPtr& 
 }
 
 void TDqPqRdReadActor::HandleDisconnected(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
-    SRC_LOG_D("TEvNodeDisconnected, node id " << ev->Get()->NodeId);
+    YDB_LOG_DEBUG("TEvNodeDisconnected, node id",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Get()->NodeId", ev->Get()->NodeId});
     Counters.NodeDisconnected++;
     for (auto& [rowDispatcherActorId, sessionInfo] : Sessions) {
         sessionInfo.EventsQueue.HandleNodeDisconnected(ev->Get()->NodeId);
@@ -1117,8 +1202,12 @@ void TDqPqRdReadActor::HandleDisconnected(TEvInterconnect::TEvNodeDisconnected::
 }
 
 void TDqPqRdReadActor::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
-    SRC_LOG_D("Received TEvUndelivered, " << ev->Get()->ToString() << " from " << ev->Sender.ToString() << ", reason " << ev->Get()->Reason
-                                          << ", cookie " << ev->Cookie);
+    YDB_LOG_DEBUG("Received TEvUndelivered, from reason cookie",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Get()->ToString", ev->Get()->ToString()},
+        {"#_ev->Sender", ev->Sender},
+        {"#_ev->Get()->Reason", ev->Get()->Reason},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.Undelivered++;
 
     auto sessionIt = Sessions.find(ev->Sender);
@@ -1126,7 +1215,9 @@ void TDqPqRdReadActor::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         auto& sessionInfo = sessionIt->second;
         if (sessionInfo.EventsQueue.HandleUndelivered(ev) == NYql::NDq::TRetryEventsQueue::ESessionState::SessionClosed) {
             if (sessionInfo.Generation == ev->Cookie) {
-                SRC_LOG_D("Erase session to " << ev->Sender.ToString());
+                YDB_LOG_DEBUG("Erase session",
+                    {"logPrefix", LogPrefix},
+                    {"#_ev->Sender", ev->Sender});
                 ReadActorByEventQueueId.erase(sessionInfo.EventQueueId);
                 Sessions.erase(sessionIt);
                 ReInit("Reset session state (by TEvUndelivered)");
@@ -1144,8 +1235,12 @@ void TDqPqRdReadActor::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
 
 void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvMessageBatch::TPtr& ev) {
     const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-    SRC_LOG_T("Received TEvMessageBatch from " << ev->Sender << ", seqNo " << meta.GetSeqNo() << ", ConfirmedSeqNo " << meta.GetConfirmedSeqNo()
-                                               << " generation " << ev->Cookie);
+    YDB_LOG_TRACE("Received TEvMessageBatch from seqNo ConfirmedSeqNo generation",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender},
+        {"#_meta.GetSeqNo", meta.GetSeqNo()},
+        {"#_meta.GetConfirmedSeqNo", meta.GetConfirmedSeqNo()},
+        {"#_ev->Cookie", ev->Cookie});
     Counters.MessageBatch++;
     auto* session = FindAndUpdateSession(ev);
     if (!session) {
@@ -1154,7 +1249,9 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvMessageBatch::TPtr& ev) 
     auto partitionId = ev->Get()->Record.GetPartitionId();
     auto partitionIt = session->Partitions.find(partitionId);
     if (partitionIt == session->Partitions.end()) {
-        SRC_LOG_E("TEvMessageBatch: wrong partition id " << partitionId);
+        YDB_LOG_ERROR("TEvMessageBatch: wrong partition id",
+            {"logPrefix", LogPrefix},
+            {"partitionId", partitionId});
         Stop(NDqProto::StatusIds::INTERNAL_ERROR, { TIssue(TStringBuilder() << LogPrefix << "No partition with id " << partitionId) });
         return;
     }
@@ -1194,7 +1291,9 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvMessageBatch::TPtr& ev) 
 
         nextOffset = *offsets.rbegin() + 1;
         activeBatch.NextOffset = nextOffset;
-        SRC_LOG_T("TEvMessageBatch NextOffset " << activeBatch.NextOffset);
+        YDB_LOG_TRACE("TEvMessageBatch NextOffset",
+            {"logPrefix", LogPrefix},
+            {"#_activeBatch.NextOffset", activeBatch.NextOffset});
 
         // Watermark processing
         const auto& watermarksUs = message.GetWatermarksUs();
@@ -1212,7 +1311,10 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvMessageBatch::TPtr& ev) 
         }
 
         if (newWatermark) {
-            SRC_LOG_D("SessionId: " << GetSessionId() << " New watermark " << newWatermark << " was generated");
+            YDB_LOG_DEBUG("New watermark was generated",
+                {"logPrefix", LogPrefix},
+                {"sessionId", GetSessionId()},
+                {"newWatermark", newWatermark});
             activeBatch.Watermark = newWatermark;
         }
     }
@@ -1258,7 +1360,9 @@ void TDqPqRdReadActor::AddMessageBatch(TRope&& messageBatch, NKikimr::NMiniKQL::
 }
 
 void TDqPqRdReadActor::Handle(NActors::TEvents::TEvPong::TPtr& ev) {
-    SRC_LOG_T("TEvPong from " << ev->Sender);
+    YDB_LOG_TRACE("TEvPong",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender});
     Counters.Pong++;
 }
 
@@ -1272,7 +1376,9 @@ void TDqPqRdReadActor::PrintInternalState() {
     auto str = GetInternalState();
     auto buf = TStringBuf(str);
     for (ui64 offset = 0; offset < buf.size(); offset += PrintStateToLogSplitSize) {
-        SRC_LOG_I(buf.SubString(offset, PrintStateToLogSplitSize));
+        YDB_LOG_INFO("",
+            {"logPrefix", LogPrefix},
+            {"#_buf.SubString(offset, PrintStateToLogSplitSize)", buf.SubString(offset, PrintStateToLogSplitSize)});
     }
 }
 
@@ -1342,21 +1448,32 @@ template <class TEventPtr>
 TDqPqRdReadActor::TSession* TDqPqRdReadActor::FindAndUpdateSession(const TEventPtr& ev) {
     auto sessionIt = Sessions.find(ev->Sender);
     if (sessionIt == Sessions.end()) {
-        SRC_LOG_W("Ignore " << typeid(TEventPtr).name() << " from " << ev->Sender);
+        YDB_LOG_WARN("Ignore",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender});
         SendNoSession(ev->Sender, ev->Cookie);
         return nullptr;
     }
     auto& session = sessionIt->second;
 
     if (ev->Cookie != session.Generation) {
-        SRC_LOG_W("Wrong message generation (" << typeid(TEventPtr).name() << "), sender " << ev->Sender << " cookie " << ev->Cookie
-                                               << ", session generation " << session.Generation << ", send TEvNoSession");
+        YDB_LOG_WARN("Wrong message generation sender cookie session generation send TEvNoSession",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender},
+            {"#_ev->Cookie", ev->Cookie},
+            {"#_session.Generation", session.Generation});
         SendNoSession(ev->Sender, ev->Cookie);
         return nullptr;
     }
     if (!session.EventsQueue.OnEventReceived(ev)) {
         const NYql::NDqProto::TMessageTransportMeta& meta = ev->Get()->Record.GetTransportMeta();
-        SRC_LOG_W("Ignore " << typeid(TEventPtr).name() << " from " << ev->Sender << ", wrong seq num, seqNo " << meta.GetSeqNo());
+        YDB_LOG_WARN("Ignore from wrong seq num, seqNo",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender},
+            {"#_meta.GetSeqNo", meta.GetSeqNo()});
         return nullptr;
     }
 
@@ -1366,8 +1483,12 @@ TDqPqRdReadActor::TSession* TDqPqRdReadActor::FindAndUpdateSession(const TEventP
     }
 
     if (session.Status != expectedStatus) {
-        SRC_LOG_E("Wrong " << typeid(TEventPtr).name() << " from " << ev->Sender << " session status " << static_cast<ui64>(session.Status)
-                           << " expected " << static_cast<ui64>(expectedStatus));
+        YDB_LOG_ERROR("Wrong from session status expected",
+            {"logPrefix", LogPrefix},
+            {"#_typeid(TEventPtr).name", typeid(TEventPtr).name()},
+            {"#_ev->Sender", ev->Sender},
+            {"#_static_cast<ui64>(session.Status)", static_cast<ui64>(session.Status)},
+            {"#_static_cast<ui64>(expectedStatus)", static_cast<ui64>(expectedStatus)});
         return nullptr;
     }
     return &session;
@@ -1389,10 +1510,13 @@ void TDqPqRdReadActor::NotifyCA() {
 }
 
 void TDqPqRdReadActor::UpdateSessions() {
-    SRC_LOG_I("UpdateSessions, Sessions size " << Sessions.size());
+    YDB_LOG_INFO("UpdateSessions, Sessions size",
+        {"logPrefix", LogPrefix},
+        {"#_Sessions.size", Sessions.size()});
 
     if (LastUsedPartitionDistribution != LastReceivedPartitionDistribution) {
-        SRC_LOG_I("Distribution is changed, remove sessions");
+        YDB_LOG_INFO("Distribution is changed, remove sessions",
+            {"logPrefix", LogPrefix});
         for (auto& [rowDispatcherActorId, sessionInfo] : Sessions) {
             StopSession(sessionInfo);
             ReadActorByEventQueueId.erase(sessionInfo.EventQueueId);
@@ -1409,7 +1533,10 @@ void TDqPqRdReadActor::UpdateSessions() {
         Sessions.emplace(std::piecewise_construct, std::forward_as_tuple(rowDispatcherActorId),
             std::forward_as_tuple(TxId, SelfId(), rowDispatcherActorId, queueId, ++NextGeneration));
         auto& session = Sessions.at(rowDispatcherActorId);
-        SRC_LOG_I("Create session to " << rowDispatcherActorId << ", generation " << session.Generation);
+        YDB_LOG_INFO("Create session to generation",
+            {"logPrefix", LogPrefix},
+            {"rowDispatcherActorId", rowDispatcherActorId},
+            {"#_session.Generation", session.Generation});
         session.Partitions.insert(partitions.begin(), partitions.end());
         ReadActorByEventQueueId[queueId] = rowDispatcherActorId;
     }
@@ -1439,7 +1566,9 @@ void TDqPqRdReadActor::StartClusterDiscovery() {
                 }, federatedCluster.GetPartitionsCount());
             if (cluster.PartitionsCount == 0) {
                 cluster.PartitionsCount = ReadParams.front().GetPartitioningParams(0).GetTopicPartitionsCount();
-                SRC_LOG_W("PartitionsCount for offline server assumed to be " << cluster.PartitionsCount);
+                YDB_LOG_WARN("PartitionsCount for offline server assumed to be",
+                    {"logPrefix", LogPrefix},
+                    {"#_cluster.PartitionsCount", cluster.PartitionsCount});
             }
         }
     } else {   // old AST fallback
@@ -1469,7 +1598,8 @@ void TDqPqRdReadActor::OnConsumerOffsetsInitialized() {
 
 void TDqPqRdReadActor::StartCluster(ui32 clusterIndex) {
     if (Clusters.size() == 1 && Clusters[clusterIndex].Info.Name.empty()) {
-        SRC_LOG_D("Switch to single-cluster mode");
+        YDB_LOG_DEBUG("Switch to single-cluster mode",
+            {"logPrefix", LogPrefix});
         FederatedTopicClient.Reset();
         Clusters[clusterIndex].Child = this;
         Clusters[clusterIndex].ChildId = SelfId();
@@ -1526,7 +1656,9 @@ void TDqPqRdReadActor::Handle(NFq::TEvRowDispatcher::TEvNoSession::TPtr& ev) {
     if (ev->Cookie != session.Generation) {
         return;
     }
-    SRC_LOG_D("Received TEvNoSession, erase session to " << ev->Sender.ToString());
+    YDB_LOG_DEBUG("Received TEvNoSession, erase session",
+        {"logPrefix", LogPrefix},
+        {"#_ev->Sender", ev->Sender});
     ReadActorByEventQueueId.erase(session.EventQueueId);
     Sessions.erase(sessionIt);
     ReInit("Received TEvNoSession");
@@ -1547,14 +1679,20 @@ void TDqPqRdReadActor::Handle(TEvPrivate::TEvCheckPartitionTimer::TPtr& /*ev*/) 
 
     for (auto& clusterState : Clusters) {
         const auto checkTime = CheckPartitionCountPeriod * RandomNumber<double>();
-        SRC_LOG_T("Next partition count check in " << checkTime << " seconds (cluster \"" << clusterState.Info.Name << "\")");
+        YDB_LOG_TRACE("Next partition count check in seconds (cluster",
+            {"logPrefix", LogPrefix},
+            {"checkTime", checkTime},
+            {"#_clusterState.Info.Name", clusterState.Info.Name});
         Schedule(checkTime, new TEvPrivate::TEvCheckPartitionCount(clusterState.Index));
     }
 }
 
 void TDqPqRdReadActor::Handle(TEvPrivate::TEvCheckPartitionCount::TPtr& ev) {
     auto& clusterState = Clusters[ev->Get()->ClusterIndex];
-    SRC_LOG_T("Checking partition count for topic \"" << SourceParams.GetTopicPath() << "\", cluster \"" << clusterState.Info.Name << "\"");
+    YDB_LOG_TRACE("Checking partition count for topic cluster",
+        {"logPrefix", LogPrefix},
+        {"#_SourceParams.GetTopicPath", SourceParams.GetTopicPath()},
+        {"#_clusterState.Info.Name", clusterState.Info.Name});
 
     GetTopicClient(clusterState)
         .DescribeStream()
@@ -1582,9 +1720,11 @@ void TDqPqRdReadActor::Handle(TEvPrivate::TEvCheckPartitionCountResult::TPtr& ev
     auto partitionsCount = ev->Get()->PartitionsCount;
 
     if (ev->Get()->Status) {
-        SRC_LOG_W("Periodic DescribeTopic failed for topic \"" << SourceParams.GetTopicPath() << "\""
-                                                               << " on cluster index " << clusterIndex << ": "
-                                                               << ev->Get()->Status->GetIssues().ToOneLineString());
+        YDB_LOG_WARN("Periodic DescribeTopic failed for topic on cluster index",
+            {"logPrefix", LogPrefix},
+            {"#_SourceParams.GetTopicPath", SourceParams.GetTopicPath()},
+            {"clusterIndex", clusterIndex},
+            {"#_ev->Get()->Status->GetIssues().ToOneLineString", ev->Get()->Status->GetIssues().ToOneLineString()});
         return;
     }
     if (clusterIndex < Clusters.size() && Clusters[clusterIndex].PartitionsCount != partitionsCount) {
@@ -1595,7 +1735,9 @@ void TDqPqRdReadActor::Handle(TEvPrivate::TEvCheckPartitionCountResult::TPtr& ev
         }
         message << " is changed from " << Clusters[clusterIndex].PartitionsCount << " to " << partitionsCount
                 << ". You need to restart (alter with text or drop / create) query to read all partitions.";
-        SRC_LOG_E(message);
+        YDB_LOG_ERROR("",
+            {"logPrefix", LogPrefix},
+            {"message", message});
         TIssue issue(message);
         Send(ComputeActorId, new TEvAsyncInputError(InputIndex, TIssues({ issue }), NYql::NDqProto::StatusIds::SCHEME_ERROR));
         return;

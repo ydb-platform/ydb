@@ -126,6 +126,38 @@ public:
         return false;
     }
 
+    bool CanDeferHnswSnapshot() const {
+        if (Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
+                || !AppData()->FeatureFlags.GetEnableHnswIndex()
+                || HasExternalSources || HasDatashardSourceScan
+                || GetUserRequestContext()->IsStreamingQuery) {
+            return false;
+        }
+
+        // A single covered, unprefixed search can defer the snapshot decision
+        // until its read actor knows which posting shards it will read.
+        bool hasHnswSearch = false;
+        for (const auto& task : TasksGraph.GetTasks()) {
+            if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {
+                return false;
+            }
+            for (const auto& input : task.Inputs) {
+                if (input.Type() == TTaskInputType::Source) {
+                    return false;
+                }
+                if (input.Transform) {
+                    const auto* settings = input.Meta.VectorSearchSettings;
+                    if (hasHnswSearch || !settings || !settings->HasHnswEfSearch()
+                            || settings->GetHasPrefix() || !settings->GetPostingCovers()) {
+                        return false;
+                    }
+                    hasHnswSearch = true;
+                }
+            }
+        }
+        return hasHnswSearch;
+    }
+
     bool ForceAcquireSnapshot() const {
         const bool forceSnapshot = (
             !GetSnapshot().IsValid() &&
@@ -697,10 +729,10 @@ private:
     void PrepareVectorExecution() {
         VectorExecution = TKqpVectorExecution::Prepare(Request, TasksGraph, GetUserRequestContext(), bool(BufferActorId));
         if (VectorExecution) {
-            // Keep the same snapshot decision as the generic vector transform,
-            // whose inner reads discover the affected posting shards at runtime.
+            // The search actor resolves posting shards at runtime.
             TasksGraph.GetMeta().UnknownAffectedShardCount = true;
-            ImmediateTx = GetSnapshot().IsValid();
+            ImmediateTx = GetSnapshot().IsValid() || (VectorExecution->IsHnswSearch()
+                && AppData()->FeatureFlags.GetEnableHnswIndex());
             OnShardsResolve();
             return;
         }
@@ -872,7 +904,6 @@ private:
         }
 
         ComputeTasks = std::move(computeTasks);
-
         TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
 
         // TODO: use coroutines here.
@@ -968,28 +999,8 @@ private:
     }
 
     void OnShardsResolve() {
-        if (ForceAcquireSnapshot()) {
-            ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
-                ExecuterSpan.GetTraceId(), {
-                    .Name = "Acquire snapshot",
-                    .Phase = "Snapshot",
-                    .ActorType = "TKqpDataExecuter",
-                    .Component = "KqpExecuter.Prepare",
-                    .PeerActorType = "TLongTxService",
-                });
-            auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
-                0, 0, ExecuterStateSpan.GetTraceId());
-
-            YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
-                {"marker", "KQPDATA"},
-                {"actorId", SelfId()},
-                {"txId", TxId},
-                {"ctx", *GetUserRequestContext()},
-                {"traceId", TraceId()});
-            Become(&TKqpDataExecuter::WaitSnapshotState);
-
+        if (ForceAcquireSnapshot() && !CanDeferHnswSnapshot()) {
+            AcquireSnapshot();
             return;
         }
 
@@ -997,6 +1008,28 @@ private:
     }
 
 private:
+    void AcquireSnapshot() {
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Acquire snapshot",
+                .Phase = "Snapshot",
+                .ActorType = "TKqpDataExecuter",
+                .Component = "KqpExecuter.Prepare",
+                .PeerActorType = "TLongTxService",
+            });
+        auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+            Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId);
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), request.Release(), 0, 0, ExecuterStateSpan.GetTraceId());
+
+        YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"traceId", TraceId()});
+        Become(&TKqpDataExecuter::WaitSnapshotState);
+    }
+
     STATEFN(WaitSnapshotState) {
         try {
             switch (ev->GetTypeRewrite()) {
@@ -1221,8 +1254,9 @@ private:
 
         LWTRACK(KqpDataExecuterStartTasksAndTxs, ResponseEv->Orbit, TxId, ComputeTasks.size());
 
-        TasksGraph.GetMeta().SinglePartitionOptAllowed = !HasOlapTable && !TasksGraph.GetMeta().UnknownAffectedShardCount && !HasExternalSources;
-        TasksGraph.GetMeta().MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
+        auto& meta = TasksGraph.GetMeta();
+        meta.SinglePartitionOptAllowed = !HasOlapTable && !meta.UnknownAffectedShardCount && !HasExternalSources;
+        meta.MayRunTasksLocally = !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
 
         bool isSubmitSuccessful = BuildPlannerAndSubmitTasks();
         if (!isSubmitSuccessful) {

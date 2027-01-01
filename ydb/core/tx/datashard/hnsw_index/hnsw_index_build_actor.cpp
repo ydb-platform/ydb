@@ -2,6 +2,8 @@
 #include <ydb/core/tx/datashard/datashard_impl.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <util/string/cast.h>
+#include <util/system/env.h>
 #include <util/thread/pool.h>
 #include <mutex>
 
@@ -10,12 +12,21 @@ namespace NKikimr::NDataShard {
     using namespace NActors;
 
     namespace {
-        // One bounded CPU pool per process (and therefore at most two builders
-        // per node). Scans, compactions and tablet mailboxes never run CreateIndex.
+        // Graph construction shares one bounded CPU pool per process. Scans,
+        // compactions and tablet mailboxes never run CreateIndex.
         TThreadPool& HnswBuildPool() {
             InitializeHnswDeletePool();
             static TThreadPool pool(TThreadPoolParams().SetThreadName("HnswBuild"));
-            static const bool started = [&] { pool.Start(2, 16); return true; }();
+            static const bool started = [&] {
+                constexpr ui32 DefaultThreads = 2;
+                constexpr ui32 MaxThreads = 16;
+                ui32 threads = 0;
+                if (!TryFromString(GetEnv("YDB_HNSW_BUILD_THREADS"), threads) || threads == 0) {
+                    threads = DefaultThreads;
+                }
+                pool.Start(Min(threads, MaxThreads), 16);
+                return true;
+            }();
             Y_UNUSED(started);
             return pool;
         }
@@ -215,8 +226,7 @@ namespace NKikimr::NDataShard {
                 }
             }
         }
-        if (!current || IsFollower() || IsStopping() || State != TShardState::Ready
-                || !AppData()->FeatureFlags.GetEnableHnswIndex() || !scanned.Result.Success) {
+        if (!current || !CanBuildHnswIndex() || !scanned.Result.Success) {
             auto result = NActors::MakeEventUnique<TEvPrivate::TEvHnswIndexBuildResult>();
             result->LocalTid = scanned.LocalTid;
             result->IndexId = scanned.IndexId;
@@ -264,7 +274,7 @@ namespace NKikimr::NDataShard {
                 DeferHnswIndexBuild(result->LocalTid, TDuration::Zero(), result->IndexId);
                 ScheduleHnswRebuild(result->LocalTid, result->IndexId);
             } else {
-                DisableHnswIndexBuild(result->LocalTid, result->IndexId);
+                DisableHnswIndexBuild(result->LocalTid, result->IndexId, /* belowMinRows */ true);
             }
             return;
         }

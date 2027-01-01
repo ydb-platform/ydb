@@ -15,6 +15,7 @@
 #include <ydb/core/persqueue/public/partition_key_range/partition_key_range.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/follower_group.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -751,6 +752,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
             ListNodeEntry.Drop();
 
             IsPrivatePath = false;
+            HasReadReplicas = false;
 
             // virtual must be kept
 
@@ -792,6 +794,11 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
         void FillTableInfo(const NKikimrSchemeOp::TPathDescription& pathDesc) {
             const auto& tableDesc = pathDesc.GetTable();
+            const auto& config = tableDesc.GetPartitionConfig();
+            HasReadReplicas = config.GetFollowerCount() || config.GetCrossDataCenterFollowerCount();
+            for (const auto& group : config.GetFollowerGroups()) {
+                HasReadReplicas |= group.GetFollowerCount() != 0;
+            }
 
             for (const auto& columnDesc : tableDesc.GetColumns()) {
                 auto& column = Columns[columnDesc.GetId()];
@@ -2030,6 +2037,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
             entry.Kind = Kind;
             entry.CreateStep = CreateStep;
+            entry.HasReadReplicas = HasReadReplicas;
 
             if (entry.RequestType == TNavigate::TEntry::ERequestType::ByPath) {
                 if (Kind == TNavigate::KindTable || Kind == TNavigate::KindColumnTable) {
@@ -2245,6 +2253,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
             entry.Kind = TableKind;
             entry.DomainInfo = DomainInfo;
+            entry.HasReadReplicas = HasReadReplicas;
 
             if (Self) {
                 entry.GeneralVersion = Self->Info.GetVersion().GetGeneralVersion();
@@ -2323,6 +2332,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         NSchemeCache::TDomainInfo::TPtr DomainInfo;
         THashMap<TString, TString> Attributes;
         bool IsPrivatePath;
+        bool HasReadReplicas = false;
         bool IsVirtual;
 
         // Used for Table and Index

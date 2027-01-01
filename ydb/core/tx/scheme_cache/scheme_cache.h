@@ -374,6 +374,7 @@ struct TSchemeCacheNavigate {
         EStatus Status = EStatus::Unknown;
         EKind Kind = KindUnknown;
         ui64 CreateStep = 0;
+        bool HasReadReplicas = false;
 
         // common
         TIntrusivePtr<TDomainInfo> DomainInfo;
@@ -474,6 +475,7 @@ struct TSchemeCacheRequest {
         ETableKind Kind = ETableKind::KindUnknown;
         TIntrusivePtr<TDomainInfo> DomainInfo;
         ui64 GeneralVersion = 0;
+        bool HasReadReplicas = false;
 
         explicit TEntry(THolder<TKeyDesc> keyDesc)
             : KeyDescription(std::move(keyDesc))

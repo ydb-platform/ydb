@@ -1,11 +1,21 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tablet.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
+#include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -27,6 +37,754 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
+    Y_UNIT_TEST_TWIN(HnswStaleReadRouting, RetryAcrossShards) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        config.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        config.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        auto settings = TKikimrSettings(config).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme(R"(
+            CREATE TABLE `/Root/HnswRouting` (pk Uint64 NOT NULL, emb String, PRIMARY KEY (pk),
+                INDEX idx GLOBAL USING hnsw ON (emb)
+                WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                      levels=1, clusters=1, min_rows=1));
+        )");
+        const auto write = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/HnswRouting` (pk, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (2u, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"));
+        )"); });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        TVector<ui64> postingShards;
+        if (RetryAcrossShards) {
+            // The test splits a freshly created tablet before its first periodic stats.
+            SetSplitMergePartCountLimit(&runtime, -1);
+            const TString posting = "/Root/HnswRouting/idx/indexImplPostingTable";
+            Tests::TServer::TPtr server(&kikimr.GetTestServer());
+            const auto sender = runtime.AllocateEdgeActor();
+            const auto shards = GetTableShards(server, sender, posting);
+            UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+            TVector<NKikimrMiniKQL::TValue> boundary(2);
+            boundary[0].SetUint64(NTableIndex::NKMeans::SetPostingParentFlag(1));
+            boundary[1].SetUint64(2);
+            WaitTxNotification(server, sender, AsyncSplitTable(server, sender, posting, shards.front(), std::move(boundary)));
+            postingShards = GetTableShards(server, sender, posting);
+            UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 2u);
+        }
+        scheme(TStringBuilder() << "ALTER TABLE `/Root/HnswRouting/idx/indexImplPostingTable` "
+            << "SET (READ_REPLICAS_SETTINGS='PER_AZ:3', AUTO_PARTITIONING_MIN_PARTITIONS_COUNT="
+            << (RetryAcrossShards ? 2 : 1) << ");");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        const auto followerCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(true), 0);
+        const auto leaderCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(false), 0);
+        UNIT_ASSERT(followerCache && leaderCache);
+        THashMap<TActorId, TActorId> selectedCaches;
+        THashSet<ui32> followers;
+        TActorId reader;
+        std::optional<ui64> firstReadId;
+        bool firstResult = false;
+        bool secondDropped = false;
+        bool retried = false;
+        bool stale = true;
+        bool checkedExecuterSnapshot = false;
+        std::optional<TRowVersion> postingSnapshot;
+        const auto expectFollower = [&] { return stale && !RetryAcrossShards; };
+        auto retrySecondShard = [&] {
+            if (firstResult && secondDropped) {
+                // Deliver the failure after the reader has processed the observed result.
+                runtime.SendAsync(new IEventHandle(reader, selectedCaches.at(reader),
+                    new TEvPipeCache::TEvDeliveryProblem(postingShards.back(), true)));
+            }
+        };
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
+                const auto& forward = *ev->Get<TEvPipeCache::TEvForward>();
+                const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
+                if (read && read->Record.HasVectorTopK() && read->Record.GetVectorTopK().HasHnswIndexId()) {
+                    const auto cache = ev->GetRecipientRewrite();
+                    UNIT_ASSERT_VALUES_EQUAL(cache, expectFollower() ? followerCache : leaderCache);
+                    const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
+                    UNIT_ASSERT(inserted || it->second == cache);
+                    UNIT_ASSERT_VALUES_EQUAL(read->Record.HasSnapshot(), !expectFollower());
+                    if (read->Record.HasSnapshot()) {
+                        const auto& snapshot = read->Record.GetSnapshot();
+                        const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
+                        if (!postingSnapshot) {
+                            postingSnapshot = version;
+                        }
+                        UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
+                    }
+                    if (stale && RetryAcrossShards && !retried) {
+                        // Delay the second read and check that its retry uses the same snapshot.
+                        reader = ev->Sender;
+                        if (forward.TabletId == postingShards.front()) {
+                            firstReadId = read->Record.GetReadId();
+                        } else if (forward.TabletId == postingShards.back()) {
+                            if (!secondDropped) {
+                                secondDropped = true;
+                                retrySecondShard();
+                                return TTestActorRuntime::EEventAction::DROP;
+                            }
+                            UNIT_ASSERT(firstResult);
+                            retried = true;
+                        }
+                    }
+                }
+            } else if (stale && RetryAcrossShards && !checkedExecuterSnapshot && reader
+                    && ev->GetTypeRewrite() == TEvKqpExecuter::TEvTxResponse::EventType) {
+                const auto& result = *ev->Get<TEvKqpExecuter::TEvTxResponse>();
+                if (result.ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                    UNIT_ASSERT(!result.Snapshot.IsValid());
+                    checkedExecuterSnapshot = true;
+                }
+            } else if (stale && RetryAcrossShards && !firstResult
+                    && ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType
+                    && ev->GetRecipientRewrite() == reader) {
+                const auto& result = ev->Get<TEvDataShard::TEvReadResult>()->Record;
+                if (firstReadId == result.GetReadId() && result.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
+                    UNIT_ASSERT(result.GetFinished());
+                    UNIT_ASSERT(result.HasSnapshot());
+                    firstResult = true;
+                    retrySecondShard();
+                }
+            } else if (ev->GetTypeRewrite() == TEvPipeCache::TEvUnlink::EventType) {
+                if (const auto* selected = selectedCaches.FindPtr(ev->Sender)) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), *selected);
+                }
+            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
+                const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
+                if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
+                    const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+                    UNIT_ASSERT(shard);
+                    UNIT_ASSERT_VALUES_EQUAL(shard->IsFollower(), expectFollower());
+                    if (shard->IsFollower()) {
+                        followers.insert(shard->FollowerId());
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime.SetObserverFunc(observer); };
+
+        const TString searchQuery = R"(
+            SELECT pk FROM `/Root/HnswRouting` VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
+        )";
+        auto search = [&](const TTxSettings& tx) {
+            postingSnapshot.reset();
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(searchQuery, TTxControl::BeginTx(tx).CommitTx(),
+                    TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+        };
+        if (RetryAcrossShards) {
+            search(TTxSettings::StaleRO());
+            UNIT_ASSERT(retried);
+            UNIT_ASSERT(checkedExecuterSnapshot);
+        } else {
+            constexpr size_t WaveSize = 3;
+            TVector<TSession> sessions;
+            for (size_t i = 0; i < 3 * WaveSize; ++i) {
+                sessions.push_back(runtime.WaitFuture(db.CreateSession()).GetSession());
+            }
+            TBlockEvents<TEvDataShard::TEvReadResult> results(runtime, [&](const auto& ev) {
+                return selectedCaches.contains(ev->GetRecipientRewrite());
+            });
+            TVector<NThreading::TFuture<TDataQueryResult>> searches;
+            for (size_t wave = 0; wave < 3; ++wave) {
+                for (size_t i = 0; i < WaveSize; ++i) {
+                    searches.push_back(sessions[wave * WaveSize + i].ExecuteDataQuery(searchQuery,
+                        TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()));
+                }
+                runtime.WaitFor("parallel HNSW posting reads", [&] { return results.size() >= searches.size(); },
+                    TDuration::Seconds(10));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(followers.size(), 3u);
+            results.Stop().Unblock();
+            for (auto& pending : searches) {
+                const auto result = runtime.WaitFuture(pending);
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+            }
+        }
+        stale = false;
+        const size_t reads = selectedCaches.size();
+        search(TTxSettings::SnapshotRO());
+        UNIT_ASSERT_GT(selectedCaches.size(), reads);
+    }
+
+    void CheckHnswSearchRequiresDatabase(NActors::TTestActorRuntime& runtime, TActorId sender,
+            THolder<TEvKqp::TEvQueryRequest> request) {
+        bool acquiredSnapshot = false;
+        const auto snapshots = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto&) {
+            acquiredSnapshot = true;
+        });
+        runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+        const auto& record = response->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::BAD_REQUEST, record.GetResponse().DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(record.GetResponse().DebugString(), "Database is required for HNSW search");
+        UNIT_ASSERT(!acquiredSnapshot);
+    }
+
+    Y_UNIT_TEST_TWIN(HnswRemotePlacementDefersSnapshot, ExhaustMemory) {
+        auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false).SetNodeCount(2);
+        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
+        tableService.SetEnableVectorSearchActor(true);
+        tableService.MutableResourceManager()->SetMaxNonParallelTopStageExecutionLimit(0);
+        settings.FeatureFlags.SetEnableComputeSchedulerMemory(false);
+        settings.FeatureFlags.SetEnableAccessToIndexImplTables(false);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        const auto created = runtime.WaitFuture(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/Vectors` (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                INDEX idx GLOBAL USING hnsw ON (emb)
+                WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                      levels=1, clusters=1, min_rows=1));
+        )"));
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const auto written = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/Vectors` (id, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+        )"); });
+        UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+
+        const auto node = runtime.GetNodeId();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = false;
+        auto rm = GetKqpResourceManager(node);
+        runtime.WaitFor("remote planner resources", [&] {
+            return AnyOf(rm->GetClusterResources(), [node](const auto& entry) {
+                return entry.GetNodeId() != node && entry.GetAvailableComputeActors() > 0
+                    && entry.GetTotalMemory() > entry.GetUsedMemory();
+            });
+        }, TDuration::Seconds(30));
+
+        const auto resources = rm->GetLocalResources();
+        UNIT_ASSERT_GT(resources.Memory, 0u);
+        UNIT_ASSERT_GT(resources.ExecutionUnits, 0u);
+        const NRm::TKqpResourcesRequest reservation{
+            .ExecutionUnits = ExhaustMemory ? 0u : resources.ExecutionUnits,
+            .Memory = ExhaustMemory ? resources.Memory : 0u,
+        };
+        const auto tx = MakeIntrusive<NRm::TTxState>(rm, Max<ui64>(), runtime.GetCurrentTime(), "", 100., "/Root", false);
+        UNIT_ASSERT(runtime.RunCall([&] { return bool(rm->AllocateResources(*tx, 0, reservation)); }));
+        Y_DEFER { runtime.RunCall([&] { rm->FreeResources(*tx, 0, reservation); return true; }); };
+        const auto remaining = rm->GetLocalResources();
+        if (ExhaustMemory) {
+            UNIT_ASSERT_VALUES_EQUAL(remaining.Memory, 0u);
+            UNIT_ASSERT_GT(remaining.ExecutionUnits, 0u);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(remaining.ExecutionUnits, 0u);
+        }
+
+        runtime.WaitFor("local resource exhaustion published", [&] {
+            return AnyOf(rm->GetClusterResources(), [node](const auto& entry) {
+                return entry.GetNodeId() == node && (ExhaustMemory
+                    ? entry.GetUsedMemory() == entry.GetTotalMemory()
+                    : entry.GetAvailableComputeActors() == 0);
+            });
+        }, TDuration::Seconds(30));
+
+        bool startedRemoteSearch = false;
+        bool requestedSnapshot = false;
+        const auto snapshots = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto&) {
+            requestedSnapshot = true;
+        });
+        const auto tasks = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
+            for (const auto& task : ev->Get()->Record.GetTasks()) {
+                for (const auto& input : task.GetInputs()) {
+                    NKikimrTxDataShard::TKqpVectorSearchSettings search;
+                    if (input.HasTransform() && input.GetTransform().GetSettings().UnpackTo(&search)) {
+                        UNIT_ASSERT_UNEQUAL(ev->GetRecipientRewrite().NodeId(), node);
+                        UNIT_ASSERT(!search.HasSnapshot());
+                        UNIT_ASSERT(search.GetUseFollowers());
+                        startedRemoteSearch = true;
+                    }
+                }
+            }
+        });
+        for (const TString& database : {TString("/Root"), TString()}) {
+            auto request = MakeSQLRequest(R"(
+                SELECT id FROM `/Root/Vectors` VIEW idx
+                ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
+            )");
+            auto& query = *request->Record.MutableRequest();
+            query.SetDatabase(database);
+            query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL);
+            query.MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            if (database.empty()) {
+                CheckHnswSearchRequiresDatabase(runtime, sender, std::move(request));
+                continue;
+            }
+            runtime.Send(MakeKqpProxyID(node), sender, request.Release());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, record.GetResponse().DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetResponse().YdbResultsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(NYdb::TResultSet(record.GetResponse().GetYdbResults(0))), "[[1u]]");
+            UNIT_ASSERT(startedRemoteSearch);
+            UNIT_ASSERT(!requestedSnapshot);
+        }
+    }
+
+    void CheckHnswSpecializedMultiShardSharesSnapshot(bool lagFollower, bool lookupTarget = false) {
+        auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
+            .SetUseRealThreads(false);
+        NKikimrKqp::TKqpSetting scoreTransport;
+        scoreTransport.SetName("_KqpEnableHnswScoreTransport");
+        scoreTransport.SetValue("true");
+        settings.SetKqpSettings({scoreTransport});
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        const auto setup = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                    INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                          levels=1, clusters=1, min_rows=1));
+            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(setup.IsSuccess(), setup.GetIssues().ToString());
+        const auto write = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                UPSERT INTO Vectors (id, emb) VALUES
+                    (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                    (2u, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"));
+            )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        if (lookupTarget) {
+            const auto createQueries = kikimr.RunCall([&] {
+                return client.ExecuteQuery(
+                    "CREATE TABLE QueryVectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id));",
+                    NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(createQueries.IsSuccess(), createQueries.GetIssues().ToString());
+            const auto writeTarget = kikimr.RunCall([&] {
+                return client.ExecuteQuery(R"(
+                    UPSERT INTO QueryVectors (id, emb) VALUES
+                        (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"));
+                )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(writeTarget.IsSuccess(), writeTarget.GetIssues().ToString());
+        }
+
+        SetSplitMergePartCountLimit(&runtime, -1);
+        const TString posting = "/Root/Vectors/idx/indexImplPostingTable";
+        Tests::TServer::TPtr server(&kikimr.GetTestServer());
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto shards = GetTableShards(server, sender, posting);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        TVector<NKikimrMiniKQL::TValue> boundary(2);
+        boundary[0].SetUint64(NTableIndex::NKMeans::SetPostingParentFlag(1));
+        boundary[1].SetUint64(2);
+        WaitTxNotification(server, sender, AsyncSplitTable(server, sender, posting, shards.front(), std::move(boundary)));
+        const auto postingShards = GetTableShards(server, sender, posting);
+        UNIT_ASSERT_VALUES_EQUAL(postingShards.size(), 2u);
+        THashSet<ui64> readShards;
+        THashSet<ui64> followerShards;
+        std::optional<TRowVersion> postingSnapshot;
+        std::optional<TRowVersion> lookupSnapshot;
+        bool observeLookup = false;
+        std::optional<ui64> laggingShard;
+        TActorId laggingFollower;
+        std::optional<ui64> laggingReadId;
+        bool observedScoreRead = false;
+        bool expectFollower = false;
+        bool observedMissingSnapshot = false;
+        bool observedLeaderRetry = false;
+        bool registeredStaleSnapshot = false;
+        const auto observeSnapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+            if (ev->Get()->Snapshot) {
+                UNIT_ASSERT(expectFollower);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DatabaseName, "/Root");
+                registeredStaleSnapshot = true;
+            }
+        });
+        const auto observeLookupResult = runtime.AddObserver<TEvKqpExecuter::TEvTxResponse>([&](auto& ev) {
+            if (observeLookup && ev->Get()->ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                const auto& snapshot = ev->Get()->Snapshot;
+                UNIT_ASSERT(snapshot.IsValid());
+                lookupSnapshot = TRowVersion(snapshot.Step, snapshot.TxId);
+                observeLookup = false;
+            }
+        });
+        const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            const auto& read = ev->Get()->Record;
+            if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
+                const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+                UNIT_ASSERT(shard);
+                UNIT_ASSERT(read.HasSnapshot());
+                const TRowVersion version(read.GetSnapshot().GetStep(), read.GetSnapshot().GetTxId());
+                if (!postingSnapshot) {
+                    postingSnapshot = version;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
+                if (lookupTarget) {
+                    UNIT_ASSERT(lookupSnapshot);
+                    UNIT_ASSERT_VALUES_EQUAL(version, *lookupSnapshot);
+                }
+                observedScoreRead |= read.GetVectorTopK().GetReturnScores();
+                readShards.insert(shard->TabletID());
+                if (shard->IsFollower()) {
+                    UNIT_ASSERT(expectFollower);
+                    followerShards.insert(shard->TabletID());
+                    if (laggingShard == shard->TabletID()) {
+                        laggingFollower = ev->GetRecipientRewrite();
+                        laggingReadId = read.GetReadId();
+                    }
+                } else if (expectFollower) {
+                    UNIT_ASSERT(laggingShard == shard->TabletID());
+                    UNIT_ASSERT(observedMissingSnapshot);
+                    observedLeaderRetry = true;
+                }
+            }
+        });
+        const auto observeResults = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (laggingReadId && ev->Sender == laggingFollower && result.GetReadId() == *laggingReadId) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+                UNIT_ASSERT_STRING_CONTAINS(result.GetStatus().DebugString(), "has no snapshot");
+                observedMissingSnapshot = true;
+            }
+        });
+        const auto params = NYdb::TParamsBuilder()
+            .AddParam("$target").String(TString("\x00\x00\x80\x3F\x00\x00\x00\x00\x01", 9)).Build().Build();
+        const TString sql = lookupTarget ? R"(
+            PRAGMA ydb.HNSWFuseTopSort="true";
+            $target = (SELECT emb FROM QueryVectors WHERE id = 1u);
+            SELECT id FROM Vectors VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, $target) LIMIT 1;
+        )" : R"(
+            PRAGMA ydb.HNSWFuseTopSort="true";
+            DECLARE $target AS String;
+            SELECT id FROM Vectors VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, $target) LIMIT 1;
+        )";
+        const auto search = [&](const NYdb::NQuery::TTxSettings& tx, TStringBuf expected = "[[1u]]") {
+            readShards.clear();
+            followerShards.clear();
+            postingSnapshot.reset();
+            lookupSnapshot.reset();
+            observeLookup = lookupTarget;
+            observedScoreRead = false;
+            registeredStaleSnapshot = false;
+            const auto result = kikimr.RunCall([&] {
+                auto control = NYdb::NQuery::TTxControl::BeginTx(tx).CommitTx();
+                if (lookupTarget) {
+                    return client.ExecuteQuery(sql, control).ExtractValueSync();
+                }
+                return client.ExecuteQuery(sql, control, params).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), expected);
+            UNIT_ASSERT_VALUES_EQUAL(readShards.size(), 2u);
+        };
+        auto counters = GetServiceCounters(runtime.GetAppData().Counters, "kqp");
+        auto completed = counters->GetCounter("Vector/SpecializedCompleted", true);
+        // A table without replicas uses a freshly acquired leader snapshot.
+        search(NYdb::NQuery::TTxSettings::StaleRO());
+        UNIT_ASSERT(followerShards.empty());
+        UNIT_ASSERT(!registeredStaleSnapshot);
+        const auto replicas = kikimr.RunCall([&] {
+            return client.ExecuteQuery(
+                "ALTER TABLE `/Root/Vectors/idx/indexImplPostingTable` "
+                "SET (READ_REPLICAS_SETTINGS='PER_AZ:3', AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=2);",
+                NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(replicas.IsSuccess(), replicas.GetIssues().ToString());
+        runtime.SimulateSleep(TDuration::Seconds(8));
+        expectFollower = true;
+        const auto before = completed->Val();
+        search(NYdb::NQuery::TTxSettings::StaleRO());
+        UNIT_ASSERT_VALUES_EQUAL(completed->Val(), before + 1);
+        UNIT_ASSERT(observedScoreRead);
+        UNIT_ASSERT(registeredStaleSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(followerShards.size(), 2u);
+        UNIT_ASSERT(!observedLeaderRetry);
+
+        if (lagFollower) {
+            laggingShard = postingShards.front();
+            TBlockEvents<TEvTablet::TEvFUpdate> updates(runtime, [&](const auto& ev) {
+                const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+                return shard && shard->IsFollower() && shard->TabletID() == laggingShard;
+            });
+            const auto updated = kikimr.RunCall([&] {
+                return client.ExecuteQuery(R"(
+                    UPSERT INTO Vectors (id, emb) VALUES
+                        (1u, Untag(Knn::ToBinaryStringFloat([4.0f, 0.0f]), "FloatVector"));
+                )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(updated.IsSuccess(), updated.GetIssues().ToString());
+            // Advance the requested snapshot past the write while the follower's edge is held back.
+            runtime.SimulateSleep(HnswFollowerSnapshotLag + HnswFollowerReadEdgeInterval);
+            UNIT_ASSERT(!updates.empty());
+            search(NYdb::NQuery::TTxSettings::StaleRO(), "[[2u]]");
+            UNIT_ASSERT(registeredStaleSnapshot);
+            UNIT_ASSERT_VALUES_EQUAL(followerShards.size(), 2u);
+            UNIT_ASSERT(observedMissingSnapshot);
+            UNIT_ASSERT(observedLeaderRetry);
+            updates.Stop().Unblock();
+        }
+        if (!lookupTarget) {
+            expectFollower = false;
+            search(NYdb::NQuery::TTxSettings::SnapshotRO(), lagFollower ? "[[2u]]" : "[[1u]]");
+        }
+    }
+
+    Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshot) {
+        CheckHnswSpecializedMultiShardSharesSnapshot(false);
+    }
+
+    Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshotWithLaggingFollower) {
+        CheckHnswSpecializedMultiShardSharesSnapshot(true);
+    }
+
+    Y_UNIT_TEST(HnswSpecializedMultiShardSharesSnapshotWithTargetLookup) {
+        CheckHnswSpecializedMultiShardSharesSnapshot(true, /* lookupTarget */ true);
+    }
+
+    const TString HnswDependentSearchQuery = R"(
+        $q = (SELECT emb FROM `/Root/Vectors` VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1);
+        SELECT id, Knn::EuclideanDistance(emb, $q) AS distance FROM `/Root/Vectors` VIEW idx
+        ORDER BY distance LIMIT 1;
+    )";
+
+    void CheckHnswDependentSearchSnapshot(bool snapshotRead, const TString& database, bool firstPhaseUsesHnsw = true) {
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        if (database.empty()) {
+            runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = false;
+        }
+        auto client = kikimr.GetQueryClient();
+        const auto created = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                    INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                          levels=1, clusters=1, min_rows=1));
+            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto writeVector = [&](ui32 x) {
+            const auto result = kikimr.RunCall([&] {
+                const TString query = TStringBuilder() << "UPSERT INTO Vectors (id, emb) VALUES "
+                    << "(1u, Untag(Knn::ToBinaryStringFloat([" << x << ".0f, 0.0f]), \"FloatVector\"));";
+                return client.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        writeVector(1);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        if (database.empty()) {
+            auto request = MakeSQLRequest(HnswDependentSearchQuery);
+            request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            CheckHnswSearchRequiresDatabase(runtime, sender, std::move(request));
+
+            const auto proxy = MakeKqpProxyID(runtime.GetNodeId());
+            runtime.Send(proxy, sender, new TEvKqp::TEvCreateSessionRequest());
+            const auto createdSession = runtime.GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(createdSession->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
+            const auto& sessionId = createdSession->Get()->Record.GetResponse().GetSessionId();
+
+            auto prepare = MakeSQLRequest(HnswDependentSearchQuery);
+            auto& prepareQuery = *prepare->Record.MutableRequest();
+            prepareQuery.SetSessionId(sessionId);
+            prepareQuery.SetAction(NKikimrKqp::QUERY_ACTION_PREPARE);
+            prepareQuery.ClearTxControl();
+            runtime.Send(proxy, sender, prepare.Release());
+            const auto prepared = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& compiled = prepared->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(compiled.GetYdbStatus(), Ydb::StatusIds::SUCCESS, compiled.GetResponse().DebugString());
+            UNIT_ASSERT(compiled.GetResponse().GetPreparedQuery());
+
+            auto execute = MakeSQLRequest("");
+            auto& executeQuery = *execute->Record.MutableRequest();
+            executeQuery.SetSessionId(sessionId);
+            executeQuery.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE_PREPARED);
+            executeQuery.SetType(NKikimrKqp::QUERY_TYPE_PREPARED_DML);
+            executeQuery.SetPreparedQuery(compiled.GetResponse().GetPreparedQuery());
+            executeQuery.MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            CheckHnswSearchRequiresDatabase(runtime, sender, std::move(execute));
+
+            runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot = true;
+            auto regular = MakeSQLRequest("SELECT id FROM `/Root/Vectors` WHERE id = 1u;");
+            auto& regularQuery = *regular->Record.MutableRequest();
+            regularQuery.SetSessionId(sessionId);
+            regularQuery.MutableTxControl()->mutable_begin_tx()->mutable_snapshot_read_only();
+            regularQuery.MutableTxControl()->set_commit_tx(false);
+            bool requestedLegacySnapshot = false;
+            const auto legacySnapshot = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>([&](auto& ev) {
+                UNIT_ASSERT(ev->Get()->DatabaseName.empty());
+                requestedLegacySnapshot = true;
+            });
+            runtime.Send(proxy, sender, regular.Release());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& result = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result.GetResponse().DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().YdbResultsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(TResultSet(result.GetResponse().GetYdbResults(0))), "[[1u]]");
+            UNIT_ASSERT(requestedLegacySnapshot);
+            return;
+        }
+
+        THashSet<TActorId> postingReaders;
+        std::optional<TRowVersion> postingSnapshot;
+        const auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            const auto& read = ev->Get()->Record;
+            if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
+                postingReaders.insert(ev->Sender);
+                UNIT_ASSERT(read.HasSnapshot());
+                const TRowVersion version(read.GetSnapshot().GetStep(), read.GetSnapshot().GetTxId());
+                if (!postingSnapshot) {
+                    postingSnapshot = version;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
+            }
+        });
+        bool captureFirstPhase = true;
+        NActors::TBlockEvents<TEvKqpExecuter::TEvTxResponse> firstPhase(runtime, [&](const auto& ev) {
+            if (captureFirstPhase && ev->Get()->ExecutionType == TEvKqpExecuter::TEvTxResponse::EExecutionType::Data) {
+                captureFirstPhase = false;
+                return true;
+            }
+            return false;
+        });
+        NActors::TBlockEvents<TEvKqp::TEvQueryResponse> queryResult(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == sender;
+        });
+        auto request = MakeSQLRequest(firstPhaseUsesHnsw ? HnswDependentSearchQuery : R"(
+            $q = (SELECT emb FROM `/Root/Vectors` WHERE id = 1u);
+            SELECT id, Knn::EuclideanDistance(emb, $q) AS distance FROM `/Root/Vectors` VIEW idx
+            ORDER BY distance LIMIT 1;
+        )");
+        auto& query = *request->Record.MutableRequest();
+        query.SetDatabase(database);
+        query.SetCollectStats(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_FULL);
+        auto& txSettings = *query.MutableTxControl()->mutable_begin_tx();
+        if (snapshotRead) {
+            txSettings.mutable_snapshot_read_only();
+        } else {
+            txSettings.mutable_stale_read_only();
+        }
+        runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release());
+        Y_DEFER { firstPhase.Unblock(); };
+        runtime.WaitFor("first read phase to finish", [&] { return !firstPhase.empty() || !queryResult.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_C(queryResult.empty(), queryResult.front()->Get()->Record.GetResponse().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(firstPhase.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(postingReaders.size(), firstPhaseUsesHnsw ? 1u : 0u);
+        const auto& snapshot = firstPhase.front()->Get()->Snapshot;
+        UNIT_ASSERT(snapshot.IsValid());
+        const TRowVersion firstVersion(snapshot.Step, snapshot.TxId);
+        if (firstPhaseUsesHnsw) {
+            UNIT_ASSERT(postingSnapshot);
+            UNIT_ASSERT_VALUES_EQUAL(firstVersion, *postingSnapshot);
+        }
+
+        // The first result already contains [1, 0]. Commit a new embedding
+        // before the session can use that result to start the second search.
+        writeVector(2);
+        firstPhase.Stop().Unblock();
+
+        runtime.WaitFor("dependent HNSW search to finish", [&] { return !queryResult.empty(); }, TDuration::Seconds(30));
+        const auto& result = queryResult.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetYdbStatus(), Ydb::StatusIds::SUCCESS, result.GetResponse().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(postingReaders.size(), firstPhaseUsesHnsw ? 2u : 1u);
+        UNIT_ASSERT(postingSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(firstVersion, *postingSnapshot);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResponse().YdbResultsSize(), 1);
+        TResultSetParser rows(TResultSet(result.GetResponse().GetYdbResults(0)));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("id").GetUint64(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("distance").GetOptionalFloat().value(), 0.0f);
+        UNIT_ASSERT(!rows.TryNextRow());
+    }
+
+    Y_UNIT_TEST_TWIN(HnswDependentSearchSnapshot, SnapshotRead) {
+        CheckHnswDependentSearchSnapshot(SnapshotRead, "/Root");
+    }
+
+    Y_UNIT_TEST(HnswSearchAfterReadUsesSameSnapshot) {
+        CheckHnswDependentSearchSnapshot(false, "/Root", /* firstPhaseUsesHnsw */ false);
+    }
+
+    Y_UNIT_TEST(HnswDependentSearchSnapshotWithoutDatabase) {
+        CheckHnswDependentSearchSnapshot(false, {});
+    }
+
+    Y_UNIT_TEST(HnswDependentSearchSnapshotIsScopedToQuery) {
+        using NYdb::NQuery::TTxControl;
+        using NYdb::NQuery::TTxSettings;
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        const auto created = kikimr.RunCall([&] {
+            return client.ExecuteQuery(R"(
+                CREATE TABLE Vectors (id Uint64 NOT NULL, emb String, PRIMARY KEY (id),
+                    INDEX idx GLOBAL USING hnsw ON (emb)
+                    WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                          levels=1, clusters=1, min_rows=1));
+            )", TTxControl::NoTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto writeVector = [&](ui32 x) {
+            const TString query = TStringBuilder() << "UPSERT INTO Vectors (id, emb) VALUES "
+                << "(1u, Untag(Knn::ToBinaryStringFloat([" << x << ".0f, 0.0f]), \"FloatVector\"));";
+            const auto written = kikimr.RunCall([&] {
+                return client.ExecuteQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(written.IsSuccess(), written.GetIssues().ToString());
+        };
+        writeVector(1);
+
+        const auto sessionResult = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
+        auto session = sessionResult.GetSession();
+        bool acquired = false;
+        auto observeSnapshot = runtime.AddObserver<TEvKqpSnapshot::TEvCreateSnapshotResponse>([&](auto& ev) {
+            acquired |= ev->Get()->Snapshot.IsValid();
+        });
+        const auto first = kikimr.RunCall([&] {
+            return session.ExecuteQuery(HnswDependentSearchQuery, TTxControl::BeginTx(TTxSettings::StaleRO())).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        UNIT_ASSERT(acquired);
+        const auto tx = first.GetTransaction();
+        UNIT_ASSERT(tx);
+
+        writeVector(2);
+        const auto second = kikimr.RunCall([&] {
+            return session.ExecuteQuery(R"(
+                SELECT Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([2.0f, 0.0f])) AS distance
+                FROM `/Root/Vectors` WHERE id = 1u;
+            )", TTxControl::Tx(*tx).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+        TResultSetParser rows(second.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("distance").GetOptionalFloat().value(), 0.0f);
+        UNIT_ASSERT(!rows.TryNextRow());
+    }
+
     void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {
         const bool innerProduct = metricFunction == "Knn::InnerProductSimilarity";
         const bool cosine = metricFunction == "Knn::CosineDistance" || metricFunction == "Knn::CosineSimilarity";

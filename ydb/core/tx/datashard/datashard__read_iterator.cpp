@@ -52,7 +52,8 @@ bool CanUseHnsw(const TDataShard& shard, const TReadIteratorState& state, TPathI
             || index->VectorColumnTag != record.GetColumns(record.GetVectorTopK().GetColumn())) {
         return false;
     }
-    return !shard.IsFollower() && !state.ReadVersion.IsMax();
+    return !state.ReadVersion.IsMax() && (!shard.IsFollower()
+        || (!state.IsHeadRead && state.ReadVersion <= shard.GetHnswBuildVersion()));
 }
 
 } // namespace
@@ -81,6 +82,7 @@ struct TReadIteratorVectorTop {
         TRowVersion Version;
         ui64 QueryIndex;
         TVector<TSerializedCellVec> Keys;
+        TVector<float> Scores;
         bool FilteredByRange = false;
     };
 
@@ -99,7 +101,9 @@ struct TReadIteratorVectorTop {
     std::shared_ptr<NDataShard::THnswIndex> HnswIndex;
     TPathId HnswIndexId;
     std::shared_ptr<void> HnswReadPin;
+    TRowVersion HnswPinnedVersion;
     std::optional<THnswCandidates> HnswCandidates;
+    std::optional<std::pair<NTable::TDatabase::TChangeCounter, TRowVersion>> CoveredFollowerSnapshot;
 
     std::unordered_set<TString> UniqueKeys;
     std::vector<TReadIteratorVectorTopItem> Rows;
@@ -107,9 +111,9 @@ struct TReadIteratorVectorTop {
     ui64 TotalReadRows = 0;
     ui64 TotalReadBytes = 0;
 
-    void AddRow(TConstArrayRef<TCell> cells) {
+    void AddRow(TConstArrayRef<TCell> cells, std::optional<float> score = {}, size_t embeddingBytes = 0) {
         TotalReadRows++;
-        TotalReadBytes += EstimateSize(cells);
+        TotalReadBytes += EstimateSize(cells) + embeddingBytes;
         TString serializedKey;
         if (DistinctColumns.size()) {
             TVector<TCell> key;
@@ -122,15 +126,15 @@ struct TReadIteratorVectorTop {
             }
         }
         const auto embedding = cells.at(Column).AsBuf();
-        if (!KMeans->IsExpectedFormat(embedding)) {
+        if (!score && !KMeans->IsExpectedFormat(embedding)) {
             return;
         }
-        const double distance = KMeans->CalcDistance(embedding, Target);
+        const double distance = score ? *score : KMeans->CalcDistance(embedding, Target);
         if (std::isnan(distance) || (Rows.size() == Limit && !(distance < Rows.front().Distance))) {
             return;
         }
         const float cosineSimilarity = ReturnCosineSimilarity ? NKMeans::CalcCosineSimilarity(embedding, Target) : 0;
-        if (OmitVectorPayload) {
+        if (OmitVectorPayload && !score) {
             // Keep the ranking score and keys, without retaining another copy
             // of each embedding. Logical read-byte accounting above is unchanged.
             CompactRowScratch.assign(cells.begin(), cells.end());
@@ -600,31 +604,33 @@ public:
             keyToCells.GetCells(), toInclusive);
         const bool reverse = State.Reverse;
 
-        if (TArrayRef<const TCell> cells = (reverse ? keyToCells.GetCells() : keyFromCells.GetCells())) {
-            if (!fromInclusive || cells.size() >= TableInfo.KeyColumnTypes.size()) {
-                Self->GetKeyAccessSampler()->AddSample(TableId, cells);
-            } else {
-                TVector<TCell> extended(cells.begin(), cells.end());
-                extended.resize(TableInfo.KeyColumnTypes.size());
-                Self->GetKeyAccessSampler()->AddSample(TableId, extended);
-            }
-        }
-
-        EReadStatus result;
+        SampleRangeStart(reverse ? keyToCells.GetCells() : keyFromCells.GetCells(), fromInclusive);
 
         txc.Env.EnableReadMissingReferences();
+        Y_DEFER { txc.Env.DisableReadMissingReferences(); };
 
+        if (const auto status = TryReadHnswRange(tableRange, txc)) {
+            return *status;
+        }
         if (!reverse) {
             auto iter = txc.DB.IterateRange(TableInfo.LocalTid, iterRange, State.Columns, State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
-            result = IterateRange(iter.Get(), iterRange, tableRange, txc);
-        } else {
-            auto iter = txc.DB.IterateRangeReverse(TableInfo.LocalTid, iterRange, State.Columns, State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
-            result = IterateRange(iter.Get(), iterRange, tableRange, txc);
+            return IterateRange(iter.Get(), iterRange, txc);
         }
+        auto iter = txc.DB.IterateRangeReverse(TableInfo.LocalTid, iterRange, State.Columns, State.ReadVersion, GetReadTxMap(), GetReadTxObserver());
+        return IterateRange(iter.Get(), iterRange, txc);
+    }
 
-        txc.Env.DisableReadMissingReferences();
-
-        return result;
+    void SampleRangeStart(TConstArrayRef<TCell> cells, bool fromInclusive) {
+        if (cells.empty()) {
+            return;
+        }
+        if (!fromInclusive || cells.size() >= TableInfo.KeyColumnTypes.size()) {
+            Self->GetKeyAccessSampler()->AddSample(TableId, cells);
+        } else {
+            TVector<TCell> extended(cells.begin(), cells.end());
+            extended.resize(TableInfo.KeyColumnTypes.size());
+            Self->GetKeyAccessSampler()->AddSample(TableId, extended);
+        }
     }
 
     EReadStatus ReadKey(
@@ -928,6 +934,21 @@ public:
         const bool done = ReadRanges(txc);
         ReleaseSamplingIterator();
         return done;
+    }
+
+    bool ReadCoveredFollowerRange(TTransactionContext& txc) {
+        Y_DEBUG_ABORT_UNLESS(State.Request->Keys.empty() && State.Request->Ranges.size() == 1
+            && FirstUnprocessedQuery == 0 && !LastProcessedKey && !State.Reverse);
+        if (ReachedTotalRowsLimit() || ShouldStop()) {
+            return false;
+        }
+        const auto& range = State.Request->Ranges.front();
+        if (!TryReadHnswRange(range.ToTableRange(), txc, /*coveredOnly=*/true)) {
+            return false;
+        }
+        SampleRangeStart(range.From.GetCells(), range.FromInclusive);
+        ++FirstUnprocessedQuery;
+        return true;
     }
 
     bool HasUnreadQueries() const {
@@ -1418,6 +1439,12 @@ private:
                 break;
             }
             result.Keys.clear();
+            result.Scores.clear();
+            const bool keepScores = candidates.ScoresMatchSql
+                && topK.CoveredFollowerSnapshot && topK.OmitVectorPayload && !topK.ReturnCosineSimilarity;
+            if (keepScores) {
+                result.Scores.reserve(candidates.Results.size());
+            }
             THashSet<TString> seen;
             for (auto& candidate : candidates.Results) {
                 TSerializedCellVec key(std::move(candidate.first));
@@ -1440,6 +1467,9 @@ private:
                     }
                 }
                 result.Keys.push_back(std::move(key));
+                if (keepScores) {
+                    result.Scores.push_back(candidate.second);
+                }
                 if (result.Keys.size() == topK.Limit) {
                     return result;
                 }
@@ -1516,13 +1546,63 @@ private:
         return EReadStatus::Done;
     }
 
-    template <typename TIterator>
-    EReadStatus IterateRange(
-        TIterator* iter,
-        NTable::TKeyRange& iterRange,
-        const TTableRange& tableRange,
-        TTransactionContext& txc)
-    {
+    bool MaterializeCoveredHnswResults(const TReadIteratorVectorTop::THnswCandidates& candidates, TTransactionContext& txc) {
+        auto& topK = *State.VectorTopK;
+        const auto& snapshot = topK.CoveredFollowerSnapshot;
+        if (!snapshot || snapshot->second != State.ReadVersion
+                || snapshot->first != txc.DB.Head(TableInfo.LocalTid) || topK.HnswIndex->HasChanges()) {
+            return false;
+        }
+
+        const auto& keyColumnIds = TableInfo.HnswTable->KeyColumnIds;
+        TVector<size_t> positions(State.Columns.size());
+        for (size_t column = 0; column < State.Columns.size(); ++column) {
+            if (column == topK.Column) {
+                continue;
+            }
+            const auto key = Find(keyColumnIds.begin(), keyColumnIds.end(), State.Columns[column]);
+            if (key == keyColumnIds.end()) {
+                return false;
+            }
+            positions[column] = key - keyColumnIds.begin();
+        }
+
+        // Validate the entire batch before writing to the accumulator. If an
+        // embedding cannot be recovered, the normal reader fetches every row.
+        const auto& keys = candidates.Keys;
+        const bool useScores = !candidates.Scores.empty();
+        TVector<TString> embeddings(useScores ? 0 : keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i].GetCells().size() != keyColumnIds.size()
+                    || (!useScores && !topK.HnswIndex->GetVector(keys[i].GetBuffer(), embeddings[i], State.ReadVersion))) {
+                return false;
+            }
+        }
+
+        if (ColumnTypes.empty()) {
+            ColumnTypes = TableInfo.GetColumnTypes(State.Columns);
+        }
+        TVector<TCell> cells(State.Columns.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto key = keys[i].GetCells();
+            for (size_t column = 0; column < cells.size(); ++column) {
+                if (column != topK.Column) {
+                    cells[column] = key[positions[column]];
+                } else if (!useScores) {
+                    cells[column] = TCell(embeddings[i].data(), embeddings[i].size());
+                }
+            }
+            if (useScores) {
+                topK.AddRow(cells, candidates.Scores[i], topK.Target.size());
+            } else {
+                topK.AddRow(cells);
+            }
+            ++RowsProcessed;
+        }
+        return true;
+    }
+
+    std::optional<EReadStatus> TryReadHnswRange(const TTableRange& tableRange, TTransactionContext& txc, bool coveredOnly = false) {
         // A range that has already started an exact scan continues from its cursor.
         if (!LastProcessedKey && State.VectorTopK && State.VectorTopK->HnswIndex
                 && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
@@ -1530,11 +1610,20 @@ private:
             auto& topK = *State.VectorTopK;
             if (!topK.HnswCandidates || topK.HnswCandidates->Version != State.ReadVersion
                     || topK.HnswCandidates->QueryIndex != FirstUnprocessedQuery) {
-                topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
+                if (!topK.HnswReadPin || topK.HnswPinnedVersion != State.ReadVersion) {
+                    topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
+                    topK.HnswPinnedVersion = State.ReadVersion;
+                }
                 topK.HnswCandidates = SearchHnswRange(tableRange);
             }
             const auto& candidates = *topK.HnswCandidates;
             const bool enoughCandidates = candidates.Keys.size() == topK.Limit;
+            if (enoughCandidates && MaterializeCoveredHnswResults(candidates, txc)) {
+                return EReadStatus::Done;
+            }
+            if (coveredOnly) {
+                return {};
+            }
             if (enoughCandidates) {
                 if (const auto status = MaterializeHnswResults(candidates.Keys, txc)) {
                     if (*status == EReadStatus::NeedData && FirstUnprocessedQuery != State.FirstUnprocessedQuery) {
@@ -1547,7 +1636,11 @@ private:
             Self->RegisterHnswFallback(TableInfo.LocalTid, !enoughCandidates && candidates.FilteredByRange
                 ? TDataShard::EHnswFallback::PartialRange : TDataShard::EHnswFallback::Candidates, topK.HnswIndexId);
         }
+        return {};
+    }
 
+    template <typename TIterator>
+    EReadStatus IterateRange(TIterator* iter, NTable::TKeyRange& iterRange, TTransactionContext& txc) {
         auto keyAccessSampler = Self->GetKeyAccessSampler();
 
         bool advanced = false;
@@ -2228,7 +2321,9 @@ public:
         Y_ENSURE(!loaded);
 
         TVector<EExecutionUnitKind> plan;
-        plan.push_back(EExecutionUnitKind::CheckRead);
+        if (!HasKeysInfo()) {
+            plan.push_back(EExecutionUnitKind::CheckRead);
+        }
         plan.push_back(EExecutionUnitKind::BuildAndWaitDependencies);
         plan.push_back(EExecutionUnitKind::ExecuteRead);
         plan.push_back(EExecutionUnitKind::CompletedOperations);
@@ -2698,6 +2793,10 @@ public:
     }
 
     void CheckRequestAndInit(TTransactionContext& txc, const TActorContext& ctx) override {
+        CheckRequestAndInit(txc, ctx, /*buildDependencyKeys=*/true);
+    }
+
+    void CheckRequestAndInit(TTransactionContext& txc, const TActorContext& ctx, bool buildDependencyKeys) {
         auto it = Self->ReadIteratorsByLocalReadId.find(LocalReadId);
         if (it == Self->ReadIteratorsByLocalReadId.end()) {
             // iterator has been aborted
@@ -3038,6 +3137,10 @@ public:
                         hnswSettings, false, state.ReadVersion, selected);
                     if (topState->HnswIndex) {
                         topState->HnswReadPin = topState->HnswIndex->PinReadVersion(state.ReadVersion);
+                        topState->HnswPinnedVersion = state.ReadVersion;
+                        if (Self->IsFollower() && topState->OmitVectorPayload) {
+                            topState->CoveredFollowerSnapshot.emplace(txc.DB.Head(localTid), state.ReadVersion);
+                        }
                     }
                     Self->RegisterHnswCacheLookup(localTid, bool(topState->HnswIndex), selected);
                 }
@@ -3052,12 +3155,32 @@ public:
 
         Y_ASSERT(Result);
 
+        if (!buildDependencyKeys) {
+            return;
+        }
         if (state.PathId.OwnerId != Self->TabletID()) {
             PrepareValidationInfo(ctx, state);
         } else {
             // There should be no keys when reading sysm tables
             ValidationInfo.SetLoaded();
         }
+    }
+
+    bool TryReadCoveredFollower(TTransactionContext& txc, const TActorContext& ctx, TReadIteratorState& state) {
+        CheckRequestAndInit(txc, ctx, /*buildDependencyKeys=*/false);
+        if (Result->Record.HasStatus()) {
+            return true;
+        }
+        if (state.VectorTopK && state.VectorTopK->CoveredFollowerSnapshot
+                && Read(txc, ctx, state, /*coveredOnly=*/true)) {
+            ++ExecuteCount;
+            return true;
+        }
+
+        Reader.reset();
+        BlockBuilder.reset();
+        PrepareValidationInfo(ctx, state);
+        return false;
     }
 
     void SendResult(const TActorContext& ctx) {
@@ -3192,7 +3315,7 @@ public:
 
 private:
     // return semantics is like in Execute()
-    bool Read(TTransactionContext& txc, const TActorContext& ctx, TReadIteratorState& state) {
+    bool Read(TTransactionContext& txc, const TActorContext& ctx, TReadIteratorState& state, bool coveredOnly = false) {
         const auto& tableId = state.PathId.LocalPathId;
         if (state.PathId.OwnerId == Self->GetPathOwnerId()) {
             auto it = Self->TableInfos.find(tableId);
@@ -3285,7 +3408,7 @@ private:
             AppData()->MonotonicTimeProvider->Now(),
             Self));
 
-        return Reader->Read(txc);
+        return coveredOnly ? Reader->ReadCoveredFollowerRange(txc) : Reader->Read(txc);
     }
 
     void PrepareValidationInfo(const TActorContext&, const TReadIteratorState& state) {
@@ -3715,8 +3838,10 @@ public:
                         // We assume we can use it when it's not before low watermark
                         auto maxRepeatable = !followerEdge || followerRepeatable ? followerEdge : followerEdge.Prev();
                         if (maxRepeatable >= Self->GetSnapshotManager().GetLowWatermark()) {
-                            state.ReadVersion = followerEdge;
-                            state.IsHeadRead = !followerRepeatable;
+                            const bool useRepeatable = AppData()->FeatureFlags.GetEnableHnswIndex()
+                                && record.HasVectorTopK() && !userTableInfo->HnswIndexes.empty();
+                            state.ReadVersion = useRepeatable ? maxRepeatable : followerEdge;
+                            state.IsHeadRead = !useRepeatable && !followerRepeatable;
                         }
                     } else {
                         state.ReadVersion = Self->GetMvccTxVersion(EMvccTxMode::ReadOnly);
@@ -3844,7 +3969,27 @@ public:
                 state.SnapshotAcquired = Self->GetSnapshotManager().IsSnapshotRetentionEnabled();
             }
 
-            Op = new TReadOperation(Self, ctx.Now(), state);
+            auto* readOp = new TReadOperation(Self, ctx.Now(), state);
+            Op = readOp;
+
+            if (Self->IsFollower() && Self->State == TShardState::Readonly && !Self->SplitStarted
+                    && AppData()->FeatureFlags.GetEnableHnswIndex() && record.HasVectorTopK()
+                    && record.GetVectorTopK().GetOmitVectorPayload()
+                    && record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC
+                    && !state.IsHeadRead && !record.GetLockTxId() && !state.SchedulableRead
+                    && request->Keys.empty() && request->Ranges.size() == 1 && !record.GetReverse()
+                    && !Self->Pipeline.HasCommittingOpsBelow(state.ReadVersion)
+                    && !Self->VolatileTxManager.HasUnstableVolatileTxsAtSnapshot(state.ReadVersion)
+                    && readOp->TryReadCoveredFollower(txc, ctx, state)) {
+                // This repeatable follower read produced its complete result
+                // without touching the table or observing open transactions.
+                YDB_LOG_TRACE_CTX(ctx, "Complete covered follower read",
+                    {"tabletId", Self->TabletID()}, {"readId", state.ReadId});
+                KeyedOperation = true;
+                readOp->Complete(ctx);
+                Op = nullptr;
+                return true;
+            }
 
             Op->BuildExecutionPlan(false);
             Self->Pipeline.GetExecutionUnit(Op->GetCurrentUnit()).AddOperation(Op);

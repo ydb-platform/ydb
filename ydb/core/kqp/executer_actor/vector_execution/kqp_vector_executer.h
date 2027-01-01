@@ -20,6 +20,8 @@ public:
 
     ~TKqpVectorExecution();
 
+    bool IsHnswSearch() const { return Settings.HasHnswEfSearch(); }
+
     // Returns an admission failure before creating any read actor.
     TMaybe<TString> Start(const TActorId& parent, NYql::NDq::IDqAsyncIoFactory& factory,
         const IKqpGateway::TKqpSnapshot& snapshot, ui64 querySpanId, const NWilson::TTraceId& traceId,

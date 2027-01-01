@@ -626,9 +626,10 @@ namespace NKikimr::NKqp {
                     Require(!settings.HasSnapshot(), "follower read carries a snapshot");
                 }
 
-                // Without one of these three the read actor fails the query as UNAVAILABLE.
-                Require(settings.HasSnapshot() || settings.HasLockTxId() || settings.GetAllowInconsistentReads(),
-                        "neither snapshot, nor lock, nor AllowInconsistentReads");
+                // A follower read can select a local snapshot or acquire a shared snapshot when it fans out.
+                Require(settings.GetUseFollowers() || settings.HasSnapshot() || settings.HasLockTxId()
+                            || settings.GetAllowInconsistentReads(),
+                        "reader has no snapshot, lock, follower routing or permission for inconsistent reads");
 
                 if (settings.HasVectorTopK()) {
                     const auto& topK = settings.GetVectorTopK();
@@ -1314,7 +1315,7 @@ namespace NKikimr::NKqp {
                 UNIT_ASSERT_VALUES_EQUAL(settings.GetVectorTopK().DistinctColumnsSize(), 0u);
                 UNIT_ASSERT_VALUES_EQUAL(settings.GetUseFollowers(), followers && !withSnapshot);
                 UNIT_ASSERT_VALUES_EQUAL(settings.HasSnapshot(), withSnapshot);
-                UNIT_ASSERT_VALUES_EQUAL(settings.GetAllowInconsistentReads(), !withSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(settings.GetAllowInconsistentReads(), !withSnapshot && !followers);
 
                 auto& posting = env.Read(EReadKind::Posting);
                 posting.Push({{ui64(7), FarVec}, {ui64(8), NearVec}}, true);
@@ -1340,7 +1341,7 @@ namespace NKikimr::NKqp {
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetVectorTopK().DistinctColumnsSize(), overlap > 1 ? 1u : 0u);
                     UNIT_ASSERT_VALUES_EQUAL(settings.GetUseFollowers(), followers);
                     UNIT_ASSERT_VALUES_EQUAL(settings.HasSnapshot(), !followers);
-                    UNIT_ASSERT_VALUES_EQUAL(settings.GetAllowInconsistentReads(), followers);
+                    UNIT_ASSERT(!settings.GetAllowInconsistentReads());
                     auto& posting = env.Read(EReadKind::Posting);
                     if (overlap > 1) {
                         posting.Push({{ui64(7), NearVec}, {ui64(7), NearVec}, {ui64(8), FarVec}}, true);

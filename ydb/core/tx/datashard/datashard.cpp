@@ -423,6 +423,11 @@ void TDataShard::OnActivateExecutor(const TActorContext& ctx) {
 
     AllocCounters = TAlignedPagePoolCounters(AppData(ctx)->Counters, "datashard");
 
+    // Executor recovery or follower promotion can change the local storage head.
+    InvalidateHnswIndexes();
+    HnswBuildsInFlight.clear();
+    HnswIndexCache.clear();
+
     if (!IsFollower()) {
         Execute(CreateTxInitSchema(), ctx);
         Become(&TThis::StateInactive);
@@ -439,7 +444,6 @@ void TDataShard::OnActivateExecutor(const TActorContext& ctx) {
         SyncSchemeOnFollowerNeeded = true;
         // Do not rely on a sync queued before the reactivation, an extra one is a no-op
         SyncSchemeOnFollowerPending = false;
-        InvalidateHnswIndexes();
         Executor()->SetPreloadTablesData({Schema::Sys::TableId, Schema::UserTables::TableId, Schema::Snapshots::TableId});
         Become(&TThis::StateWorkAsFollower);
         SignalTabletActive(ctx);
@@ -4313,10 +4317,19 @@ void TDataShard::SendTableInfoToCountersAggregator(const TActorContext &ctx) {
 }
 
 void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
+    if (IsFollower() && !AppData(ctx)->FeatureFlags.GetEnableFollowerStats()) {
+        if (!HnswIndexCache.empty()) {
+            PruneHnswIndexes();
+        }
+        SchedulePeriodicWakeup();
+        return;
+    }
+
     // Unrelated executor commits may update yellow-stop flags without notifying
     // the shard. Stop active direct imports on the next periodic check as well.
     AbortDirectImportsForSpace();
     PruneHnswIndexes();
+    ScheduleHnswFollowerReadEdge();
     CheckHnswBuildGates(ctx);
     UpdateLagCounters(ctx);
     SetCounter(COUNTER_LOCKS_TRACKING_ONLY, SysLocks.TrackingOnlyLocksCount());
@@ -4325,7 +4338,7 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
     UpdateTableStats(ctx);
     SendPeriodicTableStats(ctx);
 
-    // Followers run periodic tasks only with EnableFollowerStats on. The sync
+    // Followers sync their scheme periodically only with EnableFollowerStats on. The sync
     // usually completes right away and is reported below, while a sync that
     // has to wait is reported on the next tick
     if (IsFollower() &&
@@ -4351,16 +4364,24 @@ void TDataShard::DoPeriodicTasks(const TActorContext &ctx) {
         SchedulableReadFactory->CleanupReadsCache();
     }
 
+    SchedulePeriodicWakeup();
+}
+
+void TDataShard::SchedulePeriodicWakeup() {
     if (!PeriodicWakeupPending) {
         PeriodicWakeupPending = true;
-        ctx.Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
+        Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
     }
 }
 
 void TDataShard::DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx) {
     Y_ENSURE(PeriodicWakeupPending, "Unexpected TEvPeriodicWakeup message");
     PeriodicWakeupPending = false;
-    DoPeriodicTasks(ctx);
+    if (Executor() && Executor()->GetStats().IsActive) {
+        DoPeriodicTasks(ctx);
+    } else {
+        SchedulePeriodicWakeup();
+    }
 }
 
 void TDataShard::UpdateLagCounters(const TActorContext &ctx) {

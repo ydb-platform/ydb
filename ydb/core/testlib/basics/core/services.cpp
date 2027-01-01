@@ -37,6 +37,8 @@ namespace NKikimr {
 
         TIntrusivePtr<TPipePerNodeCacheConfig> followerPipeConfig = new TPipePerNodeCacheConfig();
         followerPipeConfig->PipeRefreshTime = TDuration::Seconds(30);
+        followerPipeConfig->PipeIdleTimeout = TDuration::Seconds(30);
+        followerPipeConfig->MaxActiveClients = 3;
         followerPipeConfig->PipeConfig.AllowFollower = true;
         followerPipeConfig->PipeConfig.ForceFollower = forceFollowers;
 
@@ -48,6 +50,7 @@ namespace NKikimr {
             TActorSetupCmd(CreatePipePerNodeCache(leaderPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
         runtime.AddLocalService(MakePipePerNodeCacheID(true),
             TActorSetupCmd(CreatePipePerNodeCache(followerPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
+        runtime.EnableScheduleForActor(MakePipePerNodeCacheID(true));
         runtime.AddLocalService(MakePipePerNodeCacheID(EPipePerNodeCache::Persistent),
             TActorSetupCmd(CreatePipePerNodeCache(persistentPipeConfig), TMailboxType::Revolving, 0), nodeIndex);
     }

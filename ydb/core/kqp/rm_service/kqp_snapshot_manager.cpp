@@ -62,10 +62,14 @@ private:
 
         if (MvccSnapshot) {
             YDB_LOG_ENSURE(ev->Get()->Tables.empty());
-            auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-                Database, std::move(ev->Get()->TableIds), std::move(Orbit), std::move(ev->Get()->SessionId)),
-                0, 0, std::move(ev->TraceId));
+            auto request = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                Database, ev->Get()->TableIds, std::move(Orbit), std::move(ev->Get()->SessionId));
+            if (ev->Get()->RequestedSnapshot) {
+                FreshSnapshotRequest = MakeHolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                    Database, request->TableIds, request->SessionId);
+                request->Snapshot = ev->Get()->RequestedSnapshot;
+            }
+            Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), request.Release(), 0, 0, std::move(ev->TraceId));
 
             Become(&TThis::StateAwaitAcquireResult);
         } else {
@@ -119,6 +123,13 @@ private:
         Orbit = std::move(ev->Get()->Orbit);
 
         const auto* msg = ev->Get();
+        if (FreshSnapshotRequest && (msg->Status == Ydb::StatusIds::PRECONDITION_FAILED
+                || msg->Status == Ydb::StatusIds::UNSUPPORTED)) {
+            // The chosen version could not be retained. No query phase has started yet.
+            FreshSnapshotRequest->Orbit = std::move(Orbit);
+            Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()), FreshSnapshotRequest.Release());
+            return;
+        }
         if (msg->Status == Ydb::StatusIds::SUCCESS) {
             Snapshot = IKqpGateway::TKqpSnapshot(msg->Snapshot.Step, msg->Snapshot.TxId);
 
@@ -315,6 +326,7 @@ private:
     TVector<NKikimrTxUserProxy::TCreateVolatileSnapshotTx::TTable> Tables;
     TActorId ClientActorId;
     IKqpGateway::TKqpSnapshot Snapshot;
+    THolder<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot> FreshSnapshotRequest;
     NLWTrace::TOrbit Orbit;
     ui64 Cookie = 0;
 

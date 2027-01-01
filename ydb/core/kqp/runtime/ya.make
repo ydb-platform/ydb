@@ -65,6 +65,7 @@ PEERDIR(
     ydb/core/scheme/mkql
     ydb/core/sys_view/scan_factory
     ydb/core/tablet_flat/base
+    ydb/core/tx/long_tx_service/public
     ydb/core/tx/data_events/common
     ydb/core/tx/datashard
     ydb/core/tx/scheme_board

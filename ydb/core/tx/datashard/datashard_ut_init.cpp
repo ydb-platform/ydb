@@ -6,6 +6,8 @@
 #include <ydb/core/scheme/scheme_types_defs.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet_flat/flat_dbase_apply.h>
+#include <ydb/core/tablet_flat/tablet_flat_executor.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/testlib/test_client.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -646,6 +648,45 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT_UNEQUAL(reported.back().TableId, prevTableId);
     }
 
+    Y_UNIT_TEST(TestPeriodicTasksResumeAfterInactiveExecutor) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root")
+            .SetUseRealThreads(false)
+            .SetEnableDataShardDetailedMetrics(true);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", 1);
+        const ui64 shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+
+        const auto actorId = ResolveTablet(runtime, shard);
+        const auto* tablet = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::ITablet*>(runtime.FindActor(actorId));
+        UNIT_ASSERT(tablet);
+        const auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+            runtime.FindActor(tablet->ExecutorID()));
+        UNIT_ASSERT(executor);
+
+        bool reported = false;
+        const auto observer = runtime.AddObserver<TEvTabletCounters::TEvTabletSetTableInfo>([&](const auto& ev) {
+            reported |= ev->Sender == actorId && ev->Get()->TabletID == shard;
+        });
+        runtime.WaitFor("periodic shard report", [&] { return reported; }, TDuration::Seconds(10));
+
+        // Simulate an executor boot overlapping the next periodic tick.
+        auto& stats = const_cast<NTabletFlatExecutor::TExecutorStats&>(executor->GetStats());
+        UNIT_ASSERT(stats.IsActive);
+        reported = false;
+        stats.IsActive = false;
+        SimulateSleep(server, TDuration::Seconds(6));
+        stats.IsActive = true;
+        UNIT_ASSERT(!reported);
+        SimulateSleep(server, TDuration::Seconds(6));
+        UNIT_ASSERT_C(reported, "Expected periodic shard reporting to resume after executor reactivation");
+    }
+
     Y_UNIT_TEST(TestSetTableInfoNotSentWithoutFeatureFlag) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
@@ -1170,16 +1211,14 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), 0u);
     }
 
-    // Followers run periodic tasks only with EnableFollowerStats on, so they
-    // neither sync their scheme periodically nor report their tables
-    Y_UNIT_TEST(TestSetTableInfoNotSentByFollowerWithoutFollowerStats) {
+    Y_UNIT_TEST_TWIN(TestSetTableInfoNotSentByFollowerWithoutFollowerStats, PauseAfterStart) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetEnableDataShardDetailedMetrics(true)
             .SetEnableForceFollowers(true)
-            .SetEnableFollowerStats(false);
+            .SetEnableFollowerStats(PauseAfterStart);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1199,15 +1238,27 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
                 reported.push_back(TReportedTableInfo(*ev->Get()));
             });
 
-        // The request syncs the scheme of the follower, which still has
-        // no periodic tasks to report it
         KqpSimpleStaleRoExec(runtime, "SELECT * FROM `/Root/table-1`", "/Root");
 
+        if (PauseAfterStart) {
+            runtime.WaitFor("the initial follower table report", [&] {
+                return bool(FindLastReport(reported, "/Root/table-1", true));
+            });
+            runtime.GetAppData().FeatureFlags.SetEnableFollowerStats(false);
+            reported.clear();
+        }
+        const auto syncs = GetFollowerSchemeSyncCount(runtime, shard);
         SimulateSleep(server, TDuration::Seconds(11));
 
         UNIT_ASSERT_C(FindLastReport(reported, "/Root/table-1", false), "expected a report from the leader");
         UNIT_ASSERT_C(!FindLastReport(reported, "/Root/table-1", true), "expected no report from the follower");
-        UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), syncs);
+        if (PauseAfterStart) {
+            runtime.GetAppData().FeatureFlags.SetEnableFollowerStats(true);
+            runtime.WaitFor("follower table reports to resume", [&] {
+                return bool(FindLastReport(reported, "/Root/table-1", true));
+            });
+        }
     }
 
     // A restarted follower starts over with a fresh state, which comes without

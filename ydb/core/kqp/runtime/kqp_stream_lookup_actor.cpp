@@ -484,7 +484,8 @@ private:
                 Counters->SentIteratorCancels->Inc();
                 auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
                 cancel->Record.SetReadId(id);
-                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId,
+                    {.AutoConnect = false, .Subscribe = false}));
             }
         }
 
@@ -796,17 +797,10 @@ private:
                 Counters->StreamLookupIteratorTotalQuotaBytesExceeded->Inc();
             }
 
-            const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
-
             Send(PipeCacheId,
                 new TEvPipeCache::TEvForward(
-                    request.Release(), read.ShardId, TEvPipeCache::TEvForwardOptions{
-                        .AutoConnect = needToCreatePipe,
-                        .Subscribe = needToCreatePipe,
-                    }),
+                    request.Release(), read.ShardId, {.AutoConnect = false, .Subscribe = false}),
                 IEventHandle::FlagTrackDelivery);
-
-            Reads.SetPipeCreated(read.ShardId);
 
             YDB_LOG_DEBUG("TEvReadAck sent",
                 {"logPrefix", this->LogPrefix},
@@ -1468,7 +1462,7 @@ private:
     const bool UseFollowers;
     const bool IsTableImmutable;
     const bool HasVectorTopK;
-    const TActorId PipeCacheId;
+    TActorId PipeCacheId;
     const TMaybe<ui64> LockTxId;
     const TMaybe<ui32> NodeLockId;
     const TMaybe<NKikimrDataEvents::ELockMode> LockMode;

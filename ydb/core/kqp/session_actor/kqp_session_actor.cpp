@@ -5,6 +5,7 @@
 #include "kqp_query_stats.h"
 
 #include <ydb/core/base/request_types.h>
+#include <ydb/core/base/hnsw_follower_settings.h>
 #include <ydb/core/kqp/common/buffer/buffer.h>
 #include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/kqp_data_integrity_trails.h>
@@ -100,6 +101,45 @@ bool HasWrites(const TKqpPhyTxHolder& tx) {
         }
     }
     return false;
+}
+
+bool HasHnswVectorSearch(const NKqpProto::TKqpPhyTx& tx, bool allowPrefix = true) {
+    return AnyOf(tx.GetStages(), [allowPrefix](const auto& stage) {
+        return AnyOf(stage.GetInputs(), [allowPrefix](const auto& input) {
+            return input.HasVectorSearch() && input.GetVectorSearch().HasHnswEfSearch()
+                && (allowPrefix || !input.GetVectorSearch().GetHasPrefix());
+        });
+    });
+}
+
+const NKqpProto::TKqpPhyCnVectorSearch* FindHnswSearchWithPrecomputedTarget(const NKqpProto::TKqpPhyQuery& query) {
+    if (query.TransactionsSize() != 2) {
+        return nullptr;
+    }
+
+    const auto& lookup = query.GetTransactions(0);
+    const auto& search = query.GetTransactions(1);
+    if (lookup.GetHasEffects() || lookup.GetHasPqSources() || lookup.TablesSize() != 1
+            || lookup.GetTables(0).GetKind() != NKqpProto::TABLE_KIND_DS || HasHnswVectorSearch(lookup)
+            || !search.HasVectorExecution()) {
+        return nullptr;
+    }
+
+    const auto& execution = search.GetVectorExecution();
+    if (!execution.GetTarget().HasParamValue()) {
+        return nullptr;
+    }
+    const auto& targetParam = execution.GetTarget().GetParamValue().GetParamName();
+    if (!AnyOf(search.GetParamBindings(), [&](const auto& binding) {
+            return binding.GetName() == targetParam && binding.HasTxResultBinding()
+                && binding.GetTxResultBinding().GetTxIndex() == 0;
+        })) {
+        return nullptr;
+    }
+
+    const auto& stage = search.GetStages(execution.GetSearchStageIndex());
+    const auto& vector = stage.GetInputs(0).GetVectorSearch();
+    return vector.HasHnswEfSearch() && !vector.GetHasPrefix() ? &vector : nullptr;
 }
 
 class TRequestFail : public yexception {
@@ -1029,6 +1069,7 @@ public:
             return;
         }
 
+        SetMinHnswFollowerSnapshotStep(*response->Request);
         OnSuccessCompileRequest();
     }
 
@@ -1070,7 +1111,8 @@ public:
             QueryState->CompileResult->IncUsage();
         }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
+        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()
+                || GetHnswFollowerSnapshotSearch()) {
             auto ev = QueryState->BuildNavigateKeySet();
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
@@ -1276,6 +1318,13 @@ public:
             co_return ReplyPrepareResult();
         }
 
+        if (QueryState->GetDatabase().empty() && AnyOf(
+                QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions(),
+                [](const auto& tx) { return HasHnswVectorSearch(tx); })) {
+            ReplyQueryError(Ydb::StatusIds::BAD_REQUEST, "Database is required for HNSW search");
+            co_return;
+        }
+
         if (!PrepareQueryContext()) {
             co_return;
         }
@@ -1311,7 +1360,13 @@ public:
         if (QueryState->NeedPersistentSnapshot()) {
             AcquirePersistentSnapshot();
             co_return;
-        } else if (QueryState->NeedSnapshot(*Config)) {
+        }
+        if (NeedsHnswQuerySnapshot()) {
+            QueryState->ResetSnapshotOnCleanup = true;
+            AcquireMvccSnapshot(SelectHnswFollowerSnapshot());
+            co_return;
+        }
+        if (QueryState->NeedSnapshot(*Config)) {
             AcquireMvccSnapshot();
             co_return;
         }
@@ -1359,7 +1414,84 @@ public:
         }
     }
 
-    void AcquireMvccSnapshot() {
+    bool NeedsHnswQuerySnapshot() const {
+        const auto& txCtx = *QueryState->TxCtx;
+        const auto& transactions = QueryState->PreparedQuery->GetPhysicalQuery().GetTransactions();
+        if (txCtx.EffectiveIsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
+                || transactions.size() < 2 || !AppData()->FeatureFlags.GetEnableHnswIndex() || txCtx.GetSnapshot().IsValid()
+                || QueryState->UserRequestContext->IsStreamingQuery) {
+            return false;
+        }
+
+        // A snapshot selected by a vector reader applies only to its physical
+        // transaction. Share a query snapshot with table reads in other phases.
+        bool hasHnswSearch = false;
+        bool hasTableRead = false;
+        for (const auto& tx : transactions) {
+            const bool readsHnsw = HasHnswVectorSearch(tx, /* allowPrefix */ false);
+            const bool readsTable = readsHnsw || AnyOf(tx.GetTables(), [](const auto& table) {
+                return table.GetKind() == NKqpProto::TABLE_KIND_DS || table.GetKind() == NKqpProto::TABLE_KIND_OLAP;
+            });
+            if ((hasTableRead && readsHnsw) || (hasHnswSearch && readsTable)) {
+                return true;
+            }
+            hasHnswSearch |= readsHnsw;
+            hasTableRead |= readsTable;
+        }
+        return false;
+    }
+
+    const NKqpProto::TKqpPhyCnVectorSearch* GetHnswFollowerSnapshotSearch() const {
+        const auto& flags = AppData()->FeatureFlags;
+        if (!flags.GetEnableHnswIndex() || !flags.GetEnableSnapshotsLocking()
+                || !QueryState->HasTxControl() || QueryState->UserRequestContext->IsStreamingQuery
+                || QueryState->GetDatabase().empty()) {
+            return nullptr;
+        }
+        const auto& control = QueryState->GetTxControl();
+        if (!control.begin_tx().has_stale_read_only() && !control.has_tx_id()) {
+            return nullptr;
+        }
+        return FindHnswSearchWithPrecomputedTarget(QueryState->PreparedQuery->GetPhysicalQuery());
+    }
+
+    void SetMinHnswFollowerSnapshotStep(const TSchemeCacheNavigate& navigate) {
+        QueryState->MinHnswFollowerSnapshotStep.reset();
+        const auto* search = GetHnswFollowerSnapshotSearch();
+        if (!search) {
+            return;
+        }
+
+        const auto& posting = search->GetPostingTable();
+        const TPathId postingId(posting.GetOwnerId(), posting.GetTableId());
+        bool hasPostingReplicas = false;
+        ui64 minStep = 0;
+        for (const auto& entry : navigate.ResultSet) {
+            if (entry.Status != TSchemeCacheNavigate::EStatus::Ok || entry.Kind != TSchemeCacheNavigate::KindTable) {
+                return;
+            }
+            if (entry.TableId.PathId == postingId) {
+                hasPostingReplicas = entry.HasReadReplicas;
+            }
+            minStep = Max(minStep, entry.CreateStep);
+        }
+        if (hasPostingReplicas) {
+            QueryState->MinHnswFollowerSnapshotStep = minStep;
+        }
+    }
+
+    TMaybe<TRowVersion> SelectHnswFollowerSnapshot() const {
+        if (const auto minStep = QueryState->MinHnswFollowerSnapshotStep) {
+            // Choose one repeatable version for both the target lookup and the search.
+            const ui64 step = (AppData()->TimeProvider->Now() - HnswFollowerSnapshotLag).MilliSeconds();
+            if (step && step >= *minStep) {
+                return TRowVersion(step, Max<ui64>());
+            }
+        }
+        return {};
+    }
+
+    void AcquireMvccSnapshot(TMaybe<TRowVersion> requestedSnapshot = {}) {
         QueryState->AcquireSnapshotSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::SessionAcquireSnapshot,
             QueryState->KqpSessionSpan.GetTraceId(), {
                 .Name = "Acquire snapshot",
@@ -1378,6 +1510,7 @@ public:
 
         auto ev = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
         ev->SessionId = SessionId;
+        ev->RequestedSnapshot = requestedSnapshot;
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
     }
 
@@ -1423,8 +1556,9 @@ public:
         }
         EndQueryTraceSpan(QueryState->AcquireSnapshotSpan, Ydb::StatusIds::SUCCESS);
 
-        QueryState->TxCtx->SnapshotHandle.Snapshot = response->Snapshot;
-        QueryState->TxCtx->SnapshotHandle.Handle = std::move(response->SnapshotHandle);
+        auto& snapshotHandle = QueryState->TxCtx->SnapshotHandle;
+        snapshotHandle.Snapshot = response->Snapshot;
+        snapshotHandle.Handle = std::move(response->SnapshotHandle);
 
         YDB_LOG_ENSURE(QueryState->UserRequestContext);
         if (QueryState->UserRequestContext->IsStreamingQuery) {
@@ -1432,7 +1566,7 @@ public:
             // their whole lifetime. Reads at the acquired step stay valid via the
             // datashard KeepSnapshotTimeout grace window and are executed right away;
             // per-event lookups use inconsistent reads instead of a stale snapshot.
-            QueryState->TxCtx->SnapshotHandle.Handle = NKqp::TSnapshotHandle();
+            snapshotHandle.Handle = NKqp::TSnapshotHandle();
         }
 
         // Can reply inside (in case of deferred-only transactions) and become ReadyState
@@ -2446,7 +2580,7 @@ public:
             }
 
             if (hasLocks || txCtx.TopicOperations.HasOperations()) {
-                if (!txCtx.GetSnapshot().IsValid() || txCtx.TxHasEffects() || txCtx.TopicOperations.HasOperations()) {
+                if (!request.Snapshot.IsValid() || txCtx.TxHasEffects() || txCtx.TopicOperations.HasOperations()) {
                     YDB_LOG_DEBUG("TExecPhysicalRequest, tx has commit locks",
                         {"marker", "KQPSA"},
                         {"logPrefix", LogPrefix()},
@@ -4081,6 +4215,7 @@ public:
             QueryState->TxCtx->ClearDeferredEffects();
             QueryState->TxCtx->LockHandle = NLongTxService::TLockHandle();
             QueryState->TxCtx->Finish();
+            QueryState->ResetSnapshotOnCleanup = false;
         }
     }
 
@@ -4093,7 +4228,10 @@ public:
 
         if (QueryState && QueryState->TxCtx) {
             auto& txCtx = QueryState->TxCtx;
-            if (isFinal) {
+            if (QueryState->ResetSnapshotOnCleanup) {
+                txCtx->SnapshotHandle = {};
+                QueryState->ResetSnapshotOnCleanup = false;
+            } else if (isFinal) {
                 // Drop snapshot handle early
                 txCtx->SnapshotHandle.Handle = NKqp::TSnapshotHandle();
             }

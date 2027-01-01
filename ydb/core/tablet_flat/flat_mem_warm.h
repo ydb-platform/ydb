@@ -184,6 +184,7 @@ namespace NMem {
     public:
         struct TTxIdStat {
             ui64 OpsCount = 0;
+            bool HasRowUpdates = false;
         };
 
         using TTxIdStats = absl::flat_hash_map<ui64, TTxIdStat>;
@@ -438,7 +439,9 @@ namespace NMem {
                         UndoBuffer.push_back(TUndoOpEraseTxIdStats{ rowVersion.TxId });
                     }
                 }
-                ++TxIdStats[rowVersion.TxId].OpsCount;
+                auto& stats = TxIdStats[rowVersion.TxId];
+                ++stats.OpsCount;
+                stats.HasRowUpdates |= rop != ERowOp::Absent;
             } else {
                 MinRowVersion = Min(MinRowVersion, rowVersion);
                 MaxRowVersion = Max(MaxRowVersion, rowVersion);

@@ -239,7 +239,11 @@ namespace NRedo {
 
                 Base.DoCommitTx(ev->Table, ev->TxId, rowVersion);
                 if (Observer) {
-                    Observer->OnRedoCommit(ev->Table, ev->TxId, rowVersion);
+                    bool mayHaveRowUpdates = true;
+                    if constexpr (requires { Base.MayHaveTxRowUpdates(ev->Table, ev->TxId); }) {
+                        mayHaveRowUpdates = Base.MayHaveTxRowUpdates(ev->Table, ev->TxId);
+                    }
+                    Observer->OnRedoCommit(ev->Table, ev->TxId, rowVersion, mayHaveRowUpdates);
                 }
             }
         }

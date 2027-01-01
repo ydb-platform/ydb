@@ -182,6 +182,8 @@ public:
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;
+    bool ResetSnapshotOnCleanup = false;
+    std::optional<ui64> MinHnswFollowerSnapshotStep;
     TQueryData::TPtr QueryData;
     NKikimrKqp::EQueryAction QueryAction;
     NKikimrKqp::EQueryType QueryType;

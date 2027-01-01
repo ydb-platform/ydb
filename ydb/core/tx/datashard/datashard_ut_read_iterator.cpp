@@ -7,6 +7,7 @@
 
 #include <ydb/core/tx/datashard/hnsw_index/hnsw_index_build_unit.h>
 
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -19,6 +20,7 @@
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/kqp/runtime/scheduler/tree/dynamic.h>
 #include <ydb/core/memory_controller/consumer_collection.h>
+#include <ydb/core/protos/follower_group.pb.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/read_table.h>
@@ -7563,29 +7565,39 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
     }
 
     struct THnswLifecycleFixture {
+        using TMetric = Ydb::Table::VectorIndexSettings::Metric;
+
         TPortManager Ports;
         TTestHelper Helper;
         ui64 ReadId = 0;
+        const TMetric Metric;
 
-        static TServerSettings Configure(TPortManager& ports) {
+        static TServerSettings Configure(TPortManager& ports, bool follower) {
             TServerSettings settings(ports.GetPort(2134));
             settings.SetDomainName("Root").SetEnableHnswIndex(true).SetEnableForceImmediateEffectsExecution(true).SetUseRealThreads(false).SetNeedStatsCollectors(true);
             settings.AppConfig = std::make_shared<NKikimrConfig::TAppConfig>();
             settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+            if (follower) {
+                settings.SetEnableFollowerStats(false);
+            }
             settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
             settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
             return settings;
         }
 
         explicit THnswLifecycleFixture(bool follower = false, bool annotate = true,
-                bool shadow = false, ui64 minRows = 1)
-            : Helper(Configure(Ports), 1, follower)
+                bool shadow = false, ui64 minRows = 1,
+                TMetric metric = Ydb::Table::VectorIndexSettings::DISTANCE_COSINE,
+                ui32 nodeCount = 1)
+            : Helper(Configure(Ports, follower).SetNodeCount(nodeCount), 1, follower)
+            , Metric(metric)
         {
             TVector<TShardedTableOptions::TColumn> columns = {{"key", "Uint32", true, false}, {"label", "Uint32", false, false},
                                                              {"emb", "String", false, false}};
             Helper.CreateCustomTable("hnsw-lifecycle", columns, annotate, {}, [&](auto& table) {
                 if (shadow) { table.MutablePartitionConfig()->SetShadowData(true); }
                 auto* settings = table.MutableLocalHnswIndex()->MutableHnswIndexDescription()->MutableSettings()->mutable_settings();
+                settings->set_metric(Metric);
                 settings->set_m(16);
                 settings->set_min_rows(minRows);
             });
@@ -7606,7 +7618,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
 
         Ydb::Table::VectorIndexSettings Settings() const {
             Ydb::Table::VectorIndexSettings settings;
-            settings.set_metric(Ydb::Table::VectorIndexSettings::DISTANCE_COSINE);
+            settings.set_metric(Metric);
             settings.set_vector_type(Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT);
             settings.set_vector_dimension(2);
             settings.set_min_rows(1);
@@ -9319,11 +9331,135 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
     }
 
-    Y_UNIT_TEST(HnswFollowersKeepExactScan) {
-        THnswLifecycleFixture fixture(true);
+    Y_UNIT_TEST(HnswFollowerBuildsGraphAcrossReadOnlyScanBatches) {
+        using TSettings = Ydb::Table::VectorIndexSettings;
+        THnswLifecycleFixture fixture(false, true, false, 1, TSettings::DISTANCE_EUCLIDEAN, 2);
+        auto& helper = fixture.Helper;
+        auto& runtime = *helper.Server->GetRuntime();
+        auto& tableInfo = helper.Tables.at("hnsw-lifecycle");
+
+        // A follower on another node cannot borrow the leader's graph.
+        auto placeFollower = runtime.AddObserver<TEvHive::TEvCreateTablet>([&](TEvHive::TEvCreateTablet::TPtr& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetTabletID() == tableInfo.TabletId) {
+                for (auto& group : *record.MutableFollowerGroups()) {
+                    group.SetRequireDifferentNodes(true);
+                }
+            }
+        });
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "ALTER TABLE `/Root/hnsw-lifecycle` SET (READ_REPLICAS_SETTINGS='PER_AZ:1');"), "SUCCESS");
+        placeFollower.Remove();
+
+        // The nearest vector is beyond the first batch of 1024 keys.
+        ExecSQL(helper.Server, helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, emb) VALUES
+                (1u, "\x00\x00\x00\x00\x00\x00\x80\x3F\x01");
+            $rows = ListMap(ListFromRange(3u, 1050u), ($key) -> {
+                $embedding = IF($key = 1049u, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01", NULL);
+                RETURN AsStruct($key AS key, 9u AS label, $embedding AS emb);
+            });
+            UPSERT INTO `/Root/hnsw-lifecycle` SELECT * FROM AS_TABLE($rows);
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        helper.WithFollower = true;
+        tableInfo.ClientId = runtime.ConnectToPipe(tableInfo.TabletId, helper.Sender, 0, helper.GetTestPipeConfig());
+        TDataShard* follower = nullptr;
+        auto observeReads = runtime.AddObserver<TEvDataShard::TEvRead>([&](TEvDataShard::TEvRead::TPtr& ev) {
+            auto* shard = dynamic_cast<TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+            if (shard && shard->TabletID() == tableInfo.TabletId) {
+                follower = shard;
+            }
+        });
+
+        UNIT_ASSERT_GT(fixture.Read(1049)->Record.GetStats().GetRows(), 1u);
+        UNIT_ASSERT(follower && follower->IsFollower());
+        UNIT_ASSERT_VALUES_UNEQUAL(follower->SelfId().NodeId(), fixture.Shard()->SelfId().NodeId());
+        const auto& table = *follower->GetUserTables().begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+        const auto indexId = table.HnswIndexes.begin()->first;
+        runtime.WaitFor("the follower to build its HNSW graph", [&] {
+            const auto stats = follower->GetHnswIndexStats(table.LocalTid, indexId);
+            return stats && stats->Ready;
+        }, TDuration::Seconds(30));
+
+        const auto before = follower->GetHnswIndexStats(table.LocalTid, indexId);
+        UNIT_ASSERT(before);
+        UNIT_ASSERT_VALUES_EQUAL(before->Builds, 1u);
+        const auto graph = follower->GetHnswIndex(table.LocalTid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(graph);
+        UNIT_ASSERT_VALUES_EQUAL(graph->Size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Read(1049)->Record.GetStats().GetRows(), 1u);
+        const auto after = follower->GetHnswIndexStats(table.LocalTid, indexId);
+        UNIT_ASSERT(after);
+        UNIT_ASSERT_GT(after->CacheHits, before->CacheHits);
+    }
+
+    Y_UNIT_TEST(HnswFollowerStopsBorrowingBelowMinRowsUntilGrowth) {
+        THnswLifecycleFixture fixture(true, true, false, 3);
+        auto& helper = fixture.Helper;
+        auto& runtime = *helper.Server->GetRuntime();
+        const auto tabletId = helper.Tables.at("hnsw-lifecycle").TabletId;
+        ui32 borrowRequests = 0;
+        TActorId borrower;
+        auto observeRequests = runtime.AddObserver<TEvHnswCache::TEvBorrowLeaderGraph>([&](auto& ev) {
+            if (ev->Get()->TabletId == tabletId) {
+                ++borrowRequests;
+                borrower = ev->Sender;
+            }
+        });
+        bool belowMinRows = false;
+        auto observeReplies = runtime.AddObserver<TEvHnswCache::TEvBorrowedLeaderGraph>([&](auto& ev) {
+            belowMinRows |= ev->Get()->Follower == borrower && ev->Get()->BelowMinRows;
+        });
+        auto read = [&] {
+            auto request = fixture.Request();
+            request->Record.MutableVectorTopK()->MutableSettings()->clear_min_rows();
+            auto result = helper.SendRead("hnsw-lifecycle", request.release());
+            fixture.Check(*result, 1);
+            return result->Record.GetStats().GetRows();
+        };
+
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(read(), 2u);
+        runtime.WaitFor("the below-threshold borrow reply", [&] { return belowMinRows; }, TDuration::Seconds(30));
+        const auto requestsBeforeGrowth = borrowRequests;
+        for (ui32 attempt = 0; attempt < 3; ++attempt) {
+            runtime.SimulateSleep(TDuration::Seconds(6));
+            UNIT_ASSERT_VALUES_EQUAL(read(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(borrowRequests, requestsBeforeGrowth);
+        }
+
+        ExecSQL(helper.Server, helper.Sender, R"(
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
+                (3u, 9u, "\x00\x00\x80\xBF\x00\x00\x00\x00\x01");
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        read();
+        auto* follower = dynamic_cast<TDataShard*>(runtime.FindActor(borrower));
+        UNIT_ASSERT(follower && follower->IsFollower());
+        const auto localTid = follower->GetUserTables().begin()->second->LocalTid;
+        runtime.WaitFor("the follower to borrow the graph after growth", [&] {
+            return bool(follower->GetHnswIndex(localTid, 3, fixture.Settings(), false));
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT_GT(borrowRequests, requestsBeforeGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(read(), 1u);
+    }
+
+    Y_UNIT_TEST_TWIN(HnswFollowerBorrowsLeaderGraphAndInvalidatesOnRedo, Euclidean) {
+        using TSettings = Ydb::Table::VectorIndexSettings;
+        THnswLifecycleFixture fixture(true, true, false, 1,
+            Euclidean ? TSettings::DISTANCE_EUCLIDEAN : TSettings::DISTANCE_COSINE);
         auto& runtime = *fixture.Helper.Server->GetRuntime();
-        const auto snapshot = CreateVolatileSnapshot(fixture.Helper.Server,
-                                                     {"/Root/hnsw-lifecycle"}, TDuration::Hours(1));
+        // Put a valid vector past the first scan batch while keeping the graph small.
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            $rows = ListMap(ListFromRange(3u, 1050u), ($key) -> {
+                $embedding = IF($key = 1049u, "\x00\x00\x80\x3F\x00\x00\x80\x3F\x01", NULL);
+                RETURN AsStruct($key AS key, 9u AS label, $embedding AS emb);
+            });
+            UPSERT INTO `/Root/hnsw-lifecycle` SELECT * FROM AS_TABLE($rows);
+        )");
         runtime.SimulateSleep(TDuration::Seconds(2));
         TDataShard* follower = nullptr;
         auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -9338,16 +9474,101 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         Y_DEFER {
             runtime.SetObserverFunc(observer);
         };
-        for (ui32 attempt = 0; attempt < 5; ++attempt) {
-            auto result = fixture.Helper.SendRead("hnsw-lifecycle", fixture.Request(snapshot).release());
+        auto warm = [&](ui32 expected) {
+            fixture.Read(expected);
+            UNIT_ASSERT(follower);
+            const auto& table = *follower->GetUserTables().begin()->second;
+            UNIT_ASSERT_VALUES_EQUAL(table.HnswIndexes.size(), 1u);
+            const auto id = table.HnswIndexes.begin()->first;
+            const auto stats = follower->GetHnswIndexStats(table.LocalTid, id);
+            UNIT_ASSERT(stats);
+            UNIT_ASSERT_C(stats->CacheMisses || stats->CacheHits, "The follower read is ineligible for HNSW");
+            std::shared_ptr<THnswIndex> graph;
+            // With follower stats disabled, the next read refreshes the MVCC edge.
+            runtime.WaitFor("the follower to replay the graph checkpoint", [&] {
+                graph = follower->GetHnswIndex(table.LocalTid, 3, fixture.Settings(), false, TRowVersion::Max(), id);
+                return bool(graph);
+            }, TDuration::Minutes(5));
+            const auto leader = fixture.Index();
+            UNIT_ASSERT(leader && graph->SharesGraphWith(*leader));
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Read(expected)->Record.GetStats().GetRows(), 1u);
+            const auto ready = follower->GetHnswIndexStats(table.LocalTid, id);
+            UNIT_ASSERT(ready && ready->Ready);
+            UNIT_ASSERT_VALUES_EQUAL(ready->Builds, 0u);
+        };
+        auto readCovered = [&](ui32 expected, TRowVersion version = TRowVersion::Max()) {
+            auto request = fixture.Request(version);
+            request->Record.ClearColumns();
+            request->Record.AddColumns(1); // Primary key
+            request->Record.AddColumns(3); // Embedding used only to compute the score
+            auto* top = request->Record.MutableVectorTopK();
+            top->SetColumn(1);
+            top->SetReturnScores(true);
+            top->SetOmitVectorPayload(true);
+            const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
+            fixture.Check(*result, expected);
+            UNIT_ASSERT(result->GetCells(0)[1].IsNull());
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetVectorScores(0), 0.0);
+        };
+        UNIT_ASSERT_GT(fixture.Read()->Record.GetStats().GetRows(), 1u);
+        warm(1);
+        readCovered(1);
+        {
+            // A covered score can be computed without returning the embedding,
+            // but an additional non-key column still needs the ordinary read.
+            auto request = fixture.Request();
+            auto* top = request->Record.MutableVectorTopK();
+            top->SetReturnScores(true);
+            top->SetOmitVectorPayload(true);
+            const auto result = fixture.Helper.SendRead("hnsw-lifecycle", request.release());
             fixture.Check(*result, 1);
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStats().GetRows(), 2u);
-            runtime.SimulateSleep(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[1].AsValue<ui32>(), 7u);
+            UNIT_ASSERT(result->GetCells(0)[2].IsNull());
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), 1u);
         }
         UNIT_ASSERT(follower);
         const auto tid = follower->GetUserTables().begin()->second->LocalTid;
-        UNIT_ASSERT_VALUES_EQUAL(follower->GetHnswBuildToken(tid), 0u);
-        UNIT_ASSERT(!follower->IsHnswCacheMemoryLimitKnown());
+
+        // The idle follower must release its graph even without stats ticks.
+        const auto idle = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(idle);
+        runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(false);
+        runtime.SimulateSleep(TDuration::Seconds(6));
+        UNIT_ASSERT(!idle->CanRead(TRowVersion::Max()));
+        UNIT_ASSERT(!follower->GetHnswIndex(tid, 3, fixture.Settings(), false));
+        runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(true);
+        warm(1);
+
+        const auto first = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(first);
+        UNIT_ASSERT_VALUES_EQUAL(first->Size(), 3u);
+        const auto snapshot = CreateVolatileSnapshot(fixture.Helper.Server,
+            {"/Root/hnsw-lifecycle"}, TDuration::Hours(1));
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            DELETE FROM `/Root/hnsw-lifecycle` WHERE key = 1u;
+            UPSERT INTO `/Root/hnsw-lifecycle` (key, label, emb) VALUES
+                (3, 9, "\x00\x00\x80\x3F\x00\x00\x00\x00\x01");
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        UNIT_ASSERT(!first->CanRead(TRowVersion::Max()));
+        warm(3);
+        readCovered(3);
+        readCovered(1, snapshot);
+        const auto historical = fixture.Helper.SendRead("hnsw-lifecycle", fixture.Request(snapshot).release());
+        fixture.Check(*historical, 1);
+
+        const auto second = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(second && second != first);
+        ExecSQL(fixture.Helper.Server, fixture.Helper.Sender, R"(
+            PRAGMA kikimr.EnableUnsafeTruncateTable = "true";
+            TRUNCATE TABLE `/Root/hnsw-lifecycle` WITH (unsafe = true);
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+        const auto empty = fixture.Helper.SendRead("hnsw-lifecycle", fixture.Request().release());
+        UNIT_ASSERT_VALUES_EQUAL(empty->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(empty->GetRowsCount(), 0u);
+        UNIT_ASSERT(!second->CanRead(TRowVersion::Max()));
     }
 
     Y_UNIT_TEST(BadRequest) {

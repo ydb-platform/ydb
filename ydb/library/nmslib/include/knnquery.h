@@ -36,6 +36,7 @@ class KNNQuery : public Query<dist_t> {
   KNNQuery(const Space<dist_t>& space, const Object* query_object, const unsigned K, float eps = 0);
 
   const KNNQueue<dist_t>* Result() const;
+  KNNQueue<dist_t>* MutableResult() { return result_; }
   virtual dist_t Radius() const;
   unsigned ResultSize() const;
   unsigned GetK() const { return K_; }

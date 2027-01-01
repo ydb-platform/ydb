@@ -25,6 +25,7 @@
 #include "hnsw_index/hnsw_index_build_actor.h"
 #include "hnsw_index/hnsw_memory_tracker.h"
 #include "hnsw/cache/cache.h"
+#include <ydb/core/base/tablet_resolver.h>
 #include "incr_restore_scan.h"
 #include "datashard_tli.h"
 #include "multi_txids.h"
@@ -53,6 +54,7 @@
 #include <ydb/core/tablet/tablet_pipe_client_cache.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/flat_redo_observer.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/core/tablet_flat/flat_page_iface.h>
@@ -173,6 +175,7 @@ struct TIndexBuildUploadTarget {
 class TDataShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
+    , private NTable::IRedoObserver
 {
     class TTxStopGuard;
     class TTxGetShardState;
@@ -414,6 +417,7 @@ class TDataShard
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
             EvIndexBuildUploadChecked,
+            EvHnswFollowerReadEdge,
             EvEnd
         };
 
@@ -478,6 +482,8 @@ class TDataShard
             THnswSnapshotScanCallback Finish;
             std::shared_ptr<THnswSnapshotScanControl> Control;
         };
+
+        struct TEvHnswFollowerReadEdge : public TEventLocal<TEvHnswFollowerReadEdge, EvHnswFollowerReadEdge> {};
 
         struct TEvHnswSnapshotFinished : public TEventLocal<TEvHnswSnapshotFinished, EvHnswSnapshotFinished> {
             ui32 LocalTid = 0;
@@ -1739,6 +1745,7 @@ class TDataShard
 
     void DoPeriodicTasks(const TActorContext &ctx);
     void DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx);
+    void SchedulePeriodicWakeup();
 
     // Reports the identity of this shard's primary user table to the node's tablet counters
     // aggregator, so detailed metrics can attribute the executor's counter deltas to a table.
@@ -2126,6 +2133,7 @@ public:
     void CheckHnswBuildGates(const TActorContext& ctx);
     TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
+    bool CanBuildHnswIndex() const;
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
         TTransactionContext& txc, THnswSnapshotScanCallback finish = {}, TPathId indexId = {},
@@ -2133,6 +2141,7 @@ public:
     void Handle(TEvPrivate::TEvRebuildHnswIndex::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext& ctx);
     class TTxRebuildHnswIndex;
+    class TTxScanFollowerHnswIndex;
 
     void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}, bool keepDemand = false) {
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
@@ -2150,13 +2159,14 @@ public:
         }
     }
 
-    void DisableHnswIndexBuild(ui32 localTid, TPathId indexId = {}) {
+    void DisableHnswIndexBuild(ui32 localTid, TPathId indexId = {}, bool belowMinRows = false) {
         indexId = ResolveHnswIndexId(localTid, indexId);
         EraseIf(HnswBuildQueue, [&](const auto& queued) { return queued.first == localTid && queued.second == indexId; });
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
             entry->Building = false;
             entry->BuildReadPin.reset();
             entry->NextScanAttemptAt = TInstant::Max();
+            entry->DisabledBelowMinRows = belowMinRows;
             if (HnswCacheMemoryTracker) { HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner); }
         }
     }
@@ -2203,6 +2213,9 @@ public:
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
     void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvBorrowLeaderGraph::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvHnswCache::TEvBorrowedLeaderGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvTabletResolver::TEvForwardResult::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -2376,6 +2389,15 @@ public:
     void OnRejectProbabilityRelaxed() override;
     void OnFollowersCountChanged() override;
     void OnFollowerDataUpdated() override;
+    NTable::IRedoObserver* GetFollowerRedoObserver() override;
+    void OnFollowerPartsReplaced(ui32 localTid) override;
+    void InvalidateFollowerHnswTable(ui32 localTid);
+    void OnRedoUpdate(ui32 localTid, NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+        TArrayRef<const NTable::TUpdateOp>, TArrayRef<const NPageCollection::TMemGlob>,
+        TRowVersion, ui64 txId, ui32) override;
+    void OnRedoCommit(ui32 localTid, ui64, TRowVersion, bool mayHaveRowUpdates) override;
+    void OnRedoRemove(ui32, ui64) override {}
+    void OnTruncate(ui32 localTid) override;
     ui64 GetMemoryUsage() const override;
 
     bool HasPipeServer(const TActorId& pipeServerId);
@@ -2656,6 +2678,9 @@ public:
     // Promotes current follower read edge
     bool PromoteFollowerReadEdge(TTransactionContext& txc);
     bool PromoteFollowerReadEdge();
+    bool CanRefreshHnswFollowerReadEdge() const;
+    void ScheduleHnswFollowerReadEdge();
+    void Handle(TEvPrivate::TEvHnswFollowerReadEdge::TPtr&, const TActorContext&);
 
     // Returns true when this shard has potential followers
     bool HasFollowers() const;
@@ -3401,13 +3426,24 @@ private:
     // Independent graphs, journals and build state keyed by local table and
     // logical index path id. Multiple indexes may use the same embedding column.
     //
-    // Committed leader writes maintain versioned per-key deltas. Followers
-    // retain the scan path until graph replication and readiness are implemented.
+    struct TBorrowedHnswGraph {
+        std::weak_ptr<const THnswIndex> Graph;
+        std::shared_ptr<void> JournalReservation;
+        ui32 Generation = 0;
+        ui32 CheckpointStep = 0;
+    };
+
+    // Committed leader writes maintain versioned per-key deltas. A follower
+    // invalidates its private view on local row changes.
     struct THnswIndexCacheEntry {
         TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;
         ui32 LocalTid = 0;
         std::shared_ptr<NDataShard::THnswIndex> Index;
+        std::optional<TBorrowedHnswGraph> BorrowedGraph;
+        ui64 BorrowRequestId = 0;
+        ui32 BorrowFromStep = 0;
+        TInstant NextBorrowAttemptAt;
         ui64 RowCountAtBuild = 0;
         ui64 IndexSchemaVersion = 0;
         ui64 MemoryOwner = 0;
@@ -3433,6 +3469,7 @@ private:
         ui64 CoordinatedBuildId = 0;
         bool RebuildScheduled = false;
         bool Building = false;
+        bool DisabledBelowMinRows = false;
         TInstant NextScanAttemptAt;
         ui64 CacheHits = 0;
         ui64 CacheMisses = 0;
@@ -3480,6 +3517,10 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    bool TryBorrowHnswGraph(THnswIndexCacheEntry& entry, const TUserTable& table, TPathId indexId);
+    std::shared_ptr<const THnswIndex> GetBorrowedHnswGraph(
+        const THnswIndexCacheEntry& entry, TRowVersion readVersion) const;
+    class TTxBorrowLeaderHnswGraph;
     static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
@@ -3508,6 +3549,11 @@ private:
     bool HnswCacheRegistrationComplete = false;
     bool HnswCacheRegistrationPending = false;
     ui64 NextHnswGraphId = 0;
+    ui64 NextHnswBorrowRequestId = 0;
+    ui64 HnswLeaderResolveId = 0;
+    ui32 HnswLeaderResolveGeneration = 0;
+    TActorId HnswLeaderActor;
+    TInstant NextHnswLeaderResolveAt;
     TTransQueue TransQueue;
     TOutReadSets OutReadSets;
     TPipeline Pipeline;
@@ -3894,6 +3940,7 @@ private:
     NTable::ITransactionObserverPtr BreakWriteConflictsTxObserver;
 
     bool UpdateFollowerReadEdgePending = false;
+    bool HnswFollowerReadEdgeScheduled = false;
 
     bool ScheduledPlanPredictedTxs = false;
 
@@ -4014,6 +4061,10 @@ protected:
     void StateInactive(TAutoPtr<NActors::IEventHandle> &ev) {
         TRACE_EVENT(NKikimrServices::TX_DATASHARD);
         switch (ev->GetTypeRewrite()) {
+            case TEvPrivate::TEvPeriodicWakeup::EventType:
+                // SwitchToWork will schedule the next tick after initialization.
+                PeriodicWakeupPending = false;
+                break;
             HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);
@@ -4024,11 +4075,13 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowLeaderGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -4104,11 +4157,13 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowLeaderGraph, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
@@ -4233,11 +4288,14 @@ protected:
             HFunc(TEvPrivate::TEvBuildTableStatsError, Handle);
             HFunc(TEvPrivate::TEvHnswIndexBuildResult, Handle);
             HFunc(TEvPrivate::TEvHnswSnapshotFinished, Handle);
+            HFunc(TEvPrivate::TEvHnswFollowerReadEdge, Handle);
             HFunc(TEvPrivate::TEvRebuildHnswIndex, Handle);
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
             HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
+            HFunc(TEvHnswCache::TEvBorrowedLeaderGraph, Handle);
+            HFunc(TEvTabletResolver::TEvForwardResult, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

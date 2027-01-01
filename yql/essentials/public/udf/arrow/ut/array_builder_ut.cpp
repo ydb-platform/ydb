@@ -3,6 +3,7 @@
 #include <yql/essentials/public/udf/arrow/block_builder.h>
 #include <yql/essentials/public/udf/arrow/block_reader.h>
 #include <yql/essentials/public/udf/arrow/memory_pool.h>
+#include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
@@ -382,5 +383,116 @@ Y_UNIT_TEST(TestBuilderAllocatedSize) {
     totalAllocated = 0;
     builder->Build(false);
     UNIT_ASSERT_VALUES_EQUAL(totalAllocated, initialAllocated);
+}
+
+namespace {
+
+TBlockItem MakeDecimalItem(i64 value) {
+    return TBlockItem(NYql::NDecimal::TInt128(value)).MakeOptional();
+}
+
+std::shared_ptr<arrow::ArrayData> CopyArrayTree(const arrow::ArrayData& data) {
+    auto copy = data.Copy();
+    for (auto& child : copy->child_data) {
+        child = CopyArrayTree(*child);
+    }
+    return copy;
+}
+
+} // namespace
+
+Y_UNIT_TEST(TestSparseAddManySlicedTupleWithNullableDecimal) {
+    TArrayBuilderTestData data;
+    const auto decimalType = data.PgmBuilder.NewOptionalType(data.PgmBuilder.NewDecimalType(22, 9));
+    const auto uint64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Uint64, /*optional=*/false);
+    const auto tupleType = data.PgmBuilder.NewTupleType({decimalType, uint64Type});
+
+    const auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), tupleType, *data.ArrowPool, MAX_BLOCK_SIZE, /*pgBuilder=*/nullptr);
+    constexpr size_t length = 16;
+    for (size_t i = 0; i < length; ++i) {
+        TBlockItem decimal = (i % 3 == 0) ? TBlockItem() : MakeDecimalItem(static_cast<i64>(i + 1));
+        TBlockItem number{static_cast<ui64>(100 + i)};
+        TBlockItem items[2] = {decimal, number};
+        builder->Add(TBlockItem(items));
+    }
+
+    const auto built = builder->Build(true);
+    UNIT_ASSERT(built.is_array());
+
+    constexpr size_t sliceOffset = 8;
+    const auto sliced = DeepSlice(*built.array(), sliceOffset, length - sliceOffset);
+
+    const ui8 sparseBitmap[] = {1, 0, 1, 1, 0, 0, 1, 0};
+    const size_t popCount = 4;
+    const auto outBuilder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), tupleType, *data.ArrowPool, MAX_BLOCK_SIZE, /*pgBuilder=*/nullptr);
+    outBuilder->AddMany(*sliced, popCount, sparseBitmap, sliced->length);
+
+    const auto compressed = outBuilder->Build(true);
+    UNIT_ASSERT(compressed.is_array());
+    UNIT_ASSERT_VALUES_EQUAL(compressed.array()->length, popCount);
+
+    const auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), tupleType);
+    const size_t kept[] = {8, 10, 11, 14};
+    for (size_t i = 0; i < popCount; ++i) {
+        const auto item = reader->GetItem(*compressed.array(), i);
+        const auto* elems = item.GetElements();
+        const size_t srcIndex = kept[i];
+        if (srcIndex % 3 == 0) {
+            UNIT_ASSERT(!elems[0].HasValue());
+        } else {
+            UNIT_ASSERT(elems[0].HasValue());
+            UNIT_ASSERT_VALUES_EQUAL(elems[0].GetOptionalValue().GetInt128(), NYql::NDecimal::TInt128(srcIndex + 1));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(elems[1].Get<ui64>(), 100 + srcIndex);
+    }
+}
+
+Y_UNIT_TEST(TestSparseAddManyAllNullDecimalMissingValuesBuffer) {
+    TArrayBuilderTestData data;
+    const auto decimalType = data.PgmBuilder.NewOptionalType(data.PgmBuilder.NewDecimalType(22, 9));
+    const auto uint64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Uint64, /*optional=*/false);
+    const auto tupleType = data.PgmBuilder.NewTupleType({decimalType, uint64Type});
+
+    const auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), tupleType, *data.ArrowPool, MAX_BLOCK_SIZE, /*pgBuilder=*/nullptr);
+    constexpr size_t length = 16;
+    for (size_t i = 0; i < length; ++i) {
+        TBlockItem decimal;
+        TBlockItem number{static_cast<ui64>(100 + i)};
+        TBlockItem items[2] = {decimal, number};
+        builder->Add(TBlockItem(items));
+    }
+
+    const auto built = builder->Build(true);
+    UNIT_ASSERT(built.is_array());
+
+    // Block transport omits the values buffer of an all-null fixed-size column.
+    // After DeepSlice the child offset is non-zero, so GetValues() becomes a
+    // small non-null address such as 0x80 for Decimal128.
+    auto input = CopyArrayTree(*built.array());
+    UNIT_ASSERT_VALUES_EQUAL(input->child_data.size(), 2);
+    input->child_data[0]->buffers[1] = std::make_shared<arrow::Buffer>(nullptr, 0);
+    input->child_data[0]->null_count = input->child_data[0]->length;
+
+    constexpr size_t sliceOffset = 8;
+    const auto sliced = DeepSlice(*input, sliceOffset, length - sliceOffset);
+    UNIT_ASSERT_VALUES_EQUAL(sliced->child_data[0]->offset, sliceOffset);
+
+    const ui8 sparseBitmap[] = {1, 0, 1, 1, 0, 0, 1, 0};
+    const size_t popCount = 4;
+    const auto outBuilder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), tupleType, *data.ArrowPool, MAX_BLOCK_SIZE, /*pgBuilder=*/nullptr);
+    outBuilder->AddMany(*sliced, popCount, sparseBitmap, sliced->length);
+
+    const auto compressed = outBuilder->Build(true);
+    UNIT_ASSERT(compressed.is_array());
+    UNIT_ASSERT_VALUES_EQUAL(compressed.array()->length, popCount);
+
+    const auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), tupleType);
+    const size_t kept[] = {8, 10, 11, 14};
+    for (size_t i = 0; i < popCount; ++i) {
+        const auto item = reader->GetItem(*compressed.array(), i);
+        const auto* elems = item.GetElements();
+        UNIT_ASSERT(!elems[0].HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(elems[1].Get<ui64>(), 100 + kept[i]);
+    }
 }
 } // Y_UNIT_TEST_SUITE(TArrayBuilderTest)

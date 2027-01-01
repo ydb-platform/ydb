@@ -3,6 +3,7 @@
 #include "dst_creator.h"
 #include "dst_alterer.h"
 #include "private_events.h"
+#include "target_cdc.h"
 #include "target_discoverer.h"
 #include "topic_mirror.h"
 
@@ -2024,24 +2025,25 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         config.AddConsumers()->SetName("new-reader");
 
         TString error;
-        UNIT_ASSERT_C(creation.CheckTopic(record, self.GetSchemeshardId(), self.GetOwner(), error), error);
+        auto failure = ECdcCreateFailure::Other;
+        UNIT_ASSERT_C(creation.CheckTopic(record, self.GetSchemeshardId(), self.GetOwner(), error, failure), error);
         UNIT_ASSERT(!creation.NeedsTopicSetup);
 
         auto missingStorageLimit = record;
         missingStorageLimit.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()
             ->MutablePartitionConfig()->ClearStorageLimitBytes();
-        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error, failure));
         UNIT_ASSERT_STRING_CONTAINS(error, "storage limit");
 
         auto foreignConsumer = record;
         foreignConsumer.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()
             ->SetReplicationSourceConsumer("another-replication");
-        UNIT_ASSERT(!creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT(!creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error, failure));
         UNIT_ASSERT_STRING_CONTAINS(error, "registration changed");
 
         creation.AttachExisting = true;
-        UNIT_ASSERT_C(creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error), error);
-        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT_C(creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error, failure), error);
+        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error, failure));
         UNIT_ASSERT_STRING_CONTAINS(error, "storage limit");
     }
 
@@ -3463,6 +3465,24 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
 
         env.Runtime.Send(env.Creator, env.Parent, new TEvents::TEvPoison());
+    }
+
+    Y_UNIT_TEST(SavedSwitchoverIntentCannotCreateFeed) {
+        NKikimrReplication::TReplicationConfig config;
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
+        config.SetInitialScan(false);
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), std::move(config), "/Root");
+        auto targetConfig = TTargetCdcTopic::MakeConfig("/Root/src/feed", "/Root/dst/feed", {});
+        TTargetCdcTopic target(replication.Get(), 2, targetConfig);
+
+        NKikimrReplicationController::TCdcTarget prepared;
+        prepared.SetInitialCreateTxId(100);
+        target.SaveCreateIntent(prepared);
+
+        NKikimrReplicationController::TCdcTarget saved;
+        UNIT_ASSERT(saved.ParseFromString(target.GetCdc().SerializeAsString()));
+        UNIT_ASSERT(saved.HasInitialCreateTxId());
+        UNIT_ASSERT_VALUES_EQUAL(saved.GetInitialCreateTxId(), 0);
     }
 
     Y_UNIT_TEST(PrepareFederatedCdc) {

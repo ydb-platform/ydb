@@ -63,7 +63,7 @@ public:
         config.SetReplicateChangefeeds(fixedTargets
             && cdcEnabled
             && supportsMirroring
-            && initialLoad);
+            && (initialLoad || IsSwitchover(config)));
 
         const auto initialState = InitialReplicationState(config);
 

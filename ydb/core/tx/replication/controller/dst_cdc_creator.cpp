@@ -250,13 +250,14 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error, failure)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
             const bool otherCreator = !Cdc.AttachExisting
                 && createTxId
                 && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error,
-                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
+                otherCreator ? ECdcCreateFailure::StreamAbsent : failure);
         }
 
         DescribeCdc(EPath::Topic);
@@ -268,8 +269,14 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckTopic(record, SchemeShardId, Owner, error)) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, error);
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckTopic(record, SchemeShardId, Owner, error, failure)) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, error, failure);
+        }
+
+        if (Cdc.NeedsDisable) {
+            Cdc.FillDisable(TxBody, record.GetPathDescription().GetSelf().GetPathVersion());
+            return ExecuteCdcTx();
         }
 
         if (Cdc.NeedsTopicSetup) {
@@ -498,6 +505,7 @@ public:
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
         Cdc.AttachExisting = !config.GetInitialScan();
+        Cdc.Switchover = IsSwitchover(config);
         Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();

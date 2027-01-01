@@ -11,6 +11,7 @@ struct TTopicMirrorSettings;
 
 enum class ECdcOperation {
     None,
+    WaitForDelivery,
     CompleteSetup,
     Detach,
 };
@@ -31,6 +32,7 @@ struct TDstAltererSettings {
     TPathId ReplicationPathId;
     TVector<TCdcDetachStream> CdcStreams;
     ECdcOperation CdcOperation = ECdcOperation::None;
+    TPathId CdcTableId;
 };
 
 struct TDstTopicAltererSettings {

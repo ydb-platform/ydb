@@ -1,5 +1,6 @@
 #include "dst_cdc_creation.h"
 #include "dst_creator.h"
+#include "private_events.h"
 #include "target_cdc.h"
 
 #include <ydb/core/base/path.h>
@@ -184,7 +185,7 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
 }
 
 bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error)
+        const TString& owner, TString& error, ECdcCreateFailure& failure)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -197,18 +198,26 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         return false;
     }
 
-    Ydb::Table::ChangefeedDescription expected, actual;
-    FillChangefeedDescription(expected, Definition.GetStreamDescription());
-    FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
-    if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
-        error = "CDC destination stream configuration changed";
-        return false;
-    }
-
     if (self.GetOwner() != owner || !self.GetACL().empty()) {
         error = "CDC destination requires inherited owner and ACL";
         return false;
     }
+
+    Ydb::Table::ChangefeedDescription expected, actual;
+    FillChangefeedDescription(expected, Definition.GetStreamDescription());
+    FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
+    NeedsDisable = Switchover && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    if (NeedsDisable) {
+        expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+    }
+    if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
+        error = "CDC destination stream configuration changed";
+        if (Switchover && !Settings.StreamPathId && !Settings.TopicPathId) {
+            failure = ECdcCreateFailure::IncompatibleStream;
+        }
+        return false;
+    }
+
     if (!AttachExisting && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {
@@ -220,7 +229,7 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
 }
 
 bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error)
+        const TString& owner, TString& error, ECdcCreateFailure& failure)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -235,35 +244,45 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
         return false;
     }
 
-    if (config.GetPartitionConfig().HasMirrorFrom()
-        || std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
-        || topic.GetTotalGroupCount() != Definition.GetTopicPartitions())
-    {
+    if (self.GetOwner() != owner || !self.GetACL().empty()) {
+        error = "CDC destination requires inherited owner and ACL";
+        return false;
+    }
+    if (config.GetPartitionConfig().HasMirrorFrom()) {
         error = "CDC destination topic configuration changed";
         return false;
+    }
+
+    const auto incompatible = [&](const char* reason) {
+        // The feed still publishes locally or should stay disabled after promotion.
+        if (Switchover && (NeedsDisable || !ActivateOnDetach)) {
+            failure = ECdcCreateFailure::IncompatibleStream;
+        }
+        error = reason;
+        return false;
+    };
+
+    if (std::cmp_not_equal(config.GetPartitionConfig().GetLifetimeSeconds(), Definition.GetRetentionPeriodSeconds())
+        || topic.GetTotalGroupCount() != Definition.GetTopicPartitions())
+    {
+        return incompatible("CDC destination topic configuration changed");
     }
     THashSet<ui32> partitionIds;
     if (config.GetPartitionStrategy().GetPartitionStrategyType() != NKikimrPQ::TPQTabletConfig::DISABLED
         || topic.PartitionsSize() != topic.GetTotalGroupCount())
     {
-        error = "CDC destination partition layout changed";
-        return false;
+        return incompatible("CDC destination partition layout changed");
     }
     for (const auto& partition : topic.GetPartitions()) {
         const bool activeUnsplit = partition.GetStatus() == NKikimrPQ::Active
             && !partition.ParentPartitionIdsSize() && !partition.ChildPartitionIdsSize();
         const auto partitionId = partition.GetPartitionId();
         if (!activeUnsplit || partitionId >= topic.GetTotalGroupCount() || !partitionIds.insert(partitionId).second) {
-            error = "CDC destination partition layout changed";
-            return false;
+            return incompatible("CDC destination partition layout changed");
         }
     }
     Settings.TopicPathId = id;
 
-    if (self.GetOwner() != owner || !self.GetACL().empty()) {
-        error = "CDC destination requires inherited owner and ACL";
-        return false;
-    }
     if (!AttachExisting && InitialCreateTxId && self.GetCreateTxId() != InitialCreateTxId) {
         error = "CDC topic was not created by the saved creation request";
         return false;
@@ -278,11 +297,12 @@ bool TCdcCreation::CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& reco
     }
 
     if (config.GetPartitionConfig().GetStorageLimitBytes() != Topic.GetPartitionConfig().GetStorageLimitBytes()) {
-        error = "CDC destination topic storage limit changed";
-        return false;
+        return incompatible("CDC destination topic storage limit changed");
     }
 
     if (AttachExisting) {
+        // A previous promotion may have left the managed topic marker in place.
+        // The table owner fences the new mirror and MirrorFrom carries its consumer.
         return true;
     }
 
@@ -315,6 +335,19 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     }
 
     AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
+}
+
+void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx, ui64 topicVersion) const {
+    tx.Clear();
+    tx.SetWorkingDir(TString(ExtractParent(TablePath)));
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+    auto& alter = *tx.MutableAlterCdcStream();
+    alter.SetTableName(Definition.GetTableName());
+    alter.SetStreamName(Definition.GetStreamDescription().GetName());
+    alter.MutableDisable();
+
+    AddPathVersionCondition(tx, Settings.TopicPathId, topicVersion);
     AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 

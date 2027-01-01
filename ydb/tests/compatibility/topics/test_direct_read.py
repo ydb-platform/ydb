@@ -254,7 +254,9 @@ async def _direct_read_messages_async(
     """Read via StreamRead(direct_read=true) + StreamDirectRead on the partition node.
 
     ``read_offset=None`` leaves StartPartitionSessionResponse.read_offset unset
-    so the server continues from the committed offset.
+    so the server continues from the committed offset. A later assignment of the
+    same partition resumes at the next unread offset. Duplicate DirectReadIds
+    and exact offset replays are ignored.
     """
     control = GrpcWrapperAsyncIO(lambda message: message)
     node_drivers = {}
@@ -264,6 +266,9 @@ async def _direct_read_messages_async(
     received = []
     session_id = None
     last_direct_read_id = {}
+    next_direct_read_id = {}
+    next_offset = {}
+    seen_payload = {}
     session_to_partition = {}
     tablets_restarted = False
     expected_commit_end = {}
@@ -342,6 +347,13 @@ async def _direct_read_messages_async(
             try:
                 stream = await open_data_stream(node_id)
                 last_id = last_direct_read_id.get(partition_session_id, 0)
+                logger.info(
+                    "StartDirectRead partition_session_id=%s generation=%s last_direct_read_id=%s node_id=%s",
+                    partition_session_id,
+                    generation,
+                    last_id,
+                    node_id,
+                )
                 await _start_direct_read_partition(stream, partition_session_id, generation, last_id)
                 started_partitions.add(key)
                 return
@@ -396,22 +408,35 @@ async def _direct_read_messages_async(
                 elif kind == "start_partition_session_request":
                     start = message.start_partition_session_request
                     location = start.partition_location
-                    session_to_partition[start.partition_session.partition_session_id] = (
-                        start.partition_session.partition_id
-                    )
+                    partition_id = start.partition_session.partition_id
+                    partition_session_id = start.partition_session.partition_session_id
+                    session_to_partition[partition_session_id] = partition_id
+                    # A new assignment of the same partition must resume at the
+                    # next unread offset. Reconfirming the original read_offset
+                    # (often 0) replays uncommitted messages after a restart.
+                    resume_offset = next_offset.get(partition_id, read_offset)
                     response = ydb_topic_pb2.StreamReadMessage.FromClient()
                     confirm = response.start_partition_session_response
-                    confirm.partition_session_id = start.partition_session.partition_session_id
-                    if read_offset is not None:
-                        confirm.read_offset = read_offset
+                    confirm.partition_session_id = partition_session_id
+                    if resume_offset is not None:
+                        confirm.read_offset = resume_offset
                     if max_offset is not None:
                         confirm.max_offset = max_offset
+                    logger.info(
+                        "StartPartitionSession partition_id=%s partition_session_id=%s "
+                        "generation=%s committed_offset=%s resume_offset=%s",
+                        partition_id,
+                        partition_session_id,
+                        location.generation,
+                        start.committed_offset,
+                        resume_offset,
+                    )
                     control.write(_Proto(response))
                     if not session_id:
                         raise AssertionError("StartPartitionSessionRequest before InitResponse")
                     await ensure_data_stream(
                         location.node_id,
-                        start.partition_session.partition_session_id,
+                        partition_session_id,
                         location.generation,
                     )
                     started = True
@@ -419,6 +444,12 @@ async def _direct_read_messages_async(
                     send_read()
                 elif kind == "update_partition_session":
                     update = message.update_partition_session
+                    logger.info(
+                        "UpdatePartitionSession partition_session_id=%s generation=%s node_id=%s",
+                        update.partition_session_id,
+                        update.partition_location.generation,
+                        update.partition_location.node_id,
+                    )
                     await ensure_data_stream(
                         update.partition_location.node_id,
                         update.partition_session_id,
@@ -450,17 +481,66 @@ async def _direct_read_messages_async(
             kind = message.WhichOneof("server_message")
             if kind == "direct_read_response":
                 data = message.direct_read_response
+                partition_session_id = data.partition_session_id
+                expected_id = next_direct_read_id.get(partition_session_id, 1)
+                if data.direct_read_id < expected_id:
+                    logger.info(
+                        "Ignore DirectReadResponse partition_session_id=%s direct_read_id=%s expected=%s",
+                        partition_session_id,
+                        data.direct_read_id,
+                        expected_id,
+                    )
+                    continue
+                if data.direct_read_id != expected_id:
+                    raise AssertionError(
+                        f"DirectRead gap: partition_session_id={partition_session_id} "
+                        f"got direct_read_id={data.direct_read_id}, want {expected_id}"
+                    )
+                next_direct_read_id[partition_session_id] = expected_id + 1
+                last_direct_read_id[partition_session_id] = data.direct_read_id
+
                 batch = _extract_messages(data.partition_data)
-                partition_id = session_to_partition.get(data.partition_session_id, 0)
-                received.extend((partition_id, offset, payload) for offset, payload in batch)
-                last_direct_read_id[data.partition_session_id] = data.direct_read_id
+                partition_id = session_to_partition.get(partition_session_id, 0)
+                accepted = []
+                for offset, payload in batch:
+                    key = (partition_id, offset)
+                    previous = seen_payload.get(key)
+                    if previous is not None:
+                        if previous != payload:
+                            raise AssertionError(
+                                f"partition {partition_id}: DirectRead replay changed payload "
+                                f"at offset {offset}"
+                            )
+                        logger.info(
+                            "Skip replayed DirectRead offset partition_id=%s offset=%s "
+                            "partition_session_id=%s direct_read_id=%s",
+                            partition_id,
+                            offset,
+                            partition_session_id,
+                            data.direct_read_id,
+                        )
+                        continue
+                    seen_payload[key] = payload
+                    accepted.append((offset, payload))
+                    next_offset[partition_id] = max(next_offset.get(partition_id, offset + 1), offset + 1)
+
+                logger.info(
+                    "DirectReadResponse partition_id=%s partition_session_id=%s "
+                    "direct_read_id=%s offsets=%s accepted=%s",
+                    partition_id,
+                    partition_session_id,
+                    data.direct_read_id,
+                    [offset for offset, _ in batch],
+                    [offset for offset, _ in accepted],
+                )
+                received.extend((partition_id, offset, payload) for offset, payload in accepted)
                 last_progress = time.time()
                 ack = ydb_topic_pb2.StreamReadMessage.FromClient()
-                ack.direct_read_ack.partition_session_id = data.partition_session_id
+                ack.direct_read_ack.partition_session_id = partition_session_id
                 ack.direct_read_ack.direct_read_id = data.direct_read_id
                 control.write(_Proto(ack))
-                if commit and batch:
-                    send_commit(data.partition_session_id, batch[0][0], batch[-1][0] + 1)
+                if commit and accepted:
+                    send_commit(partition_session_id, accepted[0][0], accepted[-1][0] + 1)
                 # First ReadRequest stays small so ReadToBlobEnd=false stops mid-blob.
                 # After a response, restore the window: one blob of 512KiB messages is
                 # ~8MiB, and a 256KiB credit is not enough to start the next blob.

@@ -305,6 +305,21 @@ Y_UNIT_TEST(NextFromEmptyStorage) {
     AssertMessagesLocks(metrics.MessageLocks, {});
 }
 
+Y_UNIT_TEST(MemoryUsage) {
+    constexpr size_t messageCount = 1000;
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 2 * messageCount, .KeepMessageOrder = true});
+    const ui64 emptyUsage = utils.Storage.GetMemoryUsage();
+    UNIT_ASSERT_GE(emptyUsage, sizeof(TStorage));
+
+    utils.AddMessage(messageCount); // each message has its own group
+    const ui64 usage = utils.Storage.GetMemoryUsage();
+    UNIT_ASSERT_GE(usage, emptyUsage + messageCount * (sizeof(TStorage::TMessage) + sizeof(ui32)));
+    UNIT_ASSERT_LE(usage, emptyUsage + messageCount * 1_KB);
+
+    UNIT_ASSERT(utils.Storage.Purge(messageCount));
+    UNIT_ASSERT_LE(utils.Storage.GetMemoryUsage(), usage - messageCount * sizeof(TStorage::TMessage));
+}
+
 Y_UNIT_TEST(CommitToEmptyStorage) {
     TStorage storage(CreateDefaultTimeProvider(), {});
 

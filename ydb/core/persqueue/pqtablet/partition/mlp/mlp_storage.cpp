@@ -1,6 +1,7 @@
 #include "mlp_storage.h"
 
 #include <ydb/core/persqueue/common/percentiles.h>
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/library/actors/core/log.h>
 
 #include <util/generic/algorithm.h>
@@ -17,6 +18,12 @@ namespace {
 
 TInstant TrimToSeconds(TInstant time, bool up = true) {
     return TInstant::Seconds(time.Seconds() + (up && time.MilliSecondsOfSecond() > 0 ? 1 : 0));
+}
+
+// Memory of the slots array of an absl flat container: it is allocated for the capacity, not for the size.
+template <typename TContainer>
+ui64 FlatContainerBytes(const TContainer& container) {
+    return container.capacity() * (sizeof(typename TContainer::value_type) + 1 /* control byte */);
 }
 
 }
@@ -1822,6 +1829,26 @@ const TMetrics& TStorage::GetMetrics() const {
     return Metrics;
 }
 
+ui64 TStorage::GetMemoryUsage() const {
+    static constexpr ui64 slowMessageBytes = sizeof(TSlowMessagesMap::value_type) + TREE_NODE_OVERHEAD_BYTES;
+    static constexpr ui64 receiveAttemptBytes = sizeof(decltype(ReceiveAttempts_)::value_type)
+        + HASH_NODE_OVERHEAD_BYTES + STRING_HEAP_OVERHEAD_BYTES;
+
+    // The batch is not taken into account: it is small and is extracted on each persist.
+    ui64 result = sizeof(TStorage)
+        + Messages.size() * sizeof(TMessage)
+        + SlowMessages.size() * slowMessageBytes
+        + MessageGroups.GetMemoryUsage()
+        + DLQQueue.size() * sizeof(TDLQMessage)
+        + FlatContainerBytes(DLQMessages)
+        + ReceiveAttempts_.size() * receiveAttemptBytes
+        + FlatContainerBytes(InvalidatedReceiveAttemptOffsets_);
+    for (const auto& parent : ParentPartitionExternalLockInfo) { // at most two parents
+        result += FlatContainerBytes(parent.LockedMessageGroupsIdSet);
+    }
+    return result;
+}
+
 ui64 TStorage::GetFirstOffset() const {
     return FirstOffset;
 }
@@ -2222,6 +2249,13 @@ const TIntrusiveList<TOrderedMessageGroupIdHash>& TStorage::TMessageGroups::GetU
 
 TIntrusiveList<TOrderedMessageGroupIdHash>& TStorage::TMessageGroups::GetUnlockedMessageGroupsIdViewOrder() {
     return UnlockedMessageGroupsIdViewOrder;
+}
+
+ui64 TStorage::TMessageGroups::GetMemoryUsage() const {
+    return FlatContainerBytes(Groups)
+        + FlatContainerBytes(LockedMessageGroupsId)
+        + FlatContainerBytes(UnorderedOffsets)
+        + FlatContainerBytes(UnlockedMessageGroupsId);
 }
 
 TStorage::TMessageGroups::~TMessageGroups() = default;

@@ -589,6 +589,51 @@ Y_UNIT_TEST(TabletReportsMemoryUsage) {
     }, TStringBuilder() << "written data is not reported, memory before write " << memoryBeforeWrite);
 }
 
+Y_UNIT_TEST(PartitionMemoryIncludesMLPConsumers) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(100'000);
+
+    constexpr ui64 consumerMemory = 10_MB;
+    std::optional<ui64> reportedByConsumer;
+    auto consumerObserver = tc.Runtime->AddObserver<TEvPQ::TEvMLPConsumerState>([&](auto& ev) {
+        reportedByConsumer = ev->Get()->MemoryUsage;
+        ev->Get()->MemoryUsage = consumerMemory; // make the consumer distinguishable from the rest of the partition
+    });
+
+    std::optional<ui64> partitionMemory;
+    auto countersObserver = tc.Runtime->AddObserver<TEvPQ::TEvPartitionCounters>([&](auto& ev) {
+        partitionMemory = ev->Get()->Counters.Simple()[COUNTER_PQ_TABLET_PARTITIONS_MEMORY].Get();
+    });
+
+    auto waitFor = [&](std::function<bool()> condition, const TString& description) {
+        TDispatchOptions options;
+        options.CustomFinalCondition = condition;
+        tc.Runtime->DispatchEvents(options, TDuration::Minutes(1));
+        UNIT_ASSERT_C(condition(), description << ", partition memory " << partitionMemory.value_or(0));
+    };
+
+    const TVector<TConsumerPreparationParameters> consumers = {
+        {.Name = "mlp-consumer", .Type = NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_MLP},
+    };
+    PQTabletPrepare({.partitions = 1}, consumers, *tc.Runtime, tc.TabletId, tc.Edge);
+
+    waitFor([&] { return partitionMemory.value_or(0) >= consumerMemory; }, "memory of the consumer is not reported");
+    UNIT_ASSERT(reportedByConsumer);
+    UNIT_ASSERT_GT(*reportedByConsumer, 0);
+    // Repeated reports replace the previous value
+    partitionMemory.reset();
+    waitFor([&] { return partitionMemory.has_value(); }, "partition has not reported its memory");
+    UNIT_ASSERT_LT(*partitionMemory, 2 * consumerMemory);
+
+    PQTabletPrepare({.partitions = 1}, TVector<TConsumerPreparationParameters>{}, *tc.Runtime, tc.TabletId, tc.Edge);
+
+    partitionMemory.reset();
+    waitFor([&] { return partitionMemory.has_value(); }, "partition has not reported its memory");
+    UNIT_ASSERT_LT(*partitionMemory, consumerMemory);
+}
+
 // Regression for https://github.com/ydb-platform/ydb/issues/49436:
 // failed/partial KV/cache read for compaction (cookie=ReadBlobsForCompaction) must not
 // unpack empty blobs in CompactRequestedBlob/GetBatches. After the failure goes

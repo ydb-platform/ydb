@@ -716,7 +716,8 @@ ui64 TPartition::GetMemoryUsage() const {
         + CompactionBlobEncoder.GetMemoryUsage()
         + WriteInflightSize
         + SourceIdStorage.GetMemoryUsage()
-        + MessageIdDeduplicator.GetMemoryUsage();
+        + MessageIdDeduplicator.GetMemoryUsage()
+        + MLPConsumersMemoryUsage;
 }
 
 void TPartition::HandleWakeup(const TActorContext& ctx) {

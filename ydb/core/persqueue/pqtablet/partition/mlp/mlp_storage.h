@@ -340,6 +340,8 @@ public:
     void SerializeFullExternalLockedMessageGroupsIdTo(NKikimrPQ::TExternalLockedMessageGroupsId& msg, const TParentPartitionExternalLockInfo& info) const;
 
     const TMetrics& GetMetrics() const;
+    // Estimate of the memory held by the storage. O(1).
+    ui64 GetMemoryUsage() const;
 
     TString DebugString() const;
 
@@ -491,6 +493,7 @@ private:
         // Move groups from the front to the back of the fairness order.
         void RotateGroupsOrder(TIntrusiveList<TOrderedMessageGroupIdHash>::iterator cutAfter);
         void Clear();
+        ui64 GetMemoryUsage() const;
         ~TMessageGroups();
 
     public:

@@ -1390,9 +1390,10 @@ private:
         ui64 LockedMessageCount = 0;
         ui64 DelayedMessageCount = 0;
         ui64 MessageCount = 0;
-
+        ui64 MemoryUsage = 0; // the last value reported by the consumer
     };
     std::unordered_map<TString, TMLPConsumerInfo> MLPConsumers;
+    ui64 MLPConsumersMemoryUsage = 0; // sum of TMLPConsumerInfo::MemoryUsage
 
     using TMLPPendingEvent = std::variant<
         TEvPQ::TEvMLPReadRequest::TPtr,

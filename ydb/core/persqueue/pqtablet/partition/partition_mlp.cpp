@@ -167,6 +167,9 @@ void TPartition::Handle(TEvPQ::TEvMLPConsumerState::TPtr& ev) {
     auto& consumerInfo = it->second;
     consumerInfo.Metrics = std::move(metrics);
     consumerInfo.UseForReading = ev->Get()->UseForReading;
+
+    MLPConsumersMemoryUsage = MLPConsumersMemoryUsage - consumerInfo.MemoryUsage + ev->Get()->MemoryUsage;
+    consumerInfo.MemoryUsage = ev->Get()->MemoryUsage;
 }
 
 void TPartition::Handle(TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
@@ -256,6 +259,7 @@ void TPartition::InitializeMLPConsumers() {
         );
 
         Send(consumerInfo.ActorId, new TEvents::TEvPoison()); // TODO MLP delete blobs
+        MLPConsumersMemoryUsage -= consumerInfo.MemoryUsage;
         it = MLPConsumers.erase(it);
     }
 

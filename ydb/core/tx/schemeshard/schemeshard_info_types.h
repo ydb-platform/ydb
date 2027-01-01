@@ -4207,7 +4207,9 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         FS = 1,
     };
 
-    struct TItem {
+    // The getter starts filling this state before sending TEvImportSchemeReady.
+    // A rejected scheme must discard the whole result, including that earlier work.
+    struct TItemState {
         enum class ESubState: ui8 {
             AllocateTxId = 0,
             Proposed,
@@ -4226,10 +4228,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
             TString ChecksumIssue;
         };
 
-        TString DstPathName;
         TPathId DstPathId;
-        TString SrcPrefix;
-        TString SrcPath; // Src path from schema mapping
         TMaybe<Ydb::Table::CreateTableRequest> Table;
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
@@ -4253,6 +4252,13 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         int NextChangefeedIdx = 0;
         TString Issue;
         TPathId StreamImplPathId;
+    };
+
+    struct TItem: TItemState {
+        // Keep the original mapping and links to previously persisted items on rollback.
+        TString DstPathName;
+        TString SrcPrefix;
+        TString SrcPath; // Src path from schema mapping
         TMaybe<NBackup::TEncryptionIV> ExportItemIV;
         NKikimrSchemeOp::TExportIndexIVs ExportIndexIVs;
 
@@ -4271,9 +4277,15 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         }
 
         explicit TItem(const TString& dstPathName, const TPathId& dstPathId)
-            : DstPathName(dstPathName)
-            , DstPathId(dstPathId)
+            : TItem(dstPathName)
         {
+            DstPathId = dstPathId;
+        }
+
+        void RollbackScheme(size_t previousChildCount) {
+            TItemState& state = *this;
+            state = {};
+            ChildItems.resize(previousChildCount);
         }
 
         TString ToString(ui32 idx) const;

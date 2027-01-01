@@ -13,6 +13,7 @@
 
 #include "dq_join_common.h"
 #include "dq_join_filters.h"
+#include "dq_singleton_cross.h"
 
 namespace NKikimr::NMiniKQL {
 
@@ -30,6 +31,7 @@ struct TDqBlockJoinContext {
     EJoinKind Kind;
     TSides<i32> TempStateIndes;
     TBlockHashJoinSettings Settings;
+    std::optional<NSingletonCross::TComparison> Comparison;
     bool NeedsBuildKeyNullCheck = false;
     // Pre-computed during graph construction in WrapDqBlockHashJoin using the
     // program's TTypeEnvironment.  This avoids creating TOptionalType objects
@@ -42,15 +44,14 @@ struct TDqBlockJoinContext {
 
 class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
   public:
-    TBlockPackedTupleSource(TComputationContext& ctx, TSides<IComputationNode*> stream,
+    TBlockPackedTupleSource(TComputationContext& ctx, NSingletonCross::TInput& input,
                             const TDqBlockJoinContext* meta,
                             TSides<std::unique_ptr<IBlockLayoutConverter>>& converters, ESide side)
         : Side_(side)
         , Meta_(meta)
         , ArrowPool_(&ctx.ArrowMemoryPool)
-        , Stream_(stream.SelectSide(side))
-        , StreamValues_(Stream_->GetValue(ctx))
-        , Buff_(ctx.MutableValues.get() + meta->TempStateIndes.SelectSide(side), meta->InputTypes.SelectSide(side).size())
+        , Input_(&input)
+        , Buff_(input.Values)
         , ArrowBlockToInternalConverter_(converters.SelectSide(side).get())
         , ColumnPermutation_(meta->ColumnPermutation.SelectSide(side))
     {}
@@ -67,7 +68,7 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
         if (Finished()) {
             return Finish{};
         }
-        auto res = StreamValues_.WideFetch(Buff_.data(), Buff_.size());
+        auto res = Input_->Fetch();
         if (res != NYql::NUdf::EFetchStatus::Ok) {
             if (res == NYql::NUdf::EFetchStatus::Finish) {
                 Finished_ = true;
@@ -137,8 +138,7 @@ class TBlockPackedTupleSource : public NNonCopyable::TMoveOnly {
     ESide Side_;
     const TDqBlockJoinContext* Meta_;
     arrow::MemoryPool* ArrowPool_;
-    IComputationNode* Stream_;
-    NYql::NUdf::TUnboxedValue StreamValues_;
+    NSingletonCross::TInput* Input_;
     std::span<NYql::NUdf::TUnboxedValue> Buff_;
     IBlockLayoutConverter* ArrowBlockToInternalConverter_;
     TVector<int> ColumnPermutation_;
@@ -271,8 +271,10 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
             , Meta_(meta)
             , Converters_(std::move(converters))
             , MarkConverter_(std::move(markConverter))
-            , Join_(TSides<TBlockPackedTupleSource>{.Build = {ctx, streams, meta, Converters_, ESide::Build},
-                                                    .Probe = {ctx, streams, meta, Converters_, ESide::Probe}},
+            , Inputs_{.Build = {streams.Build->GetValue(ctx), {ctx.MutableValues.get() + meta->TempStateIndes.Build, meta->InputTypes.Build.size()}, {}},
+                      .Probe = {streams.Probe->GetValue(ctx), {ctx.MutableValues.get() + meta->TempStateIndes.Probe, meta->InputTypes.Probe.size()}, {}}}
+            , Join_(TSides<TBlockPackedTupleSource>{.Build = {ctx, Inputs_.Build, meta, Converters_, ESide::Build},
+                                                    .Probe = {ctx, Inputs_.Probe, meta, Converters_, ESide::Probe}},
                     ctx, "BlockHashJoin",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
                                                               .Probe = Converters_.Probe->GetTupleLayout()},
@@ -298,10 +300,97 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
         }
 
       private:
+        // Return nullopt only when the build side contains multiple rows.
+        std::optional<NUdf::EFetchStatus> FetchSingleton(NUdf::TUnboxedValue* output) {
+            using NSingletonCross::Scalar;
+            using TStatus = NUdf::EFetchStatus;
+            auto& build = Inputs_.Build;
+            auto& probe = Inputs_.Probe;
+            const auto& cmp = *Meta_->Comparison;
+            while (!Threshold_ && !Empty_) {
+                const auto status = build.Fetch();
+                if (status == TStatus::Yield) {
+                    return status;
+                }
+                if (status == TStatus::Finish) {
+                    if (build.First.empty()) {
+                        // Drain the other stream even if this join produces no rows.
+                        Empty_ = true;
+                        break;
+                    }
+                    Threshold_ = Scalar(build.First[cmp.Build]);
+                    if (cmp.Scale && Threshold_->scalar()->is_valid) {
+                        const double value = Threshold_->scalar_as<arrow::DoubleScalar>().value;
+                        Threshold_ = arrow::Datum(*cmp.Scale * value);
+                    }
+                    break;
+                }
+                const auto rows = GetBlockCount(build.Values.back());
+                if (rows == 0) {
+                    continue;
+                }
+                if (rows > 1 || !build.First.empty()) {
+                    build.Replay = build.First.empty() ? 1 : 2;
+                    return std::nullopt;
+                }
+                build.First.assign(build.Values.begin(), build.Values.end());
+            }
+
+            arrow::compute::ExecContext exec(&Ctx_->ArrowMemoryPool);
+            for (;;) {
+                const auto status = probe.Fetch();
+                if (status != TStatus::Ok) {
+                    return status;
+                }
+                const auto rows = GetBlockCount(probe.Values.back());
+                if (Empty_ || !rows || !Threshold_->scalar()->is_valid) {
+                    continue;
+                }
+                auto values = TArrowBlock::From(probe.Values[cmp.Probe]).GetDatum();
+                if (values.is_scalar()) {
+                    values = MakeArrayFromScalar(*values.scalar(), rows, Meta_->UserTypes.Probe[cmp.Probe], Ctx_->ArrowMemoryPool);
+                }
+                arrow::Datum mask = ARROW_RESULT(arrow::compute::CallFunction(cmp.Greater ? "greater" : "less",
+                                                                      {values, *Threshold_}, &exec));
+                const auto kept = static_cast<ui64>(mask.array_as<arrow::BooleanArray>()->true_count());
+                if (!kept) {
+                    continue;
+                }
+                ui32 col = 0;
+                for (auto rename : Meta_->Renames) {
+                    const auto i = rename.Index;
+                    if (rename.Side == ESide::Build) {
+                        auto scalar = Scalar(build.First[i]);
+                        auto array = MakeArrayFromScalar(*scalar.scalar(), kept, Meta_->UserTypes.Build[i], Ctx_->ArrowMemoryPool);
+                        output[col++] = Ctx_->HolderFactory.CreateArrowBlock(std::move(array), Ctx_->RuntimeSettings.DatumValidation.Get());
+                        continue;
+                    }
+                    auto data = TArrowBlock::From(probe.Values[i]).GetDatum();
+                    if (data.is_scalar()) {
+                        data = MakeArrayFromScalar(*data.scalar(), kept, Meta_->UserTypes.Probe[i], Ctx_->ArrowMemoryPool);
+                    } else if (kept != rows) {
+                        data = ARROW_RESULT(arrow::compute::Filter(data, mask, arrow::compute::FilterOptions::Defaults(), &exec));
+                    }
+                    output[col++] = Ctx_->HolderFactory.CreateArrowBlock(std::move(data), Ctx_->RuntimeSettings.DatumValidation.Get());
+                }
+                output[col] = Ctx_->HolderFactory.CreateArrowBlock(arrow::Datum(kept), Ctx_->RuntimeSettings.DatumValidation.Get());
+                OutputRows_.Add(kept);
+                return TStatus::Ok;
+            }
+        }
+
         NUdf::EFetchStatus WideFetch(NUdf::TUnboxedValue* output, ui32 width) override {
             size_t expectedSize = Meta_->Renames.size() + 1;
             MKQL_ENSURE(width == expectedSize,
                         Sprintf("runtime(%i) vs compile-time(%i) tuple width mismatch", width, expectedSize));
+            if constexpr (Join.Kind == EJoinKind::Cross) {
+                if (Meta_->Comparison && !Fallback_) {
+                    if (auto status = FetchSingleton(output)) {
+                        return *status;
+                    }
+                    Fallback_ = true;
+                }
+            }
             const auto flushSink = [&](auto flush) { WriteFlushToOutput(output, std::move(flush)); };
             switch (RunPackedHashJoinBatch(*Ctx_, Join_, Output_, flushSink,
                                            PairFilter_ ? &*PairFilter_ : nullptr)) {
@@ -321,6 +410,10 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
         const TDqBlockJoinContext* Meta_;
         TSides<std::unique_ptr<IBlockLayoutConverter>> Converters_;
         std::unique_ptr<IBlockLayoutConverter> MarkConverter_;
+        TSides<NSingletonCross::TInput> Inputs_;
+        std::optional<arrow::Datum> Threshold_;
+        bool Empty_ = false;
+        bool Fallback_ = false;
         JoinType Join_;
         TComputationContext* Ctx_;
         TRenamesPackedTupleOutput<Join> Output_;
@@ -442,6 +535,33 @@ IComputationNode* WrapDqBlockHashJoin(TCallable& callable, const TComputationNod
     const auto streams = SidesForLeftBuild(leftIsBuild, leftStream, rightStream);
     TJoinFilters filters = ParseJoinFiltersForBuildSide(ctx, callable, BaseInputs, leftIsBuild);
     MKQL_ENSURE(meta.Settings.Any == EAnyJoinSettings::None || !filters, "ANY join does not support join filters");
+
+    const auto simplePayload = [](const TVector<TType*>& types) {
+        return std::all_of(types.begin(), types.end(), [](TType* type) {
+            if (type->IsOptional()) {
+                type = AS_TYPE(TOptionalType, type)->GetItemType();
+            }
+            if (!type->IsData()) {
+                return false;
+            }
+            switch (AS_TYPE(TDataType, type)->GetSchemeType()) {
+                case NUdf::TDataType<double>::Id:
+                case NUdf::TDataType<ui64>::Id:
+                case NUdf::TDataType<i64>::Id:
+                case NUdf::TDataType<ui32>::Id:
+                case NUdf::TDataType<i32>::Id:
+                case NUdf::TDataType<char*>::Id:
+                case NUdf::TDataType<NUdf::TUtf8>::Id:
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    };
+    if (joinKind == EJoinKind::Cross && filters.BothSides &&
+        simplePayload(meta.UserTypes.Probe) && simplePayload(meta.UserTypes.Build)) {
+        meta.Comparison = NSingletonCross::Match(callable, BaseInputs, leftIsBuild);
+    }
 
     if (meta.Settings.Mark) {
         ValidateMarkJoin(meta.Settings, joinKind, meta.KeyColumns.Build.size(), filters);

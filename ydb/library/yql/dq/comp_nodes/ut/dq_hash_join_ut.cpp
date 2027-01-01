@@ -4724,6 +4724,65 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(CrossJoinCommonFilterTestData(), BlockJoin);
     }
 
+    Y_UNIT_TEST(TestHashCrossJoinSingletonBlocks) {
+        for (bool leftBuild : {false, true}) {
+            for (bool nullThreshold : {false, true}) {
+                TJoinTestData td;
+                auto& setup = *td.Setup;
+                using TVals = TVector<std::optional<ui64>>;
+                auto probe = ConvertVectorsToTuples(setup, TVector<ui64>{1, 2, 3, 4, 5},
+                                                           TVals{1, std::nullopt, 3, 4, 0});
+                auto build = ConvertVectorsToTuples(setup, TVector<ui64>{8},
+                                                           nullThreshold ? TVals{std::nullopt} : TVals{3});
+                td.Left = std::move(leftBuild ? build : probe);
+                td.Right = std::move(leftBuild ? probe : build);
+                td.JoinSettings.BuildSide = leftBuild ? EBuildSide::Left : EBuildSide::Right;
+                td.BlockSize = 2;
+                td.SliceBlocks = true;
+                td.CommonFilter = leftBuild ? LeftGreaterThanRightFilter(td.Setup.get(), 1)
+                                            : RightGreaterThanLeftFilter(td.Setup.get(), 1);
+                AsCrossJoin(td);
+                if (nullThreshold) {
+                    td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{}, TVals{}, TVector<ui64>{}, TVals{});
+                } else if (leftBuild) {
+                    td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{8, 8}, TVals{3, 3},
+                                                       TVector<ui64>{1, 5}, TVals{1, 0});
+                } else {
+                    td.Result = ConvertVectorsToTuples(setup, TVector<ui64>{1, 5}, TVals{1, 0},
+                                                       TVector<ui64>{8, 8}, TVals{3, 3});
+                }
+                Test(std::move(td), true);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TestHashCrossJoinSingletonScaled) {
+        TJoinTestData td;
+        auto& setup = *td.Setup;
+        td.Left = ConvertVectorsToTuples(setup, TVector<TString>{"a", "b", "c"}, TVector<double>{1, 5, 6});
+        td.Right = ConvertVectorsToTuples(setup, TVector<ui64>{9}, TVector<double>{10});
+        td.Result = ConvertVectorsToTuples(setup, TVector<TString>{"c"}, TVector<double>{6},
+                                           TVector<ui64>{9}, TVector<double>{10});
+        td.CommonFilter = [setup = td.Setup.get()](TRuntimeNode::TList left, TRuntimeNode::TList right) {
+            auto& pb = setup->GetDqProgramBuilder();
+            return pb.Greater(left[1], pb.Mul(pb.NewDataLiteral<double>(0.5), right[1]));
+        };
+        AsCrossJoin(td);
+        Test(std::move(td), true);
+    }
+
+    Y_UNIT_TEST(TestHashCrossJoinSingletonReplay) {
+        auto td = CrossJoinCommonFilterTestData();
+        td.BlockSize = 1;
+        Test(std::move(td), true);
+    }
+
+    Y_UNIT_TEST(TestHashCrossJoinSingletonEmpty) {
+        auto td = EmptyRightCrossJoinTestData();
+        td.CommonFilter = RightGreaterThanLeftFilter(td.Setup.get(), 0);
+        Test(std::move(td), true);
+    }
+
     Y_UNIT_TEST_TWIN(TestHashCrossJoinLeftFilter, BlockJoin) {
         Test(CrossJoinLeftFilterTestData(), BlockJoin);
     }

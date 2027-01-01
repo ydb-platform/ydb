@@ -595,4 +595,8 @@ message TFeatureFlags {
     // Enable only after all DataShards support retryable immediate and volatile commits.
     // Requires EnableDataShardUncommittedWriteSeqNum and EnableDataShardLocksTransferOnSplit.
     optional bool EnableCommitRetry = 449 [default = false];
+    // Merge the CreateParts phases of all parts of a multi-part scheme operation:
+    // no part leaves CreateParts until every part's tablets are created, then
+    // all parts configure together.
+    optional bool EnableMergedCreatePartsStep = 450 [default = false];
 }

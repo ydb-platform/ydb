@@ -92,6 +92,13 @@ namespace NSchemeShard {
 
 class TSchemeShard;
 class TPath;
+struct TOperationContext;
+
+// EnableMergedCreatePartsStep dispatch guard: true while the operation
+// still has pending tablet creation in some part, so a part about to run its
+// ConfigureParts state must be held back before it sends datashard proposals.
+// Defined in schemeshard__operation_part.cpp.
+bool DeferConfigurePartsProgress(const TOperationId& operationId, TOperationContext& context);
 
 struct TOperationContext {
 public:
@@ -369,6 +376,12 @@ public:
     }
 
     bool ProgressState(TOperationContext& context) override {
+        if (GetState() == TTxState::ConfigureParts && DeferConfigurePartsProgress(OperationId, context)) {
+            // Another part of the operation is still creating tablets: park
+            // before any datashard proposal. Woken by the gate opener via
+            // ActivateTx (FinishCreatePartsState).
+            return true;
+        }
         return Progress(context, &ISubOperationState::ProgressState);
     }
 

@@ -318,7 +318,10 @@ void TSchemeExecutionActor::HandleResponse(TResponse::TPtr& ev) {
         if (retryableError) {
             RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retryable error in scheme execution result: " << response.Record);
         } else {
-            RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Error in scheme execution result: " << response.Record);
+            RLOG_SQS_ERROR("Error in scheme execution",
+                {"requestType", GetRequestType()},
+                {"queue", TLogQueueName(QueuePath_)},
+                {"result", response.Record.ShortDebugString()});
         }
     } else {
         PrevAttemptWaitTime_ = TDuration::Zero();
@@ -330,7 +333,9 @@ void TSchemeExecutionActor::HandleResponse(TResponse::TPtr& ev) {
     const bool timeout = failed && RetryTimeoutExpired();
     if (retryableError && timeout) {
         INC_COUNTER(Counters_, TransactionRetryTimeouts);
-        RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Can't retry. Timeout.");
+        RLOG_SQS_ERROR("Can't retry. Timeout",
+            {"requestType", GetRequestType()},
+            {"queue", TLogQueueName(QueuePath_)});
     }
     if (retryableError && !timeout) {
         ScheduleRetry();

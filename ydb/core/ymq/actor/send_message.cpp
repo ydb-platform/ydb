@@ -204,7 +204,8 @@ private:
                 try {
                     deduplicationId = GetDeduplicationMessageId(*currentRequest);
                 } catch (const std::exception& ex) {
-                    RLOG_SQS_ERROR("Failed to calculate SHA-256 of message body: " << ex.what());
+                    RLOG_SQS_ERROR("Failed to calculate SHA-256 of message",
+                        {"error", ex.what()});
                     MakeError(currentResponse, NErrors::INTERNAL_FAILURE);
                     continue;
                 }

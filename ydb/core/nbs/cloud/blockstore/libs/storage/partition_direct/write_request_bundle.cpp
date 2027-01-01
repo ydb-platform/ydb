@@ -63,6 +63,13 @@ void TWriteRequestBundle::NotifyBelated(TWriteHostsState hosts)
     }
 }
 
+void TWriteRequestBundle::NotifyAbandoned(THostMask hosts)
+{
+    if (auto client = WriteClient.lock()) {
+        client->OnWritesAbandoned(shared_from_this(), hosts);
+    }
+}
+
 void TWriteRequestBundle::SendFinalReply(TWriteBlocksLocalResponse response)
 {
     auto span = Span.CreateChild(

@@ -163,6 +163,10 @@ public:
     // belated success becomes confirmed and is erased by lsn.
     void OnBelatedWrite(TWriteHostsState hosts);
 
+    // Stops waiting for the writes still in flight to these hosts. Their
+    // copies are left to the restore barrier.
+    void AbandonWrites(THostMask hosts);
+
     [[nodiscard]] EState GetState() const;
 
     // The subscription is triggered when the quorum is reached.
@@ -186,8 +190,8 @@ public:
     // Hosts to send an erase by lsn to: the write is confirmed, the host is
     // enabled, no erase is sent or done.
     [[nodiscard]] THostMask GetEraseNeeded() const;
-    // Enabled hosts whose copy is erased by lsn: it is there and no write
-    // failed.
+    // Enabled hosts whose copy is erased by lsn: it is there, no write failed
+    // and none is abandoned.
     [[nodiscard]] THostMask GetHostsErasedByLsn() const;
     // The other requested hosts: they are left to the restore barrier.
     [[nodiscard]] THostMask GetHostsErasedByBarrier() const;
@@ -256,6 +260,8 @@ private:
     THostMask Disabled;
     // What is known about the copies of the write on the PBuffer hosts.
     TWriteHostsState WriteHosts;
+    // Hosts whose writes without a response are no longer waited for.
+    THostMask HostsWithAbandonedWrites;
     THostMask FlushRequested;
     THostMask FlushConfirmed;
     THostMask EraseRequested;

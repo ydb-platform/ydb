@@ -466,6 +466,17 @@ void TBlocksDirtyMap::OnBelatedWrite(
     FinishByRestoreBarrier(pBufferKey, item->Value);
 }
 
+void TBlocksDirtyMap::AbandonWrites(TPBufferKey pBufferKey, THostMask hosts)
+{
+    auto item = Inflight.GetValue(pBufferKey);
+    if (!item) {
+        return;
+    }
+
+    item->Value.AbandonWrites(hosts);
+    FinishByRestoreBarrier(pBufferKey, item->Value);
+}
+
 void TBlocksDirtyMap::SetReadablePrefixDebugOnly(
     THostIndex host,
     ui64 bytesOffset)

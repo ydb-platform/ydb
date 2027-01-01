@@ -35,6 +35,7 @@ TInflightInfo::TInflightInfo(TInflightInfo&& other) noexcept
     , DesiredDDisks(other.DesiredDDisks)
     , Disabled(other.Disabled)
     , WriteHosts(other.WriteHosts)
+    , HostsWithAbandonedWrites(other.HostsWithAbandonedWrites)
     , FlushRequested(other.FlushRequested)
     , FlushConfirmed(other.FlushConfirmed)
     , EraseRequested(other.EraseRequested)
@@ -130,9 +131,19 @@ void TInflightInfo::OnBelatedWrite(TWriteHostsState hosts)
                        .Empty());
 
     WriteHosts.Merge(hosts);
+    HostsWithAbandonedWrites =
+        HostsWithAbandonedWrites.Exclude(hosts.GetFullyAnswered());
     if (IsErasePhase()) {
         MaybeQueryErase();
     }
+}
+
+void TInflightInfo::AbandonWrites(THostMask hosts)
+{
+    Y_ABORT_UNLESS(hosts.Exclude(WriteHosts.Requested).Empty());
+
+    HostsWithAbandonedWrites = HostsWithAbandonedWrites.Union(
+        hosts.Exclude(WriteHosts.GetFullyAnswered()));
 }
 
 TInflightInfo::EState TInflightInfo::GetState() const
@@ -297,7 +308,9 @@ THostMask TInflightInfo::GetEraseNeeded() const
 
 THostMask TInflightInfo::GetHostsErasedByLsn() const
 {
-    return WriteHosts.WithCopy.Exclude(WriteHosts.Uncertain).Exclude(Disabled);
+    return WriteHosts.WithCopy.Exclude(WriteHosts.Uncertain)
+        .Exclude(HostsWithAbandonedWrites)
+        .Exclude(Disabled);
 }
 
 THostMask TInflightInfo::GetHostsErasedByBarrier() const
@@ -455,6 +468,7 @@ TString TInflightInfo::DebugPrint(TInstant now) const
            << ", wr:" << WriteHosts.Requested.Print()
            << ", wc:" << WriteHosts.WithCopy.Print()
            << ", wa:" << WriteHosts.GetFullyAnswered().Print()
+           << ", ab:" << HostsWithAbandonedWrites.Print()
            << ", fr:" << FlushRequested.Print()
            << ", fc:" << FlushConfirmed.Print()
            << ", er:" << EraseRequested.Print()
@@ -549,6 +563,11 @@ void TInflightInfo::CheckInvariants() const
     // A record under a read lock has no erase requested.
     Y_ABORT_UNLESS(EraseRequested.Empty() || PBuffersLockCount == 0);
     Y_ABORT_UNLESS(EraseRequested.Exclude(WriteHosts.Confirmed).Empty());
+    Y_ABORT_UNLESS(
+        HostsWithAbandonedWrites.Exclude(WriteHosts.Requested).Empty());
+    Y_ABORT_UNLESS(
+        HostsWithAbandonedWrites.LogicalAnd(WriteHosts.GetFullyAnswered())
+            .Empty());
     Y_ABORT_UNLESS(
         WriteHosts.GetFullyAnswered().Exclude(WriteHosts.Requested).Empty());
 

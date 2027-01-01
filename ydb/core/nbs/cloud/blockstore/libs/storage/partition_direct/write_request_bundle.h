@@ -42,6 +42,8 @@ public:
     void Reply(NProto::TError error, TWriteHostsState hosts);
     // Reports hosts whose last write request answered after the client reply.
     void NotifyBelated(TWriteHostsState hosts);
+    // Reports hosts whose writes are still in flight at the request timeout.
+    void NotifyAbandoned(THostMask hosts);
 
     // Respond via Promise to FastPathService.
     void SendFinalReply(TWriteBlocksLocalResponse response);
@@ -79,6 +81,10 @@ struct IWriteClient
     virtual void OnBelatedWriteBlocksResponse(
         std::shared_ptr<TWriteRequestBundle> bundle,
         TWriteHostsState hosts) = 0;
+
+    virtual void OnWritesAbandoned(
+        std::shared_ptr<TWriteRequestBundle> bundle,
+        THostMask hosts) = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

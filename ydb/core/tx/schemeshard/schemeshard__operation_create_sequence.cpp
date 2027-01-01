@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__operation_create_table.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 #include "schemeshard__op_traits.h"
@@ -221,10 +222,11 @@ public:
     }
 };
 
-// fill sequence description with default values
-std::optional<NKikimrSchemeOp::TSequenceDescription> FillSequenceDescription(const NKikimrSchemeOp::TSequenceDescription& sequence,
-        const NScheme::TTypeRegistry& typeRegistry, bool pgTypesEnabled,
-        TString& errStr) {
+} // namespace
+
+// Fill sequence description with default values.
+std::optional<NKikimrSchemeOp::TSequenceDescription> NTableState::PrepareSequenceDescription(
+        const NKikimrSchemeOp::TSequenceDescription& sequence, TString& errStr) {
     NKikimrSchemeOp::TSequenceDescription result = sequence;
 
     TString dataType;
@@ -234,7 +236,8 @@ std::optional<NKikimrSchemeOp::TSequenceDescription> FillSequenceDescription(con
         dataType = sequence.GetDataType();
     }
 
-    auto validationResult = ValidateSequenceType(sequence.GetName(), dataType, typeRegistry, pgTypesEnabled, errStr);
+    auto validationResult = ValidateSequenceType(sequence.GetName(), dataType,
+        *AppData()->TypeRegistry, AppData()->FeatureFlags.GetEnableTablePgTypes(), errStr);
     if (!validationResult) {
         return std::nullopt;
     }
@@ -295,6 +298,8 @@ std::optional<NKikimrSchemeOp::TSequenceDescription> FillSequenceDescription(con
 
     return result;
 }
+
+namespace {
 
 class TCreateSequence : public TSubOperation {
     static TTxState::ETxState NextState() {
@@ -493,9 +498,7 @@ public:
 
         TSequenceInfo::TPtr sequenceInfo = new TSequenceInfo(0);
         TSequenceInfo::TPtr alterData = sequenceInfo->CreateNextVersion();
-        const NScheme::TTypeRegistry* typeRegistry = AppData()->TypeRegistry;
-        auto description = FillSequenceDescription(
-            descr, *typeRegistry, AppData()->FeatureFlags.GetEnableTablePgTypes(), errStr);
+        auto description = NTableState::PrepareSequenceDescription(descr, errStr);
         if (!description) {
             status = NKikimrScheme::StatusInvalidParameter;
             result->SetError(status, errStr);

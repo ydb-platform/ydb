@@ -1,5 +1,6 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
+#include "schemeshard__operation_create_table.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
@@ -76,6 +77,13 @@ bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TStr
     }
 
     return true;
+}
+
+void AllowBackupSystemColumnNames(NKikimrSchemeOp::TTableDescription& schema, TStringBuf workingDir,
+        const TString& domainPath) {
+    if (workingDir.StartsWith(JoinPath({domainPath, ".backups/collections"}))) {
+        schema.SetSystemColumnNamesAllowed(true);
+    }
 }
 
 bool InitPartitioning(const NKikimrSchemeOp::TTableDescription& op,
@@ -210,6 +218,91 @@ std::optional<TString> InferDefaultPoolKind(const TStoragePools& storagePools, c
         }
     }
     return result;
+}
+
+TTableInfo::TAlterDataPtr PrepareCreateTableSchema(TSchemeShard* ss, const TSubDomainInfo& domainInfo,
+        NKikimrSchemeOp::TTableDescription& schema, const THashSet<TString>& localSequences,
+        bool allowShadowData, bool disablePgCompatibility, NKikimrScheme::EStatus& status, TString& error) {
+    PrepareScheme(schema);
+    if (!CheckColumnConstraints(schema, error)) {
+        status = NKikimrScheme::StatusPreconditionFailed;
+        return nullptr;
+    }
+
+    const bool isServerless = ss->IsServerlessDomain(TPath::Init(ss->RootPathId(), ss));
+    const auto defaultPoolKind = InferDefaultPoolKind(domainInfo.EffectiveStoragePools(), schema.GetPartitionConfig());
+    const auto& flags = AppData()->FeatureFlags;
+    const bool physicalBloomFilters = !flags.GetEnableLocalIndexAsSchemeObject();
+    if (physicalBloomFilters) {
+        for (const auto& prefix : schema.GetPartitionConfig().GetByKeyFilterPrefixes()) {
+            if (prefix.GetPrefixLength() > static_cast<ui32>(schema.KeyColumnNamesSize())) {
+                status = NKikimrScheme::StatusInvalidParameter;
+                error = TStringBuilder() << "Invalid bloom filter prefix length " << prefix.GetPrefixLength()
+                    << " for primary key with " << schema.KeyColumnNamesSize() << " columns";
+                return nullptr;
+            }
+        }
+    }
+
+    NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
+    const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
+    if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
+            schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, error, physicalBloomFilters)
+        || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), allowShadowData, error)) {
+        status = NKikimrScheme::StatusInvalidParameter;
+        return nullptr;
+    }
+    schema.MutablePartitionConfig()->CopyFrom(compilationPartitionConfig);
+
+    if (!schema.GetPartitionConfig().GetPartitioningPolicy().HasMinPartitionsCount()) {
+        schema.MutablePartitionConfig()->MutablePartitioningPolicy()->SetMinPartitionsCount(TTableInfo::ShardsToCreate(schema));
+    }
+
+    const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
+        .EnableTablePgTypes = flags.GetEnableTablePgTypes(),
+        .DisablePgCompatibility = disablePgCompatibility,
+        .EnableTableDatetime64 = flags.GetEnableTableDatetime64(),
+        .EnableParameterizedDecimal = flags.GetEnableParameterizedDecimal(),
+        .EnableDetailedMetrics = flags.GetEnableDataShardDetailedMetrics(),
+        .EnableColumnStatistics = flags.GetEnableColumnStatistics(),
+        .EnableGeneratedStored = flags.GetEnableGeneratedStored(),
+        .EnableGeneratedVirtual = flags.GetEnableGeneratedVirtual(),
+        .EnableDataTiering = flags.GetEnableDataTiering(),
+        .EnableDefaultFromExpression = flags.GetEnableDefaultFromExpression(),
+    };
+    auto alterData = TTableInfo::CreateAlterData(nullptr, schema, *AppData()->TypeRegistry, domainInfo.GetSchemeLimits(),
+        domainInfo, featureFlags, error, localSequences, false, tieringPolicySpecified);
+    if (!alterData) {
+        status = NKikimrScheme::StatusSchemeError;
+    }
+    return alterData;
+}
+
+bool PrepareCreateTableStorage(TSchemeShard* ss, TPathId domainId, const TTableInfo::TPtr& tableInfo,
+        TChannelsBindings& channelsBinding, NKikimrSchemeOp::TPartitionConfig& perShardConfig, TString& error) {
+    if (ss->IsStorageConfigLogic(tableInfo)) {
+        TVector<TStorageRoom> storageRooms;
+        THashMap<ui32, ui32> familyRooms;
+        storageRooms.emplace_back(0);
+        if (!ss->GetBindingsRooms(domainId, tableInfo->PartitionConfig(), storageRooms, familyRooms, channelsBinding, error)) {
+            error = TString("database doesn't have required storage pools to create tablet with storage config, details: ") + error;
+            return false;
+        }
+        tableInfo->SetRoom(storageRooms[0]);
+
+        for (const auto& room : storageRooms) {
+            perShardConfig.AddStorageRooms()->CopyFrom(room);
+        }
+        for (const auto& familyRoom : familyRooms) {
+            auto* protoFamily = perShardConfig.AddColumnFamilies();
+            protoFamily->SetId(familyRoom.first);
+            protoFamily->SetRoom(familyRoom.second);
+        }
+        return true;
+    }
+
+    return !ss->IsCompatibleChannelProfileLogic(domainId, tableInfo)
+        || ss->GetChannelsBindings(domainId, tableInfo, channelsBinding, error);
 }
 
 void FillInitialHnswCentroid(const TSchemeShard& ss, TPathId tableId, TTxId txId,
@@ -411,6 +504,139 @@ public:
     }
 };
 
+using NTableState::TCreateTableError;
+
+std::optional<TCreateTableError> CheckCreateTableEnabled() {
+    if (AppData()->DataShardConfig.GetDisabledOnSchemeShard()) {
+        return TCreateTableError{NKikimrScheme::StatusPreconditionFailed, "OLTP schema operations are not supported"};
+    }
+    return std::nullopt;
+}
+
+struct TCreateTableOptions {
+    bool IsIndexTable;
+    bool AllowShadowData = false;
+    bool AllowPgForBackup = false;
+    bool CheckIndexPgCompatibility = false;
+};
+
+// Prepare all schema-dependent state before allocating any paths or shards.
+struct TPreparedTable {
+    TTableInfo::TPtr TableInfo;
+    TVector<TTableShardInfo> Partitions;
+    TChannelsBindings ChannelsBinding;
+    NKikimrSchemeOp::TPartitionConfig PerShardConfig;
+    TUserAttributes::TPtr UserAttrs;
+
+    std::optional<TCreateTableError> Prepare(TSchemeShard* ss, const TPath& parentPath,
+            const TTxTransaction& tx, const THashSet<TString>& localSequences, const TCreateTableOptions& options) {
+        auto schema = tx.GetCreateTable();
+        AllowBackupSystemColumnNames(schema, tx.GetWorkingDir(), parentPath.GetDomainPathString());
+
+        if (schema.GetIsBackup()) {
+            return TCreateTableError{NKikimrScheme::StatusInvalidParameter, "Cannot create table with explicit 'IsBackup' property"};
+        }
+
+        if (schema.HasDetailedMetricsSettings()) {
+            // Do not allow changing detailed metrics settings without the feature flag
+            if (!AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics()) {
+                return TCreateTableError{NKikimrScheme::StatusInvalidParameter,
+                    "The detailed metrics settings are specified in the request, "
+                    "but the detailed metrics feature is disabled by the corresponding "
+                    "feature flag (EnableDataShardDetailedMetrics)"};
+            }
+
+            TString errorString;
+
+            // Make sure the detailed metrics settings are valid (correct metrics level etc)
+            if (!ValidateTableDetailedMetricsSettings(
+                true /* forCreate */,
+                schema.GetDetailedMetricsSettings(),
+                errorString
+            )) {
+                return TCreateTableError{NKikimrScheme::StatusInvalidParameter, errorString};
+            }
+        }
+
+        if (options.IsIndexTable && schema.HasTTLSettings()) {
+            return TCreateTableError{NKikimrScheme::StatusInvalidParameter, "TTL on index table is not supported"};
+        }
+
+        auto domainInfo = parentPath.DomainInfo();
+        bool transactionSupport = domainInfo->IsSupportTransactions();
+        if (domainInfo->GetAlter()) {
+            TPathId domainPathId = parentPath.GetPathIdForDomain();
+            Y_ABORT_UNLESS(ss->PathsById.contains(domainPathId));
+            TPathElement::TPtr domain = ss->PathsById.at(domainPathId);
+            Y_ABORT_UNLESS(domain->PlannedToCreate() || domain->HasActiveChanges());
+
+            transactionSupport |= domainInfo->GetAlter()->IsSupportTransactions();
+        }
+        if (!transactionSupport) {
+            return TCreateTableError{NKikimrScheme::StatusNameConflict, "Inclusive subDomain do not support shared transactions"};
+        }
+
+        const bool allowShadowData = options.AllowShadowData || AppData()->AllowShadowDataInSchemeShardForTests;
+        const bool disablePgCompatibility = !options.AllowPgForBackup && AppData()->FeatureFlags.GetDisablePgCompatibility();
+        NKikimrScheme::EStatus status;
+        TString errStr;
+        auto alterData = PrepareCreateTableSchema(ss, *domainInfo, schema, localSequences,
+            allowShadowData, disablePgCompatibility && !options.CheckIndexPgCompatibility, status, errStr);
+        if (!alterData) {
+            return TCreateTableError{status, errStr};
+        }
+
+        if (disablePgCompatibility && options.CheckIndexPgCompatibility) {
+            const auto& indexInfo = *ss->Indexes.at(parentPath.Base()->PathId);
+            const auto& index = indexInfo.AlterData ? *indexInfo.AlterData : indexInfo;
+            const auto& baseTable = *ss->Tables.at(parentPath.Parent().Base()->PathId);
+            for (const auto& [_, column] : alterData->Columns) {
+                if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
+                    continue;
+                }
+                const bool inheritedKey = AnyOf(baseTable.KeyColumnIds, [&](ui32 keyId) {
+                    const auto& key = baseTable.Columns.at(keyId);
+                    return key.Name == column.Name && key.PType == column.PType && key.PTypeMod == column.PTypeMod;
+                });
+                if (!inheritedKey || IsIn(index.IndexKeys, column.Name) || IsIn(index.IndexDataColumns, column.Name)) {
+                    return TCreateTableError{NKikimrScheme::StatusSchemeError,
+                        TStringBuilder() << "PostgreSQL compatibility is disabled for index column '" << column.Name << "'"};
+                }
+            }
+        }
+
+        TableInfo = new TTableInfo(std::move(*alterData));
+        alterData.Reset();
+
+        if (AppData()->FeatureFlags.GetEnableTablePartitionsFormatShardIdx() && AppData()->FeatureFlags.GetEnableTablePartitionsFormatShardIdxByDefault()) {
+            TableInfo->PartitionsInShardIdxFormat = true;
+        }
+
+        if (!DoInitPartitioning(TableInfo, schema, AppData()->TypeRegistry, errStr, Partitions)) {
+            return TCreateTableError{NKikimrScheme::StatusSchemeError, errStr};
+        }
+        Y_ABORT_UNLESS(TTableInfo::ShardsToCreate(schema) == Partitions.size());
+
+        if (!PrepareCreateTableStorage(ss, parentPath.GetPathIdForDomain(), TableInfo, ChannelsBinding, PerShardConfig, errStr)) {
+            return TCreateTableError{NKikimrScheme::StatusInvalidParameter, errStr};
+        }
+
+        if (!ss->CheckApplyIf(tx, errStr)) {
+            return TCreateTableError{NKikimrScheme::StatusPreconditionFailed, errStr};
+        }
+
+        UserAttrs = new TUserAttributes(1);
+        const auto& userAttrsDetails = tx.GetAlterUserAttributes();
+        if (!UserAttrs->ApplyPatch(EUserAttributesOp::CreateTable, userAttrsDetails, errStr) ||
+            !UserAttrs->CheckLimits(errStr))
+        {
+            return TCreateTableError{NKikimrScheme::StatusInvalidParameter, errStr};
+        }
+
+        return std::nullopt;
+    }
+};
+
 class TCreateTable: public TSubOperation {
     virtual const char* Name() const override final { return "TCreateTable"; }
 
@@ -471,15 +697,11 @@ public:
         LocalSequences = localSequences;
     }
 
-    bool IsShadowDataAllowed() const {
-        return AllowShadowData || AppData()->AllowShadowDataInSchemeShardForTests;
-    }
-
     THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const TTabletId ssId = context.SS->SelfTabletId();
 
         const auto acceptExisted = !Transaction.GetFailOnExist();
-        auto schema = Transaction.GetCreateTable();
+        const auto& schema = Transaction.GetCreateTable();
 
         const TString& parentPathStr = Transaction.GetWorkingDir();
         const TString& name = schema.GetName();
@@ -495,9 +717,8 @@ public:
 
         auto result = MakeHolder<TProposeResponse>(NKikimrScheme::StatusAccepted, ui64(OperationId.GetTxId()), ui64(ssId));
 
-        if (AppData()->DataShardConfig.GetDisabledOnSchemeShard()) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "OLTP schema operations are not supported");
+        if (auto error = CheckCreateTableEnabled()) {
+            result->SetError(error->Status, error->Message);
             return result;
         }
 
@@ -513,9 +734,6 @@ public:
                 .FailOnRestrictedCreateInTempZone(Transaction.GetAllowCreateInTempDir());
 
             if (checks) {
-                if (parentPathStr.StartsWith(JoinPath({parentPath.GetDomainPathString(), ".backups/collections"}))) {
-                    schema.SetSystemColumnNamesAllowed(true);
-                }
                 if (parentPath.Base()->IsTableIndex()) {
                     checks.IsInsideTableIndexPath();
                     // Not build index impl tables can be created only as part of create index
@@ -584,213 +802,22 @@ public:
             }
         }
 
-        if (schema.GetIsBackup()) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, "Cannot create table with explicit 'IsBackup' property");
-            return result;
-        }
-
-        if (schema.HasDetailedMetricsSettings()) {
-            // Do not allow changing detailed metrics settings without the feature flag
-            if (!AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics()) {
-                result->SetError(
-                    NKikimrScheme::StatusInvalidParameter,
-                    "The detailed metrics settings are specified in the request, "
-                    "but the detailed metrics feature is disabled by the corresponding "
-                    "feature flag (EnableDataShardDetailedMetrics)"
-                );
-
-                return result;
-            }
-
-            TString errorString;
-
-            // Make sure the detailed metrics settings are valid (correct metrics level etc)
-            if (!ValidateTableDetailedMetricsSettings(
-                true /* forCreate */,
-                schema.GetDetailedMetricsSettings(),
-                errorString
-            )) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter, errorString);
-                return result;
-            }
-        }
-
-        if (parentPath.Base()->IsTableIndex()) {
-            YDB_LOG_DEBUG_CTX(context.Ctx, "Creating private table for table index");
-
-            if (schema.HasTTLSettings()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter, "TTL on index table is not supported");
-                return result;
-            }
-        }
-
-        auto domainInfo = parentPath.DomainInfo();
-        bool transactionSupport = domainInfo->IsSupportTransactions();
-        if (domainInfo->GetAlter()) {
-            TPathId domainPathId = dstPath.GetPathIdForDomain();
-            Y_ABORT_UNLESS(context.SS->PathsById.contains(domainPathId));
-            TPathElement::TPtr domain = context.SS->PathsById.at(domainPathId);
-            Y_ABORT_UNLESS(domain->PlannedToCreate() || domain->HasActiveChanges());
-
-            transactionSupport |= domainInfo->GetAlter()->IsSupportTransactions();
-        }
-        if (!transactionSupport) {
-            result->SetError(NKikimrScheme::StatusNameConflict, "Inclusive subDomain do not support shared transactions");
-            return result;
-        }
-
-        PrepareScheme(schema);
-
-        TString errStr;
-
-        if (!CheckColumnConstraints(schema, errStr)) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
-            return result;
-        }
-
-        const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
-
-        std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
-        const bool physicalBloomFilters = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-        if (physicalBloomFilters) {
-            for (const auto& prefix : schema.GetPartitionConfig().GetByKeyFilterPrefixes()) {
-                if (prefix.GetPrefixLength() > static_cast<ui32>(schema.KeyColumnNamesSize())) {
-                    result->SetError(NKikimrScheme::StatusInvalidParameter,
-                        TStringBuilder() << "Invalid bloom filter prefix length " << prefix.GetPrefixLength()
-                            << " for primary key with " << schema.KeyColumnNamesSize() << " columns");
-                    return result;
-                }
-            }
-        }
-
-        NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-        const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
-                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, physicalBloomFilters)
-            || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-            return result;
-        }
-        schema.MutablePartitionConfig()->CopyFrom(compilationPartitionConfig);
-
-        if (!schema.GetPartitionConfig().GetPartitioningPolicy().HasMinPartitionsCount()) {
-            // This is the expected partitions count, see below
-            schema.MutablePartitionConfig()->MutablePartitioningPolicy()->SetMinPartitionsCount(shardsToCreate);
-        }
-
-        const NScheme::TTypeRegistry* typeRegistry = AppData()->TypeRegistry;
-        const TSchemeLimits& limits = domainInfo->GetSchemeLimits();
-        const bool disablePgCompatibility = !AllowPgForBackup && AppData()->FeatureFlags.GetDisablePgCompatibility();
-        const bool checkIndexPgCompatibility = disablePgCompatibility && parentPath.Base()->IsTableIndex()
+        const bool checkIndexPgCompatibility = parentPath.Base()->IsTableIndex()
             && (Transaction.GetInternal() || (context.IsAllowedPrivateTables
                 && Transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpInitiateBuildIndexImplTable));
-        const TTableInfo::TCreateAlterDataFeatureFlags featureFlags = {
-            .EnableTablePgTypes = AppData()->FeatureFlags.GetEnableTablePgTypes(),
-            .DisablePgCompatibility = disablePgCompatibility && !checkIndexPgCompatibility,
-            .EnableTableDatetime64 = AppData()->FeatureFlags.GetEnableTableDatetime64(),
-            .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
-            .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
-            .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
-            .EnableGeneratedStored = AppData()->FeatureFlags.GetEnableGeneratedStored(),
-            .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
-            .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
-            .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
-        };
-        TTableInfo::TAlterDataPtr alterData = TTableInfo::CreateAlterData(
-            nullptr,
-            schema,
-            *typeRegistry,
-            limits,
-            *domainInfo,
-            featureFlags,
-            errStr,
-            LocalSequences, false, tieringPolicySpecified);
-
-        if (!alterData.Get()) {
-            result->SetError(NKikimrScheme::StatusSchemeError, errStr);
+        TPreparedTable prepared;
+        if (auto error = prepared.Prepare(context.SS, parentPath, Transaction, LocalSequences, {
+                .IsIndexTable = parentPath.Base()->IsTableIndex(),
+                .AllowShadowData = AllowShadowData,
+                .AllowPgForBackup = AllowPgForBackup,
+                .CheckIndexPgCompatibility = checkIndexPgCompatibility,
+            })) {
+            result->SetError(error->Status, error->Message);
             return result;
         }
 
-        if (checkIndexPgCompatibility) {
-            const auto& indexInfo = *context.SS->Indexes.at(parentPath.Base()->PathId);
-            const auto& index = indexInfo.AlterData ? *indexInfo.AlterData : indexInfo;
-            const auto& baseTable = *context.SS->Tables.at(parentPath.Parent().Base()->PathId);
-            for (const auto& [_, column] : alterData->Columns) {
-                if (column.PType.GetTypeId() != NScheme::NTypeIds::Pg) {
-                    continue;
-                }
-                const bool inheritedKey = AnyOf(baseTable.KeyColumnIds, [&](ui32 keyId) {
-                    const auto& key = baseTable.Columns.at(keyId);
-                    return key.Name == column.Name && key.PType == column.PType && key.PTypeMod == column.PTypeMod;
-                });
-                if (!inheritedKey || IsIn(index.IndexKeys, column.Name) || IsIn(index.IndexDataColumns, column.Name)) {
-                    result->SetError(NKikimrScheme::StatusSchemeError,
-                        TStringBuilder() << "PostgreSQL compatibility is disabled for index column '" << column.Name << "'");
-                    return result;
-                }
-            }
-        }
-
-        TTableInfo::TPtr tableInfo = new TTableInfo(std::move(*alterData));
-        alterData.Reset();
-
-        if (AppData()->FeatureFlags.GetEnableTablePartitionsFormatShardIdx() && AppData()->FeatureFlags.GetEnableTablePartitionsFormatShardIdxByDefault()) {
-            tableInfo->PartitionsInShardIdxFormat = true;
-        }
-
-        TVector<TTableShardInfo> partitions;
-
-        if (!DoInitPartitioning(tableInfo, schema, typeRegistry, errStr, partitions)) {
-            result->SetError(NKikimrScheme::StatusSchemeError, errStr);
-            return result;
-        }
-        Y_ABORT_UNLESS(shardsToCreate == partitions.size());
-
-        TChannelsBindings channelsBinding;
-
-        bool storePerShardConfig = false;
-        NKikimrSchemeOp::TPartitionConfig perShardConfig;
-
-        if (context.SS->IsStorageConfigLogic(tableInfo)) {
-            TVector<TStorageRoom> storageRooms;
-            THashMap<ui32, ui32> familyRooms;
-            storageRooms.emplace_back(0);
-            if (!context.SS->GetBindingsRooms(dstPath.GetPathIdForDomain(), tableInfo->PartitionConfig(), storageRooms, familyRooms, channelsBinding, errStr)) {
-                errStr = TString("database doesn't have required storage pools to create tablet with storage config, details: ") + errStr;
-                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-                return result;
-            }
-            tableInfo->SetRoom(storageRooms[0]);
-
-            storePerShardConfig = true;
-            for (const auto& room : storageRooms) {
-                perShardConfig.AddStorageRooms()->CopyFrom(room);
-            }
-            for (const auto& familyRoom : familyRooms) {
-                auto* protoFamily = perShardConfig.AddColumnFamilies();
-                protoFamily->SetId(familyRoom.first);
-                protoFamily->SetRoom(familyRoom.second);
-            }
-        } else if (context.SS->IsCompatibleChannelProfileLogic(dstPath.GetPathIdForDomain(), tableInfo)) {
-            if (!context.SS->GetChannelsBindings(dstPath.GetPathIdForDomain(), tableInfo, channelsBinding, errStr)) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-                return result;
-            }
-        }
-
-        if (!context.SS->CheckApplyIf(Transaction, errStr)) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
-            return result;
-        }
-
-        TUserAttributes::TPtr userAttrs = new TUserAttributes(1);
-        const auto& userAttrsDetails = Transaction.GetAlterUserAttributes();
-        if (!userAttrs->ApplyPatch(EUserAttributesOp::CreateTable, userAttrsDetails, errStr) ||
-            !userAttrs->CheckLimits(errStr))
-        {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
-            return result;
-        }
+        auto& [tableInfo, partitions, channelsBinding, perShardConfig, userAttrs] = prepared;
+        const bool storePerShardConfig = perShardConfig.StorageRoomsSize() != 0;
 
         dstPath.MaterializeLeaf(owner);
         result->SetPathId(dstPath.Base()->PathId.LocalPathId);
@@ -926,6 +953,15 @@ bool SetName<TTag>(
 }
 
 } // namespace NOperation
+
+std::optional<NTableState::TCreateTableError> NTableState::ValidateCreateTable(TSchemeShard* ss, const TPath& parentPath,
+        const TTxTransaction& tx, const THashSet<TString>& localSequences, bool isIndexTable) {
+    if (auto error = CheckCreateTableEnabled()) {
+        return error;
+    }
+    TPreparedTable prepared;
+    return prepared.Prepare(ss, parentPath, tx, localSequences, {.IsIndexTable = isIndexTable});
+}
 
 ISubOperation::TPtr CreateNewTable(TOperationId id, const TTxTransaction& tx, const THashSet<TString>& localSequences, bool allowPgForBackup) {
     auto obj = MakeSubOperation<TCreateTable>(id, tx);

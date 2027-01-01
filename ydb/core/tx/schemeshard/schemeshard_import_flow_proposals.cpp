@@ -2,6 +2,7 @@
 #include "schemeshard_import_helpers.h"
 
 #include "index/index_utils.h"
+#include "schemeshard__operation_create_table.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -390,6 +391,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     record.SetOwner(ChooseAppropriateOwner(record, AppData()));
 
     if (!FillACL(modifyScheme, item.Permissions, error)) {
+        return nullptr;
+    }
+
+    // Validate the complete CREATE request before replacing the replica placeholder.
+    if (!isColumnTable && item.State == TImportInfo::EState::DropPlaceholder
+            && !ValidateReplicaImportTableSchema(ss, TPath::Resolve(item.DstPathName, ss), modifyScheme, error)) {
         return nullptr;
     }
 

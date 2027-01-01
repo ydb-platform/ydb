@@ -163,7 +163,8 @@ bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfig
                     hasInsert = true;
                     ++readPhases;
                 }
-                if (!sinkSettings.GetLookupColumns().empty()) {
+                // An existence check reads the primary key even without additional columns.
+                if (sinkSettings.GetNeedLookup() || !sinkSettings.GetLookupColumns().empty()) {
                     ++readPhases;
                 }
                 for (const auto& index : sinkSettings.GetIndexes()) {

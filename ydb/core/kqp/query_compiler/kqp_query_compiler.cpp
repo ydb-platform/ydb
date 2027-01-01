@@ -2156,6 +2156,14 @@ private:
 
             YDB_LOG_ENSURE(implTable->Kind == EKikimrTableKind::Datashard);
 
+            // A WriteOnly index may still lack rows that exist in the base table.
+            // Check the base row to skip missing keys in DELETE ON and UPDATE ON
+            // and to upsert covered columns before their index row is backfilled.
+            if (indexDescription.State == TIndexDescription::EIndexState::WriteOnly
+                && (mode == "update" || (mode == "delete" && columnsSet.size() == mainKeyColumnsSet.size()))) {
+                return true;
+            }
+
             for (const auto& columnName : implTable->KeyColumnNames) {
                 if (mode == "insert") {
                     // In case of INSERT we assume that row doesn't exist (otherwise, query will fail),

@@ -178,7 +178,7 @@ class TestSnapshotRetention(FirstSnapshotReadChecks, RetentionClusterTest):
         self.assertEqual(self.workload.read_current(kind="index"), [])
         self.monitor.wait_registry_count(1, node_ids=registry_nodes)
         try:
-            with self.assertRaises((ydb.Aborted, ydb.PreconditionFailed)) as error:
+            with self.assertRaises(ydb.BadRequest) as error:
                 snapshot.read(kind=kind)
             # A successful empty result would silently corrupt the historical
             # read. Require the snapshot error, not a session or schema error.
@@ -237,8 +237,7 @@ class TestSnapshotRetention(FirstSnapshotReadChecks, RetentionClusterTest):
             with self.assertRaises(ydb.Aborted) as error:
                 snapshot.execute(write_query)
                 snapshot.close("commit")
-            # Stale-snapshot errors are also ABORTED in KQP. Require an actual
-            # lock conflict, whether it is detected on the write or at commit.
+            # Require a lock conflict, whether it is detected on the write or at commit.
             self.assertIn("locks invalidated", str(error.exception).lower())
             snapshot.close("session")
         else:
@@ -737,10 +736,9 @@ class DisabledRetentionChecks:
         self._past(snapshot)
         self._compact()
         try:
-            # ExecuteDataQuery uses KQP read iterators: an unreadable snapshot
-            # produces PRECONDITION_FAILED in DataShard, wrapped as ABORTED by
-            # KQP. ReadTable and ReadColumns use different error mappings.
-            with self.assertRaises((ydb.Aborted, ydb.PreconditionFailed)) as error:
+            # ExecuteDataQuery preserves BAD_REQUEST for an unreadable snapshot.
+            # ReadTable and ReadColumns use different error mappings.
+            with self.assertRaises(ydb.BadRequest) as error:
                 snapshot.read()
             # Require the snapshot diagnostic to reject unrelated query errors.
             self.assertIn("snapshot", str(error.exception).lower())

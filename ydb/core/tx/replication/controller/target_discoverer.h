@@ -16,7 +16,7 @@ namespace NYdb::inline Dev::NTopic {
 namespace NKikimr::NReplication::NController {
 
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-    const NKikimrReplication::TReplicationConfig& config, TPathId cdcOwner = {}, ui64 discoveryRevision = 0);
+    const NKikimrReplication::TReplicationConfig& config, const TPathId& cdcOwner = {}, ui64 discoveryRevision = 0);
 
 // Retry discovery while a user changefeed is still scanning.
 bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,

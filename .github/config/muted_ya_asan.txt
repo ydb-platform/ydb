@@ -7,6 +7,7 @@ ydb/core/blobstorage/ddisk/ut_large unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage Acceleration.TestThresholdGet4Plus2Block2Slow
 ydb/core/blobstorage/ut_blobstorage Acceleration.TestThresholdGetMirror3dc2Slow
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Collect_None
+ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_Block42
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_Mirror3dc
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_None
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedRemoveOriginalPile
@@ -24,6 +25,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestOneDeadAll
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestRandomizedPersistentMirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadSomeAliveInactiveMirror3dcMemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs unittest.[*/*] chunk
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk1
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk2
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3of4
@@ -55,8 +57,10 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.StreamingQuer
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.CommitRetryOnStreamingQueryRecovery+CloseReadSession
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.CommitRetryOnStreamingQueryRecovery-CloseReadSession
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.RecoveryStreamingQueryWithExactlyOnceWriting
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryDeferredComitPublicationWithoutCheckpoints-LocalTopics
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics-ModernChannels
+ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints-LocalTopics+ModernChannels
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.AccountDefaultPool+SchedulerMemory
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex+SimilarityOrder
@@ -73,6 +77,10 @@ ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_catalog_sales_
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_catalog_sales_date_dim_item_store_returns_store__165a5a1813
 ydb/core/kqp/ut/new_parser/corpus KqpParserCorpus.catalog_returns_customer_customer_address_date_dim_9bce71df5d
 ydb/core/kqp/ut/new_parser/corpus unittest.[*/*] chunk
+ydb/core/kqp/ut/olap/nullable_pk KqpOlapNullablePkBackground.CompactionOfManyPortions
+ydb/core/kqp/ut/olap/nullable_pk KqpOlapNullablePkBackground.TtlRemovesNullTimestampStoredWithExpiredRows+FirstKeyColumn
+ydb/core/kqp/ut/olap/nullable_pk KqpOlapNullablePkBackground.TtlRemovesNullTimestampStoredWithExpiredRows-FirstKeyColumn
+ydb/core/kqp/ut/olap/nullable_pk KqpOlapNullablePkTiering.EvictionByNullableFirstKeyColumn
 ydb/core/kqp/ut/olap/operations KqpOlapWrite.ColumnShardMaxOperationBytes
 ydb/core/kqp/ut/opt KqpConcurrentResults.ConcurrentStreamNamedExprRandomConsistency+EnableIndexStreamWrite
 ydb/core/kqp/ut/opt KqpConcurrentResults.ConcurrentStreamNamedExprRandomConsistency-EnableIndexStreamWrite
@@ -145,6 +153,8 @@ ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
 ydb/core/sys_view/ut ShowCreateSystemView.ExternalDataSource
 ydb/core/sys_view/ut ShowCreateSystemView.ExternalTable
+ydb/core/sys_view/ut ShowCreateSystemView.TableChangefeedAfterInitialScan
+ydb/core/sys_view/ut ShowCreateSystemView.TableFamilyParameters
 ydb/core/transfer/ut/column_table Transfer_ColumnTable.BigBatchSize_Remote
 ydb/core/transfer/ut/large TransferLarge.Transfer100KM_10P_ColumnTable
 ydb/core/transfer/ut/large unittest.sole chunk
@@ -263,6 +273,7 @@ ydb/core/tx/schemeshard/ut_shred_reboots ShredReboots.SimpleShredTest
 ydb/core/tx/schemeshard/ut_shred_reboots unittest.[*/*] chunk
 ydb/core/viewer/ut Viewer.AuthorizeYdbTokenWithDatabaseAttributes
 ydb/core/viewer/ut Viewer.ClusterBridgePileQueryMatrix
+ydb/core/viewer/ut Viewer.FloatPointJsonQuery
 ydb/core/viewer/ut Viewer.LongQueryFetchesPagesThroughProxy
 ydb/core/viewer/ut Viewer.Plan2SvgBad
 ydb/core/viewer/ut Viewer.Plan2SvgOK
@@ -270,6 +281,7 @@ ydb/core/viewer/ut Viewer.PutRecordViewer
 ydb/core/viewer/ut Viewer.PutRecordViewerAutosplitTopic
 ydb/core/viewer/ut Viewer.QueryExecuteScript
 ydb/core/viewer/ut Viewer.SimpleFeatureFlags
+ydb/core/viewer/ut Viewer.UseTransactionWhenExecuteDataActionQuery
 ydb/core/viewer/ut unittest.[*/*] chunk
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
 ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.DataReceivedCallback
@@ -347,6 +359,14 @@ ydb/tests/datashard/async_replication py3test.[*/*] chunk
 ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_0__SYNC-pk_types4-all_types4-index4---SYNC]
 ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_1__ASYNC-pk_types5-all_types5-index5---ASYNC]
 ydb/tests/fq/streaming py3test.sole chunk
+ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_deduplication[True-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[one_cluster-no_partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[one_cluster-partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-no_partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[three_clusters-read_write-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[two_clusters-no_partition_balancing-kikimr0]
+ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation[two_clusters-partition_balancing-kikimr0]
 ydb/tests/fq/streaming_optimize py3test.sole chunk
 ydb/tests/fq/streaming_optimize test_sql_streaming.py.test[hop-GroupByHopListKey-default.txt]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size

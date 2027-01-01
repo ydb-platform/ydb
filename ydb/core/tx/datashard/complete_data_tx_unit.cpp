@@ -60,7 +60,6 @@ EExecutionStatus TCompleteOperationUnit::Execute(TOperation::TPtr op,
         auto execLatency = op->GetCompletedAt() - op->GetStartExecutionAt();
         result->Record.SetExecLatency(execLatency.MilliSeconds());
     }
-
     if (op->IsDirty()) {
         DataShard.IncCounter(COUNTER_TX_PROGRESS_DIRTY);
         CompleteOperation(op, ctx);
@@ -123,6 +122,13 @@ void TCompleteOperationUnit::Complete(TOperation::TPtr op,
     Pipeline.RemoveCommittingOp(op);
     Pipeline.RemoveTx(op->GetStepOrder());
     DataShard.IncCounter(COUNTER_PLANNED_TX_COMPLETE);
+    if (op->IsSchemeTx() && op->GetStartExecutionAt() != TInstant::Zero()) {
+        DataShard.IncCounter(COUNTER_SCHEME_TX_EXEC_LATENCY_MS,
+            op->GetCompletedAt() - op->GetStartExecutionAt());
+        DataShard.IncCounter(COUNTER_SCHEME_TX_TOTAL_LATENCY_MS,
+            op->GetCompletedAt() - op->GetReceivedAt());
+        DataShard.IncCounter(COUNTER_SCHEME_TX_COMPLETE);
+    }
     if (!op->IsDirty())
         CompleteOperation(op, ctx);
 
@@ -167,4 +173,3 @@ THolder<TExecutionUnit> CreateCompleteOperationUnit(TDataShard &dataShard,
 
 
 #undef YDB_LOG_THIS_FILE_COMPONENT
-

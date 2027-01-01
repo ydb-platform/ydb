@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
 #include "metering_sink.h"
 #include "transaction.h"
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 
 #include <ydb/core/keyvalue/keyvalue_flat_impl.h>
 #include <ydb/core/tablet/tablet_counters.h>
@@ -223,6 +224,8 @@ public:
 
     TPersQueue(const TActorId& tablet, TTabletStorageInfo *info);
 
+    ui64 GetMemoryUsage() const override;
+
 private:
     bool ConfigInited;
     ui32 PartitionsInited;
@@ -245,6 +248,7 @@ private:
     bool TxWritesChanged = false;
     ui32 NextSupportivePartitionId = 100'000;
 
+    TTabletMemoryUsagePtr MemoryUsage;
     TActorId CacheActor;
     TActorId BatchProcessorActor;
     TActorId ReadBalancerActorId;

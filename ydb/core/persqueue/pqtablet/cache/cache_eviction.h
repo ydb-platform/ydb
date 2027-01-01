@@ -8,6 +8,7 @@
 #include <ydb/core/persqueue/common/logging.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 
 namespace NKikimr::NPQ {
     struct TBlobId {
@@ -252,9 +253,10 @@ namespace NKikimr::NPQ {
             }
         };
 
-        explicit TIntabletCache(ui64 tabletId)
+        explicit TIntabletCache(ui64 tabletId, TTabletMemoryUsagePtr memoryUsage = {})
             : TLogPrefix(NKikimrServices::PERSQUEUE)
             , TabletId(tabletId)
+            , MemoryUsage(std::move(memoryUsage))
             , L1Strategy(nullptr)
         {
         }
@@ -268,6 +270,7 @@ namespace NKikimr::NPQ {
         const TMapType& CachedMap() const { return Cache; }
         ui64 GetSize() const { return Cache.size(); }
         const TCounters& GetCounters() const { return Counters; }
+        TTabletMemoryUsage* GetMemoryUsage() const { return MemoryUsage.Get(); }
 
         /// @return count of cached blobs
         ui32 RequestBlobs(const TActorContext& ctx, TKvRequest& kvReq)
@@ -312,7 +315,7 @@ namespace NKikimr::NPQ {
                 auto cached = std::make_shared<TCacheValue>(reqBlob.Key, reqBlob.RawValue, ctx.SelfID, TAppData::TimeProvider->Now());
                 TValueL1 valL1(cached, cached->GetDataSize(), TValueL1::SourceHead);
                 Cache[blob] = valL1; // weak
-                Counters.Inc(valL1);
+                IncCache(valL1);
                 if (L1Strategy)
                     L1Strategy->SaveHeadBlob(blob);
 
@@ -372,7 +375,7 @@ namespace NKikimr::NPQ {
                     const auto& [blob, value] = *i;
 
                     reqData.RemovedBlobs.emplace_back(blob.Partition, blob.Offset, blob.PartNo, blob.Count, blob.InternalPartsCount, blob.Suffix, nullptr);
-                    Counters.Dec(value);
+                    DecCache(value);
 
                     LOG_D("Deleting head blob in L1. Partition offset count actorID",
                         {"blobPartition", blob.Partition},
@@ -408,7 +411,7 @@ namespace NKikimr::NPQ {
                 TCacheValue::TPtr cached(new TCacheValue(reqBlob.Key, reqBlob.RawValue, ctx.SelfID, TAppData::TimeProvider->Now()));
                 TValueL1 valL1(cached, cached->GetDataSize(), TValueL1::SourcePrefetch);
                 Cache[blob] = valL1;
-                Counters.Inc(valL1);
+                IncCache(valL1);
 
                 reqData->StoredBlobs.emplace_back(kvReq.Partition, reqBlob.Offset, reqBlob.PartNo, reqBlob.Count, reqBlob.InternalPartsCount, reqBlob.Key.GetSuffix(), cached);
 
@@ -561,7 +564,7 @@ namespace NKikimr::NPQ {
                 if (ptr) {
                     actual[c.first] = c.second;
                 } else {
-                    Counters.Dec(c.second);
+                    DecCache(c.second);
                 }
             }
             Cache.swap(actual);
@@ -570,11 +573,28 @@ namespace NKikimr::NPQ {
     private:
         TMapType Cache;
         TCounters Counters;
+        TTabletMemoryUsagePtr MemoryUsage;
         THolder<TCacheEvictionStrategy> L1Strategy;
+
+        void IncCache(const TValueL1& value)
+        {
+            Counters.Inc(value);
+            if (MemoryUsage) {
+                MemoryUsage->Add(value.DataSize);
+            }
+        }
+
+        void DecCache(const TValueL1& value)
+        {
+            Counters.Dec(value);
+            if (MemoryUsage) {
+                MemoryUsage->Sub(value.DataSize);
+            }
+        }
 
         void RemoveBlob(const TMapType::iterator& it)
         {
-            Counters.Dec(it->second);
+            DecCache(it->second);
             Cache.erase(it);
         }
 
@@ -622,7 +642,7 @@ namespace NKikimr::NPQ {
             }
 
             Cache[newBlob] = value;
-            Counters.Inc(value);
+            IncCache(value);
             if (L1Strategy)
                 L1Strategy->SaveHeadBlob(newBlob);
 

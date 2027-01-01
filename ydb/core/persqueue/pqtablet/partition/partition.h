@@ -19,6 +19,7 @@
 #include <ydb/core/persqueue/common/key.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
 #include <ydb/core/persqueue/pqtablet/quota/quota.h>
 #include <ydb/core/persqueue/public/utils.h>
@@ -597,7 +598,8 @@ public:
                const TActorId& writeQuoterActorId,
                const TActorId& batchProcessorActorId,
                TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
-               bool newPartition = false);
+               bool newPartition = false,
+               TTabletMemoryUsagePtr memoryUsage = {});
 
     void Bootstrap(const TActorContext& ctx);
     ui64 Size() const {
@@ -706,6 +708,7 @@ private:
             }
             break;
         };
+        SyncMemoryUsage();
     }
 
     STFUNC(StateIdle)
@@ -792,6 +795,7 @@ private:
                 {"event", EventStr("StateIdle", ev)});
             break;
         };
+        SyncMemoryUsage();
     }
 
 private:
@@ -1063,6 +1067,11 @@ private:
     THashSet<TActorId> OwnerPipes;
 
     TSourceIdStorage SourceIdStorage;
+    TTabletMemoryUsagePtr MemoryUsage;
+    ui64 AccountedMemoryUsage = 0;
+
+    ui64 GetAccountedMemoryUsage() const;
+    void SyncMemoryUsage();
 
     std::deque<THolder<TEvPQ::TEvChangeOwner>> WaitToChangeOwner;
 

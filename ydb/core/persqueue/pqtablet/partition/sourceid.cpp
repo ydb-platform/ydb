@@ -329,6 +329,7 @@ void TSourceIdStorage::DeregisterSourceId(const TString& sourceId) {
     }
 
     SourceIdsByOffset[it->second.Explicit].erase(std::make_pair(it->second.Offset, sourceId));
+    MemoryBytes -= SourceIdEntryBytes(sourceId);
     InMemorySourceIds.erase(it);
 
     auto jt = SourceIdOwners.find(sourceId);
@@ -395,10 +396,12 @@ bool TSourceIdStorage::DropOldSourceIds(TEvKeyValue::TEvRequest* request, TInsta
 
     for (auto& t : toDelOffsets) {
         // delete sourceId from memory
-        size_t res = InMemorySourceIds.erase(t.second);
-        YDB_LOG_ENSURE(res == 1);
+        auto sourceIt = InMemorySourceIds.find(t.second);
+        YDB_LOG_ENSURE(sourceIt != InMemorySourceIds.end());
+        MemoryBytes -= SourceIdEntryBytes(sourceIt->first);
+        InMemorySourceIds.erase(sourceIt);
         // delete sourceID from offsets
-        res = SourceIdsByOffset[0].erase(t);
+        size_t res = SourceIdsByOffset[0].erase(t);
         YDB_LOG_ENSURE(res == 1);
         // save owners to drop and delete records from map
         auto it = SourceIdOwners.find(t.second);
@@ -451,6 +454,7 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
         if (!load || it->second.Offset < sourceIdInfo.Offset) {
             const auto res = SourceIdsByOffset[sourceIdInfo.Explicit].erase(std::make_pair(it->second.Offset, sourceId));
             YDB_LOG_ENSURE(res == 1);
+            MemoryBytes -= SourceIdEntryBytes(sourceId);
         } else {
             return;
         }
@@ -484,6 +488,7 @@ void TSourceIdStorage::RegisterSourceIdInfo(const TString& sourceId, TSourceIdIn
     }
 
     InMemorySourceIds[sourceId] = std::move(sourceIdInfo);
+    MemoryBytes += SourceIdEntryBytes(sourceId);
 }
 
 void TSourceIdStorage::RegisterSourceIdOwner(const TString& sourceId, const TStringBuf& ownerCookie) {

@@ -6,6 +6,7 @@
 #include <ydb/core/keyvalue/keyvalue_flat_impl.h>
 #include <ydb/core/persqueue/common/actor.h>
 #include <ydb/core/persqueue/events/internal.h>
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 
 namespace NKikimr {
 namespace NPQ {
@@ -21,12 +22,20 @@ namespace NPQ {
             return NKikimrServices::TActivity::PERSQUEUE_CACHE_ACTOR;
         }
 
-        TPQCacheProxy(const TActorId& tablet, ui64 tabletId)
+        TPQCacheProxy(const TActorId& tablet, ui64 tabletId, TTabletMemoryUsagePtr memoryUsage = {})
         : TBaseTabletActor(tabletId, tablet, NKikimrServices::PERSQUEUE)
         , Cookie(0)
-        , Cache(tabletId)
+        , Cache(tabletId, std::move(memoryUsage))
         , CountersUpdateTime(TAppData::TimeProvider->Now())
         {
+        }
+
+        void PassAway() override
+        {
+            if (auto* memoryUsage = Cache.GetMemoryUsage()) {
+                memoryUsage->Sub(Cache.GetCounters().SizeBytes);
+            }
+            TBaseTabletActor<TPQCacheProxy>::PassAway();
         }
 
         void Bootstrap(const TActorContext& ctx)
@@ -35,7 +44,7 @@ namespace NPQ {
             Become(&TThis::StateFunc);
         }
 
-        const TStructuredMessage& GetLogPrefix() const
+        const TStructuredMessage& GetLogPrefix() const override
         {
             static const TStructuredMessage LogPrefix;
             return LogPrefix;

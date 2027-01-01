@@ -729,6 +729,27 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         UNIT_ASSERT_VALUES_EQUAL(it->second.Offset, 10);
     }
 
+    Y_UNIT_TEST(SourceIdStorageTracksMemoryBytes) {
+        TSourceIdStorage storage;
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryBytes(), 0);
+
+        const auto sourceId = TestSourceId(1);
+        storage.RegisterSourceId(sourceId, 1, 10, TInstant::Seconds(100));
+        const ui64 afterRegister = storage.GetMemoryBytes();
+        UNIT_ASSERT_GT(afterRegister, 0);
+
+        storage.RegisterSourceId(sourceId, 2, 11, TInstant::Seconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryBytes(), afterRegister);
+
+        storage.DeregisterSourceId(sourceId);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryBytes(), 0);
+
+        storage.RegisterSourceId(TestSourceId(2), 1, 10, TInstant::Seconds(100));
+        UNIT_ASSERT_GT(storage.GetMemoryBytes(), 0);
+        storage.ExtractInMemorySourceIds();
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryBytes(), 0);
+    }
+
 } // TSourceIdTests
 
 } // namespace NKikimr::NPQ

@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/common/blob_refcounter.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_blob_encoder.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition_util.h>
@@ -477,6 +478,7 @@ protected:
     TString HeadBlobData;
 
     std::shared_ptr<TTabletCountersBase> TabletCounters;
+    TTabletMemoryUsagePtr MemoryUsage;
 
     // The partition resets its cumulative counters each time it flushes them to the tablet
     ui64 GetCumulativeCounter(TPartition& partition, ui32 counter);
@@ -562,6 +564,7 @@ TPartition* TPartitionFixture::CreatePartitionActor(const TPartitionId& id,
         ));
     }
     auto samplingControl = Ctx->Runtime->GetAppData(0).TracingConfigurator->GetControl();
+    MemoryUsage = MakeIntrusive<TTabletMemoryUsage>();
     auto* actor = new NPQ::TPartition(Ctx->TabletId,
                                      id,
                                      Ctx->Edge,
@@ -577,7 +580,8 @@ TPartition* TPartitionFixture::CreatePartitionActor(const TPartitionId& id,
                                      quoterId,
                                      TActorId{},
                                      std::move(samplingControl),
-                                     newPartition);
+                                     newPartition,
+                                     MemoryUsage);
     ActorId = Ctx->Runtime->Register(actor);
     return actor;
 }
@@ -10917,6 +10921,25 @@ Y_UNIT_TEST(PopFrontHeadKeySyncsHeadWithRemainingHeadKeys) {
     encoder.Head.GetBatch(0).UnpackTo(&remaining);
     UNIT_ASSERT_VALUES_EQUAL(remaining.size(), 1u);
     UNIT_ASSERT_VALUES_EQUAL(remaining[0].Data[0], 'b');
+}
+
+Y_UNIT_TEST_F(PartitionReportsAccountedMemoryUsage, TPartitionFixture)
+{
+    CreatePartition();
+    UNIT_ASSERT(Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvInitComplete>(Ctx->Edge, TDuration::Seconds(1)));
+    UNIT_ASSERT(MemoryUsage);
+    const ui64 beforeWrite = MemoryUsage->Get();
+
+    const TString data(4_KB, 'x');
+    SendWrite(1, 0, "owner", 0, data, false, 1, true);
+    WaitCmdWrite();
+
+    UNIT_ASSERT_GE(MemoryUsage->Get(), beforeWrite + data.size());
+
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie = 1});
+    // Fast-write moves the persisted blob out of the head; the source id stays in memory.
+    UNIT_ASSERT_GT(MemoryUsage->Get(), beforeWrite);
 }
 
 } // End of suite

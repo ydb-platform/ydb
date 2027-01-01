@@ -366,7 +366,8 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
                        const TActorId& writeQuoterActorId,
                        const TActorId& batchProcessorActorId,
                        TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
-                       bool newPartition)
+                       bool newPartition,
+                       TTabletMemoryUsagePtr memoryUsage)
     : TBaseTabletActor(tabletId, tablet, NKikimrServices::PERSQUEUE)
     , Initializer(this)
     , TabletGeneration(tabletGeneration)
@@ -417,6 +418,7 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
 {
     TabletCounters.Populate(*Counters);
     TabletCounters.ResetCounters();
+    MemoryUsage = std::move(memoryUsage);
 }
 
 void TPartition::EmplaceResponse(TMessage&& message, const TActorContext& ctx) {
@@ -1025,7 +1027,25 @@ void TPartition::PassAway() {
         Send(MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvRemove(
             Config.GetYdbDatabasePath(), TopicName(), Partition.OriginalPartitionId, TabletGeneration));
     }
+    if (MemoryUsage) {
+        MemoryUsage->Update(AccountedMemoryUsage, 0);
+    }
     TBaseTabletActor<TPartition>::PassAway();
+}
+
+ui64 TPartition::GetAccountedMemoryUsage() const {
+    return BlobEncoder.Head.PackedSize
+        + BlobEncoder.NewHead.PackedSize
+        + CompactionBlobEncoder.Head.PackedSize
+        + CompactionBlobEncoder.NewHead.PackedSize
+        + WriteInflightSize
+        + SourceIdStorage.GetMemoryBytes();
+}
+
+void TPartition::SyncMemoryUsage() {
+    if (MemoryUsage) {
+        MemoryUsage->Update(AccountedMemoryUsage, GetAccountedMemoryUsage());
+    }
 }
 
 void TPartition::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx)
@@ -5657,12 +5677,13 @@ IActor* CreatePartitionActor(ui64 tabletId, const TPartitionId& partition, const
     const TActorId& blobCache, const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
     const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, const NKikimrPQ::TEvSubDomainStatus& subDomainStatus,
     ui32 numChannels, const TActorId& writeQuoterActorId, const TActorId& batchProcessorActorId,
-    TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl, bool newPartition
+    TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl, bool newPartition,
+    TTabletMemoryUsagePtr memoryUsage
 ) {
 
     return new TPartition(tabletId, partition, tablet, tabletGeneration, blobCache, topicConverter, dcId, isServerless,
         config, counters, subDomainStatus, numChannels, writeQuoterActorId, batchProcessorActorId, samplingControl,
-        newPartition);
+        newPartition, std::move(memoryUsage));
 }
 
 ::NMonitoring::TDynamicCounterPtr TPartition::GetPerPartitionCounterSubgroup() const {

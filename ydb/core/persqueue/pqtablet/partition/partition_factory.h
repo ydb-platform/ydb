@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/persqueue/pqtablet/common/memory_usage.h>
 #include <ydb/library/actors/core/actorsystem_fwd.h>
 #include <util/generic/fwd.h>
 
@@ -41,7 +42,8 @@ NActors::IActor* CreatePartitionActor(ui64 tabletId,
                                       const NActors::TActorId& writeQuoterActorId,
                                       const NActors::TActorId& batchProcessorActorId,
                                       TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
-                                      bool newPartition = false);
+                                      bool newPartition = false,
+                                      TTabletMemoryUsagePtr memoryUsage = {});
 
 } // namespace NPQ
 } // namespace NKikimr

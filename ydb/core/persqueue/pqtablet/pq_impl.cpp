@@ -2979,6 +2979,7 @@ TPersQueue::TPersQueue(const TActorId& tablet, TTabletStorageInfo *info)
     , NextResponseCookie(0)
     , ResourceMetrics(nullptr)
 {
+    MemoryUsage = MakeIntrusive<TTabletMemoryUsage>();
     // Override to persqueue activity type
     SetActivityType(ActorActivityType());
 
@@ -3005,7 +3006,7 @@ TPersQueue::TPersQueue(const TActorId& tablet, TTabletStorageInfo *info)
 void TPersQueue::CreatedHook(const TActorContext& ctx)
 {
     IsServerless = AppData(ctx)->FeatureFlags.GetEnableDbCounters(); //TODO: find out it via describe
-    CacheActor = ctx.RegisterWithSameMailbox(new TPQCacheProxy(ctx.SelfID, TabletID()));
+    CacheActor = ctx.RegisterWithSameMailbox(new TPQCacheProxy(ctx.SelfID, TabletID(), MemoryUsage));
     BatchProcessorActor = ctx.Register(NBatching::CreateBatchProcessor(TabletID(), ctx.SelfID));
 
     SamplingControl = AppData(ctx)->TracingConfigurator->GetControl();
@@ -5393,7 +5394,12 @@ IActor* TPersQueue::CreatePartitionActor(const TPartitionId& partitionId,
                           GetPartitionQuoter(partitionId),
                           BatchProcessorActor,
                           SamplingControl,
-                          newPartition);
+                          newPartition,
+                          MemoryUsage);
+}
+
+ui64 TPersQueue::GetMemoryUsage() const {
+    return (50 << 10) + (MemoryUsage ? MemoryUsage->Get() : 0);
 }
 
 void TPersQueue::CreateNewPartitions(NKikimrPQ::TPQTabletConfig& config,

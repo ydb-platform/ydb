@@ -145,9 +145,6 @@ ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_federation
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_a-kikimr0]
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_b-kikimr0]
 ydb/tests/fq/streaming/logbroker test_logbroker.py.TestLogbroker.test_watermark_from_last_partition_closes_windows[cluster_c-kikimr0]
-ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_nested_container_round_trip[ydb_cluster0]
-ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_unsupported_dict_key[false-ydb_cluster0]
-ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_unsupported_dict_key[true-ydb_cluster0]
 ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_bridge_chaos
 ydb/tests/functional/config test_distconf_faulty_pdisk_remove_host.py.TestStaticGroupSelfHealWithNodeRemoval.test_faulty_then_stop_then_remove
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[balanced]

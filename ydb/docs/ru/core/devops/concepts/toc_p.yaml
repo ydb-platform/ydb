@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Диски малого объёма
+  href: small-disks.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

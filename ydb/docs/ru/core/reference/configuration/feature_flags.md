@@ -107,3 +107,5 @@ feature_flags:
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |
 | `enable_alter_database_create_hive_first`                | Создание отдельного Hive для системных таблеток базы при создании базы данных |
+| `enable_pdisk_log_for_small_disks`                        | [{#T}](../../devops/concepts/small-disks.md#enable-pdisk-log-for-small-disks) |
+| `enable_tiny_disks`                                      | [{#T}](../../devops/concepts/small-disks.md#enable-tiny-disks) |

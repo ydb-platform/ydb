@@ -110,8 +110,9 @@ class Replica:
         return True
 
     def force(self, new: ClusterState, detached: bool) -> None:
-        """Override from the control API: replace the snapshot whatever its generation."""
+        """Override from the control API: allow a valid snapshot even at a lower generation."""
         candidate = new.copy()
+        candidate.validate(self.num_piles)
         self.save(candidate, detached)
         self.state = candidate
         self.detached = detached

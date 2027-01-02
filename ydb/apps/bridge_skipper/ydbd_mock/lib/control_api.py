@@ -208,8 +208,8 @@ def build_app(process) -> web.Application:
             except ValueError:
                 raise ApiError("unknown pile state %r" % (value,))
         generation = body.get("generation")
-        if generation is not None and (not isinstance(generation, int) or generation < 0):
-            raise ApiError('"generation" must be a non-negative integer')
+        if generation is not None and (type(generation) is not int or generation < 1):
+            raise ApiError('"generation" must be a positive integer')
         inst.override_replica(public, generation, bool(body.get("detach", False)))
         return web.json_response(inst.state_json())
 

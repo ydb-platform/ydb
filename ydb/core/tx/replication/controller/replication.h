@@ -59,6 +59,17 @@ public:
         Error = Max<ui8>()
     };
 
+    // Mirrors NKikimrReplication::TBootstrapState::EPhase; None: not an AUTO_IMPORT replication.
+    enum class EBootstrapPhase: ui8 {
+        None = 0,
+        Preparing,
+        Exporting,
+        Verifying,
+        Importing,
+        HandingOver,
+        Completed,
+    };
+
     enum class EStreamState: ui8 {
         Creating,
         Ready,
@@ -233,6 +244,41 @@ public:
     const TSchemaSyncState& GetSchemaSync() const;
 
     bool IsCredentialsReady() const;
+
+    struct TBootstrap {
+        EBootstrapPhase Phase = EBootstrapPhase::None;
+        TString Id;
+        ui32 Attempt = 0;
+        TString Prefix;
+        ui64 ExportId = 0;
+        ui64 ImportId = 0;
+        bool Released = false; // ExportId and ImportId are cancelled and forgotten
+        EBootstrapPhase CreatePending = EBootstrapPhase::None; // set by Complete() while a create had no id
+        std::optional<TString> ImportOwner; // persisted before the import create is sent; unknown on old rows
+
+        // The phase whose create may have been accepted without its id being persisted.
+        EBootstrapPhase OutstandingCreate() const;
+        // Ends the bootstrap, keeping what an outstanding create still owes.
+        void Complete();
+        // A retry re-issues an unreleased create of this attempt with the same uid instead of starting a new one.
+        bool ResumesOnRetry() const;
+        // Applies a finished release of these ids; an error keeps the obligation, so the release runs again.
+        bool ApplyRelease(ui64 exportId, ui64 importId, bool failed);
+    };
+
+    const TBootstrap& GetBootstrap() const;
+    TBootstrap& MutableBootstrap();
+    bool IsAutoImport() const;
+    const TActorId& GetBootstrapper() const;
+    void ResetBootstrapper(const TActorContext& ctx);
+    const TActorId& GetBootstrapReleaser() const;
+    void ResetBootstrapReleaser();
+    // Drains the bootstrapper; what it started is released from the persisted ids afterwards.
+    void EndBootstrap(const TActorContext& ctx);
+    // FORCE: stops the bootstrapper at once (drains a local import create) and restarts the release.
+    void AbandonBootstrap(const TActorContext& ctx);
+    // FORCE issues the bootstrap's cancels but does not wait for them.
+    void SetDropSourceCleanupAbandon(bool value);
     void UpdateSecret(const TString& secretValue);
     bool IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie) const;
 

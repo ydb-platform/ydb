@@ -52,7 +52,7 @@ public:
 
         NIceDb::TNiceDb db(context.GetDB());
 
-        context.SS->DropPaths(paths, step, OperationId.GetTxId(), db, context.Ctx);
+        const auto changedOutside = context.SS->DropPaths(paths, step, OperationId.GetTxId(), db, context.Ctx);
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;
@@ -64,6 +64,9 @@ public:
             for (const TPathId pathId : paths) {
                 context.OnComplete.PublishToSchemeBoard(OperationId, pathId);
             }
+        }
+        for (const TPathId pathId : changedOutside) {
+            context.OnComplete.PublishToSchemeBoard(OperationId, pathId);
         }
 
         context.SS->ChangeTxState(db, OperationId, TTxState::ProposedDeleteParts);

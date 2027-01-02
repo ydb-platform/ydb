@@ -129,6 +129,7 @@ ydb/core/tx/replication/controller/ut_dst_creator DstCreator.AttachmentAlterReje
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change StreamRetry.PausedBootstrapUnchangedCredentialRetryAfterConsumerFailure
+ydb/core/tx/replication/controller/ut_schema_change StreamRetry.ResetSurvivesRestartBeforeSourceCompletion-Deferred
 ydb/core/tx/replication/controller/ut_schema_change unittest.[*/*] chunk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedAsyncIndexKeepsReplicationRunning
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedSyncIndexFailsReplicationUnderStrictPolicy

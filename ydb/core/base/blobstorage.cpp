@@ -114,6 +114,10 @@ void TEvBlobStorage::TEvCheckIntegrity::ToSpan(NWilson::TSpan& span) const {
 std::unique_ptr<TEvBlobStorage::TEvCheckIntegrityResult> TEvBlobStorage::TEvCheckIntegrity::MakeErrorResponse(
         NKikimrProto::EReplyStatus status, const TString& errorReason, TGroupId /*groupId*/) {
     auto res = std::make_unique<TEvCheckIntegrityResult>(status);
+    res->Id = Id;
+    res->ExecutionRelay = ExecutionRelay;
+    res->PlacementStatus = TEvCheckIntegrityResult::PS_UNKNOWN;
+    res->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
     res->ErrorReason = errorReason;
     return res;
 }

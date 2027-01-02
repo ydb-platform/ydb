@@ -5,6 +5,8 @@
 
 #include <ydb/library/actors/async/wait_for_event.h>
 
+#include <map>
+
 namespace NKikimr {
 
     template<typename T>
@@ -67,11 +69,89 @@ namespace NKikimr {
             struct TPutState {
             };
 
+            struct TCheckIntegrityState {
+                std::map<TBridgePileId, std::unique_ptr<TEvBlobStorage::TEvCheckIntegrityResult>> Responses;
+            };
+
+            struct TAssimilateState {
+                using TResult = TEvBlobStorage::TEvAssimilateResult;
+                std::vector<std::unique_ptr<TResult>> Pages;
+
+                static size_t LastCategory(const TResult& page) {
+                    return !page.Blobs.empty() ? 2 : !page.Barriers.empty() ? 1 : !page.Blocks.empty() ? 0 : 3;
+                }
+
+                std::unique_ptr<TResult> Merge(bool reverse) {
+                    // A nonempty page certifies the inventory only through its last item; an empty page certifies EOF.
+                    // Categories always run blocks, barriers, blobs, including in reverse scans. Do not advance past
+                    // the earliest page endpoint: a later item from another pile could skip unseen items on continuation.
+                    size_t lastCategory = 3;
+                    for (const auto& page : Pages) {
+                        lastCategory = Min(lastCategory, LastCategory(*page));
+                    }
+                    auto result = std::make_unique<TResult>(NKikimrProto::OK, TString());
+                    auto merge = [&](size_t category, auto member, auto keyOf, auto mergeValues) {
+                        if (category > lastCategory) {
+                            return;
+                        }
+                        using TItem = typename std::decay_t<decltype(result.get()->*member)>::value_type;
+                        using TKey = decltype(keyOf(std::declval<TItem>()));
+                        const auto before = [reverse](const TKey& a, const TKey& b) { return reverse ? b < a : a < b; };
+                        std::optional<TKey> end;
+                        for (const auto& page : Pages) {
+                            if (LastCategory(*page) == category) {
+                                const auto key = keyOf((page.get()->*member).back());
+                                if (!end || before(key, *end)) {
+                                    end = key;
+                                }
+                            }
+                        }
+                        std::map<TKey, TItem, decltype(before)> items(before);
+                        for (const auto& page : Pages) {
+                            for (const auto& item : page.get()->*member) {
+                                const auto key = keyOf(item);
+                                if (end && before(*end, key)) {
+                                    break;
+                                }
+                                auto [it, inserted] = items.try_emplace(key, item);
+                                if (!inserted) {
+                                    mergeValues(it->second, item);
+                                }
+                            }
+                        }
+                        for (auto& [key, item] : items) {
+                            (result.get()->*member).push_back(std::move(item));
+                        }
+                    };
+                    merge(0, &TResult::Blocks, [](const auto& item) { return item.TabletId; },
+                        [](auto& to, const auto& from) { to.BlockedGeneration = Max(to.BlockedGeneration, from.BlockedGeneration); });
+                    merge(1, &TResult::Barriers, [](const auto& item) { return std::tuple(item.TabletId, item.Channel); },
+                        [](auto& to, const auto& from) {
+                            const auto mergeBarrier = [](auto& to, const auto& from) {
+                                if (std::tie(to.RecordGeneration, to.PerGenerationCounter) <
+                                        std::tie(from.RecordGeneration, from.PerGenerationCounter)) {
+                                    to = from;
+                                }
+                            };
+                            mergeBarrier(to.Soft, from.Soft);
+                            mergeBarrier(to.Hard, from.Hard);
+                        });
+                    merge(2, &TResult::Blobs, [](const auto& item) { return item.Id; },
+                        [](auto& to, const auto& from) {
+                            to.Keep |= from.Keep;
+                            to.DoNotKeep |= from.DoNotKeep;
+                        });
+                    return result;
+                }
+            };
+
             using TState = std::variant<std::monostate,
                 TDiscoverState,
                 TGetState,
                 TRangeState,
-                TPutState>;
+                TPutState,
+                TCheckIntegrityState,
+                TAssimilateState>;
 
             TState State;
 
@@ -136,6 +216,10 @@ namespace NKikimr {
                 } else if constexpr (std::is_same_v<TEvRequest, TEvBlobStorage::TEvPut>) {
                     State = TPutState{
                     };
+                } else if constexpr (std::is_same_v<TEvRequest, TEvBlobStorage::TEvAssimilate>) {
+                    State = TAssimilateState{};
+                } else if constexpr (std::is_same_v<TEvRequest, TEvBlobStorage::TEvCheckIntegrity>) {
+                    State = TCheckIntegrityState{};
                 }
 
                 OriginalRequest = std::move(request);
@@ -618,16 +702,49 @@ namespace NKikimr {
                 return ProcessFullQuorumResponse(self, std::move(ev));
             }
 
-            std::unique_ptr<IEventBase> ProcessResponse(TThis& self, std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> ev,
+            std::unique_ptr<IEventBase> ProcessResponse(TThis& /*self*/, std::unique_ptr<TEvBlobStorage::TEvAssimilateResult> ev,
                     const TBridgeInfo::TPile& /*pile*/, TRequestPayload& /*payload*/) {
-                (void)self, (void)ev;
-                return nullptr;
+                if (ev->Status != NKikimrProto::OK) {
+                    return ev;
+                }
+                auto& state = std::get<TAssimilateState>(State);
+                state.Pages.push_back(std::move(ev));
+                return ResponsesPending ? nullptr
+                    : state.Merge(static_cast<TEvBlobStorage::TEvAssimilate&>(*OriginalRequest).Reverse);
             }
 
-            std::unique_ptr<IEventBase> ProcessResponse(TThis& self, std::unique_ptr<TEvBlobStorage::TEvCheckIntegrityResult> ev,
-                    const TBridgeInfo::TPile& /*pile*/, TRequestPayload& /*payload*/) {
-                (void)self, (void)ev;
-                return nullptr;
+            std::unique_ptr<IEventBase> ProcessResponse(TThis& /*self*/, std::unique_ptr<TEvBlobStorage::TEvCheckIntegrityResult> ev,
+                    const TBridgeInfo::TPile& pile, TRequestPayload& /*payload*/) {
+                const auto& request = static_cast<const TEvBlobStorage::TEvCheckIntegrity&>(*OriginalRequest);
+                if (ev->Status != NKikimrProto::OK) {
+                    ev->Id = request.Id;
+                    ev->ExecutionRelay = request.ExecutionRelay;
+                    ev->PlacementStatus = TEvBlobStorage::TEvCheckIntegrityResult::PS_UNKNOWN;
+                    ev->DataStatus = TEvBlobStorage::TEvCheckIntegrityResult::DS_UNKNOWN;
+                    ev->ErrorReason = TStringBuilder() << "BridgePileId# " << pile.BridgePileId << " " << ev->ErrorReason;
+                    return ev;
+                }
+                auto& responses = std::get<TCheckIntegrityState>(State).Responses;
+                responses.emplace(pile.BridgePileId, std::move(ev));
+                if (ResponsesPending) {
+                    return nullptr;
+                }
+                auto result = std::make_unique<TEvBlobStorage::TEvCheckIntegrityResult>(NKikimrProto::OK);
+                result->ExecutionRelay = request.ExecutionRelay;
+                result->Id = request.Id;
+                // The legacy field describes the first pile; diagnostics identify each pile's actual erasure scheme.
+                result->Erasure = responses.begin()->second->Erasure;
+                const char separator = request.SingleLine ? ' ' : '\n';
+                for (const auto& [pileId, response] : responses) {
+                    result->PlacementStatus = Max(result->PlacementStatus, response->PlacementStatus);
+                    result->DataStatus = Max(result->DataStatus, response->DataStatus);
+                    if (!response->DataInfo.empty()) {
+                        result->DataInfo += TStringBuilder() << "BridgePileId# " << pileId
+                            << " Erasure# " << TBlobStorageGroupType::ErasureSpeciesName(response->Erasure)
+                            << separator << response->DataInfo << separator;
+                    }
+                }
+                return result;
             }
         };
         struct TRequestInFlight {
@@ -695,9 +812,32 @@ namespace NKikimr {
             BridgeInfo = std::move(ev->Get()->BridgeInfo);
         }
 
+        static bool HasCompleteCopy(const TBridgeInfo::TPile& pile, const NKikimrBridge::TGroupState::TPile& part) {
+            return pile.State == TClusterState::SYNCHRONIZED && part.GetStage() == NKikimrBridge::TGroupState::SYNCED;
+        }
+
         template<typename TEvent>
         void HandleProxyRequest(TAutoPtr<TEventHandle<TEvent>>& ev) {
             Y_ABORT_UNLESS(BridgeInfo);
+
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvCheckIntegrity> ||
+                    std::is_same_v<TEvent, TEvBlobStorage::TEvAssimilate>) {
+                // Neither a check nor an inventory is conclusive without a complete copy.
+                const auto& state = Info->Group->GetBridgeGroupState();
+                bool hasCompleteCopy = false;
+                for (size_t i = 0; i < state.PileSize(); ++i) {
+                    const auto *pile = BridgeInfo->GetPile(TBridgePileId::FromPileIndex(i));
+                    if (HasCompleteCopy(*pile, state.GetPile(i))) {
+                        hasCompleteCopy = true;
+                        break;
+                    }
+                }
+                if (!hasCompleteCopy) {
+                    Send(ev->Sender, ev->Get()->MakeErrorResponse(NKikimrProto::ERROR,
+                        "no synchronized copy of the bridged group", GroupId), 0, ev->Cookie);
+                    return;
+                }
+            }
 
             std::unique_ptr<TEvent> evPtr(ev->Release().Release());
             const TEvent& originalRequest = *evPtr;
@@ -720,6 +860,12 @@ namespace NKikimr {
 
                 // check the sync state for this group
                 const auto& groupPileInfo = state.GetPile(i);
+                if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvCheckIntegrity>) {
+                    // A copy being synchronized is incomplete by design. Assimilate still needs its inventory.
+                    if (!HasCompleteCopy(*pile, groupPileInfo)) {
+                        continue;
+                    }
+                }
                 if (auto eventToSend = PrepareEvent(groupPileInfo, originalRequest, pile->BridgePileId)) {
                     SendQuery(request, pile->BridgePileId, std::move(eventToSend));
                 }

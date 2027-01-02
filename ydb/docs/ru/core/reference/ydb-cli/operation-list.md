@@ -14,10 +14,10 @@
   * `analyze` — операции сбора статистики [ANALYZE](../../yql/reference/syntax/analyze.md);
   * `buildindex` — операции построения индекса;
   * `compaction` — операции [компакшна](../../concepts/glossary.md#compaction) таблиц;
-  * `export/s3` — операции [экспорта в S3](export-import/export-s3.md);
-  * `export/nfs` — операции [экспорта в NFS](export-import/export-nfs.md);
-  * `import/s3` — операции [импорта из S3](export-import/import-s3.md);
-  * `import/nfs` — операции [импорта с NFS](export-import/import-nfs.md);
+  * `export/s3` — операции [экспорта в S3](../../database-management/export-import/export-s3.md);
+  * `export/nfs` — операции [экспорта в NFS](../../database-management/export-import/export-nfs.md);
+  * `import/s3` — операции [импорта из S3](../../database-management/export-import/import-s3.md);
+  * `import/nfs` — операции [импорта с NFS](../../database-management/export-import/import-nfs.md);
   * `scriptexec` — операции выполнения скриптов;
   * `fullbackup` — операции создания [полной резервной копии](../../concepts/backup.md#full-backup);
   * `incbackup` — операции создания [инкрементальной резервной копии](../../concepts/backup.md#incremental-backup);

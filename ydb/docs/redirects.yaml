@@ -409,11 +409,11 @@ common:
 
   # Redirects after recipes/backup reorganization
   - from: /recipes/backup-collections/(.*)$
-    to: /recipes/backup/backup-collections/$1
+    to: /database-management/backup-and-recovery/backup-collections/$1
   - from: /recipes/system-tablet-backup/(.*)$
-    to: /recipes/backup/system-tablet-backup/$1
-  - from: /recipes/nfs-backup/(.*)$
-    to: /recipes/backup/nfs-backup/$1
+    to: /devops/system-tablet-backup/$1
+  - from: /recipes/nfs-backup/(?:nfs-backup(?:[.]html|[.]md)?/?)?$
+    to: /database-management/export-import/nfs-backup
   - from: /recipes/import-export-column-tables.md
     to: /concepts/query_execution/federated_query/import_and_export.md
   - from: /recipes/backup/import-export-column-tables/import-export-column-tables.md
@@ -423,21 +423,21 @@ common:
 
 # Redirects from export_import to export-import
   - from: /reference/ydb-cli/export_import/s3_conn.md
-    to: /reference/ydb-cli/export-import/auth-s3.md
+    to: /database-management/export-import/auth-s3.md
   - from: /reference/ydb-cli/export_import/s3_export.md
-    to: /reference/ydb-cli/export-import/export-s3.md
+    to: /database-management/export-import/export-s3.md
   - from: /reference/ydb-cli/export_import/file_structure.md
-    to: /reference/ydb-cli/export-import/file-structure.md
+    to: /database-management/export-import/file-structure.md
   - from: /reference/ydb-cli/export_import/import-file.md
-    to: /reference/ydb-cli/export-import/import-file.md
+    to: /database-management/export-import/import-file.md
   - from: /reference/ydb-cli/export_import/s3_import.md
-    to: /reference/ydb-cli/export-import/import-s3.md
+    to: /database-management/export-import/import-s3.md
   - from: /reference/ydb-cli/export_import/index.md
-    to: /reference/ydb-cli/export-import/index.md
+    to: /database-management/export-import/index.md
   - from: /reference/ydb-cli/export_import/tools_dump.md
-    to: /reference/ydb-cli/export-import/tools-dump.md
+    to: /database-management/export-import/tools-dump.md
   - from: /reference/ydb-cli/export_import/tools_restore.md
-    to: /reference/ydb-cli/export-import/tools-restore.md
+    to: /database-management/export-import/tools-restore.md
 
 # Redirects for integrations
   - from: /integrations/grafana.md
@@ -450,12 +450,12 @@ common:
     to: /integrations/gui/datagrip.md
   - from: /integrations/fluent-bit.md
     to: /integrations/ingestion/fluent-bit.md
-  - from: /integrations/import-jdbc.md
-    to: /integrations/data-migration/import-jdbc.md
-  - from: /integrations/ingestion/import-jdbc.md
-    to: /integrations/data-migration/import-jdbc.md
-  - from: /integrations/ingestion/import-mysql.md
-    to: /integrations/data-migration/import-mysql.md
+  - from: /integrations/import-jdbc(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-jdbc
+  - from: /integrations/ingestion/import-jdbc(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-jdbc
+  - from: /integrations/ingestion/import-mysql(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-mysql
   - from: /integrations/ingestion/spark.md
     to: /integrations/query-engines/spark.md
   - from: /integrations/logstash.md
@@ -544,6 +544,76 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /integrations/data-migration/import-jdbc(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-jdbc
+  - from: /integrations/data-migration/import-mysql(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-mysql
+  - from: /integrations/data-migration/index(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/index
+  - from: /integrations/data-migration/?$
+    to: /database-management/data-migration/index
+  - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/recipes
+  - from: /recipes/backup/?$
+    to: /database-management/backup-and-recovery/recipes
+  - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
+  - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/getting-started
+  - from: /recipes/backup/backup-collections/importing-and-restoring(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/importing-and-restoring
+  - from: /recipes/backup/backup-collections/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/maintenance-and-cleanup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/maintenance-and-cleanup
+  - from: /recipes/backup/backup-collections/microservices-backup-strategy(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/microservices-backup-strategy
+  - from: /recipes/backup/backup-collections/multi-environment-setup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/multi-environment-setup
+  - from: /recipes/backup/backup-collections/validation-and-testing(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/validation-and-testing
+  - from: /recipes/backup/system-tablet-backup/enabling-backup(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/enabling-backup
+  - from: /recipes/backup/system-tablet-backup/index(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/recovery(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/recovery
+  - from: /recipes/backup/nfs-backup/nfs-backup(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/nfs-backup
+  - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/bridge
+  - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /devops/async-replication-initial-sync(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/initial-sync
+  - from: /reference/ydb-cli/export-import/auth-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/auth-s3
+  - from: /reference/ydb-cli/export-import/export-nfs(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/export-nfs
+  - from: /reference/ydb-cli/export-import/export-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/export-s3
+  - from: /reference/ydb-cli/export-import/file-structure(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/file-structure
+  - from: /reference/ydb-cli/export-import/import-file(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-file
+  - from: /reference/ydb-cli/export-import/import-nfs(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-nfs
+  - from: /reference/ydb-cli/export-import/import-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-s3
+  - from: /reference/ydb-cli/export-import/index(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/index
+  - from: /reference/ydb-cli/export-import/tools-dump(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/tools-dump
+  - from: /reference/ydb-cli/export-import/tools-restore(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/tools-restore
+  - from: /reference/ydb-cli/export-import/?$
+    to: /database-management/export-import/index
   - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
     to: /concepts/streaming-query/streaming-query
   - from: /devops/migration/index(?:[.]html|[.]md)?/?$
@@ -604,6 +674,76 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /integrations/data-migration/import-jdbc(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-jdbc
+  - from: /integrations/data-migration/import-mysql(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/import-mysql
+  - from: /integrations/data-migration/index(?:[.]html|[.]md)?/?$
+    to: /database-management/data-migration/index
+  - from: /integrations/data-migration/?$
+    to: /database-management/data-migration/index
+  - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/recipes
+  - from: /recipes/backup/?$
+    to: /database-management/backup-and-recovery/recipes
+  - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
+  - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/getting-started
+  - from: /recipes/backup/backup-collections/importing-and-restoring(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/importing-and-restoring
+  - from: /recipes/backup/backup-collections/index(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/?$
+    to: /database-management/backup-and-recovery/backup-collections/index
+  - from: /recipes/backup/backup-collections/maintenance-and-cleanup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/maintenance-and-cleanup
+  - from: /recipes/backup/backup-collections/microservices-backup-strategy(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/microservices-backup-strategy
+  - from: /recipes/backup/backup-collections/multi-environment-setup(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/multi-environment-setup
+  - from: /recipes/backup/backup-collections/validation-and-testing(?:[.]html|[.]md)?/?$
+    to: /database-management/backup-and-recovery/backup-collections/validation-and-testing
+  - from: /recipes/backup/system-tablet-backup/enabling-backup(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/enabling-backup
+  - from: /recipes/backup/system-tablet-backup/index(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/?$
+    to: /devops/system-tablet-backup/index
+  - from: /recipes/backup/system-tablet-backup/recovery(?:[.]html|[.]md)?/?$
+    to: /devops/system-tablet-backup/recovery
+  - from: /recipes/backup/nfs-backup/nfs-backup(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/nfs-backup
+  - from: /concepts/synchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/bridge
+  - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /devops/async-replication-initial-sync(?:[.]html|[.]md)?/?$
+    to: /database-management/async-replication/initial-sync
+  - from: /reference/ydb-cli/export-import/auth-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/auth-s3
+  - from: /reference/ydb-cli/export-import/export-nfs(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/export-nfs
+  - from: /reference/ydb-cli/export-import/export-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/export-s3
+  - from: /reference/ydb-cli/export-import/file-structure(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/file-structure
+  - from: /reference/ydb-cli/export-import/import-file(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-file
+  - from: /reference/ydb-cli/export-import/import-nfs(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-nfs
+  - from: /reference/ydb-cli/export-import/import-s3(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/import-s3
+  - from: /reference/ydb-cli/export-import/index(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/index
+  - from: /reference/ydb-cli/export-import/tools-dump(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/tools-dump
+  - from: /reference/ydb-cli/export-import/tools-restore(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/tools-restore
+  - from: /reference/ydb-cli/export-import/?$
+    to: /database-management/export-import/index
   - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
     to: /concepts/streaming-query/streaming-query
   - from: /devops/migration/index(?:[.]html|[.]md)?/?$

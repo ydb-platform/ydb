@@ -1,5 +1,0 @@
-items:
-- name: Choosing a migration method
-  href: index.md
-- name: Migration using asynchronous replication
-  href: migration.md

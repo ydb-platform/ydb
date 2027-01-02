@@ -71,7 +71,7 @@ Identify the replication and secret owners. Grant them and the application the r
 | Verify data | Users performing verification | Source and target tables | `SELECT ROW` |
 | Application access to the target | The application account | Target tables | `SELECT ROW`, `UPDATE ROW`, and `ERASE ROW` as required by the application |
 
-For the backup method, also prepare the export and import permissions described in the [initial synchronization guide](../../devops/async-replication-initial-sync.md#prerequisites).
+For the backup method, also prepare the export and import permissions described in the [initial synchronization guide](../../database-management/async-replication/initial-sync.md#prerequisites).
 
 ## 1. Prepare the Connection and Secret {#setup}
 
@@ -160,17 +160,17 @@ Resolve any reported error before proceeding. On `UNIMPLEMENTED`, agree with you
 
 ### 2.2. Create an Instance and Restore a Backup {#create-backup}
 
-For this method, **do not create the instance from section 2.1**. First complete the [initial synchronization prerequisites](../../devops/async-replication-initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
+For this method, **do not create the instance from section 2.1**. First complete the [initial synchronization prerequisites](../../database-management/async-replication/initial-sync.md#prerequisites): prepare S3 storage, access credentials, an unused prefix, and the change availability period. The `source_token` secret was already created in section 1; reuse it instead of creating a second secret. Then complete steps 1–5 of the same guide: create replication with `INITIAL_SCAN = FALSE`, verify CDC readiness, export, import, and start change replication.
 
 Use the same names: `my_replication`, `replica_table`, `source_token`, `original_table`, and the `source` and `target` profiles. After the instance enters `running`, continue with [lag assessment](#replication-lag).
 
 <!-- Keep the s3-* direct step addresses from the original migration recipe when moving this section. -->
 Individual steps in the guide:
 
-- [Check changefeed readiness](../../devops/async-replication-initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
-- [Export the source data](../../devops/async-replication-initial-sync.md#export). {#s3-export}
-- [Import into the target](../../devops/async-replication-initial-sync.md#import). {#s3-import}
-- [Start applying changes](../../devops/async-replication-initial-sync.md#start-replication). {#s3-start-replication}
+- [Check changefeed readiness](../../database-management/async-replication/initial-sync.md#wait-for-changefeeds). {#s3-changefeeds}
+- [Export the source data](../../database-management/async-replication/initial-sync.md#export). {#s3-export}
+- [Import into the target](../../database-management/async-replication/initial-sync.md#import). {#s3-import}
+- [Start applying changes](../../database-management/async-replication/initial-sync.md#start-replication). {#s3-start-replication}
 
 ## 3. Transfer the Initial Data {#initial-sync}
 

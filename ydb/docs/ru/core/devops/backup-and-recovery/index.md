@@ -8,6 +8,8 @@
 
 {{ ydb-short-name }} предоставляет несколько решений для выполнения резервного копирования и восстановления. Концептуальную информацию и сравнение методов резервного копирования см. в [концепциях резервного копирования](../../concepts/backup.md).
 
+[Рецепты резервного копирования](../../database-management/backup-and-recovery/recipes.md). {#recipes}
+
 {% include [_includes/backup_and_recovery/options_overlay.md](../_includes/backup_and_recovery/options_overlay.md) %}
 
 ## {{ ydb-short-name }} CLI {#cli}
@@ -20,7 +22,7 @@
 - `{{ ydb-cli }} admin database dump` — для резервного копирования базы данных
 - `{{ ydb-cli }} tools dump` — для резервного копирования отдельных схемных объектов или директорий
 
-Узнать больше об этих командах можно в [{#T}](../../reference/ydb-cli/export-import/tools-dump.md).
+Узнать больше об этих командах можно в [{#T}](../../database-management/export-import/tools-dump.md).
 
 Для выполнения восстановления из файловой резервной копии применяются команды:
 
@@ -28,21 +30,21 @@
 - `{{ ydb-cli }} admin database restore` — для восстановления базы данных из резервной копии
 - `{{ ydb-cli }} tools restore` — для восстановления отдельных схемных объектов или директорий из резервной копии
 
-Узнать больше об этих командах можно в [{#T}](../../reference/ydb-cli/export-import/tools-restore.md).
+Узнать больше об этих командах можно в [{#T}](../../database-management/export-import/tools-restore.md).
 
 ### S3-совместимое хранилище {#s3}
 
-Для выполнения резервного копирования в S3-совместимое хранилище (например, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html))  применяется команда `{{ ydb-cli }} export s3`. Перейдите [по ссылке](../../reference/ydb-cli/export-import/export-s3.md) в справочник по {{ ydb-short-name }} CLI для получения информации о данной команде.
+Для выполнения резервного копирования в S3-совместимое хранилище (например, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html)) применяется команда `{{ ydb-cli }} export s3`. Порядок действий см. в разделе «[Выгрузка в S3](../../database-management/export-import/export-s3.md)».
 
-Для выполнения восстановления из резервной копии, созданной в S3-совместимом хранилище, применяется команда `{{ ydb-cli }} import s3`. Перейдите [по ссылке](../../reference/ydb-cli/export-import/import-s3.md) в справочник по {{ ydb-short-name }} CLI для получения информации о данной команде.
+Для выполнения восстановления из резервной копии, созданной в S3-совместимом хранилище, применяется команда `{{ ydb-cli }} import s3`. Порядок действий см. в разделе «[Загрузка из S3](../../database-management/export-import/import-s3.md)».
 
 ### NFS {#nfs}
 
-Для выполнения резервного копирования в [NFS](https://ru.wikipedia.org/wiki/Network_File_System) на хостах, где запущена {{ ydb-short-name }}, применяется команда `{{ ydb-cli }} export nfs`. Перейдите [по ссылке](../../reference/ydb-cli/export-import/export-nfs.md) в справочник по {{ ydb-short-name }} CLI для получения информации о данной команде.
+Для выполнения резервного копирования в [NFS](https://ru.wikipedia.org/wiki/Network_File_System) на хостах, где запущена {{ ydb-short-name }}, применяется команда `{{ ydb-cli }} export nfs`. Порядок действий см. в разделе «[Выгрузка в NFS](../../database-management/export-import/export-nfs.md)».
 
-Для выполнения восстановления из резервной копии, созданной в [NFS](https://ru.wikipedia.org/wiki/Network_File_System) на хостах, где запущена {{ ydb-short-name }}, применяется команда `{{ ydb-cli }} import nfs`. Перейдите [по ссылке](../../reference/ydb-cli/export-import/import-nfs.md) в справочник по {{ ydb-short-name }} CLI для получения информации о данной команде.
+Для выполнения восстановления из резервной копии, созданной в [NFS](https://ru.wikipedia.org/wiki/Network_File_System) на хостах, где запущена {{ ydb-short-name }}, применяется команда `{{ ydb-cli }} import nfs`. Порядок действий см. в разделе «[Загрузка из NFS](../../database-management/export-import/import-nfs.md)».
 
-Подробнее про настройку NFS для резервного копирования и восстановления см. рецепт [Резервное копирование и восстановление через NFS](../../recipes/backup/nfs-backup/nfs-backup.md).
+Подробнее про настройку NFS для резервного копирования и восстановления см. рецепт [Резервное копирование и восстановление через NFS](../../database-management/export-import/nfs-backup.md).
 
 {% note info %}
 
@@ -65,7 +67,7 @@
 Пошаговые инструкции по настройке и использованию коллекций резервных копий см. в:
 
 - [Коллекциях резервных копий](../../concepts/datamodel/backup-collection.md) — архитектура, концепции и ограничения
-- [Рецептах для коллекций резервных копий](../../recipes/backup/backup-collections/index.md) — типовые сценарии и примеры
+- [Рецептах для коллекций резервных копий](../../database-management/backup-and-recovery/backup-collections/index.md) — типовые сценарии и примеры
 
 {% include [_includes/backup_and_recovery/cli_overlay.md](../_includes/backup_and_recovery/cli_overlay.md) %}
 
@@ -77,4 +79,4 @@
 
 Концептуальную информацию и принцип работы см. в [Концепциях резервного копирования](../../concepts/backup.md#system-tablet-backup).
 
-Пошаговые инструкции по включению и восстановлению см. в [Рецептах для резервного копирования системных таблеток](../../recipes/backup/system-tablet-backup/index.md).
+Пошаговые инструкции по включению и восстановлению см. в [Рецептах для резервного копирования системных таблеток](../system-tablet-backup/index.md).

@@ -33,7 +33,7 @@
 
 ## Миграции данных {#data_migration}
 
-{% include notitle [Содержание](data-migration/_includes/toc-table.md) %}
+{% include notitle [Содержание](../database-management/data-migration/_includes/toc-table.md) %}
 
 ## Миграции схемы {#schema_migration}
 

@@ -11240,6 +11240,131 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         session.Close().GetValueSync();
     }
 
+    Y_UNIT_TEST(BulkUpsertArrowValueValidation) {
+        TKikimrRunner kikimr;
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const TVector<TString> tables = {"/Root/RowValues", "/Root/ColumnValues"};
+        for (const auto& table : tables) {
+            const TString sql = TStringBuilder()
+                << "CREATE TABLE `" << table << "` (id Uint64 NOT NULL, flag Bool, amount Decimal(3,0), "
+                << "elapsed Interval64, event_day Date, delay_us Interval, PRIMARY KEY(id))"
+                << (table == tables.back() ? " PARTITION BY HASH(id) WITH (STORE = COLUMN)" : "");
+            auto result = session.ExecuteSchemeQuery(sql).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        auto schema = arrow::schema({
+            arrow::field("flag", arrow::uint8()),
+            arrow::field("id", arrow::uint64(), false),
+            arrow::field("amount", arrow::fixed_size_binary(16)),
+            arrow::field("elapsed", arrow::int64()),
+            arrow::field("event_day", arrow::uint16()),
+            arrow::field("delay_us", arrow::int64()),
+        });
+        const auto serializedSchema = NArrow::SerializeSchema(*schema);
+        struct TValues {
+            ui8 Flag = 0;
+            ui64 Amount = 0;
+            i64 Elapsed = 0;
+            ui16 Day = 0;
+            i64 Delay = 0;
+        };
+        auto check = [&](TValues values, const TString& invalidColumn) {
+            auto builders = NArrow::MakeBuilders(schema, 3);
+            auto append = [&](ui64 id, TValues row) {
+                UNIT_ASSERT(NArrow::Append<arrow::UInt8Type>(*builders[0], row.Flag));
+                UNIT_ASSERT(NArrow::Append<arrow::UInt64Type>(*builders[1], id));
+                const ui64 decimal[2] = {row.Amount, 0};
+                UNIT_ASSERT(static_cast<arrow::FixedSizeBinaryBuilder&>(*builders[2]).Append(
+                    reinterpret_cast<const char*>(decimal)).ok());
+                UNIT_ASSERT(NArrow::Append<arrow::Int64Type>(*builders[3], row.Elapsed));
+                UNIT_ASSERT(NArrow::Append<arrow::UInt16Type>(*builders[4], row.Day));
+                UNIT_ASSERT(NArrow::Append<arrow::Int64Type>(*builders[5], row.Delay));
+            };
+            append(0, {});
+            append(1, values);
+            // A later failure must not replace the first diagnostic.
+            append(2, invalidColumn.empty() ? TValues{} : TValues{.Flag = 2});
+            auto batch = arrow::RecordBatch::Make(schema, 3, NArrow::Finish(std::move(builders)));
+            const auto data = NArrow::SerializeBatchNoCompression(batch);
+            for (const auto& table : tables) {
+                auto result = db.BulkUpsert(table, NYdb::NTable::EDataFormat::ApacheArrow, data, serializedSchema).GetValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), invalidColumn.empty() ? EStatus::SUCCESS : EStatus::BAD_REQUEST,
+                    table << ": " << result.GetIssues().ToString());
+                if (!invalidColumn.empty()) {
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "column " + invalidColumn + " at row 1");
+                }
+            }
+        };
+        check({1, 999, NYql::NUdf::MAX_INTERVAL64, NYql::NUdf::MAX_DATE - 1, -1}, "");
+        check({.Flag = 2}, "'flag'");
+        check({.Amount = 1000}, "amount");
+        check({.Elapsed = Min<i64>()}, "elapsed");
+        check({.Day = Max<ui16>()}, "event_day");
+        check({.Delay = Min<i64>()}, "delay_us");
+    }
+
+    Y_UNIT_TEST_QUAD(BulkUpsertDocumentValidation, ColumnTable, ValidationEnabled) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(ValidationEnabled);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const TString table = "/Root/Documents";
+        const TString sql = TStringBuilder()
+            << "CREATE TABLE `" << table << "` (id Uint64 NOT NULL, json_data Json, yson_data Yson, PRIMARY KEY(id))"
+            << (ColumnTable ? " PARTITION BY HASH(id) WITH (STORE = COLUMN)" : "");
+        auto result = session.ExecuteSchemeQuery(sql).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        const auto schema = arrow::schema({
+            arrow::field("id", arrow::uint64(), false),
+            arrow::field("json_data", arrow::utf8()),
+            arrow::field("yson_data", arrow::binary()),
+        });
+        const auto serializedSchema = NArrow::SerializeSchema(*schema);
+        const auto payloadSchema = arrow::schema({schema->field(0), arrow::field("json_data", arrow::binary()), schema->field(2)});
+        auto upsertArrow = [&](const char* json, const char* yson) {
+            auto builders = NArrow::MakeBuilders(payloadSchema, 3);
+            for (ui64 id = 0; id < 3; ++id) {
+                UNIT_ASSERT(NArrow::Append<arrow::UInt64Type>(*builders[0], id));
+            }
+            auto appendDocuments = [](auto& builder, const char* last) {
+                UNIT_ASSERT(builder.Append("{}").ok());
+                UNIT_ASSERT(builder.AppendNull().ok());
+                UNIT_ASSERT(builder.Append(last).ok());
+            };
+            appendDocuments(static_cast<arrow::BinaryBuilder&>(*builders[1]), json);
+            appendDocuments(static_cast<arrow::BinaryBuilder&>(*builders[2]), yson);
+            auto batch = arrow::RecordBatch::Make(payloadSchema, 3, NArrow::Finish(std::move(builders)));
+            const auto data = NArrow::SerializeBatchNoCompression(batch);
+            return db.BulkUpsert(table, NYdb::NTable::EDataFormat::ApacheArrow, data, serializedSchema).GetValueSync();
+        };
+        auto check = [&](const char* json, const char* yson, const TString& invalidColumn) {
+            auto checkResult = [&](const char* format, const auto& upsert) {
+                UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), invalidColumn.empty() ? EStatus::SUCCESS : EStatus::BAD_REQUEST,
+                    format << ": " << upsert.GetIssues().ToString());
+                if (!invalidColumn.empty()) {
+                    UNIT_ASSERT_STRING_CONTAINS(upsert.GetIssues().ToString(), "column '" + invalidColumn + "' at row 2");
+                }
+            };
+
+            checkResult("Arrow", upsertArrow(json, yson));
+            const TString csv = TStringBuilder() << "0,{},{}\n1,,\n2," << json << "," << yson << "\n";
+            checkResult("CSV", db.BulkUpsert(table, NYdb::NTable::EDataFormat::CSV, csv).GetValueSync());
+        };
+        check("{}", "{}", "");
+        check("{", "{}", "json_data");
+        check("{}", "{", "yson_data");
+
+        // Full Arrow validation catches malformed UTF-8 before the JSON parser runs.
+        auto invalidUtf8 = upsertArrow("\xFF", "{}");
+        UNIT_ASSERT_VALUES_EQUAL_C(invalidUtf8.GetStatus(), EStatus::BAD_REQUEST, invalidUtf8.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(invalidUtf8.GetIssues().ToString(),
+            (ColumnTable && ValidationEnabled) ? "Invalid Arrow batch" : "column 'json_data' at row 2");
+    }
+
     Y_UNIT_TEST(Int8Int16Olap) {
         TKikimrRunner kikimr;
 

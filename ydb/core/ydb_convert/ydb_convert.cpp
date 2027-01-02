@@ -1143,6 +1143,9 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
     bool ok = true;
     switch (type.GetTypeId()) {
     case NScheme::NTypeIds::Bool:
+        ok = cell.AsValue<ui8>() <= 1;
+        break;
+
     case NScheme::NTypeIds::Int8:
     case NScheme::NTypeIds::Uint8:
     case NScheme::NTypeIds::Int16:
@@ -1157,7 +1160,10 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
         break;
 
     case NScheme::NTypeIds::Decimal:
-        ok = !NYql::NDecimal::IsError(cell.AsValue<NYql::NDecimal::TInt128>());
+        if (!NMiniKQL::IsValidDecimal(type.GetDecimalType().GetPrecision(), cell.AsValue<NYql::NDecimal::TInt128>())) {
+            err = "Invalid decimal value";
+            return false;
+        }
         break;
 
     case NScheme::NTypeIds::Date:
@@ -1352,12 +1358,6 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
         std::pair<ui64,ui64>& valInPool = *valueDataPool.Allocate<std::pair<ui64,ui64> >();
         valInPool.first = val.low_128();
         valInPool.second = val.high_128();
-        ui8 precision = type.GetDecimalType().GetPrecision();
-        auto validate = NYql::NDecimal::FromHalfs(val.low_128(), val.high_128());
-        if (!NKikimr::NMiniKQL::IsValidDecimal(precision, validate)) {
-            err = "Invalid decimal value";
-            return false;
-        }
 
         c = TCell((const char*)&valInPool, sizeof(valInPool));
         break;

@@ -2,7 +2,7 @@
 
 #include "../kqp_cbo_trees.h"
 
-#include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_join_search_trace.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
 
 #include <memory>
@@ -15,25 +15,20 @@
 
 namespace NKikimr::NKqp {
 
-struct TCboRunTiming {
+struct TCboRunTrace {
+    TJoinSearchTrace Search;
+    // The rebuilt join tree lives until the rule snapshot binds its operators.
+    TIntrusivePtr<IOperator> Result;
     std::optional<ui64> RuntimeNs;
 };
 
 void AddCboWarning(TRBOContext& ctx, const TString& message);
 
-std::shared_ptr<TCboRunTiming> AddCboRunTrace(
+std::shared_ptr<TCboRunTrace> AddCboRunTrace(
     TRBOContext& ctx,
-    const TInfoUnitRegistry& registry,
-    const std::shared_ptr<TJoinOptimizerNode>& initialJoinTree,
     const TVector<TCBOLeaf>& leaves,
     const TCBOSettings& settings,
-    int optLevel,
-    bool enableShuffleElimination,
-    bool useBlockHashJoin,
-    bool hasRowStorageInput,
     const TOptimizerHints& hints,
     const TSimpleSharedPtr<TOrderingsStateMachine>& shuffleFsm);
-
-void AddCboDetailsTextTrace(TRBOContext& ctx, const std::string& title, const std::string& text);
 
 } // namespace NKikimr::NKqp

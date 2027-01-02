@@ -7,6 +7,7 @@
 namespace optimizer_trace_assets {
 namespace {
 
+constexpr char kFaviconResource[] = "/ydb/core/kqp/opt/rbo/favicon.svg";
 constexpr char kCssResource[] = "/ydb/core/kqp/opt/rbo/optimizer_trace.css";
 constexpr char kJsResource[] = "/ydb/core/kqp/opt/rbo/optimizer_trace.js";
 constexpr char kBrotliDecoderJsResource[] = "/ydb/core/kqp/opt/rbo/brotli_decoder.js";
@@ -19,31 +20,34 @@ std::string_view AsView(const TString& data) {
 
 }  // namespace
 
-std::string_view css() {
+std::string_view faviconSvg() noexcept {
+    static const TString data = NResource::Find(kFaviconResource);
+    return AsView(data);
+}
+
+std::span<const std::string_view> css() noexcept {
     static const TString data = NResource::Find(kCssResource);
-    return AsView(data);
+    static const std::string_view chunks[] = {AsView(data)};
+    return chunks;
 }
 
-std::string_view js() {
+std::span<const std::string_view> runtimeJs() noexcept {
     static const TString data = NResource::Find(kJsResource);
-    return AsView(data);
+    static const std::string_view chunks[] = {AsView(data)};
+    return chunks;
 }
 
-std::array<std::string_view, 1> jsParts() {
-    return {{js()}};
-}
-
-std::string_view brotliDecoderJs() {
+std::string_view brotliDecoderJs() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderJsResource);
     return AsView(data);
 }
 
-std::string_view brotliDecoderWasm() {
+std::string_view brotliDecoderWasm() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderWasmResource);
     return AsView(data);
 }
 
-std::string_view brotliDecoderLicense() {
+std::string_view brotliDecoderLicense() noexcept {
     static const TString data = NResource::Find(kBrotliDecoderLicenseResource);
     return AsView(data);
 }

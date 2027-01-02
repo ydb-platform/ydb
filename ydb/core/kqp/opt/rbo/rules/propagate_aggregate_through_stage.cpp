@@ -103,6 +103,7 @@ TIntrusivePtr<IOperator> TPropagateAggregateThroughStageRule::SimpleMatchAndAppl
         TIntrusivePtr<TConnection> connection;
         if (CanEliminateAggregateShuffle(*aggregate, ctx)) {
             connection = MakeIntrusive<TMapConnection>(edge->OutputIndex());
+            if (ctx.NeedToLog()) ctx.TraceLog.RecordReuse(edge->Id());
         } else if (!aggregate->GetKeyColumns().Items().empty()) {
             connection = MakeIntrusive<TShuffleConnection>(GetAggregateOutputShuffle(*aggregate), edge->OutputIndex());
         } else {

@@ -8,8 +8,9 @@
 
 namespace NKikimr::NKqp {
 
-TExplainContext::TExplainContext(bool enableCompilerOptimizations)
-    : EnableCompilerOptimizations(enableCompilerOptimizations)
+TExplainContext::TExplainContext(bool enableCompilerOptimizations, TColumnRenderer renderColumn)
+    : RenderColumn(std::move(renderColumn))
+    , EnableCompilerOptimizations(enableCompilerOptimizations)
 {}
 TExplainContext::~TExplainContext() = default;
 

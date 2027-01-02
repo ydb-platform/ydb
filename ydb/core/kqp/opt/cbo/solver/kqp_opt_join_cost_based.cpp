@@ -1,4 +1,5 @@
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_search_trace.h"
 #include "kqp_opt_join_tree_builder.h"
 #include "kqp_opt_property_solver.h"
 #include "properties/distribution.h"
@@ -371,7 +372,8 @@ public:
         TExprContext& exprCtx,
         bool enableShuffleElimination,
         TSimpleSharedPtr<TOrderingsStateMachine> orderingsFSM,
-        TTableAliasMap* tableAliases
+        TTableAliasMap* tableAliases,
+        TJoinSearchTrace* searchTrace
     )
         : IOptimizerNew(ctx)
         , OptimizerSettings_(optimizerSettings)
@@ -379,6 +381,7 @@ public:
         , EnableShuffleElimination(enableShuffleElimination && orderingsFSM != nullptr)
         , OrderingsFSM(orderingsFSM)
         , TableAliases(tableAliases)
+        , SearchTrace(searchTrace)
     {}
 
     std::shared_ptr<TJoinOptimizerNode> JoinSearch(
@@ -386,6 +389,9 @@ public:
         const TOptimizerHints& hints = {},
         TCBOOptimizerStats* stats = nullptr
     ) override {
+        if (SearchTrace) {
+            SearchTrace->Reset();
+        }
         const auto relsCount = joinTree->Labels().size();
         // With shuffle elimination disabled, keep one plan per set. When
         // enabled, compare partitions during search up to the cutoff. Above
@@ -400,6 +406,9 @@ public:
             return JoinSearchImpl<TNodeSet192>(joinTree, trackDistribution, hints, stats);
         }
 
+        if (SearchTrace) {
+            SearchTrace->Outcome = TJoinSearchTrace::EOutcome::TooManyRelations;
+        }
         ComputeStatistics(joinTree, this->Pctx);
         return joinTree;
     }
@@ -426,13 +435,17 @@ private:
             TOrderingStatesAssigner<TNodeSet>(hypergraph, TableAliases).Assign(*OrderingsFSM);
             distribution.emplace(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides);
         }
-        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
+        const auto* algorithm = trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic";
+        YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << algorithm;
 
         // The model predicts search time. CBOTimeout can skip enumeration
         // up front. CBOHardTimeout limits the search once it starts. In
         // either case we fall back to the original join order since DPHyp
         // may have no complete plan yet.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
+        if (SearchTrace) {
+            SearchTrace->Capture(hypergraph, algorithm, approxNanosToOptimize);
+        }
         ui64 approxMillisToOptimize = static_cast<ui64>(std::ceil(approxNanosToOptimize / 1'000'000.0));
         ui64 timeBudgetNanos = OptimizerSettings_.CBOTimeout /* Millis */ * 1'000'000ULL;
 
@@ -443,6 +456,9 @@ private:
                                 << " (" << approxNanosToOptimize << ")";
 
         if (approxNanosToOptimize > timeBudgetNanos) {
+            if (SearchTrace) {
+                SearchTrace->Outcome = TJoinSearchTrace::EOutcome::OverBudget;
+            }
             YQL_CLOG(TRACE, CoreDq) << "CBO time budget exceeded: "
                                     << predictedCBOTimeStr << " > " << timeBudgetStr
                                     << " - CBO disabled for this query";
@@ -474,6 +490,9 @@ private:
             };
             bestJoinOrder = trackDistribution ? search(*distribution) : search();
         } catch (const std::exception& e) {
+            if (SearchTrace) {
+                SearchTrace->Outcome = TJoinSearchTrace::EOutcome::Fallback;
+            }
             YQL_CLOG(WARN, CoreDq) << "CBO hard timeout exceeded, falling back to default join order: " << e.what();
             ExprCtx.AddWarning(YqlIssue(
                 {}, TIssuesIds::CBO_ENUM_LIMIT_REACHED,
@@ -486,6 +505,9 @@ private:
         }
         const auto* deferred = distribution && !trackDistribution ? &*distribution : nullptr;
         auto result = MaterializeJoinTree(hypergraph, bestJoinOrder, deferred);
+        if (SearchTrace) {
+            SearchTrace->Outcome = TJoinSearchTrace::EOutcome::Completed;
+        }
         if (stats) {
             ++stats->TreesOptimized;
         }
@@ -499,6 +521,7 @@ private:
 
     TSimpleSharedPtr<TOrderingsStateMachine> OrderingsFSM;
     TTableAliasMap* TableAliases;
+    TJoinSearchTrace* SearchTrace;
 };
 
 IOptimizerNew* MakeNativeOptimizerNew(
@@ -507,9 +530,10 @@ IOptimizerNew* MakeNativeOptimizerNew(
     TExprContext& ectx,
     bool enableShuffleElimination,
     TSimpleSharedPtr<TOrderingsStateMachine> orderingsFSM,
-    TTableAliasMap* tableAliases
+    TTableAliasMap* tableAliases,
+    TJoinSearchTrace* searchTrace
 ) {
-    return new TOptimizerNativeNew(pctx, settings, ectx, enableShuffleElimination, orderingsFSM, tableAliases);
+    return new TOptimizerNativeNew(pctx, settings, ectx, enableShuffleElimination, orderingsFSM, tableAliases, searchTrace);
 }
 
 void CollectInterestingOrderingsFromJoinTree(

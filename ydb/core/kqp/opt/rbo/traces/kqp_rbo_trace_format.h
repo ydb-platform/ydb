@@ -9,34 +9,36 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
-namespace NKikimr {
-namespace NKqp {
+namespace NKikimr::NKqp {
+
+class IOperator;
+class TExplainContext;
+class TOpJoin;
+class TTraceColumns;
+struct TTraceBuildState;
 
 std::string ToStdString(const TString& value);
-std::string FormatBool(bool value);
-TString FormatInfoUnit(TInfoUnitId unit, const TInfoUnitRegistry& registry);
+TString FormatInfoUnit(TInfoUnitId unit, TTraceBuildState& state);
 
 template <class TRange>
-TString FormatInfoUnits(const TRange& units, const TInfoUnitRegistry& registry) {
+TString FormatInfoUnits(const TRange& units, TTraceBuildState& state) {
     TStringBuilder result;
     TStringBuf separator;
     for (const auto unit : units) {
-        result << separator << FormatInfoUnit(unit, registry);
+        result << separator << FormatInfoUnit(unit, state);
         separator = ", ";
     }
     return result;
 }
 
-template <class TRange>
-std::vector<std::string> MakeInfoUnitItems(const TRange& units, const TInfoUnitRegistry& registry) {
-    std::vector<std::string> items;
-    for (const auto unit : units) {
-        items.push_back(ToStdString(FormatInfoUnit(unit, registry)));
-    }
-    return items;
-}
-std::string FormatCountedSummary(const std::vector<std::string>& items, size_t maxItems = 6);
 std::string JoinStrings(const std::vector<std::string>& items, const char* delimiter = ", ");
 
-} // namespace NKqp
-} // namespace NKikimr
+// Full labels also participate in diffs. The graph overview is display only.
+namespace NTraceLabel {
+TString Plan(const IOperator& op, TTraceBuildState& state, TExplainContext& explain, TTraceColumns& schema);
+TString Overview(const IOperator& op);
+TString JoinAlgorithm(const TOpJoin& join);
+TString ColumnAssignments(const TOrderedIUs<TString>& columns, TTraceBuildState& state);
+} // namespace NTraceLabel
+
+} // namespace NKikimr::NKqp

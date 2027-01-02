@@ -1,87 +1,50 @@
 #include "../explain/kqp_explain_context.h"
+#include "../explain/kqp_explain_format.h"
 #include "kqp_rbo_trace.h"
+#include "kqp_rbo_trace_columns.h"
+#include "kqp_rbo_yql_ast_trace.h"
 
 #include <yql/essentials/ast/yql_type_string.h>
 
 #include <algorithm>
+#include <charconv>
 #include <optional>
-#include <sstream>
+
+#include <util/digest/city.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
 
-namespace NKikimr {
-namespace NKqp {
+namespace NKikimr::NKqp {
+namespace {
 
-TString FormatSortElements(const TSortIUs& columns, const TInfoUnitRegistry& registry) {
+TString FormatSortElements(const TSortIUs& columns, TTraceBuildState& state) {
     TStringBuilder result;
     TStringBuf separator;
     for (const auto& [id, order] : columns.Items()) {
-        result << separator << FormatInfoUnit(id, registry) << (order.Ascending ? " asc " : " desc ")
+        result << separator << FormatInfoUnit(id, state) << (order.Ascending ? " asc " : " desc ")
                << (order.NullsFirst ? "nulls first" : "nulls last");
         separator = ", ";
     }
     return result;
 }
 
-std::string FormatTypeForInfoUnit(const IOperator& op, TInfoUnitId unit) {
-    if (!op.Type || op.Type->GetKind() != ETypeAnnotationKind::List) {
-        return "type unknown";
-    }
-
-    const auto* itemType = op.Type->Cast<TListExprType>()->GetItemType();
-    if (!itemType || itemType->GetKind() != ETypeAnnotationKind::Struct) {
-        return "type unknown";
-    }
-
-    const auto* columnType = itemType->Cast<TStructExprType>()->FindItemType(::ToString(unit));
-    return columnType ? ToStdString(FormatType(columnType)) : "type unknown";
+std::string FormatEstimate(double value) {
+    char buffer[48];
+    const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::general, 6);
+    return error == std::errc{} ? std::string(buffer, end) : std::string();
 }
 
-std::string FormatOutputType(const IOperator& op) {
-    if (!op.Type) {
-        return {};
-    }
-
-    return ToStdString(FormatType(op.Type));
-}
-
+// Keep the ordered summary searchable for every field. The output schema
+// is the single place for inspecting types, including on wide plans.
 template <class TRange>
-std::vector<std::pair<std::string, std::string>> MakeTypedInfoUnitItems(const IOperator& op, const TRange& units, const TInfoUnitRegistry& registry) {
-    std::vector<std::pair<std::string, std::string>> items;
-    for (const auto& unit : units) {
-        items.emplace_back(ToStdString(FormatInfoUnit(unit, registry)), FormatTypeForInfoUnit(op, unit));
-    }
-    return items;
-}
-
-template <class TRange>
-optimizer_trace::Field& AddInfoUnitField(
-    optimizer_trace::Node& node,
-    const std::string& key,
-    const std::string& title,
-    const TRange& units,
-    const TInfoUnitRegistry& registry,
-    const IOperator* typedBy = nullptr)
-{
-    auto items = MakeInfoUnitItems(units, registry);
-    auto& field = node.field(key, FormatCountedSummary(items));
-    if (typedBy) {
-        field.detail(optimizer_trace::Widget::list(title, MakeTypedInfoUnitItems(*typedBy, units, registry)).monospaceList());
-    } else {
-        field.detail(optimizer_trace::Widget::list(title, items).monospaceListText());
-    }
-    return field;
-}
-
-optimizer_trace::Field& AddStringListField(
-    optimizer_trace::Node& node,
-    const std::string& key,
-    const std::string& title,
-    const std::vector<std::string>& items)
-{
-    auto& field = node.field(key, FormatCountedSummary(items));
-    field.detail(optimizer_trace::Widget::list(title, items).monospaceListText());
-    return field;
+void AddInfoUnitField(optimizer_trace::Node& node, const char* key,
+                      const TRange& units, TTraceBuildState& state) {
+    if (units.begin() == units.end()) return;
+    auto& field = node.fields.emplace_back(key);
+    field.describeMembers = false;
+    if constexpr (requires { units.Size(); }) field.members.reserve(units.Size());
+    else field.members.reserve(units.size());
+    for (const auto id : units) field.members.push_back(state.BindName(id).Slot);
 }
 
 std::string FormatStatisticsType(EStatisticsType type) {
@@ -123,20 +86,6 @@ std::string FormatLogicalCardinality(ELogicalCardinality cardinality) {
     return "Unknown";
 }
 
-std::string FormatJoinAlgo(EJoinAlgoType algo) {
-    switch (algo) {
-        case EJoinAlgoType::Undefined: return "Undefined";
-        case EJoinAlgoType::LookupJoin: return "LookupJoin";
-        case EJoinAlgoType::LookupJoinReverse: return "LookupJoinReverse";
-        case EJoinAlgoType::MapJoin: return "MapJoin";
-        case EJoinAlgoType::GraceJoin: return "GraceJoin";
-        case EJoinAlgoType::ReverseBlockJoin: return "ReverseBlockJoin";
-        case EJoinAlgoType::StreamLookupJoin: return "StreamLookupJoin";
-        case EJoinAlgoType::MergeJoin: return "MergeJoin";
-    }
-    return "Unknown";
-}
-
 std::string FormatOrderEnforcerAction(EOrderEnforcerAction action) {
     switch (action) {
         case REQUIRE: return "REQUIRE";
@@ -153,13 +102,13 @@ std::string FormatOrderEnforcerReason(EOrderEnforcerReason reason) {
     return "Unknown";
 }
 
-std::vector<std::pair<std::string, std::string>> BuildOrderEnforcerRows(const TOrderEnforcer& enforcer, const TInfoUnitRegistry& registry) {
+std::vector<std::pair<std::string, std::string>> BuildOrderEnforcerRows(const TOrderEnforcer& enforcer, TTraceBuildState& state) {
     std::vector<std::pair<std::string, std::string>> rows = {
         {"Action", FormatOrderEnforcerAction(enforcer.Action)},
         {"Reason", FormatOrderEnforcerReason(enforcer.Reason)}
     };
     if (!enforcer.SortElements.Items().empty()) {
-        rows.emplace_back("Sort", ToStdString(FormatSortElements(enforcer.SortElements, registry)));
+        rows.emplace_back("Sort", ToStdString(FormatSortElements(enforcer.SortElements, state)));
     }
     return rows;
 }
@@ -168,46 +117,25 @@ optimizer_trace::Widget BuildColumnValueTable(
     const std::string& title,
     const std::vector<std::pair<std::string, std::string>>& rows)
 {
-    return optimizer_trace::Widget::table(title, rows).monospaceValues();
+    return optimizer_trace::Widget(optimizer_trace::TableWidget{title, rows, false, true});
 }
 
-optimizer_trace::Widget BuildColumnTable(
-    const std::string& title,
-    const std::vector<std::pair<std::string, std::string>>& rows)
-{
-    return optimizer_trace::Widget::table(title, rows).monospaceTable();
-}
-
-std::string FormatOrderEnforcer(const TOrderEnforcer& enforcer, const TInfoUnitRegistry& registry) {
+std::string FormatOrderEnforcer(const TOrderEnforcer& enforcer, TTraceBuildState& state) {
     std::vector<std::string> parts = {
-        FormatOrderEnforcerAction(enforcer.Action),
-        FormatOrderEnforcerReason(enforcer.Reason)
+        FormatOrderEnforcerAction(enforcer.Action)
     };
     if (!enforcer.SortElements.Items().empty()) {
-        parts.push_back(ToStdString(FormatSortElements(enforcer.SortElements, registry)));
+        parts.push_back(ToStdString(FormatSortElements(enforcer.SortElements, state)));
     }
     return JoinStrings(parts);
 }
 
-void AddShuffleDecisionField(
-    optimizer_trace::Node& node,
-    const std::string& key,
-    const std::string& title,
-    const std::optional<TOrderedIUs<>>& shuffleBy,
-    const TInfoUnitRegistry& registry,
-    const IOperator* typedBy)
-{
-    if (!shuffleBy) {
-        return;
-    }
-
-    if (shuffleBy->Items().empty()) {
-        node.field(key, "eliminated")
-            .detail(optimizer_trace::Widget::warning(title, "Shuffle is eliminated for this input.", "info"));
-        return;
-    }
-
-    AddInfoUnitField(node, key, title, shuffleBy->Items(), registry, typedBy);
+void AddShuffleDecisionField(optimizer_trace::Node& node, const char* key,
+                             const std::optional<TOrderedIUs<>>& shuffleBy,
+                             TTraceBuildState& state) {
+    if (!shuffleBy) return;
+    if (shuffleBy->Items().empty()) node.fields.emplace_back(key, "reuse partitioning");
+    else AddInfoUnitField(node, key, shuffleBy->Items(), state);
 }
 
 std::string FormatSubplanType(ESubplanType type) {
@@ -226,64 +154,88 @@ std::string FormatLineageSource(const TColumnLineageEntry& entry) {
         << "/" << entry.ColumnName);
 }
 
-std::vector<std::pair<std::string, std::string>> BuildLineageRows(
-    const TColumnLineage& lineage,
-    const TUnorderedIUs& outputIUs,
-    const TInfoUnitRegistry& registry)
-{
-    std::vector<std::pair<std::string, std::string>> rows;
-    for (const auto& unit : outputIUs) {
-        if (const auto* entry = lineage.Find(unit)) {
-            rows.emplace_back(ToStdString(FormatInfoUnit(unit, registry)), FormatLineageSource(*entry));
+// A column commonly passes through several operators in one snapshot.
+// Keep its origin and current type together. Outer joins can change a type
+// even when the column id is unchanged. Nothing is cached across rewrites.
+class TPlanFormatter {
+    struct TColumn {
+        TString Member;
+        size_t Slot = 0;
+        std::string Origin;
+        const TStructExprType* Row = nullptr;
+        const TTypeAnnotationNode* Type = nullptr;
+    };
+
+public:
+    TPlanFormatter(bool enableCompilerOptimizations, TTraceBuildState& state)
+        : Explain(enableCompilerOptimizations, [&state](const TInfoUnitRegistry& registry, TInfoUnitId id) {
+            if (&registry != &state.Registry || state.Bindings->prefix.empty()) return NExplain::FormatColumn(registry, id);
+            return state.BindName(id).Token;
+        })
+    {}
+
+    void AddOutputColumns(optimizer_trace::Node& node, const TUnorderedIUs& units,
+                          const TPlanProps& props, const IOperator& op, TTraceBuildState& state) {
+        if (units.Empty()) return;
+        const TStructExprType* row = nullptr;
+        if (op.Type && op.Type->GetKind() == ETypeAnnotationKind::List) {
+            const auto* item = op.Type->Cast<TListExprType>()->GetItemType();
+            if (item && item->GetKind() == ETypeAnnotationKind::Struct) row = item->Cast<TStructExprType>();
+        }
+
+        // Inspect each input schema once, even on a wide projection.
+        TUnorderedIUs inputs;
+        for (auto* child : op.GetChildren()) inputs.UnionWith(Schema.Outputs(*child));
+        auto& members = node.fields.emplace_back("OutputColumns").members;
+        members.reserve(units.Size());
+        auto& names = *state.Bindings;
+        for (const auto id : units) {
+            auto [it, inserted] = Columns.try_emplace(id);
+            auto& column = it->second;
+            if (inserted) {
+                column.Member = ::ToString(id);
+                column.Slot = state.BindName(id).Slot;
+                if (const auto* entry = props.ColumnLineage.Find(id)) column.Origin = FormatLineageSource(*entry);
+            }
+            const auto* type = row == column.Row ? column.Type : row ? row->FindItemType(column.Member) : nullptr;
+            column.Row = row;
+            if (inserted || column.Type != type) {
+                if (!inserted) {
+                    // Preserve the type already recorded on a different operator.
+                    names.rows.push_back(names.rows[column.Slot]);
+                    column.Slot = names.rows.size() - 1;
+                    names.descriptions.emplace_back();
+                }
+                column.Type = type;
+                auto& description = names.descriptions[column.Slot];
+                if (type) description = TypeName(type);
+                if (!column.Origin.empty()) {
+                    if (type) description += " · ";
+                    description += column.Origin;
+                }
+            }
+            // The first operator to produce an IU defines it. A pass-through,
+            // including an outer join changing nullability, is still a use.
+            if (!inputs.Contains(id)) {
+                state.Define(id, node.id, type ? TypeName(type) : std::string{});
+            }
+            members.push_back(column.Slot);
         }
     }
-    return rows;
-}
 
-std::string FormatPairSummary(const std::vector<std::pair<std::string, std::string>>& rows, size_t maxItems = 4) {
-    std::vector<std::string> items;
-    items.reserve(rows.size());
-    const size_t limit = std::min(maxItems, rows.size());
-    for (size_t i = 0; i < limit; ++i) {
-        items.push_back(rows[i].first + ": " + rows[i].second);
-    }
-    if (rows.size() > limit) {
-        items.push_back("...");
-    }
-    if (rows.empty()) {
-        return "(0)";
-    }
-    return "(" + std::to_string(rows.size()) + ") " + JoinStrings(items);
-}
+    TExplainContext Explain;
+    TTraceColumns Schema;
 
-std::vector<std::pair<std::string, std::string>> BuildStageRows(const TStageGraph& graph, ui32 stageId) {
-    std::vector<std::pair<std::string, std::string>> rows;
-    rows.emplace_back("Stage", std::to_string(stageId));
-
-    const auto& stage = graph.GetStage(stageId);
-    rows.emplace_back("Guid", ToStdString(stage.Guid()));
-    if (stage.IsSource()) {
-        rows.emplace_back("Source storage", FormatStorageType(stage.StorageType()));
-    }
-    const auto& incoming = graph.IncomingEdges(stage);
-    if (!incoming.empty()) {
-        std::vector<std::string> inputs;
-        for (const auto* edge : incoming) {
-            inputs.push_back(std::to_string(edge->Producer().Id()));
-        }
-        rows.emplace_back("Inputs", JoinStrings(inputs));
-    }
-    const auto& outgoing = graph.OutgoingEdges(stage);
-    if (!outgoing.empty()) {
-        std::vector<std::string> outputs;
-        for (const auto* edge : outgoing) {
-            outputs.push_back(std::to_string(edge->Consumer().Id()));
-        }
-        rows.emplace_back("Outputs", JoinStrings(outputs));
+private:
+    const std::string& TypeName(const TTypeAnnotationNode* type) {
+        auto [it, inserted] = Types.try_emplace(type);
+        if (inserted) it->second = ToStdString(FormatType(type));
+        return it->second;
     }
 
-    return rows;
-}
+    THashMap<const TTypeAnnotationNode*, std::string> Types;
+    THashMap<TInfoUnitId, TColumn> Columns;
+};
 
 std::vector<const TStageEdge*> CollectStageEdges(const TStageGraph& graph) {
     std::vector<const TStageEdge*> edges(graph.Edges().begin(), graph.Edges().end());
@@ -294,324 +246,276 @@ std::vector<const TStageEdge*> CollectStageEdges(const TStageGraph& graph) {
     return edges;
 }
 
-std::string FormatConnectionLabel(const TConnection& connection) {
-    return ToStdString(connection.Type) + " connection";
+std::string StageMode(const TStage& stage) {
+    std::vector<std::string> details;
+    if (stage.IsSource()) details.push_back(FormatStorageType(stage.StorageType()));
+    if (stage.IsSingleKeyRead()) details.emplace_back("single key");
+    if (stage.IsFusedRead()) details.emplace_back("fused read");
+    if (stage.IsSink()) details.emplace_back("sink");
+    return JoinStrings(details, " · ");
 }
 
-std::string FormatConnectionDetails(const TStageEdge& edge, const TInfoUnitRegistry& registry) {
-    const auto& connection = edge.Connection();
-    std::vector<std::string> details = {
-        "type=" + ToStdString(connection.Type),
-        "outputIndex=" + std::to_string(edge.OutputIndex())
-    };
-
-    if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&connection)) {
-        if (!shuffle->Keys.Items().empty()) {
-            details.push_back("hashKeys=" + ToStdString(FormatInfoUnits(shuffle->Keys.Items(), registry)));
-        }
-        if (shuffle->HashFuncType) {
-            details.push_back("hashFunc=" + ToStdString(ToString(*shuffle->HashFuncType)));
-        }
-        details.push_back("useSpilling=" + FormatBool(shuffle->UseSpilling));
-    } else if (const auto* merge = dynamic_cast<const TMergeConnection*>(&connection)) {
-        if (!merge->Order.Items().empty()) {
-            details.push_back("mergeOrder=" + ToStdString(FormatSortElements(merge->Order, registry)));
-        }
+struct TConnectionDisplay {
+    std::string Details;
+    std::string Hash;
+    std::string HashNote;
+    std::string Tooltip() const {
+        if (Hash.empty()) return Details;
+        return Details.empty() ? Hash : Details + " · " + Hash;
     }
-
-    return JoinStrings(details);
-}
-
-optimizer_trace::Widget BuildStageGraphDetailsWidget(const TStageGraph& graph, const TInfoUnitRegistry& registry) {
-    std::vector<std::pair<std::string, std::string>> rows;
-
-    for (const auto* stage : graph.Stages()) {
-        const auto stageId = stage->Id();
-        std::vector<std::string> details;
-        for (const auto& [key, value] : BuildStageRows(graph, stageId)) {
-            if (key == "Stage") {
-                continue;
-            }
-            details.push_back(key + "=" + value);
-        }
-        rows.emplace_back("Stage " + std::to_string(stageId), details.empty() ? "" : JoinStrings(details));
-    }
-
-    for (const auto* edge : CollectStageEdges(graph)) {
-        rows.emplace_back(
-            "Connection " + std::to_string(edge->Producer().Id()) + " -> " + std::to_string(edge->Consumer().Id()) + " #" + std::to_string(static_cast<ui32>(edge->Id())),
-            FormatConnectionDetails(*edge, registry));
-    }
-
-    return BuildColumnValueTable("Stage graph details", rows);
-}
-
-void AttachStageTarget(TTraceBuildState* state, const IOperator& op, const std::string& nodeId) {
-    if (!state || !op.Props.StageId) {
-        return;
-    }
-    state->StageTargets[*op.Props.StageId].push_back(optimizer_trace::Target::node(nodeId));
-}
-
-void AttachOperatorTarget(TTraceBuildState* state, const IOperator& op, const std::string& nodeId) {
-    if (!state) {
-        return;
-    }
-    state->OperatorTargets[&op].push_back(optimizer_trace::Target::subtree(nodeId));
-}
-
-std::string EnsureOverviewNode(TTraceBuildState* state, const IOperator& op) {
-    if (!state) {
-        return {};
-    }
-
-    if (const auto it = state->OverviewNodeIds.find(&op); it != state->OverviewNodeIds.end()) {
-        return it->second;
-    }
-
-    const std::string overviewId = "op-" + std::to_string(state->NextOverviewNodeId++);
-    state->OverviewNodeIds[&op] = overviewId;
-    state->OverviewNodes.push_back({
-        &op,
-        overviewId,
-        ToStdString(op.GetExplainName())
-    });
-    return overviewId;
-}
-
-void AttachOverviewEdge(TTraceBuildState* state, const IOperator& parent, const IOperator& child) {
-    if (!state) {
-        return;
-    }
-
-    const std::string from = EnsureOverviewNode(state, parent);
-    const std::string to = EnsureOverviewNode(state, child);
-    if (from.empty() || to.empty()) {
-        return;
-    }
-
-    const std::string edgeKey = from + "->" + to;
-    if (state->OverviewEdgeIds.contains(edgeKey)) {
-        return;
-    }
-
-    state->OverviewEdgeIds[edgeKey] = true;
-    state->OverviewEdges.push_back({
-        "edge-" + std::to_string(state->NextOverviewEdgeId++),
-        from,
-        to,
-        &child
-    });
-}
-
-std::vector<optimizer_trace::Target> GetOperatorTargets(
-    const TTraceBuildState& state,
-    const IOperator& op)
-{
-    const auto it = state.OperatorTargets.find(&op);
-    if (it == state.OperatorTargets.end()) {
-        return {};
-    }
-    return it->second;
-}
-
-optimizer_trace::Widget BuildPlanOverviewWidget(const TTraceBuildState& state) {
-    optimizer_trace::Graph overview;
-    overview.layout("TB", 48, 30);
-
-    for (const auto& node : state.OverviewNodes) {
-        auto& graphNode = overview.node(node.Id, node.Label);
-        if (node.Op) {
-            std::vector<optimizer_trace::Target> targets;
-            for (const auto& target : GetOperatorTargets(state, *node.Op)) {
-                targets.push_back(optimizer_trace::Target::node(target.nodeId()));
-            }
-            if (!targets.empty()) {
-                graphNode.targets(targets).primaryTarget(targets.front());
-            }
-        }
-    }
-
-    for (const auto& edge : state.OverviewEdges) {
-        auto& graphEdge = overview.edge(edge.From, edge.To)
-            .setId(edge.Id);
-        if (edge.Child) {
-            const auto targets = GetOperatorTargets(state, *edge.Child);
-            if (!targets.empty()) {
-                graphEdge.targets(targets).primaryTarget(targets.front());
-            }
-        }
-    }
-
-    return optimizer_trace::Widget::graph("Plan overview", overview);
-}
-
-std::string FormatReadNameForJoinOrder(const TOpRead& read) {
-    if (read.TableCallable) {
-        const auto path = NYql::NNodes::TKqpTable(read.TableCallable).Path().StringValue();
-        const auto slash = path.rfind('/');
-        return ToStdString((slash == TString::npos) ? path : path.substr(slash + 1));
-    }
-
-    if (!read.Alias.empty()) {
-        return ToStdString(read.Alias);
-    }
-
-    return "TableFullScan";
-}
-
-struct TJoinOrderJson {
-    NJson::TJsonValue Json;
-    bool HasJoin = false;
 };
 
-TJoinOrderJson BuildJoinOrderJson(const IOperator* op) {
-    if (!op) {
-        return {NJson::TJsonValue("null"), false};
+// The edge owns the final physical decisions. Never recover them by
+// walking stages in allocation order or guessing from output statistics.
+TConnectionDisplay DescribeConnection(const TStageEdge& edge, TTraceBuildState& state) {
+    const auto& connection = edge.Connection();
+    TConnectionDisplay result;
+    using EOrigin = TRBOTraceLog::TPartitioning::EOrigin;
+    const auto* choice = state.Log ? state.Log->Partitioning(edge.Id()) : nullptr;
+    std::vector<std::string> details;
+    if (edge.Producer().OutputCount() > 1 || edge.OutputIndex() != 0) {
+        details.emplace_back("output " + std::to_string(edge.OutputIndex()));
     }
-
-    if (op->Kind == EOperator::Source) {
-        return {NJson::TJsonValue(FormatReadNameForJoinOrder(*static_cast<const TOpRead*>(op))), false};
-    }
-
-    if (op->Kind == EOperator::CBOTree) {
-        const auto* cboTree = static_cast<const TOpCBOTree*>(op);
-        return BuildJoinOrderJson(cboTree->TreeRoot.get());
-    }
-
-    if (op->Kind == EOperator::Join) {
-        NJson::TJsonValue children(NJson::EJsonValueType::JSON_ARRAY);
-        for (const auto& child : op->GetChildren()) {
-            children.AppendValue(BuildJoinOrderJson(child).Json);
+    if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&connection)) {
+        if (!shuffle->Keys.Items().empty()) details.push_back(ToStdString(FormatInfoUnits(shuffle->Keys.Items(), state)));
+        if (shuffle->UseSpilling) details.emplace_back("spill");
+        if (shuffle->HashFuncType) {
+            result.Hash = ToStdString(::ToString(*shuffle->HashFuncType));
+            if (choice && choice->Origin == EOrigin::ColumnShard) result.HashNote = "Matches ColumnShard partitioning";
+            if (choice && choice->Origin == EOrigin::Default) result.HashNote = "Default shuffle hash";
         }
-        return {std::move(children), true};
+    } else if (const auto* streams = dynamic_cast<const TUnionAllConnection*>(&connection)) {
+        if (streams->IsParallel()) details.emplace_back("parallel");
+    } else if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(&connection)) {
+        if (lookup->MaterializeKeys) details.emplace_back("materialize keys");
+    } else if (const auto* merge = dynamic_cast<const TMergeConnection*>(&connection)) {
+        if (!merge->Order.Items().empty()) details.push_back(ToStdString(FormatSortElements(merge->Order, state)));
+    } else if (choice && choice->Origin == EOrigin::Reuse && dynamic_cast<const TMapConnection*>(&connection)) {
+        details.push_back(choice->Keys.empty() ? "reuse" : "reuse " + ToStdString(FormatInfoUnits(choice->Keys, state)));
     }
-
-    if (op->GetChildren().size() == 1) {
-        return BuildJoinOrderJson(op->GetChildren().front());
-    }
-
-    bool hasJoin = false;
-    NJson::TJsonValue children(NJson::EJsonValueType::JSON_ARRAY);
-    for (const auto& child : op->GetChildren()) {
-        auto childOrder = BuildJoinOrderJson(child);
-        hasJoin = hasJoin || childOrder.HasJoin;
-        children.AppendValue(std::move(childOrder.Json));
-    }
-
-    if (hasJoin) {
-        NJson::TJsonValue wrapper(NJson::EJsonValueType::JSON_MAP);
-        wrapper[op->GetExplainName()] = std::move(children);
-        return {std::move(wrapper), true};
-    }
-
-    return {NJson::TJsonValue(ToStdString(op->GetExplainName())), false};
+    result.Details = JoinStrings(details, " · ");
+    return result;
 }
 
-std::optional<optimizer_trace::Widget> BuildJoinOrderWidget(const TOpRoot& root) {
-    if (root.GetChildren().empty()) {
-        return std::nullopt;
-    }
-
-    auto joinOrder = BuildJoinOrderJson(root.GetChildren().front());
-    if (!joinOrder.HasJoin) {
-        return std::nullopt;
-    }
-
-    return optimizer_trace::Widget::unwrappedText(
-        "Join order",
-        ToStdString(NJson::WriteJson(joinOrder.Json, true, false, true)),
-        false);
-}
-
-optimizer_trace::Widget BuildStageGraphWidget(const TStageGraph& graph, const TTraceBuildState& state) {
+optimizer_trace::Widget BuildStageGraphWidget(const TStageGraph& graph, TTraceBuildState& state) {
     optimizer_trace::Graph stageGraph;
-    stageGraph.layout("LR", 70, 42);
+    stageGraph.comparisonKey = "Stages";
+    stageGraph.layout = {optimizer_trace::GraphLayout::Direction::LeftToRight, 36, 14};
 
     for (const auto* stage : graph.Stages()) {
         const auto stageId = stage->Id();
-        auto& graphNode = stageGraph.node(std::to_string(stageId), "Stage " + std::to_string(stageId));
-        const auto rows = BuildStageRows(graph, stageId);
-        std::vector<std::string> notes;
-        notes.reserve(rows.size());
-        for (const auto& [key, value] : rows) {
-            notes.push_back(key + ": " + value);
+        auto& graphNode = stageGraph.nodes.emplace_back(std::to_string(stageId), "S" + std::to_string(stageId));
+        // Display numbers are local to a compilation. The description
+        // and the bound operators are the comparable part of a stage.
+        graphNode.text = StageMode(*stage);
+        if (const auto* sources = state.StageSources.FindPtr(stageId)) {
+            if (!graphNode.text.empty()) graphNode.text += " · ";
+            graphNode.text += JoinStrings(*sources);
         }
-        graphNode.note(JoinStrings(notes, "\n"));
 
         const auto targetIt = state.StageTargets.find(stageId);
         if (targetIt != state.StageTargets.end() && !targetIt->second.empty()) {
-            graphNode.targets(targetIt->second).primaryTarget(targetIt->second.front());
+            graphNode.targets = targetIt->second;
+            graphNode.primaryTarget = targetIt->second.front();
         }
     }
 
     for (const auto* edge : CollectStageEdges(graph)) {
-        auto& graphEdge = stageGraph.edge(std::to_string(edge->Producer().Id()), std::to_string(edge->Consumer().Id()))
-            .setId(std::to_string(edge->Producer().Id()) + "-" + std::to_string(edge->Consumer().Id()) + "-" + std::to_string(static_cast<ui32>(edge->Id())))
-            .setLabel(FormatConnectionLabel(edge->Connection()));
-
-        std::vector<optimizer_trace::Target> targets;
-        const auto fromIt = state.StageTargets.find(edge->Producer().Id());
-        if (fromIt != state.StageTargets.end()) {
-            targets.insert(targets.end(), fromIt->second.begin(), fromIt->second.end());
-        }
-        const auto toIt = state.StageTargets.find(edge->Consumer().Id());
-        if (toIt != state.StageTargets.end()) {
-            targets.insert(targets.end(), toIt->second.begin(), toIt->second.end());
-        }
-        if (!targets.empty()) {
-            graphEdge.targets(targets).primaryTarget(targets.front());
+        auto& graphEdge = stageGraph.edges.emplace_back();
+        graphEdge.from = std::to_string(edge->Producer().Id());
+        graphEdge.to = std::to_string(edge->Consumer().Id());
+        graphEdge.id = graphEdge.from + "-" + graphEdge.to + "-" + std::to_string(static_cast<ui32>(edge->Id()));
+        graphEdge.label = ToStdString(edge->Connection().Type);
+        if (const auto* binding = state.Exchanges.FindPtr(edge->Id())) {
+            graphEdge.text = binding->Text;
+            graphEdge.targets = binding->Targets;
+            graphEdge.primaryTarget = graphEdge.targets.front();
+        } else {
+            graphEdge.text = DescribeConnection(*edge, state).Tooltip();
         }
     }
 
-    return optimizer_trace::Widget::graph("Stage graph", stageGraph).monospaceGraphEdges();
+    return optimizer_trace::Widget(optimizer_trace::GraphWidget{"", std::move(stageGraph), false, true});
 }
 
-optimizer_trace::Widget BuildStageGraphSwitcher(const TStageGraph& graph, const TTraceBuildState& state, const TInfoUnitRegistry& registry) {
-    return optimizer_trace::Widget::switcher("Stage graph")
-        .defaultOption("graph")
-        .option("graph", "Graph", {BuildStageGraphWidget(graph, state)})
-        .option("details", "Details", {BuildStageGraphDetailsWidget(graph, registry)});
+} // anonymous namespace
+
+optimizer_trace::InfoTab& TraceTab(optimizer_trace::Tile& tile, const std::string& title) {
+    auto& panel = tile.info ? *tile.info : tile.info.emplace();
+    for (auto& tab : panel.tabs) {
+        if (tab.title == title) {
+            return tab;
+        }
+    }
+    return panel.tabs.emplace_back(title);
 }
 
-std::vector<optimizer_trace::Widget> BuildPlanWidgets(const TOpRoot& root, const TTraceBuildState& state) {
-    std::vector<optimizer_trace::Widget> widgets;
-    if (root.PlanProps.StageGraph.Stages().empty()) {
-        return widgets;
+void AddPlanWidgets(optimizer_trace::Tile& tile, const TOpRoot& root, TTraceBuildState& state) {
+    const auto& graph = root.PlanProps.StageGraph;
+    if (graph.Stages().size() > 1 && CanDisplayTraceGraph(graph.Stages().size(), graph.Edges().size())) {
+        TraceTab(tile, "Stages").widgets.push_back(BuildStageGraphWidget(graph, state));
+    }
+}
+
+namespace {
+
+// Keep abbreviated EXPLAIN labels readable. Compare the underlying YQL as
+// well when the printer elides a list, a literal or a subtree (fN(...)).
+bool HasPreview(std::string_view text) {
+    if (text.find("...") != text.npos || text.find("…") != text.npos) return true;
+    for (auto pos = text.find('f'); pos != text.npos; pos = text.find('f', pos + 1)) {
+        const auto end = text.find_first_not_of("0123456789", pos + 1);
+        if (end != text.npos && end > pos + 1 && text[end] == '(') return true;
+    }
+    return false;
+}
+
+void AddProgram(optimizer_trace::Node& node, const char* key, const TString& program) {
+    if (program.empty()) return;
+    if (program.size() <= 256 * 1024) {
+        node.fields.emplace_back(key, ToStdString(program));
+    } else {
+        // A very large literal must not exhaust the writer's per-string
+        // budget and cause the entire snapshot to disappear.
+        node.fields.emplace_back(key, std::to_string(program.size()) + " bytes · fingerprint "
+            + std::to_string(CityHash64(program.data(), program.size())));
+    }
+}
+
+void AddExecutionDetails(optimizer_trace::Node& node, const IOperator& op, TExprContext& ctx, TTraceBuildState& state) {
+    if (HasPreview(node.label)) {
+        TStringBuilder program;
+        if (op.Kind == EOperator::Source) {
+            const auto& read = CastOperator<TOpRead>(op);
+            if (read.HasRanges()) {
+                const auto& range = *read.RangeInfo;
+                const auto& expr = range.LiteralRange ? range.LiteralRange : range.ComputeNode;
+                if (expr) program << PrintRBOExpression(expr, ctx);
+            } else if (read.OriginalPredicate) {
+                program << PrintRBOExpression(read.OriginalPredicate->Node, ctx);
+            }
+            if (read.Limit) program << '\n' << PrintRBOExpression(read.Limit, ctx);
+        } else {
+            for (const auto& expression : op.GetExpressions()) {
+                if (!program.empty()) program << '\n';
+                program << PrintRBOExpression(expression.get().Node, ctx);
+            }
+        }
+        AddProgram(node, "Program", program);
     }
 
-    widgets.push_back(BuildStageGraphSwitcher(root.PlanProps.StageGraph, state, root.PlanProps.InfoUnitRegistry));
-    return widgets;
-}
+    if (op.Props.Algorithm) {
+        node.fields.emplace_back("Algorithm", ToStdString(*op.Props.Algorithm));
+    }
 
-void AddPlanWidgets(optimizer_trace::Trace::Tile& tile, const TOpRoot& root, const TTraceBuildState& state) {
-    if (!state.OverviewNodes.empty()) {
-        auto& overview = tile.info().tab("overview", "Overview")
-            .widget(BuildPlanOverviewWidget(state));
-        if (auto joinOrder = BuildJoinOrderWidget(root)) {
-            overview.widget(*joinOrder);
+    if (op.Props.JoinAlgo && *op.Props.JoinAlgo != EJoinAlgoType::Undefined) {
+        auto strategy = GetJoinAlgoName(*op.Props.JoinAlgo);
+        // AssignStages overrides the strategy for these two join shapes
+        // regardless of the enum used to pick the physical implementation.
+        if (op.Kind == EOperator::Join && op.Props.UseBlockHashJoin.has_value()) {
+            const auto& join = CastOperator<TOpJoin>(op);
+            if (join.JoinKind == "Cross") {
+                strategy = "Broadcast";
+            } else if (join.JoinKind == "Full" && join.JoinKeys.Items().empty()) {
+                strategy = "Single task";
+            }
+        }
+        node.fields.emplace_back("JoinAlgo", ToStdString(strategy));
+    }
+
+    if (op.Kind == EOperator::Join) {
+        const auto& join = CastOperator<TOpJoin>(op);
+        // Keep the CBO request separate from what was actually installed on
+        // the input. An empty request is meaningful, unlike an absent one.
+        AddShuffleDecisionField(node, "LeftShuffleBy", join.LeftShuffleBy, state);
+        AddShuffleDecisionField(node, "RightShuffleBy", join.RightShuffleBy, state);
+        if (op.Props.UseBlockHashJoin) {
+            node.fields.emplace_back("JoinImplementation", ToStdString(NTraceLabel::JoinAlgorithm(join)));
+        }
+    } else if (op.Kind == EOperator::Source) {
+        const auto& read = CastOperator<TOpRead>(op);
+        if (read.ForcePrimary || !read.ForceIndex.empty()) {
+            node.fields.emplace_back("IndexHint", read.ForcePrimary ? "primary" : ToStdString(read.ForceIndex));
+        }
+        if (read.StorageType == NYql::ColumnStorage) node.fields.emplace_back("ReadMode", "column scan");
+        if (read.RequireSortedRead) node.fields.emplace_back("InputOrder", "sorted read");
+        if (read.OlapFilterLambda) {
+            AddProgram(node, "OlapProgram", PrintRBOExpression(read.OlapFilterLambda, ctx));
+        }
+    } else if (op.Kind == EOperator::TableLookup) {
+        const auto& lookup = CastOperator<TOpTableLookup>(op);
+        if (lookup.AllowNullKeys) node.fields.emplace_back("LookupNullKeys", "allow");
+        if (lookup.KeysFromInputLookup) node.fields.emplace_back("LookupInput", "previous lookup");
+        if (lookup.Strategy == ELookupStrategy::LookupRowsWithMaterializedKeys) {
+            node.fields.emplace_back("LookupStrategy", "materialize keys");
+        }
+        if (lookup.Prefix && lookup.Prefix->Points) {
+            AddProgram(node, "LookupPoints", PrintRBOExpression(lookup.Prefix->Points, ctx));
+        }
+    } else if (op.Kind == EOperator::UnionAll) {
+        const auto& columns = CastOperator<TOpUnionAll>(op).GetColumns();
+        TStringBuilder mapping;
+        TStringBuf separator;
+        for (const auto id : columns.Keys()) {
+            mapping << separator << FormatInfoUnit(id, state) << " ← " << FormatInfoUnits(columns.Find(id)->Inputs, state);
+            separator = " · ";
+        }
+        if (!mapping.empty()) node.fields.emplace_back("Bindings", ToStdString(mapping));
+    } else if (op.Kind == EOperator::DependentJoin) {
+        const auto& join = CastOperator<TOpDependentJoin>(op);
+        if (!join.DomainColumns.Keys().Empty()) {
+            TStringBuilder mapping;
+            TStringBuf separator;
+            for (const auto id : join.Dependencies) {
+                mapping << separator << FormatInfoUnit(id, state) << " ← " << FormatInfoUnit(join.GetDomainColumn(id), state);
+                separator = ", ";
+            }
+            node.fields.emplace_back("Bindings", ToStdString(mapping));
+        }
+    } else if (op.Kind == EOperator::Limit) {
+        node.fields.emplace_back("InputOrder", CastOperator<TOpLimit>(op).OrderedInput ? "preserve" : "any");
+    } else if (op.Kind == EOperator::Sort) {
+        if (CastOperator<TOpSort>(op).InputOrdered) node.fields.emplace_back("InputOrder", "ordered per task");
+    } else if (op.Kind == EOperator::Replicate) {
+        const auto mode = CastOperator<TOpReplicate>(op).GetReplicate().Mode;
+        switch (mode) {
+            case TReplicate::EMode::Channels:
+                node.fields.emplace_back("Replication", "channels");
+                break;
+            case TReplicate::EMode::MaterializeInput:
+                node.fields.emplace_back("Replication", "materialize input");
+                break;
+            case TReplicate::EMode::CollectOutputs:
+                node.fields.emplace_back("Replication", "collect outputs");
+                break;
+        }
+    } else if (op.Kind == EOperator::Window) {
+        const auto& order = CastOperator<TOpWindow>(op).GetSortElements();
+        if (!order.Items().empty()) node.fields.emplace_back("WindowOrder", ToStdString(FormatSortElements(order, state)));
+    } else if (op.Kind == EOperator::Sequencer) {
+        const auto& sequence = CastOperator<TOpSequencer>(op);
+        node.fields.emplace_back("Destination", ToStdString(TString(NYql::NNodes::TKqpTable(sequence.Table).Path().StringValue())));
+        node.fields.emplace_back("Bindings", ToStdString(NTraceLabel::ColumnAssignments(sequence.GetInputColumns(), state)));
+        if (!sequence.GetGeneratedColumns().Items().empty()) {
+            node.fields.emplace_back("GeneratedColumns", ToStdString(NTraceLabel::ColumnAssignments(sequence.GetGeneratedColumns(), state)));
+        }
+    } else if (op.Kind == EOperator::TableEffect) {
+        const auto& options = CastOperator<TOpTableEffect>(op).Options;
+        node.fields.emplace_back("Bindings", ToStdString(NTraceLabel::ColumnAssignments(options.Columns, state)));
+        if (!options.ReturningColumns.Items().empty()) {
+            node.fields.emplace_back("Returning", ToStdString(NTraceLabel::ColumnAssignments(options.ReturningColumns, state)));
+        }
+        AddInfoUnitField(node, "Defaults", options.DefaultColumns, state);
+        if (options.Settings && !options.Settings->empty()) {
+            TStringBuilder settings;
+            for (const auto& setting : *options.Settings) settings << PrintRBOExpression(setting, ctx) << '\n';
+            AddProgram(node, "WriteSettings", settings);
         }
     }
 
-    auto widgets = BuildPlanWidgets(root, state);
-    if (widgets.empty()) {
-        return;
-    }
-
-    auto& tab = tile.info().tab("Plan", "Plan");
-    for (const auto& widget : widgets) {
-        tab.widget(widget);
-    }
-}
-
-void AttachPlanOverview(TTraceBuildState* state, IOperator* op) {
-    if (!state) {
-        return;
-    }
-
-    EnsureOverviewNode(state, *op);
-    for (const auto& child : op->GetChildren()) {
-        AttachOverviewEdge(state, *op, *child);
+    if (op.Props.OrderEnforcer) {
+        node.fields.emplace_back("OrderEnforcer", FormatOrderEnforcer(*op.Props.OrderEnforcer, state))
+            .details.push_back(BuildColumnValueTable("Order enforcer", BuildOrderEnforcerRows(*op.Props.OrderEnforcer, state)));
     }
 }
 
@@ -620,180 +524,238 @@ optimizer_trace::Node BuildPlanNode(
     TExprContext& ctx,
     TPlanProps& planProps,
     ui32 opts,
-    const std::string& id,
-    TTraceBuildState* state,
-    TExplainContext& explain)
+    TTraceBuildState& state,
+    TPlanFormatter& formatter)
 {
-    const auto& registry = planProps.InfoUnitRegistry;
-    optimizer_trace::Node node(id, ToStdString(op->GetExplainName()), ToStdString(op->ToString(ctx, registry, &explain)));
-    AttachStageTarget(state, *op, id);
-    AttachOperatorTarget(state, *op, id);
-    AttachPlanOverview(state, op);
-
-    const auto& outputIUs = op->GetOutputIUs();
-    AddInfoUnitField(node, "OutputColumns", "Output columns", outputIUs, registry, op);
-    if (const auto outputType = FormatOutputType(*op); !outputType.empty()) {
-        node.field("OutputType", outputType);
+    auto& ids = state.OperatorIds;
+    const auto [it, fresh] = ids.Visible.try_emplace(TIntrusivePtr<IOperator>(op), ids.Next);
+    if (fresh) ++ids.Next;
+    const auto id = "op-" + std::to_string(it->second);
+    auto [binding, inserted] = state.OperatorTargets.try_emplace(op);
+    if (!inserted) return optimizer_trace::Node::ref(id);
+    // A CBO relation may be a whole subquery. Point to its boundary
+    // operator, so hovering it leaves the inputs below it undisturbed.
+    binding->second.push_back(optimizer_trace::Target::node(id));
+    if (op->Props.StageId) {
+        state.StageTargets[*op->Props.StageId].push_back(optimizer_trace::Target::node(id));
     }
+    optimizer_trace::Node node{
+        .id = id,
+        .op = ToStdString(op->GetExplainName()),
+        .label = ToStdString(NTraceLabel::Plan(*op, state, formatter.Explain, formatter.Schema)),
+    };
+    node.color = NYqlAstTrace::OperatorColorFor(node.op);
+    node.overviewLabel = ToStdString(NTraceLabel::Overview(*op));
 
-    if (op->Props.StageId.has_value()) {
-        auto& stageField = node.field("Stage", std::to_string(*op->Props.StageId));
-        stageField.detail(optimizer_trace::Widget::table("Stage", BuildStageRows(planProps.StageGraph, *op->Props.StageId)));
-    }
+    const auto& outputIUs = formatter.Schema.Outputs(*op);
+    node.fields.reserve(12);
+    formatter.AddOutputColumns(node, outputIUs, planProps, *op, state);
 
-    if (op->Props.Algorithm) {
-        node.field("Algorithm", ToStdString(*op->Props.Algorithm));
-    }
-
-    if (op->Props.JoinAlgo) {
-        node.field("JoinAlgo", FormatJoinAlgo(*op->Props.JoinAlgo));
-    }
-
-    if (op->Kind == EOperator::Join && (op->Props.JoinAlgo == EJoinAlgoType::GraceJoin || op->Props.JoinAlgo == EJoinAlgoType::ReverseBlockJoin)) {
-        const auto& join = CastOperator<TOpJoin>(*op);
-        if (!join.JoinKeys.Items().empty()) {
-            // Before stage assignment only the requests are known. Afterwards show
-            // the actual exchange, which may have been eliminated on either side.
-            const auto shuffle = [&](ui32 index) -> std::optional<TOrderedIUs<>> {
-                if (const auto* edge = planProps.GetStageInputEdge(join, index)) {
-                    if (const auto* connection = dynamic_cast<const TShuffleConnection*>(&edge->Connection())) {
-                        return connection->Keys;
-                    }
-                    return TOrderedIUs<>{};
-                }
-                return index == 0 ? join.LeftShuffleBy : join.RightShuffleBy;
-            };
-            AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", shuffle(0), registry, op);
-            AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", shuffle(1), registry, op);
+    if (op->Props.StageId) {
+        node.fields.emplace_back("Stage", std::to_string(*op->Props.StageId));
+        if (op->Kind == EOperator::Source) {
+            if (!node.overviewLabel.empty()) state.StageSources[*op->Props.StageId].push_back(node.overviewLabel);
+            const auto& stage = planProps.GetStage(*op);
+            if (stage.IsSource()) node.fields.emplace_back("SourceStage", StageMode(stage));
+        } else if (op->Kind == EOperator::TableEffect) {
+            const auto& stage = planProps.GetStage(*op);
+            if (stage.IsSink()) AddProgram(node, "SinkSettings", PrintRBOExpression(stage.SinkSettings(), ctx));
         }
     }
 
-    if (op->Props.OrderEnforcer) {
-        node.field("OrderEnforcer", FormatOrderEnforcer(*op->Props.OrderEnforcer, registry))
-            .detail(BuildColumnValueTable("Order enforcer", BuildOrderEnforcerRows(*op->Props.OrderEnforcer, registry)));
-    }
+    AddExecutionDetails(node, *op, ctx, state);
 
     if ((opts & (EPrintPlanOptions::PrintBasicMetadata | EPrintPlanOptions::PrintFullMetadata))
         && op->Props.Metadata.has_value()) {
         const auto& meta = *op->Props.Metadata;
 
         if (meta.StorageType != EStorageType::NA) {
-            node.field("Storage", FormatStorageType(meta.StorageType));
+            node.fields.emplace_back("Storage", FormatStorageType(meta.StorageType));
         }
 
-        if (!meta.KeyColumns.Items().empty()) {
-            AddInfoUnitField(node, "KeyColumns", "Key columns", meta.KeyColumns.Items(), registry, op);
-        }
+        AddInfoUnitField(node, "KeyColumns", meta.KeyColumns.Items(), state);
 
         if (meta.ShuffledByColumns) {
-            AddInfoUnitField(node, "ShuffledBy", "Shuffled by", meta.ShuffledByColumns->Items(), registry, op);
+            if (meta.ShuffledByColumns->Items().empty()) {
+                node.fields.emplace_back("ShuffledBy", "unpartitioned");
+            } else {
+                AddInfoUnitField(node, "ShuffledBy", meta.ShuffledByColumns->Items(), state);
+            }
         }
 
-        node.field("Type", FormatStatisticsType(meta.Type));
-        node.field("LogicalCard", FormatLogicalCardinality(meta.LogicalCard));
-
-        if (const auto rows = BuildLineageRows(planProps.ColumnLineage, outputIUs, registry); !rows.empty()) {
-            node.field("Lineage", FormatPairSummary(rows))
-                .detail(BuildColumnTable("Lineage", rows));
+        if (meta.Type != BaseTable) {
+            node.fields.emplace_back("Type", FormatStatisticsType(meta.Type));
+        }
+        if (meta.LogicalCard != ZeroOrMore) {
+            node.fields.emplace_back("LogicalCard", FormatLogicalCardinality(meta.LogicalCard));
         }
     }
 
     if (op->Props.Analysis.LiveOut) {
-        AddInfoUnitField(node, "LiveOut", "Live out", *op->Props.Analysis.LiveOut, registry);
+        AddInfoUnitField(node, "LiveOut", *op->Props.Analysis.LiveOut, state);
     }
 
-    const auto usedIUs = op->GetUsedIUs(planProps);
-    if (!usedIUs.Empty()) {
-        AddInfoUnitField(node, "UsedIUs", "Used IUs", usedIUs, registry, op);
-    }
+    AddInfoUnitField(node, "UsedIUs", TTraceColumns::UsedBy(*op, planProps), state);
 
     if ((opts & (EPrintPlanOptions::PrintBasicStatistics | EPrintPlanOptions::PrintFullStatistics))
         && op->Props.Statistics.has_value()) {
         const auto& stats = *op->Props.Statistics;
-        std::ostringstream rowsStr, bytesStr, selectivityStr;
-        rowsStr << stats.ERows;
-        bytesStr << stats.EBytes;
-        selectivityStr << stats.Selectivity;
-        node.field("ERows", rowsStr.str());
-        node.field("EBytes", bytesStr.str());
-        node.field("Selectivity", selectivityStr.str());
+        node.fields.emplace_back("ERows", FormatEstimate(stats.ERows));
+        node.fields.emplace_back("EBytes", FormatEstimate(stats.EBytes));
+        node.fields.emplace_back("Selectivity", FormatEstimate(stats.Selectivity));
     }
 
-    if (op->Props.Cost.has_value()) {
-        std::ostringstream costStr;
-        costStr << *op->Props.Cost;
-        node.field("Cost", costStr.str());
+    if (op->Props.Cost && *op->Props.Cost > 0) {
+        node.fields.emplace_back("Cost", FormatEstimate(*op->Props.Cost));
     }
 
-    for (size_t i = 0; i < op->GetChildren().size(); ++i) {
-        node.child(BuildPlanNode(op->GetChildren()[i], ctx, planProps, opts, id + "-" + std::to_string(i), state, explain));
+    const auto children = op->GetChildren();
+    node.children.reserve(children.size());
+    std::vector<std::string> exchanges, hashes, hashNotes;
+    for (size_t i = 0; i < children.size(); ++i) {
+        node.children.push_back(BuildPlanNode(children[i], ctx, planProps, opts, state, formatter));
+        // A stage pair may have parallel connections. Only the bound input
+        // identifies the operators on either side of this exchange.
+        if (i < op->Props.StageInputEdges.size() && op->Props.StageInputEdges[i]) {
+            if (const auto* edge = planProps.GetStageInputEdge(*op, i)) {
+                const auto display = DescribeConnection(*edge, state);
+                auto exchange = ToStdString(edge->Connection().Type);
+                if (!display.Details.empty()) exchange += " · " + display.Details;
+                const bool join = op->Kind == EOperator::Join && children.size() == 2;
+                if (join) {
+                    node.fields.emplace_back(i == 0 ? "LeftExchange" : "RightExchange", std::move(exchange));
+                    if (!display.Hash.empty()) {
+                        node.fields.emplace_back(i == 0 ? "LeftHash" : "RightHash", display.Hash).note = display.HashNote;
+                    }
+                } else {
+                    const auto prefix = children.size() > 1 ? std::to_string(i + 1) + ": " : std::string{};
+                    exchanges.push_back(prefix + exchange);
+                    if (!display.Hash.empty()) hashes.push_back(prefix + display.Hash);
+                    if (!display.HashNote.empty()) hashNotes.push_back(prefix + display.HashNote);
+                }
+                const auto& child = node.children.back();
+                auto& binding = state.Exchanges[edge->Id()];
+                binding.Text = display.Tooltip();
+                if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(&edge->Connection())) {
+                    if (lookup->Settings) {
+                        auto settings = PrintRBOExpression(lookup->Settings, ctx);
+                        AddProgram(node, "LookupSettings", settings);
+                        if (!binding.Text.empty()) binding.Text += " · ";
+                        binding.Text += ToStdString(settings);
+                    }
+                }
+                auto& targets = binding.Targets;
+                targets.push_back(optimizer_trace::Target::node(child.referenceId.value_or(child.id)));
+                targets.push_back(optimizer_trace::Target::node(id));
+            }
+        }
+    }
+    if (!exchanges.empty()) node.fields.emplace_back("Exchanges", JoinStrings(exchanges, " · "));
+    if (!hashes.empty()) node.fields.emplace_back("HashFunction", JoinStrings(hashes, " · ")).note = JoinStrings(hashNotes, " · ");
+    if (op->Kind == EOperator::Join && node.children.size() == 2) {
+        node.inputLabels = {"Left", "Right"};
     }
     return node;
 }
 
-optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui32 opts, TTraceBuildState* state) {
-    TExplainContext explain;
-    const auto& registry = root.PlanProps.InfoUnitRegistry;
+} // anonymous namespace
+
+optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui32 opts, TTraceBuildState& state,
+                                             bool enableCompilerOptimizations) {
+    TPlanFormatter formatter(enableCompilerOptimizations, state);
     const auto& subplans = root.PlanProps.Subplans;
     if (subplans.Empty()) {
-        return BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-0", state, explain);
+        return BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, state, formatter);
     }
-    optimizer_trace::Node container("n", "Plan", "Plan");
-    size_t index = 0;
+    optimizer_trace::Node container{.id = "plan", .op = "Plan", .label = "Plan"};
     for (const auto& [iu, subplan] : subplans) {
-        const std::string subplanId = "n-" + std::to_string(index++);
-        optimizer_trace::Node sub(subplanId, "Subplan", "Subplan [" + ToStdString(FormatInfoUnit(iu, registry)) + "]");
-        sub.field("SubplanType", FormatSubplanType(subplan.Type));
-        if (!subplan.Tuple.Items().empty()) {
-            AddInfoUnitField(sub, "SubplanTuple", "Subplan tuple", subplan.Tuple.Items(), registry);
-        }
-        if (!subplan.DependentIUs.Empty()) {
-            AddInfoUnitField(sub, "SubplanDependentIUs", "Subplan dependent IUs", subplan.DependentIUs, registry);
-        }
-        sub.child(BuildPlanNode(subplan.Plan.Get(), ctx, root.PlanProps, opts, subplanId + "-0", state, explain));
-        container.child(sub);
+        const std::string subplanId = "subplan-" + ToStdString(::ToString(iu));
+        optimizer_trace::Node sub(subplanId, "Subplan", "Subplan [" + ToStdString(FormatInfoUnit(iu, state)) + "]");
+        state.BindName(iu);
+        state.Define(iu, subplanId);
+        sub.fields.emplace_back("SubplanType", FormatSubplanType(subplan.Type));
+        AddInfoUnitField(sub, "SubplanTuple", subplan.Tuple.Items(), state);
+        AddInfoUnitField(sub, "SubplanDependentIUs", subplan.DependentIUs, state);
+        sub.children.push_back(BuildPlanNode(subplan.Plan.Get(), ctx, root.PlanProps, opts, state, formatter));
+        container.children.push_back(std::move(sub));
     }
-    container.child(BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-" + std::to_string(index), state, explain));
+    container.children.push_back(BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, state, formatter));
     return container;
 }
 
-void DefineHtmlTraceFields(optimizer_trace::Trace& trace) {
-    trace.defineFields({
+optimizer_trace::TraceMetadata MakeHtmlTraceMetadata(std::string title) {
+    optimizer_trace::TraceMetadata trace;
+    trace.title = std::move(title);
+    trace.fieldDefinitions = {
         {"OutputColumns", "Output columns"},
-        {"OutputType", "Output type"},
         {"SubplanType", "Subplan type"},
         {"SubplanTuple", "Subplan tuple"},
         {"SubplanDependentIUs", "Subplan deps"},
         {"Stage", "Stage"},
+        {"StageGuid", "Stage GUID"},
+        {"LogicalStageId", "Logical stage"},
         {"Algorithm", "Algorithm"},
-        {"JoinAlgo", "Join algo"},
-        {"LeftShuffleBy", "Left shuffle"},
-        {"RightShuffleBy", "Right shuffle"},
+        {"JoinAlgo", "Join strategy"},
+        {"JoinImplementation", "Implementation"},
+        {"LeftShuffleBy", "Shuffle left by"},
+        {"RightShuffleBy", "Shuffle right by"},
+        {"IndexHint", "Index hint"},
+        {"LookupNullKeys", "Null keys"},
+        {"LookupInput", "Lookup keys"},
+        {"LookupStrategy", "Lookup strategy"},
+        {"LookupPoints", "Lookup points"},
+        {"BlockEngine", "Block engine"},
+        {"Replication", "Replication"},
+        {"InputOrder", "Input order"},
+        {"ReadMode", "Read mode"},
+        {"OlapProgram", "OLAP program"},
+        {"Program", "Full expression"},
+        {"WindowOrder", "Window order"},
+        {"Bindings", "Bindings"},
+        {"Destination", "Destination"},
+        {"Returning", "Returning"},
+        {"Defaults", "Defaults"},
+        {"WriteSettings", "Write settings"},
+        {"Exchanges", "Exchange"},
+        {"LeftExchange", "Left exchange"},
+        {"RightExchange", "Right exchange"},
+        {"HashFunction", "Hash", true},
+        {"LeftHash", "Left hash", true},
+        {"RightHash", "Right hash", true},
+        {"UseSpilling", "Spilling"},
+        {"ChannelFormat", "Channel"},
+        {"SourceStage", "Source stage"},
+        {"SinkSettings", "Sink settings"},
+        {"LookupSettings", "Lookup settings"},
+        {"GeneratedColumns", "Generated columns"},
         {"OrderEnforcer", "Order"},
         {"Storage", "Storage"},
         {"KeyColumns", "Key columns"},
         {"ShuffledBy", "Shuffled by"},
         {"Type", "Type"},
-        {"LogicalCard", "Logical card"},
-        {"Lineage", "Lineage"},
+        {"LogicalCard", "Cardinality"},
         {"LiveOut", "Live out"},
-        {"UsedIUs", "Used IUs"},
-        {"ERows", "Rows"},
-        {"EBytes", "Bytes"},
+        {"UsedIUs", "Used columns"},
+        {"ERows", "Est. rows"},
+        {"EBytes", "Est. bytes"},
         {"Selectivity", "Selectivity"},
         {"Cost", "Cost"}
-    });
-    trace.pinFields({"ERows", "EBytes", "Selectivity", "Cost"});
-    trace.definePinnedFieldPresets({
-        {"None", {}},
-        {"Stages", {"Stage"}},
-        {"Stats", {"ERows", "EBytes", "Selectivity", "Cost"}}
-    });
-    trace.defineDiffFieldPresets({
-        {"None", {}},
-        {"Stages", {"Stage"}}
-    });
+    };
+    // Operators, ordered inputs and expressions are compared structurally.
+    // These decisions can change execution without changing an operator's
+    // label. Exclude inferred properties, estimates, costs and stage numbers.
+    trace.comparisonFields = {
+        "SubplanType", "SubplanTuple", "SubplanDependentIUs", "Algorithm", "JoinAlgo",
+        "JoinImplementation", "LeftShuffleBy", "RightShuffleBy", "OrderEnforcer",
+        "Exchanges", "LeftExchange", "RightExchange", "HashFunction", "LeftHash", "RightHash",
+        "UseSpilling", "ChannelFormat", "SourceStage", "SinkSettings", "LookupSettings", "GeneratedColumns",
+        "IndexHint", "LookupNullKeys", "LookupInput", "LookupStrategy", "LookupPoints",
+        "BlockEngine", "Replication", "InputOrder", "ReadMode", "OlapProgram", "Program",
+        "WindowOrder", "Bindings", "Destination",
+        "Returning", "Defaults", "WriteSettings"
+    };
+    trace.pinnedFields = {"ERows", "EBytes"};
+    return trace;
 }
 
-} // namespace NKqp
-} // namespace NKikimr
+} // namespace NKikimr::NKqp

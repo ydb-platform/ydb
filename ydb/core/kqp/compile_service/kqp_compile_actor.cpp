@@ -6,6 +6,8 @@
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/opt/rbo/html_log/monitor/kqp_rbo_monitor.h>
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -498,6 +500,7 @@ private:
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
         prepareSettings.CompileTrace = CompileTrace;
+        prepareSettings.RboTrace = RboCapture.Start(AppData(ctx), UserToken.Get(), QueryId.Text());
 
         switch (QueryId.Settings().Syntax) {
             case Ydb::Query::Syntax::SYNTAX_YQL_V1:
@@ -513,6 +516,9 @@ private:
     }
 
     void FinishCompileTrace(Ydb::StatusIds::StatusCode status) {
+        if (auto data = RboCapture.Finish(status == Ydb::StatusIds::SUCCESS)) {
+            Send(MakeKqpNodeServiceID(SelfId().NodeId()), data.Release());
+        }
         if (CompileTrace) {
             CompileTrace->Finish(status == Ydb::StatusIds::SUCCESS);
             CompileTrace.Reset();
@@ -931,6 +937,7 @@ private:
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NWilson::TSpan CompileActorSpan;
     TCompileTrace::TPtr CompileTrace;
+    NRboMonitor::TCompileCapture RboCapture;
 
     TKqpTempTablesState::TConstPtr TempTablesState;
     bool CollectFullDiagnostics;

@@ -9,6 +9,11 @@
 namespace NKikimr::NKqp {
 
 class TExplainContext;
+struct TPhysicalOpProps;
+enum class EJoinAlgoType;
+
+TString GetJoinAlgoName(EJoinAlgoType joinAlgo);
+TString GetExplainJoinAlgoName(const TPhysicalOpProps& props);
 
 namespace NExplain {
 

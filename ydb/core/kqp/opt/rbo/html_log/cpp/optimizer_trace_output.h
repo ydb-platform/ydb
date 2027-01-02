@@ -2,15 +2,24 @@
 
 #include "optimizer_trace.h"
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace optimizer_trace {
 
+// Both the file and preview commit at the same tile boundaries. Record is
+// the only event with a body. An abandoned part never sends Complete.
+enum class TraceEvent { Begin, Record, Checkpoint, Complete };
+using TraceObserver = std::function<bool(TraceEvent, std::string_view)>;
+
 struct TraceOutputOptions {
     std::string output;
-    TracePageOptions pageOptions;
     std::string fallbackSuffix;
+    int brotliQuality = 1;
+    // Backpressure on this secondary destination never stops a file capture.
+    TraceObserver observer;
     std::string httpTitle = "Optimizer Trace";
     std::string emptyHttpMessage = "Optimizer trace is not flushed yet. Refreshing...";
     std::string httpThreadNamePrefix = "optimizer-trace";
@@ -32,9 +41,9 @@ public:
     std::string traceUrl() const;
     const std::string& error() const;
 
-    Trace& trace(const std::string& title);
-    GenerateResult submit(Trace::Tile& tile);
-    GenerateResult flush();
+    Result begin(TraceMetadata metadata);
+    Result submit(const std::string& stage, Tile tile);
+    Result finish();
 
 private:
     struct Impl;

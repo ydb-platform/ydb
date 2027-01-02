@@ -94,10 +94,6 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
     std::optional<TCompileTraceScope> convertOperatorsTraceScope(std::in_place, rboCtx.GetCompileTrace(),
         TCompileTraceLevels::Step, "Convert operators");
 
-    if (rboCtx.NeedToLog()) {
-        rboCtx.TraceLog.stage("Physical AST generation");
-    }
-
     TVector<TStageGraph> queryGraphs;
     TVector<THashMap<ui32, TExprNode::TPtr>> allStages;
     TVector<THashMap<ui32, TVector<TExprNode::TPtr>>> allStageArgs;

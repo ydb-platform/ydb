@@ -7,6 +7,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/string.h>
 
+#include <functional>
 #include <optional>
 #include <tuple>
 
@@ -19,7 +20,11 @@ struct TPlanProps;
 // Share one context across a plan's operators, result sets and output views.
 class TExplainContext {
 public:
-    explicit TExplainContext(bool enableCompilerOptimizations = false);
+    // Fix the spelling for the lifetime of the expression cache. An empty
+    // renderer uses ordinary quoted EXPLAIN identifiers.
+    using TColumnRenderer = std::function<TString(const TInfoUnitRegistry&, ui32)>;
+    explicit TExplainContext(bool enableCompilerOptimizations = false, TColumnRenderer renderColumn = {});
+    const TColumnRenderer RenderColumn;
     const bool EnableCompilerOptimizations;
     ~TExplainContext();
     NEval::TSession& Evaluation() noexcept;

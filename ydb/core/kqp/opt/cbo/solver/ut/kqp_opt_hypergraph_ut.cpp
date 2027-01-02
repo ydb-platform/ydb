@@ -8,6 +8,7 @@
 #include "kqp_opt_make_join_hypergraph.h"
 #include "kqp_opt_join_cut.h"
 #include "kqp_opt_join_cost_based.h"
+#include "kqp_opt_join_search_trace.h"
 #include "kqp_opt_join_tree_builder.h"
 
 #include <memory>
@@ -53,7 +54,13 @@ struct TTestContext : public TBaseProviderContext {
 };
 
 template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = true) {
+std::shared_ptr<IBaseOptimizerNode> Enumerate(
+    const std::shared_ptr<IBaseOptimizerNode>& root,
+    const TOptimizerHints& hints = {},
+    bool shuffleElimination = true,
+    const TCBOSettings& settings = {},
+    TJoinSearchTrace* trace = nullptr)
+{
     auto ctx = TProviderContext();
     NYql::TExprContext dummyCtx;
 
@@ -75,9 +82,8 @@ std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimiz
             node.RelationOptimizerNode->Stats.LogicalOrderings = orderings->CreateState();
         }
     }
-    TCBOSettings settings{};
-    auto optimizer =
-        std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(ctx, settings, dummyCtx, shuffleElimination, orderings));
+    std::unique_ptr<IOptimizerNew> optimizer(
+        MakeNativeOptimizerNew(ctx, settings, dummyCtx, shuffleElimination, orderings, nullptr, trace));
 
     Y_ENSURE(root->Kind == EOptimizerNodeKind::JoinNodeType);
     auto res = optimizer->JoinSearch(std::static_pointer_cast<TJoinOptimizerNode>(root), hints);
@@ -212,6 +218,89 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
                 UNIT_ASSERT(graph.FindEdgeBetween(lhs, rhs));
             }
         }
+    }
+
+    Y_UNIT_TEST(NativeSearchTrace) {
+        using EOutcome = TJoinSearchTrace::EOutcome;
+        TJoinSearchTrace trace;
+        Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
+        UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
+        UNIT_ASSERT(trace.PredictedTimeNs && *trace.PredictedTimeNs > 0);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.front(), "e1");
+        UNIT_ASSERT_VALUES_EQUAL(trace.Edges.size(), 3); // include closure, omit reverse edges
+        for (const auto& edge : trace.Edges) {
+            UNIT_ASSERT_VALUES_EQUAL(edge.Left.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(edge.Right.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(edge.LeftJoinKeys.front().AttributeName, "id");
+        }
+
+        trace.AcceptGraph = [](size_t, size_t edges) { return edges < 3; };
+        Enumerate(CreateChain(3, "id"), {}, true, {.ShuffleEliminationJoinNumCutoff = 2}, &trace);
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypClassic");
+        UNIT_ASSERT(!trace.GraphText.empty());
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty());
+        UNIT_ASSERT(trace.Outcome == EOutcome::Completed);
+
+        auto overBudget = CreateChain(3, "id");
+        UNIT_ASSERT(Enumerate(overBudget, {}, false, {.CBOTimeout = 0}, &trace) == overBudget);
+        UNIT_ASSERT(trace.Outcome == EOutcome::OverBudget);
+
+        // A clique this size reaches the solver's throttled timeout check.
+        auto interrupted = CreateChain(8, "id");
+        UNIT_ASSERT(Enumerate(interrupted, {}, false, {.CBOHardTimeout = 0}, &trace) == interrupted);
+        UNIT_ASSERT(trace.Outcome == EOutcome::Fallback);
+    }
+
+    Y_UNIT_TEST(TraceFailureDoesNotChangeSearch) {
+        TJoinSearchTrace trace;
+        trace.AcceptGraph = [](size_t, size_t) -> bool { throw yexception() << "Broken diagnostic"; };
+        const auto expected = Enumerate(CreateChain(3, "id"));
+        const auto actual = Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT(trace.GraphFailed);
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty() && trace.GraphText.empty());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::Completed);
+        std::stringstream a, b;
+        expected->Print(a);
+        actual->Print(b);
+        UNIT_ASSERT_STRINGS_EQUAL(a.str(), b.str());
+
+        trace.AcceptGraph = nullptr;
+        Enumerate(CreateChain(3, "id"), {}, true, {}, &trace);
+        UNIT_ASSERT(!trace.GraphFailed);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 3);
+    }
+
+    Y_UNIT_TEST(NativeSearchTraceRespectsSolverCapacity) {
+        TTestContext ctx;
+        NYql::TExprContext exprCtx;
+        TJoinSearchTrace trace;
+        TCBOSettings settings;
+        settings.ShuffleEliminationJoinNumCutoff = 256;
+        settings.CBOTimeout = 0;
+        std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(
+            ctx, settings, exprCtx, true, MakeSimpleShared<TOrderingsStateMachine>(), nullptr, &trace));
+
+        // A zero budget records the solver selection without enumerating the clique.
+        const auto wide = std::static_pointer_cast<TJoinOptimizerNode>(CreateChain(65, "id"));
+        UNIT_ASSERT(optimizer->JoinSearch(wide) == wide);
+        // Distribution tracking applies to every supported node-set size.
+        UNIT_ASSERT_STRINGS_EQUAL(trace.Algorithm, "DPHypShuffleElimination");
+        UNIT_ASSERT(trace.PredictedTimeNs.has_value());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::OverBudget);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Relations.size(), 65);
+        UNIT_ASSERT_VALUES_EQUAL(trace.Edges.size(), 65 * 64 / 2);
+        UNIT_ASSERT(std::any_of(trace.Edges.begin(), trace.Edges.end(), [](const auto& edge) {
+            return edge.Left.front() == 64 || edge.Right.front() == 64;
+        }));
+
+        const auto oversized = std::static_pointer_cast<TJoinOptimizerNode>(CreateChain(193, "id"));
+        UNIT_ASSERT(optimizer->JoinSearch(oversized) == oversized);
+        UNIT_ASSERT(trace.Algorithm.empty());
+        UNIT_ASSERT(!trace.PredictedTimeNs.has_value());
+        UNIT_ASSERT(trace.Outcome == TJoinSearchTrace::EOutcome::TooManyRelations);
+        UNIT_ASSERT(trace.Relations.empty() && trace.Edges.empty() && trace.GraphText.empty());
     }
 
     Y_UNIT_TEST(SimpleChain3NodesTransitiveClosure) {

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" color="#11645c" fill="currentColor">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      svg { color: #80d5bf; }
+      .accent { fill: #ffba55; }
+    }
+  </style>
+  <path fill="none" stroke="currentColor" stroke-width="2" d="M8 4v4M3 12v-2q0-2 2-2h6q2 0 2 2v2" />
+  <rect x="4" width="8" height="5" rx="1.5" />
+  <rect y="11" width="6" height="5" rx="1.5" />
+  <rect class="accent" fill="#ed9c2c" x="10" y="11" width="6" height="5" rx="1.5" />
+</svg>

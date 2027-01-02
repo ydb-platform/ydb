@@ -215,12 +215,7 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                     ruleScope.SetApplied(ruleApplied);
                 }
                 Y_ENSURE(op, "Rule left a null plan edge");
-                traceAttempt.CloseRule();
-
-                if (!ruleApplied) {
-                    traceAttempt.SubmitIfHasInfo(root, StageName);
-                    continue;
-                }
+                traceAttempt.Submit(root, StageName, ruleApplied);
 
                 if (ruleApplied) {
                     fired = true;
@@ -230,8 +225,6 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
                     if (needToLog && rule->LogRule) {
                         YQL_CLOG(TRACE, CoreDq) << "Plan after applying rule:\n" << root.PlanToString(ctx.ExprCtx);
                     }
-
-                    traceAttempt.SubmitApplied(root, StageName);
 
                     // The rule has fired, therefore we invalidate ALL the properties, they will be recomputed
                     // as soon as they are needed by next rules.
@@ -265,7 +258,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
 
     for (size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
         roots[rootIndex]->PlanProps.StageGraph.SetIdAllocator(stageIds);
-        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx);
+        SubmitInitialPlanTrace(*roots[rootIndex], rboCtx, rootIndex);
 
         if (needToLog) {
             YQL_CLOG(TRACE, CoreDq) << "Original plan:\n" << roots[rootIndex]->PlanToString(ctx);
@@ -284,7 +277,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
                 const auto& stage = Stages[stageIndex];
                 TCompileTraceScope traceScope(trace, TCompileTraceLevels::Step, "RBO stage: ", stage->StageName);
                 if (rboCtx.NeedToLog()) {
-                    rboCtx.TraceLog.stage(std::string(stage->StageName.c_str()));
+                    rboCtx.TraceLog.SetStage(stage->StageName);
                 }
                 YQL_CLOG(TRACE, CoreDq) << "Running stage: " << stage->StageName;
                 if (stage->NeedsInitialProps()) {
@@ -294,6 +287,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
                     YQL_CLOG(TRACE, CoreDq) << "Before stage:\n" << root.PlanToString(ctx);
                 }
                 stage->RunStage(root, rboCtx);
+                SubmitGlobalStageTrace(root, rboCtx, *stage);
                 if (needToLog) {
                     YQL_CLOG(TRACE, CoreDq) << "After stage:\n" << root.PlanToString(ctx);
                 }
@@ -310,6 +304,7 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(TVector<TIntrusivePtr<TOpRoot>>& r
             live.UnionWith(GetLiveOut(item.Current));
         }
         root.PlanProps.InfoUnitRegistry.FinalizeDisplayNames(live);
+        SubmitFinalPlanTrace(root, rboCtx);
         if (needToLog) {
             YQL_CLOG(TRACE, CoreDq) << "Final plan before generation:\n" << root.PlanToString(ctx, EPrintPlanOptions::PrintFullMetadata | EPrintPlanOptions::PrintBasicStatistics);
         }

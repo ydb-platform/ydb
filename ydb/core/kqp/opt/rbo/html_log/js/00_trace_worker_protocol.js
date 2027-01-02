@@ -1,155 +1,201 @@
-var TRACE_VIEW_BUILD_PROFILE = "release";
+/** @import { TraceWorkerCompletion, TraceWorkerErrorDetails, TraceWorkerFailure } from './types/services' */
+/** @import { TraceWorkerOneShotJob, TraceWorkerPort, TraceWorkerProtocolState } from './types/services' */
+/** @import { TraceWorkerRequest, TraceWorkerResponse, TraceWorkerResult } from './types/services' */
+
 function createTraceWorkerProtocol() {
-    var PROTOCOL_VERSION = 'optimizer-trace-worker-v1';
-
-    function normalizedTraceGeneration(value) {
-        value = Number(value);
-        return Number.isInteger(value) && value >= 0 ? value : 0;
-    }
-
-    function normalizeOperation(operation) {
-        operation = String(operation || '').trim();
-        if (!operation) throw new Error('Trace worker operation is required');
-        return operation;
-    }
-
+    /**
+     * @param {number} traceGeneration
+     * @returns {TraceWorkerProtocolState}
+     */
     function createState(traceGeneration) {
         return {
-            traceGeneration: normalizedTraceGeneration(traceGeneration),
+            traceGeneration,
             nextRequestId: 1,
-            pending: {}
+            pending: new Set()
         };
     }
 
-    function requestIdKey(requestId) {
-        return String(requestId);
-    }
-
-    function cloneRequest(request) {
-        return {
-            protocol: request.protocol,
-            type: request.type,
-            requestId: request.requestId,
-            traceGeneration: request.traceGeneration,
-            operation: request.operation,
-            payload: request.payload
-        };
-    }
-
+    /**
+     * @template TPayload
+     * @param {TraceWorkerProtocolState} state
+     * @param {string} operation
+     * @param {TPayload} payload
+     * @returns {TraceWorkerRequest<TPayload>}
+     */
     function beginRequest(state, operation, payload) {
-        if (!state) throw new Error('Trace worker protocol state is required');
-        operation = normalizeOperation(operation);
-        state.nextRequestId = Math.max(1, Math.floor(Number(state.nextRequestId)) || 1);
-        if (!state.pending) state.pending = {};
-        state.traceGeneration = normalizedTraceGeneration(state.traceGeneration);
-
-        var request = {
-            protocol: PROTOCOL_VERSION,
-            type: 'request',
+        const request = {
             requestId: state.nextRequestId++,
             traceGeneration: state.traceGeneration,
-            operation: operation,
-            payload: payload === undefined ? null : payload
+            operation,
+            payload
         };
-        state.pending[requestIdKey(request.requestId)] = cloneRequest(request);
+        state.pending.add(request.requestId);
         return request;
     }
 
-    function errorPayload(error, details) {
-        if (!error) {
-            return {
-                message: 'Trace worker operation failed',
-                details: details || null
-            };
-        }
-        return {
-            name: error.name || 'Error',
-            message: error.message !== undefined && error.message !== null ? String(error.message) : String(error),
-            stack: error.stack || '',
-            details: details || null
-        };
-    }
-
-    function errorDetailsForRequest(request, details) {
-        var enriched = {};
-        details = details || {};
-        for (var key in details) {
-            if (Object.prototype.hasOwnProperty.call(details, key)) {
-                enriched[key] = details[key];
-            }
-        }
-        if (request) {
-            if (enriched.requestId === undefined) enriched.requestId = request.requestId;
-            if (enriched.traceGeneration === undefined) {
-                enriched.traceGeneration = normalizedTraceGeneration(request.traceGeneration);
-            }
-            if (enriched.operation === undefined) enriched.operation = normalizeOperation(request.operation);
-        }
-        if (enriched.sourceBlockId === undefined) enriched.sourceBlockId = null;
-        return enriched;
-    }
-
+    /**
+     * @template TResult
+     * @param {TraceWorkerRequest<unknown>} request
+     * @param {TResult} payload
+     * @returns {TraceWorkerResult<TResult>}
+     */
     function resultForRequest(request, payload) {
         return {
-            protocol: PROTOCOL_VERSION,
-            type: 'result',
-            requestId: request && request.requestId,
-            traceGeneration: normalizedTraceGeneration(request && request.traceGeneration),
-            operation: normalizeOperation(request && request.operation),
-            payload: payload === undefined ? null : payload
+            requestId: request.requestId,
+            traceGeneration: request.traceGeneration,
+            payload
         };
     }
 
-    function errorForRequest(request, error, details) {
-        var operation = normalizeOperation(request && request.operation);
+    /**
+     * @param {unknown} cause
+     * @returns {TraceWorkerErrorDetails}
+     */
+    function errorDetails(cause) {
+        const error = cause instanceof Error
+            ? cause
+            : new Error(String(cause ?? 'Trace worker operation failed'));
         return {
-            protocol: PROTOCOL_VERSION,
-            type: 'error',
-            requestId: request && request.requestId,
-            traceGeneration: normalizedTraceGeneration(request && request.traceGeneration),
-            operation: operation,
-            error: errorPayload(error, errorDetailsForRequest(request, details))
+            name: error.name,
+            message: error.message || 'Trace worker operation failed',
+            stack: error.stack ?? ''
         };
     }
 
-    function pendingRequests(state) {
-        var pending = state && state.pending || {};
-        return Object.keys(pending)
-            .sort(function(a, b) { return Number(a) - Number(b); })
-            .map(function(key) { return cloneRequest(pending[key]); });
+    /**
+     * @param {TraceWorkerRequest<unknown>} request
+     * @param {unknown} error
+     * @returns {TraceWorkerFailure}
+     */
+    function errorForRequest(request, error) {
+        return {
+            requestId: request.requestId,
+            traceGeneration: request.traceGeneration,
+            error: errorDetails(error)
+        };
     }
 
+    /**
+     * @template TResponsePayload
+     * @param {TraceWorkerProtocolState} state
+     * @param {TraceWorkerResponse<TResponsePayload>} response
+     * @returns {TraceWorkerCompletion}
+     */
     function completeResponse(state, response) {
-        if (!state || !response) return { accepted: false, reason: 'missing-response' };
-        if (response.protocol !== PROTOCOL_VERSION) return { accepted: false, reason: 'protocol-mismatch' };
-        if (response.type !== 'result' && response.type !== 'error') return { accepted: false, reason: 'type-mismatch' };
-        if (normalizedTraceGeneration(response.traceGeneration) !== normalizedTraceGeneration(state.traceGeneration)) {
+        if (response.traceGeneration !== state.traceGeneration) {
             return { accepted: false, reason: 'stale-generation' };
         }
-
-        var pending = state.pending || {};
-        var key = requestIdKey(response.requestId);
-        var request = pending[key];
-        if (!request) return { accepted: false, reason: 'unknown-request' };
-        if (request.operation !== response.operation) return { accepted: false, reason: 'operation-mismatch' };
-
-        delete pending[key];
-        return {
-            accepted: true,
-            request: cloneRequest(request),
-            response: response
-        };
+        if (!state.pending.has(response.requestId)) {
+            return { accepted: false, reason: 'unknown-request' };
+        }
+        state.pending.delete(response.requestId);
+        return { accepted: true };
     }
 
     return {
-        beginRequest: beginRequest,
-        completeResponse: completeResponse,
-        createState: createState,
-        errorForRequest: errorForRequest,
-        pendingRequests: pendingRequests,
-        PROTOCOL_VERSION: PROTOCOL_VERSION,
-        resultForRequest: resultForRequest
+        beginRequest,
+        completeResponse,
+        createState,
+        errorForRequest,
+        resultForRequest
     };
 }
 
-var TraceWorkerProtocol = createTraceWorkerProtocol();
+const TraceWorkerProtocol = createTraceWorkerProtocol();
+
+const TraceWorkerJob = (function(protocol) {
+    /**
+     * @param {TraceWorkerFailure} response
+     * @returns {Error}
+     */
+    function responseError(response) {
+        const payload = response.error;
+        const error = new Error(payload.message);
+        error.name = payload.name;
+        error.stack = payload.stack;
+        return error;
+    }
+
+    /**
+     * @template TRequestPayload
+     * @template TResult
+     * @param {TraceWorkerPort} worker
+     * @param {string} operation
+     * @param {TRequestPayload} payload
+     * @param {number} traceGeneration
+     * @returns {TraceWorkerOneShotJob<TResult>}
+     */
+    function oneShot(worker, operation, payload, traceGeneration) {
+        const state = protocol.createState(traceGeneration);
+        const request = protocol.beginRequest(state, operation, payload);
+        /** @type {(() => void) | null} */
+        let cancelAction = null;
+        let settled = false;
+
+        /** @type {Promise<TResult | null>} */
+        const promise = new Promise(function(resolve, reject) {
+            /** @param {() => void} action */
+            function settle(action) {
+                if (settled) return;
+                settled = true;
+                cancelAction = null;
+                worker.terminate();
+                action();
+            }
+
+            cancelAction = function() {
+                settle(function() { resolve(null); });
+            };
+
+            worker.onmessage = /** @param {MessageEvent<TraceWorkerResponse<TResult>>} event */ function(
+                event
+            ) {
+                try {
+                    const response = event.data;
+                    const completion = protocol.completeResponse(state, response);
+                    if (!completion.accepted) {
+                        settle(function() {
+                            reject(new Error(
+                                'Trace worker response rejected: ' + completion.reason
+                            ));
+                        });
+                    } else if ('error' in response) {
+                        settle(function() { reject(responseError(response)); });
+                    } else {
+                        settle(function() { resolve(response.payload); });
+                    }
+                } catch (error) {
+                    settle(function() { reject(error); });
+                }
+            };
+            worker.onerror = /** @param {ErrorEvent} event */ function(event) {
+                settle(function() {
+                    reject(event.error instanceof Error
+                        ? event.error
+                        : new Error(event.message || 'Trace worker execution failed'));
+                });
+            };
+            worker.onmessageerror = function() {
+                settle(function() {
+                    reject(new Error('Trace worker returned an unreadable message'));
+                });
+            };
+            try {
+                worker.postMessage(request);
+            } catch (error) {
+                settle(function() { reject(error); });
+            }
+        });
+
+        return {
+            promise,
+            cancel: function() {
+                if (cancelAction) cancelAction();
+            }
+        };
+    }
+
+    return { oneShot };
+})(TraceWorkerProtocol);
+
+export { TraceWorkerJob, TraceWorkerProtocol, createTraceWorkerProtocol };

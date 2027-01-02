@@ -66,13 +66,17 @@ void CollectInterestingOrderingsFromJoinTree(
     TKqpStatsStore& kqpStats
 );
 
+// Optional per-search diagnostics. The caller must outlive the optimizer.
+struct TJoinSearchTrace;
+
 IOptimizerNew* MakeNativeOptimizerNew(
     IProviderContext& ctx,
     const TCBOSettings& settings,
     NYql::TExprContext& ectx,
     bool enableShuffleElimination,
     TSimpleSharedPtr<TOrderingsStateMachine> orderingsFSM = nullptr,
-    TTableAliasMap* tableAliases = nullptr
+    TTableAliasMap* tableAliases = nullptr,
+    TJoinSearchTrace* searchTrace = nullptr
 );
 
 } // namespace NKikimr::NKqp

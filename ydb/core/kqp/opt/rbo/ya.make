@@ -33,16 +33,19 @@ SRCS(
     explain/kqp_read_ranges_explain.cpp
     logical_renames.cpp
     rebind_consumers.cpp
+    traces/kqp_rbo_trace_columns.cpp
     traces/kqp_rbo_trace_format.cpp
     traces/kqp_rbo_trace.cpp
     traces/kqp_rbo_trace_log.cpp
     traces/kqp_rbo_trace_output.cpp
     traces/kqp_rbo_rule_trace.cpp
+    traces/kqp_rbo_yql_ast_trace.cpp
 )
 
 PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
+    library/cpp/string_utils/base64
     ydb/core/kqp/common
     ydb/core/kqp/common/udf_determinism
     ydb/core/kqp/opt/cbo

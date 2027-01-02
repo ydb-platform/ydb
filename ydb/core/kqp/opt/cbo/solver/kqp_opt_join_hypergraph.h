@@ -107,7 +107,7 @@ public:
     }
 
     /* For debug purposes */
-    TString String() {
+    TString String() const {
         TString res;
 
         TVector<TString> relNameByNodeId(Nodes_.size());

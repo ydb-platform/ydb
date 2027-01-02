@@ -19,6 +19,7 @@ namespace NKikimr {
 namespace NKqp {
 
 struct TKqpQueryRef;
+struct TRboTraceRequest;
 class TGenericPlanner;
 
 using TSqlVersion = ui16;
@@ -61,6 +62,7 @@ public:
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;
         TCompileTrace::TPtr CompileTrace;
+        std::shared_ptr<const TRboTraceRequest> RboTrace;
 
         TString ToString() const {
             return TStringBuilder() << "TPrepareSettings{"

@@ -10,7 +10,7 @@ if (typeof TextDecoder !== 'undefined') { cachedTextDecoder.decode(); };
 let cachedUint8Memory0 = null;
 
 function getUint8Memory0() {
-    if (cachedUint8Memory0 === null || cachedUint8Memory0.byteLength === 0) {
+    if (cachedUint8Memory0 === null || cachedUint8Memory0.buffer !== wasm.memory.buffer) {
         cachedUint8Memory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8Memory0;
@@ -62,7 +62,7 @@ function passArray8ToWasm0(arg, malloc) {
 let cachedInt32Memory0 = null;
 
 function getInt32Memory0() {
-    if (cachedInt32Memory0 === null || cachedInt32Memory0.byteLength === 0) {
+    if (cachedInt32Memory0 === null || cachedInt32Memory0.buffer !== wasm.memory.buffer) {
         cachedInt32Memory0 = new Int32Array(wasm.memory.buffer);
     }
     return cachedInt32Memory0;
@@ -576,13 +576,51 @@ function ensureInitialized() {
     if (!embeddedWasmBytes) throw new Error("Embedded Brotli decoder WASM is missing");
     initSync(embeddedWasmBytes);
 }
-function decode(input) {
+function decodeWithLimit(input, maximumOutputBytes) {
     ensureInitialized();
-    return brotli_dec(input);
+    maximumOutputBytes = Number(maximumOutputBytes);
+    if (!Number.isSafeInteger(maximumOutputBytes) || maximumOutputBytes < 0 ||
+            maximumOutputBytes >= 0xFFFFFFFF) {
+        throw new Error("Invalid Brotli output byte limit");
+    }
+    var stream = new BrotliDecStream();
+    var result = null;
+    try {
+        result = stream.dec(input, maximumOutputBytes + 1);
+        var code = result.code;
+        var outputBytes = stream.total_out();
+        if (code === BrotliStreamResultCode.NeedsMoreOutput ||
+                outputBytes > maximumOutputBytes) {
+            throw new Error("Decoded Brotli payload exceeds the byte limit");
+        }
+        if (code === BrotliStreamResultCode.NeedsMoreInput) {
+            throw new Error("Brotli payload is incomplete");
+        }
+        if (code !== BrotliStreamResultCode.ResultSuccess) {
+            throw new Error("Brotli payload could not be decoded");
+        }
+        if (result.input_offset !== input.byteLength) {
+            throw new Error("Brotli payload contains trailing bytes");
+        }
+        var output = result.buf;
+        if (output.byteLength !== outputBytes) {
+            throw new Error("Brotli decoder returned an inconsistent output size");
+        }
+        return output;
+    } finally {
+        if (result) result.free();
+        stream.free();
+    }
 }
 root.OptimizerTraceBrotliDecoder = {
-    decode: decode,
-    decompress: decode,
+    // The portable decoder has the same exports and output bounds as the Wasm module.
+    usePortableDecoder: function(instantiate) {
+        if (wasm !== undefined) return;
+        var imports = __wbg_get_imports().wbg;
+        imports.abort = function() { throw new Error("Brotli decoder aborted"); };
+        wasm = instantiate(imports);
+    },
+    decodeWithLimit: decodeWithLimit,
     setWasmBase64: setWasmBase64
 };
 })(typeof globalThis !== "undefined" ? globalThis : (typeof window !== "undefined" ? window : this));

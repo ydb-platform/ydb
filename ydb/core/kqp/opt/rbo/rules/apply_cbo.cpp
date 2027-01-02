@@ -22,25 +22,6 @@ namespace {
 
 const TString CboMissingStatsMessage = "Cost Based Optimizer could not be applied to this query: couldn't load statistics";
 
-void LogAndTraceJoinTree(
-    TRBOContext& ctx,
-    const char* title,
-    const std::shared_ptr<IBaseOptimizerNode>& joinTree)
-{
-    std::optional<std::string> formatted;
-    if (NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE)) {
-        formatted = FormatJoinTree(title, joinTree);
-        YQL_CLOG(TRACE, CoreDq) << *formatted;
-    }
-
-    if (!formatted && ctx.NeedToLog()) {
-        formatted = FormatJoinTree(title, joinTree);
-    }
-    if (formatted) {
-        AddCboDetailsTextTrace(ctx, title, *formatted);
-    }
-}
-
 } // anonymous namespace
 
 bool TOptimizeCBOTreeRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
@@ -91,12 +72,12 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
     auto joinTree = ConvertJoinTree(cboTree, ctx.TypeCtx, props.ColumnLineage, rels, leaves);
 
-    bool allRowStorage = std::any_of(
+    const bool hasRowStorageInput = std::any_of(
         rels.begin(),
         rels.end(),
         [](std::shared_ptr<TRelOptimizerNode>& r) { return r->Stats.StorageType == EStorageType::RowStorage; });
 
-    if (optLevel == 2 && allRowStorage) {
+    if (optLevel == 2 && hasRowStorageInput) {
         return input;
     }
 
@@ -121,49 +102,43 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     }
 
     auto hints = ctx.KqpCtx.GetOptimizerHints();
-    auto cboRunTiming = AddCboRunTrace(
+    auto cboRun = AddCboRunTrace(
         ctx,
-        props.InfoUnitRegistry,
-        joinTree,
         leaves,
         settings,
-        optLevel,
-        enableShuffleElimination,
-        useBlockHashJoin,
-        allRowStorage,
         hints,
         shuffleCtx ? shuffleCtx->FSM : nullptr);
 
     auto providerCtx = NOpt::TRBOProviderContext(ctx.KqpCtx, optLevel, useBlockHashJoin, props.ColumnLineage, ctx);
     auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(
         providerCtx, settings, ctx.ExprCtx,
-        enableShuffleElimination && canBuildShuffleCtx,
+        shuffleCtx.has_value(),
         shuffleCtx ? shuffleCtx->FSM : nullptr,
-        shuffleCtx ? &shuffleCtx->TableAliasMap : nullptr)
+        shuffleCtx ? &shuffleCtx->TableAliasMap : nullptr,
+        cboRun ? &cboRun->Search : nullptr)
     );
 
-    LogAndTraceJoinTree(ctx, "Converted join tree", joinTree);
+    YQL_CLOG(TRACE, CoreDq) << FormatJoinTree("Converted join tree", joinTree);
     prepareScope.reset();
 
     {
         // Exponential in the number of joins at worst, so it is a phase.
         TCompileTraceScope scope(trace, TCompileTraceLevels::Phase, "Search join order");
         YQL_PROFILE_SCOPE(TRACE, "CBO");
-        if (cboRunTiming) {
-            const auto startedAt = std::chrono::steady_clock::now();
-            joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
-            const auto finishedAt = std::chrono::steady_clock::now();
-            cboRunTiming->RuntimeNs = static_cast<ui64>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(finishedAt - startedAt).count());
-        } else {
-            joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
+        using TClock = std::chrono::steady_clock;
+        const auto start = cboRun ? TClock::now() : TClock::time_point{};
+        joinTree = opt->JoinSearch(joinTree, hints, &cboStats);
+        if (cboRun) {
+            cboRun->RuntimeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(TClock::now() - start).count();
         }
     }
 
-    LogAndTraceJoinTree(ctx, "Optimized join tree", joinTree);
+    YQL_CLOG(TRACE, CoreDq) << FormatJoinTree("Optimized join tree", joinTree);
 
     TCompileTraceScope rebuildScope(trace, TCompileTraceLevels::Detail, "Rebuild joins in join order");
-    return ConvertOptimizedTree(joinTree, leaves, cboTree->Pos, ctx.ExprCtx, props);
+    auto result = ConvertOptimizedTree(joinTree, leaves, cboTree->Pos, ctx.ExprCtx, props);
+    if (cboRun) cboRun->Result = result;
+    return result;
 }
 
 } // namespace NKikimr::NKqp

@@ -6,80 +6,138 @@ SRCS(
     cpp/optimizer_trace_output.cpp
 )
 
-CFLAGS(
-    -DOPTIMIZER_TRACE_ENABLE_BROTLI
-)
-
 RUN_PYTHON3(
-    ${ARCADIA_ROOT}/build/scripts/cat.py
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/vendor/graphlib/graphlib.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/vendor/dagre/dagre.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/00_trace_worker_protocol.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/01_trace_data.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/02_trace_inspector.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/03_trace_state.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/04_core_services.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/05_trace_search_worker.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/06_icons.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/07_action_context.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/08_actions.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/09_info_target_controller.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/10_info_graph_model.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/11_action_events.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/12_runtime.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/13_layout_model.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/14_virtual_rows.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/15_trace_viewport_anchor.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/16_html_shell.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/17_plan_tree_rendering.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/18_rule_panels_lazy.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/19_fullscreen_overlay.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/20_display_navigation_controls.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/21_search.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/22_diff_ui.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/23_tree_diff.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/24_diff_renderer.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/25_resize.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/26_wheel_scroll.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/27_runtime_reset.js
-        ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/js/28_bootstrap.js
+    ${ARCADIA_ROOT}/ydb/core/kqp/opt/rbo/html_log/tools/assemble_viewer.py
     IN
-        js/vendor/graphlib/graphlib.js
-        js/vendor/dagre/dagre.js
         js/00_trace_worker_protocol.js
+        js/01_plan_graph.js
         js/01_trace_data.js
-        js/02_trace_inspector.js
+        js/01_trace_decode.js
+        js/01_trace_decode_repository.js
+        js/01_trace_document.js
+        js/02_trace_store.js
         js/03_trace_state.js
         js/04_core_services.js
+        js/04_graph_changes.js
+        js/04_plan_changes.js
+        js/04_plan_diff.js
+        js/04_search_matches.js
         js/05_trace_search_worker.js
         js/06_icons.js
-        js/07_action_context.js
+        js/06_syntax.js
+        js/07_layout_command_port.js
+        js/08_action_00_context.js
+        js/08_action_10_layout.js
+        js/08_action_20_detail.js
+        js/08_action_30_fullscreen_navigation.js
+        js/08_action_40_diff.js
+        js/08_action_50_top_bar.js
+        js/08_action_60_search.js
+        js/08_action_70_trace.js
+        js/08_action_80_theme_tree.js
+        js/08_action_85_plan.js
         js/08_actions.js
         js/09_info_target_controller.js
         js/10_info_graph_model.js
-        js/11_action_events.js
+        js/10_info_graph_navigation.js
+        js/10_info_hypergraph.js
+        js/11_action_contracts.js
+        js/11_action_drags.js
+        js/11_action_hover.js
+        js/11_action_router.js
+        js/11_pointer_drag.js
         js/12_runtime.js
+        js/12_runtime_jobs.js
+        js/12_trace_access.js
+        js/12_trace_field_preferences.js
+        js/12_trace_geometry.js
+        js/12_trace_selection.js
+        js/12_view_sessions.js
         js/13_layout_model.js
-        js/14_virtual_rows.js
+        js/13_layout_updates.js
+        js/14_projection_state.js
+        js/14_rule_row_projection.js
+        js/14_rule_session_panes.js
+        js/14_virtual_reconcile.js
+        js/14_virtual_scroll_projection.js
+        js/14_virtual_update.js
         js/15_trace_viewport_anchor.js
         js/16_html_shell.js
-        js/17_plan_tree_rendering.js
-        js/18_rule_panels_lazy.js
+        js/16_search_markup.js
+        js/16_top_bar_popovers.js
+        js/17_plan_alignment.js
+        js/17_plan_dagre_layout.js
+        js/17_plan_diff_projection.js
+        js/17_plan_follow.js
+        js/17_plan_graph_layout.js
+        js/17_plan_graph_projection.js
+        js/17_plan_graph_view.js
+        js/17_plan_neighbor_projection.js
+        js/17_plan_neighborhood.js
+        js/17_plan_runtime.js
+        js/17_plan_text_export.js
+        js/17_plan_toolbar.js
+        js/17_plan_view.js
+        js/17_plan_view_state.js
+        js/17_text_view.js
+        js/17_tree_dom.js
+        js/17_tree_model.js
+        js/17_tree_outline.js
+        js/17_tree_projection.js
+        js/17_tree_references.js
+        js/17_tree_runtime.js
+        js/17_tree_view.js
+        js/18_rule_features.js
+        js/18_rule_graph_changes.js
+        js/18_rule_info_projection.js
+        js/18_rule_panel_projection.js
+        js/18_rule_panel_state.js
+        js/18_rule_payload_render.js
+        js/18_rule_payloads.js
+        js/18_rule_render_scheduler.js
+        js/18_rule_render_status.js
+        js/18_rule_ui_controls.js
+        js/18_rule_ui_fullscreen.js
+        js/18_rule_ui_info.js
         js/19_fullscreen_overlay.js
         js/20_display_navigation_controls.js
-        js/21_search.js
-        js/22_diff_ui.js
-        js/23_tree_diff.js
-        js/24_diff_renderer.js
-        js/25_resize.js
-        js/26_wheel_scroll.js
+        js/21_runtime_search.js
+        js/21_search_projection.js
+        js/21_search_query.js
+        js/21_search_results.js
+        js/21_search_ui.js
+        js/22_diff_lifecycle.js
+        js/22_diff_runtime.js
+        js/22_diff_state.js
+        js/22_diff_view_arrows.js
+        js/22_diff_view_projection.js
+        js/22_diff_worker.js
+        js/25_host_resize.js
+        js/25_rule_resize_drag.js
+        js/26_scroll_state.js
+        js/26_trace_scrollbar.js
+        js/26_trace_wheel.js
+        js/27_initial_views.js
         js/27_runtime_reset.js
+        js/27_trace_reload.js
+        js/27_viewer_commands.js
         js/28_bootstrap.js
+        js/trace_view.css
+        js/vendor/sha256.json
+        js/vendor/brotli_dec_wasm/LICENSE-MIT
+        js/vendor/brotli_dec_wasm/brotli_dec_wasm_bg.wasm
+        js/vendor/brotli_dec_wasm/brotli_decoder.js
+        js/vendor/brotli_dec_wasm/portable.min.js
+        js/vendor/dagre/dagre.min.js
+        js/vendor/geist/geist-mono.woff2
+        js/vendor/geist/geist-sans.woff2
+        js/vendor/tombolo/index.mjs
     STDOUT optimizer_trace.js
 )
 
 RESOURCE(
     ${BINDIR}/optimizer_trace.js /ydb/core/kqp/opt/rbo/optimizer_trace.js
+    js/favicon.svg /ydb/core/kqp/opt/rbo/favicon.svg
     js/trace_view.css /ydb/core/kqp/opt/rbo/optimizer_trace.css
     js/vendor/brotli_dec_wasm/brotli_decoder.js /ydb/core/kqp/opt/rbo/brotli_decoder.js
     js/vendor/brotli_dec_wasm/brotli_dec_wasm_bg.wasm /ydb/core/kqp/opt/rbo/brotli_dec_wasm_bg.wasm
@@ -94,3 +152,5 @@ PEERDIR(
 )
 
 END()
+
+RECURSE_FOR_TESTS(ut)

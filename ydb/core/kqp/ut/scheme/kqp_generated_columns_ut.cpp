@@ -7702,7 +7702,7 @@ Y_UNIT_TEST_SUITE(GeneratedStoredStreamLookup) {
             )", "", TKikimrSettings(appConfig).SetWithSampleTables(false).SetInitFederatedQuerySetupFactory(true));
             fixture.Exec(R"(
                 CREATE EXTERNAL TABLE TestTable (payload Uint64)
-                    WITH (DATA_SOURCE="/Root/ExternalSource", LOCATION="/");
+                    WITH (DATA_SOURCE="/Root/ExternalSource", VALIDATE="false", LOCATION="/");
             )");
 
             fixture.Rejects("ALTER TABLE TestTable ADD COLUMN v Uint64 AS (payload + 1ul);",

@@ -89,6 +89,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE = "/Root/physical/DataSource",
+                VALIDATE = "false",
                 LOCATION = "/Root/physical/objects/",
                 FORMAT = "csv_with_names",
                 COMPRESSION = "gzip"
@@ -160,6 +161,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 ) WITH (
                     DATA_SOURCE=")" << externalDataSourceName
                                           << R"(",
+                    VALIDATE="false",
                     LOCATION="/"
                 );)";
             auto result = session.ExecuteSchemeQuery(query).GetValueSync();
@@ -189,6 +191,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 ) WITH (
                     DATA_SOURCE=")" << externalDataSourceName
                                           << R"(",
+                    VALIDATE="false",
                     LOCATION="/other/location/"
                 );)";
             auto result = queryClient.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
@@ -251,6 +254,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 Value String
             ) WITH (
                 DATA_SOURCE="/Root/ExternalDataSource",
+                VALIDATE="false",
                 LOCATION="/"
             );)";
         auto result = session.ExecuteSchemeQuery(query).GetValueSync();
@@ -323,6 +327,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 ) WITH (
                     DATA_SOURCE=")" << externalDataSourceName
                                           << R"(",
+                    VALIDATE="false",
                     LOCATION="/"
                 );)";
             auto result = session.ExecuteSchemeQuery(query).GetValueSync();
@@ -394,6 +399,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
             ) WITH (
                 DATA_SOURCE=")" << externalDataSourceName
                                       << R"(",
+                VALIDATE="false",
                 LOCATION="/folder1/",
                 FORMAT="json_as_string",
                 `projection.enabled`="true",
@@ -450,6 +456,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
             ) WITH (
                 DATA_SOURCE=")" << externalDataSourceName
                                       << R"(",
+                VALIDATE="false",
                 LOCATION="/folder1/",
                 FORMAT="json_as_string",
                 `projection.enabled`="true",
@@ -505,6 +512,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 ) WITH (
                     DATA_SOURCE=")" << externalDataSourceName
                                           << R"(",
+                    VALIDATE="false",
                     LOCATION="/"
                 );)";
             auto result = session.ExecuteSchemeQuery(query).GetValueSync();
@@ -531,6 +539,7 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
                 ) WITH (
                     DATA_SOURCE=")" << externalDataSourceName
                                           << R"(",
+                    VALIDATE="false",
                     LOCATION="/"
                 );)";
             auto result = session.ExecuteSchemeQuery(query).GetValueSync();

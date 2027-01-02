@@ -31,6 +31,7 @@ class TestExternalTables:
         client.create_external_table(
             name=storage_binding_name,
             path="path1/",
+            validate=False,
             format="csv_with_names",
             data_source=data_source,
             columns=[fooType, barType],
@@ -80,6 +81,7 @@ class TestExternalTables:
         client.create_external_table(
             name=storage_binding_name,
             path="path2/",
+            validate=False,
             format="csv_with_names",
             data_source=data_source,
             columns=[fooType, barType],
@@ -229,6 +231,7 @@ class TestExternalTables:
         binding_response = client.create_external_table(
             name=unique_prefix + "my_binding",
             path="fruits.csv",
+            validate=False,
             format="raw",
             data_source=connection_response.name,
             columns=[],

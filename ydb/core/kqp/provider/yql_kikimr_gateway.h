@@ -1417,6 +1417,7 @@ struct TCreateExternalTableSettings {
     TVector<TString> ColumnOrder;
     TMap<TString, TKikimrColumnMetadata> Columns;
     TVector<std::pair<TString, TString>> SourceTypeParameters;
+    std::optional<NKikimrSchemeOp::TApplyIf> ValidationGuard;
 };
 
 struct TAlterTopicSettings {

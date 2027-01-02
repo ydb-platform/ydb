@@ -157,12 +157,19 @@ struct TListError {
 
 using TListResult = std::variant<TListEntries, TListError>;
 
+enum class EListingMode {
+    Read,
+    ValidateFile,
+    ValidateDirectory,
+};
+
 struct TListingRequest {
     TString Url;
     TS3Credentials Credentials;
     TString Pattern;
     ES3PatternType PatternType = ES3PatternType::Wildcard;
     TString Prefix;
+    EListingMode Mode = EListingMode::Read;
 };
 
 IOutputStream& operator<<(IOutputStream& stream, const TListingRequest& request);

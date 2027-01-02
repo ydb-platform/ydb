@@ -93,6 +93,6 @@ class TestS3SqlApi:
     def test_insert_query(self, s3, client, unique_prefix):
         name, columns = self.prepare(s3, client, unique_prefix)
         target = unique_prefix + 'output'
-        client.create_external_table(target, 'output/', 'csv_with_names', unique_prefix + 'source', columns)
+        client.create_external_table(target, 'output/', 'csv_with_names', unique_prefix + 'source', columns, validate=False)
         assert client.query(f'INSERT INTO `{target}` SELECT * FROM `{name}`;') == []
         assert client.query(f'SELECT COUNT(*) AS count FROM `{target}`;')[0].rows[0]['count'] == 3

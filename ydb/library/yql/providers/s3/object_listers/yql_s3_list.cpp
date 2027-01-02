@@ -330,17 +330,38 @@ private:
             YQL_CLOG(DEBUG, ProviderS3) << "[TS3Lister::OnDiscovery] Gateway disappeared";
             throw yexception() << "Gateway disappeared";
         }
+        const bool validating = ctx.ListingRequest.Mode != EListingMode::Read;
+        const auto status = result.Content.HttpResponseCode;
+        if (validating && !result.Issues && (status >= 500 || status == 429 || status == 408)) {
+            result.Issues.AddIssue(TStringBuilder() << "S3 listing failed with HTTP " << status);
+        }
         if (!result.Issues) {
             auto xmlString = result.Content.Extract();
-            const NXml::TDocument xml(xmlString, NXml::TDocument::String);
-            auto parsedResponse = ParseListObjectV2Response(xml, ctx.RequestId);
+            TS3ListObjectV2Response parsedResponse;
+            try {
+                const NXml::TDocument xml(xmlString, NXml::TDocument::String);
+                parsedResponse = ParseListObjectV2Response(xml, ctx.RequestId);
+            } catch (const std::exception& e) {
+                if (validating) {
+                    throw yexception() << "S3 listing failed with HTTP " << status << ": " << e.what();
+                }
+                throw;
+            }
+            if (validating && status != 200) {
+                throw yexception() << "S3 listing failed with HTTP " << status;
+            }
+            if (validating && parsedResponse.IsTruncated
+                && (!parsedResponse.ContinuationToken || !*parsedResponse.ContinuationToken
+                    || parsedResponse.ContinuationToken == ctx.ContinuationToken)) {
+                throw yexception() << "Invalid S3 continuation token";
+            }
             YQL_CLOG(DEBUG, ProviderS3) << "[TS3Lister] Listing of " << ctx.ListingRequest.Url << ctx.ListingRequest.Prefix << ": have "
                                         << ctx.Output->Size() << " entries, got another " << parsedResponse.KeyCount << " entries, request id: ["
                                         << ctx.RequestId << "]";
 
             auto earlyStop = false;
             for (const auto& content : parsedResponse.Contents) {
-                if (content.Path.EndsWith('/')) {
+                if (content.Path.EndsWith('/') && ctx.ListingRequest.Mode != EListingMode::ValidateDirectory) {
                     // skip 'directories'
                     continue;
                 }

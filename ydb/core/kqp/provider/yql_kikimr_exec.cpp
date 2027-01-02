@@ -4,6 +4,7 @@
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/docapi/traits.h>
+#include <ydb/core/kqp/provider/external_table_validation.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
@@ -31,6 +32,8 @@
 #include <yql/essentials/providers/result/expr_nodes/yql_res_expr_nodes.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/utils/log/log.h>
+
+#include <library/cpp/threading/future/core/coroutine_traits.h>
 
 #include <type_traits>
 
@@ -1859,10 +1862,22 @@ public:
     TKiSinkCallableExecutionTransformer(
         TIntrusivePtr<IKikimrGateway> gateway,
         TIntrusivePtr<TKikimrSessionContext> sessionCtx,
-        TIntrusivePtr<IKikimrQueryExecutor> queryExecutor)
+        TIntrusivePtr<IKikimrQueryExecutor> queryExecutor,
+        const NKikimr::NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory)
         : Gateway(gateway)
         , SessionCtx(sessionCtx)
-        , QueryExecutor(queryExecutor) {}
+        , QueryExecutor(queryExecutor)
+        , ExternalSourceFactory(externalSourceFactory) {}
+
+    ~TKiSinkCallableExecutionTransformer() override {
+        ValidationCancellation.request_stop();
+    }
+
+    void Rewind() override {
+        ValidationCancellation.request_stop();
+        ValidationCancellation = std::stop_source(std::nostopstate);
+        TAsyncCallbackTransformer::Rewind();
+    }
 
     std::pair<TStatus, TAsyncTransformCallbackFuture> CallbackTransform(const TExprNode::TPtr& input,
         TExprNode::TPtr& output, TExprContext& ctx)
@@ -1964,11 +1979,9 @@ public:
             NThreading::TFuture<IKikimrGateway::TGenericResult> future;
             bool isColumn = (table.Metadata->StoreType == EStoreType::Column);
             bool existingOk = (maybeCreate.ExistingOk().Cast().Value() == "1");
-            bool replaceIfExists = (maybeCreate.ReplaceIfExists().Cast().Value() == "1");
             switch (tableTypeItem) {
                 case ETableType::ExternalTable: {
-                    future = Gateway->CreateExternalTable(cluster,
-                        ParseCreateExternalTableSettings(maybeCreate.Cast(), table.Metadata->TableSettings), true, existingOk, replaceIfExists);
+                    future = CreateExternalTable(cluster, maybeCreate.Cast(), table.Metadata->TableSettings);
                     break;
                 }
                 case ETableType::TableStore: {
@@ -4750,9 +4763,67 @@ private:
     }
 
 private:
+    TFuture<IKikimrGateway::TGenericResult> CreateExternalTable(
+        TString cluster, TKiCreateTable create, const TTableSettings& tableSettings)
+    {
+        using TResult = IKikimrGateway::TGenericResult;
+        auto settings = ParseCreateExternalTableSettings(create, tableSettings);
+        const bool existingOk = create.ExistingOk().Value() == "1";
+        const bool replaceIfExists = create.ReplaceIfExists().Value() == "1";
+        std::optional<bool> validate;
+        TString partitionedBy;
+        auto& parameters = settings.SourceTypeParameters;
+        for (auto it = parameters.begin(); it != parameters.end();) {
+            const auto key = to_lower(it->first);
+            if (key == "partitioned_by") {
+                partitionedBy = it->second;
+            }
+            if (key != "validate") {
+                ++it;
+                continue;
+            }
+            if (validate) {
+                co_return ResultFromIssues<TResult>(TIssuesIds::KIKIMR_BAD_REQUEST, "Duplicate VALIDATE option", {});
+            }
+            const auto value = to_lower(it->second);
+            if (value != "true" && value != "false") {
+                co_return ResultFromIssues<TResult>(TIssuesIds::KIKIMR_BAD_REQUEST, "VALIDATE must be 'true' or 'false'", {});
+            }
+            validate = value == "true";
+            it = parameters.erase(it);
+        }
+
+        auto gateway = Gateway;
+        const bool validateLocation = validate.value_or(true);
+        if (SessionCtx->Query().PrepareOnly) {
+            // Defer I/O to execution. Keep ordinary prepared DDL usable by schema import.
+            if (!validateLocation) {
+                parameters.emplace_back("validate", "false");
+            }
+        } else if (validateLocation) {
+            const auto deadline = SessionCtx->Query().Deadlines.TimeoutAt;
+            if (!ValidationCancellation.stop_possible()) {
+                ValidationCancellation = std::stop_source();
+            }
+            auto result = co_await ValidateExternalTable(
+                existingOk && !replaceIfExists ? settings.ExternalTable : TString{},
+                settings.DataSourcePath, settings.Location, std::move(partitionedBy), ExternalSourceFactory,
+                [gateway, cluster](const TString& path, const IKikimrGateway::TLoadTableMetadataSettings& options) {
+                    return gateway->LoadTableMetadata(cluster, path, options);
+                }, {.Deadline = deadline ? deadline : TInstant::Max(), .Cancellation = ValidationCancellation.get_token()});
+            if (!result.Success()) {
+                co_return result;
+            }
+            settings.ValidationGuard = std::move(result.Guard);
+        }
+        co_return co_await gateway->CreateExternalTable(cluster, settings, true, existingOk, replaceIfExists);
+    }
+
     TIntrusivePtr<IKikimrGateway> Gateway;
     TIntrusivePtr<TKikimrSessionContext> SessionCtx;
     TIntrusivePtr<IKikimrQueryExecutor> QueryExecutor;
+    NKikimr::NExternalSource::IExternalSourceFactory::TPtr ExternalSourceFactory;
+    std::stop_source ValidationCancellation{std::nostopstate};
 };
 
 } // anonymous namespace
@@ -4768,9 +4839,10 @@ TAutoPtr<IGraphTransformer> CreateKiSourceCallableExecutionTransformer(
 TAutoPtr<IGraphTransformer> CreateKiSinkCallableExecutionTransformer(
     TIntrusivePtr<IKikimrGateway> gateway,
     TIntrusivePtr<TKikimrSessionContext> sessionCtx,
-    TIntrusivePtr<IKikimrQueryExecutor> queryExecutor)
+    TIntrusivePtr<IKikimrQueryExecutor> queryExecutor,
+    const NKikimr::NExternalSource::IExternalSourceFactory::TPtr& externalSourceFactory)
 {
-    return new TKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor);
+    return new TKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor, externalSourceFactory);
 }
 
 } // namespace NYql

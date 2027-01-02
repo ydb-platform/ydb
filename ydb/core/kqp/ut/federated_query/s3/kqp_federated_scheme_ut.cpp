@@ -17,6 +17,267 @@ using namespace NTestUtils;
 using namespace fmt::literals;
 
 Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
+    Y_UNIT_TEST(ExplainExternalTableLocationValidation) {
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        NScripting::TScriptingClient client(kikimr->GetDriver());
+        const auto result = client.ExplainYqlScript(R"sql(
+            CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
+                DATA_SOURCE="not_created_yet", LOCATION="missing/", FORMAT="raw"
+            );
+        )sql", NScripting::TExplainYqlRequestSettings().Mode(NScripting::ExplainYqlRequestMode::Plan)).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!kikimr->GetSchemeClient().DescribePath("/Root/validated_table").GetValueSync().IsSuccess());
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateExternalTable, UseQueryService) {
+        const TString bucket = UseQueryService ? "validate-location-query" : "validate-location-scheme";
+        CreateBucketWithObject(bucket, "data/file.json", TEST_CONTENT);
+        UploadObject(bucket, "empty/", "");
+        UploadObject(bucket, "nested/child/file.json", TEST_CONTENT);
+        UploadObject(bucket, "empty-file", "");
+        UploadObject(bucket, "dataset/year=2026/file.json", TEST_CONTENT);
+
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        auto queryClient = kikimr->GetQueryClient();
+        auto session = kikimr->GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto execute = [&](const TString& sql) -> NYdb::TStatus {
+            if constexpr (UseQueryService) {
+                return queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
+            } else {
+                return session.ExecuteSchemeQuery(sql).GetValueSync();
+            }
+        };
+        auto result = execute(fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE source WITH (
+                SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
+            );
+        )sql", GetBucketLocation(bucket)));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        size_t id = 0;
+        auto create = [&](const TString& location, const TString& validation, const TString& error = "") {
+            const TString name = TStringBuilder() << "table_" << id++;
+            auto result = execute(fmt::format(R"sql(
+                CREATE EXTERNAL TABLE {name} (data String NOT NULL) WITH (
+                    DATA_SOURCE="source", LOCATION="{location}", FORMAT="raw"{validation}
+                );
+            )sql", "name"_a = name, "location"_a = location,
+                "validation"_a = validation.empty() ? TString{} : TStringBuilder() << ", VALIDATE=\"" << validation << "\""));
+            const bool success = error.empty();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), success, result.GetIssues().ToString());
+            if (!success) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), error);
+            }
+            const auto description = kikimr->GetSchemeClient().DescribePath("/Root/" + name).GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(description.IsSuccess(), success, description.GetIssues().ToString());
+        };
+
+        for (const TString location : {"/data/file.json", "data/*.json", "data/", "nested/", "empty/", "empty-file", "/"}) {
+            create(location, "");
+        }
+        for (const TString location : {"/missing/", "data/missing.json", "data/*.csv", "data/file"}) {
+            create(location, "", "Location does not exist");
+        }
+        create("data/file.json", "true");
+        create("new-output/", "true", "Location does not exist");
+        create("new-output/", "false");
+        create("/", "yes", "VALIDATE must be 'true' or 'false'");
+        create("", "true", "Cannot read from empty path");
+        create("data/{", "true", "Invalid LOCATION");
+        // Disabling remote checks must still reject invalid local definitions.
+        create("data/{", "false", "invalid wildcard");
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE partitioned_table (data String NOT NULL, year Int64 NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="dataset", FORMAT="raw", PARTITIONED_BY="[year]"
+            );
+        )sql");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE duplicate_option (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", VALIDATE="false", validate="true"
+            );
+        )sql");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate VALIDATE");
+
+        if constexpr (UseQueryService) {
+            result = execute(R"sql(
+                CREATE EXTERNAL TABLE IF NOT EXISTS table_0 (data String NOT NULL) WITH (
+                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw"
+                );
+            )sql");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        const TString emptyBucket = bucket + "-empty";
+        CreateBucket(emptyBucket);
+        result = execute(fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE empty_source WITH (
+                SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
+            );
+            CREATE EXTERNAL TABLE empty_bucket_table (data String NOT NULL) WITH (
+                DATA_SOURCE="empty_source", LOCATION="/", FORMAT="raw"
+            );
+        )sql", GetBucketLocation(emptyBucket)));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateExternalTableMissingBucket, UseQueryService) {
+        const TString bucket = UseQueryService ? "missing-location-query" : "missing-location-scheme";
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        auto queryClient = kikimr->GetQueryClient();
+        auto session = kikimr->GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto execute = [&](const TString& sql) -> NYdb::TStatus {
+            if constexpr (UseQueryService) {
+                return queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
+            } else {
+                return session.ExecuteSchemeQuery(sql).GetValueSync();
+            }
+        };
+        auto result = execute(fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE source WITH (
+                SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
+            );
+        )sql", GetBucketLocation(bucket)));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="/", FORMAT="raw"
+            );
+        )sql");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "NoSuchBucket");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), GetBucketLocation(bucket));
+        UNIT_ASSERT(!kikimr->GetSchemeClient().DescribePath("/Root/validated_table").GetValueSync().IsSuccess());
+
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE unchecked_table (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="/", FORMAT="raw", validate="false"
+            );
+        )sql");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateExternalTableAwsSecrets, UseQueryService) {
+        const TString bucket = UseQueryService ? "location-aws-query" : "location-aws-scheme";
+        CreateBucketWithObject(bucket, "data.json", TEST_CONTENT);
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        auto queryClient = kikimr->GetQueryClient();
+        auto session = kikimr->GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto execute = [&](const TString& sql) -> NYdb::TStatus {
+            if constexpr (UseQueryService) {
+                return queryClient.ExecuteQuery(sql, TTxControl::NoTx()).GetValueSync();
+            } else {
+                return session.ExecuteSchemeQuery(sql).GetValueSync();
+            }
+        };
+        auto result = execute(fmt::format(R"sql(
+            CREATE SECRET access_key WITH (value="test-access-key");
+            CREATE SECRET secret_key WITH (value="test-secret-key");
+            CREATE EXTERNAL DATA SOURCE source WITH (
+                SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="AWS",
+                AWS_ACCESS_KEY_ID_SECRET_PATH="access_key",
+                AWS_SECRET_ACCESS_KEY_SECRET_PATH="secret_key", AWS_REGION="us-east-1"
+            );
+            CREATE EXTERNAL TABLE validated_table (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE="true"
+            );
+        )sql", GetBucketLocation(bucket)));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        result = execute("DROP SECRET secret_key;");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE missing_secret_table (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="data.json", FORMAT="raw", VALIDATE="true"
+            );
+        )sql");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "secret_key");
+        UNIT_ASSERT(!kikimr->GetSchemeClient().DescribePath("/Root/missing_secret_table").GetValueSync().IsSuccess());
+
+        // Opting out skips credential resolution as well as S3 location checks.
+        result = execute(R"sql(
+            CREATE EXTERNAL TABLE unchecked_table (data String NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw", validate="false"
+            );
+        )sql");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        if constexpr (UseQueryService) {
+            // An existing table must not require another remote check or available secrets.
+            result = execute(R"sql(
+                CREATE EXTERNAL TABLE IF NOT EXISTS validated_table (data String NOT NULL) WITH (
+                    DATA_SOURCE="source", LOCATION="missing/", FORMAT="raw"
+                );
+            )sql");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+    }
+
+    Y_UNIT_TEST(ValidateExternalTableUnsupportedAuth) {
+        auto kikimr = NTestUtils::MakeKikimrRunner();
+        auto client = kikimr->GetQueryClient();
+        auto result = client.ExecuteQuery(R"sql(
+            CREATE SECRET password_secret WITH (value="test-password");
+            CREATE EXTERNAL DATA SOURCE pg_source WITH (
+                SOURCE_TYPE="PostgreSQL", LOCATION="localhost:5432", AUTH_METHOD="BASIC",
+                LOGIN="reader", PASSWORD_SECRET_PATH="password_secret", DATABASE_NAME="db"
+            );
+        )sql", TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        result = client.ExecuteQuery(R"sql(
+            CREATE EXTERNAL TABLE unsupported (data String NOT NULL) WITH (
+                DATA_SOURCE="pg_source", LOCATION="missing/", FORMAT="raw"
+            );
+        )sql", TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "only supported for ObjectStorage");
+    }
+
+    Y_UNIT_TEST(ValidateExternalTableReplacement) {
+        const TString bucket = "validate-location-replace";
+        CreateBucketWithObject(bucket, "original.json", TEST_CONTENT);
+        UploadObject(bucket, "replacement.json", R"({"key":"3","value":"replacement"})");
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableReplaceIfExistsForExternalEntities(true);
+        auto kikimr = NTestUtils::MakeKikimrRunner(config);
+        auto client = kikimr->GetQueryClient();
+        auto result = client.ExecuteQuery(fmt::format(R"sql(
+            CREATE EXTERNAL DATA SOURCE source WITH (
+                SOURCE_TYPE="ObjectStorage", LOCATION="{}", AUTH_METHOD="NONE"
+            );
+            CREATE EXTERNAL TABLE validated_table (key Utf8 NOT NULL, value Utf8 NOT NULL) WITH (
+                DATA_SOURCE="source", LOCATION="original.json", FORMAT="json_each_row", VALIDATE="true"
+            );
+        )sql", GetBucketLocation(bucket)), TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        auto replace = [&](const TString& location) {
+            return client.ExecuteQuery(fmt::format(R"sql(
+                CREATE OR REPLACE EXTERNAL TABLE validated_table (key Utf8 NOT NULL, value Utf8 NOT NULL) WITH (
+                    DATA_SOURCE="source", LOCATION="{}", FORMAT="json_each_row"
+                );
+            )sql", location), TTxControl::NoTx()).GetValueSync();
+        };
+        auto checkRows = [&](size_t rows) {
+            auto read = client.ExecuteQuery("SELECT * FROM validated_table;", TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(read.GetResultSetParser(0).RowsCount(), rows);
+        };
+        checkRows(2);
+        result = replace("missing.json");
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Location does not exist");
+        checkRows(2);
+        result = replace("replacement.json");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        checkRows(1);
+    }
+
     Y_UNIT_TEST(ExternalTableDdl) {
         enum EEx {
             Empty,
@@ -153,6 +414,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                     DATA_SOURCE=")" << externalDataSourceName
                                                  << R"(",
                     LOCATION="/",
+                    VALIDATE="false",
                     FORMAT="json_each_row"
                 );)";
             const auto& [success, issues] = queryExecuter(sql);
@@ -219,7 +481,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedSchemeTest) {
                 Value String
             ) WITH (
                 DATA_SOURCE="/Root/ExternalDataSource",
-                LOCATION="{"
+                LOCATION="{",
+                VALIDATE="false"
             );)";
         auto result = session.ExecuteSchemeQuery(query).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SCHEME_ERROR);

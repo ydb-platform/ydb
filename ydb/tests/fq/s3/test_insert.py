@@ -161,6 +161,7 @@ class TestS3(object):
         client.create_external_table(
             name=storage_sink_binding_name,
             path="dst/",
+            validate=False,
             format="json_list",
             compression="zstd",
             data_source=connection_response.name,
@@ -415,6 +416,7 @@ class TestS3(object):
         client.create_external_table(
             name=storage_binding_name,
             path=format + "/",
+            validate=False,
             format=format,
             data_source=connection_response.name,
             columns=[fooType, barType, dataType],
@@ -501,7 +503,7 @@ class TestS3(object):
         col = ydb.Column(name="data", type=ydb.Type(type_id=ydb.Type.PrimitiveTypeId.STRING))
         binding_name = unique_prefix + "empty_file_binding"
         client.create_external_table(
-            name=binding_name, path="empty_file_path/", format="raw", data_source=data_source, columns=[col]
+            name=binding_name, path="empty_file_path/", format="raw", data_source=data_source, columns=[col], validate=False
         )
 
         sql = f'''

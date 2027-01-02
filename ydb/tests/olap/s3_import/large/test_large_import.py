@@ -228,6 +228,7 @@ class TestLargeS3Import:
             ) WITH (
                 DATA_SOURCE="{self.external_sink_path}",
                 LOCATION="{output_path}",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)

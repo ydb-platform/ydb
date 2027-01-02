@@ -263,6 +263,7 @@ class TestTypesAndFormats(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source_name}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="{format}",
                 COMPRESSION="{compression}"
             );
@@ -418,6 +419,7 @@ class TestTypesAndFormats(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source_name}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)
@@ -566,6 +568,7 @@ class TestTypesAndFormats(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="{s3_source_name}",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)

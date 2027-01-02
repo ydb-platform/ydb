@@ -179,7 +179,9 @@ IActor* CreateKqpSchemeExecuter(
     bool temporary, bool createTmpDir, bool isCreateTableAs, TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
     bool expectsResult = false, TTxAllocatorState::TPtr txAlloc = nullptr,
     const TActorId& kqpTempTablesAgentActor = TActorId(), NWilson::TTraceId traceId = {},
-    TInstant deadline = TInstant::Max());
+    TInstant deadline = TInstant::Max(),
+    const TKqpFederatedQuerySetup* federatedQuerySetup = nullptr,
+    const NKikimrConfig::TQueryServiceConfig& queryServiceConfig = {});
 
 IActor* CreateKqpPublishChecksumExecuter(TKqpPhyTxHolder::TConstPtr tx, const TActorId& target, const TString& database,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline, TTxAllocatorState::TPtr alloc, bool streamResult,

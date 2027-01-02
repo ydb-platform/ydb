@@ -338,6 +338,7 @@ Pear,15,33'''
         binding_response = client.create_external_table(
             name=unique_prefix + "my_binding",
             path="hive_format",
+            validate=False,
             format="csv_with_names",
             data_source=connection_response.name,
             columns=[yearType, monthType, dayType, fruitType, priceType, intervalType],

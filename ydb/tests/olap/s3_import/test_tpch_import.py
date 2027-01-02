@@ -95,6 +95,7 @@ class TestS3TpchImport(S3ImportTestBase):
             ) WITH (
                 DATA_SOURCE="s3_source",
                 LOCATION="/test_folder/",
+                VALIDATE="false",
                 FORMAT="parquet"
             );
         """)

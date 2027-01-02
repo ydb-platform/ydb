@@ -26,6 +26,7 @@
 #include <arrow/io/memory.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/scheme/scheme.h>
+#include <library/cpp/threading/future/core/coroutine_traits.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
 #include <util/string/strip.h>
@@ -488,6 +489,58 @@ struct TObjectStorageExternalSource: public IExternalSource {
 
     virtual bool CanLoadDynamicMetadata() const override {
         return EnableInfer;
+    }
+
+    NThreading::TFuture<void> ValidateExternalTable(TMetadata meta, TValidationContext context) override {
+        using namespace NYql::NS3Lister;
+
+        ValidateHostname(HostnamePatterns, meta.DataSourceLocation);
+        const auto& location = meta.TableLocation;
+        if (const auto error = NYql::NS3::ValidateWildcards(location)) {
+            throw TExternalSourceException() << "Invalid LOCATION '" << location << "': " << error;
+        }
+
+        // Partitioned tables use LOCATION as a base prefix even without a trailing slash.
+        TString path = location;
+        if (path && !path.EndsWith('/') && meta.Attributes.contains("partitioned_by")) {
+            path += '/';
+        }
+        TListingRequest request{
+            .Url = meta.DataSourceLocation,
+            .Credentials = NYql::TS3Credentials(CredentialsFactory, BuildStructuredToken(meta)),
+        };
+        if (const auto error = NYql::NS3::BuildS3FilePattern(path, {}, {}, request)) {
+            throw TExternalSourceException() << *error;
+        }
+
+        const bool directory = path.EndsWith('/') && !NYql::NS3::HasWildcards(path);
+        request.Mode = directory ? EListingMode::ValidateDirectory : EListingMode::ValidateFile;
+        auto gateway = context.HttpGateway ? context.HttpGateway : NYql::IHTTPGateway::Make();
+        const auto delimiter = directory && !request.Url.StartsWith("file://") ? TMaybe<TString>("/") : Nothing();
+        // Keep DDL retries short even when the query has no deadline.
+        auto retryPolicy = NYql::GetHTTPDefaultRetryPolicy({.MaxRetries = 3});
+        auto lister = MakeS3Lister(gateway, retryPolicy, request, delimiter, AllowLocalFiles, ActorSystem);
+        const TString message = TStringBuilder() << "Failed to validate LOCATION '" << location << "' in '" << request.Url << "': ";
+        do {
+            if (context.Cancellation.stop_requested() || TInstant::Now() >= context.Deadline) {
+                throw TValidationTimeout() << message << "validation cancelled or timed out";
+            }
+
+            TListResult result;
+            try {
+                result = co_await NThreading::AsExtractingAwaitable(lister->Next());
+            } catch (const std::exception& e) {
+                throw TExternalSourceException() << message << e.what();
+            }
+            if (const auto* error = std::get_if<TListError>(&result)) {
+                throw TValidationUnavailable() << message << error->Issues.ToOneLineString();
+            }
+            // A successful listing proves the bucket exists, even if it is empty.
+            if ((directory && request.Prefix.empty()) || !std::get<TListEntries>(result).Empty()) {
+                co_return;
+            }
+        } while (lister->HasNext());
+        throw TExternalSourceException() << message << "Location does not exist or no objects match the location pattern";
     }
 
 private:

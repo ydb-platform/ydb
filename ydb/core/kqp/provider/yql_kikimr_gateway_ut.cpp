@@ -305,6 +305,7 @@ Y_UNIT_TEST_SUITE(KikimrIcGateway) {
                 Value String
             ) WITH (
                 DATA_SOURCE=")" << externalDataSourceName << R"(",
+                VALIDATE="false",
                 LOCATION="/"
             );)";
         auto result = session.ExecuteSchemeQuery(query).GetValueSync();
@@ -427,6 +428,7 @@ Y_UNIT_TEST_SUITE(KikimrIcGateway) {
                 Value String
             ) WITH (
                 DATA_SOURCE=")" << externalDataSourceName << R"(",
+                VALIDATE="false",
                 LOCATION="/"
             );)";
         auto result = session.ExecuteSchemeQuery(query).GetValueSync();

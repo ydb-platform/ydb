@@ -369,6 +369,7 @@ Y_UNIT_TEST(DescribeExternalObjectsWithRelativePaths) {
         );
         CREATE EXTERNAL TABLE `/Root/externalTable` (key Uint64) WITH (
             DATA_SOURCE = "/Root/externalDataSource",
+            VALIDATE = "false",
             LOCATION = "folder",
             FORMAT = "csv_with_names"
         );

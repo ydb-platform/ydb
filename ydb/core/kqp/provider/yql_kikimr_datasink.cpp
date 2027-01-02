@@ -576,8 +576,8 @@ public:
         , PhysicalOptProposalTransformer([sessionCtx] {
             return THolder<IGraphTransformer>(CreateKiPhysicalOptProposalTransformer(sessionCtx).Release());
         })
-        , CallableExecutionTransformer([gateway, sessionCtx, queryExecutor] {
-            return THolder<IGraphTransformer>(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor).Release());
+        , CallableExecutionTransformer([gateway, sessionCtx, queryExecutor, externalSourceFactory] {
+            return THolder<IGraphTransformer>(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor, externalSourceFactory).Release());
         })
         , DqTypeAnnTransformer([] {
             return NDq::CreateDqTypeAnnotationTransformer();

@@ -1206,6 +1206,9 @@ public:
 
             NKikimrSchemeOp::TExternalTableDescription& externalTableDesc = *schemeTx.MutableCreateExternalTable();
             NSchemeHelpers::FillCreateExternalTableColumnDesc(externalTableDesc, pathPair.second, settings);
+            if (settings.ValidationGuard) {
+                *schemeTx.AddApplyIf() = *settings.ValidationGuard;
+            }
             return SendSchemeRequest(ev.Release(), true);
         }
         catch (yexception& e) {

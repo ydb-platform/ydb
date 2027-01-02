@@ -5,7 +5,9 @@
 #include <ydb/core/kqp/gateway/actors/analyze_actor.h>
 #include <ydb/core/kqp/gateway/actors/scheme.h>
 #include <ydb/core/kqp/gateway/local_rpc/helper.h>
+#include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
+#include <ydb/core/kqp/provider/external_table_validation.h>
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 #include <ydb/core/protos/auth.pb.h>
@@ -15,6 +17,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/actors/async/timeout.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -85,6 +89,7 @@ class TKqpSchemeExecuter : public TActorBootstrapped<TKqpSchemeExecuter> {
             EvMakeTempDirResult,
             EvMakeSessionDirResult,
             EvMakeCTASDirResult,
+            EvExternalTableValidated,
         };
 
         struct TEvResult : public TEventLocal<TEvResult, EEv::EvResult> {
@@ -102,6 +107,10 @@ class TKqpSchemeExecuter : public TActorBootstrapped<TKqpSchemeExecuter> {
         struct TEvMakeCTASDirResult : public TEventLocal<TEvMakeCTASDirResult, EEv::EvMakeCTASDirResult> {
             IKqpGateway::TGenericResult Result;
         };
+
+        struct TEvExternalTableValidated : public TEventLocal<TEvExternalTableValidated, EEv::EvExternalTableValidated> {
+            NYql::TExternalTableValidationResult Result;
+        };
     };
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -113,7 +122,9 @@ public:
         const TString& database, TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& clientAddress,
         bool temporary, bool createTmpDir, bool isCreateTableAs, TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
         bool expectsResult, TTxAllocatorState::TPtr txAlloc,
-        const TActorId& kqpTempTablesAgentActor, NWilson::TTraceId traceId, TInstant deadline)
+        const TActorId& kqpTempTablesAgentActor, NWilson::TTraceId traceId, TInstant deadline,
+        const TKqpFederatedQuerySetup* federatedQuerySetup,
+        const NKikimrConfig::TQueryServiceConfig& queryServiceConfig)
         : PhyTx(phyTx)
         , QueryType(queryType)
         , QueryData(queryData)
@@ -136,6 +147,22 @@ public:
         YQL_ENSURE(RequestContext);
         YQL_ENSURE(PhyTx);
         YQL_ENSURE(PhyTx->GetType() == NKqpProto::TKqpPhyTx::TYPE_SCHEME);
+
+        if (federatedQuerySetup && PhyTx->GetSchemeOperation().HasCreateExternalTable()) {
+            const auto& patterns = queryServiceConfig.GetHostnamePatterns();
+            std::set<NYql::EDatabaseType> availableTypes;
+            for (const auto& type : queryServiceConfig.GetAvailableExternalDataSources()) {
+                if (const auto databaseType = NYql::DatabaseTypeFromString(type)) {
+                    availableTypes.insert(*databaseType);
+                }
+            }
+            ExternalSourceFactory = NExternalSource::CreateExternalSourceFactory(
+                std::vector<TString>(patterns.begin(), patterns.end()), TActivationContext::ActorSystem(),
+                federatedQuerySetup->S3GatewayConfig.GetGeneratorPathsLimit(), federatedQuerySetup->CredentialsFactory,
+                false, federatedQuerySetup->S3GatewayConfig.GetAllowLocalFiles(),
+                queryServiceConfig.GetAllExternalDataSourcesAreAvailable(), availableTypes);
+            HttpGateway = federatedQuerySetup->HttpGateway;
+        }
 
         ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(
             TxAlloc,
@@ -451,8 +478,24 @@ public:
                 break;
             }
             case NKqpProto::TKqpSchemeOperation::kCreateExternalTable: {
-                const auto& modifyScheme = schemeOp.GetCreateExternalTable();
-                ev->Record.MutableTransaction()->MutableModifyScheme()->CopyFrom(modifyScheme);
+                auto& scheme = *ev->Record.MutableTransaction()->MutableModifyScheme();
+                scheme.CopyFrom(schemeOp.GetCreateExternalTable());
+                auto& table = *scheme.MutableCreateExternalTable();
+                NKikimrExternalSources::TGeneral general;
+                if (table.GetSourceType() == "General" && general.ParseFromString(table.GetContent())) {
+                    // The provider only forwards an explicit opt-out. It is not a storage attribute.
+                    if (general.mutable_attributes()->erase("validate")) {
+                        table.SetContent(general.SerializeAsString());
+                        break;
+                    }
+                    TString partitionedBy;
+                    for (const auto& [key, value] : general.attributes()) {
+                        if (to_lower(key) == "partitioned_by") {
+                            partitionedBy = value;
+                        }
+                    }
+                    return ValidateExternalTable(std::move(ev), std::move(partitionedBy));
+                }
                 break;
             }
             case NKqpProto::TKqpSchemeOperation::kAlterExternalTable: {
@@ -735,6 +778,10 @@ public:
                 return;
         }
 
+        SendSchemeOperationRequest(std::move(ev));
+    }
+
+    void SendSchemeOperationRequest(THolder<TEvTxUserProxy::TEvProposeTransaction> ev) {
         auto promise = NewPromise<IKqpGateway::TGenericResult>();
 
         bool successOnNotExist = false;
@@ -777,6 +824,49 @@ public:
         });
 
         Become(&TKqpSchemeExecuter::ExecuteState);
+    }
+
+    void ValidateExternalTable(THolder<TEvTxUserProxy::TEvProposeTransaction> request, TString partitionedBy) {
+        using TReply = TEvPrivate::TEvExternalTableValidated;
+        Become(&TKqpSchemeExecuter::ExecuteState);
+        std::stop_source cancellation;
+        Y_DEFER { cancellation.request_stop(); };
+        try {
+            auto* actorSystem = TActivationContext::ActorSystem();
+            auto loader = std::make_shared<TKqpTableMetadataLoader>(TString{DefaultKikimrPublicClusterName},
+                actorSystem, nullptr, false, nullptr, std::nullopt, NWilson::TTraceId(TraceId));
+            auto& scheme = *request->Record.MutableTransaction()->MutableModifyScheme();
+            const auto& table = scheme.GetCreateExternalTable();
+            const bool ifNotExists = !scheme.GetFailedOnAlreadyExists() && !scheme.GetReplaceIfExists();
+            auto validation = NYql::ValidateExternalTable(
+                ifNotExists ? JoinPath({scheme.GetWorkingDir(), table.GetName()}) : TString{},
+                table.GetDataSourcePath(), table.GetLocation(), std::move(partitionedBy), ExternalSourceFactory,
+                [loader, database = Database, userToken = UserToken](const TString& path, const IKqpGateway::TLoadTableMetadataSettings& settings) {
+                    return loader->LoadTableMetadata(TString{DefaultKikimrPublicClusterName}, path, settings, database, userToken);
+                }, {.Deadline = Deadline, .Cancellation = cancellation.get_token(), .HttpGateway = HttpGateway});
+            const auto cookie = AllocateWaitCookie();
+            validation.Subscribe([actorSystem, selfId = SelfId(), cookie](const TFuture<NYql::TExternalTableValidationResult>& future) {
+                auto ev = MakeHolder<TReply>();
+                ev->Result = future.GetValue();
+                actorSystem->Send(selfId, ev.Release(), 0, cookie);
+            });
+            auto reply = co_await WithDeadline(Deadline, [cookie]() -> NActors::async<TReply::TPtr> {
+                co_return co_await ActorWaitForEvent<TReply>(cookie);
+            });
+            if (!reply || TAppData::TimeProvider->Now() >= Deadline) {
+                ReplyErrorAndDie(Ydb::StatusIds::TIMEOUT, "External table validation timed out");
+                co_return;
+            }
+            auto& result = (*reply)->Get()->Result;
+            if (!result.Success()) {
+                ReplyErrorAndDie(GetYdbStatus(result), result.Issues());
+                co_return;
+            }
+            *scheme.AddApplyIf() = std::move(result.Guard);
+            SendSchemeOperationRequest(std::move(request));
+        } catch (const std::exception& e) {
+            ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, e.what());
+        }
     }
 
     void MakeObjectRequest() {
@@ -1576,6 +1666,8 @@ private:
     const TActorId KqpTempTablesAgentActor;
     const NWilson::TTraceId TraceId;
     const TInstant Deadline;
+    NExternalSource::IExternalSourceFactory::TPtr ExternalSourceFactory;
+    NYql::IHTTPGateway::TPtr HttpGateway;
     TString KillSessionId;
     TActorId AnalyzeActorId;
 };
@@ -1589,12 +1681,15 @@ IActor* CreateKqpSchemeExecuter(
     bool temporary, bool createTmpDir, bool isCreateTableAs,
     TString tempDirName, TIntrusivePtr<TUserRequestContext> ctx,
     bool expectsResult, TTxAllocatorState::TPtr txAlloc, const TActorId& kqpTempTablesAgentActor,
-    NWilson::TTraceId traceId, TInstant deadline)
+    NWilson::TTraceId traceId, TInstant deadline,
+    const TKqpFederatedQuerySetup* federatedQuerySetup,
+    const NKikimrConfig::TQueryServiceConfig& queryServiceConfig)
 {
     return new TKqpSchemeExecuter(
         phyTx, queryType, queryData, target, requestType, database, userToken, clientAddress,
         temporary, createTmpDir, isCreateTableAs, tempDirName, std::move(ctx),
-        expectsResult, std::move(txAlloc), kqpTempTablesAgentActor, std::move(traceId), deadline);
+        expectsResult, std::move(txAlloc), kqpTempTablesAgentActor, std::move(traceId), deadline,
+        federatedQuerySetup, queryServiceConfig);
 }
 
 } // namespace NKikimr::NKqp

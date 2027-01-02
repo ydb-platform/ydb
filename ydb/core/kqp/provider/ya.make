@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    external_table_validation.cpp
     read_attributes_utils.cpp
     rewrite_io_utils.cpp
     sql_path_aliases.cpp

@@ -2579,7 +2579,7 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             def create_external_table(path, location):
                 pool.execute_with_retries(f"""
                     CREATE EXTERNAL TABLE `{path}` (event_id Uint64, payload Utf8) WITH (
-                        DATA_SOURCE = "{source}", LOCATION = "{location}", FORMAT = "csv_with_names"
+                        DATA_SOURCE = "{source}", VALIDATE = "false", LOCATION = "{location}", FORMAT = "csv_with_names"
                     );
                 """)
 

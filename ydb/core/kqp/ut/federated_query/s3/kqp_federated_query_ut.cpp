@@ -788,6 +788,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="{write_source}",
+                VALIDATE="false",
                 LOCATION="{write_object}",
                 FORMAT="tsv_with_names"
             );
@@ -920,6 +921,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     value Utf8 NOT NULL
                 ) WITH (
                     DATA_SOURCE="{write_source}",
+                    VALIDATE="false",
                     LOCATION="{write_object}",
                     FORMAT="tsv_with_names"
                 );
@@ -956,6 +958,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     value Utf8 NOT NULL
                 ) WITH (
                     DATA_SOURCE="{write_source}",
+                    VALIDATE="false",
                     LOCATION="{write_object}",
                     FORMAT="tsv_with_names"
                 );
@@ -1001,6 +1004,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     value String NOT NULL
                 ) WITH (
                     DATA_SOURCE="{write_source1}",
+                    VALIDATE="false",
                     LOCATION="{write_object}",
                     FORMAT="tsv_with_names"
                 );
@@ -1009,6 +1013,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     value String NOT NULL
                 ) WITH (
                     DATA_SOURCE="{write_source2}",
+                    VALIDATE="false",
                     LOCATION="{write_object}",
                     FORMAT="tsv_with_names"
                 );
@@ -1075,6 +1080,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="{read_source}",
+                VALIDATE="false",
                 LOCATION="{read_object}",
                 FORMAT="json_each_row"
             );
@@ -1393,6 +1399,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="{write_source}",
+                VALIDATE="false",
                 LOCATION="{write_object}",
                 FORMAT="json_each_row"
             );
@@ -2385,6 +2392,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 value String NOT NULL,
             ) WITH (
                 DATA_SOURCE="{source}",
+                VALIDATE="false",
                 LOCATION="/{location_table1}/",
                 FORMAT="csv_with_names"
             );
@@ -2394,6 +2402,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 year String NOT NULL
             ) WITH (
                 DATA_SOURCE="{source}",
+                VALIDATE="false",
                 LOCATION="/{location_table2}/",
                 FORMAT="csv_with_names",
                 PARTITIONED_BY="['year']"
@@ -3400,6 +3409,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     month Int32 NOT NULL
                 ) WITH (
                     DATA_SOURCE="{external_source}",
+                    VALIDATE="false",
                     LOCATION="path/",
                     FORMAT="json_each_row"
                 );)", "external_source"_a = externalDataSourceName, "external_table"_a = externalTableName,
@@ -3423,6 +3433,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     monthx String NOT NULL
                 ) WITH (
                     DATA_SOURCE="{external_source}",
+                    VALIDATE="false",
                     LOCATION="path/",
                     FORMAT="json_each_row"
                 );)", "external_source"_a = externalDataSourceName, "external_table"_a = externalTableName), TTxControl::NoTx())
@@ -3462,6 +3473,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     month Int32 NOT NULL
                 ) WITH (
                     DATA_SOURCE="{external_source}",
+                    VALIDATE="false",
                     LOCATION="path/",
                     FORMAT="json_each_row"
                 );)", "external_source"_a = externalDataSourceName, "external_table"_a = externalTableName,
@@ -3656,6 +3668,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                 value Utf8 NOT NULL
             ) WITH (
                 DATA_SOURCE="{ds}",
+                VALIDATE="false",
                 LOCATION="{obj}",
                 FORMAT="tsv_with_names"
             );
@@ -3768,6 +3781,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQuery) {
                     value Utf8 NOT NULL
                 ) WITH (
                     DATA_SOURCE = "{external_source}",
+                    VALIDATE = "false",
                     LOCATION = "/write-path/",
                     FORMAT = "json_each_row"
                 );)", "external_source"_a = externalDataSourceName, "external_table"_a = externalTableName,

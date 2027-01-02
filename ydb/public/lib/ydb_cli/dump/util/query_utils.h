@@ -1,16 +1,24 @@
 #pragma once
 
-#include <util/generic/string.h>
+#include <yql/essentials/parser/lexer_common/lexer.h>
 
+#include <util/generic/string.h>
+#include <util/generic/vector.h>
+
+#include <optional>
 #include <string>
 #include <string_view>
 
+namespace google::protobuf {
+class Message;
+}
+
 namespace NYql {
-    class TIssues;
+class TIssues;
 }
 
 namespace NSQLv1Generated {
-    class TRule_sql_query;
+class TRule_sql_query;
 }
 
 namespace NYdb::NDump {
@@ -20,16 +28,31 @@ struct TSecretSetting {
     TString Value;
 };
 
-bool SqlToProtoAst(const TString& queryStr, NSQLv1Generated::TRule_sql_query& queryProto, NYql::TIssues& issues);
 bool Format(const TString& query, TString& formattedQuery, NYql::TIssues& issues);
 
-bool ValidateTableRefs(const NSQLv1Generated::TRule_sql_query& query, NYql::TIssues& issues);
+struct TQueryTokens {
+    NSQLTranslation::TParsedTokenList Tokens;
+    bool AnsiLexer = false;
 
-TString RewriteAbsolutePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restoreRoot);
-bool RewriteTableRefs(TString& query, TStringBuf backupRoot, TStringBuf restoreRoot, TStringBuf backupPathPrefix, TStringBuf restorePathPrefix, NYql::TIssues& issues);
-bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& issues);
+    bool Parse(const TString& sql, NSQLv1Generated::TRule_sql_query& ast, NYql::TIssues& issues);
+    TStringBuf LexerDirective() const;
+};
+
+struct TReferenceRewriteResult {
+    TString ImplicitPrefixPragma;
+    bool UsesExternalCluster = false;
+};
+
+// An empty restore root checks references for backup without changing the SQL.
+std::optional<TReferenceRewriteResult> RewriteQueryReferences(TQueryTokens& query, const google::protobuf::Message& root,
+    const TString& backupDatabase, TStringBuf backupRoot, const TString& restoreDatabase, TStringBuf restoreRoot, TStringBuf objectDescription,
+    NYql::TIssues& issues);
+
+TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase = {},
+    const TString& restoreDatabase = {}, NYql::TIssues* issues = nullptr);
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues);
 
+TString StripBackupHeaders(TStringBuf query);
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
 TVector<TSecretSetting> GetSecretSettings(const TString& query);

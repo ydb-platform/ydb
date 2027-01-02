@@ -38,6 +38,8 @@
 #include <yt/yql/providers/yt/expr_nodes/yql_yt_expr_nodes.h>
 #include <yt/yql/providers/yt/provider/yql_yt_provider.h>
 
+#include <util/string/ascii.h>
+
 #include <library/cpp/cache/cache.h>
 #include <library/cpp/random_provider/random_provider.h>
 #include <library/cpp/time_provider/time_provider.h>
@@ -70,12 +72,46 @@ void AddQueryStats(NKqpProto::TKqpStatsQuery& total, NKqpProto::TKqpStatsQuery&&
     total.SetWorkerCpuTimeUs(total.GetWorkerCpuTimeUs() + stats.GetWorkerCpuTimeUs());
 }
 
-bool CheckIsBatch(const TExprNode::TPtr& root, TExprContext& exprCtx) {
+bool IsDisabledPgExpression(const TExprNode& node) {
+    if (!node.IsCallable()) {
+        return false;
+    }
+
+    const auto name = node.Content();
+    if (name.StartsWith("Pg")) {
+        // Keep ordinary PG values and casts. Transition and final functions use PgCall.
+        return node.IsCallable({"PgCall", "PgRangeCall", "PgResolvedCall", "PgResolvedCallCtx", "PgWindowCall", "PgInternal0"}) ||
+            name.StartsWith("PgAgg") || name.StartsWith("PgWindowTraits") ||
+            (name == "PgType" && node.ChildrenSize() && node.Head().IsAtom() && AsciiEqualsIgnoreCase(node.Head().Content(), "internal"));
+    }
+    if (name == "BlockPgResolvedCall") {
+        return true;
+    }
+
+    if (!node.ChildrenSize() || !node.Head().IsAtom()) {
+        return false;
+    }
+    const auto head = node.Head().Content();
+    // EmitAggApply encodes the PostgreSQL aggregate in the first atom.
+    return ((name.StartsWith("AggApply") || name.StartsWith("AggBlockApply")) && head.StartsWith("pg_")) ||
+        (node.IsCallable({"SqlCall", "Udf"}) && head.StartsWith("SimplePg."));
+}
+
+bool ValidateQueryGraph(const TExprNode::TPtr& root, TExprContext& exprCtx) {
     ui64 writeCount = 0;
     ui64 readCount = 0;
     bool isBatch = false;
+    const TExprNode* disabledPg = nullptr;
 
     VisitExpr(root, [&](const TExprNode::TPtr& node) {
+        if (disabledPg) {
+            return false;
+        }
+        if (IsDisabledPgExpression(*node)) {
+            disabledPg = node.Get();
+            return false;
+        }
+
         if (node->ChildrenSize() == 2
             && node->Child(0)->Content() == "is_batch"
             && node->Child(1)->Content() == "true") {
@@ -91,6 +127,12 @@ bool CheckIsBatch(const TExprNode::TPtr& root, TExprContext& exprCtx) {
 
         return true;
     });
+
+    if (disabledPg) {
+        exprCtx.AddError(YqlIssue(exprCtx.GetPosition(disabledPg->Pos()), TIssuesIds::KIKIMR_BAD_REQUEST,
+            "PostgreSQL function calls, aggregates and internal state are disabled in KQP"));
+        return false;
+    }
 
     if (isBatch && (writeCount > 1 || readCount != 0)) {
         exprCtx.AddError(NYql::TIssue(
@@ -1470,7 +1512,7 @@ private:
         }
         YQL_CLOG(INFO, CoreDq) << "Compiled query:\n" << KqpExprToPrettyString(*queryExpr, ctx);
 
-        if (!CheckIsBatch(queryExpr, ctx)) {
+        if (!ValidateQueryGraph(queryExpr, ctx)) {
             return result;
         }
 

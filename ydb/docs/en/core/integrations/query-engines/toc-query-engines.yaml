@@ -1,3 +1,16 @@
 items:
 - name: Apache Spark™
   href: spark.md
+- name: Apache Flink
+  href: flink/index.md
+  items:
+  - name: "Flink Connector {{ ydb-short-name }}"
+    items:
+    - name: Overview
+      href: flink/connector/index.md
+    - name: Quickstart
+      href: flink/connector/quickstart.md
+    - name: Examples
+      href: flink/connector/examples.md
+    - name: Reference
+      href: flink/connector/reference.md

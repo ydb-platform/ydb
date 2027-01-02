@@ -688,10 +688,19 @@ size_t TStorage::ProccessDeadlines() {
 
     auto deadlineDelta = (now - BaseDeadline).Seconds();
 
+    // Delayed uses deadline <= now, matching NormalizeDeadline on first load.
+    // Locked keeps the previous strict deadline < now.
+    auto deadlineExpired = [deadlineDelta](const TMessage& message) {
+        if (message.GetStatus() == EMessageStatus::Delayed) {
+            return message.DeadlineDelta <= deadlineDelta;
+        }
+        return message.DeadlineDelta < deadlineDelta;
+    };
+
     // DoUnlock may delete a slow-zone message. Collect offsets before any erase.
     std::vector<ui64> expired;
     IterateAllMessagesInOrder([&](ui64 offset, const TMessage& message) {
-        if (message.DeadlineDelta >= deadlineDelta) {
+        if (!deadlineExpired(message)) {
             return;
         }
         if (message.GetStatus() == EMessageStatus::Locked || message.GetStatus() == EMessageStatus::Delayed) {
@@ -702,7 +711,7 @@ size_t TStorage::ProccessDeadlines() {
     size_t count = 0;
     for (ui64 offset : expired) {
         auto [message, _] = GetMessageInt(offset);
-        if (!message || message->DeadlineDelta >= deadlineDelta) {
+        if (!message || !deadlineExpired(*message)) {
             continue;
         }
         switch (message->GetStatus()) {

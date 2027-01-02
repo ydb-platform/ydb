@@ -795,7 +795,7 @@ void AddMessageWithDelay_UnlockImpl(bool keepMessageOrder, bool differentGroups)
 
     utils.Begin();
 
-    utils.TimeProvider->Tick(TDuration::Seconds(2)); // delay of message with offset 3 expired
+    utils.TimeProvider->Tick(TDuration::Seconds(1)); // delay of message with offset 3 expired
     utils.Storage.ProccessDeadlines();
 
     auto it = utils.Storage.begin();
@@ -846,7 +846,7 @@ Y_UNIT_TEST(AddMessageWithDelayWithKeepOrder_Unlock) {
 
     utils.Begin();
 
-    utils.TimeProvider->Tick(TDuration::Seconds(2)); // delay of message with offset 3 expired
+    utils.TimeProvider->Tick(TDuration::Seconds(1)); // delay of message with offset 3 expired
     utils.Storage.ProccessDeadlines();
 
     auto it = utils.Storage.begin();
@@ -885,7 +885,7 @@ Y_UNIT_TEST(FifoReadDelayedMessage) {
 
     UNIT_ASSERT(utils.ReadMessages(10).empty());
 
-    utils.TimeProvider->Tick(TDuration::Seconds(6));
+    utils.TimeProvider->Tick(TDuration::Seconds(5));
     utils.Storage.ProccessDeadlines();
 
     auto messages = utils.ReadMessages(10);
@@ -899,7 +899,7 @@ Y_UNIT_TEST(FifoReadDelayedHeadWhenTailUndelayedFirst) {
     utils.Storage.AddMessage(0, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(8));
     utils.Storage.AddMessage(1, true, 7, utils.TimeProvider->Now(), TDuration::Seconds(1));
 
-    utils.TimeProvider->Tick(TDuration::Seconds(2));
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
     utils.Storage.ProccessDeadlines();
 
     UNIT_ASSERT(utils.ReadMessages(10).empty());
@@ -4089,7 +4089,7 @@ Y_UNIT_TEST(StdDelayedMessageBecomesReadableAfterUndelay) {
         UNIT_ASSERT_VALUES_EQUAL(result->Offset, 1);
     }
 
-    timeProvider->Tick(TDuration::Seconds(2));
+    timeProvider->Tick(TDuration::Seconds(1));
     storage.ProccessDeadlines();
     {
         auto [message, _] = storage.GetMessage(0);
@@ -4915,6 +4915,71 @@ Y_UNIT_TEST(ProccessDeadlinesVacuumIntervalSkipsWork) {
     utils.TimeProvider->Tick(TDuration::Seconds(1));
     UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 2);
     UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().LockedMessageCount, 0);
+}
+
+Y_UNIT_TEST(ProccessDeadlinesDelayedExpiresWhenDeadlineEqualsNow) {
+    TUtils utils;
+    utils.Storage.SetRetentionPeriod(std::nullopt);
+
+    const auto startedAt = utils.TimeProvider->Now();
+    const auto writeTimestamp = startedAt + TDuration::MilliSeconds(250);
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, writeTimestamp, TDuration::Seconds(2)));
+
+    auto delayed = utils.GetMessage(0);
+    UNIT_ASSERT(delayed.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(delayed->Status, TStorage::EMessageStatus::Delayed);
+    const auto deadline = delayed->ProcessingDeadline;
+    UNIT_ASSERT_VALUES_EQUAL(deadline, startedAt + TDuration::Seconds(3));
+
+    utils.TimeProvider->Tick(deadline - startedAt - TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 0);
+    delayed = utils.GetMessage(0);
+    UNIT_ASSERT(delayed.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(delayed->Status, TStorage::EMessageStatus::Delayed);
+
+    utils.Begin();
+    utils.TimeProvider->Value = deadline;
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 0); // vacuum interval still blocks
+    auto undelayed = utils.GetMessage(0);
+    UNIT_ASSERT(undelayed.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(undelayed->Status, TStorage::EMessageStatus::Unprocessed);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().DelayedMessageCount, 0);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.GetMetrics().UnprocessedMessageCount, 1);
+
+    utils.End();
+    utils.AssertLoad();
+
+    TUtils cold;
+    cold.Storage.SetRetentionPeriod(std::nullopt);
+    cold.TimeProvider->Value = deadline;
+    UNIT_ASSERT(cold.Storage.AddMessage(0, true, 1, writeTimestamp, TDuration::Seconds(2)));
+    auto loadedAtDeadline = cold.GetMessage(0);
+    UNIT_ASSERT(loadedAtDeadline.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(loadedAtDeadline->Status, TStorage::EMessageStatus::Unprocessed);
+}
+
+Y_UNIT_TEST(ProccessDeadlinesLockedKeepsStrictDeadline) {
+    TUtils utils;
+    utils.Storage.SetMaxMessageProcessingCount(100);
+    utils.Storage.SetDeadLetterPolicy(NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_UNSPECIFIED);
+    utils.Storage.SetRetentionPeriod(std::nullopt);
+    UNIT_ASSERT(utils.Storage.AddMessage(0, true, 1, utils.TimeProvider->Now()));
+
+    const auto lockDeadline = utils.TimeProvider->Now() + TDuration::Seconds(2);
+    UNIT_ASSERT_VALUES_EQUAL(utils.Next(TDuration::Seconds(2)), 0);
+
+    utils.TimeProvider->Value = lockDeadline;
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 0);
+    auto locked = utils.GetMessage(0);
+    UNIT_ASSERT(locked.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(locked->Status, TStorage::EMessageStatus::Locked);
+
+    utils.TimeProvider->Tick(TDuration::Seconds(1));
+    UNIT_ASSERT_VALUES_EQUAL(utils.Storage.ProccessDeadlines(), 1);
+    auto unlocked = utils.GetMessage(0);
+    UNIT_ASSERT(unlocked.has_value());
+    UNIT_ASSERT_VALUES_EQUAL(unlocked->Status, TStorage::EMessageStatus::Unprocessed);
 }
 
 Y_UNIT_TEST(MoveBaseDeadlineNoopOnEmpty) {

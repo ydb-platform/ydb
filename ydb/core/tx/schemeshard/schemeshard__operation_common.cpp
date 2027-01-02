@@ -86,11 +86,14 @@ THolder<TEvHive::TEvCreateTablet> CreateEvCreateTablet(TPathElement::TPtr target
         }
     }
 
+    // BlockStorePartition, BlockStorePartition2, BlockStorePartitionDirect,
+    // and RTMRPartition must not be started by Hive. EXTERNAL boot: Hive
+    // stores the tablet and does not start it locally, including after a
+    // Hive restart. An external-boot request can still start it.
     if (shard.TabletType == ETabletType::BlockStorePartition   ||
         shard.TabletType == ETabletType::BlockStorePartition2 ||
+        shard.TabletType == ETabletType::BlockStorePartitionDirect ||
         shard.TabletType == ETabletType::RTMRPartition) {
-        // These partitions should never be booted by local.
-        // BlockStorePartitionDirect is intentionally omitted and may be booted local for now.
         ev->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
     }
 

@@ -328,7 +328,11 @@ public:
         }
         const TString result = status == "OK" && (Write_Error || Read_Error || Erase_Error)
             ? "persistent buffer load completed with errors" : status;
-        ctx.Send(Parent, new TEvLoad::TEvLoadTestFinished(Tag, Report, result));
+        auto finished = std::make_unique<TEvLoad::TEvLoadTestFinished>(Tag, Report, result);
+        if (TestStarted) {
+            finished->LastHtmlPage = RenderHtml();
+        }
+        ctx.Send(Parent, finished.release());
         Die(ctx);
     }
 
@@ -628,18 +632,13 @@ public:
         ctx.Send(PersistentBufferServiceId, request.release(), 0, cookie);
     }
 
-    void Handle(NMon::TEvHttpInfo::TPtr& ev, const TActorContext& ctx) {
+    TString RenderHtml() {
         TStringStream str;
 #define PARAM(NAME, VALUE) \
     TABLER() { \
         TABLED() { str << NAME; } \
         TABLED() { str << VALUE; } \
     }
-        TMap<ui32, TVector<TDuration>> latmap;
-        for (const auto& pair : TimeSeries) {
-            const TRequestStat& stat = pair.second;
-            latmap[stat.Size].push_back(stat.Latency);
-        }
         HTML(str) {
             TABLE() {
                 TABLEHEAD() {
@@ -664,30 +663,38 @@ public:
                     PARAM("DDiskId", Sprintf("%" PRIu32 ":%" PRIu32 ":%" PRIu32, DDiskNodeId, DDiskPDiskId, DDiskSlotId));
                     PARAM("Sequential", SequentialInfo);
 
-                    for (ui32 dt : {5, 10, 15, 20, 60}) {
-                        TInstant now = TAppData::TimeProvider->Now();
-                        auto it = TimeSeries.upper_bound(now - TDuration::Seconds(dt));
-                        if (it != TimeSeries.begin()) {
-                            --it;
+                    // Only the live page needs the sliding window and its per-size latency sort.
+                    if (!Finished) {
+                        TMap<ui32, TVector<TDuration>> latmap;
+                        for (const auto& pair : TimeSeries) {
+                            const TRequestStat& stat = pair.second;
+                            latmap[stat.Size].push_back(stat.Latency);
                         }
-                        if (it != TimeSeries.end()) {
-                            auto end = std::prev(TimeSeries.end());
-                            if (end != it) {
-                                double seconds = (end->first - it->first).GetValue() * 1e-6;
-                                double speed = (end->second.BytesWrittenTotal - it->second.BytesWrittenTotal) / seconds;
-                                speed /= 1e6;
-                                PARAM("Average write speed at last " << dt << " seconds, MB/s", Sprintf("%.3f", speed));
+                        for (ui32 dt : {5, 10, 15, 20, 60}) {
+                            TInstant now = TAppData::TimeProvider->Now();
+                            auto it = TimeSeries.upper_bound(now - TDuration::Seconds(dt));
+                            if (it != TimeSeries.begin()) {
+                                --it;
+                            }
+                            if (it != TimeSeries.end()) {
+                                auto end = std::prev(TimeSeries.end());
+                                if (end != it) {
+                                    double seconds = (end->first - it->first).GetValue() * 1e-6;
+                                    double speed = (end->second.BytesWrittenTotal - it->second.BytesWrittenTotal) / seconds;
+                                    speed /= 1e6;
+                                    PARAM("Average write speed at last " << dt << " seconds, MB/s", Sprintf("%.3f", speed));
+                                }
                             }
                         }
-                    }
 
-                    for (auto& pair : latmap) {
-                        str << "<br/>";
-                        TVector<TDuration>& latencies = pair.second;
-                        std::sort(latencies.begin(), latencies.end());
-                        for (double percentile : {0.5, 0.9, 0.95, 0.99, 0.999, 1.0}) {
-                            TDuration value = latencies[size_t(percentile * (latencies.size() - 1))];
-                            PARAM(Sprintf("Size# %" PRIu32 " Percentile# %.3f", pair.first, percentile), value);
+                        for (auto& pair : latmap) {
+                            str << "<br/>";
+                            TVector<TDuration>& latencies = pair.second;
+                            std::sort(latencies.begin(), latencies.end());
+                            for (double percentile : {0.5, 0.9, 0.95, 0.99, 0.999, 1.0}) {
+                                TDuration value = latencies[size_t(percentile * (latencies.size() - 1))];
+                                PARAM(Sprintf("Size# %" PRIu32 " Percentile# %.3f", pair.first, percentile), value);
+                            }
                         }
                     }
                     PARAM("Average speed since start, MB/s", Report->GetAverageSpeed() / 1e6);
@@ -700,7 +707,12 @@ public:
             }
         }
 
-        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), ev->Get()->SubRequestId));
+#undef PARAM
+        return str.Str();
+    }
+
+    void Handle(NMon::TEvHttpInfo::TPtr& ev, const TActorContext& ctx) {
+        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(RenderHtml(), ev->Get()->SubRequestId));
     }
 
     STRICT_STFUNC(StateFunc,

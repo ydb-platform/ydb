@@ -5,19 +5,27 @@
 
 namespace NKikimr::NDDisk::NPrivate {
 
-    inline void AddMessageWaitAttributes(NWilson::TSpan& span) {
+    struct TMessageWait {
+        i64 DeliveryUs = 0;
+        i64 ActivationUs = 0;
+
+        static TMessageWait Current() {
+            return {
+                static_cast<i64>(TActivationContext::GetCurrentEventDeliveryTimeUs()),
+                static_cast<i64>(TActivationContext::GetCurrentActivationTimeUs()),
+            };
+        }
+    };
+
+    inline void AddMessageWaitAttributes(NWilson::TSpan& span, const TMessageWait* saved = nullptr) {
         if (!span) {
             return;
         }
 
-        const auto messageWaitUs =
-            static_cast<i64>(TActivationContext::GetCurrentEventDeliveryTimeUs());
-        const auto mailboxQueueWaitUs =
-            static_cast<i64>(TActivationContext::GetCurrentActivationTimeUs());
-
+        const auto wait = saved ? *saved : TMessageWait::Current();
         span
-            .Attribute("message_wait_us", messageWaitUs)
-            .Attribute("mailbox_queue_wait_us", mailboxQueueWaitUs);
+            .Attribute("message_wait_us", wait.DeliveryUs)
+            .Attribute("mailbox_queue_wait_us", wait.ActivationUs);
     }
 
 } // NKikimr::NDDisk::NPrivate

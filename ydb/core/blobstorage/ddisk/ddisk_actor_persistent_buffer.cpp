@@ -12,8 +12,11 @@
 #define XXH_INLINE_ALL
 #include <contrib/libs/xxhash/xxhash.h>
 
-#include <limits>
+#include <util/generic/scope.h>
+
 #include <algorithm>
+#include <limits>
+#include <utility>
 
 namespace NKikimr::NDDisk {
 
@@ -441,12 +444,19 @@ namespace NKikimr::NDDisk {
             {"PBufferId", SelfId()},
             {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
         while (!PendingPersistentBufferEvents.empty()) {
+            const auto wait = PendingPersistentBufferEvents.front().MessageWait;
             auto temp = PendingPersistentBufferEvents.front().Release();
             PendingPersistentBufferEvents.pop();
             Counters.PersistentBuffer.PendingEventsQueueSize->Dec();
 
             auto size = PendingPersistentBufferEvents.size();
-            Receive(temp);
+            // Receive runs synchronously in the activation that unblocked the queue.
+            // Keep the original delivery times even if this request is queued again.
+            {
+                const auto* previous = std::exchange(ReplayedMessageWait, &wait);
+                Y_DEFER { ReplayedMessageWait = previous; };
+                Receive(temp);
+            }
             if (PendingPersistentBufferEvents.size() != size) {
                 if (IssuePersistentBufferChunkAllocationInflight) {
                     YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessPersistentBufferQueue waiting next chunk allocation",
@@ -584,7 +594,7 @@ namespace NKikimr::NDDisk {
 
             auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev.TraceId), "DDisk.WritePersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-            NPrivate::AddMessageWaitAttributes(span);
+            NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
             span
                 .Attribute("tablet_id", static_cast<i64>(creds.TabletId))
                 .Attribute("vchunk_index", static_cast<i64>(selector.VChunkIndex))
@@ -1217,8 +1227,7 @@ namespace NKikimr::NDDisk {
                     {"marker", "BSPB"},
                     {"PBufferId", SelfId()},
                     {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-                PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferWrite");
-                Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+                EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferWrite");
                 IssuePersistentBufferChunkAllocation();
             } else {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::ProcessPersistentBufferWrite not enough space",
@@ -1238,7 +1247,7 @@ namespace NKikimr::NDDisk {
 
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.WritePersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-        NPrivate::AddMessageWaitAttributes(span);
+        NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
         span
             .Attribute("tablet_id", static_cast<i64>(creds.TabletId))
             .Attribute("vchunk_index", static_cast<i64>(selector.VChunkIndex))
@@ -1365,7 +1374,7 @@ namespace NKikimr::NDDisk {
 
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.WritePersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-        NPrivate::AddMessageWaitAttributes(span);
+        NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
         span
             .Attribute("tablet_id", static_cast<i64>(creds.TabletId))
             .Attribute("vchunk_index", static_cast<i64>(selector.VChunkIndex))
@@ -1582,8 +1591,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
                 {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-            PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferWrite");
-            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+            EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferWrite");
             return;
         }
 
@@ -1632,8 +1640,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
                 {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-            PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferRead");
-            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+            EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferRead");
             return;
         }
 
@@ -1650,7 +1657,7 @@ namespace NKikimr::NDDisk {
 
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(ev->TraceId), "DDisk.ReadPersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-        NPrivate::AddMessageWaitAttributes(span);
+        NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
         span
             .Attribute("tablet_id", static_cast<i64>(creds.TabletId))
             .Attribute("vchunk_index", static_cast<i64>(selector.VChunkIndex))
@@ -2004,8 +2011,7 @@ namespace NKikimr::NDDisk {
             if (PendingPersistentBufferEvents.size() >= PersistentBufferFormat.MaxPendingEventsQueueSize) {
                 SendReply(*ev, std::make_unique<TEvRegisterPersistentBufferResult>(TStatus::OVERLOADED, "pending queue overfill"));
             } else {
-                PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferRegistration");
-                Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+                EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferRegistration");
             }
             return;
         }
@@ -2043,8 +2049,7 @@ namespace NKikimr::NDDisk {
             if (PendingPersistentBufferEvents.size() >= PersistentBufferFormat.MaxPendingEventsQueueSize) {
                 SendReply(*ev, std::make_unique<TEvUnregisterPersistentBufferResult>(TStatus::OVERLOADED, "pending queue overfill"));
             } else {
-                PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferRemoval");
-                Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+                EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferRemoval");
             }
             return;
         }
@@ -2207,7 +2212,7 @@ namespace NKikimr::NDDisk {
 
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(queryEv.TraceId), "DDisk.ErasePersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-        NPrivate::AddMessageWaitAttributes(span);
+        NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
         span.Attribute("tablet_id", static_cast<i64>(creds.TabletId));
 
         const ui64 batchEraseCookie = NextCookie++;
@@ -2281,7 +2286,7 @@ namespace NKikimr::NDDisk {
 
         auto span = NWilson::TSpan(TWilson::DDiskTopLevel, std::move(queryEv.TraceId), "DDisk.FastErasePersistentBuffer",
                 NWilson::EFlags::NONE, TActivationContext::ActorSystem());
-        NPrivate::AddMessageWaitAttributes(span);
+        NPrivate::AddMessageWaitAttributes(span, ReplayedMessageWait);
         span.Attribute("tablet_id", static_cast<i64>(creds.TabletId));
 
         const ui64 fastEraseCookie = NextCookie++;
@@ -2410,8 +2415,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
                 {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-            PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferBatchErase");
-            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+            EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferBatchErase");
             return;
         }
 
@@ -2487,8 +2491,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
                 {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-            PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferErase");
-            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+            EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferErase");
             return;
         }
 
@@ -2959,8 +2962,7 @@ namespace NKikimr::NDDisk {
                 {"marker", "BSPB"},
                 {"PBufferId", SelfId()},
                 {"pendingPersistentBufferEvents", PendingPersistentBufferEvents.size()});
-            PendingPersistentBufferEvents.emplace(ev, "WaitingPersistentBufferList");
-            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+            EnqueuePersistentBufferEvent(ev, "WaitingPersistentBufferList");
             return;
         }
 

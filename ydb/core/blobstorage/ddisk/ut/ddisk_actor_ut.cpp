@@ -16,6 +16,7 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
 #include <ydb/core/util/actorsys_test/testactorsys.h>
 #include <ydb/library/actors/core/subsystems/inmemory_metrics.h>
+#include <ydb/library/actors/core/thread_context.h>
 #include <ydb/library/actors/testlib/scoped_allocation_cache.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 #include <ydb/core/protos/blobstorage_ddisk_internal.pb.h>
@@ -6148,6 +6149,77 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         auto read1Again = WaitFromDDisk<NDDisk::TEvReadResult>(ctx);
         AssertStatus(read1Again, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL(read1Again->Get()->GetPayload(0).ConvertToString(), payload1);
+    }
+
+    Y_UNIT_TEST(PersistentBufferReadPreservesMessageWait) {
+        TTestContext ctx;
+        const auto disk = ctx.CreateDDisk(6, 1);
+        const auto creds = Connect(ctx, disk.PBServiceId, 40, 1);
+        const auto pbId = ctx.Runtime.GetNode(NodeId)->ActorSystem->LookupLocalService(disk.PBServiceId);
+        const auto uploader = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
+        ctx.Runtime.RegisterService(NWilson::MakeWilsonUploaderId(), uploader);
+
+        std::map<TString, i64> expected;
+        ctx.Runtime.WrapInActorContext(pbId, [&](IActor* actor) {
+            auto& pb = *dynamic_cast<NDDisk::TDDiskActor*>(actor);
+            auto& thread = *NActors::TlsThreadContext;
+            const auto delivery = thread.EventDeliveryTimeUs();
+            const auto activation = thread.ActivationTimeUs();
+            Y_DEFER {
+                thread.SetEventDeliveryTimeUs(delivery);
+                thread.SetActivationTimeUs(activation);
+            };
+            auto read = [&](i64 wait) {
+                thread.SetEventDeliveryTimeUs(wait);
+                thread.SetActivationTimeUs(wait + 1);
+                auto trace = NWilson::TTraceId::NewTraceId(15, 4095).Span(0);
+                expected.emplace(TString(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize()), wait);
+                TAutoPtr<IEventHandle> ev = IEventHandle::Create(pbId, ctx.Edge,
+                    new NDDisk::TEvReadPersistentBuffer(creds, {3, 0, BlockSize}, wait, 1, {true}),
+                    0, 0, nullptr, std::move(trace));
+                actor->Receive(ev);
+            };
+
+            pb.PersistentBufferReady = false;
+            read(10);
+            read(20);
+            UNIT_ASSERT_VALUES_EQUAL(pb.PendingPersistentBufferEvents.size(), 2);
+            thread.SetEventDeliveryTimeUs(90);
+            thread.SetActivationTimeUs(91);
+            pb.PersistentBufferReady = true;
+            pb.ProcessPersistentBufferQueue();
+            UNIT_ASSERT(pb.PendingPersistentBufferEvents.empty());
+            read(30);
+        });
+
+        std::set<i64> queued, processed;
+        size_t replies = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            auto ev = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge, uploader});
+            if (ev->GetTypeRewrite() == NDDisk::TEvReadPersistentBufferResult::EventType) {
+                UNIT_ASSERT(ev->Get<NDDisk::TEvReadPersistentBufferResult>()->Record.GetStatus() == TReplyStatus::MISSING_RECORD);
+                ++replies;
+                continue;
+            }
+            UNIT_ASSERT(ev->GetTypeRewrite() == NWilson::TEvWilson::EventType);
+            const auto& span = ev->Get<NWilson::TEvWilson>()->Span;
+            const auto wait = expected.at(span.trace_id());
+            std::map<TString, i64> attrs;
+            for (const auto& attr : span.attributes()) {
+                attrs.emplace(attr.key(), attr.value().int_value());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(attrs.at("message_wait_us"), wait);
+            UNIT_ASSERT_VALUES_EQUAL(attrs.at("mailbox_queue_wait_us"), wait + 1);
+            if (span.name() == "WaitingPersistentBufferRead") {
+                queued.insert(wait);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(span.name(), "DDisk.ReadPersistentBuffer");
+                processed.insert(wait);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(replies, 3);
+        UNIT_ASSERT(queued == std::set<i64>({10, 20}));
+        UNIT_ASSERT(processed == std::set<i64>({10, 20, 30}));
     }
 
     Y_UNIT_TEST(PersistentBufferLifecycle) {

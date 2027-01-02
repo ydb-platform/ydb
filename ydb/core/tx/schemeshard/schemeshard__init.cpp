@@ -5393,6 +5393,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         item.Table = table;
                     }
 
+                    if (rowset.HaveValue<Schema::ImportItems::ValidatedColumns>()) {
+                        item.ValidatedColumns = MakeHolder<NKikimrSchemeOp::TTableDescription>(
+                            rowset.GetValue<Schema::ImportItems::ValidatedColumns>());
+                    }
+
                     if (rowset.HaveValue<Schema::ImportItems::CreationQuery>()) {
                         item.CreationQuery = rowset.GetValue<Schema::ImportItems::CreationQuery>();
                     }

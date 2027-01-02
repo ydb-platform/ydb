@@ -6,6 +6,7 @@
 
 namespace NKikimrSchemeOp {
     enum EPathType : int;
+    class TTableDescription;
 }
 
 namespace NKikimrScheme {
@@ -22,6 +23,12 @@ void AddIssue(T& response, const TString& message, NYql::TSeverityIds::ESeverity
 }
 
 NKikimrSchemeOp::EPathType GetPathType(const NKikimrScheme::TEvDescribeSchemeResult& describeResult);
+
+bool FillSnapshotColumns(
+    NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& snapshot,
+    TString& error
+);
 
 inline constexpr TStringBuf ExportDataCompleteFileName = "data_complete.json";
 

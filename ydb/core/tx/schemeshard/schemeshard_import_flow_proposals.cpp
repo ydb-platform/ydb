@@ -262,7 +262,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true)) {
+        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true,
+                item.ValidatedColumns.Get())) {
             return nullptr;
         }
 
@@ -380,6 +381,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         if (!FillDefaultValues(item, indexedTable, error)) {
             return nullptr;
         }
+
+        if (item.ValidatedColumns) {
+            // Use the backup definitions, including indexes built after restoring the rows.
+            for (const auto& index : item.Table->indexes()) {
+                if (!NTableIndex::CheckIndexColumnExpressions(tableDesc, index.index_columns(), index.data_columns(), error)) {
+                    return nullptr;
+                }
+            }
+        }
     }
 
     if (importInfo.UserSID) {
@@ -453,6 +463,12 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     }
 
     for (const auto& column : scheme.columns()) {
+        // The row conversion treats an unspecified generated mode as VIRTUAL.
+        if (column.has_generated_from_expression()
+                && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
+            continue;
+        }
+
         auto it = columnNameToIdx.find(column.name());
         Y_ABORT_UNLESS(it != columnNameToIdx.end());
 

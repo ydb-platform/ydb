@@ -1,5 +1,6 @@
 #include "schemeshard_export_flow_proposals.h"
 
+#include "schemeshard_export_helpers.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -74,11 +75,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
     return propose;
 }
 
-static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId) {
+static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId, bool returnSetVal = false) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnPartitioningInfo(false);
     opts.SetReturnPartitionConfig(true);
     opts.SetReturnBoundaries(true);
+    opts.SetReturnSetVal(returnSetVal);
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
 
@@ -320,23 +322,17 @@ TString RestoreExportBackupEncoding(
         : RestoreExportBackupEncoding<Ydb::Export::ExportToFsSettings>(exportInfo, itemIdx, task);
 }
 
-void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription& description,
-        const TPathId& exportItemPathId) {
-    NKikimrSchemeOp::TDescribeOptions opts;
-    opts.SetReturnSetVal(true);
-
-    auto pathDescription = DescribePath(ss, TlsActivationContext->AsActorContext(), exportItemPathId, opts);
-    auto tableDescription = pathDescription->GetRecord().GetPathDescription().GetTable();
-
+static void FillSetValForSequences(NKikimrSchemeOp::TTableDescription& table,
+        const NKikimrSchemeOp::TTableDescription& snapshot) {
     THashMap<TString, NKikimrSchemeOp::TSequenceDescription::TSetVal> setValForSequences;
 
-    for (const auto& sequenceDescription : tableDescription.GetSequences()) {
+    for (const auto& sequenceDescription : snapshot.GetSequences()) {
         if (sequenceDescription.HasSetVal()) {
             setValForSequences[sequenceDescription.GetName()] = sequenceDescription.GetSetVal();
         }
     }
 
-    for (auto& sequenceDescription : *description.MutableSequences()) {
+    for (auto& sequenceDescription : *table.MutableSequences()) {
         auto it = setValForSequences.find(sequenceDescription.GetName());
         if (it != setValForSequences.end()) {
             *sequenceDescription.MutableSetVal() = it->second;
@@ -344,34 +340,32 @@ void FillSetValForSequences(TSchemeShard* ss, NKikimrSchemeOp::TTableDescription
     }
 }
 
-void FillPartitioning(
-    TSchemeShard* ss,
-    NKikimrSchemeOp::TTableDescription& desc,
-    const TPathId& exportItemPathId)
-{
-    auto copiedPath = GetDescription(ss, exportItemPathId);
-    const auto& copiedTable = copiedPath.GetTable();
-
-    *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
-    *desc.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
-}
-
-void FillTableDescription(
+bool FillTableDescription(
     TSchemeShard* ss,
     NKikimrSchemeOp::TBackupTask& task,
     const TPath& sourcePath,
-    const TPath& exportItemPath)
+    const TPath& exportItemPath,
+    TExportInfo::EKind kind,
+    TString& error)
 {
     if (!sourcePath.IsResolved() || (!sourcePath->IsColumnTable() && !exportItemPath.IsResolved())) {
-        return;
+        return true;
     }
 
     auto sourceDescription = GetDescription(ss, sourcePath.Base()->PathId);
     if (sourceDescription.HasTable()) {
-        FillSetValForSequences(
-            ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-        FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
-        for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
+        auto& table = *sourceDescription.MutableTable();
+        const auto& exportItemPathId = exportItemPath.Base()->PathId;
+        const auto copiedPath = GetDescription(ss, exportItemPathId, /*returnSetVal=*/true);
+        const auto& copiedTable = copiedPath.GetTable();
+        FillSetValForSequences(table, copiedTable);
+        if (kind != TExportInfo::EKind::YT && !FillSnapshotColumns(table, copiedTable, error)) {
+            return false;
+        }
+        *table.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
+        *table.MutablePartitionConfig()->MutablePartitioningPolicy() = copiedTable.GetPartitionConfig().GetPartitioningPolicy();
+
+        for (const auto& cdcStream : table.GetCdcStreams()) {
             auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
@@ -383,6 +377,7 @@ void FillTableDescription(
     }
 
     task.MutableTable()->CopyFrom(sourceDescription);
+    return true;
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
@@ -402,32 +397,33 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
 
-    const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
+    TPath parentPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
 
+    TString tableName;
     if (item.ParentIdx == Max<ui32>()) {
-        modifyScheme.SetWorkingDir(exportPath.PathString());
-        task.SetTableName(ToString(itemIdx));
-
-        FillTableDescription(
-            ss, task, TPath::Init(item.SourcePathId, ss), exportPath.Child(ToString(itemIdx)));
+        tableName = ToString(itemIdx);
     } else {
-        auto parentPath = exportPath.Child(ToString(item.ParentIdx));
+        parentPath.Dive(ToString(item.ParentIdx));
 
         auto childParts = SplitPath(item.SourcePathName);
         Y_ABORT_UNLESS(!childParts.empty());
 
-        auto childName = std::move(childParts.back());
+        tableName = std::move(childParts.back());
         childParts.pop_back();
 
         for (const auto& part : childParts) {
             parentPath.Dive(part);
         }
+    }
 
-        modifyScheme.SetWorkingDir(parentPath.PathString());
-        task.SetTableName(childName);
+    modifyScheme.SetWorkingDir(parentPath.PathString());
+    task.SetTableName(tableName);
 
-        FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(childName));
+    if (!FillTableDescription(
+            ss, task, TPath::Init(item.SourcePathId, ss), parentPath.Child(tableName), exportInfo.Kind, error))
+    {
+        return nullptr;
     }
 
     if (exportInfo.Kind != TExportInfo::EKind::YT

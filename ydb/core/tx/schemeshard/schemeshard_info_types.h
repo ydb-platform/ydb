@@ -4231,6 +4231,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TString SrcPrefix;
         TString SrcPath; // Src path from schema mapping
         TMaybe<Ydb::Table::CreateTableRequest> Table;
+        THolder<NKikimrSchemeOp::TTableDescription> ValidatedColumns;
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
         TMaybe<NKikimrSchemeOp::TImportKesus> Kesus;

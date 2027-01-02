@@ -216,6 +216,34 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         }
     }
 
+    Y_UNIT_TEST(DescribeAndReadSecret) {
+        TEnv<> env(TString{"root@builtin"});
+        auto& runtime = env.GetRuntime();
+        runtime.GetAppData(0).FeatureFlags.SetEnableReadSecretRpcHandler(true);
+        NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings().AuthToken("root@builtin"));
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE SECRET `/Root/source` WITH (value = 'proxy-secret-value', inherit_permissions = false);
+        )").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const auto describe = env.Send<TEvYdbProxy::TEvDescribeSecretResponse>(
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeSecretRequest>("/Root/source", NYdb::NScheme::TDescribePathSettings{}));
+        const auto& result = describe->Get()->Result;
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetEntry().Type, NYdb::NScheme::ESchemeEntryType::Secret);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetVersion(), 0);
+        UNIT_ASSERT(result.GetEntry().InterruptInheritance);
+
+        runtime.Send(IEventHandle::New(env.GetYdbProxy(), env.GetSender(),
+            NActors::NewEvent<TEvYdbProxy::TEvReadSecretRequest>("/Root/source", NYdb::NSecret::TReadSecretSettings{}), 0, 123));
+        const auto read = runtime.GrabEdgeEvent<TEvYdbProxy::TEvReadSecretResponse>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(read->Cookie, 123);
+        UNIT_ASSERT_C(read->Get()->Result.IsSuccess(), read->Get()->Result.GetIssues().ToString());
+        UNIT_ASSERT(read->Get()->Result.GetValue() == "proxy-secret-value");
+        UNIT_ASSERT(!read->Get()->ToString().Contains("proxy-secret-value"));
+    }
+
     Y_UNIT_TEST(ListDirectory) {
         TEnv env;
         // describe empty root

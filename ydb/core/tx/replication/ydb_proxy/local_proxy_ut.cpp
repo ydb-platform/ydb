@@ -10,6 +10,18 @@ namespace NKikimr::NReplication {
 Y_UNIT_TEST_SUITE(LocalYdbProxy) {
     using NTestHelpers::TEnv;
 
+    Y_UNIT_TEST(SecretRequestsAreUnsupported) {
+        TEnv<> env;
+        const auto local = env.GetRuntime().Register(CreateLocalYdbProxy("/Root"));
+        const auto describe = env.Send<TEvYdbProxy::TEvDescribeSecretResponse>(local,
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeSecretRequest>("/Root/key", NYdb::NScheme::TDescribePathSettings{}));
+        UNIT_ASSERT_VALUES_EQUAL(describe->Get()->Result.GetStatus(), NYdb::EStatus::UNSUPPORTED);
+
+        const auto read = env.Send<TEvYdbProxy::TEvReadSecretResponse>(local,
+            NActors::NewEvent<TEvYdbProxy::TEvReadSecretRequest>("/Root/key", NYdb::NSecret::TReadSecretSettings{}));
+        UNIT_ASSERT_VALUES_EQUAL(read->Get()->Result.GetStatus(), NYdb::EStatus::UNSUPPORTED);
+    }
+
     Y_UNIT_TEST(DescribeConsumerDeadlineWhileWaitingForSchema) {
         TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();

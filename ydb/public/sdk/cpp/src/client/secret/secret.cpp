@@ -44,6 +44,31 @@ public:
 
         return promise.GetFuture();
     }
+
+    TAsyncReadSecretResult ReadSecret(const std::string& path, const TReadSecretSettings& settings) {
+        auto request = MakeOperationRequest<::Ydb::Secret::ReadSecretRequest>(settings);
+        request.set_path(TStringType{path});
+
+        auto promise = NThreading::NewPromise<TReadSecretResult>();
+        auto extractor = [promise](google::protobuf::Any* any, TPlainStatus status) mutable {
+            ::Ydb::Secret::ReadSecretResult result;
+            if (status.Ok() && (!any || !any->UnpackTo(&result))) {
+                status.Status = EStatus::CLIENT_INTERNAL_ERROR;
+                status.Issues.AddIssue("ReadSecret returned an invalid result");
+            }
+            promise.SetValue(TReadSecretResult(TStatus(std::move(status)), std::string(result.value())));
+        };
+
+        Connections_->RunDeferred<::Ydb::Secret::V1::SecretService, ::Ydb::Secret::ReadSecretRequest, ::Ydb::Secret::ReadSecretResponse>(
+            std::move(request),
+            extractor,
+            &::Ydb::Secret::V1::SecretService::Stub::AsyncReadSecret,
+            DbDriverState_,
+            INITIAL_DEFERRED_CALL_DELAY,
+            TRpcRequestSettings::Make(settings));
+
+        return promise.GetFuture();
+    }
 };
 
 TDescribeSecretResult::TDescribeSecretResult(TStatus&& status, NScheme::TSchemeEntry&& entry, uint64_t version)
@@ -80,12 +105,26 @@ void TDescribeSecretResult::SerializeTo(::Ydb::Scheme::Entry* proto) const {
     NScheme::SchemeEntryToProto(Entry_, proto);
 }
 
+TReadSecretResult::TReadSecretResult(TStatus&& status, std::string value)
+    : TStatus(std::move(status))
+    , Value_(std::move(value))
+{}
+
+const std::string& TReadSecretResult::GetValue() const {
+    CheckStatusOk("TReadSecretResult::GetValue");
+    return Value_;
+}
+
 TSecretClient::TSecretClient(const TDriver& driver, const TCommonClientSettings& settings)
     : Impl_(new TImpl(CreateInternalInterface(driver), settings))
 {}
 
 TAsyncDescribeSecretResult TSecretClient::DescribeSecret(const std::string& path, const NScheme::TDescribePathSettings& settings) {
     return Impl_->DescribeSecret(path, settings);
+}
+
+TAsyncReadSecretResult TSecretClient::ReadSecret(const std::string& path, const TReadSecretSettings& settings) {
+    return Impl_->ReadSecret(path, settings);
 }
 
 } // namespace NSecret

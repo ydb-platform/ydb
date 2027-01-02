@@ -216,6 +216,20 @@ void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribePathRequest::TPtr& ev) {
     NGRpcService::DoDescribePathRequest(std::make_unique<TLocalProxyRequest>(path, Database, std::move(request), cb), *this);
 }
 
+void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeSecretRequest::TPtr& ev) {
+    NYdb::NIssue::TIssues issues;
+    issues.AddIssue("DescribeSecret is not supported by the local replication proxy");
+    Send(ev->Sender, new TEvYdbProxy::TEvDescribeSecretResponse(
+        NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)), NYdb::NScheme::TSchemeEntry{}, 0), 0, ev->Cookie);
+}
+
+void TLocalProxyActor::Handle(TEvYdbProxy::TEvReadSecretRequest::TPtr& ev) {
+    NYdb::NIssue::TIssues issues;
+    issues.AddIssue("ReadSecret is not supported by the local replication proxy");
+    Send(ev->Sender, new TEvYdbProxy::TEvReadSecretResponse(
+        NYdb::TStatus(NYdb::EStatus::UNSUPPORTED, std::move(issues)), std::string{}), 0, ev->Cookie);
+}
+
 void TLocalProxyActor::Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
     YDB_LOG_ERROR("Handle",
         {"ev", ev->Get()->ToString()});
@@ -241,6 +255,8 @@ STATEFN(TLocalProxyActor::StateWork) {
         hFunc(TEvYdbProxy::TEvDescribeTopicRequest, Handle);
         hFunc(TEvYdbProxy::TEvDescribeConsumerRequest, Handle);
         hFunc(TEvYdbProxy::TEvDescribePathRequest, Handle);
+        hFunc(TEvYdbProxy::TEvDescribeSecretRequest, Handle);
+        hFunc(TEvYdbProxy::TEvReadSecretRequest, Handle);
         sFunc(TEvents::TEvPoison, PassAway);
     default:
         Y_DEBUG_ABORT_S(TStringBuilder() << "Unhandled message " << ev->GetTypeName());

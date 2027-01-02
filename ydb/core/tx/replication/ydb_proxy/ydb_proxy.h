@@ -4,6 +4,7 @@
 #include "topic_message.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/secret/secret.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
@@ -68,6 +69,10 @@ struct TEvYdbProxy {
         EV_REQUEST_RESPONSE(GetExportToS3Operation),
         EV_REQUEST_RESPONSE(CancelOperation),
         EV_REQUEST_RESPONSE(ForgetOperation),
+
+        EvSecret = EvBegin + 4 * 100,
+        EV_REQUEST_RESPONSE(DescribeSecret),
+        EV_REQUEST_RESPONSE(ReadSecret),
 
         EvEnd,
     };
@@ -332,6 +337,10 @@ struct TEvYdbProxy {
     DEFINE_GENERIC_REQUEST_RESPONSE(GetExportToS3Operation, NYdb::NExport::TExportToS3Response, NYdb::TOperation::TOperationId);
     DEFINE_GENERIC_REQUEST_RESPONSE(CancelOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
     DEFINE_GENERIC_REQUEST_RESPONSE(ForgetOperation, NYdb::TStatus, NYdb::TOperation::TOperationId);
+
+    // Secret
+    DEFINE_GENERIC_REQUEST_RESPONSE(DescribeSecret, NYdb::NSecret::TDescribeSecretResult, TString, NYdb::NScheme::TDescribePathSettings);
+    DEFINE_GENERIC_REQUEST_RESPONSE(ReadSecret, NYdb::NSecret::TReadSecretResult, TString, NYdb::NSecret::TReadSecretSettings);
 
     #undef DEFINE_GENERIC_REQUEST_RESPONSE
     #undef DEFINE_GENERIC_RESPONSE

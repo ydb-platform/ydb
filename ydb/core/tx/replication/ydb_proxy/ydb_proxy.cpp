@@ -425,6 +425,8 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
     TClient* EnsureClient() {
         if constexpr (std::is_same_v<TClient, TSchemeClient>) {
             return EnsureClient<TClient, TCommonClientSettings>(SchemeClient);
+        } else if constexpr (std::is_same_v<TClient, NYdb::NSecret::TSecretClient>) {
+            return EnsureClient<TClient, TCommonClientSettings>(SecretClient);
         } else if constexpr (std::is_same_v<TClient, TTableClient>) {
             return EnsureClient<TClient, TClientSettings>(TableClient);
         } else if constexpr (std::is_same_v<TClient, TTopicClient>) {
@@ -492,6 +494,14 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
 
     void Handle(TEvYdbProxy::TEvModifyPermissionsRequest::TPtr& ev) {
         Call<TEvYdbProxy::TEvModifyPermissionsResponse>(ev, &TSchemeClient::ModifyPermissions);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribeSecretRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvDescribeSecretResponse>(ev, &NYdb::NSecret::TSecretClient::DescribeSecret);
+    }
+
+    void Handle(TEvYdbProxy::TEvReadSecretRequest::TPtr& ev) {
+        Call<TEvYdbProxy::TEvReadSecretResponse>(ev, &NYdb::NSecret::TSecretClient::ReadSecret);
     }
 
     void Handle(TEvYdbProxy::TEvCreateTableRequest::TPtr& ev) {
@@ -639,6 +649,9 @@ public:
             hFunc(TEvYdbProxy::TEvDescribePathRequest, Handle);
             hFunc(TEvYdbProxy::TEvListDirectoryRequest, Handle);
             hFunc(TEvYdbProxy::TEvModifyPermissionsRequest, Handle);
+            // Secret
+            hFunc(TEvYdbProxy::TEvDescribeSecretRequest, Handle);
+            hFunc(TEvYdbProxy::TEvReadSecretRequest, Handle);
             // Table
             hFunc(TEvYdbProxy::TEvCreateTableRequest, Handle);
             hFunc(TEvYdbProxy::TEvDropTableRequest, Handle);
@@ -668,6 +681,7 @@ public:
 private:
     const TCommonClientSettings CommonSettings;
     THolder<TSchemeClient> SchemeClient;
+    THolder<NYdb::NSecret::TSecretClient> SecretClient;
     THolder<TTableClient> TableClient;
     THolder<TTopicClient> TopicClient;
     THolder<TExportClient> ExportClient;

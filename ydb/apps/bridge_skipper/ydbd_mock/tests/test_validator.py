@@ -204,6 +204,24 @@ class QuorumPilesTest(Case):
 
 
 class TransitionRulesTest(Case):
+    def test_hot_standby_transitions(self):
+        hot = Stored.HOT_STANDBY
+        for start in (S, D, N1, N2):
+            r = run(st([S, start], generation=4, sync={1: 2} if start != S else {}),
+                    [("pile2", model.PUB_HOT_STANDBY)])
+            self.assertState(r, [S, hot], 0, 0, 5, sync={1: 5})
+        state = st([S, hot], generation=5, sync={1: 5})
+        self.assertState(run(state, failover("pile2")), [S, D], 0, 0, 6, sync={1: 6})
+        self.assertError(run(state, switchover("pile2")), model.INTERNAL_ERROR,
+                         "Can't switch to SYNCHRONIZED directly")
+        self.assertError(run(state, takedown("pile2")), model.INTERNAL_ERROR,
+                         "Pile 'pile2' is HOT_STANDBY, only SYNCHRONIZED pile can be suspended; "
+                         "switch it to DISCONNECTED instead")
+        for connected, expected, epoch in ((False, N1, 5), (True, N2, 6)):
+            r = validator.validate_update(state, rejoin("pile2"), [], NAMES2,
+                                          has_static_quorum=lambda i: i == 1 and connected)
+            self.assertState(r, [S, expected], 0, 0, 6, sync={1: epoch})
+
     def test_cannot_switch_to_synchronized_directly(self):
         self.assertError(run(st([S, D]), [("pile2", SYNC)]),
                          model.INTERNAL_ERROR, "Can't switch to SYNCHRONIZED directly")

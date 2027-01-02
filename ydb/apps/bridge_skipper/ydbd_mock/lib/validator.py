@@ -67,6 +67,8 @@ def _to_stored(public: int) -> typing.Optional[Stored]:
         return Stored.DISCONNECTED
     if public == model.PUB_SUSPENDED:
         return Stored.SUSPENDED
+    if public == model.PUB_HOT_STANDBY:
+        return Stored.HOT_STANDBY
     return None
 
 
@@ -75,6 +77,8 @@ def validate_update(
     updates: typing.Sequence[Update],
     quorum_piles: typing.Sequence[str],
     pile_names: typing.Sequence[str],
+    *,
+    has_static_quorum: typing.Optional[typing.Callable[[int], bool]] = None,
 ) -> Validation:
     """Validate an admin request against `current` and build the next snapshot."""
     err = validate_request(updates)
@@ -175,7 +179,7 @@ def validate_update(
             return _fail(model.INTERNAL_ERROR,
                          "Pile '%s' is being %s the cluster, its state can't be changed until BSC finishes" % (
                              pile_names[i], "added to" if pending["kind"] == "ADD" else "removed from"))
-        if new == Stored.DISCONNECTED:
+        if new in (Stored.DISCONNECTED, Stored.HOT_STANDBY):
             continue
         if new == Stored.SUSPENDED:
             if cur != Stored.SYNCHRONIZED:
@@ -186,6 +190,9 @@ def validate_update(
         if new == Stored.SYNCHRONIZED:
             return _fail(model.INTERNAL_ERROR, "Can't switch to SYNCHRONIZED directly")
         if new == Stored.NOT_SYNCHRONIZED_1:
+            # SwitchBridgeClusterState skips the first rejoin stage for a connected standby.
+            if cur == Stored.HOT_STANDBY and has_static_quorum is not None and has_static_quorum(i):
+                new_per_pile[i] = Stored.NOT_SYNCHRONIZED_2
             if cur == Stored.SYNCHRONIZED:
                 return _fail(model.INTERNAL_ERROR, "Invalid transition from SYNCHRONIZED to NOT_SYNCHRONIZED_1")
             continue

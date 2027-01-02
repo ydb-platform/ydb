@@ -132,6 +132,23 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issue.status, health.StatusFlag.BLUE)
             self.assertEqual(issue.message, "One ring has unavailable replicas")
 
+    async def test_conversion_enables_hot_standby_before_first_use(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"], "bridged": False})
+        stub = cluster.bridge(cluster.label("pile1"))
+        response = await stub.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=3)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        await wait_until(lambda: not cluster.inst("pile1").state.conversion_in_progress)
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        response = await stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        await self.control(cluster, "/control", {"label": cluster.label("pile1", 3), "op": "down", "on": True})
+        self.assertTrue(cluster.inst("pile1").ready())
+        request = bridge.UpdateClusterStateRequest()
+        request.updates.add(pile_name="pile2", state=model.PUB_HOT_STANDBY)
+        response = await stub.UpdateClusterState(request, timeout=3)
+        self.assertEqual(response.operation.status, model.SUCCESS, response.operation.issues)
+        self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_HOT_STANDBY)
+
     async def test_unbridged_report_requires_admin_and_excludes_inventory_only_nodes(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"], "bridged": False},
                                   policies=Policies(admin_token="admin", read_token="reader"))

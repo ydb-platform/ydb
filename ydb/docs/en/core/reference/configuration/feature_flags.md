@@ -93,6 +93,7 @@ feature_flags:
 | `enable_strict_user_management` | Strict rules for administering local users (i.e., only a cluster or database administrator can administer local users) |
 | `enable_database_admin` | Adding the database administrator role |
 | `enable_kill_session` | Forced session termination with [KILL SESSION](../../yql/reference/syntax/kill-session.md) |
+| `enable_truncate_column_table` | Support for [`TRUNCATE TABLE`](../../yql/reference/syntax/truncate-table.md) on column-oriented tables |
 | `enable_kafka_native_balancing` | Client-side balancing of partitions when reading via the [Kafka protocol](https://kafka.apache.org/documentation/#consumerconfigs_partition.assignment.strategy) |
 | `enable_topic_compactification_by_key` | Enabling topic compaction in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |
 | `enable_kafka_transactions` | Enabling transactions in the [YDB Topics Kafka API](../../reference/kafka-api/index.md) |

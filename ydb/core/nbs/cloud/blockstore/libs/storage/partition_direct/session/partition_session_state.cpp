@@ -176,7 +176,9 @@ TPartitionSessionState::TPartitionSessionState(
     , RegistrationId(CreateGuidAsString())
     , StorageGate(std::make_shared<TStorageGate>(std::move(storage)))
     , Storage(CreateOverlappedRequestsGuardStorageWrapper(
-          CreateSplitRequestsStorageWrapper(StorageGate)))
+          CreateSplitRequestsStorageWrapper(
+              StorageGate,
+              EChecksumMode::Disabled)))
 {}
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

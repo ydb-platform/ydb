@@ -950,7 +950,9 @@ IStoragePtr TServer::CreateWrappers(
     const TStorageOptions& options,
     IStoragePtr storage)
 {
-    storage = CreateSplitRequestsStorageWrapper(std::move(storage));
+    storage = CreateSplitRequestsStorageWrapper(
+        std::move(storage),
+        options.ChecksumMode);
     if (options.CreateOverlappedRequestsGuard) {
         storage =
             CreateOverlappedRequestsGuardStorageWrapper(std::move(storage));

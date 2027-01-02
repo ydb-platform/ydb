@@ -11,7 +11,8 @@ namespace NYdb::inline Dev::NTopic::NTests {
 class Describe : public TTopicTestFixture {};
 
 TEST_F(Describe, TEST_NAME(Basic)) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     try {
         DescribeTopicTest(*this, client, false, false, false);
@@ -23,7 +24,8 @@ TEST_F(Describe, TEST_NAME(Basic)) {
 }
 
 TEST_F(Describe, TEST_NAME(Statistics)) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     // Get empty description
     try {
@@ -109,7 +111,8 @@ TEST_F(Describe, TEST_NAME(Statistics)) {
 }
 
 TEST_F(Describe, TEST_NAME(Location)) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     try {
         DescribeTopicTest(*this, client, false, false, true);
@@ -126,7 +129,8 @@ TEST_F(Describe, TEST_NAME(MetricsLevel)) {
         GTEST_SKIP() << "YDB " << version << " does not support topic metrics levels";
     }
 
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     // const std::uint32_t MetricsLevelDisabled = 0;
     // const std::uint32_t MetricsLevelDatabase = 1;

@@ -9,7 +9,8 @@ void ITopicTestSetup::CreateTopic(const std::string& name,
                                   std::optional<size_t> maxPartitionCount,
                                   const TDuration retention,
                                   bool important) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     TCreateTopicSettings topics;
     topics
@@ -34,7 +35,8 @@ void ITopicTestSetup::CreateTopic(const std::string& name,
 }
 
 TTopicDescription ITopicTestSetup::DescribeTopic(const std::string& name) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
 
     TDescribeTopicSettings settings;
     settings.IncludeStats(true);

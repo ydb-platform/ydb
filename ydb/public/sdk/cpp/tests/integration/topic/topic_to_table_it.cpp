@@ -283,7 +283,7 @@ private:
                                                       const std::string& consumerName,
                                                       std::optional<std::uint32_t> partitionId);
 
-    std::unique_ptr<TDriver> Driver;
+    std::optional<TScopedDriver> Driver;
     std::unique_ptr<NTable::TTableClient> TableClient;
     std::unique_ptr<NQuery::TQueryClient> QueryClient;
 
@@ -321,7 +321,7 @@ void TxUsage::SetUp()
 
     TTopicTestFixture::SetUp();
 
-    Driver = std::make_unique<TDriver>(MakeDriver());
+    Driver.emplace(MakeDriverConfig());
     auto tableSettings = NTable::TClientSettings().SessionPoolSettings(NTable::TSessionPoolSettings()
         .MaxActiveSessions(3000)
     );

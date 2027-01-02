@@ -19,8 +19,6 @@ void TTopicTestFixture::SetUp() {
         GTEST_SKIP() << "Skipping test for YDB version " << ydbVersion;
     }
 
-    TTopicClient client(MakeDriver());
-
     const auto& testInfo = testing::UnitTest::GetInstance()->current_test_info();
 
     std::stringstream topicBuilder;
@@ -37,7 +35,8 @@ void TTopicTestFixture::SetUp() {
 }
 
 void TTopicTestFixture::RemoveDirectoryRecurive(const std::string& path) const {
-    TSchemeClient schemeClient(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TSchemeClient schemeClient(driver);
 
     auto describeResult = schemeClient.DescribePath(path).GetValueSync();
     if (describeResult.GetStatus() == EStatus::SCHEME_ERROR) {
@@ -47,12 +46,12 @@ void TTopicTestFixture::RemoveDirectoryRecurive(const std::string& path) const {
     auto entry = describeResult.GetEntry();
 
     if (entry.Type == ESchemeEntryType::Table || entry.Type == ESchemeEntryType::ColumnTable) {
-        TTableClient client(MakeDriver());
+        TTableClient client(driver);
         NStatusHelpers::ThrowOnError(client.RetryOperationSync([&path](TSession session) {
             return session.DropTable(path).GetValueSync();
         }));
     } else if (entry.Type == ESchemeEntryType::Topic) {
-        TTopicClient client(MakeDriver());
+        TTopicClient client(driver);
         NStatusHelpers::ThrowOnError(client.DropTopic(path).GetValueSync());
     } else if (entry.Type == ESchemeEntryType::Directory) {
         auto listResult = schemeClient.ListDirectory(path).GetValueSync();
@@ -78,7 +77,8 @@ std::string TTopicTestFixture::GetDatabase() const {
 }
 
 void TTopicTestFixture::DropTopic(const std::string& name) {
-    TTopicClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    TTopicClient client(driver);
     auto status = client.DropTopic(GetTopicPath(name)).GetValueSync();
     Y_ENSURE_BT(status.IsSuccess(), status);
 }
@@ -98,7 +98,8 @@ std::uint16_t TTopicTestFixture::GetPort() const {
 }
 
 std::vector<std::uint32_t> TTopicTestFixture::GetNodeIds() {
-    NDiscovery::TDiscoveryClient client(MakeDriver());
+    auto driver = MakeScopedDriver();
+    NDiscovery::TDiscoveryClient client(driver);
     auto result = client.ListEndpoints().GetValueSync();
     Y_ENSURE_BT(result.IsSuccess(), static_cast<TStatus>(result));
 

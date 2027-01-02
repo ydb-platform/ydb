@@ -52,7 +52,7 @@ TEST_F(BasicUsage, TEST_NAME(ConnectToYDB)) {
         .SetEndpoint("invalid:2136")
         .SetDatabase("/Invalid")
         .SetLog(std::unique_ptr<TLogBackend>(CreateLogBackend("cerr", ELogPriority::TLOG_DEBUG).Release()));
-    auto driver = NYdb::TDriver(cfg);
+    TScopedDriver driver(cfg);
 
     {
         TTopicClient client(driver);
@@ -87,7 +87,7 @@ TEST_F(BasicUsage, TEST_NAME(ConnectToYDB)) {
 }
 
 TEST_F(BasicUsage, TEST_NAME(WriteRead)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 
@@ -144,7 +144,7 @@ TEST_F(BasicUsage, TEST_NAME(WriteRead)) {
 }
 
 TEST_F(BasicUsage, TEST_NAME(MaxByteSizeEqualZero)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 
@@ -179,7 +179,7 @@ TEST_F(BasicUsage, TEST_NAME(MaxByteSizeEqualZero)) {
 }
 
 TEST_F(BasicUsage, TEST_NAME(WriteAndReadSomeMessagesWithSyncCompression)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     IExecutor::TPtr executor = std::make_shared<TSyncExecutor>();
     auto writeSettings = NPersQueue::TWriteSessionSettings()
@@ -275,7 +275,7 @@ TEST_F(BasicUsage, TEST_NAME(WriteAndReadSomeMessagesWithSyncCompression)) {
 }
 
 TEST_F(BasicUsage, TEST_NAME(SessionNotDestroyedWhileCompressionInFlight)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     // controlled executor
     auto stepByStepExecutor = CreateThreadPoolManagedExecutor(1);
@@ -385,7 +385,7 @@ TEST_F(BasicUsage, TEST_NAME(SessionNotDestroyedWhileCompressionInFlight)) {
 }
 
 TEST_F(BasicUsage, TEST_NAME(SessionNotDestroyedWhileUserEventHandlingInFlight)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     // controlled executor
     auto stepByStepExecutor = CreateThreadPoolManagedExecutor(1);
@@ -517,7 +517,7 @@ TEST_F(BasicUsage, TEST_NAME(SessionNotDestroyedWhileUserEventHandlingInFlight))
 }
 
 TEST_F(BasicUsage, TEST_NAME(ReadSessionCorrectClose)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     NPersQueue::TWriteSessionSettings writeSettings;
     writeSettings.Path(GetTopicPath()).MessageGroupId(TEST_MESSAGE_GROUP_ID);
@@ -578,7 +578,7 @@ TEST_F(BasicUsage, TEST_NAME(ConfirmPartitionSessionWithCommitOffset)) {
     // if commitOffset passed to Confirm is greater than the offset committed previously by the consumer.
     // https://st.yandex-team.ru/KIKIMR-23015
 
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     {
         // Write 2 messages:
@@ -639,7 +639,7 @@ TEST_F(BasicUsage, TEST_NAME(TWriteSession_WriteEncoded)) {
     // The last message MUST be sent in a separate WriteRequest, as it has a codec field applied for all messages in the request.
     // This separation currently happens in TWriteSessionImpl::SendImpl method.
 
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 
@@ -758,7 +758,7 @@ TEST_F(BasicUsage, TEST_NAME(TWriteSession_WriteEncoded_Broken)) {
     // GetData should return the correct data.
     // GetBrokenData should throw an exception.
 
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 
@@ -865,7 +865,7 @@ TEST_F(BasicUsage, TEST_NAME(TProducerBasicWrite_NoAutoPartitioning)) {
 
     CreateTopic(TOPIC_NAME, CONSUMER_NAME, 5, 5);
 
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
     TTopicClient client(driver);
 
     auto describeTopicSettings = TDescribeTopicSettings().IncludeStats(true);
@@ -952,7 +952,7 @@ TEST_F(TSettingsValidation, TEST_NAME(TestDifferentDedupParams)) {
         GTEST_SKIP() << "Skipping test for YDB version " << ydbVersion;
     }
 
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 
@@ -1064,7 +1064,7 @@ TEST_F(TSettingsValidation, TEST_NAME(TestDifferentDedupParams)) {
 }
 
 TEST_F(TSettingsValidation, TEST_NAME(ValidateSettingsFailOnStart)) {
-    auto driver = MakeDriver();
+    auto driver = MakeScopedDriver();
 
     TTopicClient client(driver);
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
-
+#include <ydb/public/sdk/cpp/tests/common/scoped_driver.h>
 
 namespace NYdb::inline Dev::NTopic::NTests {
+
+using NYdb::NTests::TScopedDriver;
 
 inline static const std::string TEST_TOPIC = "test-topic";
 inline static const std::string TEST_CONSUMER = "test-consumer";
@@ -43,6 +45,10 @@ public:
     virtual ~ITopicTestSetup() = default;
 
 protected:
+    TScopedDriver MakeScopedDriver() const {
+        return TScopedDriver(MakeDriverConfig());
+    }
+
     std::string TopicPrefix_;
     std::string ConsumerPrefix_;
 };

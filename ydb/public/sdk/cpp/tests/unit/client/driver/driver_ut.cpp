@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/src/library/grpc/client/grpc_common.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_metric_registry.h>
 #include <ydb/public/sdk/cpp/tests/common/fake_trace_provider.h>
+#include <ydb/public/sdk/cpp/tests/common/scoped_driver.h>
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
@@ -42,6 +43,7 @@
 
 using namespace NYdb;
 using namespace NYdb::NTable;
+using NYdb::NTests::TScopedDriver;
 
 namespace {
 
@@ -385,7 +387,7 @@ Y_UNIT_TEST_SUITE(SdkRuntimeTest) {
 Y_UNIT_TEST_SUITE(DeferredCredentialsTest) {
     Y_UNIT_TEST(RequestWaitsForAuthInfo) {
         auto factory = std::make_shared<TDeferredCredentialsFactory>();
-        auto driver = TDriver(TDriverConfig()
+        TScopedDriver driver(TDriverConfig()
             .SetEndpoint("localhost:100")
             .SetCredentialsProviderFactory(factory));
         auto result = TTableClient(driver).CreateSession();
@@ -398,7 +400,7 @@ Y_UNIT_TEST_SUITE(DeferredCredentialsTest) {
 
     Y_UNIT_TEST(RequestDeadlineWhileWaitingForCredentials) {
         auto factory = std::make_shared<TDeferredCredentialsFactory>();
-        auto driver = TDriver(TDriverConfig()
+        TScopedDriver driver(TDriverConfig()
             .SetEndpoint("localhost:100")
             .SetCredentialsProviderFactory(factory));
         auto result = TTableClient(driver).CreateSession(
@@ -432,7 +434,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
         NOidc::TOidcConfig oidc;
         oidc.Issuer = "https://issuer.example";
         oidc.FlowConfig = NOidc::TStaticOidcConfig{.AccessToken = "oidc-access"};
-        auto driver = TDriver(TDriverConfig()
+        TScopedDriver driver(TDriverConfig()
             .SetEndpoint(address)
             .SetDatabase("/Root/My/DB")
             .SetDiscoveryMode(EDiscoveryMode::Sync)
@@ -443,7 +445,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
 
     Y_UNIT_TEST(ReusesCredentialsProviderForSameIdentity) {
         std::atomic_int providerCount = 0;
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:1")
                 .SetDatabase("/Root")
@@ -458,7 +460,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
     }
 
     Y_UNIT_TEST(InvalidRootCertificatePemFailsFast) {
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:100")
                 .UseSecureConnection("not-a-certificate"));
@@ -473,7 +475,7 @@ Y_UNIT_TEST_SUITE(CppGrpcClientSimpleTest) {
     }
 
     Y_UNIT_TEST(LegacyV1TrustAnchorPassesValidation) {
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:100")
                 .UseSecureConnection(LegacyV1Certificate));
@@ -501,7 +503,7 @@ not-base64
     }
 
     Y_UNIT_TEST(EmptyRootCertificateWithoutClientCredentialsKeepsBehavior) {
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:100")
                 .UseSecureConnection(""));
@@ -517,7 +519,7 @@ not-base64
     Y_UNIT_TEST(InvalidClientCertificateFailsFast) {
         const std::string privateKeyOnly = "-----BEGIN PRIVATE KEY-----\ninvalid\n-----END PRIVATE KEY-----\n";
 
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:100")
                 .UseClientCertificate("", privateKeyOnly));
@@ -531,7 +533,7 @@ not-base64
     }
 
     Y_UNIT_TEST(ConnectWrongPort) {
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint("localhost:100"));
         auto client = NTable::TTableClient(driver);
@@ -569,7 +571,7 @@ not-base64
 
     Y_UNIT_TEST(TokenCharacters) {
         auto checkToken = [](const std::string& token) {
-            auto driver = TDriver(
+            TScopedDriver driver(
                 TDriverConfig()
                     .SetEndpoint("localhost:100")
                     .SetAuthToken(token));
@@ -646,7 +648,7 @@ not-base64
                 return grpc::Status::OK;
             };
             auto server = StartGrpcServer(address, service);
-            TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync));
+            TScopedDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root").SetDiscoveryMode(EDiscoveryMode::Sync));
             const bool expectPoll = advertiseHash;
             UNIT_ASSERT_VALUES_EQUAL(renewed.WaitT(TDuration::Seconds(expectPoll ? 10 : 1)), expectPoll);
             if (expectPoll) {
@@ -721,7 +723,7 @@ not-base64
             }
         };
         auto executor = std::make_shared<TProbeExecutor>();
-        TDriver driver(TDriverConfig().SetExecutor(executor).SetEndpoint(address).SetDatabase("/Root")
+        TScopedDriver driver(TDriverConfig().SetExecutor(executor).SetEndpoint(address).SetDatabase("/Root")
             .SetDiscoveryMode(EDiscoveryMode::Async).SetMaxQueuedRequests(1));
         TTableClient client(driver);
         const auto connections = CreateInternalInterface(driver);
@@ -775,7 +777,7 @@ not-base64
         };
         const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
         auto server = StartGrpcServer(address, discovery);
-        TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+        TScopedDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
             .SetDiscoveryMode(EDiscoveryMode::Async).SetClientThreadsNum(2));
         TTableClient client(driver);
         Y_DEFER { release.Signal(); };
@@ -801,7 +803,7 @@ not-base64
             };
             const std::string address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
             auto server = StartGrpcServer(address, discovery);
-            TDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
+            TScopedDriver driver(TDriverConfig().SetEndpoint(address).SetDatabase("/Root")
                 .SetDiscoveryMode(EDiscoveryMode::Async).SetClientThreadsNum(1));
             TTableClient client(driver);
             Y_DEFER { release.Signal(); };
@@ -880,7 +882,7 @@ not-base64
                 TStringBuilder() << "0.0.0.0:" << discoveryPort,
                 discoveryService);
 
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint(TStringBuilder() << "localhost:" << discoveryPort)
                 .SetDatabase("/Root/My/DB")
@@ -916,7 +918,7 @@ not-base64
                 TStringBuilder() << "127.0.0.1:" << tablePort,
                 tableService);
 
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint(TStringBuilder() << "localhost:" << tablePort)
                 .SetDiscoveryMode(EDiscoveryMode::Off)
@@ -941,7 +943,7 @@ not-base64
                 TStringBuilder() << "127.0.0.1:" << tablePort,
                 tableService);
 
-        auto driver = TDriver(
+        TScopedDriver driver(
             TDriverConfig()
                 .SetEndpoint(TStringBuilder() << "localhost:" << tablePort)
                 .SetDatabase("/Root/My/DB"));
@@ -1082,10 +1084,10 @@ Y_UNIT_TEST_SUITE(ChannelRetirement) {
             auto healthyServer = StartGrpcServer(TStringBuilder() << "127.0.0.1:" << fallback.endpoints(0).port(), healthy);
             const auto address = TStringBuilder() << "127.0.0.1:" << ports.GetPort();
             auto discoveryServer = StartGrpcServer(address, discovery);
-            TDriver defaults(TDriverConfig().SetEndpoint(address).SetAuthToken("first"));
+            TScopedDriver defaults(TDriverConfig().SetEndpoint(address).SetAuthToken("first"));
             UNIT_ASSERT_VALUES_EQUAL(CreateInternalInterface(defaults)->GetGrpcChannelCloseTimeout(), TDuration::Max());
-            TDriver secondary(defaults.GetConfig().SetGrpcChannelCloseTimeout(grace).SetSocketIdleTimeout(TDuration::Max()));
-            TDriver driver(secondary.GetConfig().SetDatabase("/Root").SetUsePerChannelTcpConnection(longPolling));
+            TScopedDriver secondary(defaults.GetConfig().SetGrpcChannelCloseTimeout(grace).SetSocketIdleTimeout(TDuration::Max()));
+            TScopedDriver driver(secondary.GetConfig().SetDatabase("/Root").SetUsePerChannelTcpConnection(longPolling));
             auto impl = CreateInternalInterface(driver);
             auto first = impl->GetDriverState({}, {}, {}, {}, {});
             const auto& otherDriver = longPolling ? driver : secondary;

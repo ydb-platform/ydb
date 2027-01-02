@@ -68,11 +68,17 @@ Y_UNIT_TEST_SUITE(AdminView) {
         auto older = newer;
         older.SentAt = TMonotonic::Seconds(95);
         older.Pending.reset();
+        newer.Endpoint = "b:2135";
         newer.ConversionInProgress = true;
-        const auto result = SelectView({newer, older}, 0, TMonotonic::Seconds(100), TDuration::Seconds(30));
-        UNIT_ASSERT(result.View);
-        UNIT_ASSERT(result.View->Pending == newer.Pending);
-        UNIT_ASSERT(result.View->ConversionInProgress);
+
+        const auto checkNewest = [&](const TClusterView& first, const TClusterView& second) {
+            const auto result = SelectView({first, second}, 0, TMonotonic::Seconds(100), TDuration::Seconds(30));
+            UNIT_ASSERT(result.View);
+            UNIT_ASSERT(result.View->Pending == newer.Pending);
+            UNIT_ASSERT(result.View->ConversionInProgress);
+        };
+        checkNewest(newer, older);
+        checkNewest(older, newer);
     }
 
     Y_UNIT_TEST(OnlyInactiveRegistryDifferencesAreTolerated) {

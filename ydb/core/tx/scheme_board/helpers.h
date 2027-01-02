@@ -39,6 +39,12 @@ void MultiSend(const TVector<const TActorId*>& recipients, const TActorId& sende
 }
 
 // Work with TEvDescribeSchemeResult and its parts
+// Delta construction handles the separately framed partition data from SchemeShard.
+bool TryBuildPathDescriptionDelta(
+    TStringBuf base, TStringBuf current, NKikimrSchemeBoard::TPathDescriptionDelta& delta);
+bool TryApplyPathDescriptionDelta(
+    TStringBuf base, const NKikimrSchemeBoard::TPathDescriptionDelta& delta, TString& current);
+
 TString SerializeDescribeSchemeResult(const NKikimrScheme::TEvDescribeSchemeResult& proto);
 TString SerializeDescribeSchemeResult(const TString& preSerializedPart, const NKikimrScheme::TEvDescribeSchemeResult& protoPart);
 NKikimrScheme::TEvDescribeSchemeResult DeserializeDescribeSchemeResult(const TString& serialized);

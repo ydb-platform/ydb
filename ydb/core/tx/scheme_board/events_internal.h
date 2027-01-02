@@ -11,6 +11,8 @@
 #include <util/generic/string.h>
 #include <util/string/builder.h>
 
+#include <memory>
+
 namespace NKikimr::NSchemeBoard {
 
 namespace NInternalEvents {
@@ -206,6 +208,10 @@ struct TEvUpdate: public TEventPreSerializedPB<TEvUpdate, NKikimrSchemeBoard::TE
         );
     }
 
+    bool TryCompressPathDescription();
+    bool TryDecompressPathDescription();
+    bool TryRestorePathDescription(TStringBuf base);
+    void PreferPathDescriptionDelta(const NKikimrSchemeBoard::TPathDescriptionDelta& delta, size_t fullWireSize);
     TOpaquePathDescription ExtractPathDescription();
 
     TString ToString() const override {
@@ -215,6 +221,9 @@ struct TEvUpdate: public TEventPreSerializedPB<TEvUpdate, NKikimrSchemeBoard::TE
 
 struct TEvUpdateBuilder: public TEvUpdate {
     using TBase::Record;
+
+    // Used between the parent and replica populator on the same node.
+    std::shared_ptr<const NKikimrSchemeBoard::TPathDescriptionDelta> Delta;
 
     TEvUpdateBuilder() = default;
 
@@ -330,7 +339,7 @@ struct TEvNotifyBuilder: public TEvNotify {
     explicit TEvNotifyBuilder(const TPathId& pathId, const bool isDeletion = false);
     explicit TEvNotifyBuilder(const TString& path, const TPathId& pathId, const bool isDeletion = false);
 
-    void SetPathDescription(const TOpaquePathDescription& pathDescription);
+    void SetPathDescription(const TOpaquePathDescription& pathDescription, bool includeDescription = true);
 };
 
 struct TEvNotifyAck: public TEventPB<TEvNotifyAck, NKikimrSchemeBoard::TEvNotifyAck, TSchemeBoardEvents::EvNotifyAck> {

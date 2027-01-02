@@ -153,8 +153,39 @@ TDqProgramBuilder::TJoinFilterLambda SideFilter(TDqSetup<false, true>* setup, ET
 }
 
 void AttachFilters(TJoinDescription& descr, TDqSetup<false, true>* setup, const TKeySchema& keySchema,
-                   ETestedFilter filter, ui64 midKey, int stringBytes) {
+                   ETestedPayload payload, ETestedFilter filter, ui64 midKey, int stringBytes) {
     if (filter == ETestedFilter::kNone) {
+        return;
+    }
+    if (filter == ETestedFilter::kGreater || filter == ETestedFilter::kNotEqual ||
+        filter == ETestedFilter::kScaledGreater) {
+        const int keyCols = std::ssize(keySchema);
+        const auto leadingKeyType = keySchema.front();
+        descr.CommonFilter = [setup, payload, filter, keyCols, leadingKeyType](TRuntimeNode::TList left,
+                                                                               TRuntimeNode::TList right) -> TRuntimeNode {
+            auto& pb = setup->GetDqProgramBuilder();
+            TRuntimeNode pred;
+            if (filter == ETestedFilter::kGreater) {
+                const int col = payload == ETestedPayload::kNarrow ? 0 : keyCols;
+                pred = pb.Greater(left[col], right[col]);
+            } else if (filter == ETestedFilter::kNotEqual) {
+                const int col = payload == ETestedPayload::kNarrow ? 0 : keyCols;
+                pred = pb.NotEquals(left[col], right[col]);
+            } else {
+                if (payload == ETestedPayload::kTpc) {
+                    pred = pb.Greater(left[keyCols + 1], pb.Mul(right[keyCols + 2], pb.NewDataLiteral<double>(10.0)));
+                } else if (payload == ETestedPayload::kWide) {
+                    pred = pb.Greater(left[keyCols], pb.Mul(right[keyCols], pb.NewDataLiteral<ui64>(2)));
+                } else if (leadingKeyType == ETestedJoinKeyType::kInteger) {
+                    pred = pb.Greater(left[0], pb.Mul(right[0], pb.NewDataLiteral<ui64>(2)));
+                } else if (leadingKeyType == ETestedJoinKeyType::kInt32) {
+                    pred = pb.Greater(left[0], pb.Mul(right[0], pb.NewDataLiteral<i32>(2)));
+                } else {
+                    Y_ABORT("scaled-greater filter requires numeric payload or numeric leading key");
+                }
+            }
+            return pb.Coalesce(pred, pb.NewDataLiteral<bool>(false));
+        };
         return;
     }
     const auto type = keySchema.front();
@@ -507,10 +538,6 @@ void NKikimr::NMiniKQL::RunJoinsBench(const TBenchmarkSettings& params, const TB
                             Max<ui64>(1, static_cast<ui64>(tableSizes.Right) / (2ull * selectivity.DupsPerKey));
                         for (auto joinKind : params.JoinKinds) {
                             for (auto filter : params.Filters) {
-                                if (joinKind == EJoinKind::Cross && filter != ETestedFilter::kNone) {
-                                    Cerr << "skipping cross join: join filters are not supported" << Endl;
-                                    continue;
-                                }
                                 for (auto algo : params.Algorithms) {
                                     if (!SupportsJoinKind(algo, joinKind)) {
                                         Cerr << "skipping " << AlgoOptionName(algo) << ": join kind "
@@ -535,7 +562,7 @@ void NKikimr::NMiniKQL::RunJoinsBench(const TBenchmarkSettings& params, const TB
                                     }
                                     descr.LeftSource.ValuesList = inputs.Left.Values;
                                     descr.RightSource.ValuesList = inputs.Right.Values;
-                                    AttachFilters(descr, &setup, keySchema, filter, filterMidKey, params.StringBytes);
+                                    AttachFilters(descr, &setup, keySchema, payload, filter, filterMidKey, params.StringBytes);
 
                                     const TString caseName = CaseName(algo, keySchema, payload, selectivity, joinKind,
                                                                       filter, flavour, params, tableSizes);

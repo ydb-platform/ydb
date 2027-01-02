@@ -423,10 +423,10 @@ bool TStorage::Initialize(const NKikimrPQ::TMLPStorageSnapshot& snapshot) {
     }
 
     for (const auto& receiveAttempt : snapshot.GetReceiveAttempts()) {
-        ReceiveAttempts_[receiveAttempt.GetReceiveAttemptId()] = {
+        SetReceiveAttempt(receiveAttempt.GetReceiveAttemptId(), {
             .Offsets = {receiveAttempt.GetOffsets().begin(), receiveAttempt.GetOffsets().end()},
             .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
-        };
+        });
     }
 
     BuildAndLinkMessageGroups();
@@ -631,13 +631,13 @@ bool TStorage::ApplyWAL(const NKikimrPQ::TMLPStorageWAL& wal) {
     }
 
     for (const auto& receiveAttemptId : wal.GetReceiveAttemptDeletes()) {
-        ReceiveAttempts_.erase(receiveAttemptId);
+        EraseReceiveAttempt(receiveAttemptId);
     }
     for (const auto& receiveAttempt : wal.GetReceiveAttemptUpserts()) {
-        ReceiveAttempts_[receiveAttempt.GetReceiveAttemptId()] = {
+        SetReceiveAttempt(receiveAttempt.GetReceiveAttemptId(), {
             .Offsets = {receiveAttempt.GetOffsets().begin(), receiveAttempt.GetOffsets().end()},
             .Expiry = TInstant::Seconds(receiveAttempt.GetExpirySeconds()),
-        };
+        });
     }
 
     // Reset changes

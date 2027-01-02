@@ -60,11 +60,9 @@ public:
     const TSourceIdMap& GetInMemorySourceIds() const {
         return InMemorySourceIds;
     }
-    TSourceIdMap ExtractInMemorySourceIds() {
-        auto ret = std::move(InMemorySourceIds);
-        InMemorySourceIds = {};
-        return ret;
-    }
+    // The indexes refer to the extracted source ids, so they are released too
+    TSourceIdMap ExtractInMemorySourceIds();
+    ui64 GetMemoryUsage() const;
 
     template <typename... Args>
     void RegisterSourceId(const TString& sourceId, Args&&... args) {
@@ -90,7 +88,9 @@ private:
 
 private:
     TSourceIdMap InMemorySourceIds;
+    ui64 SourceIdsBytes = 0; // total length of the keys of InMemorySourceIds
     THashMap<TString, TString> SourceIdOwners;
+    ui64 SourceIdOwnersBytes = 0; // total length of the values of SourceIdOwners
     TVector<TString> OwnersToDrop;
     TSet<std::pair<ui64, TString>> SourceIdsByOffset[2];
     // used to track heartbeats

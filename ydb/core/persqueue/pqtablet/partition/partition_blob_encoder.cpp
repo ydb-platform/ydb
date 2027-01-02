@@ -2,6 +2,7 @@
 #include "partition_util.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/public/config.h>
 #include <ydb/library/actors/core/log.h>
 
@@ -60,6 +61,16 @@ void TPartitionBlobEncoder::CheckHeadConsistency(const TVector<ui32>& compactLev
 ui64 TPartitionBlobEncoder::GetSize() const
 {
     return BodySize + Head.PackedSize;
+}
+
+ui64 TPartitionBlobEncoder::GetMemoryUsage() const
+{
+    // The serialized key is stored twice: in the buffer of TDataKey::Key and in the token.
+    static constexpr ui64 dataKeyBytes = sizeof(TDataKey) + sizeof(TBlobKeyToken)
+        + 2 * (TKey::KeySizeWithOffsetDelta() + STRING_HEAP_OVERHEAD_BYTES);
+
+    return static_cast<ui64>(Head.PackedSize) + NewHead.PackedSize
+        + (DataKeysBody.size() + HeadKeys.size()) * dataKeyBytes;
 }
 
 ui64 TPartitionBlobEncoder::GetBodySizeBefore(TInstant expirationTimestamp) const

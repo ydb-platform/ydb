@@ -223,6 +223,9 @@ public:
 
     TPersQueue(const TActorId& tablet, TTabletStorageInfo *info);
 
+    // Called by the executor when it reports the tablet metrics. Only sums up already maintained values.
+    ui64 GetMemoryUsage() const override;
+
 private:
     bool ConfigInited;
     ui32 PartitionsInited;
@@ -231,6 +234,7 @@ private:
     THashMap<TPartitionId, TPartitionInfo> Partitions;
     THashMap<TString, TIntrusivePtr<TEvTabletCounters::TInFlightCookie>> CounterEventsInflight;
     ui64 ReservedBytes = 0;
+    ui64 PartitionsMemoryUsage = 0; // sum of TPartitionInfo::MemoryUsage
 
     struct TTxWriteInfo {
         THashMap<ui32, TPartitionId> Partitions;

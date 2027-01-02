@@ -16,6 +16,7 @@ struct TPartitionBlobEncoder {
                               const ui32 totalMaxCount) const;
 
     ui64 GetSize() const;
+    ui64 GetMemoryUsage() const;
     ui64 GetBodySizeBefore(TInstant timestamp) const;
 
     TVector<TRequestedBlob> GetBlobsFromBody(const ui64 startOffset,

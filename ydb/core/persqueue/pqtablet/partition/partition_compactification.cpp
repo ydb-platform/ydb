@@ -1,4 +1,5 @@
 #include "partition.h"
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include "partition_util.h"
 #include <ydb/library/actors/core/log.h>
@@ -265,7 +266,7 @@ void TPartitionCompaction::TReadState::ProcessResponse(NBatching::TEvProcessBatc
     --BatchKeysRequestsInflight;
 
     for (auto& [offset, key] : ev->Get()->OffsetToKey) {
-        TopicData[key] = offset;
+        AddKey(key, offset);
     }
 }
 
@@ -357,7 +358,7 @@ bool TPartitionCompaction::TReadState::ProcessResponse(TEvPQ::TEvProxyResponse::
                     break;
                 }
             }
-            TopicData[key] = offset;
+            AddKey(key, offset);
 
             LastMessage = Nothing();
         } else {
@@ -391,6 +392,38 @@ TPartitionCompaction::EStep TPartitionCompaction::TReadState::ContinueIfPossible
     );
     PartitionActor->CompacterPartitionRequestInflight = true;
     return EStep::READING;
+}
+
+void TPartitionCompaction::TReadState::AddKey(const TString& key, ui64 offset) {
+    auto [it, inserted] = TopicData.emplace(key, offset);
+    if (inserted) {
+        TopicDataKeysBytes += key.size();
+    } else {
+        it->second = offset;
+    }
+}
+
+static ui64 GetTopicDataMemoryUsage(size_t keysCount, ui64 keysBytes) {
+    static constexpr ui64 entryBytes = sizeof(THashMap<TString, ui64>::value_type)
+        + HASH_NODE_OVERHEAD_BYTES + STRING_HEAP_OVERHEAD_BYTES;
+    return keysCount * entryBytes + keysBytes;
+}
+
+ui64 TPartitionCompaction::TReadState::GetMemoryUsage() const {
+    return GetTopicDataMemoryUsage(TopicData.size(), TopicDataKeysBytes);
+}
+
+ui64 TPartitionCompaction::TCompactState::GetMemoryUsage() const {
+    static constexpr ui64 keyBufferBytes = TKey::KeySizeWithOffsetDelta() + STRING_HEAP_OVERHEAD_BYTES;
+
+    return GetTopicDataMemoryUsage(TopicData.size(), TopicDataKeysBytes)
+        + DataKeysBody.size() * (sizeof(TDataKey) + keyBufferBytes); // the tokens are shared with the partition
+}
+
+ui64 TPartitionCompaction::GetMemoryUsage() const {
+    return sizeof(TPartitionCompaction)
+        + (ReadState ? ReadState->GetMemoryUsage() : 0)
+        + (CompactState ? CompactState->GetMemoryUsage() : 0);
 }
 
 THashMap<TString, ui64>&& TPartitionCompaction::TReadState::GetData() {
@@ -433,7 +466,8 @@ TPartitionCompaction::TCompactState::TCompactState(
         );
         Failure = true;
     }
-    for (const auto& [_, offset] : TopicData) {
+    for (const auto& [key, offset] : TopicData) {
+        TopicDataKeysBytes += key.size();
         if (offset < firstUncompactedOffset) {
             LOG_C(
                 "Partition compaction state - got less then uncompacted",

@@ -729,6 +729,86 @@ Y_UNIT_TEST_SUITE(TSourceIdTests) {
         UNIT_ASSERT_VALUES_EQUAL(it->second.Offset, 10);
     }
 
+    Y_UNIT_TEST(SourceIdStorageMemoryUsage) {
+        TSourceIdStorage storage;
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+
+        const TString shortId = TestSourceId(1);
+        const TString longId = shortId + TString(1000, 'x');
+
+        storage.RegisterSourceId(shortId, 1, 10, TInstant::Seconds(100));
+        const ui64 oneShort = storage.GetMemoryUsage();
+        UNIT_ASSERT_GT(oneShort, shortId.size() + sizeof(TSourceIdInfo));
+
+        // An update of the known source id does not change the usage
+        storage.RegisterSourceId(shortId, 2, 11, TInstant::Seconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), oneShort);
+
+        storage.RegisterSourceId(longId, 1, 12, TInstant::Seconds(300));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 2 * oneShort + 1000);
+
+        // The oldest source id is dropped by the count limit
+        auto request = MakeHolder<TEvKeyValue::TEvRequest>();
+        NKikimrPQ::TPartitionConfig config;
+        config.SetSourceIdLifetimeSeconds(TDuration::Hours(1).Seconds());
+        config.SetSourceIdMaxCounts(1);
+        UNIT_ASSERT(storage.DropOldSourceIds(request.Get(), TInstant::Seconds(300), 100, TPartitionId(TestPartition), config));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), oneShort + 1000);
+
+        storage.DeregisterSourceId(longId);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+
+        // All indexes are released together with the extracted source ids
+        storage.RegisterSourceId(shortId, 3, 20, TInstant::Seconds(400));
+        storage.RegisterSourceIdOwner(shortId, "owner");
+        UNIT_ASSERT_VALUES_EQUAL(storage.ExtractInMemorySourceIds().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(storage.MinAvailableTimestamp(TInstant::Seconds(500)), TInstant::Seconds(500));
+    }
+
+    Y_UNIT_TEST(SourceIdStorageReusesStoredString) {
+        const TString stored = TestSourceId(1) + TString(100, 'x');
+        auto makeCopy = [&] {
+            return TString(stored.data(), stored.size()); // an equal string with its own buffer
+        };
+
+        TSourceIdStorage storage;
+        storage.RegisterSourceId(stored, 1, 10, TInstant::Seconds(100));
+        const ui64 usage = storage.GetMemoryUsage();
+
+        const TString updated = makeCopy();
+        UNIT_ASSERT_UNEQUAL(updated.data(), stored.data());
+        storage.RegisterSourceId(updated, 2, 11, TInstant::Seconds(200));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), usage);
+        UNIT_ASSERT(updated.IsDetached()); // the storage does not hold the new buffer
+
+        const TString ownerSourceId = makeCopy();
+        storage.RegisterSourceIdOwner(ownerSourceId, "owner");
+        UNIT_ASSERT(ownerSourceId.IsDetached());
+    }
+
+    Y_UNIT_TEST(SourceIdStorageMemoryUsageOfOwners) {
+        TSourceIdStorage storage;
+        const TString sourceId = TestSourceId(1);
+        storage.RegisterSourceId(sourceId, 1, 10, TInstant::Seconds(100));
+        const ui64 withoutOwner = storage.GetMemoryUsage();
+
+        storage.RegisterSourceIdOwner(sourceId, "default"); // it is not stored
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withoutOwner);
+
+        storage.RegisterSourceIdOwner(sourceId, TString(100, 'o'));
+        const ui64 withOwner = storage.GetMemoryUsage();
+        UNIT_ASSERT_GT(withOwner, withoutOwner + 100);
+
+        storage.RegisterSourceIdOwner(sourceId, TString(100, 'o'));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withOwner);
+        storage.RegisterSourceIdOwner(sourceId, TString(30, 'p'));
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), withOwner - 70);
+
+        storage.DeregisterSourceId(sourceId);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetMemoryUsage(), 0);
+    }
+
 } // TSourceIdTests
 
 } // namespace NKikimr::NPQ

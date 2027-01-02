@@ -584,6 +584,7 @@ private:
     ::NMonitoring::TDynamicCounterPtr GetPerPartitionCounterSubgroup() const;
     void SetupDetailedMetrics();
     void ResetDetailedMetrics();
+    void UpdateConfigMemoryUsage();
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -613,6 +614,8 @@ public:
     // The size of the storage that usud by the partition. That included combination of the reserver and realy persisted data.
     ui64 StorageSize(const TActorContext& ctx) const;
     ui64 UsedReserveSize(const TActorContext& ctx) const;
+    // Estimate of the memory held by the partition, without the blob cache (it is accounted by the tablet). O(1).
+    ui64 GetMemoryUsage() const;
 
     TInstant GetEndWriteTimestamp() const; // For tests only
     bool IsTopicRetentionDeleteLastBlobEnabled() const {
@@ -838,6 +841,7 @@ private:
     const TString DCId;
 
     TPartitionGraph PartitionGraph;
+    ui64 ConfigMemoryUsage = 0; // Config, TabletConfig and PartitionGraph, it is calculated when they change
     TPartitionSourceManager SourceManager;
 
     struct TSourceIdPostPersistInfo {
@@ -1388,9 +1392,10 @@ private:
         ui64 LockedMessageCount = 0;
         ui64 DelayedMessageCount = 0;
         ui64 MessageCount = 0;
-
+        ui64 MemoryUsage = 0; // the last value reported by the consumer
     };
     std::unordered_map<TString, TMLPConsumerInfo> MLPConsumers;
+    ui64 MLPConsumersMemoryUsage = 0; // sum of TMLPConsumerInfo::MemoryUsage
 
     using TMLPPendingEvent = std::variant<
         TEvPQ::TEvMLPReadRequest::TPtr,

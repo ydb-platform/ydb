@@ -1,6 +1,7 @@
 #include "message_id_deduplicator.h"
 #include "partition.h"
 
+#include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/pqdata_mlp.pb.h>
@@ -51,6 +52,7 @@ std::optional<ui64> TMessageIdDeduplicator::AddMessage(const TString& deduplicat
 
     HasChanges = true;
     Queue.emplace_back(deduplicationId, expirationTime, offset);
+    DeduplicationIdsBytes += deduplicationId.size();
     Messages.emplace(deduplicationId, offset);
 
     return std::nullopt;
@@ -78,6 +80,7 @@ size_t TMessageIdDeduplicator::Compact() {
         if (it != Messages.end() && it->second <= message.Offset) {
             Messages.erase(it);
         }
+        DeduplicationIdsBytes -= message.DeduplicationId.size();
         Queue.pop_front();
         ++removed;
     }
@@ -131,6 +134,7 @@ bool TMessageIdDeduplicator::ApplyWAL(TString&& key, NKikimrPQ::TMessageDeduplic
             continue;
         }
         Queue.emplace_back(message.GetDeduplicationId(), expirationTime, offset);
+        DeduplicationIdsBytes += message.GetDeduplicationId().size();
         Messages[std::move(*message.MutableDeduplicationId())] = offset;
     }
 
@@ -193,6 +197,14 @@ TString TMessageIdDeduplicator::GetFirstActualWAL() const {
 
 const std::deque<TMessageIdDeduplicator::TMessage>& TMessageIdDeduplicator::GetQueue() const {
     return Queue;
+}
+
+ui64 TMessageIdDeduplicator::GetMemoryUsage() const {
+    // The same string is shared by Queue and Messages, so its bytes are counted once.
+    static constexpr ui64 mapSlotBytes = sizeof(decltype(Messages)::value_type) + 1 /* control byte */;
+    return DeduplicationIdsBytes
+        + Queue.size() * (sizeof(TMessage) + STRING_HEAP_OVERHEAD_BYTES)
+        + Messages.capacity() * mapSlotBytes;
 }
 
 TString MakeDeduplicatorWALKey(ui32 partitionId, ui64 id) {

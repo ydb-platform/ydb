@@ -745,14 +745,16 @@ struct TEvPQ {
     };
 
     struct TEvPartitionCounters : public TEventLocal<TEvPartitionCounters, EvPartitionCounters> {
-        TEvPartitionCounters(const NPQ::TPartitionId& partition, const TTabletCountersBase& counters)
+        TEvPartitionCounters(const NPQ::TPartitionId& partition, const TTabletCountersBase& counters, ui64 memoryUsage)
             : Partition(partition)
+            , MemoryUsage(memoryUsage)
         {
             Counters.Populate(counters);
         }
 
         const NPQ::TPartitionId Partition;
         TTabletCountersBase Counters;
+        const ui64 MemoryUsage;
     };
 
     struct TEvPartitionLabeledCounters : public TEventLocal<TEvPartitionLabeledCounters, EvPartitionLabeledCounters> {
@@ -1826,14 +1828,16 @@ struct TEvPQ {
     };
 
     struct TEvMLPConsumerState : TEventLocal<TEvMLPConsumerState, EvMLPConsumerState> {
-        TEvMLPConsumerState(bool useForReading, NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters&& metrics)
+        TEvMLPConsumerState(bool useForReading, NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters&& metrics, ui64 memoryUsage)
             : UseForReading(useForReading)
             , Metrics(std::move(metrics))
+            , MemoryUsage(memoryUsage)
         {
         }
 
         bool UseForReading;
         NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters Metrics;
+        ui64 MemoryUsage;
     };
 
     struct TEvMLPConsumerMonRequest : TEventLocal<TEvMLPConsumerMonRequest, EvMLPConsumerMonRequest> {

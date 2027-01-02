@@ -477,10 +477,29 @@ namespace NPQ {
         {
             static const ui32 UPDATE_TIMEOUT_S = 5;
 
-            TInstant now = TAppData::TimeProvider->Now();
-            if (now < CountersUpdateTime + TDuration::Seconds(UPDATE_TIMEOUT_S))
+            const TInstant now = TAppData::TimeProvider->Now();
+            const TInstant nextUpdateTime = CountersUpdateTime + TDuration::Seconds(UPDATE_TIMEOUT_S);
+            if (now < nextUpdateTime) {
+                // The tablet reports its memory usage by these counters, so the last change must reach it
+                // even if the cache becomes idle.
+                if (!CountersUpdateScheduled) {
+                    CountersUpdateScheduled = true;
+                    ctx.Schedule(nextUpdateTime - now, new TEvents::TEvWakeup());
+                }
                 return;
+            }
 
+            SendCounters(ctx);
+        }
+
+        void HandleWakeup(const TActorContext& ctx)
+        {
+            CountersUpdateScheduled = false;
+            SendCounters(ctx);
+        }
+
+        void SendCounters(const TActorContext& ctx)
+        {
             auto event = MakeHolder<TEvPQ::TEvTabletCacheCounters>();
             event->Counters.CacheSizeBytes = Cache.GetCounters().SizeBytes;
             event->Counters.CacheSizeBlobs = Cache.GetSize();
@@ -488,11 +507,12 @@ namespace NPQ {
             event->Counters.CachedOnWrite = Cache.GetCounters().CachedOnWrite;
 
             ctx.Send(TabletActorId, event.Release());
-            CountersUpdateTime = now;
+            CountersUpdateTime = TAppData::TimeProvider->Now();
         }
 
         STFUNC(StateFunc) {
             switch (ev->GetTypeRewrite()) {
+                CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
                 HFunc(TEvPQ::TEvBlobRequest, Handle);       // read requests
                 HFunc(TEvents::TEvPoisonPill, Handle);
                 HFunc(TEvPQ::TEvMonRequest, HandleMonitoring);
@@ -513,6 +533,7 @@ namespace NPQ {
         THashSet<TBlobId> ReadsInProgress;
         TIntabletCache Cache;
         TInstant CountersUpdateTime;
+        bool CountersUpdateScheduled = false;
     };
 
 } //NPQ

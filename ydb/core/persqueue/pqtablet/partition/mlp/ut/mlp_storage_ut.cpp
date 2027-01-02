@@ -305,6 +305,59 @@ Y_UNIT_TEST(NextFromEmptyStorage) {
     AssertMessagesLocks(metrics.MessageLocks, {});
 }
 
+Y_UNIT_TEST(MemoryUsage) {
+    constexpr size_t messageCount = 1000;
+    TUtils utils(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 2 * messageCount, .KeepMessageOrder = true});
+    const ui64 emptyUsage = utils.Storage.GetMemoryUsage();
+    UNIT_ASSERT_GE(emptyUsage, sizeof(TStorage));
+
+    utils.AddMessage(messageCount); // each message has its own group
+    const ui64 usage = utils.Storage.GetMemoryUsage();
+    UNIT_ASSERT_GE(usage, emptyUsage + messageCount * (sizeof(TStorage::TMessage) + sizeof(ui32)));
+    UNIT_ASSERT_LE(usage, emptyUsage + messageCount * 1_KB);
+
+    UNIT_ASSERT(utils.Storage.Purge(messageCount));
+    UNIT_ASSERT_LE(utils.Storage.GetMemoryUsage(), usage - messageCount * sizeof(TStorage::TMessage));
+}
+
+Y_UNIT_TEST(MemoryUsageOfReceiveAttempts) {
+    auto makeUtils = [] {
+        auto utils = std::make_unique<TUtils>(TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 100});
+        utils->Storage.SetReceiveAttemptIdPeriod(TDuration::Seconds(5));
+        utils->AddMessage(10);
+        return utils;
+    };
+    auto read = [](TUtils& utils, const TString& attemptId, size_t count) {
+        const auto now = utils.TimeProvider->Now();
+        TStorage::TPosition position;
+        auto result = utils.Storage.Read(now, now + TDuration::Seconds(30), position, count, attemptId);
+        UNIT_ASSERT_VALUES_EQUAL(result.Messages.size(), count);
+    };
+
+    auto shortId = makeUtils();
+    auto longId = makeUtils();
+    auto twoOffsets = makeUtils();
+    read(*shortId, "a", 3);
+    read(*longId, TString(101, 'a'), 3);
+    read(*twoOffsets, "a", 2);
+    const ui64 usage = shortId->Storage.GetMemoryUsage();
+    UNIT_ASSERT_VALUES_EQUAL(longId->Storage.GetMemoryUsage(), usage + 100);
+    UNIT_ASSERT_VALUES_EQUAL(twoOffsets->Storage.GetMemoryUsage(), usage - sizeof(ui64));
+
+    // A replay does not add a new attempt
+    read(*shortId, "a", 3);
+    UNIT_ASSERT_VALUES_EQUAL(shortId->Storage.GetMemoryUsage(), usage);
+
+    // Expired attempts are released
+    for (auto* utils : {shortId.get(), longId.get(), twoOffsets.get()}) {
+        utils->TimeProvider->Tick(TDuration::Seconds(6));
+        utils->Storage.ProccessDeadlines();
+    }
+    UNIT_ASSERT_LT(shortId->Storage.GetMemoryUsage(), usage);
+    UNIT_ASSERT_VALUES_EQUAL(longId->Storage.GetMemoryUsage(), shortId->Storage.GetMemoryUsage());
+    UNIT_ASSERT_VALUES_EQUAL(twoOffsets->Storage.GetMemoryUsage(), shortId->Storage.GetMemoryUsage());
+}
+
 Y_UNIT_TEST(CommitToEmptyStorage) {
     TStorage storage(CreateDefaultTimeProvider(), {});
 

@@ -77,10 +77,10 @@ TUserInfo::TUserInfo(
     , ReadsInQuotaQueue(0)
     , Subscriptions(0)
     , Partition(partition)
-    , AvgReadBytes{{TDuration::Seconds(1), 1000}, {TDuration::Minutes(1), 1000},
-                    {TDuration::Hours(1), 2000}, {TDuration::Days(1), 2000}}
-    , AvgReadMessages(TDuration::Minutes(1), 1000)
-    , WriteLagMs(TDuration::Minutes(1), 100)
+    , AvgReadBytes{{TDuration::Seconds(1), SECOND_WINDOW_BUCKETS}, {TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS},
+                    {TDuration::Hours(1), HOUR_WINDOW_BUCKETS}, {TDuration::Days(1), DAY_WINDOW_BUCKETS}}
+    , AvgReadMessages(TDuration::Minutes(1), MINUTE_WINDOW_BUCKETS)
+    , WriteLagMs(TDuration::Minutes(1), LAG_WINDOW_BUCKETS)
     , NoConsumer(user == CLIENTID_WITHOUT_CONSUMER)
     , MeterRead(meterRead)
 {
@@ -103,6 +103,12 @@ TUserInfo::TUserInfo(
                 SetupTopicCounters(ctx, dcId, ToString<ui32>(partition));
             }
         }
+    }
+}
+
+TUserInfo::~TUserInfo() {
+    if (TotalCacheSize) {
+        *TotalCacheSize -= Cache.size();
     }
 }
 
@@ -301,14 +307,21 @@ void TUserInfo::AddTimestampToCache(const ui64 offset, TInstant writeTimestamp, 
     }
     if (!Cache.empty() && Cache.back().first >= offset) //already got data in cache
         return;
+    const size_t prevSize = Cache.size();
     Cache.push_back(std::make_pair(offset, std::make_pair(writeTimestamp, createTimestamp)));
     if (Cache.size() > MAX_USER_TS_CACHE_SIZE)
         Cache.pop_front();
+    if (TotalCacheSize) {
+        *TotalCacheSize += Cache.size() - prevSize;
+    }
 }
 
 bool TUserInfo::UpdateTimestampFromCache() {
     while (!Cache.empty() && (i64)Cache.front().first < Offset) {
         Cache.pop_front();
+        if (TotalCacheSize) {
+            --*TotalCacheSize;
+        }
     }
     if (!Cache.empty() && Cache.front().first == (ui64)Max<i64>(Offset, 0)) {
         WriteTimestamp = Cache.front().second.first;
@@ -643,6 +656,7 @@ TUserInfo& TUsersInfoStorage::Create(
                                               anyCommits, committedMetadata);
     auto result = UsersInfo.emplace(user, userInfo);
     YDB_LOG_ENSURE(result.second);
+    userInfo->TotalCacheSize = TotalCacheSize;
     if (ImporantOrExtendedAvailabilityPeriod(*userInfo)) {
         UpdateImportantExtSlice(userInfo.Get(), EImportantSliceAction::Insert);
     }
@@ -664,6 +678,15 @@ void TUsersInfoStorage::UpdateImportantExtSlice(TUserInfo* userInfo, EImportantS
             break;
         }
     }
+}
+
+ui64 TUsersInfoStorage::GetMemoryUsage() const {
+    // AvgReadBytes, AvgReadMessages and WriteLagMs
+    static constexpr ui64 windowsBytes = sizeof(ui64) * (AVG_WINDOWS_BUCKETS + MINUTE_WINDOW_BUCKETS + LAG_WINDOW_BUCKETS);
+    static constexpr ui64 userBytes = sizeof(decltype(UsersInfo)::value_type) + HASH_NODE_OVERHEAD_BYTES
+        + sizeof(TUserInfo) + windowsBytes;
+
+    return UsersInfo.size() * userBytes + *TotalCacheSize * sizeof(decltype(TUserInfo::Cache)::value_type);
 }
 
 void TUsersInfoStorage::Clear(const TActorContext&) {

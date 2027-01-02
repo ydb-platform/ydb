@@ -115,6 +115,7 @@ private:
     const TActorId PartitionActorId;
     const ui64 PartitionGeneration;
     NKikimrPQ::TPQTabletConfig TopicConfig;
+    ui64 TopicConfigMemoryUsage = 0; // it is calculated when TopicConfig changes
     NKikimrPQ::TPQTabletConfig::TConsumer Config;
     std::optional<TDuration> RetentionPeriod;
     ui64 PartitionEndOffset;

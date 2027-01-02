@@ -41,6 +41,7 @@ public:
     TString GetFirstActualWAL() const;
 
     const std::deque<TMessage>& GetQueue() const;
+    ui64 GetMemoryUsage() const;
 
     ui64 NextMessageIdDeduplicatorWAL = 1;
 
@@ -51,6 +52,7 @@ private:
 
     bool HasChanges = false;
     std::deque<TMessage> Queue;
+    ui64 DeduplicationIdsBytes = 0; // total length of the ids in Queue
     absl::flat_hash_map<TString, ui64> Messages;
 
     struct TBucket {

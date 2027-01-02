@@ -110,6 +110,8 @@ public:
     TString DebugString() const;
 
     std::vector<ui32> GetRootPartitions() const;
+    // Traverses the whole graph
+    ui64 GetMemoryUsage() const;
 private:
     std::unordered_map<ui32, Node> Partitions;
 };

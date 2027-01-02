@@ -1115,6 +1115,9 @@ void TPersQueue::Handle(TEvPQ::TEvPartitionCounters::TPtr& ev, const TActorConte
     ReservedBytes = combinedReservedBytes > partition.ReservedBytes ? combinedReservedBytes - partition.ReservedBytes : 0;
     partition.ReservedBytes = newReservedBytes;
 
+    PartitionsMemoryUsage = PartitionsMemoryUsage - partition.MemoryUsage + ev->Get()->MemoryUsage;
+    partition.MemoryUsage = ev->Get()->MemoryUsage;
+
     // restore cache's simple counters cleaned by partition's counters
     SetCacheCounters(CacheCounters);
     Counters->Simple()[COUNTER_PQ_TABLET_RESERVED_BYTES_SIZE].Set(ReservedBytes);
@@ -3000,6 +3003,14 @@ TPersQueue::TPersQueue(const TActorId& tablet, TTabletStorageInfo *info)
 
     State.SetupTabletCounters(counters->GetFirstTabletCounters().Release()); //FirstTabletCounters is of good type and contains all counters
     State.Clear();
+}
+
+ui64 TPersQueue::GetMemoryUsage() const
+{
+    return TKeyValueFlat::GetMemoryUsage()
+        + State.GetStateBytes().Total()
+        + CacheCounters.CacheSizeBytes
+        + PartitionsMemoryUsage;
 }
 
 void TPersQueue::CreatedHook(const TActorContext& ctx)
@@ -5786,6 +5797,7 @@ void TPersQueue::DeletePartition(const TPartitionId& partitionId, const TActorCo
     ctx.Send(partition.Actor, new TEvents::TEvPoisonPill());
 
     ReservedBytes = ReservedBytes > partition.ReservedBytes ? ReservedBytes - partition.ReservedBytes : 0;
+    PartitionsMemoryUsage -= partition.MemoryUsage;
 
     LOG_D("DeletePartition",
         {"partitionId", partitionId});

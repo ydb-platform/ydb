@@ -371,3 +371,49 @@ class BundleProvenanceTest(unittest.TestCase):
                     mock.patch.object(self.preparer.subprocess, "run", return_value=SimpleNamespace(stdout=output)):
                 with self.assertRaises(ValueError):
                     self.preparer.linux_closure(browser, native, readelf=Path("readelf"))
+
+
+class NativeCopyrightTest(unittest.TestCase):
+    def extract(self, root, notices):
+        fetcher = load_source("skipper_fetch_inputs", "fetch_inputs.py")
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as packed:
+            for name, payload in notices.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(payload)
+                packed.addfile(member, io.BytesIO(payload))
+        with mock.patch.object(fetcher, "ar_data", return_value=data.getvalue()):
+            fetcher.extract_libraries(root / "example.deb", root, root / "licenses")
+
+    def test_single_notice_keeps_pinned_bundle_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            licenses = root / "licenses"
+            licenses.mkdir()
+            self.extract(root, {"./usr/share/doc/example/copyright": b"notice"})
+            self.assertEqual(list(licenses.iterdir()), [licenses / "example.deb.copyright"])
+            self.assertEqual((licenses / "example.deb.copyright").read_bytes(), b"notice")
+
+    def test_preserves_each_notice_at_its_package_path(self):
+        notices = {"./usr/share/doc/first/copyright": b"first notice",
+                   "usr/share/doc/second/copyright": b"second notice"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "licenses").mkdir()
+            self.extract(root, notices)
+            for name, payload in notices.items():
+                self.assertEqual((root / "licenses/example.deb" / name).read_bytes(), payload)
+
+    def test_rejects_unsafe_notice_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "licenses").mkdir()
+            (root / "licenses/example.deb").mkdir()
+            (root / "licenses/example.deb/doc").symlink_to(root, target_is_directory=True)
+            (root / "licenses/example.deb.copyright").symlink_to(root / "outside")
+            for name in ("../copyright", str(root / "copyright"), "doc/copyright"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    self.extract(root, {name: b"invalid", "other/copyright": b"valid"})
+            with self.assertRaises(ValueError):
+                self.extract(root, {"doc/copyright": b"invalid"})
+            self.assertFalse((root / "outside").exists())

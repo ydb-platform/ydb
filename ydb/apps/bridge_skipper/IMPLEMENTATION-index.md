@@ -9,7 +9,8 @@ Operator procedures, the state file and mutation outcomes are in the
 ## Layout
 
 ```text
-main.cpp
+  main.cpp                calls RunSkipper
+  service/entrypoint.*    startup, shutdown, actor system and HTTP listener
   config/                 strict YAML, endpoint parsing, credentials, CLI
   runtime/skipper.*       one actor owns mutable controller state
   runtime/ydb_clients.*   endpoint-pinned SDK clients, decoding, redaction, outcomes
@@ -32,14 +33,16 @@ main.cpp
 
 ## Actors and threads
 
-`main.cpp` validates arguments, configuration and credentials, opens the
+`RunSkipper` in `service/entrypoint.cpp` validates arguments, configuration and credentials, opens the
 locked state directory and starts NActors with a basic pool for HTTP, proxy and
 logging plus a dedicated one-thread IO executor for the controller only. The token file is re-read before each UpdateClusterState and after an
-UNAUTHORIZED reply; CA, certificate and key are read once. `main.cpp`
-registers the HTTP proxy and actor, waits for the listen
-confirmation and only then registers the Skipper actor, followed by a private
-controller-ready handshake, so a bind failure exits before any YDB call and
-commands return 503 before readiness. The Skipper actor owns scheduling, latest replies,
+UNAUTHORIZED reply; CA, certificate and key are read once. The entry point
+waits for the HTTP listen confirmation before registering the Skipper actor,
+so a bind failure exits before any YDB call. After the listen confirmation and
+again after the controller-ready handshake, it checks for shutdown before
+continuing. Commands return 503 until admission opens. The controller shares
+the signal flag and checks it before starting polls or processing commands.
+The Skipper actor owns scheduling, latest replies,
 health and confirmation state, the mutation protocol, persistence and
 counters. Domain functions are pure: callers supply `now`; domain code does no
 I/O and uses no SDK clients.

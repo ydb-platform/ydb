@@ -71,6 +71,19 @@ class ExecutableTest(ExecutableCase):
         e.controller.config_path.write_text(json.dumps(e.controller.config))
         await e.controller.start()
         await self.scrape(e)
+
+        # The listener can serve requests before the controller finishes starting.
+        def startup_logged():
+            with e.controller.log_path.open("rb") as log:
+                for line in log:
+                    if not line.endswith(b"\n"):
+                        return False
+                    record = json.loads(line)
+                    if record.get("component") == "BRIDGE_SKIPPER" and record.get("event") == "startup":
+                        return True
+            return False
+
+        await wait(startup_logged, "Bridge Skipper startup log record", timeout=15)
         await e.controller.stop()
         self.assertEqual(e.controller.process.returncode, 0, e.controller.log_path.read_text())
         records = [json.loads(line) for line in e.controller.log_path.read_text().splitlines()]
@@ -557,6 +570,18 @@ class ExecutableTest(ExecutableCase):
         self.assertEqual(len(e.mutations()), len(before) + 1)  # external update only
         await e.controller.stop()
         self.assertEqual(e.controller.process.returncode, 0, e.controller.log_path.read_text())
+
+    async def test_sigterm_between_listener_and_controller_starts_no_polls(self):
+        e = await self.make(start=False)
+        e.controller.binary = yatest.common.binary_path(
+            "ydb/apps/bridge_skipper/acceptance/tests/sigterm_at_startup/sigterm_at_startup")
+        await e.controller.start(ready=False)
+        code = await asyncio.to_thread(e.controller.process.wait, 10)
+        log = e.controller.log_path.read_text()
+        self.assertEqual(code, 0, log)
+        polls = [event for event in e.events() if event["kind"] == "rpc.start"
+                 and event["method"].rsplit("/", 1)[-1] in {"GetClusterState", "SelfCheck"}]
+        self.assertEqual(polls, [], log)
 
     async def test_startup_reports_state_directory_error(self):
         e = await self.make(start=False)

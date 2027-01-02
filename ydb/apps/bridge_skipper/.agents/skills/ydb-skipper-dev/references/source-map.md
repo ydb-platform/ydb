@@ -11,7 +11,7 @@ Paths are relative to the YDB repository root; a basename following a full path 
 | Source map, actor/thread model, observation and policy invariants, validation map, web-administration contracts | `IMPLEMENTATION-index.md` |
 | Runbook, command API, modes, lifecycle/membership, pending and state overrides, recovery constraints | `docs/operations.md` |
 | `/api/state` schema 3, metrics, alerts, log events, retention | `docs/monitoring.md`, `docs/alerts.yaml` |
-| Entry point, startup/shutdown, actor system, HTTP listener | `main.cpp` |
+| Executable entry point; startup/shutdown, actor system and HTTP listener | `main.cpp`; `service/entrypoint.cpp`, `entrypoint.h` |
 | Config parsing, validation invariants, CLI flags, credentials | `config/config.cpp`, `config.h`, `example.yaml`; tests `config/ut/config_ut.cpp` |
 | Enums (pile state, verdict, decision kind, blockers, outcomes), cluster view validation, state record | `domain/types.h`, `types.cpp` |
 | SelfCheck classification (`ClassifySelfCheck`), pile verdicts and participation (`EvaluatePiles`, `EvaluatedParticipation`, `IsConnectivityValid`) | `domain/health.cpp`, `health.h` |
@@ -27,7 +27,7 @@ Paths are relative to the YDB repository root; a basename following a full path 
 | HTTP routes, Host/Origin guard, command parsing | `http/actor.cpp`, `http.h` |
 | `/api/state` JSON, HTML page, Prometheus metrics | `http/state_json.cpp`, `page.cpp`, `metrics.cpp`; tests `http/ut/http_ut.cpp`, `commands_ut.cpp` |
 | Mock server (Bridge, Monitoring, Discovery, Config), control API, faults, cluster lab | `ydbd_mock/lib/services.py`, `control_api.py`, `faults.py`, `supervisor.py`, `scripts/lab.sh`, `README.md`; tests `ydbd_mock/tests/` |
-| Acceptance harness driving the real binary against the mock | `acceptance/lib/harness.py`, `acceptance/tests/test_e2e.py`, `test_standalone.py`, `test_ports.py`, `acceptance/README.md` |
+| Acceptance harness, scenarios and startup SIGTERM test executable | `acceptance/lib/harness.py`, `acceptance/tests/test_e2e.py`, `test_standalone.py`, `test_ports.py`, `sigterm_at_startup/main.cpp`, `acceptance/README.md` |
 
 ## Server and SDK
 

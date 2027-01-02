@@ -3,6 +3,10 @@
 
 #include <ydb/core/fq/libs/events/events.h>
 
+#include <ydb/library/actors/async/async.h>
+#include <ydb/library/actors/async/sleep.h>
+#include <ydb/library/actors/async/task_group.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -24,6 +28,7 @@
 #include <library/cpp/xml/document/xml-document.h>
 
 #include <queue>
+#include <type_traits>
 
 #define LOG_E(stream) \
     LOG_ERROR_S(*NActors::TlsActivationContext, NKikimrServices::FQ_RUN_ACTOR, "QueryId: " << QueryId << " TS3ApplicatorActor " << stream)
@@ -39,7 +44,7 @@ namespace NYql::NDq {
 namespace {
 
 struct TCompleteMultipartUpload {
-    using TPtr = std::shared_ptr<TCompleteMultipartUpload>;
+    static constexpr char Name[] = "CommitMultipartUpload";
 
     TString RequestId;
     TString Url;
@@ -75,7 +80,7 @@ struct TCompleteMultipartUpload {
 };
 
 struct TListMultipartUploads {
-    using TPtr = std::shared_ptr<TListMultipartUploads>;
+    static constexpr char Name[] = "ListMultipartUploads";
 
     TString RequestId;
     TString Url;
@@ -114,7 +119,7 @@ struct TListMultipartUploads {
 };
 
 struct TAbortMultipartUpload {
-    using TPtr = std::shared_ptr<TAbortMultipartUpload>;
+    static constexpr char Name[] = "AbortMultipartUpload";
 
     TString RequestId;
     TString Url;
@@ -137,22 +142,20 @@ struct TAbortMultipartUpload {
 };
 
 struct TListParts {
-    using TPtr = std::shared_ptr<TListParts>;
+    static constexpr char Name[] = "ListParts";
 
     TString RequestId;
     TString Url;
     TString UploadId;
     TString Token;
     TString PartNumberMarker;
-    TCompleteMultipartUpload::TPtr CompleteState;
+    std::vector<TString> Tags;
 
-    TListParts(const TString& requestId, const TString& url, const TString& uploadId, const TString& token,
-        TCompleteMultipartUpload::TPtr completeState)
+    TListParts(const TString& requestId, const TString& url, const TString& uploadId, const TString& token)
         : RequestId(requestId)
         , Url(url)
         , UploadId(uploadId)
         , Token(token)
-        , CompleteState(completeState)
     {
     }
 
@@ -170,77 +173,25 @@ struct TListParts {
     }
 };
 
-struct TEvPrivate {
-    // Event ids
-    enum EEv: ui32 {
-        EvBegin = EventSpaceBegin(NActors::TEvents::ES_PRIVATE),
+struct TEvHttpResult: public NActors::TEventLocal<TEvHttpResult, EventSpaceBegin(NActors::TEvents::ES_PRIVATE)> {
+    explicit TEvHttpResult(IHTTPGateway::TResult&& result)
+        : Result(std::move(result))
+    {
+    }
 
-        EvCommitMultipartUpload = EvBegin,
-        EvListMultipartUploads,
-        EvAbortMultipartUpload,
-        EvListParts,
-
-        EvEnd
-    };
-
-    static_assert(EvEnd < EventSpaceEnd(NActors::TEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TEvents::ES_PRIVATE)");
-
-    // Events
-    struct TEvCommitMultipartUpload: public NActors::TEventLocal<TEvCommitMultipartUpload, EvCommitMultipartUpload> {
-        TEvCommitMultipartUpload(TCompleteMultipartUpload::TPtr state, IHTTPGateway::TResult&& result)
-            : State(state)
-            , Result(std::move(result))
-        {
-        }
-
-        TCompleteMultipartUpload::TPtr State;
-        IHTTPGateway::TResult Result;
-    };
-
-    struct TEvListMultipartUploads: public NActors::TEventLocal<TEvListMultipartUploads, EvListMultipartUploads> {
-        TEvListMultipartUploads(TListMultipartUploads::TPtr state, IHTTPGateway::TResult&& result)
-            : State(state)
-            , Result(std::move(result))
-        {
-        }
-
-        TListMultipartUploads::TPtr State;
-        IHTTPGateway::TResult Result;
-    };
-
-    struct TEvAbortMultipartUpload: public NActors::TEventLocal<TEvAbortMultipartUpload, EvAbortMultipartUpload> {
-        TEvAbortMultipartUpload(TAbortMultipartUpload::TPtr state, IHTTPGateway::TResult&& result)
-            : State(state)
-            , Result(std::move(result))
-        {
-        }
-
-        TAbortMultipartUpload::TPtr State;
-        IHTTPGateway::TResult Result;
-    };
-
-    struct TEvListParts: public NActors::TEventLocal<TEvListParts, EvListParts> {
-        TEvListParts(TListParts::TPtr state, IHTTPGateway::TResult&& result)
-            : State(state)
-            , Result(std::move(result))
-        {
-        }
-
-        TListParts::TPtr State;
-        IHTTPGateway::TResult Result;
-    };
+    IHTTPGateway::TResult Result;
 };
-
-class TS3ApplicatorActor;
-
-using TObjectStorageRequest = std::function<void(TS3ApplicatorActor& actor)>;
 
 class TS3ApplicatorActor: public NActors::TActorBootstrapped<TS3ApplicatorActor> {
     static constexpr ui64 GLOBAL_RETRY_LIMIT = 100;
+    static constexpr size_t MAX_INFLIGHT = 100;
+
+    enum class EOutcome {
+        Success,
+        Fatal,
+    };
 
 public:
-    using NActors::TActorBootstrapped<TS3ApplicatorActor>::Send;
-
     static constexpr char ActorName[] = "S3_APPLICATOR_ACTOR";
 
     TS3ApplicatorActor(NActors::TActorId parentId, IHTTPGateway::TPtr gateway, const TString& queryId, const TString& jobId,
@@ -255,18 +206,48 @@ public:
         , SecureParams(secureParams)
         , CredentialsFactory(credentialsFactory)
         , ExternalEffect(externalEffect)
-        , ActorSystem(NActors::TActivationContext::ActorSystem())
         // Use the same restriction in the gateway and the applicator: replaying
         // CompleteMultipartUpload can turn an aborted upload into a successful 404.
         , RetryPolicy(NYql::GetFqHTTPRetryPolicy())
-        , RetryCount(GLOBAL_RETRY_LIMIT)
+        , RetriesLeft(GLOBAL_RETRY_LIMIT)
     {
-        // ^^^ 3 retries in HTTP GW per operation
-        // up to 100 retries at app level for all operations ^^^
     }
 
     void Bootstrap() {
         Become(&TS3ApplicatorActor::StateFunc);
+        EOutcome outcome = EOutcome::Fatal;
+        try {
+            PrepareRequests();
+            outcome = co_await NActors::WithTaskGroup<EOutcome>([this](NActors::TTaskGroup<EOutcome>& group) -> NActors::async<EOutcome> {
+                while (!RequestQueue.empty() || group.Running() || group.Ready()) {
+                    // Add schedules the child for later in this turn. Only refill after a successful result.
+                    while (!RequestQueue.empty() && group.Running() < MAX_INFLIGHT) {
+                        group.Add(std::move(RequestQueue.front()));
+                        RequestQueue.pop();
+                    }
+                    if (co_await group.Next() == EOutcome::Fatal) {
+                        co_return EOutcome::Fatal;
+                    }
+                }
+                co_return EOutcome::Success;
+            });
+        } catch (...) {
+            const auto message = CurrentExceptionMessage();
+            LOG_E("Exception: " << message);
+            Issues.AddIssue(TIssue(TStringBuilder{} << "Error while processing HTTP request: " << message));
+        }
+        Send(ParentId, NActors::NewEvent<NFq::TEvents::TEvEffectApplicationResult>(Issues, outcome == EOutcome::Fatal));
+        PassAway();
+        co_return;
+    }
+
+private:
+    // Active waits consume their own cookies. Late callbacks cannot complete a different attempt.
+    STRICT_STFUNC(StateFunc,
+        IgnoreFunc(TEvHttpResult);
+    )
+
+    void PrepareRequests() {
         LOG_D("Bootstrapped with " << ExternalEffect.GetEffects().size() << " effect(s) to " << (Commit ? "COMMIT" : "ROLLBACK"));
         for (auto& effect : ExternalEffect.GetEffects()) {
             NYql::NS3::TEffect sinkEffect;
@@ -275,36 +256,98 @@ public:
                 if (Commit) {
                     auto& commitEffect = sinkEffect.GetCommit();
                     CommitUploads.insert(commitEffect.GetUploadId());
-                    auto state = std::make_shared<TCompleteMultipartUpload>(
+                    TCompleteMultipartUpload state(
                         CreateGuidAsString(), commitEffect.GetUrl(), commitEffect.GetUploadId(), sinkEffect.GetToken());
-                    state->Tags.reserve(commitEffect.GetETag().size());
-                    for (auto& tag : commitEffect.GetETag()) {
-                        state->Tags.push_back(tag);
-                    }
-                    PushCommitMultipartUpload(state);
+                    state.Tags.assign(commitEffect.GetETag().begin(), commitEffect.GetETag().end());
+                    PushRequest(std::move(state));
                 }
             } else if (sinkEffect.HasCleanup()) {
                 auto& cleanupEffect = sinkEffect.GetCleanup();
-                auto state = std::make_shared<TListMultipartUploads>(
-                    CreateGuidAsString(), cleanupEffect.GetUrl(), cleanupEffect.GetPrefix(), sinkEffect.GetToken());
-                PushListMultipartUploads(state);
+                PushRequest(
+                    TListMultipartUploads(CreateGuidAsString(), cleanupEffect.GetUrl(), cleanupEffect.GetPrefix(), sinkEffect.GetToken()));
             }
         }
-        PopRequests();
-        MaybeFinish();
     }
 
-    STRICT_STFUNC(StateFunc,
-        hFunc(TEvPrivate::TEvCommitMultipartUpload, Handle);
-        hFunc(TEvPrivate::TEvListMultipartUploads, Handle);
-        hFunc(TEvPrivate::TEvAbortMultipartUpload, Handle);
-        hFunc(TEvPrivate::TEvListParts, Handle);
-    )
+    template <class TRequest>
+    void PushRequest(TRequest request) {
+        RequestQueue.emplace([this, request = std::move(request)]() mutable {
+            return Execute(std::move(request));
+        });
+    }
 
-    bool RetryOperation(IHTTPGateway::TResult&& operationResult, const TString& url, const TString& operationName) {
+    template <class TRequest>
+    static constexpr bool IsListing = std::is_same_v<TRequest, TListMultipartUploads> || std::is_same_v<TRequest, TListParts>;
+
+    template <class TRequest>
+    NActors::async<EOutcome> Execute(TRequest request) {
+        const auto url = request.BuildUrl();
+        IHTTPGateway::TRetryPolicy::IRetryState::TPtr retryState;
+        TIssues retryIssues;
+        for (;;) {
+            LOG_D(TRequest::Name << " BEGIN " << url);
+            const auto cookie = NActors::AllocateWaitCookie();
+            Submit(request, url, [system = NActors::TActivationContext::ActorSystem(), self = SelfId(), cookie](IHTTPGateway::TResult&& result) {
+                system->Send(NActors::IEventHandle::Create(self, {}, NActors::NewEvent<TEvHttpResult>(std::move(result)), 0, cookie));
+            });
+            auto ev = co_await NActors::ActorWaitForEvent<TEvHttpResult>(cookie);
+            auto& result = ev->Get()->Result;
+            const auto code = result.Content.HttpResponseCode;
+            if (!result.Issues && code == 404 && !std::is_same_v<TRequest, TListMultipartUploads>) {
+                LOG_W(TRequest::Name << " NOT FOUND " << url << " (upload may already be finished)");
+                co_return EOutcome::Success;
+            }
+            if (!result.Issues && code >= 200 && code < 300) {
+                if constexpr (!std::is_same_v<TRequest, TAbortMultipartUpload>) {
+                    TS3Result s3Result(result.Content.Extract());
+                    if (s3Result.IsError) {
+                        co_return Fail(s3Result.S3ErrorCode + ": " + s3Result.ErrorMessage);
+                    }
+                    if constexpr (IsListing<TRequest>) {
+                        co_return Process(request, s3Result);
+                    }
+                }
+                LOG_D(TRequest::Name << " SUCCESS " << url);
+                co_return EOutcome::Success;
+            }
+
+            LOG_D(TRequest::Name << " ERROR " << url);
+            if (!retryState) {
+                retryState = RetryPolicy->CreateRetryState();
+            }
+            const auto delay = GetRetryDelay(std::move(result), url, TRequest::Name, *retryState, retryIssues);
+            if (!delay) {
+                co_return EOutcome::Fatal;
+            }
+            ev.Reset();
+            co_await NActors::AsyncSleepFor(*delay);
+        }
+    }
+
+    template <class TRequest>
+    void Submit(const TRequest& request, const TString& url, IHTTPGateway::TOnResult callback) {
+        const auto authInfo = ::NYql::GetAuthInfo(CredentialsFactory, SecureParams.Value(request.Token, TString{}));
+        auto headers = IHTTPGateway::MakeYcHeaders(request.RequestId, authInfo.GetToken(), IsListing<TRequest> ? "" : "application/xml",
+            authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4());
+        if constexpr (IsListing<TRequest>) {
+            Gateway->Download(url, std::move(headers), 0U, 0U, std::move(callback), {}, RetryPolicy);
+        } else if constexpr (std::is_same_v<TRequest, TAbortMultipartUpload>) {
+            Gateway->Delete(url, std::move(headers), std::move(callback), RetryPolicy);
+        } else {
+            Gateway->Upload(url, std::move(headers), request.BuildMessage(), std::move(callback), false, RetryPolicy);
+        }
+    }
+
+    EOutcome Fail(const TString& message) {
+        Issues.AddIssue(TIssue(message));
+        return EOutcome::Fatal;
+    }
+
+    TMaybe<TDuration> GetRetryDelay(IHTTPGateway::TResult&& operationResult, const TString& url, const TString& operationName,
+        IHTTPGateway::TRetryPolicy::IRetryState& retryState, TIssues& retryIssues) {
         const auto curlResponseCode = operationResult.CurlResponseCode;
         const auto httpResponseCode = operationResult.Content.HttpResponseCode;
-        const auto result = RetryCount && GetRetryState(operationName)->GetNextRetryDelay(curlResponseCode, httpResponseCode);
+        const auto delay = RetriesLeft ? retryState.GetNextRetryDelay(curlResponseCode, httpResponseCode) : Nothing();
 
         NYql::TIssues issues = std::move(operationResult.Issues);
         TStringBuilder errorMessage = TStringBuilder() << "Retry operation " << operationName
@@ -321,336 +364,91 @@ public:
         }
 
         if (issues) {
-            RetryIssues.AddIssues(NS3Util::AddParentIssue(errorMessage, std::move(issues)));
+            retryIssues.AddIssues(NS3Util::AddParentIssue(errorMessage, std::move(issues)));
         } else {
-            RetryIssues.AddIssue(errorMessage);
+            retryIssues.AddIssue(errorMessage);
         }
 
-        if (result) {
-            RetryCount--;
+        if (delay) {
+            RetriesLeft--;
         } else {
             Issues.AddIssues(
-                NS3Util::AddParentIssue(RetryCount ? TStringBuilder() << "Number of retries exceeded limit for operation " << operationName
-                                                   : TStringBuilder() << "Number of retries exceeded global limit in " << GLOBAL_RETRY_LIMIT
-                                                                      << " retries", NYql::TIssues(RetryIssues)));
-            RetryIssues.Clear();
-            Finish(true);
+                NS3Util::AddParentIssue(RetriesLeft ? TStringBuilder() << "Number of retries exceeded limit for operation " << operationName
+                                                    : TStringBuilder() << "Number of retries exceeded global limit in " << GLOBAL_RETRY_LIMIT
+                                                                       << " retries", std::move(retryIssues)));
         }
 
-        return result;
+        return delay;
     }
 
-    void PushRequest(TObjectStorageRequest request) {
-        RequestQueue.push(request);
-    }
-
-    void PushCommitMultipartUpload(TCompleteMultipartUpload::TPtr state) {
-        PushRequest([state](TS3ApplicatorActor& actor) {
-            actor.CommitMultipartUpload(state);
-        });
-    }
-
-    void PushListMultipartUploads(TListMultipartUploads::TPtr state) {
-        PushRequest([state](TS3ApplicatorActor& actor) {
-            actor.ListMultipartUploads(state);
-        });
-    }
-
-    void PushAbortMultipartUpload(TAbortMultipartUpload::TPtr state) {
-        PushRequest([state](TS3ApplicatorActor& actor) {
-            actor.AbortMultipartUpload(state);
-        });
-    }
-
-    void PushListParts(TListParts::TPtr state) {
-        PushRequest([state](TS3ApplicatorActor& actor) {
-            actor.ListParts(state);
-        });
-    }
-
-    void PopRequests() {
-        while (!RequestQueue.empty() && HttpRequestInflight < 100) {
-            try {
-                RequestQueue.front()(*this);
-                RequestQueue.pop();
-                HttpRequestInflight++;
-            } catch (const std::exception& e) {
-                LOG_E("Exception: " << e.what());
-                Finish(true, TStringBuilder{} << "Error while processing HTTP request: " << e.what());
-            }
+    EOutcome Process(const TListMultipartUploads& request, const TS3Result& s3Result) {
+        const auto& root = s3Result.GetRootNode();
+        if (root.Name() != "ListMultipartUploadsResult") {
+            return Fail("ListMultipartUploads reply: " + root.Name());
         }
-    }
-
-    void RequestFinished() {
-        Y_ABORT_UNLESS(HttpRequestInflight > 0);
-        HttpRequestInflight--;
-        PopRequests();
-        MaybeFinish();
-    }
-
-    void MaybeFinish() {
-        if (HttpRequestInflight == 0) {
-            Finish();
+        const NXml::TNamespacesForXPath nss(1U, { "s3", "http://s3.amazonaws.com/doc/2006-03-01/" });
+        if (root.Node("s3:IsTruncated", false, nss).Value<bool>()) {
+            // pagination
+            PushRequest(TListMultipartUploads(CreateGuidAsString(), request.Url, request.Prefix, request.Token,
+                root.Node("s3:NextKeyMarker", false, nss).Value<TString>(), root.Node("s3:NextUploadIdMarker", false, nss).Value<TString>()));
         }
-    }
-
-    void Finish(bool fatal = false, const TString& message = "") {
-        if (ApplicationFinished) {
-            return;
-        }
-        ApplicationFinished = true;
-
-        if (message) {
-            Issues.AddIssue(TIssue(message));
-        }
-        Send(ParentId, NActors::NewEvent<NFq::TEvents::TEvEffectApplicationResult>(Issues, fatal));
-        PassAway();
-    }
-
-    void Handle(TEvPrivate::TEvCommitMultipartUpload::TPtr& ev) {
-        Process(ev);
-        RequestFinished();
-    }
-
-    void Process(TEvPrivate::TEvCommitMultipartUpload::TPtr& ev) {
-        auto& result = ev->Get()->Result;
-        if (!result.Issues) {
-            if (result.Content.HttpResponseCode == 404) {
-                LOG_W("CommitMultipartUpload NOT FOUND " << ev->Get()->State->BuildUrl() << " (may be completed already)");
-                return;
-            }
-            if (result.Content.HttpResponseCode >= 200 && result.Content.HttpResponseCode < 300) {
-                TS3Result s3Result(result.Content.Extract());
-                if (s3Result.IsError) {
-                    Finish(true, s3Result.S3ErrorCode + ": " + s3Result.ErrorMessage);
-                } else {
-                    LOG_D("CommitMultipartUpload SUCCESS " << ev->Get()->State->BuildUrl());
-                }
-                return;
-            }
-        }
-        const TString& url = ev->Get()->State->BuildUrl();
-        LOG_D("CommitMultipartUpload ERROR " << url);
-        if (RetryOperation(std::move(result), url, "CommitMultipartUpload")) {
-            PushCommitMultipartUpload(ev->Get()->State);
-        }
-    }
-
-    void Handle(TEvPrivate::TEvListMultipartUploads::TPtr& ev) {
-        Process(ev);
-        RequestFinished();
-    }
-
-    void Process(TEvPrivate::TEvListMultipartUploads::TPtr& ev) {
-        auto& result = ev->Get()->Result;
-        if (!result.Issues && result.Content.HttpResponseCode >= 200 && result.Content.HttpResponseCode < 300) {
-            TS3Result s3Result(result.Content.Extract());
-            if (s3Result.IsError) {
-                Finish(true, s3Result.S3ErrorCode + ": " + s3Result.ErrorMessage);
+        const auto& uploads = root.XPath("s3:Upload", true, nss);
+        for (const auto& upload : uploads) {
+            auto key = upload.Node("s3:Key", false, nss).Value<TString>();
+            auto pos = key.find_last_of('/');
+            if (pos == std::string::npos) {
+                pos = 0;
             } else {
-                LOG_D("ListMultipartUploads SUCCESS " << ev->Get()->State->BuildUrl());
-                const auto& root = s3Result.GetRootNode();
-                if (root.Name() == "ListMultipartUploadsResult") {
-                    const NXml::TNamespacesForXPath nss(1U, { "s3", "http://s3.amazonaws.com/doc/2006-03-01/" });
-                    if (root.Node("s3:IsTruncated", false, nss).Value<bool>()) {
-                        // pagination
-                        auto state = std::make_shared<TListMultipartUploads>(CreateGuidAsString(), ev->Get()->State->Url,
-                            ev->Get()->State->Prefix, ev->Get()->State->Token, root.Node("s3:NextKeyMarker", false, nss).Value<TString>(),
-                            root.Node("s3:NextUploadIdMarker", false, nss).Value<TString>());
-                        PushListMultipartUploads(state);
-                    }
-                    const auto& uploads = root.XPath("s3:Upload", true, nss);
-                    for (const auto& upload : uploads) {
-                        auto key = upload.Node("s3:Key", false, nss).Value<TString>();
-                        auto pos = key.find_last_of('/');
-                        if (pos == std::string::npos) {
-                            pos = 0;
-                        } else {
-                            pos++;
-                        }
-                        auto url = ev->Get()->State->Url + key;
-                        if (key.compare(pos, KeyPrefix.size(), KeyPrefix.c_str())) {
-                            // unknown upload - skip and report
-                            LOG_W("ListMultipartUploads UNKNOWN Upload Url " << url);
-                            auto prefix = ev->Get()->State->Url + ev->Get()->State->Prefix;
-                            if (!UnknownPrefixes.contains(prefix)) {
-                                UnknownPrefixes.insert(prefix);
-                                TIssue issue(TStringBuilder() << "Unknown uncommitted upload with prefix: " << prefix);
-                                issue.SetCode(NYql::DEFAULT_ERROR, NYql::TSeverityIds::S_INFO);
-                                Issues.AddIssue(std::move(issue));
-                            }
-                        } else {
-                            pos += KeyPrefix.size();
-                            auto uploadId = upload.Node("s3:UploadId", false, nss).Value<TString>();
-                            if (Commit && !key.compare(pos, KeySubPrefix.size(), KeySubPrefix.c_str())) {
-                                if (!CommitUploads.contains(uploadId)) {
-                                    // have no explicit effect for some reason, list and commit
-                                    auto requestId = CreateGuidAsString();
-                                    auto state = std::make_shared<TListParts>(requestId, url, uploadId, ev->Get()->State->Token,
-                                        std::make_shared<TCompleteMultipartUpload>(requestId, url, uploadId, ev->Get()->State->Token));
-                                    PushListParts(state);
-                                }
-                            } else {
-                                auto state =
-                                    std::make_shared<TAbortMultipartUpload>(CreateGuidAsString(), url, uploadId, ev->Get()->State->Token);
-                                PushAbortMultipartUpload(state);
-                            }
-                        }
+                pos++;
+            }
+            auto url = request.Url + key;
+            if (key.compare(pos, KeyPrefix.size(), KeyPrefix.c_str())) {
+                // unknown upload - skip and report
+                LOG_W("ListMultipartUploads UNKNOWN Upload Url " << url);
+                auto prefix = request.Url + request.Prefix;
+                if (!UnknownPrefixes.contains(prefix)) {
+                    UnknownPrefixes.insert(prefix);
+                    TIssue issue(TStringBuilder() << "Unknown uncommitted upload with prefix: " << prefix);
+                    issue.SetCode(NYql::DEFAULT_ERROR, NYql::TSeverityIds::S_INFO);
+                    Issues.AddIssue(std::move(issue));
+                }
+            } else {
+                pos += KeyPrefix.size();
+                auto uploadId = upload.Node("s3:UploadId", false, nss).Value<TString>();
+                if (Commit && !key.compare(pos, KeySubPrefix.size(), KeySubPrefix.c_str())) {
+                    if (!CommitUploads.contains(uploadId)) {
+                        // have no explicit effect for some reason, list and commit
+                        PushRequest(TListParts(CreateGuidAsString(), url, uploadId, request.Token));
                     }
                 } else {
-                    Finish(true, "ListMultipartUploads reply: " + root.Name());
+                    PushRequest(TAbortMultipartUpload(CreateGuidAsString(), url, uploadId, request.Token));
                 }
             }
-            return;
         }
-        const TString& url = ev->Get()->State->BuildUrl();
-        LOG_D("ListMultipartUploads ERROR " << url);
-        if (RetryOperation(std::move(result), url, "ListMultipartUploads")) {
-            PushListMultipartUploads(ev->Get()->State);
+        return EOutcome::Success;
+    }
+
+    EOutcome Process(TListParts& request, const TS3Result& s3Result) {
+        const auto& root = s3Result.GetRootNode();
+        if (root.Name() != "ListPartsResult") {
+            return Fail("ListParts reply: " + root.Name());
         }
-    }
-
-    void Handle(TEvPrivate::TEvAbortMultipartUpload::TPtr& ev) {
-        Process(ev);
-        RequestFinished();
-    }
-
-    void Process(TEvPrivate::TEvAbortMultipartUpload::TPtr& ev) {
-        auto& result = ev->Get()->Result;
-        if (!result.Issues) {
-            if (result.Content.HttpResponseCode == 404) {
-                LOG_W("AbortMultipartUpload NOT FOUND " << ev->Get()->State->BuildUrl() << " (may be aborted already)");
-                return;
-            }
-            if (result.Content.HttpResponseCode >= 200 && result.Content.HttpResponseCode < 300) {
-                LOG_D("AbortMultipartUpload SUCCESS " << ev->Get()->State->BuildUrl());
-                return;
-            }
+        const NXml::TNamespacesForXPath nss(1U, { "s3", "http://s3.amazonaws.com/doc/2006-03-01/" });
+        request.Tags.reserve(request.Tags.size() + root.Node("s3:MaxParts", false, nss).Value<ui32>());
+        for (const auto& part : root.XPath("s3:Part", true, nss)) {
+            request.Tags.push_back(part.Node("s3:ETag", false, nss).Value<TString>());
         }
-        const TString& url = ev->Get()->State->BuildUrl();
-        LOG_D("AbortMultipartUpload ERROR " << url);
-        if (RetryOperation(std::move(result), url, "AbortMultipartUpload")) {
-            PushAbortMultipartUpload(ev->Get()->State);
+        if (root.Node("s3:IsTruncated", false, nss).Value<bool>()) {
+            request.PartNumberMarker = root.Node("s3:NextPartNumberMarker", false, nss).Value<TString>();
+            PushRequest(std::move(request));
+        } else if (request.Tags.empty()) {
+            LOG_W("ListParts returned empty parts list for " << request.BuildUrl() << " (multipart upload may be completed already)");
+        } else {
+            TCompleteMultipartUpload commit(request.RequestId, request.Url, request.UploadId, request.Token);
+            commit.Tags = std::move(request.Tags);
+            PushRequest(std::move(commit));
         }
-    }
-
-    void Handle(TEvPrivate::TEvListParts::TPtr& ev) {
-        Process(ev);
-        RequestFinished();
-    }
-
-    void Process(TEvPrivate::TEvListParts::TPtr& ev) {
-        auto& result = ev->Get()->Result;
-        if (!result.Issues) {
-            if (result.Content.HttpResponseCode == 404) {
-                LOG_W("ListParts NOT FOUND " << ev->Get()->State->BuildUrl() << " (multipart upload may be completed already)");
-                return;
-            }
-            if (result.Content.HttpResponseCode >= 200 && result.Content.HttpResponseCode < 300) {
-                TS3Result s3Result(result.Content.Extract());
-                if (s3Result.IsError) {
-                    Finish(true, s3Result.S3ErrorCode + ": " + s3Result.ErrorMessage);
-                } else {
-                    LOG_D("ListParts SUCCESS " << ev->Get()->State->BuildUrl());
-                    const auto& root = s3Result.GetRootNode();
-                    if (root.Name() == "ListPartsResult") {
-                        const NXml::TNamespacesForXPath nss(1U, { "s3", "http://s3.amazonaws.com/doc/2006-03-01/" });
-                        auto state = ev->Get()->State->CompleteState;
-                        state->Tags.reserve(state->Tags.size() + root.Node("s3:MaxParts", false, nss).Value<ui32>());
-                        const auto& parts = root.XPath("s3:Part", true, nss);
-                        for (const auto& part : parts) {
-                            state->Tags.push_back(part.Node("s3:ETag", false, nss).Value<TString>());
-                        }
-                        if (root.Node("s3:IsTruncated", false, nss).Value<bool>()) {
-                            ev->Get()->State->PartNumberMarker = root.Node("s3:NextPartNumberMarker", false, nss).Value<TString>();
-                            PushListParts(ev->Get()->State);
-                        } else {
-                            if (state->Tags.empty()) {
-                                LOG_W("ListParts returned empty parts list for " << ev->Get()->State->BuildUrl()
-                                                                                 << " (multipart upload may be completed already)");
-                                return;
-                            }
-                            PushCommitMultipartUpload(state);
-                        }
-                    } else {
-                        Finish(true, "ListParts reply: " + root.Name());
-                    }
-                }
-                return;
-            }
-        }
-        const TString& url = ev->Get()->State->BuildUrl();
-        LOG_D("ListParts ERROR " << url);
-        if (RetryOperation(std::move(result), url, "ListParts")) {
-            PushListParts(ev->Get()->State);
-        }
-    }
-
-    TS3Credentials::TAuthInfo GetAuthInfo(const TString& token) {
-        const auto secureToken = SecureParams.Value(token, TString{});
-        return ::NYql::GetAuthInfo(CredentialsFactory, secureToken);
-    }
-
-    void CommitMultipartUpload(TCompleteMultipartUpload::TPtr state) {
-        LOG_D("CommitMultipartUpload BEGIN " << state->BuildUrl());
-        auto authInfo = GetAuthInfo(state->Token);
-        Gateway->Upload(state->BuildUrl(), IHTTPGateway::MakeYcHeaders(state->RequestId, authInfo.GetToken(), "application/xml",
-                                               authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()), state->BuildMessage(),
-            std::bind(&TS3ApplicatorActor::OnCommitMultipartUpload, ActorSystem, SelfId(), state, std::placeholders::_1), false, RetryPolicy);
-    }
-
-    static void OnCommitMultipartUpload(
-        NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TCompleteMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(
-            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvCommitMultipartUpload>(state, std::move(result))));
-    }
-
-    void ListMultipartUploads(TListMultipartUploads::TPtr state) {
-        LOG_D("ListMultipartUploads BEGIN " << state->BuildUrl());
-        auto authInfo = GetAuthInfo(state->Token);
-        Gateway->Download(state->BuildUrl(),
-            IHTTPGateway::MakeYcHeaders(state->RequestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()), 0U, 0U,
-            std::bind(&TS3ApplicatorActor::OnListMultipartUploads, ActorSystem, SelfId(), state, std::placeholders::_1), {}, RetryPolicy);
-    }
-
-    static void OnListMultipartUploads(
-        NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TListMultipartUploads::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(
-            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListMultipartUploads>(state, std::move(result))));
-    }
-
-    void AbortMultipartUpload(TAbortMultipartUpload::TPtr state) {
-        LOG_D("AbortMultipartUpload BEGIN " << state->BuildUrl());
-        auto authInfo = GetAuthInfo(state->Token);
-        Gateway->Delete(state->BuildUrl(), IHTTPGateway::MakeYcHeaders(state->RequestId, authInfo.GetToken(), "application/xml",
-                                               authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()),
-            std::bind(&TS3ApplicatorActor::OnAbortMultipartUpload, ActorSystem, SelfId(), state, std::placeholders::_1), RetryPolicy);
-    }
-
-    static void OnAbortMultipartUpload(
-        NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TAbortMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(
-            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvAbortMultipartUpload>(state, std::move(result))));
-    }
-
-    void ListParts(TListParts::TPtr state) {
-        LOG_D("ListParts BEGIN " << state->BuildUrl());
-        auto authInfo = GetAuthInfo(state->Token);
-        Gateway->Download(state->BuildUrl(),
-            IHTTPGateway::MakeYcHeaders(state->RequestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()), 0U, 0U,
-            std::bind(&TS3ApplicatorActor::OnListParts, ActorSystem, SelfId(), state, std::placeholders::_1), {}, RetryPolicy);
-    }
-
-    static void OnListParts(
-        NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TListParts::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListParts>(state, std::move(result))));
-    }
-
-    IHTTPGateway::TRetryPolicy::IRetryState::TPtr& GetRetryState(const TString& operationName) {
-        if (const auto it = RetryStates.find(operationName); it != RetryStates.end()) {
-            return it->second;
-        }
-        return RetryStates.insert({ operationName, RetryPolicy->CreateRetryState() }).first->second;
+        return EOutcome::Success;
     }
 
 private:
@@ -663,17 +461,12 @@ private:
     const THashMap<TString, TString> SecureParams;
     IStructuredTokenCredentialsFactory::TPtr CredentialsFactory;
     NYql::NDqProto::TExternalEffect ExternalEffect;
-    NActors::TActorSystem* const ActorSystem;
     const IHTTPGateway::TRetryPolicy::TPtr RetryPolicy;
-    std::unordered_map<TString, IHTTPGateway::TRetryPolicy::IRetryState::TPtr> RetryStates;
-    ui64 HttpRequestInflight = 0;
-    ui64 RetryCount;
+    ui64 RetriesLeft;
     THashSet<TString> UnknownPrefixes;
     THashSet<TString> CommitUploads;
     NYql::TIssues Issues;
-    NYql::TIssues RetryIssues;
-    std::queue<TObjectStorageRequest> RequestQueue;
-    bool ApplicationFinished = false;
+    std::queue<std::function<NActors::async<EOutcome>()>> RequestQueue;
 };
 
 }   // namespace

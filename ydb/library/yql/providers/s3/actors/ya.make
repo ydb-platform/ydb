@@ -28,6 +28,7 @@ PEERDIR(
     library/cpp/xml/document
     ydb/core/fq/libs/events
     ydb/core/util
+    ydb/library/actors/async
     ydb/library/actors/http
     ydb/library/yql/dq/actors/common
     ydb/library/yql/dq/actors/compute

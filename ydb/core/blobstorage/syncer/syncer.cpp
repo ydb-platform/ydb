@@ -748,10 +748,17 @@ namespace NKikimr::NGroupSyncer {
                 if (r.Status == NKikimrProto::OK) {
                     // blob exists and okay; its redundancy has been restored; its keep flag was synced earlier, unless
                     // the blob has been written since then without it, as the bridge proxy restoring it may do
+                    const auto sourceFlags = TakeSourceBlobFlags(r.Id);
+                    if (sourceFlags.Keep && !sourceFlags.DoNotKeep && r.DoNotKeep) {
+                        // Do not accept a previous failed repair just because its data is still readable.
+                        errorReason = "target released a blob kept by the source";
+                        SyncerDataStats->BytesError += r.Id.BlobSize();
+                        ++SyncerDataStats->BlobsError;
+                        continue;
+                    }
                     if (counted) {
                         CountCopied(r.Id); // it has been written since the scan
                     }
-                    const auto sourceFlags = TakeSourceBlobFlags(r.Id);
                     if (sourceFlags.Keep && !sourceFlags.DoNotKeep && !r.Keep && !r.DoNotKeep) {
                         if (!keep) {
                             keep = std::make_unique<TVector<TLogoBlobID>>();

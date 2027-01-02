@@ -298,7 +298,8 @@ namespace {
         return out;
     }
 
-    TCreateExternalTableSettings ParseCreateExternalTableSettings(TKiCreateTable create, const TTableSettings& settings) {
+    TCreateExternalTableSettings ParseCreateExternalTableSettings(TKiCreateTable create, const TKikimrTableMetadata& meta) {
+        const auto& settings = meta.TableSettings;
         TCreateExternalTableSettings out;
         out.ExternalTable = TString(create.Table());
 
@@ -318,6 +319,7 @@ namespace {
             TKikimrColumnMetadata columnMeta;
             columnMeta.Name = columnName;
             columnMeta.Type = FormatType(actualType);
+            columnMeta.TypeInfo = meta.Columns.at(columnName).TypeInfo;
             columnMeta.NotNull = notNull;
 
             out.ColumnOrder.push_back(columnName);
@@ -1968,7 +1970,7 @@ public:
             switch (tableTypeItem) {
                 case ETableType::ExternalTable: {
                     future = Gateway->CreateExternalTable(cluster,
-                        ParseCreateExternalTableSettings(maybeCreate.Cast(), table.Metadata->TableSettings), true, existingOk, replaceIfExists);
+                        ParseCreateExternalTableSettings(maybeCreate.Cast(), *table.Metadata), true, existingOk, replaceIfExists);
                     break;
                 }
                 case ETableType::TableStore: {

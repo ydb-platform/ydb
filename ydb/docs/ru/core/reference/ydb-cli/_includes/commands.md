@@ -29,8 +29,8 @@
 [admin cluster config resolve](../configs.md) | Вычисление итоговой динамической конфигурации [кластера](../../../concepts/glossary.md#cluster) на основе базовой конфигурации и селекторов переопределения
 [admin cluster config version](../commands/configuration/cluster/version.md) | **[Экспериментально]** Отображение версии конфигурации [кластера](../../../concepts/glossary.md#cluster) на узлах
 [admin cluster diagnostics collect](../../../devops/observability/diagnostics.md) | Сбор диагностических данных кластера
-[admin cluster dump](../export-import/tools-dump.md#cluster) | Выгрузка метаданных кластера в файловую систему
-[admin cluster restore](../export-import/tools-restore.md#cluster) | Восстановление метаданных кластера из файловой системы
+[admin cluster dump](../../../database-management/export-import/tools-dump.md#cluster) | Выгрузка метаданных кластера в файловую систему
+[admin cluster restore](../../../database-management/export-import/tools-restore.md#cluster) | Восстановление метаданных кластера из файловой системы
 
 ### admin cluster bridge [Экспериментально] {#admin-cluster-bridge}
 
@@ -76,13 +76,13 @@
 [admin database create dedicated](../commands/admin-database.md#create-dedicated) | Создание базы данных с выделенными ресурсами
 [admin database create serverless](../commands/admin-database.md#create-serverless) | Создание бессерверной базы данных
 [admin database create shared](../commands/admin-database.md#create-shared) | Создание базы данных с разделяемыми ресурсами
-[admin database dump](../export-import/tools-dump.md#db) | Выгрузка метаданных и данных базы данных в файловую систему
+[admin database dump](../../../database-management/export-import/tools-dump.md#db) | Выгрузка метаданных и данных базы данных в файловую систему
 [admin database list](../commands/admin-database.md#list) | Список баз данных кластера
 [admin database options](../commands/admin-database.md#options) | Доступные варианты ресурсов базы данных
 [admin database quotas get](../commands/admin-database.md#quotas-get) | Просмотр квот базы данных
 [admin database quotas set](../commands/admin-database.md#quotas-set) | Изменение квот базы данных
 [admin database remove](../commands/admin-database.md#remove) | Удаление базы данных
-[admin database restore](../export-import/tools-restore.md#db) | Восстановление метаданных и данных базы данных из файловой системы
+[admin database restore](../../../database-management/export-import/tools-restore.md#db) | Восстановление метаданных и данных базы данных из файловой системы
 [admin database status](../commands/admin-database.md#status) | Состояние и ресурсы базы данных
 [admin database storage-units add](../commands/admin-database.md#storage-units-add) | Добавление групп хранения
 [admin database storage-units remove](../commands/admin-database.md#storage-units-remove) | Уменьшение числа групп хранения
@@ -134,14 +134,14 @@
 
 Команда / подкоманда | Краткое описание
 --- | ---
-[export nfs](../export-import/export-nfs.md) | Экспорт данных на сетевую файловую систему NFS
-[export s3](../export-import/export-s3.md) | Экспорт данных в хранилище S3
-[import file csv](../export-import/import-file.md) | Импорт данных из CSV-файла
-[import file json](../export-import/import-file.md) | Импорт данных из JSON-файла
-[import file parquet](../export-import/import-file.md) | Импорт данных из Parquet-файла
-[import file tsv](../export-import/import-file.md) | Импорт данных из TSV-файла
-[import nfs](../export-import/import-nfs.md) | Импорт данных из сетевой файловой системы NFS
-[import s3](../export-import/import-s3.md) | Импорт данных из хранилища S3
+[export nfs](../../../database-management/export-import/export-nfs.md) | Экспорт данных на сетевую файловую систему NFS
+[export s3](../../../database-management/export-import/export-s3.md) | Экспорт данных в хранилище S3
+[import file csv](../../../database-management/export-import/import-file.md) | Импорт данных из CSV-файла
+[import file json](../../../database-management/export-import/import-file.md) | Импорт данных из JSON-файла
+[import file parquet](../../../database-management/export-import/import-file.md) | Импорт данных из Parquet-файла
+[import file tsv](../../../database-management/export-import/import-file.md) | Импорт данных из TSV-файла
+[import nfs](../../../database-management/export-import/import-nfs.md) | Импорт данных из сетевой файловой системы NFS
+[import s3](../../../database-management/export-import/import-s3.md) | Импорт данных из хранилища S3
 
 ### init, monitoring, operation {#init-monitoring-operation}
 
@@ -202,10 +202,10 @@
 Команда / подкоманда | Краткое описание
 --- | ---
 [tools copy](../tools-copy.md) | Копирование [таблиц](../../../concepts/glossary.md#table)
-[tools dump](../export-import/tools-dump.md#schema-objects) | Выгрузка отдельных схемных объектов в файловую систему
+[tools dump](../../../database-management/export-import/tools-dump.md#schema-objects) | Выгрузка отдельных схемных объектов в файловую систему
 [tools infer csv](../tools-infer.md) | Генерация текста запроса `CREATE TABLE SQL` из CSV файла
 [tools rename](../commands/tools/rename.md) | Переименование строковых [таблиц](../../../concepts/glossary.md#row-oriented-table)
-[tools restore](../export-import/tools-restore.md#schema-objects) | Восстановление отдельных схемных объектов из файловой системы
+[tools restore](../../../database-management/export-import/tools-restore.md#schema-objects) | Восстановление отдельных схемных объектов из файловой системы
 
 ### topic {#topic}
 

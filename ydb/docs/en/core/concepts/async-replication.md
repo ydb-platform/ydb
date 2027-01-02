@@ -88,13 +88,13 @@ You can get the progress of the initial table scan from the [description](../ref
 
 #### Synchronization Using Backup and Restore {#export-import-sync}
 
-With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../reference/ydb-cli/export-import/export-s3.md) and [restore from S3](../reference/ydb-cli/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
+With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../database-management/export-import/export-s3.md) and [restore from S3](../database-management/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
 
-Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not attached to replication at this stage.
+Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not yet attached to replication. After the restore, they are read-only. While replication is `PAUSED`, it does not apply the accumulated changes to them.
 
-After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
+After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes.
 
-To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../devops/async-replication-initial-sync.md).
+To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../database-management/async-replication/initial-sync.md).
 
 #### Choosing an Initial Synchronization Method {#initial-sync-comparison}
 
@@ -148,18 +148,18 @@ With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#
 replication-scope preserves the original section address and is linked from the migration recipe prerequisites. -->
 ## Restrictions {#restrictions} {#replication-scope}
 
-* The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
+* The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance. {#scope}
 * {{ ydb-short-name }} supports the following types of replicated objects:
 
   * [Row-oriented tables](datamodel/table.md#row-oriented-tables), including tables with the following types of indexes:
 
-    * [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`).
+    * [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`). {#replicated-indexes}
     * [Asynchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL ASYNC`). By default, the destination creates the index and updates it from changes to the replica rows. If the destination omits the index, the replication instance description reports a warning for the table.
     * [Vector indexes](../dev/vector-indexes.md) (`vector_kmeans_tree` and `hnsw`).
     * [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
     * [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
 
-    For [initial synchronization through S3](../devops/async-replication-initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
+    For [initial synchronization through S3](../database-management/async-replication/initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
 
   * [User topics](datamodel/topic.md) under the following conditions:
 
@@ -185,7 +185,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 After fixing the cause of a critical error, you can resume asynchronous replication.
 
-[Error handling](../recipes/async-replication/migration.md#replication-overload).
+[Error handling](../database-management/async-replication/management.md#replication-overload).
 
 {% endnote %}
 
@@ -215,57 +215,10 @@ The change commit interval directly affects the barrier emission interval in the
 
 {% endnote %}
 
-## Asynchronous Replication Completion {#done}
-
-After the replication process is completed, replicas become available both for reading and writing.
-
-[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
-
-{% note info %}
-
-You cannot resume completed asynchronous replication.
-
-{% endnote %}
-
-{% note warning %}
-
-{{ ydb-short-name }} currently supports only **forced** completion of asynchronous replication, when no additional checks are performed for data consistency, replication lag, etc.
-
-{% endnote %}
-
-To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression.
-
-## Dropping an Asynchronous Replication Instance {#drop}
-
-When you drop an asynchronous replication instance:
-
-* By default, the operation removes the changefeeds created for replication on the source tables. Once the changefeeds are removed, you can add and delete columns in the source tables again.
-* If you specify `FORCE`, the operation skips source cleanup. Manually remove any remaining changefeeds.
-* Optionally, all replicas are deleted.
-* Asynchronous replication instance is deleted.
-
-{% note warning %}
-
-If asynchronous replication is dropped without prior [completion](#done) and replica objects are not deleted, they will remain available only for reading. Do not use dropping as a substitute for completing replication. `DROP ASYNC REPLICATION ... CASCADE` also deletes the replica objects.
-
-{% endnote %}
-
-{% note warning %}
-
-Before running `DROP ASYNC REPLICATION` with `FORCE`, [describe the replication instance](../reference/ydb-cli/commands/scheme-describe.md) in the target database. For example, run the following command for an instance named `my_replication`.
-
-```bash
-{{ ydb-cli }} scheme describe my_replication
-```
-
-In the `Items` section, record the source object path from the `Source` column and the changefeed name from the `Changefeed` column for each changefeed. Use these values to remove the changefeeds manually when the source becomes available again. As long as a changefeed exists, restrictions on schema changes still apply to its source table.
-
-{% endnote %}
-
-To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](../yql/reference/syntax/drop-async-replication.md) YQL expression.
-
 ## Practical Guides {#guides}
 
 - [Choosing a migration method](../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
-- [Initial synchronization using a backup](../devops/async-replication-initial-sync.md).
+- [Initial synchronization using a backup](../database-management/async-replication/initial-sync.md).
+- [Complete replication and enable writes to replicas](../database-management/async-replication/management.md#done). {#done}
+- [Drop a replication instance](../database-management/async-replication/management.md#drop). {#drop}

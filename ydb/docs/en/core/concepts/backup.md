@@ -23,7 +23,7 @@ The copy is stored in the same cluster as the original data. It protects against
 
 ### Dump to file system {#dump}
 
-The [`{{ ydb-cli }} tools dump`](../reference/ydb-cli/export-import/tools-dump.md) and [`{{ ydb-cli }} tools restore`](../reference/ydb-cli/export-import/tools-restore.md) commands allow you to dump data to a local file system and restore it back.
+The [`{{ ydb-cli }} tools dump`](../database-management/export-import/tools-dump.md) and [`{{ ydb-cli }} tools restore`](../database-management/export-import/tools-restore.md) commands allow you to dump data to a local file system and restore it back.
 
 Suitable for:
 
@@ -33,7 +33,7 @@ Suitable for:
 
 ### Export to S3-compatible storage {#s3}
 
-The [`{{ ydb-cli }} export s3`](../reference/ydb-cli/export-import/export-s3.md) and [`{{ ydb-cli }} import s3`](../reference/ydb-cli/export-import/import-s3.md) commands allow you to export and import data to an external S3-compatible storage.
+The [`{{ ydb-cli }} export s3`](../database-management/export-import/export-s3.md) and [`{{ ydb-cli }} import s3`](../database-management/export-import/import-s3.md) commands allow you to export and import data to an external S3-compatible storage.
 
 Suitable for:
 
@@ -43,7 +43,7 @@ Suitable for:
 
 ### Export to NFS {#nfs}
 
-The [`{{ ydb-cli }} export nfs`](../reference/ydb-cli/export-import/export-nfs.md) and [`{{ ydb-cli }} import nfs`](../reference/ydb-cli/export-import/import-nfs.md) commands allow you to export and import data to a network file system (NFS) mounted on all hosts of the {{ ydb-short-name }} cluster. Unlike [dump to file system](#dump), the export is performed on the server side and does not require data transfer via CLI.
+The [`{{ ydb-cli }} export nfs`](../database-management/export-import/export-nfs.md) and [`{{ ydb-cli }} import nfs`](../database-management/export-import/import-nfs.md) commands allow you to export and import data to a network file system (NFS) mounted on all hosts of the {{ ydb-short-name }} cluster. Unlike [dump to file system](#dump), the export is performed on the server side and does not require data transfer via CLI.
 
 Suitable for:
 
@@ -51,7 +51,7 @@ Suitable for:
 - Data migration between clusters.
 - Long-term archiving.
 
-For more details on configuring NFS for backup and recovery, see the recipe [Backup and recovery via NFS](../recipes/backup/nfs-backup/nfs-backup.md).
+For more details on configuring NFS for backup and recovery, see the recipe [Backup and recovery via NFS](../database-management/export-import/nfs-backup.md).
 
 ## Incremental backup {#incremental-backup}
 
@@ -91,7 +91,7 @@ If the volume of databases allows for a standard restore, use [export/import](#s
 
 {% note info %}
 
-For practical instructions on enabling and restoring, see [recipes for system tablet backup](../recipes/backup/system-tablet-backup/index.md).
+For practical instructions on enabling and restoring, see [recipes for system tablet backup](../devops/system-tablet-backup/index.md).
 
 {% endnote %}
 
@@ -133,9 +133,9 @@ The number of stored backups on a host is limited in the [configuration](../refe
 
 - [Backup and restore](../devops/backup-and-recovery/index.md) — practical guide
 - [Backup collections](datamodel/backup-collection.md) — architecture and limitations
-- [Recipes for system tablet backup](../recipes/backup/system-tablet-backup/index.md) — enabling and restoring
+- [Recipes for system tablet backup](../devops/system-tablet-backup/index.md) — enabling and restoring
 - [Backup and restore](../devops/backup-and-recovery/index.md) — practical guide
-- [Export/import reference](../reference/ydb-cli/export-import/index.md) — CLI commands
+- [Export/import reference](../database-management/export-import/index.md) — CLI commands
 - YQL reference:
 
   - [`CREATE BACKUP COLLECTION`](../yql/reference/syntax/create-backup-collection.md)

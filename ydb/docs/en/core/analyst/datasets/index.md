@@ -11,7 +11,7 @@ To load the datasets, you will need:
 
 ## General Information on Data Loading {#general-info}
 
-{{ ydb-short-name }} supports importing data from CSV files using the [command](../../reference/ydb-cli/export-import/import-file.md) `ydb import file csv`. Example command:
+{{ ydb-short-name }} supports importing data from CSV files using the [command](../../database-management/export-import/import-file.md) `ydb import file csv`. Example command:
 
 ```bash
 ydb import file csv --header --null-value "" --path <table_path> <file>.csv

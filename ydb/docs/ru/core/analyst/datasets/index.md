@@ -11,7 +11,7 @@
 
 ## Общая информация о загрузке данных {#general-info}
 
-{{ ydb-short-name }} поддерживает импорт данных из CSV-файлов с помощью [команды](../../reference/ydb-cli/export-import/import-file.md) `ydb import file csv`. Пример запуска команды:
+{{ ydb-short-name }} поддерживает импорт данных из CSV-файлов с помощью [команды](../../database-management/export-import/import-file.md) `ydb import file csv`. Пример запуска команды:
 
 ```bash
 ydb import file csv --header --null-value "" --path <путь_к_таблице> <файл>.csv

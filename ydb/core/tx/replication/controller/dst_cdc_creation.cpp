@@ -32,6 +32,14 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
     const auto& from = source.GetPartitionConfig();
     auto& to = *destination.MutablePartitionConfig();
     *to.MutableReadQuota() = from.GetReadQuota();
+    if (from.HasReadSpeedInBytesPerSecond()) {
+        to.SetReadSpeedInBytesPerSecond(from.GetReadSpeedInBytesPerSecond());
+        to.SetReadBurstBytes(from.GetReadBurstBytes());
+    }
+    if (from.HasReadSpeedInMessagesPerSecond()) {
+        to.SetReadSpeedInMessagesPerSecond(from.GetReadSpeedInMessagesPerSecond());
+        to.SetReadBurstMessages(from.GetReadBurstMessages());
+    }
     if (from.HasWriteSpeedInBytesPerSecond()) {
         to.SetWriteSpeedInBytesPerSecond(from.GetWriteSpeedInBytesPerSecond());
     }

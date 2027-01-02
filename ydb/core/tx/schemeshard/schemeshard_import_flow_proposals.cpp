@@ -11,6 +11,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/schema/common.h>
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/s3_settings.pb.h>
@@ -346,6 +347,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTING);
             StampSnapshotProvenance(config, item.Metadata);
             *tableDesc.MutableReplicationConfig() = config;
+
             for (auto& index : *indexedTable.MutableIndexDescription()) {
                 if (!NTableIndex::HasReplicatedImplTables(NTableIndex::GetIndexType(index))) {
                     continue;
@@ -825,7 +827,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
-    TImportInfo::TItem& item
+    TImportInfo::TItem& item,
+    TString& error
 ) {
     using google::protobuf::util::TimeUtil;
 
@@ -895,28 +898,28 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
         RestoreReadQuota(*tabletConfig, NPQ::CLIENTID_WITHOUT_CONSUMER,
             topic.partition_read_without_consumer_speed_bytes_per_second(),
             topic.partition_read_without_consumer_speed_messages_per_second());
+
+        // The mirrorer's source consumer must not become a user consumer on the replica.
+        const auto mirror = topic.attributes().find("_ydb_replication_consumer");
+        const auto serviceTypes = NPQ::NSchema::GetSupportedClientServiceTypes();
+        for (const auto& consumer : topic.consumers()) {
+            if (mirror != topic.attributes().end() && consumer.name() == mirror->second) {
+                continue;
+            }
+
+            auto result = NPQ::NSchema::AddConsumer(tabletConfig, consumer, serviceTypes, true, nullptr);
+            if (!result) {
+                error = std::move(result.GetErrorMessage());
+                return nullptr;
+            }
+        }
+        return propose;
     }
 
-    // The mirrorer's source consumer must not become a user consumer on the replica.
-    const auto mirror = topic.attributes().find("_ydb_replication_consumer");
     for (const auto& consumer : topic.consumers()) {
-        if (item.ReplicationConfig && mirror != topic.attributes().end() && consumer.name() == mirror->second) {
-            continue;
-        }
-
         auto& addedConsumer = *tabletConfig->AddConsumers();
         auto consumerName = NPersQueue::ConvertNewConsumerName(consumer.name(), pqConfig);
         addedConsumer.SetName(consumerName);
-        if (item.ReplicationConfig) {
-            if (consumer.has_replicate_offsets()) {
-                addedConsumer.SetReplicateOffsets(consumer.replicate_offsets());
-            }
-            if (consumer.has_read_from()) {
-                addedConsumer.SetReadFromTimestampsMs(TimeUtil::TimestampToMilliseconds(consumer.read_from()));
-            }
-            RestoreReadQuota(*tabletConfig, consumerName,
-                consumer.read_speed_bytes_per_second(), consumer.read_speed_messages_per_second());
-        }
         if (consumer.important()) {
             addedConsumer.SetImportant(true);
         }

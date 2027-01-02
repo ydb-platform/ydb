@@ -49,10 +49,15 @@ void WaitFor(TPredicate&& predicate, TStringBuf description) {
 }
 
 template <typename TOperation>
-void WaitForOperation(NTestHelpers::TEnv<>& env, NYdb::NOperation::TOperationClient& client, const TOperation& operation) {
+void WaitForOperation(NTestHelpers::TEnv<>& env, NYdb::NOperation::TOperationClient& client, const TOperation& operation, TStringBuf expectedError = {}) {
     UNIT_ASSERT_C(operation.Status().IsSuccess(), operation.Status().GetIssues().ToString());
     NTestHelpers::WaitForReplication(env, [&] {
         const auto result = env.RunCall([&] { return client.Get<TOperation>(operation.Id()).ExtractValueSync(); });
+        if (result.Ready() && expectedError) {
+            UNIT_ASSERT(!result.Status().IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.Status().GetIssues().ToString(), expectedError);
+            return true;
+        }
         UNIT_ASSERT_C(result.Status().IsSuccess(), result.Status().GetIssues().ToString());
         return result.Ready();
     }, "S3 operation");
@@ -89,6 +94,9 @@ void ConfigureSourceFeed(NTestHelpers::TEnv<>& env) {
     request.set_set_partition_read_without_consumer_speed_bytes_per_second(2048);
     auto& consumer = *request.add_add_consumers();
     consumer.set_name("consumer");
+    for (auto codec : {Ydb::Topic::CODEC_RAW, Ydb::Topic::CODEC_GZIP, Ydb::Topic::CODEC_LZOP, Ydb::Topic::CODEC_ZSTD}) {
+        consumer.mutable_supported_codecs()->add_codecs(codec);
+    }
     consumer.set_replicate_offsets(false);
     consumer.mutable_read_from()->set_seconds(123);
     consumer.set_read_speed_bytes_per_second(100000);
@@ -108,16 +116,18 @@ enum class ECdcScenario {
     Mirror,
     ForceDuringAttach,
     RetryAttach,
+    ChangeBeforeBackup,
     ChangeDuringImport,
     ImportDisabled,
 };
 
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         bool globalConsistency = true, ECdcScenario cdc = ECdcScenario::Restore) {
+    const bool changeBeforeBackup = cdc == ECdcScenario::ChangeBeforeBackup;
     const bool changeDuringImport = cdc == ECdcScenario::ChangeDuringImport;
     const bool forceDuringAttach = cdc == ECdcScenario::ForceDuringAttach;
     const bool retryAttach = cdc == ECdcScenario::RetryAttach;
-    const bool mirrorCdc = cdc == ECdcScenario::Mirror || changeDuringImport || forceDuringAttach || retryAttach;
+    const bool mirrorCdc = cdc == ECdcScenario::Mirror || changeBeforeBackup || changeDuringImport || forceDuringAttach || retryAttach;
     const bool importCdc = cdc != ECdcScenario::ImportDisabled;
     const bool bootstrapImport = mirrorCdc || cdc == ECdcScenario::ImportDisabled;
 
@@ -195,7 +205,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED scaling WITH (
                     MODE='UPDATES', FORMAT='JSON', TOPIC_AUTO_PARTITIONING='ENABLED'
                 );)");
-                DisableFeed(env);
+                if (!changeBeforeBackup) {
+                    DisableFeed(env);
+                }
             }
         } else {
             NYdb::NTopic::TAlterTopicSettings settings;
@@ -222,7 +234,8 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         return config.GetMode() == TReplicationConfig::REPLICATION_MODE_READ_ONLY
             && config.GetConsistencyLevel() == (globalConsistency
                 ? TReplicationConfig::CONSISTENCY_LEVEL_GLOBAL : TReplicationConfig::CONSISTENCY_LEVEL_ROW)
-            && config.GetImportState() == state;
+            && config.GetImportState() == state
+            && (state != TReplicationConfig::IMPORTED || config.GetExpectedChangefeedEnabled().empty());
     };
     NTestHelpers::WaitForReplication(env, [&] {
         return checkConfig("/Root/replica", TReplicationConfig::WAITING_IMPORT)
@@ -242,6 +255,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     if (!importCdc) {
         const auto desc = env.GetDescription("/Root/replication").GetPathDescription();
         UNIT_ASSERT(!desc.GetReplicationDescription().GetManagesChangefeeds());
+    }
+
+    if (changeBeforeBackup) {
+        DisableFeed(env);
     }
     const auto placeholderId = env.GetPathId("/Root/replica");
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), "[]");
@@ -272,7 +289,13 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     importSettings.AppendItem({.Src = "snapshot", .Dst = "/Root/replica"});
     WaitForOperation(env, operationClient, env.RunCall([&] {
         return importClient.ImportFromS3(importSettings).ExtractValueSync();
-    }));
+    }), changeBeforeBackup ? "State of changefeed 'disabled' changed between discovery and backup" : "");
+
+    if (changeBeforeBackup) {
+        UNIT_ASSERT(env.GetPathId("/Root/replica") == placeholderId);
+        UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::WAITING_IMPORT));
+        return;
+    }
 
     if (cdc == ECdcScenario::Mirror) {
         for (const auto* path : {"/Root/replica", "/Root/replica/updates", "/Root/replica/updates/streamImpl"}) {
@@ -327,6 +350,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 UNIT_ASSERT_VALUES_EQUAL(config.partition_total_read_speed_messages_per_second(), 100);
                 UNIT_ASSERT_VALUES_EQUAL(config.partition_read_without_consumer_speed_bytes_per_second(), 2048);
                 const auto& consumer = config.consumers(0);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.supported_codecs().codecs_size(), 4);
                 UNIT_ASSERT(consumer.has_replicate_offsets() && !consumer.replicate_offsets());
                 UNIT_ASSERT_VALUES_EQUAL(consumer.read_from().seconds(), 123);
                 UNIT_ASSERT_VALUES_EQUAL(consumer.read_speed_bytes_per_second(), 100000);
@@ -510,6 +534,10 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 
     Y_UNIT_TEST_TWIN(SourceWithCdc, DirectImport) {
         TestBootstrap(false, false, DirectImport);
+    }
+
+    Y_UNIT_TEST(RejectChangefeedStateChangeBeforeBackup) {
+        TestBootstrap(false, false, false, false, ECdcScenario::ChangeBeforeBackup);
     }
 
     Y_UNIT_TEST(ForceDoneBeforeCdcPrepared) {

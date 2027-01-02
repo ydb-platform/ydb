@@ -1955,6 +1955,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         limits.SetStorageLimitBytes(storageLimitBytes);
         limits.SetWriteSpeedInBytesPerSecond(2 * 1024 * 1024);
         limits.SetBurstSize(4 * 1024 * 1024);
+        limits.SetReadSpeedInBytesPerSecond(200000);
+        limits.SetReadBurstBytes(200000);
+        limits.SetReadSpeedInMessagesPerSecond(100);
+        limits.SetReadBurstMessages(100);
         limits.SetWriteSpeedInMessagesPerSecond(1000);
         limits.SetBurstSizeInMessages(2000);
         source.SetMetricsLevel(0);
@@ -1974,6 +1978,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         const auto& config = setup.GetAlterPersQueueGroup().GetPQTabletConfig();
         const auto& applied = config.GetPartitionConfig();
         UNIT_ASSERT_VALUES_EQUAL(applied.GetStorageLimitBytes(), storageLimitBytes);
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetReadSpeedInBytesPerSecond(), limits.GetReadSpeedInBytesPerSecond());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetReadBurstBytes(), limits.GetReadBurstBytes());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetReadSpeedInMessagesPerSecond(), limits.GetReadSpeedInMessagesPerSecond());
+        UNIT_ASSERT_VALUES_EQUAL(applied.GetReadBurstMessages(), limits.GetReadBurstMessages());
         UNIT_ASSERT_VALUES_EQUAL(applied.GetWriteSpeedInBytesPerSecond(), limits.GetWriteSpeedInBytesPerSecond());
         UNIT_ASSERT_VALUES_EQUAL(applied.GetBurstSize(), limits.GetBurstSize());
         UNIT_ASSERT_VALUES_EQUAL(applied.GetWriteSpeedInMessagesPerSecond(), limits.GetWriteSpeedInMessagesPerSecond());

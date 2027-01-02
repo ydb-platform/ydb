@@ -136,7 +136,8 @@ public:
         ui32 counterIndex,
         const NKikimr::TTabletPercentileCounter& percentileCounter,
         const char* name,
-        NKikimrTabletBase::TTabletTypes::EType tabletType);
+        NKikimrTabletBase::TTabletTypes::EType tabletType,
+        ui32 startTimeSeconds);
 
     void ForgetTablet(const TTabletKey& tabletId);
 
@@ -147,7 +148,6 @@ private:
 
     void SubValues(size_t counterIndex, const TValuesVec& values);
     void AddValues(size_t counterIndex, const TValuesVec& values);
-    void AddValues(size_t counterIndex, const NKikimr::TTabletPercentileCounter& percentileCounter);
 
 private:
     ::NMonitoring::TDynamicCounterPtr CounterGroup;

@@ -182,7 +182,7 @@ public:
         Initialize(rangeCount, ranges, integral);
     }
 
-    void Initialize(ui32 rangeCount, const TRangeDef* ranges, bool integral) {
+    void Initialize(ui32 rangeCount, const TRangeDef* ranges, bool integral, bool lazy = false) {
         Y_DEBUG_ABORT_UNLESS(Ranges.empty());
         Y_DEBUG_ABORT_UNLESS(Values.empty());
         Y_DEBUG_ABORT_UNLESS(rangeCount > 0);
@@ -196,6 +196,7 @@ public:
         Ranges[rangeCount].RangeVal = Max<ui64>();
 
         Integral = integral;
+        Lazy = lazy;
 
         Y_DEBUG_ABORT_UNLESS(IsSorted());
 
@@ -252,6 +253,10 @@ public:
         return Integral;
     }
 
+    bool GetLazy() const {
+        return Lazy;
+    }
+
     void PopulateFrom(const TTabletPercentileCounter& rp) {
         Populate(rp);
     }
@@ -278,6 +283,7 @@ private:
         if (rp.IsInitialized()) {
             Ranges = rp.Ranges;
             Integral = rp.Integral;
+            Lazy = rp.Lazy;
             SetTo(rp);
         }
     }
@@ -324,6 +330,7 @@ private:
     TVector<TRangeDef> Ranges;
     TVector<ui64> Values;
     bool Integral = false;
+    bool Lazy = false;
 
     static constexpr const char* InfName = "inf";
 };
@@ -473,13 +480,15 @@ public:
         ui32 percentileCountersQnt,
         const char* const * simpleCountersMetaInfo,
         const char* const * cumulativeCountersMetaInfo,
-        const char* const * percentileCountersMetaInfo)
+        const char* const * percentileCountersMetaInfo,
+        const ui8* cumulativeLazy = nullptr)
         : SimpleCounters(simpleCountersQnt)
         , CumulativeCounters(cumulativeCountersQnt)
         , PercentileCounters(percentileCountersQnt)
         , SimpleCountersMetaInfo(simpleCountersMetaInfo)
         , CumulativeCountersMetaInfo(cumulativeCountersMetaInfo)
         , PercentileCountersMetaInfo(percentileCountersMetaInfo)
+        , CumulativeLazy(cumulativeLazy)
     {}
 
     //Constructor only for access of other counters. Lifetime of class constructed this way must not exceed lifetime of existed one.
@@ -493,6 +502,7 @@ public:
         , SimpleCountersMetaInfo(counters->SimpleCountersMetaInfo + simpleOffset)
         , CumulativeCountersMetaInfo(counters->CumulativeCountersMetaInfo + cumulativeOffset)
         , PercentileCountersMetaInfo(counters->PercentileCountersMetaInfo + percentileOffset)
+        , CumulativeLazy(counters->CumulativeLazy ? counters->CumulativeLazy + cumulativeOffset : nullptr)
 
     {
         Y_DEBUG_ABORT_UNLESS(counters->Simple().Size() > simpleOffset);
@@ -547,20 +557,17 @@ public:
         return CumulativeCountersMetaInfo[index];
     }
 
+    bool IsCumulativeCounterLazy(ui32 index) const {
+        return CumulativeLazy && CumulativeLazy[index];
+    }
+
     const char* PercentileCounterName(ui32 index) const {
         return PercentileCountersMetaInfo[index];
     }
 
     void Populate(const TTabletCountersBase& rp) {
         if (!HasCounters()) {
-            SimpleCounters.Reset(rp.SimpleCounters);
-            SimpleCountersMetaInfo = rp.SimpleCountersMetaInfo;
-
-            CumulativeCounters.Reset(rp.CumulativeCounters);
-            CumulativeCountersMetaInfo = rp.CumulativeCountersMetaInfo;
-
-            PercentileCounters.Reset(rp.PercentileCounters);
-            PercentileCountersMetaInfo = rp.PercentileCountersMetaInfo;
+            *this = rp;
         } else {
             SimpleCounters.Populate(rp.SimpleCounters);
             CumulativeCounters.Populate(rp.CumulativeCounters);
@@ -590,6 +597,7 @@ private:
     const char* const * SimpleCountersMetaInfo;
     const char* const * CumulativeCountersMetaInfo;
     const char* const * PercentileCountersMetaInfo;
+    const ui8* CumulativeLazy = nullptr;
 };
 
 

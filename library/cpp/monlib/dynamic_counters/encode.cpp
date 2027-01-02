@@ -52,13 +52,13 @@ namespace NMonitoring {
             void OnHistogramSnapshot(
                 const TString& labelName, const TString& labelValue,
                 IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly) override {
-                NMonitoring::EMetricType metricType = derivative ? EMetricType::HIST_RATE : EMetricType::HIST;
+                EncodeHistogram(labelName, labelValue, std::move(snapshot), derivative, memOnly, Nothing());
+            }
 
-                EncoderImpl_->OnMetricBegin(metricType);
-                EncodeLabels(labelName, labelValue);
-                EncoderImpl_->OnHistogram(ZERO_TIME, snapshot);
-                EncoderImpl_->OnMemOnly(memOnly);
-                EncoderImpl_->OnMetricEnd();
+            void OnHistogramRate(
+                const TString& labelName, const TString& labelValue,
+                IHistogramSnapshotPtr snapshot, bool memOnly, ui32 startTimeSeconds) override {
+                EncodeHistogram(labelName, labelValue, std::move(snapshot), true, memOnly, startTimeSeconds);
             }
 
             void OnGroupBegin(
@@ -89,6 +89,19 @@ namespace NMonitoring {
             }
 
         private:
+            void EncodeHistogram(
+                const TString& labelName, const TString& labelValue,
+                IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly, TMaybe<ui32> startTimeSeconds) {
+                EncoderImpl_->OnMetricBegin(derivative ? EMetricType::HIST_RATE : EMetricType::HIST);
+                EncodeLabels(labelName, labelValue);
+                if (startTimeSeconds) {
+                    EncoderImpl_->OnStartTimeSeconds(*startTimeSeconds);
+                }
+                EncoderImpl_->OnHistogram(ZERO_TIME, std::move(snapshot));
+                EncoderImpl_->OnMemOnly(memOnly);
+                EncoderImpl_->OnMetricEnd();
+            }
+
             void EncodeLabels(const TString& labelName, const TString& labelValue) {
                 EncoderImpl_->OnLabelsBegin();
                 for (const auto& label : ParentLabels_) {

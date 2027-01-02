@@ -379,8 +379,10 @@ bool TAggregatedHistogramCounters::AddCounter(
         bucketBounds.push_back(percentileCounter.GetRangeBound(i));
     }
 
-    auto histogram = CounterGroup->GetHistogram(
-        name, NMonitoring::ExplicitHistogram(bucketBounds), isDerivative, Visibility, MemOnly);
+    auto collector = NMonitoring::ExplicitHistogram(bucketBounds);
+    auto histogram = isDerivative && percentileCounter.GetLazy()
+        ? CounterGroup->GetLazyHistogramRate(name, std::move(collector), Visibility, MemOnly)
+        : CounterGroup->GetHistogram(name, std::move(collector), isDerivative, Visibility, MemOnly);
 
     if (histogramAggregate) {
         // either simple or cumulative aggregate will handle this histogram,
@@ -408,7 +410,8 @@ void TAggregatedHistogramCounters::SetValue(
     ui32 counterIndex,
     const NKikimr::TTabletPercentileCounter& percentileCounter,
     const char* name,
-    NKikimrTabletBase::TTabletTypes::EType tabletType) {
+    NKikimrTabletBase::TTabletTypes::EType tabletType,
+    ui32 startTimeSeconds) {
     Y_ABORT_UNLESS(counterIndex < CountersByTabletId.size(),
              "inconsistent counters for tablet type %s, counter %s",
              TTabletTypes::TypeToStr(tabletType),
@@ -434,7 +437,10 @@ void TAggregatedHistogramCounters::SetValue(
              name);
 
     if (IsDerivative[counterIndex]) {
-        AddValues(counterIndex, percentileCounter);
+        auto& histogram = Histograms[counterIndex];
+        for (auto i: xrange(rangeCount)) {
+            histogram->Collect(BucketBounds[counterIndex][i], percentileCounter.GetRangeValue(i), startTimeSeconds);
+        }
         return;
     }
 
@@ -500,15 +506,6 @@ void TAggregatedHistogramCounters::AddValues(
     auto& histogram = Histograms[counterIndex];
     for (auto i: xrange(values.size())) {
         histogram->Collect(BucketBounds[counterIndex][i], values[i]);
-    }
-}
-
-void TAggregatedHistogramCounters::AddValues(
-    size_t counterIndex, const NKikimr::TTabletPercentileCounter& percentileCounter) {
-    auto& histogram = Histograms[counterIndex];
-    for (auto i: xrange(percentileCounter.GetRangeCount())) {
-        auto value = percentileCounter.GetRangeValue(i);
-        histogram->Collect(BucketBounds[counterIndex][i], value);
     }
 }
 

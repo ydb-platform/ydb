@@ -2,6 +2,8 @@
 
 #include <ydb/core/protos/sys_view.pb.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPrivate {
 
 TAggregatedTabletCounters::TAggregatedTabletCounters(
@@ -79,8 +81,9 @@ void TAggregatedTabletCounters::Initialize(const TTabletCountersBase* counters, 
             } else {
                 AggregatedCumulativeCounters.AddCumulativeCounter(name);
             }
-            auto counter = CounterGroup->GetCounter(name, true, Visibility, MemOnly);
-            CumulativeCounters.push_back(counter);
+            const bool lazy = counters->IsCumulativeCounterLazy(i);
+            CumulativeCounters.push_back(lazy ? CounterGroup->GetLazyRate(name, Visibility, MemOnly)
+                : CounterGroup->GetCounter(name, true, Visibility, MemOnly));
         }
     }
 
@@ -134,7 +137,7 @@ void TAggregatedTabletCounters::Apply(
         const ui64 valueDiff = counters->Cumulative()[i].Get();
         cumulativeValues[offset] = DifferentiateToPerSecondRate(valueDiff, diff);
         Y_ABORT_UNLESS(offset < CumulativeCounters.size(), "inconsistent counters for tablet type %s", TTabletTypes::TypeToStr(tabletType));
-        *CumulativeCounters[offset] += valueDiff;
+        CumulativeCounters[offset]->AddRate(valueDiff, now.Seconds());
     }
     AggregatedCumulativeCounters.SetValues(key, cumulativeValues, tabletType);
 
@@ -151,7 +154,8 @@ void TAggregatedTabletCounters::Apply(
             offset,
             counters->Percentile()[i],
             counters->PercentileCounterName(i),
-            tabletType);
+            tabletType,
+            now.Seconds());
     }
 }
 
@@ -220,7 +224,12 @@ void TAggregatedTabletCounters::Convert(
             (*cumulativeSum)[i] = *CumulativeCounters[offset];
             (*cumulativeMax)[i] = AggregatedCumulativeCounters.GetMax(offset);
         } else {
-            *CumulativeCounters[offset] = (*cumulativeSum)[i];
+            // The dense checkpoint also stores zero for an unpublished rate.
+            if (const auto total = (*cumulativeSum)[i]) {
+                CumulativeCounters[offset]->Restore(total);
+            } else {
+                CumulativeCounters[offset]->Reset();
+            }
             AggregatedCumulativeCounters.SetMax(offset, (*cumulativeMax)[i]);
         }
     }
@@ -243,14 +252,23 @@ void TAggregatedTabletCounters::Convert(
         auto snapshot = histogram->Snapshot();
         auto count = snapshot->Count();
         buckets->Resize(count, 0);
-        if constexpr (!IsSaving) {
-            histogram->Reset();
-        }
-        for (ui32 r = 0; r < count; ++r) {
-            if constexpr (IsSaving) {
+        if constexpr (IsSaving) {
+            for (ui32 r = 0; r < count; ++r) {
                 (*buckets)[r] = snapshot->Value(r);
-            } else {
-                histogram->Collect(snapshot->UpperBound(r), (*buckets)[r]);
+            }
+        } else {
+            // SysView periodically refreshes the same live rates with an unknown start.
+            // Apply unsigned deltas as in CalculateCountersDiff so a refresh never clears them.
+            const auto start = histogram->StartTimeSeconds();
+            const bool refresh = start && *start == 0 && AnyOf(*buckets, [](ui64 n) { return n != 0; });
+            if (!refresh) {
+                histogram->Reset();
+            }
+            for (ui32 r = 0; r < count; ++r) {
+                const ui64 delta = (*buckets)[r] - (refresh ? snapshot->Value(r) : 0);
+                if (delta) {
+                    histogram->Collect(snapshot->UpperBound(r), delta, 0);
+                }
             }
         }
     }

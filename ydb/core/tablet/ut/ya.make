@@ -7,6 +7,7 @@ SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/getopt
+    library/cpp/monlib/consumers
     library/cpp/regex/pcre
     library/cpp/svnversion
     ydb/core/mind/bootstrapper

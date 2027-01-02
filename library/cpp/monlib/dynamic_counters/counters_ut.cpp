@@ -92,6 +92,17 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
         UNIT_ASSERT_VALUES_EQUAL(rate->Val(), 3);
     }
 
+    Y_UNIT_TEST(LazyRateUnsignedDelta) {
+        TDynamicCounters group;
+        const auto rate = group.GetLazyRate("bytes");
+        rate->AddRate(0, 10);
+        UNIT_ASSERT(rate->IsIdleLazy());
+        const ui64 delta = ui64{1} << 63;
+        rate->AddRate(delta, 20);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 20);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(rate->Val()), delta);
+    }
+
     Y_UNIT_TEST(NamedLazyRateRegistration) {
         TDynamicCounters group;
         const auto rate = group.GetNamedLazyRate("method", "retry", TCountableBase::EVisibility::Private, true);
@@ -101,6 +112,79 @@ Y_UNIT_TEST_SUITE(TDynamicCountersTest) {
         UNIT_ASSERT_EXCEPTION(group.GetNamedCounter("method", "retry", true), yexception);
         group.GetExpiringCounter("other");
         UNIT_ASSERT_EXCEPTION(group.GetLazyRate("other"), yexception);
+    }
+
+    Y_UNIT_TEST(LazyHistogramRateRegistrationAndStart) {
+        TDynamicCounters group;
+        const auto rate = group.GetLazyHistogramRate("latency", ExplicitHistogram({10}));
+        UNIT_ASSERT(group.FindHistogram("latency") == rate);
+        rate->Collect(15.0, 0, 10);
+        rate->Collect(*rate->Snapshot());
+        TStringStream idle;
+        group.OutputPlainText(idle);
+        UNIT_ASSERT(idle.Str().empty());
+
+        rate->Collect(0.0, 7, 20);
+        rate->Collect(i64(5), 3);
+        rate->Collect(15.0, 1, 30);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 20);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(0), 7 + 3);
+        auto snapshot = rate->Snapshot();
+        auto eager = group.GetHistogram("eager", ExplicitHistogram({10}));
+        eager->Collect(5.0);
+        group.ResetCounters(true);
+        UNIT_ASSERT(group.FindHistogram("latency") == rate);
+        UNIT_ASSERT(rate->IsIdleLazy());
+        UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(0), 0);
+        UNIT_ASSERT_VALUES_EQUAL(eager->Snapshot()->Value(0), 1);
+
+        rate->Collect(*snapshot);
+        UNIT_ASSERT(*rate->StartTimeSeconds() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(1), 1);
+        rate->Reset();
+        rate->Collect(0.0);
+        UNIT_ASSERT(*rate->StartTimeSeconds() > 0);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(0), 1);
+    }
+
+    Y_UNIT_TEST(LazyHistogramPublishesAfterCollection) {
+        struct TCollector : IHistogramCollector {
+            IHistogramCollectorPtr Inner = ExplicitHistogram({10});
+            THistogramCounter* Rate = nullptr;
+            bool IdleDuringWrite = false;
+
+            void Collect(double value, ui64 count) noexcept override {
+                IdleDuringWrite = Rate->IsIdleLazy();
+                Inner->Collect(value, count);
+            }
+
+            void Reset() noexcept override { Inner->Reset(); }
+            IHistogramSnapshotPtr Snapshot() const override { return Inner->Snapshot(); }
+            IHistogramCollectorPtr Clone() override { return Inner->Clone(); }
+        };
+
+        TDynamicCounters group;
+        auto collector = MakeHolder<TCollector>();
+        auto& probe = *collector;
+        const auto rate = group.GetLazyHistogramRate("latency", std::move(collector));
+        probe.Rate = rate.Get();
+        rate->Collect(15.0, 7, 42);
+        UNIT_ASSERT(probe.IdleDuringWrite);
+        UNIT_ASSERT_VALUES_EQUAL(*rate->StartTimeSeconds(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(rate->Snapshot()->Value(1), 7);
+    }
+
+    Y_UNIT_TEST(NamedLazyHistogramRateRegistration) {
+        TDynamicCounters group;
+        const auto rate = group.GetNamedLazyHistogramRate("method", "read", ExplicitHistogram({10}),
+            TCountableBase::EVisibility::Private, true);
+        UNIT_ASSERT(group.FindNamedHistogram("method", "read") == rate);
+        UNIT_ASSERT(rate->IsMemOnly());
+        UNIT_ASSERT_EQUAL(rate->Visibility(), TCountableBase::EVisibility::Private);
+        UNIT_ASSERT_EXCEPTION(group.GetNamedHistogram("method", "read", ExplicitHistogram({10})), yexception);
+        UNIT_ASSERT_EXCEPTION(group.GetExpiringNamedHistogram("method", "read", ExplicitHistogram({10})), yexception);
+        group.GetHistogram("other", ExplicitHistogram({10}));
+        UNIT_ASSERT_EXCEPTION(group.GetLazyHistogramRate("other", ExplicitHistogram({10})), yexception);
     }
 
     Y_UNIT_TEST(ConcurrentLazyRateWriters) {

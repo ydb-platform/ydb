@@ -717,6 +717,51 @@ Y_UNIT_TEST_SUITE(TTabletCountersAggregator) {
         );
     }
 
+    Y_UNIT_TEST(ColumnShardLazyCounters) {
+        TTestBasicRuntime runtime(1);
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto aggregator = runtime.Register(CreateTabletCountersAggregator(false));
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+        runtime.DispatchEvents(options);
+
+        TTabletWithHist tablet(1, TTabletTypes::ColumnShard);
+        static constexpr const char* names[] = {"ColumnShard/ScannedBytes", "ColumnShard/ScannedRows"};
+        static constexpr ui8 lazy[] = {1, 0};
+        tablet.AppCounters = std::make_unique<TTabletCountersBase>(0, 2, 0, nullptr, names, nullptr, lazy);
+        tablet.AppCountersBaseline = std::make_unique<TTabletCountersBase>();
+        tablet.SendUpdate(runtime, aggregator, edge);
+        const auto app = tablet.GetAppCounters(runtime, tablet.TabletType);
+        const auto bytes = app->FindCounter(names[0]);
+        UNIT_ASSERT(bytes && bytes->IsIdleLazy());
+        UNIT_ASSERT(!app->FindCounter("ColumnShard/BytesErased"));
+
+        tablet.AppCounters->Cumulative()[0].Increment(7);
+        tablet.AppCounters->Cumulative()[1].Increment(3);
+        tablet.SendUpdate(runtime, aggregator, edge);
+        const auto ydb = GetServiceCounters(runtime.GetAppData(0).Counters, "ydb");
+        UNIT_ASSERT_VALUES_EQUAL(ydb->FindNamedCounter("name", "table.columnshard.scan.bytes")->Val(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(ydb->FindNamedCounter("name", "table.columnshard.scan.rows")->Val(), 3);
+    }
+
+    Y_UNIT_TEST(ColumnShardDbCounters) {
+        auto external = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto internal = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        auto processor = CreateTabletDbCounters(external, internal, MakeHolder<NTabletFlatExecutor::TExecutorCounters>());
+        NSysView::TDbServiceCounters counters;
+        counters.FindOrAddTabletCounters(TTabletTypes::ColumnShard);
+        processor->FromProto(counters);
+
+        const auto columnShard = internal->FindSubgroup("type", "ColumnShard");
+        UNIT_ASSERT(columnShard);
+        const auto app = columnShard->FindSubgroup("category", "app");
+        UNIT_ASSERT(app);
+        const auto bytes = app->FindCounter("ColumnShard/ScannedBytes");
+        UNIT_ASSERT(bytes && !bytes->ForDerivative());
+        UNIT_ASSERT_VALUES_EQUAL(bytes->Val(), 0);
+    }
+
     Y_UNIT_TEST(TypeAllExportsMemOnly) {
         TTestBasicRuntime runtime(1);
 

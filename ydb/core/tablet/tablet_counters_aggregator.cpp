@@ -642,8 +642,7 @@ public:
             auto hasSchemeshard = (bool)FindCountersByTabletType(
                 TTabletTypes::SchemeShard, CountersByTabletType);
             bool hasColumnShard = static_cast<bool>(FindCountersByTabletType(TTabletTypes::ColumnShard, CountersByTabletType));
-            YdbCounters->Initialize(Counters, hasSchemeshard, hasColumnShard);
-            YdbCounters->Transform();
+            YdbCounters->Transform(Counters, hasSchemeshard, hasColumnShard);
         }
     }
 
@@ -959,19 +958,34 @@ private:
                 "resources.stream.storage.limit_bytes", false);
         };
 
-        void Initialize(::NMonitoring::TDynamicCounterPtr counters, bool hasSchemeshard, bool hasColumnShard) {
-            if (hasColumnShard && !ColumnShardScannedBytes_) {
-                auto columnshardGroup = counters->GetSubgroup("type", "ColumnShard");
-                auto appGroup = columnshardGroup->GetSubgroup("category", "app");
-
-                ColumnShardScannedBytes_ = appGroup->GetCounter("ColumnShard/ScannedBytes");
-                ColumnShardScannedRows_ = appGroup->GetCounter("ColumnShard/ScannedRows");
-                ColumnShardOperationsRowsWritten_ = appGroup->GetCounter("ColumnShard/OperationsRowsWritten");
-                ColumnShardOperationsBytesWritten_ = appGroup->GetCounter("ColumnShard/OperationsBytesWritten");
-                ColumnShardOperationsBulkRowsWritten_ = appGroup->GetCounter("ColumnShard/OperationsBulkRowsWritten");
-                ColumnShardOperationsBulkBytesWritten_ = appGroup->GetCounter("ColumnShard/OperationsBulkBytesWritten");
-                ColumnShardErasedBytes_ = appGroup->GetCounter("ColumnShard/BytesErased");
-                ColumnShardErasedRows_ = appGroup->GetCounter("ColumnShard/RowsErased");
+        void Transform(::NMonitoring::TDynamicCounterPtr counters, bool hasSchemeshard, bool hasColumnShard,
+                bool fromProto = false) {
+            if (hasColumnShard) {
+                ::NMonitoring::TDynamicCounterPtr appGroup;
+                auto transfer = [&](TCounterPtr& source, const char* name, const TCounterPtr& target) {
+                    if (!source) {
+                        if (!appGroup) {
+                            appGroup = counters->GetSubgroup("type", "ColumnShard")->GetSubgroup("category", "app");
+                        }
+                        source = appGroup->FindCounter(name);
+                        // SysView has no ColumnShard app layout. Keep its zero gauges.
+                        // On a node a later tablet report may register a lazy source.
+                        if (!source && fromProto) {
+                            source = appGroup->GetCounter(name);
+                        }
+                    }
+                    if (source) {
+                        target->Set(source->Val());
+                    }
+                };
+                transfer(ColumnShardScannedBytes_, "ColumnShard/ScannedBytes", ColumnShardScanBytes_);
+                transfer(ColumnShardScannedRows_, "ColumnShard/ScannedRows", ColumnShardScanRows_);
+                transfer(ColumnShardOperationsRowsWritten_, "ColumnShard/OperationsRowsWritten", ColumnShardWriteRows_);
+                transfer(ColumnShardOperationsBytesWritten_, "ColumnShard/OperationsBytesWritten", ColumnShardWriteBytes_);
+                transfer(ColumnShardOperationsBulkRowsWritten_, "ColumnShard/OperationsBulkRowsWritten", ColumnShardBulkUpsertRows_);
+                transfer(ColumnShardOperationsBulkBytesWritten_, "ColumnShard/OperationsBulkBytesWritten", ColumnShardBulkUpsertBytes_);
+                transfer(ColumnShardErasedBytes_, "ColumnShard/BytesErased", ColumnShardEraseBytes_);
+                transfer(ColumnShardErasedRows_, "ColumnShard/RowsErased", ColumnShardEraseRows_);
             }
 
             if (hasSchemeshard && !DiskSpaceTablesTotalBytes) {
@@ -992,24 +1006,11 @@ private:
                 StreamReservedStorage = appGroup->GetCounter("SUM(SchemeShard/StreamReservedStorage)");
                 StreamReservedStorageLimit = appGroup->GetCounter("SUM(SchemeShard/StreamReservedStorageQuota)");
             }
-        }
 
-        void Transform() {
             for (auto& mapper : DatashardYdbMetricsMappers) {
                 mapper->TransferCounterValues();
             }
             DatashardYdbMetricsAggregator->RecalculateAllTargetCounters();
-
-            if (ColumnShardScannedBytes_) {
-                ColumnShardScanRows_->Set(ColumnShardScannedRows_->Val());
-                ColumnShardScanBytes_->Set(ColumnShardScannedBytes_->Val());
-                ColumnShardWriteRows_->Set(ColumnShardOperationsRowsWritten_->Val());
-                ColumnShardWriteBytes_->Set(ColumnShardOperationsBytesWritten_->Val());
-                ColumnShardBulkUpsertRows_->Set(ColumnShardOperationsBulkRowsWritten_->Val());
-                ColumnShardBulkUpsertBytes_->Set(ColumnShardOperationsBulkBytesWritten_->Val());
-                ColumnShardEraseRows_->Set(ColumnShardErasedRows_->Val());
-                ColumnShardEraseBytes_->Set(ColumnShardErasedBytes_->Val());
-            }
 
             if (DiskSpaceTablesTotalBytes) {
                 ResourcesStorageLimitBytes->Set(DiskSpaceSoftQuotaBytes->Val());
@@ -1093,8 +1094,7 @@ public:
             if (YdbCounters) {
                 auto hasSchemeshard = (bool)GetCounters(TTabletTypes::SchemeShard);
                 auto hasColumnshard = static_cast<bool>(GetCounters(TTabletTypes::ColumnShard));
-                YdbCounters->Initialize(SolomonCounters, hasSchemeshard, hasColumnshard);
-                YdbCounters->Transform();
+                YdbCounters->Transform(SolomonCounters, hasSchemeshard, hasColumnshard, true /* fromProto */);
             }
         }
 

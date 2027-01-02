@@ -280,6 +280,8 @@ namespace NMonitoring {
             *group->GetCounter("restored", true, visibility, true) = restored;
             group->GetHistogram("hist", ExplicitHistogram({10}), false)->Collect(5.0, 2);
             group->GetHistogram("histRate", ExplicitHistogram({10}), true, visibility, true)->Collect(15.0, 3);
+            group->GetLazyHistogramRate("lazyHist", ExplicitHistogram({10}), visibility, true)->Collect(15.0, 4, 43);
+            group->GetLazyHistogramRate("idleHist", ExplicitHistogram({10}));
 
             TPortManager ports;
             const ui16 port = ports.GetPort();
@@ -310,7 +312,7 @@ namespace NMonitoring {
                 UNIT_ASSERT_VALUES_EQUAL(consumer.CommonStartTimeSeconds, version == SV1_04 ? 0u : Max<ui32>());
                 UNIT_ASSERT_EQUAL(consumer.CommonTime, TInstant::Zero());
                 UNIT_ASSERT(consumer.CommonLabels.Empty());
-                UNIT_ASSERT_VALUES_EQUAL_C(consumer.Metrics.size(), 5, uri);
+                UNIT_ASSERT_VALUES_EQUAL_C(consumer.Metrics.size(), 6, uri);
 
                 auto point = [&](size_t index, TStringBuf sensor, EMetricType type, bool memOnly, ui32 start = 0) {
                     const auto& metric = consumer.Metrics.at(index);
@@ -326,7 +328,7 @@ namespace NMonitoring {
                 };
 
                 UNIT_ASSERT_VALUES_EQUAL(point(0, "gauge", EMetricType::GAUGE, false).AsDouble(), -7);
-                UNIT_ASSERT_VALUES_EQUAL(point(4, "restored", EMetricType::RATE, true).AsUint64(), restored);
+                UNIT_ASSERT_VALUES_EQUAL(point(5, "restored", EMetricType::RATE, true).AsUint64(), restored);
                 UNIT_ASSERT_VALUES_EQUAL(point(3, "lazy", EMetricType::RATE, true, version == SV1_04 ? 42u : 0u).AsUint64(), 7);
                 auto checkBuckets = [](const IHistogramSnapshot* histogram, ui64 first, ui64 overflow) {
                     UNIT_ASSERT_VALUES_EQUAL(histogram->Count(), 2);
@@ -337,6 +339,7 @@ namespace NMonitoring {
                 };
                 checkBuckets(point(1, "hist", EMetricType::HIST, false).AsHistogram(), 2, 0);
                 checkBuckets(point(2, "histRate", EMetricType::HIST_RATE, true).AsHistogram(), 0, 3);
+                checkBuckets(point(4, "lazyHist", EMetricType::HIST_RATE, true, version == SV1_04 ? 43u : 0u).AsHistogram(), 0, 4);
             };
 
             check("/counters/counters=tablets/spack", SV1_01);
@@ -389,6 +392,21 @@ namespace NMonitoring {
             check("/counters/service=selected/part=one/json", "original", "exported");
             check("/counters/service=selected/private/json", "original", "exported");
             check("/counters/json", "original", "exported");
+        }
+
+        Y_UNIT_TEST(LazyHistogramThroughSnapshotFilter) {
+            TDynamicCounters root;
+            auto rate = root.GetLazyHistogramRate("latency", ExplicitHistogram({10}),
+                TCountableBase::EVisibility::Public, true);
+            rate->Collect(5.0, 7, 42);
+            NProto::TMultiSamplesList samples;
+            TForwardingFilter filter(AsCountableConsumer(EncoderProtobuf(&samples)));
+            root.Accept({}, {}, filter);
+            UNIT_ASSERT_VALUES_EQUAL(samples.SamplesSize(), 1);
+            const auto& sample = samples.GetSamples(0);
+            UNIT_ASSERT(sample.GetIsMemOnly());
+            UNIT_ASSERT_EQUAL(sample.GetMetricType(), NProto::HIST_RATE);
+            UNIT_ASSERT_VALUES_EQUAL(sample.GetPoints(0).GetHistogram().GetValues(0), 7);
         }
 
         Y_UNIT_TEST(CapturedHistogramMemOnly) {

@@ -100,7 +100,7 @@ namespace NKikimr::NStorage {
         bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
         void RecoverVotingExit(std::function<void()> retry = {});
-        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
         void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());
@@ -214,6 +214,7 @@ namespace NKikimr::NStorage {
         void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);
         void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
+        void ConfirmRepeatedConfigChange();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
         static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
             const TStorageConfigMeta& expected, bool includeOlder = false);

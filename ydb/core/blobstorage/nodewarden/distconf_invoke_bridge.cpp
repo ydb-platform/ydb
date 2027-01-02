@@ -347,7 +347,7 @@ namespace NKikimr::NStorage {
         RunCommonChecks(/*requireScepter=*/ false);
         if (BridgeFailover && !cmd.HasExpectedGeneration() &&
                 IsBridgeSwitchApplied(cmd.GetNewClusterState(), Self->StorageConfig->GetClusterState())) {
-            return StartCommitConfirmation(Self->StorageConfig.get());
+            return ConfirmRepeatedConfigChange();
         }
         BridgeFailover = ValidateBridgeSwitch(cmd);
         if (BridgeFailover && Self->UsesConfigBallot(*Self->StorageConfig)) {
@@ -396,11 +396,23 @@ namespace NKikimr::NStorage {
             for (const auto id : DisconnectingPiles) {
                 target.SetPerPileState(id.GetPileIndex(), TState::DISCONNECTED);
             }
+            const auto promotedAfterDisconnect = [&](const TState& cs) {
+                return DisconnectingPiles.contains(TBridgePileId::FromProto(&cs, &TState::GetPromotedPile))
+                    ? cs.GetPrimaryPile() : cs.GetPromotedPile();
+            };
+            const auto& original = Self->StorageConfig->GetClusterState();
+            if (target.GetPrimaryPile() == original.GetPrimaryPile() && target.GetPromotedPile() == promotedAfterDisconnect(original)
+                    && !DisconnectingPiles.contains(TBridgePileId::FromProto(&state, &TState::GetPrimaryPile))) {
+                target.SetPrimaryPile(state.GetPrimaryPile());
+                target.SetPromotedPile(promotedAfterDisconnect(state));
+            }
             target.SetGeneration(state.GetGeneration());
+            target.SetGuid(state.GetGuid());
         }
         const auto source = GetConfigVoters(*prepared.Checkpoint, DisconnectingPiles);
         const bool transfer = prepared.Accepted && !SameConfigVoters(source, GetConfigVoters(*value, DisconnectingPiles));
-        if (!transfer && IsBridgeSwitchApplied(target, state)) {
+        const bool applied = cmd.HasExpectedGeneration() ? IsBridgeSwitchApplied(target, state) : NBridge::IsSameClusterState(target, state);
+        if (!transfer && applied) {
             PropositionMode = EPropositionMode::Recovery;
             auto replay = *value;
             const auto *parent = prepared.Accepted ? prepared.Checkpoint.get() : Self->StorageConfig.get();
@@ -617,7 +629,7 @@ namespace NKikimr::NStorage {
                         throw TExError() << "Incorrect request";
                     }
                     if (!state.GetUnsyncedBSC()) {
-                        return StartCommitConfirmation();
+                        return ConfirmRepeatedConfigChange();
                     }
                     state.SetUnsyncedBSC(false);
                 }
@@ -754,7 +766,7 @@ namespace NKikimr::NStorage {
         if (!Self->SelfManagementEnabled) {
             throw TExError() << "Self-management must be enabled to roll the bridged cluster back";
         } else if (NBridge::IsRollbackPending(details)) {
-            return StartCommitConfirmation();
+            return ConfirmRepeatedConfigChange();
         } else if (details.HasPendingPileOperation()) {
             throw TExError() << "Operation on pile is in progress";
         } else if (details.PileSyncStateSize()) {
@@ -918,7 +930,7 @@ namespace NKikimr::NStorage {
             const auto& previous = current.GetPrevConfig().GetClusterStateDetails();
             if (current.GetGeneration() && current.HasClusterState() && !NBridge::IsRollbackPending(details)
                     && (!previous.GetBscConversionPending() || previous.GetBscConversionId() == cmd.GetBscConversionId())) {
-                return StartCommitConfirmation();
+                return ConfirmRepeatedConfigChange();
             }
             return Finish(TResult::OK, std::nullopt); // already cleared
         } else if (cmd.GetBscConversionId() != details.GetBscConversionId()) {
@@ -1020,7 +1032,7 @@ namespace NKikimr::NStorage {
             // the notification may come late, when the operation it refers to has already been finished
             throw TExError() << "Pending pile operation is another one";
         } else if (cmd.HasErrorReason() && op.HasErrorReason() && op.GetErrorReason() == cmd.GetErrorReason()) {
-            return StartCommitConfirmation();
+            return ConfirmRepeatedConfigChange();
         }
 
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;

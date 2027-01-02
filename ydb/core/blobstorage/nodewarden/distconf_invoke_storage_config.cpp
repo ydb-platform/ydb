@@ -348,9 +348,6 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
-        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
-            throw TExRace() << "Configuration changed while confirming the repeated Replace";
-        }
 
         IsDryRun = request.GetDryRun();
 
@@ -364,14 +361,7 @@ namespace NKikimr::NStorage {
         if (NewYaml == Self->MainConfigYaml) {
             if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
-                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
-                    if (CommitQuorumConfirmed) {
-                        return FinishConfigChange(*Self->StorageConfig);
-                    }
-                    ConfigAwaitingCommit = Self->StorageConfig;
-                    return PrepareConfigBallot();
-                }
-                return StartCommitConfirmation();
+                return ConfirmRepeatedConfigChange();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);
             }
@@ -554,6 +544,17 @@ namespace NKikimr::NStorage {
 
         return StartProposition(&ProposedStorageConfig, /*mindPrev=*/ true, /*propositionBase=*/ nullptr,
             /*fromBootstrap=*/ EnablingDistconf);
+    }
+
+    void TInvokeRequestHandlerActor::ConfirmRepeatedConfigChange() {
+        if (!Self->UsesConfigBallot(*Self->StorageConfig)) {
+            return StartCommitConfirmation();
+        }
+        if (CommitQuorumConfirmed) {
+            return FinishConfigChange(*Self->StorageConfig);
+        }
+        ConfigAwaitingCommit = Self->StorageConfig;
+        PrepareConfigBallot();
     }
 
     void TInvokeRequestHandlerActor::StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected) {

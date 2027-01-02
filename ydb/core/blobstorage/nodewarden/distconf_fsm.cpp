@@ -1133,7 +1133,9 @@ namespace NKikimr::NStorage {
             ApplyCommittedStorageConfig(proposition.StorageConfig);
             if (sameVoters && !proposition.BridgeFailover && proposition.Mode == EPropositionMode::Normal && UsesConfigBallot(proposition.StorageConfig)
                     && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
-                PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
+                // Accept durably advances the voters to the proposal's parent, even before publication.
+                PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig),
+                    proposition.Base->GetClusterState().GetGeneration()});
             }
 
             // this proposition came from actor -- we notify that actor and finish operation
@@ -1901,8 +1903,8 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent) {
-        if (std::optional<TString> error = TransformConfigBeforeCommit(&config, parent)) {
+            const NKikimrBlobStorage::TStorageConfig& parent, ui64 durableClusterState) {
+        if (std::optional<TString> error = TransformConfigBeforeCommit(&config, parent, durableClusterState)) {
             return error;
         }
         SetStorageConfigParent(config, parent);
@@ -1956,7 +1958,8 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (std::optional<TString> error = PrepareProposition(*configToPropose, *propositionBase)) {
+            const ui64 durableClusterState = voting && !failoverBallot ? PreparedBallot->DurableClusterState : 0;
+            if (std::optional<TString> error = PrepareProposition(*configToPropose, *propositionBase, durableClusterState)) {
                 return error;
             }
         }

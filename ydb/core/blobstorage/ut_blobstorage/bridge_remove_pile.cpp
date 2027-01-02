@@ -684,6 +684,10 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
         for (ui32 nodeId = FirstThirdPileNodeId; nodeId <= LastThirdPileNodeId; ++nodeId) {
             env.StopNode(nodeId);
         }
+        WaitUntil(env, [&] {
+            const auto response = InvokeDistconf(env, fresh);
+            return response.HasScepter() && response.GetQueryConfig().GetFresh();
+        }, "root after stopping the removed pile");
         res = DropPileFromConfig(env, "pile_3");
         UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(GetPileStates(QueryStorageConfig(env)), "pile_1:SYNCHRONIZED pile_2:SYNCHRONIZED");

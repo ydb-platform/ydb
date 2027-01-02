@@ -222,7 +222,7 @@ namespace NKikimr::NStorage {
             const bool usePublishedBase = !prepared.Accepted && prepared.CheckpointPublished && !ConfigAwaitingCommit
                 && !(op && op->Command.GetQueryConfig().GetRequireFresh());
             if (usePublishedBase && !prepared.NeedsCheckpointSync) {
-                return CompletePrepare(ballot, *checkpoint);
+                return CompletePrepare(ballot, prepared);
             }
             TEvScatter commit;
             *commit.MutableVotingLayout() = GetConfigVoters(*checkpoint, DisconnectingPiles);
@@ -245,7 +245,7 @@ namespace NKikimr::NStorage {
                     return RecoverAcceptedConfig(ballot, prepared);
                 }
                 if (usePublishedBase) {
-                    return CompletePrepare(ballot, *checkpoint);
+                    return CompletePrepare(ballot, prepared);
                 }
                 std::vector<TSuccessfulDisk> acks = Self->GetProposalAcks(response, *checkpoint, true);
                 const auto voters = GetConfigVoters(*checkpoint, DisconnectingPiles);
@@ -258,7 +258,7 @@ namespace NKikimr::NStorage {
                     return PrepareConfigBallot(false);
                 }
                 CommitQuorumConfirmed = true;
-                CompletePrepare(ballot, *checkpoint);
+                CompletePrepare(ballot, prepared);
             });
         });
     }
@@ -317,13 +317,14 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot,
-            const NKikimrBlobStorage::TStorageConfig& checkpoint) {
+            const TPrepareConfigResult& prepared) {
+        const auto& checkpoint = *prepared.Checkpoint;
         Self->ConfigRecoveryRequired = false;
         InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, checkpoint);
         if (!Self->Scepter || Self->Binding || TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(checkpoint)) {
             throw TExRace() << "Root changed during checkpoint publication";
         }
-        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(checkpoint)});
+        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(checkpoint), prepared.DurableClusterState});
         ExecuteQuery();
     }
 
@@ -386,6 +387,9 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::ExecuteQuery() {
+        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
+            throw TExRace() << "Configuration changed while confirming the repeated operation";
+        }
         std::visit(TOverloaded{
             [&](TInvokeExternalOperation& op) {
                 if ((op.LocalStateStorageSelfHealStep || op.SelfHealCommitToConfirm) && !Self->IsCurrentStateStorageSelfHealActor(op.Sender)) {

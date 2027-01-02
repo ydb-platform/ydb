@@ -679,7 +679,7 @@ namespace NKikimr::NStorage {
         for (const auto& [record, count] : records) {
             auto disks = remaining.first(count);
             remaining = remaining.subspan(count);
-            if (!publishedLocally && TStorageConfigMeta(record->GetCommittedStorageConfig()) == head) {
+            if ((!publishedLocally || checkpoint.HasClusterState()) && TStorageConfigMeta(record->GetCommittedStorageConfig()) == head) {
                 publishedPromises.insert(publishedPromises.end(), std::make_move_iterator(disks.begin()), std::make_move_iterator(disks.end()));
             }
             if (!record->HasAcceptedBallot() || !record->GetCommitPendingFingerprint().empty()) {
@@ -702,10 +702,12 @@ namespace NKikimr::NStorage {
         if (replayBase && (!selected || TStorageConfigMeta(*selected) != baseMeta)) {
             return {.Error = "Prepared votes do not confirm the active configuration"};
         }
+        const bool onQuorum = !publishedPromises.empty() && HasVoterMajority(voters, publishedPromises);
         return {.Checkpoint = std::make_shared<const TConfig>(checkpoint),
             .Accepted = selected ? std::make_shared<const TConfig>(*selected) : nullptr,
             .NeedsCheckpointSync = oldestReported < checkpoint.GetGeneration(),
-            .CheckpointPublished = publishedLocally || HasVoterMajority(voters, publishedPromises)};
+            .CheckpointPublished = publishedLocally || onQuorum,
+            .DurableClusterState = onQuorum ? checkpoint.GetClusterState().GetGeneration() : 0};
     }
 
 } // NKikimr::NStorage

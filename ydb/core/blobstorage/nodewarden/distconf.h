@@ -557,6 +557,7 @@ namespace NKikimr::NStorage {
         struct TPreparedBallot {
             NKikimrBlobStorage::TConfigBallot Ballot;
             TStorageConfigMeta Base;
+            ui64 DurableClusterState = 0;
         };
         std::optional<TPreparedBallot> PreparedBallot;
         ui64 LastConfigRound = 0;
@@ -797,6 +798,7 @@ namespace NKikimr::NStorage {
             TStorageConfigPtr Accepted;
             bool NeedsCheckpointSync = false;
             bool CheckpointPublished = false;
+            ui64 DurableClusterState = 0;
             bool RetryPrepare = false;
             TString Error;
         };
@@ -889,14 +891,14 @@ namespace NKikimr::NStorage {
         void CheckForConfigUpdate();
 
         static std::optional<TString> PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent);
+            const NKikimrBlobStorage::TStorageConfig& parent, ui64 durableClusterState = 0);
         static std::optional<TString> TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
-            const NKikimrBlobStorage::TStorageConfig& prev);
+            const NKikimrBlobStorage::TStorageConfig& prev, ui64 durableClusterState = 0);
         static std::optional<TString> CheckSynchronizedPiles(NKikimrBlobStorage::TStorageConfig *config);
         static std::optional<TString> UpdateClusterStateGeneration(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config,
-            const NKikimrBlobStorage::TStorageConfig& prev);
+            const NKikimrBlobStorage::TStorageConfig& prev, ui64 durableClusterState = 0);
         static std::optional<TString> UpdateBridgeGroupStateGenerations(NKikimrBlobStorage::TStorageConfig *config,
             const NKikimrBlobStorage::TStorageConfig& prev);
         static std::optional<TString> ExtractStateStorageConfig(NKikimrBlobStorage::TStorageConfig *config);

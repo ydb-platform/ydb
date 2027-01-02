@@ -76,7 +76,7 @@ public:
         if (Request.HasPath()) {
             request->Record.SetPath(Request.GetPath());
         }
-        request->Record.SetAuthorizedByCertificate(IsNodeAuthorizedByCertificate);
+        request->Record.SetAuthorizedByCertificate(IsCertificateToken(TBase::GetParsedToken().Get()));
 
         NTabletPipe::SendData(ctx, NodeBrokerPipe, request.Release());
 
@@ -180,7 +180,6 @@ private:
     NKikimrClient::TNodeRegistrationRequest Request;
     NKikimrClient::TNodeRegistrationResponse Response;
     TActorId NodeBrokerPipe;
-    bool IsNodeAuthorizedByCertificate = false;
 };
 
 } // namespace

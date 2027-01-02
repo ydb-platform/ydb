@@ -7,6 +7,20 @@
 
 namespace NKikimr {
 
+namespace NAuthType {
+
+const TString Unknown = "Unknown";
+const TString Unsupported = "Unsupported";
+const TString Builtin = "Builtin";
+const TString Login = "Login";
+const TString AccessService = "AccessService";
+const TString NebiusAccessService = "NebiusAccessService";
+const TString ApiKey = "ApiKey";
+const TString Certificate = "Certificate";
+const TString ExternalIdp = "ExternalIdp";
+
+} // namespace NAuthType
+
 namespace {
 
 template <class Iterable>
@@ -43,6 +57,10 @@ NACLib::TUserToken ParseUserToken(const TString& userTokenSerialized) {
 }
 
 } // namespace
+
+bool IsCertificateToken(const NACLib::TUserToken* userToken) {
+    return userToken && userToken->GetAuthType() == NAuthType::Certificate;
+}
 
 bool IsTokenAllowed(const NACLib::TUserToken* userToken, const TVector<TString>& allowedSIDs) {
     return IsTokenAllowedImpl(userToken, allowedSIDs);

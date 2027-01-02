@@ -6,8 +6,10 @@
 
 #include <ydb/core/base/storage_pools.h>
 #include <ydb/core/base/location.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/core/driver_lib/cli_config_base/config_base.h>
 
@@ -32,6 +34,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
+#include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 
 #include "ydb_common_ut.h"
@@ -110,6 +113,21 @@ private:
         return config;
     }
 };
+
+bool IsNodeAuthorizedByCertificate(TKikimrServerForTestNodeRegistration& server, ui32 nodeId) {
+    const TString query = Sprintf(R"((
+        (let key '('('ID (Uint32 '%u))))
+        (let select '('AuthorizedByCertificate))
+        (return (AsList (SetResult 'Node (SelectRow 'Nodes key select))))
+    ))", nodeId);
+
+    NKikimrMiniKQL::TResult result;
+    UNIT_ASSERT_VALUES_EQUAL(LocalQuery(*server.GetRuntime(), MakeNodeBrokerID(), query, result), NKikimrProto::OK);
+
+    const auto node = NClient::TValue::Create(result)["Node"];
+    UNIT_ASSERT_C(node.HaveValue(), "Node " << nodeId << " is not found");
+    return node["AuthorizedByCertificate"];
+}
 
 } // namespace
 
@@ -1048,6 +1066,31 @@ Y_UNIT_TEST(ServerWithCertVerification_AuthNotRequired) {
     CheckAccessDeniedRegisterNode(RegisterNode(enemyConnectionConfig), "Client certificate failed verification");
 }
 
+Y_UNIT_TEST(AuthorizedByCertificateFlag) {
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TCertAndKey clientServerCert = GenerateSignedCert(caCert, TProps::AsClientServer());
+    TKikimrServerForTestNodeRegistration server({
+        .EnforceUserToken = true,
+        .EnableDynamicNodeAuth = true,
+        .SetNodeAuthValues = true
+    });
+
+    TDriverConfig config;
+    config.UseSecureConnection(caCert.Certificate.c_str())
+        .UseClientCertificate(clientServerCert.Certificate.c_str(), clientServerCert.PrivateKey.c_str())
+        .SetDatabase("/" + server.ServerSettings->DomainName)
+        .SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort());
+
+    const auto byCertificate = RegisterNode(config);
+    CheckGood(byCertificate);
+    UNIT_ASSERT(IsNodeAuthorizedByCertificate(server, byCertificate.GetNodeId()));
+
+    // The token takes priority over the certificate of the same connection
+    const auto byToken = RegisterNode(config.SetAuthToken(BUILTIN_ACL_ROOT));
+    CheckGood(byToken);
+    UNIT_ASSERT(!IsNodeAuthorizedByCertificate(server, byToken.GetNodeId()));
+}
+
 }
 
 namespace {
@@ -1258,6 +1301,30 @@ Y_UNIT_TEST(ServerWithCertVerification_ClientDoesNotProvideCorrectCerts) {
     if (resp->GetTransportStatus() == NBus::MESSAGE_OK) {
         Cerr << "Register node result " << resp->Record().ShortUtf8DebugString() << Endl;
     }
+}
+
+Y_UNIT_TEST(AuthorizedByCertificateFlag) {
+    TKikimrServerForTestNodeRegistration server({
+        .EnforceUserToken = true,
+        .EnableDynamicNodeAuth = true,
+        .SetNodeAuthValues = true
+    });
+    const TString location = TStringBuilder() << "localhost:" << server.GetPort();
+
+    const TCertAndKey& caCert = TKikimrTestWithAuthAndSsl::GetCACertAndKey();
+    const TCertAndKey clientServerCert = GenerateSignedCert(caCert, TProps::AsClientServer());
+    const TCertAndKey noCert;
+
+    NClient::TKikimr kikimrWithCert = GetKikimr(location, caCert, clientServerCert);
+    const auto byCertificate = TryToRegisterDynamicNode(kikimrWithCert, "Root", "localhost", "localhost", "localhost", GetRandomPort());
+    UNIT_ASSERT_C(byCertificate->IsSuccess(), byCertificate->GetErrorMessage());
+    UNIT_ASSERT(IsNodeAuthorizedByCertificate(server, byCertificate->GetNodeId()));
+
+    NClient::TKikimr kikimrWithToken = GetKikimr(location, caCert, noCert);
+    kikimrWithToken.SetSecurityToken(BUILTIN_ACL_ROOT);
+    const auto byToken = TryToRegisterDynamicNode(kikimrWithToken, "Root", "localhost", "localhost", "localhost", GetRandomPort());
+    UNIT_ASSERT_C(byToken->IsSuccess(), byToken->GetErrorMessage());
+    UNIT_ASSERT(!IsNodeAuthorizedByCertificate(server, byToken->GetNodeId()));
 }
 
 }

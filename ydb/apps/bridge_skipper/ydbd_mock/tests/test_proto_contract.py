@@ -66,6 +66,13 @@ class MonitoringContractTest(unittest.TestCase):
         for name in ("GREY", "GREEN", "BLUE", "YELLOW", "ORANGE", "RED"):
             self.assertIn(name, ydb_monitoring_pb2.StatusFlag.Status.keys(), name)
 
+        # The mock uses max() to aggregate SelfCheck severity.
+        flag = ydb_monitoring_pb2.StatusFlag
+        self.assertLess(flag.GREEN, flag.BLUE)
+        self.assertLess(flag.BLUE, flag.YELLOW)
+        self.assertLess(flag.YELLOW, flag.ORANGE)
+        self.assertLess(flag.ORANGE, flag.RED)
+
     def test_issue_log_pile_path_resolves(self):
         issue = ydb_monitoring_pb2.IssueLog(
             id="1-bridge-group-pile2-storage",

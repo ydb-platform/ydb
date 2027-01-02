@@ -5402,6 +5402,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             R"(Columns { Name: "add_1"  Type: "Uint32"})" << Endl <<
             R"(Columns { Name: "add_2"  Type: "Uint64"})";
 
+        // An index alter must not fall back to applying just the columns by Id_Deprecated.
+        auto* request = AlterTableRequest(++txId, "not used", schema);
+        auto* index = request->Record.MutableTransaction(0)->MutableAlterTableIndex();
+        index->SetName("idx");
+        index->MutableBloomFilterDescription()->SetFalsePositiveProbability(0.5);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusInvalidParameter);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"),
+                           {NLs::CheckColumns("Table", cols, dropCols, keyCol)});
+
         cols.insert("add_1");
         cols.insert("add_2");
         TestAlterTable(runtime, ++txId, "not used", schema);
@@ -7989,6 +7999,57 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
         NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "idx_bloom_1",
             NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"Key1"});
         UNIT_ASSERT_VALUES_EQUAL(byKeyFilterPrefixesSize("/MyRoot/Table"), 1);
+    }
+
+    Y_UNIT_TEST(RowTableLocalBloomIndexAlterWhileTableBusy) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        ui64 txId = 100;
+        CreateRowTableWithBloomIndex(runtime, env, txId, "Table");
+
+        auto alterBloom = [&](TEvSchemeShard::EStatus expected) {
+            auto* request = AlterTableRequest(++txId, "/MyRoot", R"(Name: "Table")");
+            auto* index = request->Record.MutableTransaction(0)->MutableAlterTableIndex();
+            index->SetName("idx_bloom_1");
+            index->MutableBloomFilterDescription()->SetFalsePositiveProbability(0.5);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, expected);
+        };
+        auto checkBloom = [](const NKikimrSchemeOp::TTableDescription& table, double fpp) {
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+            UNIT_ASSERT_DOUBLES_EQUAL(table.GetTableIndexes(0).GetBloomFilterDescription().GetFalsePositiveProbability(), fpp, 1e-9);
+            const auto& config = table.GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+            UNIT_ASSERT_DOUBLES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), fpp, 1e-9);
+        };
+
+        const ui64 addColumnTxId = ++txId;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == addColumnTxId;
+        });
+        TestAlterTable(runtime, addColumnTxId, "/MyRoot", R"(
+            Name: "Table" Columns { Name: "Added" Type: "Uint64" }
+        )");
+        runtime.WaitFor("ADD COLUMN to reach the shard", [&] { return !proposals.empty(); });
+
+        // The index is idle, but the table proposal must reject the concurrent ALTER.
+        const auto before = DescribePath(runtime, "/MyRoot/Table", true).GetPathDescription().GetTable();
+        alterBloom(NKikimrScheme::StatusMultipleModifications);
+        const auto after = DescribePath(runtime, "/MyRoot/Table", true).GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(after.SerializeAsString(), before.SerializeAsString());
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, addColumnTxId);
+        const auto added = DescribePath(runtime, "/MyRoot/Table", true);
+        TestDescribeResult(added, {
+            NLs::CheckColumns("Table", {"Key1", "Key2", "Value", "Added"}, {}, {"Key1", "Key2"}, true),
+        });
+        checkBloom(added.GetPathDescription().GetTable(), 0.01);
+
+        alterBloom(NKikimrScheme::StatusAccepted);
+        env.TestWaitNotification(runtime, txId);
+        checkBloom(DescribePath(runtime, "/MyRoot/Table", true).GetPathDescription().GetTable(), 0.5);
     }
 
     Y_UNIT_TEST(RowTableLocalBloomIndexDropIndex) {

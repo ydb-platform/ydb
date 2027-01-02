@@ -179,8 +179,25 @@ public:
             return result;
         }
 
-        auto guard = context.DbGuard();
         auto indexPath = dstPath.Base();
+        TTableIndexInfo::TPtr indexData = context.SS->Indexes.at(indexPath->PathId);
+        if (tableIndexAlter.HasBloomFilterDescription()) {
+            // The K-means description is outside the SpecializedIndexDescription oneof.
+            if (tableIndexAlter.HasVectorIndexKmeansTreeDescription()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Cannot combine Bloom filter and K-means index descriptions");
+                return result;
+            }
+            if (indexData->Type != NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder() << "Index " << name << " is not a Bloom filter");
+                return result;
+            }
+            if (!std::holds_alternative<NKikimrSchemeOp::TBloomFilter>(indexData->SpecializedIndexDescription)) {
+                result->SetError(NKikimrScheme::StatusSchemeError, TStringBuilder() << "Missing Bloom filter description for index " << name);
+                return result;
+            }
+        }
+
+        auto guard = context.DbGuard();
         context.MemChanges.GrabPath(context.SS, indexPath->PathId);
         context.MemChanges.GrabPath(context.SS, indexPath->ParentPathId);
         context.MemChanges.GrabNewTxState(context.SS, OperationId);
@@ -190,7 +207,6 @@ public:
         context.DbChanges.PersistAlterIndex(indexPath->PathId);
         context.DbChanges.PersistTxState(OperationId);
 
-        TTableIndexInfo::TPtr indexData = context.SS->Indexes.at(indexPath->PathId);
         TTableIndexInfo::TPtr newIndexData = indexData->CreateNextVersion();
         Y_ABORT_UNLESS(newIndexData);
         // An index that lost its metadata stays Invalid
@@ -203,6 +219,10 @@ public:
         }
         if (tableIndexAlter.HasHnswIndexDescription()) {
             newIndexData->SpecializedIndexDescription = tableIndexAlter.GetHnswIndexDescription();
+        }
+        if (tableIndexAlter.HasBloomFilterDescription()) {
+            std::get<NKikimrSchemeOp::TBloomFilter>(newIndexData->SpecializedIndexDescription)
+                .SetFalsePositiveProbability(tableIndexAlter.GetBloomFilterDescription().GetFalsePositiveProbability());
         }
 
         Y_ABORT_UNLESS(!context.SS->FindTx(OperationId));

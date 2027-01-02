@@ -1,0 +1,135 @@
+name: NBS backports from main
+
+on:
+  pull_request_target:
+    branches: [main, nbs2-26-4-1]
+    types: [opened, reopened, synchronize, labeled, unlabeled, closed, ready_for_review, converted_to_draft]
+  schedule:
+    - cron: "30 1 * * *"  # 04:30 MSK, after the downstream sync starts
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged main PR to retry (leave empty for the nightly scan)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  GIT_AUTHOR_NAME: YDBot
+  GIT_AUTHOR_EMAIL: ydbot@ydb.tech
+  GIT_COMMITTER_NAME: YDBot
+  GIT_COMMITTER_EMAIL: ydbot@ydb.tech
+
+jobs:
+  check:
+    name: Check backport to nbs2-26-4-1
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.state == 'open' &&
+      ((github.event.action == 'unlabeled' && github.event.label.name == 'nbs2') ||
+       (contains(github.event.pull_request.labels.*.name, 'nbs2') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'nbs2')))
+    concurrency:
+      group: nbs-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    runs-on: [self-hosted, tiny-worker]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+      - run: pip install PyGithub==2.5.0 requests
+      - name: Check the PR head without checking out its code
+        env:
+          TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/nbs_main_autosync.py check --pr "$PR" --sha "$SHA"
+
+  select:
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.base.ref == 'main' &&
+       github.event.pull_request.merged &&
+       (github.event.action == 'closed' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'nbs2')) &&
+       contains(github.event.pull_request.labels.*.name, 'nbs2'))
+    runs-on: [self-hosted, tiny-worker]
+    timeout-minutes: 45
+    outputs:
+      numbers: ${{ steps.select.outputs.numbers }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+      - run: pip install PyGithub==2.5.0 requests
+      - id: select
+        env:
+          TOKEN: ${{ secrets.YDBOT_TOKEN }}
+          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          args=()
+          if [[ -n "$PR" ]]; then args+=(--pr "$PR"); fi
+          python3 .github/scripts/nbs_main_autosync.py select "${args[@]}"
+        shell: bash
+
+  backport:
+    needs: select
+    if: needs.select.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pr: ${{ fromJSON(needs.select.outputs.numbers) }}
+    concurrency:
+      group: nbs-backport-${{ matrix.pr }}
+      cancel-in-progress: false
+    runs-on: [self-hosted, tiny-worker]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+      - run: pip install PyGithub==2.5.0 requests
+      - name: Backport to nbs2-26-4-1
+        env:
+          TOKEN: ${{ secrets.YDBOT_TOKEN }}
+          PR: ${{ matrix.pr }}
+        run: python3 .github/scripts/nbs_main_autosync.py create --pr "$PR"
+
+  status:
+    if: >-
+      github.event.pull_request.base.ref == 'nbs2-26-4-1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'robots/backport/nbs2-26-4-1-main-pr-')
+    concurrency:
+      group: nbs-backport-status-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: [self-hosted, tiny-worker]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+      - run: pip install PyGithub==2.5.0 requests
+      - name: Update the original PR
+        env:
+          TOKEN: ${{ secrets.YDBOT_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/nbs_main_autosync.py status --pr "$PR"

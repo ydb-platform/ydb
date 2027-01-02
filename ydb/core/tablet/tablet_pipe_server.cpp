@@ -341,8 +341,11 @@ namespace NTabletPipe {
         }
 
         TActorId Enqueue(TEvTabletPipe::TEvConnect::TPtr &ev, TActorIdentity owner) override {
-            Y_UNUSED(owner);
             Y_ABORT_UNLESS(ev->Get()->Record.GetTabletId() == TabletId);
+            if (ev->Get()->Record.GetFeatures() & NKikimrTabletPipe::FEATURE_IMMEDIATE_CONNECT) {
+                Reject(ev, owner, NKikimrProto::NOTREADY, true);
+                return {};
+            }
             const TActorId clientId = ActorIdFromProto(ev->Get()->Record.GetClientId());
             IActor* server = CreateServer(TabletId, clientId, ev->InterconnectSession, ev->Get()->Record.GetFeatures(), ev->Cookie);
             TActorId serverId = TActivationContext::Register(server);

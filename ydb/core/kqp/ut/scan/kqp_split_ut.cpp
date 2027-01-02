@@ -97,6 +97,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 hFunc(TEvPipeCache::TEvForward, Handle);
                 hFunc(TEvPipeCache::TEvUnlink, Handle);
                 hFunc(TEvDataShard::TEvReadResult, Handle);
+                hFunc(TEvDataShard::TEvReadCancel, Handle);
                 default:
                     Handle(ev);
             }
@@ -107,6 +108,12 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         }
 
         void Handle(TEvDataShard::TEvReadResult::TPtr& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetFinished() || record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS) {
+                ReadTablets.erase(record.GetReadId());
+            } else {
+                ReadTablets[record.GetReadId()] = ev->Sender;
+            }
             if (ToSkip.fetch_sub(1) <= 0 && ToCapture.fetch_sub(1) > 0) {
                 Cerr << "captured evreadresult -----------------------------------------------------------" << Endl;
                 with_lock(CaptureLock) {
@@ -118,6 +125,14 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 return;
             }
             Send(Client, ev->ReleaseBase());
+        }
+
+        void Handle(TEvDataShard::TEvReadCancel::TPtr& ev) {
+            const auto it = ReadTablets.find(ev->Get()->Record.GetReadId());
+            if (it != ReadTablets.end()) {
+                Send(it->second, ev->Release());
+                ReadTablets.erase(it);
+            }
         }
 
         void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
@@ -149,6 +164,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         TActorId PipeCache = MakePipePerNodeCacheID(false);
         TActorId Owner;
         TActorId Client;
+        THashMap<ui64, TActorId> ReadTablets;
 
         TMutex CaptureLock;
         TVector<THolder<IEventHandle>> Captured;
@@ -1103,6 +1119,81 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         UNIT_ASSERT_VALUES_EQUAL(Format(Canonize(s.CollectedKeys, Order)), ALL);
     }
 
+    Y_UNIT_TEST(ReversePartialRangePreservesInclusiveLowerBoundAfterSplit) {
+        TTestSetup setup(ETestActorType::SorceRead);
+        auto settings = MakeIntrusive<TIteratorReadBackoffSettings>();
+        settings->MaxShardAttempts = 0;
+        SetReadIteratorBackoffSettings(settings);
+
+        NKikimrTxDataShard::TEvRead read;
+        read.SetMaxRows(3);
+        read.SetMaxRowsInResult(3);
+        SetDefaultReadSettings(read);
+
+        const auto shards = setup.Shards();
+        auto* shim = new TReadActorPipeCacheStub();
+        shim->SetupCapture(1, 1);
+        shim->SetupResultsCapture(1);
+        InterceptReadActorPipeCache(setup.Runtime->Register(shim));
+        setup.SendScanQuery(
+            "SELECT Key FROM `/Root/KeyValueLargePartition` WHERE Key >= 201 AND Key < 700 ORDER BY Key DESC");
+        UNIT_ASSERT(shim->ReadsReceived.WaitT(TDuration::Seconds(10)));
+
+        const auto reader = shim->Captured.front()->Sender;
+        const auto tablet = shim->Captured.front()->Get<TEvPipeCache::TEvForward>()->TabletId;
+        UNIT_ASSERT_VALUES_EQUAL(tablet, shards.front());
+        with_lock (shim->CaptureLock) {
+            shim->Captured.clear();
+        }
+        shim->SetupCapture(0, 1);
+        setup.Split(shards.front(), 400);
+        if (!shim->ReadsReceived.WaitT(TDuration::Zero())) {
+            setup.Runtime->Send(reader, setup.Sender, new TEvPipeCache::TEvDeliveryProblem(tablet, false));
+        }
+        UNIT_ASSERT(shim->ReadsReceived.WaitT(TDuration::Seconds(10)));
+        shim->SkipAll();
+        shim->AllowResults();
+        shim->SendCaptured(setup.Runtime);
+
+        setup.AssertSuccess();
+        UNIT_ASSERT_VALUES_EQUAL(Format(Canonize(setup.CollectedKeys, SortOrder::Descending)),
+            ",201,202,203,301,302,303,401,402,403,501,502,503,601,602,603");
+    }
+
+    Y_UNIT_TEST(RepeatedReadRetryKeepsTheOriginalRequestOffset) {
+        TTestSetup setup(ETestActorType::SorceRead);
+        NKikimrTxDataShard::TEvRead read;
+        read.SetMaxRows(2);
+        read.SetMaxRowsInResult(2);
+        SetDefaultReadSettings(read);
+
+        auto* shim = new TReadActorPipeCacheStub();
+        shim->SetupCapture(1, 1);
+        InterceptReadActorPipeCache(setup.Runtime->Register(shim));
+        setup.SendScanQuery(
+            "SELECT Key FROM `/Root/KeyValueLargePartition` "
+            "WHERE Key IN (101, 102, 103, 201, 202, 203, 301, 302, 303) ORDER BY Key");
+        for (size_t retry = 0; retry < 2; ++retry) {
+            UNIT_ASSERT(shim->ReadsReceived.WaitT(TDuration::Seconds(10)));
+            auto& ack = *shim->Captured.front();
+            const auto* forward = ack.Get<TEvPipeCache::TEvForward>();
+            UNIT_ASSERT_VALUES_EQUAL(forward->Ev->Type(), TEvDataShard::EvReadAck);
+            const auto reader = ack.Sender;
+            const auto tablet = forward->TabletId;
+            with_lock (shim->CaptureLock) {
+                shim->Captured.clear();
+            }
+            if (retry == 0) {
+                shim->SetupCapture(1, 1);
+            } else {
+                shim->SkipAll();
+            }
+            setup.Runtime->Send(reader, setup.Sender, new TEvPipeCache::TEvDeliveryProblem(tablet, false));
+        }
+        setup.AssertSuccess();
+        UNIT_ASSERT_VALUES_EQUAL(Format(setup.CollectedKeys), ",101,102,103,201,202,203,301,302,303");
+    }
+
     const TString SegmentsResult = ",101,102,103,202,203,301,303,401,403,501,502,601,602,603,702,703,801";
     const TString SegmentsRequest =
             "SELECT Key FROM `/Root/KeyValueLargePartition` where \
@@ -1739,10 +1830,17 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
 
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
-
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
-        s.Runtime->Send(shim->Captured[0]->Sender, s.Sender, undelivery.Release());
+        const auto oldTablet = s.Runtime->AllocateEdgeActor();
+        auto& original = *shim->Captured[0];
+        const auto* payload = original.Get<TEvPipeCache::TEvForward>()->Ev.Get();
+        UNIT_ASSERT_VALUES_EQUAL(payload->Type(), TEvDataShard::EvRead);
+        const auto readId = static_cast<const TEvDataShard::TEvRead*>(payload)->Record.GetReadId();
+        s.Runtime->Send(original.Sender, s.Sender,
+            new TEvPipeCache::TEvDeliveryProblem(shards[0], true, false, false, oldTablet));
+        auto cancel = s.Runtime->GrabEdgeEventRethrow<TEvDataShard::TEvReadCancel>(oldTablet, TDuration::Seconds(5));
+        UNIT_ASSERT(cancel);
+        UNIT_ASSERT_VALUES_EQUAL(cancel->Get()->Record.GetReadId(), readId);
 
         shim->SkipAll();
         shim->SendCaptured(s.Runtime);

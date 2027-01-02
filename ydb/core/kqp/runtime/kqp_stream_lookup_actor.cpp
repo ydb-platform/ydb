@@ -224,6 +224,8 @@ private:
         }
     }
 
+    static constexpr ui64 LeaderFallbackCookie = 1;
+
     struct TReadState {
         TReadState(ui64 id, ui64 shardId)
             : Id(id)
@@ -242,6 +244,9 @@ private:
         const ui64 ShardId;
         EReadState State;
         ui64 LastSeqNo = 0;
+        TActorId TabletActor;
+        bool RetryOnLeader = false;
+        bool SentSnapshot = false;
     };
 
     struct TLockState {
@@ -274,6 +279,8 @@ private:
         std::unordered_set<ui64> Reads;
         std::unordered_set<ui64> Locks;
         bool HasPipe = false;
+        bool HasLeaderPipe = false;
+        bool RetryOnLeader = false;
     };
 
     struct TReads {
@@ -366,16 +373,21 @@ private:
             return result;
         }
 
-        bool NeedToCreatePipe(ui64 shardId) {
-            return !ShardsState[shardId].HasPipe;
+        bool& ShardPipe(ui64 shardId, bool leaderFallback) {
+            auto& shard = ShardsState[shardId];
+            return leaderFallback ? shard.HasLeaderPipe : shard.HasPipe;
         }
 
-        void SetPipeCreated(ui64 shardId) {
-            ShardsState[shardId].HasPipe = true;
+        bool NeedToCreatePipe(ui64 shardId, bool leaderFallback = false) {
+            return !ShardPipe(shardId, leaderFallback);
         }
 
-        void SetPipeDestroyed(ui64 shardId) {
-            ShardsState[shardId].HasPipe = false;
+        void SetPipeCreated(ui64 shardId, bool leaderFallback = false) {
+            ShardPipe(shardId, leaderFallback) = true;
+        }
+
+        void SetPipeDestroyed(ui64 shardId, bool leaderFallback) {
+            ShardPipe(shardId, leaderFallback) = false;
         }
 
         void insertLock(ui64 lockId, TLockState&& lock) {
@@ -480,15 +492,15 @@ private:
             }
             StreamLookupWorker.reset();
             StreamLockWorker.reset();
-            for (auto& [id, state] : Reads) {
-                Counters->SentIteratorCancels->Inc();
-                auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
-                cancel->Record.SetReadId(id);
-                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+            for (const auto& [_, state] : Reads) {
+                CancelRead(state);
             }
         }
 
         Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        if (UseFollowers) {
+            Send(MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        }
         if (LookupActorSpan) {
             AddReadTraceAttributes(LookupActorSpan, LookupTablePath, ReadRowsCount, TotalRetryAttempts);
             LookupActorSpan.End();
@@ -696,7 +708,8 @@ private:
 
         if (UseFollowers) {
             YQL_ENSURE(LockInfo.Locks.empty());
-            if (!record.GetFinished() && !IsTableImmutable) {
+            if (!read.RetryOnLeader && record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS
+                    && !record.GetFinished() && !IsTableImmutable) {
                 RuntimeError("read from follower returned partial data.", NYql::NDqProto::StatusIds::INTERNAL_ERROR);
                 return;
             }
@@ -728,6 +741,9 @@ private:
 
         switch (record.GetStatus().GetCode()) {
             case Ydb::StatusIds::SUCCESS:
+                if (!record.GetFinished()) {
+                    read.TabletActor = ev->Sender;
+                }
                 break;
             case Ydb::StatusIds::NOT_FOUND:
             {
@@ -769,6 +785,13 @@ private:
                 read.SetBlocked();
                 return RetryTableRead(read);
             }
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                if (UseFollowers && !read.RetryOnLeader && read.SentSnapshot && read.LastSeqNo == 0) {
+                    Reads.ShardsState[read.ShardId].RetryOnLeader = true;
+                    read.SetBlocked();
+                    return RetryTableRead(read);
+                }
+                [[fallthrough]];
             default: {
                 return replyError("Read request aborted", NYql::NDqProto::StatusIds::ABORTED);
             }
@@ -796,17 +819,18 @@ private:
                 Counters->StreamLookupIteratorTotalQuotaBytesExceeded->Inc();
             }
 
-            const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
+            const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId, read.RetryOnLeader);
 
-            Send(PipeCacheId,
+            Send(GetReadPipeCache(read),
                 new TEvPipeCache::TEvForward(
                     request.Release(), read.ShardId, TEvPipeCache::TEvForwardOptions{
                         .AutoConnect = needToCreatePipe,
                         .Subscribe = needToCreatePipe,
+                        .SubscribeCookie = read.RetryOnLeader ? LeaderFallbackCookie : 0,
                     }),
                 IEventHandle::FlagTrackDelivery);
 
-            Reads.SetPipeCreated(read.ShardId);
+            Reads.SetPipeCreated(read.ShardId, read.RetryOnLeader);
 
             YDB_LOG_DEBUG("TEvReadAck sent",
                 {"logPrefix", this->LogPrefix},
@@ -835,20 +859,28 @@ private:
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
 
-        const auto& tabletId = ev->Get()->TabletId;
+        const auto& problem = *ev->Get();
+        const auto tabletId = problem.TabletId;
 
-        Reads.SetPipeDestroyed(tabletId);
+        const bool leaderFallback = ev->Cookie == LeaderFallbackCookie;
+        Reads.SetPipeDestroyed(tabletId, leaderFallback);
 
         TVector<TReadState*> toRetryReads;
         for (auto* read : Reads.GetShardReads(tabletId)) {
-            if (read->State == EReadState::Running) {
+            if (read->State == EReadState::Running && read->RetryOnLeader == leaderFallback) {
                 Counters->IteratorDeliveryProblems->Inc();
+                if (!read->TabletActor && !problem.NotDelivered) {
+                    read->TabletActor = problem.TabletActor;
+                }
                 toRetryReads.push_back(read);
             }
         }
         for (auto* read : toRetryReads) {
             read->SetBlocked();
             RetryTableRead(*read);
+        }
+        if (leaderFallback) {
+            return;
         }
 
         TVector<TLockState*> toRetryLocks;
@@ -897,6 +929,7 @@ private:
                 auto guard = BindAllocator();
                 StreamLookupWorker->RebuildRequest(read.ShardId, read.Id, OperationId);
                 ShardReadTrace.Retry(LookupActorSpan, read.ShardId, read.Id);
+                CancelRead(read);
                 Reads.eraseRead(read);
                 ScheduleNextReads();
             } else {
@@ -1218,10 +1251,12 @@ private:
             {"shardId", shardId});
 
         TReadState read(record.GetReadId(), shardId);
+        read.RetryOnLeader = Reads.ShardsState[shardId].RetryOnLeader;
 
         if (Snapshot.IsValid() && LookupStrategy != NKqpProto::EStreamLookupStrategy::LOCK_AND_LOOKUP) {
             record.MutableSnapshot()->SetStep(Snapshot.Step);
             record.MutableSnapshot()->SetTxId(Snapshot.TxId);
+            read.SentSnapshot = true;
         } else {
             YQL_ENSURE(AllowInconsistentReads, "Expected valid snapshot or enabled inconsistent read mode");
         }
@@ -1269,21 +1304,22 @@ private:
             {"lockNodeId", record.GetLockNodeId()},
             {"lockMode", record.GetLockMode()});
 
-        const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
+        const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId, read.RetryOnLeader);
 
-        Send(PipeCacheId,
+        Send(GetReadPipeCache(read),
             new TEvPipeCache::TEvForward(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
                     .AutoConnect = needToCreatePipe,
                     .Subscribe = needToCreatePipe,
+                    .SubscribeCookie = read.RetryOnLeader ? LeaderFallbackCookie : 0,
                 }),
             IEventHandle::FlagTrackDelivery,
             0,
             ShardReadTrace.Start(LookupActorSpan, shardId, read.Id));
 
-        Reads.SetPipeCreated(read.ShardId);
+        Reads.SetPipeCreated(read.ShardId, read.RetryOnLeader);
 
         read.State = EReadState::Running;
 
@@ -1301,6 +1337,22 @@ private:
     bool CheckTotalRetriesExceeded() {
         const auto limit = MaxTotalRetries();
         return limit && TotalRetryAttempts + 1 > *limit;
+    }
+
+    TActorId GetReadPipeCache(const TReadState& read) const {
+        return read.RetryOnLeader ? MainPipeCacheId : PipeCacheId;
+    }
+
+    void CancelRead(const TReadState& state) {
+        Counters->SentIteratorCancels->Inc();
+        auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
+        cancel->Record.SetReadId(state.Id);
+        if (state.TabletActor) {
+            Send(state.TabletActor, cancel.Release());
+        } else {
+            Send(GetReadPipeCache(state), new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId,
+                {.AutoConnect = false, .Subscribe = false}));
+        }
     }
 
     void RetryTableRead(TReadState& failedRead, bool allowInstantRetry = true, std::optional<TDuration> throttleDelay = std::nullopt) {
@@ -1321,6 +1373,7 @@ private:
             if (Reads.CheckShardRetriesExceeded(failedRead)) {
                 StreamLookupWorker->ResetRowsProcessing(failedRead.Id);
                 ShardReadTrace.Retry(LookupActorSpan, failedRead.ShardId, failedRead.Id);
+                CancelRead(failedRead);
                 Reads.eraseRead(failedRead);
                 return ResolveTableShards();
             }
@@ -1335,6 +1388,7 @@ private:
             auto guard = BindAllocator();
             StreamLookupWorker->RebuildRequest(failedRead.ShardId, failedRead.Id, OperationId);
             ShardReadTrace.Retry(LookupActorSpan, failedRead.ShardId, failedRead.Id);
+            CancelRead(failedRead);
             Reads.eraseRead(failedRead);
             ScheduleNextReads();
         } else {

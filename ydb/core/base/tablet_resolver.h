@@ -4,6 +4,7 @@
 
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/library/actors/core/event_local.h>
+#include <util/generic/vector.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 
@@ -144,6 +145,14 @@ struct TEvTabletResolver {
         THolder<IEventHandle> Ev;
         TResolveFlags ResolveFlags;
         EActor Actor;
+        // Local discovery requests can ask for more endpoints from the same
+        // priority group. Prefer these existing pipes within that group.
+        ui32 MaxEndpoints = 1;
+        TVector<TActorId> PreferredTablets;
+        // Prefer other eligible system tablet actors if a handshake timed out.
+        TVector<TActorId> AvoidTablets;
+        // Return these routes only if there are no other eligible endpoints.
+        TVector<TActorId> UnavailableTablets;
 
         TEvForward(ui64 tabletId, IEventHandle *ev, TResolveFlags flags = TResolveFlags(), EActor actor = EActor::Tablet)
             : TabletID(tabletId)
@@ -216,12 +225,19 @@ struct TEvTabletResolver {
     };
 
     struct TEvForwardResult : public TEventLocal<TEvForwardResult, EvForwardResult> {
+        struct TEndpoint {
+            TActorId Tablet;
+            TActorId TabletActor;
+            bool Leader;
+        };
+
         const NKikimrProto::EReplyStatus Status;
 
         ui64 TabletID;
         TActorId TabletActor;
         TActorId Tablet;
         ui64 CacheEpoch;
+        TVector<TEndpoint> Endpoints;
 
         TEvForwardResult(NKikimrProto::EReplyStatus status, ui64 tabletId)
             : Status(status)

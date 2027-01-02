@@ -131,7 +131,7 @@ namespace NKikimr {
             TEvClientConnected(ui64 tabletId, NKikimrProto::EReplyStatus status,
                     const TActorId& clientId, const TActorId& serverId,
                     bool leader, bool dead, ui64 generation,
-                    TString&& versionInfo = {})
+                    TString&& versionInfo = {}, const TActorId& tabletActor = {})
                 : TabletId(tabletId)
                 , Status(status)
                 , ClientId(clientId)
@@ -140,6 +140,7 @@ namespace NKikimr {
                 , Dead(dead)
                 , Generation(generation)
                 , VersionInfo(std::move(versionInfo))
+                , TabletActor(tabletActor)
             {}
 
             TString ToString() const override {
@@ -162,6 +163,7 @@ namespace NKikimr {
             const bool Dead;
             const ui64 Generation;
             TString VersionInfo;
+            const TActorId TabletActor;
         };
 
         struct TEvServerConnected : public TEventLocal<TEvServerConnected, EvServerConnected> {
@@ -421,6 +423,7 @@ namespace NKikimr {
             bool PreferLocal = false;
             bool CheckAliveness = false;
             bool ExpectShutdown = false;
+            bool WaitForTabletActivation = true;
 
             // The default client config policy is without retries
             // The default-constructed policy itself uses retries however
@@ -430,6 +433,7 @@ namespace NKikimr {
             // Useful when tablet is already resolved externally
             TActorId HintTablet{}; // e.g. TEvInfo::CurrentLeader
             TActorId HintTabletActor{}; // e.g. TEvInfo::CurrentLeaderTablet
+            ui64 HintCacheEpoch = 0; // Resolver epoch of the hinted tablet route, if known.
 
             /**
              * The specific follower ID to connect to.

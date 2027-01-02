@@ -3,6 +3,7 @@
 #include "rpc_common/rpc_common.h"
 #include "service_table.h"
 
+#include <ydb/core/base/row_version.h>
 #include <ydb/core/kqp/common/stats/ru_calc.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/tx/datashard/read_table_scan.h>
@@ -27,6 +28,8 @@
 #include <util/string/vector.h>
 #include <util/generic/size_literals.h>
 
+#include <optional>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RPC_REQUEST
 
 namespace NKikimr::NGRpcService {
@@ -45,7 +48,11 @@ struct TShardReadState {
     std::vector<TOwnedCellVec> Keys;
     size_t AttemptStart = 0;
     size_t FirstUnprocessedQuery = 0;
+    std::optional<TRowVersion> Snapshot;
+    bool HasPartialResults = false;
+    ui64 ReadAttempt = 0;
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::STATUS_CODE_UNSPECIFIED;
+    TActorId TabletActor;
 };
 
 }
@@ -508,6 +515,7 @@ public:
 
     void SendRead(ui64 shardId, TShardReadState& readState) {
         readState.AttemptStart = readState.FirstUnprocessedQuery;
+        readState.TabletActor = {};
         const auto& keys = readState.Keys;
         auto request = std::make_unique<TEvDataShard::TEvRead>();
         auto& record = request->Record;
@@ -522,6 +530,9 @@ public:
         }
 
         record.SetResultFormat(::NKikimrDataEvents::FORMAT_CELLVEC);
+        if (readState.Snapshot) {
+            readState.Snapshot->ToProto(record.MutableSnapshot());
+        }
 
         for (size_t i = readState.AttemptStart; i < keys.size(); ++i) {
             request->Keys.emplace_back(TSerializedCellVec::Serialize(keys[i]));
@@ -530,8 +541,19 @@ public:
         YDB_LOG_DEBUG("TReadRowsRPC send TEvRead shardId",
             {"shardId", shardId},
             {"keysSize", keys.size()});
-        Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true, ++readState.ReadAttempt),
+            IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
         ++ReadsInFlight;
+    }
+
+    void RestartShardReadWithoutSnapshot(ui64 shardId, TShardReadState& state) {
+        std::erase_if(EvReadResults, [&](const auto& result) {
+            return result->Record.GetReadId() == shardId;
+        });
+        state.Snapshot.reset();
+        state.FirstUnprocessedQuery = 0;
+        state.HasPartialResults = false;
+        SendRead(shardId, state);
     }
 
     void Handle(const TEvDataShard::TEvReadResult::TPtr& ev) {
@@ -576,10 +598,25 @@ public:
                     it->second.Status = statusCode;
                     ReplyWithError(statusCode, ss.Str(), &issues);
                 } else {
-                    SendRead(shardId, it->second);
+                    auto& state = it->second;
+                    if (state.HasPartialResults && !state.Snapshot) {
+                        // Older replies can omit the snapshot. Restart this
+                        // shard so a new replica cannot mix versions.
+                        RestartShardReadWithoutSnapshot(shardId, state);
+                    } else {
+                        SendRead(shardId, state);
+                    }
                 }
                 return;
             }
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                if (it->second.Snapshot && Retries + 1 < MaxTotalRetries) {
+                    // This replica cannot serve the pinned snapshot. No
+                    // rows have been returned to the caller yet.
+                    ++Retries;
+                    return RestartShardReadWithoutSnapshot(shardId, it->second);
+                }
+                [[fallthrough]];
             case Ydb::StatusIds::OVERLOADED:
                 [[fallthrough]];
             default: {
@@ -592,7 +629,13 @@ public:
                 return ReplyWithError(statusCode, ss.Str(), &issues);
             }
             }
+            auto& state = it->second;
+            if (state.Snapshot && msg->Record.HasSnapshot()
+                    && *state.Snapshot != TRowVersion::FromProto(msg->Record.GetSnapshot())) {
+                return ReplyWithError(Ydb::StatusIds::ABORTED, "DataShard changed the snapshot during ReadRows");
+            }
             if (!msg->Record.HasFinished() || !msg->Record.GetFinished()) {
+                state.TabletActor = ev->Sender;
                 // We should have received continuation token if read is not finished.
                 TMaybe<TString> continuationToken = msg->Record.GetContinuationToken();
 
@@ -602,7 +645,10 @@ public:
                 Y_ABORT_UNLESS(token.ParseFromString(*continuationToken), "Failed to parse continuation token");
 
                 // The token is relative to the key list sent in this attempt.
-                auto& state = it->second;
+                if (!state.HasPartialResults && msg->Record.HasSnapshot()) {
+                    state.Snapshot = TRowVersion::FromProto(msg->Record.GetSnapshot());
+                }
+                state.HasPartialResults = true;
                 const auto offset = token.GetFirstUnprocessedQuery();
                 if (offset >= state.Keys.size() - state.AttemptStart) {
                     return ReplyWithError(Ydb::StatusIds::INTERNAL_ERROR, "DataShard returned an invalid ReadRows continuation offset");
@@ -757,7 +803,12 @@ public:
             auto request = std::make_unique<TEvDataShard::TEvReadCancel>();
             auto& record = request->Record;
             record.SetReadId(shardId); // shardId is also a readId
-            Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId, true), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+            if (state.TabletActor) {
+                Send(state.TabletActor, request.release(), 0, 0, Span.GetTraceId());
+            } else {
+                Send(PipeCache, new TEvPipeCache::TEvForward(request.release(), shardId,
+                    {.AutoConnect = false, .Subscribe = false}), IEventHandle::FlagTrackDelivery, 0, Span.GetTraceId());
+            }
             ss << shardId << ", ";
             hasActiveReads = true;
         }
@@ -828,7 +879,18 @@ public:
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Failed to connect to shard " << ev->Get()->TabletId);
+        const auto& problem = *ev->Get();
+        const auto it = ShardIdToReadState.find(problem.TabletId);
+        if (it == ShardIdToReadState.end() || it->second.ReadAttempt != ev->Cookie
+                || it->second.Status != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED) {
+            return;
+        }
+        if (problem.NotDelivered) {
+            it->second.Status = Ydb::StatusIds::UNAVAILABLE;
+        } else if (problem.TabletActor) {
+            it->second.TabletActor = problem.TabletActor;
+        }
+        return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, TStringBuilder() << "Failed to connect to shard " << problem.TabletId);
     }
 
     void PassAway() override {

@@ -115,6 +115,89 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         runtime.Send(IEventHandle::Create(MakeTabletResolverID(), TActorId(), NActors::NewEvent<TEvTabletResolver::TEvNodeProblem>(nodeId, problemEpoch)));
     }
 
+    Y_UNIT_TEST(ResolveEndpointPoolUsesBestDatacenter) {
+        TTestBasicRuntime runtime(2, 2, false);
+        SetupTabletServices(runtime);
+
+        const ui64 tablet = 123;
+        const auto leader = runtime.AllocateEdgeActor(1);
+        const auto userLeader = runtime.AllocateEdgeActor(1);
+        DoRegisterTabletInfo(runtime, tablet, 1, leader, userLeader);
+        UNIT_ASSERT_VALUES_EQUAL(DoResolveTablet(runtime, tablet)->Tablet, leader);
+        const auto watch = runtime.GrabEdgeEventRethrow<TEvTablet::TEvTabletStateSubscribe>(leader);
+        auto update = MakeHolder<TEvTablet::TEvTabletStateUpdate>(tablet, watch->Get()->Record.GetSeqNo(),
+            NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userLeader);
+        TVector<TActorId> local;
+        TVector<TActorId> remote;
+        for (ui32 id = 1; id <= 100; ++id) {
+            const ui32 node = id <= 4 ? 0 : 1;
+            const auto actor = runtime.AllocateEdgeActor(node);
+            (node == 0 ? local : remote).push_back(actor);
+            auto* follower = update->Record.AddReadyFollowers();
+            ActorIdToProto(actor, follower->MutableActorId());
+            TEvTablet::SetReadyFollower(follower, id, runtime.AllocateEdgeActor(node));
+        }
+        THashSet<TActorId> watched;
+        const auto followerWatch = runtime.AddObserver<TEvTablet::TEvTabletStateSubscribe>([&](const auto& ev) {
+            if (ev->Sender == watch->Sender && ev->GetRecipientRewrite() != leader) {
+                watched.insert(ev->GetRecipientRewrite());
+            }
+        });
+        runtime.Send(new IEventHandle(watch->Sender, leader, update.Release(), 0, watch->Cookie), 1, true);
+        runtime.WaitFor("followers registered at the resolver", [&] { return watched.size() == 100; }, TDuration::Seconds(5));
+
+        auto resolve = [&](TVector<TActorId> preferred, TVector<TActorId> avoid = {}, TVector<TActorId> unavailable = {}) {
+            const auto sender = runtime.AllocateEdgeActor();
+            auto request = MakeHolder<TEvTabletResolver::TEvForward>(tablet, nullptr);
+            request->ResolveFlags.SetAllowFollower(true);
+            request->MaxEndpoints = 3;
+            request->PreferredTablets = std::move(preferred);
+            request->AvoidTablets = std::move(avoid);
+            request->UnavailableTablets = std::move(unavailable);
+            runtime.Send(new IEventHandle(MakeTabletResolverID(), sender, request.Release()), 0, true);
+            auto reply = runtime.GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
+            return std::move(reply->Get()->Endpoints);
+        };
+        auto checkFollowers = [](const auto& endpoints, ui32 node) {
+            UNIT_ASSERT_VALUES_EQUAL(endpoints.size(), 3u);
+            THashSet<TActorId> unique;
+            for (const auto& endpoint : endpoints) {
+                UNIT_ASSERT(!endpoint.Leader);
+                UNIT_ASSERT(endpoint.TabletActor && endpoint.TabletActor.NodeId() == node);
+                UNIT_ASSERT_VALUES_EQUAL(endpoint.Tablet.NodeId(), node);
+                UNIT_ASSERT(unique.insert(endpoint.Tablet).second);
+            }
+        };
+        const auto endpoints = resolve({local.back(), remote.back()});
+        checkFollowers(endpoints, runtime.GetNodeId(0));
+        UNIT_ASSERT_VALUES_EQUAL(endpoints.front().Tablet, local.back());
+        checkFollowers(resolve({}, local), runtime.GetNodeId(1));
+
+        auto unavailable = local;
+        unavailable.insert(unavailable.end(), remote.begin(), remote.end());
+        auto backedOff = unavailable;
+        backedOff.push_back(leader);
+        const auto retried = resolve({}, backedOff, unavailable);
+        UNIT_ASSERT_VALUES_EQUAL(retried.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(retried.front().Tablet, leader);
+
+        auto retire = [&](const auto& replicas) {
+            for (const auto& replica : replicas) {
+                runtime.Send(new IEventHandle(MakeTabletResolverID(), {},
+                    new TEvTabletResolver::TEvTabletProblem(tablet, replica,
+                        TEvTabletResolver::TEvTabletProblem::EReason::ActorGone)), 0, true);
+            }
+        };
+        retire(local);
+        checkFollowers(resolve({local.back()}), runtime.GetNodeId(1));
+        retire(remote);
+        const auto fallback = resolve({});
+        UNIT_ASSERT_VALUES_EQUAL(fallback.size(), 1u);
+        UNIT_ASSERT(fallback.front().Leader);
+        UNIT_ASSERT_VALUES_EQUAL(fallback.front().Tablet, leader);
+    }
+
     Y_UNIT_TEST(ReadyFollowerSurvivesOlderNodeProblem) {
         TTestBasicRuntime runtime(2);
         SetupTabletServices(runtime);

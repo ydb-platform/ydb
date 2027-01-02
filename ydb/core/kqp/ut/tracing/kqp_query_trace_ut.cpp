@@ -214,6 +214,16 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         UNIT_ASSERT(!std::ranges::empty(StageSpans(*uploader)));
         UNIT_ASSERT(FindAttribute(*FindSpan(*uploader, "Task: "), "ydb.task_id"));
         UNIT_ASSERT(!FindSpan(*uploader, "Session.query.QUERY_ACTION_EXECUTE"));
+        UNIT_ASSERT(!FindSpan(*uploader, "ComputeActor lifecycle"));
+        const auto* taskTrace = FindSpan(*uploader, "Task: ");
+        const auto* boundary = FindAttribute(*taskTrace, "ydb.compute.end_boundary");
+        UNIT_ASSERT(boundary);
+        UNIT_ASSERT_VALUES_EQUAL(boundary->value().string_value(), "final_report");
+        UNIT_ASSERT(FindAttribute(*taskTrace, "ydb.compute.cleanup_us"));
+        const auto* handler = FindSpan(*uploader, "Compute resume handler");
+        UNIT_ASSERT(handler);
+        UNIT_ASSERT(FindAttribute(*handler, "ydb.handler.wall_us"));
+        UNIT_ASSERT(FindAttribute(*handler, "ydb.handler.thread_cpu_us"));
     }
 
     Y_UNIT_TEST(CommonLevelsAndDisabledTracing) {
@@ -235,6 +245,8 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         AssertDescendant(*uploader, "Task: ", "Execute plan");
         AssertDescendant(*uploader, "Read table", "Task: ");
         UNIT_ASSERT(!FindSpan(*uploader, "Run tasks"));
+        UNIT_ASSERT(!FindSpan(*uploader, "ComputeActor lifecycle"));
+        UNIT_ASSERT(!FindSpan(*uploader, "Compute resume handler"));
         UNIT_ASSERT(std::ranges::empty(StageSpans(*uploader)));
         UNIT_ASSERT(!FindSpan(*uploader, "Load metadata"));
         ClearUploader(*uploader);

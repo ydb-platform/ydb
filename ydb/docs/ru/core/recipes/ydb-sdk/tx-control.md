@@ -731,6 +731,200 @@
 
 {% endlist %}
 
+## Strict Serializable Read-Write {#strict-serializable-read-write}
+
+*Strict Serializable Read-Write* (`StrictSerializableRW`) сохраняет реальный порядок транзакций, которые не пересекаются по времени, даже если они обращаются к разным ключам. Query API возвращает метку коммита только при успешной фиксации транзакции с эффектами записи в этом режиме. Чтобы определить порядок коммитов в одной базе, сравните два беззнаковых 64-битных поля метки, сначала `plan_step`, затем `tx_id`. Если транзакция фиксируется в запросе, прочитайте поток ответов до конца, прежде чем получать метку.
+
+{% list tabs group=lang %}
+
+- C++
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Передайте сессию Query Service. `CommitTx()` фиксирует транзакцию в том же запросе. Получите метку из готового результата методом `GetCommitTimestamp()`.
+
+    ```cpp
+    #include <optional>
+    #include <ydb-cpp-sdk/client/query/client.h>
+    #include <ydb-cpp-sdk/client/types/status/status.h>
+
+    std::optional<NYdb::NScheme::TVirtualTimestamp> WriteWithTimestamp(NYdb::NQuery::TSession session) {
+        auto result = session.ExecuteQuery(
+            "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            NYdb::NQuery::TTxControl::BeginTx(NYdb::NQuery::TTxSettings::StrictSerializableRW()).CommitTx()
+        ).GetValueSync();
+        NYdb::NStatusHelpers::ThrowOnError(result);
+        return result.GetCommitTimestamp();
+    }
+    ```
+
+    При явной фиксации вызовите `GetCommitTimestamp()` у результата успешного `TTransaction::Commit()`.
+
+  - userver
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
+
+- Go
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Передайте в функцию `query.Client`, который возвращает `db.Query()`. Опция `query.CommitTx()` фиксирует транзакцию в том же запросе. `query.WithCommitTimestamp` передаёт метку в функцию обратного вызова после того, как `Exec` успешно дочитает поток ответов с меткой коммита. Если метки нет, `writeWithTimestamp` возвращает `nil` вместо неё.
+
+    ```go
+    import (
+        "context"
+
+        "github.com/ydb-platform/ydb-go-sdk/v3/query"
+    )
+
+    func writeWithTimestamp(ctx context.Context, client query.Client) (*query.VirtualTimestamp, error) {
+        var timestamp *query.VirtualTimestamp
+        err := client.Exec(ctx, "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+            query.WithTxControl(query.StrictSerializableReadWriteTxControl(query.CommitTx())),
+            query.WithCommitTimestamp(func(value *query.VirtualTimestamp) {
+                timestamp = value
+            }),
+        )
+        return timestamp, err
+    }
+    ```
+
+    Для явной фиксации начните транзакцию вызовом `session.Begin(ctx, query.TxSettings(query.WithStrictSerializableReadWrite()))`. После успешного `tx.CommitTx(ctx)` получите метку вызовом `tx.(query.CommitTimestampProvider).CommitTimestamp()`. Метод `Compare` сравнивает метки, полученные через один Query-клиент. Для меток от разных клиентов он возвращает ошибку.
+
+  - database/sql
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
+
+- Java
+
+  {% list tabs %}
+
+  - Native SDK
+
+    Передайте сессию Query Service. Вызов `createQuery` с `TxMode.STRICT_SERIALIZABLE_RW` фиксирует транзакцию в том же запросе. После успешного выполнения `getCommitTimestamp()` у `QueryInfo` возвращает метку или `null`. При явной фиксации прочитайте метку из `QueryInfo`, который возвращает `QueryTransaction.commit()`. Сравнивайте поля методом `Long.compareUnsigned`.
+
+    ```java
+    import tech.ydb.common.transaction.TxMode;
+    import tech.ydb.common.transaction.VirtualTimestamp;
+    import tech.ydb.query.QuerySession;
+
+    public class StrictSerializableExample {
+        public static VirtualTimestamp writeWithTimestamp(QuerySession session) {
+            return session.createQuery(
+                "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                TxMode.STRICT_SERIALIZABLE_RW
+            ).execute().join().getValue().getCommitTimestamp();
+        }
+    }
+    ```
+
+  - JDBC
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
+
+- Python
+
+  Передайте пул Query-сессий, подключённый к базе. Выберите `ydb.QueryStrictSerializableReadWrite()` и прочитайте свойство `tx.commit_timestamp` после `commit()` или после полного чтения результатов запроса с `commit_tx=True`. Если сервер не передал метку, свойство равно `None`. Сравнивайте метки операторами сравнения, когда в настройках подключений совпадают endpoint и путь к базе.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    ```python
+    import ydb
+
+    def write_with_timestamp(pool: ydb.QuerySessionPool):
+        with pool.checkout() as session:
+            with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                with tx.execute("UPSERT INTO commit_order (id, value) VALUES (1, 42)") as results:
+                    for _ in results:
+                        pass
+                tx.commit()
+                return tx.commit_timestamp
+    ```
+
+  - Native SDK (Asyncio)
+
+    ```python
+    import ydb
+
+    async def write_with_timestamp(pool: ydb.aio.QuerySessionPool):
+        async with pool.checkout() as session:
+            async with session.transaction(ydb.QueryStrictSerializableReadWrite()) as tx:
+                async with await tx.execute(
+                    "UPSERT INTO commit_order (id, value) VALUES (1, 42)",
+                    commit_tx=True,
+                ) as results:
+                    async for _ in results:
+                        pass
+                return tx.commit_timestamp
+    ```
+
+  - SQLAlchemy
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
+
+- C#
+
+  {% list tabs %}
+
+  - ADO.NET
+
+    Передайте открытое подключение `YdbConnection`. После успешного `CommitAsync()` свойство `YdbTransaction.CommitTimestamp` содержит метку, если сервер её передал. Сравнивайте метки из одной базы методом `CompareTo`.
+
+    ```csharp
+    using System.Threading.Tasks;
+    using Ydb.Sdk.Ado;
+
+    static async Task<YdbVirtualTimestamp?> WriteWithTimestamp(YdbConnection connection)
+    {
+        await using var tx = connection.BeginTransaction(TransactionMode.StrictSerializableRw);
+        await using var command = new YdbCommand("UPSERT INTO commit_order (id, value) VALUES (1, 42)", connection)
+        {
+            Transaction = tx
+        };
+        await command.ExecuteNonQueryAsync();
+        await tx.CommitAsync();
+        return tx.CommitTimestamp;
+    }
+    ```
+
+  - Entity Framework
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  - linq2db
+
+    {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+  {% endlist %}
+
+- JavaScript
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+- Rust
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+- PHP
+
+  {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
+
+{% endlist %}
+
 ## Online Read-Only {#online-read-only}
 
 {% list tabs group=lang %}

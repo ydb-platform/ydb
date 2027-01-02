@@ -17,6 +17,21 @@ namespace NFq::NRowDispatcher {
 
 namespace {
 
+NYql::NPureCalc::IProgramFactoryPtr CreateProgramFactory(bool enableLLVM) {
+    NYql::NPureCalc::TProgramFactoryOptions options;
+    options.SetLLVMSettings(enableLLVM ? "ON" : "OFF");
+    return NYql::NPureCalc::MakeProgramFactory(options);
+}
+
+}   // anonymous namespace
+
+struct TPurecalcProgramFactories {
+    const NYql::NPureCalc::IProgramFactoryPtr WithLLVM = CreateProgramFactory(true);
+    const NYql::NPureCalc::IProgramFactoryPtr WithoutLLVM = CreateProgramFactory(false);
+};
+
+namespace {
+
 struct TEvPrivate {
     // Event ids
     enum EEv: ui32 {
@@ -126,11 +141,13 @@ class TPurecalcCompileService: public NActors::TActor<TPurecalcCompileService> {
     };
 
 public:
-    TPurecalcCompileService(const TRowDispatcherSettings::TCompileServiceSettings& config, NMonitoring::TDynamicCounterPtr counters)
+    TPurecalcCompileService(const TRowDispatcherSettings::TCompileServiceSettings& config, NMonitoring::TDynamicCounterPtr counters,
+        std::shared_ptr<const TPurecalcProgramFactories> programFactories)
         : TBase(&TPurecalcCompileService::StateFunc)
         , Config(config)
         , InFlightLimit(Config.GetParallelCompilationLimit() ? Config.GetParallelCompilationLimit() : 1)
         , LogPrefix("TPurecalcCompileService: ")
+        , ProgramFactories(std::move(programFactories))
         , Counters(counters)
     {
     }
@@ -208,21 +225,11 @@ private:
             auto request = std::move(RequestsQueue.front());
             RemoveRequest(request->Sender, request->Cookie);
 
-            const auto factory = GetOrCreateFactory(request->Get()->Settings);
+            const auto& factory = request->Get()->Settings.EnabledLLVM ? ProgramFactories->WithLLVM : ProgramFactories->WithoutLLVM;
             const auto compileActor = Register(new TPurecalcCompileActor(SelfId(), factory, std::move(request)));
             Y_ENSURE(InFlightCompilations.emplace(compileActor).second);
             Counters.ActiveCompileActors->Inc();
         }
-    }
-
-    NYql::NPureCalc::IProgramFactoryPtr GetOrCreateFactory(const TPurecalcCompileSettings& settings) {
-        const auto it = ProgramFactories.find(settings);
-        if (it != ProgramFactories.end()) {
-            return it->second;
-        }
-        auto options = NYql::NPureCalc::TProgramFactoryOptions();
-        options.SetLLVMSettings(settings.EnabledLLVM ? "ON" : "OFF");
-        return ProgramFactories.emplace(settings, NYql::NPureCalc::MakeProgramFactory(options)).first->second;
     }
 
 private:
@@ -234,16 +241,20 @@ private:
     THashMap<std::pair<NActors::TActorId, ui64>, std::list<TEvRowDispatcher::TEvPurecalcCompileRequest::TPtr>::iterator> RequestsIndex;
     std::unordered_set<NActors::TActorId> InFlightCompilations;
 
-    std::map<TPurecalcCompileSettings, NYql::NPureCalc::IProgramFactoryPtr> ProgramFactories;
-
+    const std::shared_ptr<const TPurecalcProgramFactories> ProgramFactories;
     const TCounters Counters;
 };
 
 }   // anonymous namespace
 
-NActors::IActor* CreatePurecalcCompileService(
-    const TRowDispatcherSettings::TCompileServiceSettings& config, NMonitoring::TDynamicCounterPtr counters) {
-    return new TPurecalcCompileService(config, counters);
+TPurecalcCompileServiceFactory::TPurecalcCompileServiceFactory()
+    : ProgramFactories(std::make_shared<TPurecalcProgramFactories>())
+{
+}
+
+NActors::IActor* TPurecalcCompileServiceFactory::Create(
+    const TRowDispatcherSettings::TCompileServiceSettings& config, NMonitoring::TDynamicCounterPtr counters) const {
+    return new TPurecalcCompileService(config, counters, ProgramFactories);
 }
 
 }   // namespace NFq::NRowDispatcher

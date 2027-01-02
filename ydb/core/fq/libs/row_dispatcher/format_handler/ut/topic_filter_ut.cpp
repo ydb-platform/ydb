@@ -118,9 +118,10 @@ public:
 
 public:
     void SetUp(NUnitTest::TTestContext& ctx) override {
+        TPurecalcCompileServiceFactory factory;
         TBase::SetUp(ctx);
 
-        CompileServiceActorId = Runtime.Register(CreatePurecalcCompileService({}, MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        CompileServiceActorId = Runtime.Register(factory.Create({}, MakeIntrusive<NMonitoring::TDynamicCounters>()));
     }
 
     void TearDown(NUnitTest::TTestContext& ctx) override {

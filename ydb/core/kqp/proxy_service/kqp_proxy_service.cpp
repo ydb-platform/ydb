@@ -2385,6 +2385,7 @@ private:
 
         auto rowDispatcher = NFq::NewRowDispatcherService(
             settings,
+            RowDispatcherActorFactory,
             NKikimr::CreateYdbCredentialsProviderFactory,
             FederatedQuerySetup->CredentialsFactory,
             AppData()->FunctionRegistry,
@@ -2514,6 +2515,8 @@ private:
     TActorId WhiteBoardService;
     TActorId KqpComputeSchedulerService;
     TActorId KqpQueryTextCacheService;
+    // Shared reading may be enabled dynamically, after the actor system has started.
+    const NFq::NRowDispatcher::IActorFactory::TPtr RowDispatcherActorFactory = NFq::NRowDispatcher::CreateActorFactory();
     TActorId RowDispatcherService;
     TActorId CheckpointStorageService;
     TActorId DescribeResourceIdService;

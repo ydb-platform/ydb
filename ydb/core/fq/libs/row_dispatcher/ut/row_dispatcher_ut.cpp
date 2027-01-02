@@ -73,6 +73,7 @@ public:
         }
 
         TAutoPtr<TAppPrepare> app = new TAppPrepare();
+        TestActorFactory = MakeIntrusive<TTestActorFactory>(Runtime);
         Runtime.Initialize(app->Unwrap());
         Runtime.SetLogPriority(NKikimrServices::FQ_ROW_DISPATCHER, NLog::PRI_TRACE);
         NConfig::TRowDispatcherConfig config;
@@ -96,7 +97,6 @@ public:
         ReadActorId1 = Runtime.AllocateEdgeActor();
         ReadActorId2 = Runtime.AllocateEdgeActor();
         ReadActorId3 = Runtime.AllocateEdgeActor(1);
-        TestActorFactory = MakeIntrusive<TTestActorFactory>(Runtime);
 
         NYql::TPqGatewayServices pqServices(
             yqSharedResources->UserSpaceYdbDriver, nullptr, credentialsFactory, std::make_shared<NYql::TPqGatewayConfig>(), nullptr);

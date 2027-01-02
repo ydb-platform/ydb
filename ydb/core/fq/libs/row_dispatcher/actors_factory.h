@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/fq/libs/row_dispatcher/common/row_dispatcher_settings.h>
+#include <ydb/core/fq/libs/row_dispatcher/purecalc_compilation/compile_service.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/yql/providers/pq/gateway/abstract/yql_pq_gateway.h>
@@ -12,6 +12,8 @@ namespace NFq::NRowDispatcher {
 
 struct IActorFactory: public TThrRefBase {
     using TPtr = TIntrusivePtr<IActorFactory>;
+
+    const TPurecalcCompileServiceFactory CompileServiceFactory;
 
     virtual NActors::TActorId RegisterTopicSession(const TString& readGroup, const TString& topicPath, const TString& endpoint,
         const TString& database, const TRowDispatcherSettings& config, const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,

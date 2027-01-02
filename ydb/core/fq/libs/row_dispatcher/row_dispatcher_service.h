@@ -1,5 +1,7 @@
 #pragma once
 
+#include "actors_factory.h"
+
 #include <ydb/core/fq/libs/row_dispatcher/common/row_dispatcher_settings.h>
 #include <ydb/core/fq/libs/shared_resources/shared_resources.h>
 
@@ -19,6 +21,7 @@ class TMon;
 namespace NFq {
 
 std::unique_ptr<NActors::IActor> NewRowDispatcherService(const TRowDispatcherSettings& config,
+    const NRowDispatcher::IActorFactory::TPtr& actorFactory,
     const NKikimr::TYdbCredentialsProviderFactory& credentialsProviderFactory, NYql::IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, const TString& tenant, const ::NMonitoring::TDynamicCounterPtr& counters,
     const NYql::IPqStaticGateway::TPtr& pqGateway, NYdb::TDriver driver, NActors::TMon* monitoring = nullptr,

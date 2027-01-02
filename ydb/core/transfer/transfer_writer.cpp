@@ -630,7 +630,7 @@ IActor* TTransferWriterFactory::Create(const Parameters& p) const {
 }
 
 IActor* TTransferWriterFactory::CreateCompilationService() const {
-    return CreatePurecalcCompileService({}, MakeIntrusive<NMonitoring::TDynamicCounters>());
+    return CompileServiceFactory.Create({}, MakeIntrusive<NMonitoring::TDynamicCounters>());
 }
 
 }

@@ -42,7 +42,9 @@ int main(int argc, char **argv) {
     factories->SystemViewScanFactory.reset(NKikimr::NSysView::CreateSystemViewScanFactory());
     factories->FederatedQueryGrpcServicesFactory.reset(NKikimr::CreateFederatedQueryGrpcServicesFactory());
     factories->ConfigSwissKnife = NKikimr::NYamlConfig::CreateDefaultConfigSwissKnife();
-    factories->TransferWriterFactory = std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+    factories->CreateTransferWriterFactory = [] {
+        return std::make_shared<NKikimr::NReplication::NTransfer::TTransferWriterFactory>();
+    };
 
     NKikimr::RegisterUdfGrpcService(factories->GrpcServiceFactory);
 

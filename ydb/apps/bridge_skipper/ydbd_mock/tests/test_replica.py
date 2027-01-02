@@ -42,7 +42,8 @@ class ReplicaAtomicityTest(unittest.TestCase):
             path = os.path.join(root, "replica.json")
             state = model.initial_state(2)
             state.per_pile[1] = model.Stored.DISCONNECTED
-            state.pending_pile_operation = {"kind": "REMOVE", "pile_name": "b", "pile_index": 1}
+            state.revision = 1
+            state.pending_pile_operation = {"kind": "REMOVE", "pile_name": "b", "pile_index": 1, "operation_id": 1}
             Replica(2, path).save(state)
             replica = Replica(2, path)
             with self.assertRaises(ReplicaError):

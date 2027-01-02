@@ -30,19 +30,29 @@ REMOVE = "remove"
 COMMITTING = (PROMOTE, SUSPEND, CONNECT, SYNCHRONIZED, CONVERT, ADD, REMOVE)
 KINDS = COMMITTING + (SYNC_STEP, BSC_DONE)
 
+DueKey = typing.Tuple[str, int, typing.Optional[int]]
+
 
 @dataclasses.dataclass(frozen=True)
 class Due:
     kind: str
     pile: int
+    operation_id: typing.Optional[int] = None
 
     @property
-    def key(self) -> typing.Tuple[str, int]:
-        return (self.kind, self.pile)
+    def key(self) -> DueKey:
+        return (self.kind, self.pile, self.operation_id)
 
     @property
     def commits(self) -> bool:
         return self.kind in COMMITTING
+
+
+def _pile_followup(state: ClusterState) -> typing.Optional[Due]:
+    op = state.pending_pile_operation
+    if not op or type(op.get("operation_id")) is not int:
+        return None
+    return Due(op["kind"].lower(), op["pile_index"], op["operation_id"])
 
 
 def due_followups(
@@ -55,9 +65,9 @@ def due_followups(
         return out
     if state.conversion_in_progress:
         out.append(Due(CONVERT, state.primary))
-    if state.pending_pile_operation:
-        op = state.pending_pile_operation
-        out.append(Due(op["kind"].lower(), op["pile_index"]))
+    pending = _pile_followup(state)
+    if pending is not None:
+        out.append(pending)
     if state.promoted != state.primary and state.stored(state.promoted) == Stored.SYNCHRONIZED:
         out.append(Due(PROMOTE, state.promoted))
     for i in range(state.num_piles()):
@@ -107,8 +117,7 @@ def build_commit(state: ClusterState, due: Due) -> typing.Optional[ClusterState]
         new.conversion_in_progress = False
         return new
     if due.kind in (ADD, REMOVE):
-        op = state.pending_pile_operation
-        if not op or op["pile_index"] != due.pile or op["kind"].lower() != due.kind:
+        if _pile_followup(state) != due:
             return None
         new = (model.derive(state, updates={due.pile: Stored.INACTIVE}) if due.kind == REMOVE
                else model.derive_metadata(state))

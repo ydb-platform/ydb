@@ -1,5 +1,7 @@
 #include "query_utils.h"
 
+#include <ydb/library/backup/restore_path/restore_path.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -26,33 +28,6 @@ namespace NYdb::NDump {
 
 using namespace NSQLv1Generated;
 
-
-TPathSplitUnix RewriteAbsolutePath(const TPathSplitUnix& pathSplit, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    TPathSplitUnix backupRootSplit(backupRoot);
-
-    size_t matchedParts = 0;
-    while (matchedParts < pathSplit.size() && matchedParts < backupRootSplit.size()
-        && pathSplit[matchedParts] == backupRootSplit[matchedParts]
-    ) {
-        ++matchedParts;
-    }
-
-    TPathSplitUnix restoreRootSplit(restoreRoot);
-    for (size_t unmatchedParts = matchedParts + 1; unmatchedParts <= backupRootSplit.size(); ++unmatchedParts) {
-        restoreRootSplit.AppendComponent("..");
-    }
-
-    return restoreRootSplit.AppendMany(pathSplit.begin() + matchedParts, pathSplit.end());
-}
-
-TString RewriteAbsolutePath(TStringBuf path, TStringBuf backupRoot, TStringBuf restoreRoot) {
-    if (backupRoot == restoreRoot) {
-        return TString(path);
-    }
-
-    TPathSplitUnix pathSplit(path);
-    return RewriteAbsolutePath(pathSplit, backupRoot, restoreRoot).Reconstruct();
-}
 
 namespace {
 
@@ -84,7 +59,7 @@ struct TPathRewriter {
             return TString(path);
         }
 
-        return TStringBuilder() << '`' << NDump::RewriteAbsolutePath(path.Skip(1).Chop(1), BackupRoot, RestoreRoot) << '`';
+        return TStringBuilder() << '`' << NBackup::RewritePathForRestore(path.Skip(1).Chop(1), BackupRoot, RestoreRoot) << '`';
     }
 
     TPathSplitUnix BuildAbsolutePath(TStringBuf path) const {
@@ -131,7 +106,7 @@ public:
                 return RewriteAbsolutePath(path);
             }
         } else if (!BackupPathPrefix.empty() && !RestorePathPrefix.empty()) {
-            return TStringBuilder() << '`' << BuildRelativePath(NDump::RewriteAbsolutePath(BuildAbsolutePath(path), BackupRoot, RestoreRoot)) << '`';
+            return TStringBuilder() << '`' << BuildRelativePath(NBackup::RewritePathForRestore(BuildAbsolutePath(path), BackupRoot, RestoreRoot)) << '`';
         }
 
         return path;
@@ -398,7 +373,7 @@ void RewriteSecretSettings(
 {
     for (auto& secretSetting : secretSettings) {
         if (IsSchemaSecret(secretSetting.Value)) {
-            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database, dbRestoreRoot);
+            secretSetting.Value = NBackup::RewritePathForRestore(secretSetting.Value, database, dbRestoreRoot);
         }
     }
 }

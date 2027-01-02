@@ -53,7 +53,7 @@ public:
         if (FailChance > 0 && ((ui32)NPrivate::TRandom() % 100) < FailChance) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::VIEWER, "Simulate fail",
                 {"logPrefix", GetLogPrefix()});
-            Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("failed"));
+            Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk("failed", HttpEvent->Get()->Request));
             return ReplyAndPassAway();
         } else {
             YDB_LOG_DEBUG_COMP(NKikimrServices::VIEWER, "Dump counter",

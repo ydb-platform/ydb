@@ -1,5 +1,7 @@
 #include "http2.h"
 
+#include <library/cpp/string_utils/base64/base64.h>
+#include <util/generic/yexception.h>
 #include <util/string/builder.h>
 
 namespace NHttp::NHttp2 {
@@ -67,8 +69,10 @@ void TSession::SendWindowUpdate(uint32_t streamId, uint32_t increment) {
     }
 }
 
-void TSession::SendRstStream(uint32_t streamId, EErrorCode errorCode) {
+void TSession::ResetStream(uint32_t streamId, EErrorCode errorCode) {
     QueueOutput(TFrameBuilder::BuildRstStream(streamId, errorCode));
+    CloseResetStream(streamId);
+    NotifyOutput();
 }
 
 TStream& TSession::GetOrCreateStream(uint32_t streamId) {
@@ -352,7 +356,7 @@ void TSession::ProcessRstStreamFrame(const TFrameHeader& header, TStringBuf payl
         return ConnectionError(EErrorCode::FRAME_SIZE_ERROR);
     }
 
-    CloseStream(header.StreamId);
+    CloseResetStream(header.StreamId);
 }
 
 void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf payload) {
@@ -375,6 +379,36 @@ void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf paylo
         return ConnectionError(EErrorCode::FRAME_SIZE_ERROR, "SETTINGS payload not multiple of 6");
     }
 
+    if (auto error = ApplyPeerSettings(payload); error != EErrorCode::NO_ERROR_CODE) {
+        return ConnectionError(error);
+    }
+
+    // Always ACK settings
+    SendSettingsAck();
+    FlushPendingData();
+
+    if (!PrefaceReceived && Role == ERole::Server) {
+        PrefaceReceived = true;
+    }
+}
+
+bool TSession::ApplyUpgradeSettings(TStringBuf encoded) {
+    // Each six-byte setting encodes to eight base64url characters without padding.
+    if (encoded.size() % 8 != 0) {
+        return false;
+    }
+    TString payload;
+    try {
+        payload = Base64StrictDecode(encoded);
+    } catch (const yexception&) {
+        return false;
+    }
+    // The 101 response implicitly acknowledges these settings.
+    return Base64EncodeUrlNoPadding(payload) == encoded
+        && ApplyPeerSettings(payload) == EErrorCode::NO_ERROR_CODE;
+}
+
+EErrorCode TSession::ApplyPeerSettings(TStringBuf payload) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(payload.data());
     for (size_t i = 0; i < payload.size(); i += 6) {
         uint16_t id = (static_cast<uint16_t>(p[i]) << 8) | p[i + 1];
@@ -388,9 +422,9 @@ void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf paylo
 
         if (!PeerSettings.Apply(static_cast<ESettingsId>(id), val)) {
             if (static_cast<ESettingsId>(id) == ESettingsId::INITIAL_WINDOW_SIZE) {
-                return ConnectionError(EErrorCode::FLOW_CONTROL_ERROR);
+                return EErrorCode::FLOW_CONTROL_ERROR;
             }
-            return ConnectionError(EErrorCode::PROTOCOL_ERROR);
+            return EErrorCode::PROTOCOL_ERROR;
         }
 
         // Handle initial window size change (update all existing streams)
@@ -398,7 +432,7 @@ void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf paylo
             int32_t delta = static_cast<int32_t>(val) - static_cast<int32_t>(oldInitialWindowSize);
             for (auto& [sid, s] : Streams) {
                 if (!s.TryAdjustSendWindow(delta)) {
-                    return ConnectionError(EErrorCode::FLOW_CONTROL_ERROR);
+                    return EErrorCode::FLOW_CONTROL_ERROR;
                 }
             }
         }
@@ -409,12 +443,7 @@ void TSession::ProcessSettingsFrame(const TFrameHeader& header, TStringBuf paylo
         }
     }
 
-    // Always ACK settings
-    SendSettingsAck();
-
-    if (!PrefaceReceived && Role == ERole::Server) {
-        PrefaceReceived = true;
-    }
+    return EErrorCode::NO_ERROR_CODE;
 }
 
 void TSession::ProcessPingFrame(const TFrameHeader& header, TStringBuf payload) {
@@ -474,7 +503,7 @@ void TSession::ProcessWindowUpdateFrame(const TFrameHeader& header, TStringBuf p
         if (header.StreamId == 0) {
             return ConnectionError(EErrorCode::PROTOCOL_ERROR, "Zero WINDOW_UPDATE increment");
         } else {
-            SendRstStream(header.StreamId, EErrorCode::PROTOCOL_ERROR);
+            ResetStream(header.StreamId, EErrorCode::PROTOCOL_ERROR);
             return;
         }
     }
@@ -485,15 +514,19 @@ void TSession::ProcessWindowUpdateFrame(const TFrameHeader& header, TStringBuf p
             return ConnectionError(EErrorCode::FLOW_CONTROL_ERROR);
         }
         SendWindowSize = static_cast<int32_t>(newSize);
+        FlushPendingData();
     } else {
         TStream* stream = FindStream(header.StreamId);
         if (stream) {
             int64_t newSize = static_cast<int64_t>(stream->SendWindowSize) + increment;
             if (newSize > static_cast<int64_t>(MAX_WINDOW_SIZE)) {
-                SendRstStream(header.StreamId, EErrorCode::FLOW_CONTROL_ERROR);
-                CloseStream(header.StreamId);
+                ResetStream(header.StreamId, EErrorCode::FLOW_CONTROL_ERROR);
             } else {
                 stream->SendWindowSize = static_cast<int32_t>(newSize);
+                FlushPendingData(*stream);
+                if (stream->State == EStreamState::Closed) {
+                    Streams.erase(header.StreamId);
+                }
             }
         }
     }
@@ -565,11 +598,9 @@ void TSession::CompleteHeaderBlock(uint32_t streamId, TStream& stream, bool endS
     // If not endStream, we wait for DATA frames to deliver the body
 }
 
-void TSession::CloseStream(uint32_t streamId, EErrorCode) {
-    auto it = Streams.find(streamId);
-    if (it != Streams.end()) {
-        it->second.State = EStreamState::Closed;
-        Streams.erase(it);
+void TSession::CloseResetStream(uint32_t streamId) {
+    if (Streams.erase(streamId) && Callbacks.OnStreamReset) {
+        Callbacks.OnStreamReset(streamId);
     }
 }
 
@@ -589,6 +620,8 @@ void TSession::SendResponse(uint32_t streamId, TStringBuf status,
                              const TVector<std::pair<TString, TString>>& headers, TStringBuf body, bool endStream) {
     TStream* stream = FindStream(streamId);
     if (!stream) return;
+
+    stream->StreamingResponse = !endStream;
 
     // Build pseudo-headers + regular headers
     TVector<std::pair<TString, TString>> allHeaders;
@@ -621,29 +654,95 @@ void TSession::SendResponse(uint32_t streamId, TStringBuf status,
         }
     }
 
-    // Send body as DATA frames
     if (hasBody) {
-        size_t offset = 0;
-        while (offset < body.size()) {
-            size_t chunkSize = std::min(maxPayload, body.size() - offset);
-            bool isLast = (offset + chunkSize >= body.size());
-            uint8_t dataFlags = (isLast && endStream) ? NFrameFlag::END_STREAM : NFrameFlag::NONE;
-            QueueOutput(TFrameBuilder::BuildData(streamId, dataFlags, body.SubStr(offset, chunkSize)));
-            offset += chunkSize;
-        }
+        SendData(streamId, body, endStream);
+        return;
     }
-
-    // Update stream state
     if (endStream) {
-        if (stream->State == EStreamState::HalfClosedRemote) {
-            stream->State = EStreamState::Closed;
+        FinishSending(*stream);
+        if (stream->State == EStreamState::Closed) {
             Streams.erase(streamId);
-        } else if (stream->State == EStreamState::Open) {
-            stream->State = EStreamState::HalfClosedLocal;
+        }
+    }
+    NotifyOutput();
+}
+
+void TSession::SendData(uint32_t streamId, TStringBuf data, bool endStream) {
+    TStream* stream = FindStream(streamId);
+    if (!stream || stream->PendingEndStream || stream->State == EStreamState::HalfClosedLocal) {
+        return;
+    }
+
+    if (stream->StreamingResponse) {
+        const size_t pending = stream->PendingData.size() - stream->PendingDataOffset;
+        const size_t credit = std::max<int32_t>(0, std::min(SendWindowSize, stream->SendWindowSize));
+        // Only bytes left after flushing count against the queue limit.
+        if (data.size() > MaxPendingStreamBytes + credit - pending) {
+            return ResetStream(streamId, EErrorCode::ENHANCE_YOUR_CALM);
         }
     }
 
-    // Flush
+    if (stream->PendingDataOffset && stream->PendingDataOffset >= stream->PendingData.size() / 2) {
+        stream->PendingData = stream->PendingData.substr(stream->PendingDataOffset);
+        stream->PendingDataOffset = 0;
+    }
+    stream->PendingData.append(data);
+    stream->PendingEndStream = endStream;
+    FlushPendingData(*stream);
+    if (stream->State == EStreamState::Closed) {
+        Streams.erase(streamId);
+    }
+    NotifyOutput();
+}
+
+void TSession::FlushPendingData() {
+    for (auto it = Streams.begin(); it != Streams.end();) {
+        auto& stream = it->second;
+        FlushPendingData(stream);
+        if (stream.State == EStreamState::Closed) {
+            Streams.erase(it++);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void TSession::FlushPendingData(TStream& stream) {
+    TStringBuf pending = TStringBuf(stream.PendingData).SubStr(stream.PendingDataOffset);
+    bool sentEndStream = false;
+    while (!pending.empty() && SendWindowSize > 0 && stream.SendWindowSize > 0) {
+        const size_t size = std::min({pending.size(), size_t(PeerSettings.MaxFrameSize),
+            size_t(SendWindowSize), size_t(stream.SendWindowSize)});
+        sentEndStream = stream.PendingEndStream && size == pending.size();
+        QueueOutput(TFrameBuilder::BuildData(stream.StreamId,
+            sentEndStream ? NFrameFlag::END_STREAM : NFrameFlag::NONE, pending.Head(size)));
+        SendWindowSize -= static_cast<int32_t>(size);
+        stream.SendWindowSize -= static_cast<int32_t>(size);
+        stream.PendingDataOffset += size;
+        pending.Skip(size);
+    }
+    if (!pending.empty()) {
+        return;
+    }
+
+    stream.PendingData.clear();
+    stream.PendingDataOffset = 0;
+    if (stream.PendingEndStream) {
+        if (!sentEndStream) {
+            QueueOutput(TFrameBuilder::BuildData(stream.StreamId, NFrameFlag::END_STREAM, {}));
+        }
+        stream.PendingEndStream = false;
+        FinishSending(stream);
+    }
+}
+
+void TSession::FinishSending(TStream& stream) {
+    stream.State = stream.State == EStreamState::HalfClosedRemote
+        ? EStreamState::Closed
+        : EStreamState::HalfClosedLocal;
+}
+
+void TSession::NotifyOutput() {
     if (HasPendingOutput() && Callbacks.OnSend) {
         Callbacks.OnSend(FlushOutputBuffer());
     }

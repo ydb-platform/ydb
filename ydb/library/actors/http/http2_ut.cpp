@@ -6,8 +6,10 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
+#include <util/network/socket.h>
 
 #include <thread>
+#include <utility>
 #include <atomic>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -784,6 +786,69 @@ Y_UNIT_TEST_SUITE(Http2Session) {
         UNIT_ASSERT(foundContentType);
     }
 
+    Y_UNIT_TEST(LargeStreamingChunkFitsBothSendWindows) {
+        TSessionPair pair;
+        pair.Initialize();
+        const auto streamId = pair.Client->SendRequest("GET", "/stream", "localhost", "http", {}, {});
+        pair.Pump();
+
+        const TString chunk(TSession::MaxPendingStreamBytes + 1, 'x');
+        for (const auto id : {0u, streamId}) {
+            const auto update = TFrameBuilder::BuildWindowUpdate(id, chunk.size());
+            pair.Server->Feed(update.data(), update.size());
+        }
+        pair.Server->SendResponse(streamId, "200", {}, {}, false);
+        pair.Server->SendData(streamId, chunk, true);
+        pair.Pump();
+
+        UNIT_ASSERT_VALUES_EQUAL(pair.ClientResponses.size(), 1);
+        UNIT_ASSERT(pair.ClientResponses.front().Body == chunk);
+    }
+
+    Y_UNIT_TEST(ResponseWaitsForBothSendWindows) {
+        TSessionPair pair;
+        pair.Initialize();
+        const auto streamId = pair.Client->SendRequest("GET", "/counters", "localhost", "http", {}, {});
+        pair.Pump();
+
+        const auto feedServer = [&](const TString& frame) {
+            pair.Server->Feed(frame.data(), frame.size());
+        };
+        feedServer(TFrameBuilder::BuildSettings(0, NFrameFlag::NONE, {{ESettingsId::INITIAL_WINDOW_SIZE, 0}}));
+        pair.ClientRecvBuf.clear(); // SETTINGS ACK
+
+        TString body(DEFAULT_INITIAL_WINDOW_SIZE + 1, 'x');
+        pair.Server->SendResponse(streamId, "200", {}, body);
+        TFrameHeader frame;
+        UNIT_ASSERT(pair.ClientRecvBuf.size() >= FRAME_HEADER_SIZE);
+        frame.Parse(pair.ClientRecvBuf.data());
+        UNIT_ASSERT(frame.Type == EFrameType::HEADERS);
+        UNIT_ASSERT_VALUES_EQUAL(pair.ClientRecvBuf.size(), FRAME_HEADER_SIZE + frame.Length);
+        pair.Pump();
+        UNIT_ASSERT(pair.ClientResponses.empty());
+
+        feedServer(TFrameBuilder::BuildWindowUpdate(streamId, body.size()));
+        UNIT_ASSERT(!pair.ClientRecvBuf.empty());
+        const auto dataWithinConnectionWindow = std::exchange(pair.ClientRecvBuf, {});
+        size_t offset = 0;
+        size_t bytesSent = 0;
+        while (offset < dataWithinConnectionWindow.size()) {
+            frame.Parse(dataWithinConnectionWindow.data() + offset);
+            UNIT_ASSERT(frame.Type == EFrameType::DATA);
+            UNIT_ASSERT(frame.Length <= DEFAULT_MAX_FRAME_SIZE);
+            UNIT_ASSERT(!frame.HasFlag(NFrameFlag::END_STREAM));
+            bytesSent += frame.Length;
+            offset += FRAME_HEADER_SIZE + frame.Length;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(bytesSent, DEFAULT_INITIAL_WINDOW_SIZE);
+
+        feedServer(TFrameBuilder::BuildWindowUpdate(0, 1));
+        pair.ClientRecvBuf.insert(0, dataWithinConnectionWindow);
+        pair.Pump();
+        UNIT_ASSERT_VALUES_EQUAL(pair.ClientResponses.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(pair.ClientResponses.front().Body, body);
+    }
+
     Y_UNIT_TEST(EmptyBodyResponse) {
         TSessionPair pair;
         pair.Initialize();
@@ -1215,6 +1280,35 @@ Y_UNIT_TEST_SUITE(Http2ConversionHelpers) {
 }
 
 Y_UNIT_TEST_SUITE(Http2Integration) {
+    Y_UNIT_TEST(HeaderlessHttp10HealthProbe) {
+        NActors::TTestActorRuntimeBase actorSystem(1, true);
+        TPortManager portManager;
+        TIpPort port = portManager.GetTcpPort();
+        actorSystem.Initialize();
+
+        const auto proxy = actorSystem.Register(NHttp::CreateHttpProxy());
+        const auto handler = actorSystem.AllocateEdgeActor();
+        auto add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        add->AllowHttp2 = true;
+        actorSystem.Send(NActors::IEventHandle::New(proxy, handler, add.Release()), 0, true);
+        UNIT_ASSERT(actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handler, TDuration::Seconds(5)));
+        actorSystem.Send(NActors::IEventHandle::New(proxy, handler,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/status", handler)), 0, true);
+
+        TSocket client(TNetworkAddress("::1", port), TDuration::Seconds(5));
+        client.SetSocketTimeout(5, 0);
+        TSocketOutput output(client);
+        output.Write("GET /status HTTP/1.0\r\n\r\n");
+        auto request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handler, TDuration::Seconds(5));
+        UNIT_ASSERT(request);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Request->URL, "/status");
+        actorSystem.Send(NActors::IEventHandle::New(request->Sender, handler,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(request->Get()->Request->CreateResponseOK("ok", "text/plain"))), 0, true);
+
+        TSocketInput input(client);
+        UNIT_ASSERT_STRING_CONTAINS(input.ReadLine(), "200 OK");
+    }
+
     Y_UNIT_TEST(Http2ClearTextUpgrade) {
         // Test h2c (HTTP/2 over cleartext TCP) protocol detection.
         // Simulates what curl --http2-prior-knowledge does:
@@ -1357,15 +1451,21 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         UNIT_ASSERT_EQUAL(request->Request->URL, "/h2test");
         UNIT_ASSERT_EQUAL(request->Request->Method, "GET");
 
-        // Send response back
-        NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseOK("h2 works", "text/plain");
-        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
+        const TString payload(2 * DEFAULT_INITIAL_WINDOW_SIZE, 'x');
+        auto response = request->Request->CreateResponseString(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n");
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response)), 0, true);
+        auto chunk = response->CreateDataChunk(payload);
+        chunk->SetEndOfData();
+        actorSystem.Send(NActors::IEventHandle::New(handle->Sender, serverId,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingDataChunk>(chunk)), 0, true);
 
         clientThread.join();
 
         UNIT_ASSERT_C(clientError.empty(), "Client error: " + clientError);
         UNIT_ASSERT_EQUAL(clientResponseStatus, "200");
-        UNIT_ASSERT_EQUAL(clientResponseBody, "h2 works");
+        UNIT_ASSERT_VALUES_EQUAL(clientResponseBody, payload);
     }
 
     Y_UNIT_TEST(Http2UpgradeFrom101) {
@@ -1421,7 +1521,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
                 "Host: localhost\r\n"
                 "Connection: Upgrade, HTTP2-Settings\r\n"
                 "Upgrade: h2c\r\n"
-                "HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n"
+                "HTTP2-Settings: \t AAMAAABkAARAAAAAAAIAAAAA \t\r\n"
                 "\r\n";
             {
                 const char* buf = httpRequest.data();
@@ -1789,6 +1889,7 @@ struct TRawServerSession {
     TString OutputBuf;
     TString Error;
     bool GotGoaway = false;
+    TVector<uint32_t> ResetStreams;
 
     struct TReceivedRequest {
         uint32_t StreamId;
@@ -1812,6 +1913,7 @@ struct TRawServerSession {
             req.Headers = stream.Headers;
             Requests.push_back(std::move(req));
         };
+        cb.OnStreamReset = [this](uint32_t streamId) { ResetStreams.push_back(streamId); };
         cb.OnGoaway = [this](uint32_t, EErrorCode) { GotGoaway = true; };
 
         Session = std::make_unique<TSession>(TSession::ERole::Server, std::move(cb));
@@ -2579,21 +2681,77 @@ Y_UNIT_TEST_SUITE(Http2ErrorHandling) {
         UNIT_ASSERT(!srv.Error.empty());
     }
 
-    Y_UNIT_TEST(RstStreamClosesStream) {
+    Y_UNIT_TEST(RstStreamDiscardsOnlyItsPendingResponse) {
         TRawServerSession srv;
-
-        // First create a stream by sending HEADERS
         THPackEncoder encoder;
-        TString headerBlock = encoder.Encode({
-            {":method", "GET"}, {":path", "/"}, {":scheme", "https"}, {":authority", "host"},
-        });
-        srv.Feed(TFrameBuilder::BuildHeaders(1, NFrameFlag::END_HEADERS | NFrameFlag::END_STREAM, headerBlock));
-        UNIT_ASSERT_C(srv.Error.empty(), srv.Error);
-        UNIT_ASSERT_VALUES_EQUAL(srv.Requests.size(), 1u);
+        for (auto streamId : {1u, 3u}) {
+            const auto headerBlock = encoder.Encode({
+                {":method", "GET"}, {":path", "/"}, {":scheme", "https"}, {":authority", "host"},
+            });
+            srv.Feed(TFrameBuilder::BuildHeaders(streamId, NFrameFlag::END_HEADERS | NFrameFlag::END_STREAM, headerBlock));
+        }
+        srv.Feed(TFrameBuilder::BuildSettings(0, NFrameFlag::NONE, {{ESettingsId::INITIAL_WINDOW_SIZE, 0}}));
+        srv.Session->SendResponse(1, "200", {}, "discard");
+        srv.Session->SendResponse(3, "200", {}, "keep");
+        srv.OutputBuf.clear();
 
-        // Now send RST_STREAM for stream 1
         srv.Feed(TFrameBuilder::BuildRstStream(1, EErrorCode::CANCEL));
-        UNIT_ASSERT(srv.Error.empty()); // Not a connection error
+        UNIT_ASSERT_VALUES_EQUAL(srv.ResetStreams.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(srv.ResetStreams.front(), 1);
+        srv.Feed(TFrameBuilder::BuildWindowUpdate(1, 7));
+        UNIT_ASSERT(srv.OutputBuf.empty());
+
+        srv.Feed(TFrameBuilder::BuildWindowUpdate(3, 4));
+        UNIT_ASSERT_C(srv.Error.empty(), srv.Error);
+        UNIT_ASSERT_VALUES_EQUAL(srv.OutputBuf, TFrameBuilder::BuildData(3, NFrameFlag::END_STREAM, "keep"));
+    }
+
+    Y_UNIT_TEST(UpgradeSettingsControlFirstResponse) {
+        TRawServerSession srv;
+        UNIT_ASSERT(srv.Session->ApplyUpgradeSettings("AAQAAAAA")); // INITIAL_WINDOW_SIZE = 0
+        UNIT_ASSERT(srv.OutputBuf.empty());
+        srv.Session->RegisterUpgradeStream("/", "host");
+        srv.Session->SendResponse(1, "200", {}, "body");
+
+        TFrameHeader frame;
+        UNIT_ASSERT(srv.OutputBuf.size() >= FRAME_HEADER_SIZE);
+        UNIT_ASSERT(frame.Parse(srv.OutputBuf.data()));
+        UNIT_ASSERT(frame.Type == EFrameType::HEADERS);
+        UNIT_ASSERT_VALUES_EQUAL(srv.OutputBuf.size(), FRAME_HEADER_SIZE + frame.Length);
+
+        srv.OutputBuf.clear();
+        srv.Feed(TFrameBuilder::BuildWindowUpdate(1, 4));
+        UNIT_ASSERT_VALUES_EQUAL(srv.OutputBuf, TFrameBuilder::BuildData(1, NFrameFlag::END_STREAM, "body"));
+    }
+
+    Y_UNIT_TEST(InvalidUpgradeSettings) {
+        TRawServerSession srv;
+        UNIT_ASSERT(!srv.Session->ApplyUpgradeSettings("AAAA"));
+        UNIT_ASSERT(!srv.Session->ApplyUpgradeSettings("!!!!!!!!"));
+        UNIT_ASSERT(!srv.Session->ApplyUpgradeSettings("AASAAAAA")); // INITIAL_WINDOW_SIZE > 2^31 - 1
+        UNIT_ASSERT(srv.OutputBuf.empty());
+    }
+
+    Y_UNIT_TEST(StalledStreamingResponseIsResetAtQueueLimit) {
+        TRawServerSession srv;
+        UNIT_ASSERT(srv.Session->ApplyUpgradeSettings("AAQAAAAA"));
+        srv.Session->RegisterUpgradeStream("/", "host");
+        srv.Session->SendResponse(1, "200", {}, {}, false);
+        srv.OutputBuf.clear();
+
+        const TString chunk(TSession::MaxPendingStreamBytes / 2, 'x');
+        srv.Session->SendData(1, chunk, false);
+        srv.Session->SendData(1, chunk, false);
+        UNIT_ASSERT(srv.OutputBuf.empty());
+        srv.Session->SendData(1, "x", false);
+        UNIT_ASSERT_VALUES_EQUAL(srv.ResetStreams.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(srv.ResetStreams.front(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(srv.OutputBuf, TFrameBuilder::BuildRstStream(1, EErrorCode::ENHANCE_YOUR_CALM));
+
+        srv.OutputBuf.clear();
+        srv.Feed(TFrameBuilder::BuildWindowUpdate(1, 1));
+        srv.Session->SendData(1, "late", true);
+        UNIT_ASSERT(srv.OutputBuf.empty());
     }
 
     Y_UNIT_TEST(SettingsOnNonZeroStream) {

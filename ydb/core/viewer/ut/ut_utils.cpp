@@ -1,16 +1,22 @@
 #include "ut_utils.h"
 
+#include <util/datetime/base.h>
+#include <util/system/datetime.h>
+
 namespace NKikimr::NViewerTests {
 
 void WaitForHttpReady(TKeepAliveHttpClient& client) {
-    for (int retries = 0;; ++retries) {
-        UNIT_ASSERT(retries < 100);
+    const auto deadline = TInstant::Now() + TDuration::Seconds(10);
+    for (;;) {
         TStringStream responseStream;
-        const TKeepAliveHttpClient::THttpCode statusCode = client.DoGet("/viewer/capabilities", &responseStream);
-        const TString response = responseStream.ReadAll();
-        if (statusCode == HTTP_OK) {
-            break;
+        const auto status = client.DoGet("/viewer/capabilities", &responseStream);
+        if (status == HTTP_OK) {
+            return;
         }
+        if (TInstant::Now() >= deadline) {
+            UNIT_ASSERT_VALUES_EQUAL_C(status, HTTP_OK, "Viewer readiness check timed out");
+        }
+        Sleep(TDuration::MilliSeconds(20));
     }
 }
 

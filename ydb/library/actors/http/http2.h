@@ -38,6 +38,11 @@ struct TStream {
     int32_t SendWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
     int32_t RecvWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
 
+    bool StreamingResponse = false;
+    TString PendingData;
+    size_t PendingDataOffset = 0;
+    bool PendingEndStream = false;
+
     bool TryAdjustSendWindow(int32_t delta) {
         // A reduction of INITIAL_WINDOW_SIZE may leave a negative window (RFC 7540, 6.9.2).
         int64_t newSize = static_cast<int64_t>(SendWindowSize) + delta;
@@ -59,6 +64,8 @@ struct TSessionCallbacks {
     std::function<void(TString data)> OnSend;
     // Called on error
     std::function<void(TString error)> OnError;
+    // Called when an active stream is reset by either peer.
+    std::function<void(uint32_t streamId)> OnStreamReset;
     // Called when GOAWAY is received
     std::function<void(uint32_t lastStreamId, EErrorCode errorCode)> OnGoaway;
 };
@@ -81,11 +88,19 @@ public:
     // If endStream is false, the stream remains open for subsequent DATA frames (streaming)
     void SendResponse(uint32_t streamId, TStringBuf status, const TVector<std::pair<TString, TString>>& headers, TStringBuf body, bool endStream = true);
 
+    static constexpr size_t MaxPendingStreamBytes = 4 * 1024 * 1024;
+
+    void SendData(uint32_t streamId, TStringBuf data, bool endStream);
+    void ResetStream(uint32_t streamId, EErrorCode errorCode);
+
     // For client: send request
     uint32_t SendRequest(TStringBuf method, TStringBuf path, TStringBuf authority, TStringBuf scheme,
                          const TVector<std::pair<TString, TString>>& headers, TStringBuf body);
 
-    // For client: register stream 1 for HTTP/1.1 upgrade (RFC 7540 §3.2)
+    // Apply HTTP2-Settings before accepting a cleartext upgrade (RFC 7540 §3.2).
+    bool ApplyUpgradeSettings(TStringBuf encoded);
+
+    // Register stream 1 for HTTP/1.1 upgrade.
     // The request was already sent as HTTP/1.1; this just creates the stream
     // so we can receive the response on it via HTTP/2.
     void RegisterUpgradeStream(TStringBuf path, TStringBuf authority);
@@ -156,7 +171,10 @@ private:
     void SendSettings();
     void SendSettingsAck();
     void SendWindowUpdate(uint32_t streamId, uint32_t increment);
-    void SendRstStream(uint32_t streamId, EErrorCode errorCode);
+    void FlushPendingData();
+    void FlushPendingData(TStream& stream);
+    void FinishSending(TStream& stream);
+    void NotifyOutput();
 
     TStream& GetOrCreateStream(uint32_t streamId);
     TStream* FindStream(uint32_t streamId);
@@ -167,6 +185,7 @@ private:
     void ProcessHeadersFrame(const TFrameHeader& header, TStringBuf payload);
     void ProcessPriorityFrame(const TFrameHeader& header, TStringBuf payload);
     void ProcessRstStreamFrame(const TFrameHeader& header, TStringBuf payload);
+    EErrorCode ApplyPeerSettings(TStringBuf payload);
     void ProcessSettingsFrame(const TFrameHeader& header, TStringBuf payload);
     void ProcessPingFrame(const TFrameHeader& header, TStringBuf payload);
     void ProcessGoawayFrame(const TFrameHeader& header, TStringBuf payload);
@@ -174,7 +193,7 @@ private:
     void ProcessContinuationFrame(const TFrameHeader& header, TStringBuf payload);
 
     void CompleteHeaderBlock(uint32_t streamId, TStream& stream, bool endStream);
-    void CloseStream(uint32_t streamId, EErrorCode errorCode = EErrorCode::NO_ERROR_CODE);
+    void CloseResetStream(uint32_t streamId);
 
     void ConnectionError(EErrorCode errorCode, TStringBuf message = {});
 };

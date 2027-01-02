@@ -45,6 +45,35 @@ namespace {
     }
 } // namespace
 
+bool ApplyBridgePileUpdates(NKikimrBridge::TClusterState& state,
+        const THashMap<TBridgePileId, Ydb::Bridge::PileState::State>& updates) {
+    // The public NOT_SYNCHRONIZED state hides two internal phases. Do not
+    // round-trip piles omitted from the request through the public enum.
+    for (const auto& [pileId, publicState] : updates) {
+        NKikimrBridge::TClusterState::EPileState internalState;
+        switch (publicState) {
+            case Ydb::Bridge::PileState::PRIMARY:
+            case Ydb::Bridge::PileState::PROMOTED:
+            case Ydb::Bridge::PileState::SYNCHRONIZED:
+                internalState = NKikimrBridge::TClusterState::SYNCHRONIZED;
+                break;
+            case Ydb::Bridge::PileState::NOT_SYNCHRONIZED:
+                internalState = NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1;
+                break;
+            case Ydb::Bridge::PileState::DISCONNECTED:
+                internalState = NKikimrBridge::TClusterState::DISCONNECTED;
+                break;
+            case Ydb::Bridge::PileState::SUSPENDED:
+                internalState = NKikimrBridge::TClusterState::SUSPENDED;
+                break;
+            default:
+                return false;
+        }
+        state.SetPerPileState(pileId.GetPileIndex(), internalState);
+    }
+    return true;
+}
+
 void CopyFromInternalClusterState(const NKikimrBridge::TClusterState& from, const TBridgeInfo& bridgeInfo, Ydb::Bridge::GetClusterStateResult& to) {
     for (ui32 i = 0; i < from.PerPileStateSize(); ++i) {
         auto* state = to.add_pile_states();
@@ -204,28 +233,11 @@ private:
                 }
                 finalPromoted = pileId;
             }
+        }
 
-            NKikimrBridge::TClusterState::EPileState internalState;
-            switch (publicState) {
-                case Ydb::Bridge::PileState::PRIMARY:
-                case Ydb::Bridge::PileState::PROMOTED:
-                case Ydb::Bridge::PileState::SYNCHRONIZED:
-                    internalState = NKikimrBridge::TClusterState::SYNCHRONIZED;
-                    break;
-                case Ydb::Bridge::PileState::NOT_SYNCHRONIZED:
-                    internalState = NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1;
-                    break;
-                case Ydb::Bridge::PileState::DISCONNECTED:
-                    internalState = NKikimrBridge::TClusterState::DISCONNECTED;
-                    break;
-                case Ydb::Bridge::PileState::SUSPENDED:
-                    internalState = NKikimrBridge::TClusterState::SUSPENDED;
-                    break;
-                default:
-                    self->Reply(Ydb::StatusIds::INTERNAL_ERROR, "Unsupported pile state", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
-                    return;
-            }
-            newClusterState.SetPerPileState(pileId.GetPileIndex(), internalState);
+        if (!ApplyBridgePileUpdates(newClusterState, updates)) {
+            self->Reply(Ydb::StatusIds::INTERNAL_ERROR, "Unsupported pile state", NKikimrIssues::TIssuesIds::DEFAULT_ERROR, self->ActorContext());
+            return;
         }
 
         if (!finalPrimary) {

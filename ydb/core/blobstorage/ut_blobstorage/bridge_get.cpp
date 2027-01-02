@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/nodewarden/distconf.h>
 
 namespace {
 
@@ -291,4 +292,96 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
         }
     }
 
+}
+
+Y_UNIT_TEST_SUITE(BridgeSourceLoss) {
+    Y_UNIT_TEST(RestartSyncAfterSourceSuspension) {
+        TEnvironmentSetup env{{
+            .NodeCount = 24,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .LocationGenerator = GetLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 3,
+            .AutomaticBootstrap = true,
+        }};
+        env.CreatePool();
+        const auto sender = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
+
+        auto invoke = [&](std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> request) {
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), sender, request.release()), 1);
+            auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(sender, false);
+            UNIT_ASSERT_C(response->Get()->Record.GetStatus() ==
+                NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK, response->Get()->Record.DebugString());
+            return response->Get()->Record;
+        };
+        auto query = [&] {
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            request->Record.MutableQueryConfig();
+            return invoke(std::move(request)).GetQueryConfig().GetConfig();
+        };
+
+        // Hold completion reports so the target is still synchronizing when the source leaves.
+        env.Runtime->FilterFunction = [](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() != NStorage::TEvNodeConfigInvokeOnRoot::EventType) {
+                return true;
+            }
+            const auto& record = ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record;
+            return !record.HasNotifyBridgeSyncFinished() && !record.HasNotifyBridgeSuspended();
+        };
+        auto change = [&](ui32 pileIndex, NKikimrBridge::TClusterState::EPileState state) {
+            auto config = query();
+            auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+            auto *next = request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState();
+            next->CopyFrom(config.GetClusterState());
+            next->SetPerPileState(pileIndex, state);
+            next->SetGeneration(next->GetGeneration() + 1);
+            invoke(std::move(request));
+            return query();
+        };
+
+        using TState = NKikimrBridge::TClusterState;
+        using TRecord = NKikimrBridge::TClusterStateDetails::TPileSyncState;
+        change(1, TState::DISCONNECTED);
+        const auto before = change(1, TState::NOT_SYNCHRONIZED_1);
+        UNIT_ASSERT_VALUES_EQUAL(before.GetClusterStateDetails().PileSyncStateSize(), 1);
+        const auto oldEpoch = before.GetClusterStateDetails().GetPileSyncState(0).GetBecameUnsyncedGeneration();
+        const auto after = change(2, TState::SUSPENDED);
+        const auto epoch = after.GetClusterState().GetGeneration();
+        UNIT_ASSERT(epoch > oldEpoch);
+        size_t targets = 0;
+        for (const auto& record : after.GetClusterStateDetails().GetPileSyncState()) {
+            if (TBridgePileId::FromProto(&record, &TRecord::GetBridgePileId).GetPileIndex() == 1) {
+                ++targets;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetBecameUnsyncedGeneration(), epoch);
+                UNIT_ASSERT(record.GetUnsyncedBSC());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(targets, 1);
+        size_t groups = 0;
+        for (const auto& group : after.GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+            if (group.HasBridgeGroupState()) {
+                ++groups;
+                const auto& target = group.GetBridgeGroupState().GetPile(1);
+                UNIT_ASSERT_VALUES_EQUAL(target.GetBecameUnsyncedGeneration(), epoch);
+                UNIT_ASSERT(target.GetStage() == NKikimrBridge::TGroupState::BLOCKS);
+            }
+        }
+        UNIT_ASSERT(groups);
+
+        // The source now precedes the target. Disconnecting the target again must
+        // replace its old epoch even when it is not the first sync record.
+        const auto disconnected = change(1, TState::DISCONNECTED);
+        const auto nextEpoch = disconnected.GetClusterState().GetGeneration();
+        UNIT_ASSERT(nextEpoch > epoch);
+        UNIT_ASSERT_VALUES_EQUAL(disconnected.GetClusterStateDetails().PileSyncStateSize(), 2);
+        size_t targetCount = 0;
+        for (const auto& record : disconnected.GetClusterStateDetails().GetPileSyncState()) {
+            const auto index = TBridgePileId::FromProto(&record, &TRecord::GetBridgePileId).GetPileIndex();
+            UNIT_ASSERT(index == 1 || index == 2);
+            targetCount += index == 1;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetBecameUnsyncedGeneration(), index == 1 ? nextEpoch : epoch);
+            UNIT_ASSERT(record.GetUnsyncedBSC());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(targetCount, 1);
+    }
 }

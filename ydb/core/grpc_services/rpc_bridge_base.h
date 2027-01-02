@@ -4,6 +4,7 @@
 #include "rpc_deferrable.h"
 
 #include <ydb/public/api/protos/draft/ydb_bridge.pb.h>
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/bridge.pb.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
@@ -11,6 +12,9 @@
 
 namespace NKikimr::NGRpcService {
 
+
+bool ApplyBridgePileUpdates(NKikimrBridge::TClusterState& state,
+        const THashMap<TBridgePileId, Ydb::Bridge::PileState::State>& updates);
 
 template <typename TDerived, typename TRequest, typename TResultRecord>
 class TBridgeRequestGrpc : public TRpcOperationRequestActor<TDerived, TRequest> {

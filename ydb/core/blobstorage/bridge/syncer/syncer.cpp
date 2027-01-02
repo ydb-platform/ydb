@@ -24,14 +24,17 @@ namespace NKikimr::NBridge {
 
         const auto& state = Info->Group->GetBridgeGroupState();
         bool found = false;
+        bool sourceFound = false;
         for (size_t i = 0; i < state.PileSize(); ++i) {
             const auto& pile = state.GetPile(i);
             const auto groupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
             if (groupId == SourceGroupId) {
                 if (pile.GetStage() != NKikimrBridge::TGroupState::SYNCED) {
-                    Y_DEBUG_ABORT("TGroupState.TPile is not in SYNCED state for primary pile");
-                    return Terminate("group is not synced for primary pile");
+                    // An assignment may outlive its source across a generation change.
+                    // Report failure so the controller can choose another synced pile.
+                    return Terminate("source group is no longer synced");
                 }
+                sourceFound = true;
                 SourceGroupGeneration = pile.GetGroupGeneration();
             } else if (groupId == TargetGroupId) {
                 Stage = pile.GetStage();
@@ -41,6 +44,9 @@ namespace NKikimr::NBridge {
                 TargetGroupGeneration = pile.GetGroupGeneration();
                 found = true;
             }
+        }
+        if (!sourceFound) {
+            return Terminate("source group not found in TGroupState");
         }
         if (!found) {
             Y_DEBUG_ABORT("target group not found in TGroupState");

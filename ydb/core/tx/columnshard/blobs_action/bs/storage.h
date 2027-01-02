@@ -19,7 +19,7 @@ protected:
         const std::shared_ptr<NBlobOperations::TRemoveDeclareCounters>& counters) override;
     virtual std::shared_ptr<IBlobsWritingAction> DoStartWritingAction() override;
     virtual std::shared_ptr<IBlobsReadingAction> DoStartReadingAction() override;
-    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const override;
+    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) override;
     virtual std::shared_ptr<IBlobsGCAction> DoCreateGCAction(const std::shared_ptr<TRemoveGCCounters>& counters) const override;
 
     virtual void UpdateChannelApproximateFreeSpace(ui32 channel, float approximateFreeSpaceShare) override {

@@ -7,6 +7,7 @@ SIZE(MEDIUM)
 SRCS(
     full_sync_tail.cpp
     phantom_blobs.cpp
+    phantom_flag_storage_full_sync.cpp
 )
 
 PEERDIR(

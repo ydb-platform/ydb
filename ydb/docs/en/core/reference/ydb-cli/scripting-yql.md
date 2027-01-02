@@ -20,6 +20,8 @@ View the description of the YQL script command:
 {{ ydb-cli }} scripting yql --help
 ```
 
+If your script uses `PRAGMA ydb.ScanQuery`, see the [restrictions on scan queries in `ExecuteYql`](../../concepts/query_execution/scan_query.md#scripting-scan-query).
+
 ## Parameters of the subcommand {#options}
 
 #|

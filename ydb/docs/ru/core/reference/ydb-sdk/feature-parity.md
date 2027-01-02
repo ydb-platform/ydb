@@ -175,6 +175,8 @@
 
 ### ScriptingYQL
 
+Ограничения метода `ExecuteYql` описаны в разделе [Скан-запросы в `ExecuteYql`](../../concepts/query_execution/scan_query.md#scripting-scan-query).
+
 | Feature | C\+\+ | Python | Go | Java | NodeJS | C# | Rust | PHP |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | ExecuteYql | {{ sign_plus }} | [![+](https://github.ydb.tech/issues/ydb-python-sdk/603)](https://github\.com/ydb-platform/ydb-python-sdk/issues/603) | {{ sign_plus }} | [![-](https://github.ydb.tech/issues/ydb-java-sdk/407)](https://github\.com/ydb-platform/ydb-java-sdk/issues/407) | [![-](https://github.ydb.tech/issues/ydb-js-sdk/468)](https://github\.com/ydb-platform/ydb-js-sdk/issues/468) | [![-](https://github.ydb.tech/issues/ydb-dotnet-sdk/352)](https://github\.com/ydb-platform/ydb-dotnet-sdk/issues/352) | [![-](https://github.ydb.tech/issues/ydb-rs-sdk/296)](https://github\.com/ydb-platform/ydb-rs-sdk/issues/296) | {{ sign_plus }} |

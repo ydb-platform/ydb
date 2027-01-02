@@ -57,3 +57,13 @@ class TTableClient {
 ```
 
 {% endif %}
+
+## Scan queries in `ExecuteYql` {#scripting-scan-query}
+
+The legacy Scripting Service method `ExecuteYql` can run blocks of a YQL script in scan query mode. For new applications, use the [standard query interfaces](../query_execution/index.md).
+
+`PRAGMA ydb.ScanQuery = "true";` enables scan query mode. [`COMMIT;`](../../yql/reference/syntax/commit.md) ends the current block. To stop forcing scan query mode in subsequent blocks, specify `PRAGMA ydb.ScanQuery = default;` after `COMMIT;`.
+
+Each block that runs in scan query mode must return exactly one result set and cannot modify data. For example, if you need two separate results, put a `COMMIT;` between the two `SELECT` statements that return them.
+
+If the number of result sets violates this requirement, the server returns [`PRECONDITION_FAILED`](../../reference/ydb-sdk/ydb-status-codes.md#precondition-failed) with the message `Scan query should have a single result set.`

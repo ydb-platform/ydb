@@ -20,6 +20,8 @@
 {{ ydb-cli }} scripting yql --help
 ```
 
+Если в скрипте используется `PRAGMA ydb.ScanQuery`, учитывайте [ограничения скан-запросов в `ExecuteYql`](../../concepts/query_execution/scan_query.md#scripting-scan-query).
+
 ## Параметры подкоманды {#options}
 
 #|

@@ -74,6 +74,10 @@ struct TRBOProviderContext : public TKqpProviderContext {
         EJoinKind joinKind
     ) override;
 
+    TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind kind) const override;
+    void WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left, TJoinInput right,
+                            TVisitInputs visit) const override;
+
     // With cost-based lookup join, a lookup join costs the lookups of its left rows in the 
     //  target IsJoinApplicable chose, instead of the right side
     virtual TOptimizerStatistics ComputeJoinStats(

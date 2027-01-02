@@ -2,6 +2,8 @@
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
 
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat_kqp.h>
+
 namespace {
 
 using namespace NYql;
@@ -296,8 +298,7 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
         }
         */
         case EJoinAlgoType::MapJoin: {
-            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
-            return result;
+            return CanBroadcast(joinKind, right->Stats.ByteSize);
         } case EJoinAlgoType::GraceJoin: {
             return true;
         } case EJoinAlgoType::ReverseBlockJoin: {
@@ -306,6 +307,43 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
         } default:
             return false;
     }
+}
+
+TConstArrayRef<TJoinImplementation> TRBOProviderContext::AdditionalJoinImplementations(EJoinKind kind) const {
+    // Semi and anti joins observe only the existence of a match. CBO trees
+    // contain equi-joins, so the complete right key determines that match.
+    static constexpr TJoinImplementation distinct[] = {{EJoinAlgoType::MapJoin, EJoinPreparation::DistinctRightKeys}};
+    if (kind == LeftSemi || kind == LeftOnly) {
+        return distinct;
+    }
+    return {};
+}
+
+void TRBOProviderContext::WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left,
+                                             TJoinInput right, TVisitInputs visit) const {
+    Y_ASSERT(impl.Preparation == EJoinPreparation::DistinctRightKeys && impl.Algo == EJoinAlgoType::MapJoin);
+    // A single-column distinct count cannot predict the number of tuples.
+    if (right.Keys.size() != 1) {
+        return;
+    }
+    const auto& input = right.Plan.Stats;
+    const auto& key = right.Keys[0].AttributeName;
+    if (input.KeyColumns && input.KeyColumns->Data.size() == 1 && input.KeyColumns->Data.front() == key) {
+        return;
+    }
+
+    const auto estimate = EstimateDistinctKeys(input, key);
+    if (!estimate || estimate->Nrows >= input.Nrows || !CanBroadcast(kind, estimate->ByteSize)) {
+        return;
+    }
+
+    // Conservatively price a shuffle of the full input before grouping.
+    // MapJoin prices the broadcast of the distinct keys.
+    auto distinct = input;
+    distinct.Cost += estimate->HashCost + ComputeRightShuffleCost(input.Nrows, input.ByteSize);
+    distinct.Nrows = estimate->Nrows;
+    distinct.ByteSize = estimate->ByteSize;
+    visit(left.Plan.Stats, distinct);
 }
 
 TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(

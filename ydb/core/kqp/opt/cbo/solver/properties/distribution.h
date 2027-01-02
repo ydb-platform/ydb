@@ -233,7 +233,8 @@ public:
     // exchange. All choices enforce the same ON predicates, so every inner
     // join choice inherits the FDs from all those edges, even on a cycle.
     template <class TCut, class F>
-    void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
+    void Bind(const TCut& cut, TJoinImplementation implementation, F visit) const {
+        const auto algo = implementation.Algo;
         auto rule = Bind(cut.PrimaryEdge(), algo);
         if (cut.EdgeCount() == 1) {
             visit(rule);
@@ -283,7 +284,7 @@ public:
         const auto lhs = Seed(left);
         const auto rhs = Seed(right);
         double best = std::numeric_limits<double>::infinity();
-        Bind(cut, join.JoinAlgo, [&](const auto& rule) {
+        Bind(cut, join.Implementation, [&](const auto& rule) {
             for (const auto& actions : rule.Choices(lhs, rhs, {})) {
                 const double bytes = (actions.ShuffleLeft() ? left.ByteSize : 0.) +
                                      (actions.ShuffleRight() ? right.ByteSize : 0.);

@@ -4,6 +4,7 @@
 
 const TString& ToString(NKikimr::NKqp::EJoinKind);
 const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
+const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
@@ -33,7 +34,7 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
         const TJoinPlan& left,
         const TJoinPlan& right,
         const EJoinKind joinType,
-        EJoinAlgoType joinAlgo,
+        TJoinImplementation implementation,
         const bool leftAny,
         const bool rightAny
     )
@@ -41,7 +42,7 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
         , LeftArg(left)
         , RightArg(right)
         , JoinType(joinType)
-        , JoinAlgo(joinAlgo)
+        , Implementation(implementation)
         , LeftAny(leftAny)
         , RightAny(rightAny)
     {}
@@ -61,7 +62,7 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinPlan RightArg;
     std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     EJoinKind JoinType;
-    EJoinAlgoType JoinAlgo;
+    TJoinImplementation Implementation;
     const bool LeftAny;
     const bool RightAny;
 

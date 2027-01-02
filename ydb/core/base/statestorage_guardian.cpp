@@ -248,6 +248,12 @@ class TReplicaGuardian : public TBaseGuardian<TReplicaGuardian> {
         CheckConfigVersion(SelfId(), ev->Sender, ev->Get());
 
         const auto status = record.GetStatus();
+        // NODATA is the intended replacement for ERROR when there is no leader.
+        // Other failures must not refresh the signature or reset the retry window.
+        if (status != NKikimrProto::OK && status != NKikimrProto::ERROR && status != NKikimrProto::NODATA) {
+            return SomeSleep();
+        }
+
         const bool registrationConfirmed = RegistrationCookie && record.GetCookie() == RegistrationCookie
             && record.GetSignature() == Signature && record.GetCurrentStep() == ProposedStep;
         Signature = record.GetSignature();
@@ -277,10 +283,8 @@ class TReplicaGuardian : public TBaseGuardian<TReplicaGuardian> {
             } else {
                 return UpdateInfo(); // what about locked-state?
             }
-        } else if (status == NKikimrProto::ERROR) {
-            return UpdateInfo();
         } else {
-            Y_ABORT();
+            return UpdateInfo();
         }
     }
 

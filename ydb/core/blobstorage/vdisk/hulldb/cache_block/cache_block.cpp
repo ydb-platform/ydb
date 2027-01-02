@@ -122,7 +122,7 @@ namespace NKikimr {
         }
 
         auto& state = InFlightBlocks[tabletId];
-        if (state.MaxBlockedGen.Generation < gen.Generation) {
+        if (state.InFlightQueue.empty() || state.MaxBlockedGen.Generation < gen.Generation) {
             state.MaxBlockedGen = gen;
             state.LsnForMaxBlockedGen = lsn;
         }

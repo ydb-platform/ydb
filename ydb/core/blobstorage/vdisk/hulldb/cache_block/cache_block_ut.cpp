@@ -30,6 +30,18 @@ namespace NKikimr {
             UNIT_ASSERT(res.Status == TBlocksCache::EStatus::BLOCKED_PERS);
         }
 
+        Y_UNIT_TEST(FirstZeroGenerationKeepsIssuerAndLsn) {
+            TBlocksCache c;
+            c.Build(nullptr);
+            c.UpdateInFlight(17, {0, 1}, 500);
+            UNIT_ASSERT(c.IsBlocked(17, {0, 1}).Status == TBlocksCache::EStatus::OK);
+            const auto res = c.IsBlocked(17, {0, 2});
+            UNIT_ASSERT(res.Status == TBlocksCache::EStatus::BLOCKED_INFLIGH);
+            UNIT_ASSERT_VALUES_EQUAL(res.Lsn, 500);
+            c.CommitInFlight(17, {0, 1}, 500);
+            UNIT_ASSERT(c.IsBlocked(17, {0, 2}).Status == TBlocksCache::EStatus::BLOCKED_PERS);
+        }
+
         Y_UNIT_TEST(DeepInFlight) {
             TBlocksCache c;
             c.Build(nullptr);

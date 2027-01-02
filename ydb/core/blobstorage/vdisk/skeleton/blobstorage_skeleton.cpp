@@ -1202,7 +1202,6 @@ namespace NKikimr {
             auto checkStatus = Hull->CheckBlockCmdAndAllocLsn(tabletId, gen, issuerGuid, &actGen, &seg);
             NKikimrProto::EReplyStatus status = checkStatus.Status;
             bool postponed = checkStatus.Postponed;
-            bool postponeUntilLsn = checkStatus.Lsn;
             TEvBlobStorage::TEvVBlockResult::TTabletActGen act(tabletId, actGen);
             std::unique_ptr<TEvBlobStorage::TEvVBlockResult> result(CreateResult(VCtx, status, checkStatus.ErrorReason, &act,
                 ev, now, SkeletonFrontIDPtr, SelfVDiskId, Db->GetVDiskIncarnationGuid()));
@@ -1210,7 +1209,7 @@ namespace NKikimr {
             if (status != NKikimrProto::OK) {
                 if (postponed) {
                     Hull->PostponeReplyUntilCommitted(result.release(), ev->Sender, ev->Cookie, std::move(ev->TraceId),
-                        postponeUntilLsn);
+                        checkStatus.Lsn);
                 } else {
                     YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_BLOCK, "Dump VDiskLogPrefix, TEvVBlockResult, marker",
                         {"VDiskLogPrefix", VCtx->VDiskLogPrefix},

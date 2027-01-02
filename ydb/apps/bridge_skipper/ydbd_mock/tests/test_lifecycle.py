@@ -58,6 +58,18 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(replica.try_prepare("fresh", fresh, 0, 1), (True, None))
         self.assertTrue(fresh.conversion_in_progress)
 
+    def test_conversion_identity_survives_replication_and_snapshot_copy(self):
+        names = ["a"]
+        legacy = model.initial_state(1).to_json()
+        del legacy["conversion_id"]
+        del legacy["completed_pile_operations"]
+        old = model.ClusterState.from_json(legacy)
+        unbridged = lifecycle.configure(old, {"bridged": False}, names)
+        converted = lifecycle.start(unbridged, "convert", "", names)
+        self.assertNotEqual(converted.conversion_id, old.conversion_id)
+        replica = model.ClusterState.from_json(converted.to_json())
+        self.assertEqual(model.derive_metadata(replica).conversion_id, converted.conversion_id)
+
     def test_metadata_persists_and_older_details_are_ignored(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + "/replica.json"
@@ -65,6 +77,7 @@ class RegistryTest(unittest.TestCase):
             detail = model.derive_metadata(replica.state)
             detail.pending_pile_operation = {"kind": "REMOVE", "pile_name": "pile2", "pile_index": 1,
                                              "operation_id": 1, "error_reason": "retrying"}
+            detail.completed_pile_operations["pile1"] = "earlier"
             self.assertTrue(replica.install(detail))
             loaded = Replica(2, path)
             self.assertTrue(loaded.load())
@@ -305,6 +318,83 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile3"]})
         self.assertEqual(cluster.inst("pile1").state.registry, ["pile1", "pile3"])
 
+    async def test_delayed_add_reply_keeps_its_own_result(self):
+        for add_error in (None, "allocation failed"):
+            with self.subTest(add_error=add_error):
+                cluster = await self.make(initial={"configured_piles": ["pile1"]})
+                await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+                await self.gates(cluster, error_reason=add_error)
+                label = cluster.label("pile1")
+                stub = cluster.bridge(label)
+                gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/AddPile", "stage": "after_commit"}
+                await self.control(cluster, "/failpoints", gate)
+                added = stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=10)
+                try:
+                    await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+                    inst = cluster.inst("pile1")
+                    await wait_until(lambda: (inst.state.pending_pile_operation or {}).get("error_reason") == add_error)
+                    self.assertEqual(inst.state.stored(1), model.Stored.DISCONNECTED)
+                    await self.gates(cluster, error_reason="deletion failed")
+                    removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+                    self.assertEqual(removed.operation.status, model.GENERIC_ERROR)
+                    self.assertIn("deletion failed", removed.operation.issues[0].message)
+                finally:
+                    await self.control(cluster, "/failpoints", dict(gate, action="release"))
+                result = (await added).operation
+                if add_error:
+                    self.assertEqual(result.status, model.GENERIC_ERROR)
+                    self.assertIn(add_error, result.issues[0].message)
+                else:
+                    self.assertEqual(result.status, model.SUCCESS, result.issues)
+
+    async def test_isolated_replica_does_not_credit_replacement_add(self):
+        cluster = await self.make(piles=3, initial={"configured_piles": ["pile1", "pile2"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2", "pile3"]})
+        await self.gates(cluster, hold=["add"])
+        label = cluster.label("pile2")
+        gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/AddPile", "stage": "after_commit"}
+        await self.control(cluster, "/failpoints", gate, "pile2")
+        add = bridge.AddPileRequest(pile_name="pile3")
+        first = cluster.bridge(label).AddPile(add, timeout=10)
+        origin = cluster.inst("pile2")
+        try:
+            await wait_until(lambda: cluster.procs["pile2"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+            await wait_until(lambda: cluster.inst("pile1").state.pending_pile_operation is not None)
+            origin.set_blocked([0, 2])
+            stub = cluster.bridge(cluster.label("pile1"))
+            req = bridge.UpdateClusterStateRequest()
+            req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+            self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+            removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile3"), timeout=3)
+            self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+            await self.control(cluster, "/followups", {"release": ["add"]})
+            second = await stub.AddPile(add, timeout=3)
+            self.assertEqual(second.operation.status, model.SUCCESS, second.operation.issues)
+            req.updates[0].state = model.PUB_NOT_SYNCHRONIZED
+            self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+            # The origin skips the cancellation and sees only the replacement's final state.
+            self.assertEqual(origin.state.pending_pile_operation["kind"], "ADD")
+            origin.set_blocked([])
+            await origin._pull(0, why="reconnect")
+            await wait_until(lambda: origin.state.pending_pile_operation is None)
+            self.assertEqual(origin.state.stored(2), model.Stored.DISCONNECTED)
+        finally:
+            await self.control(cluster, "/failpoints", dict(gate, action="release"), "pile2")
+        self.assertEqual((await first).operation.status, model.INTERNAL_ERROR)
+
+    async def test_remove_supersedes_unfinished_add(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        await self.gates(cluster, hold=["add"])
+        stub = cluster.bridge(cluster.label("pile1"))
+        added = stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=5)
+        inst = cluster.inst("pile1")
+        await wait_until(lambda: inst.state.pending_pile_operation is not None)
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        self.assertEqual((await added).operation.status, model.INTERNAL_ERROR)
+        self.assertFalse(inst._lifecycle_waiters)
+
     async def test_remove_cancels_stuck_add_on_same_pile(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
@@ -377,6 +467,48 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(cluster.inst("pile1").state.pending_pile_operation)
         await self.gates(cluster, release=["add"])
         await wait_until(lambda: cluster.inst("pile1").state.pending_pile_operation is None)
+
+    async def test_reconversion_does_not_complete_a_delayed_remove(self):
+        await self.check_delayed_remove_after_reconversion("pile1")
+
+    async def test_reconversion_missed_by_isolated_replica_does_not_complete_remove(self):
+        await self.check_delayed_remove_after_reconversion("pile3")
+
+    async def check_delayed_remove_after_reconversion(self, survivor):
+        remote = survivor != "pile1"
+        cluster = await self.make(piles=3 if remote else 2)
+        label = cluster.label("pile1")
+        stub = cluster.bridge(label)
+        req = bridge.UpdateClusterStateRequest()
+        req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+        self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+        await self.gates(cluster, hold=["remove"])
+        gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/RemovePile", "stage": "after_commit"}
+        await self.control(cluster, "/failpoints", gate)
+        removed = stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=10)
+        try:
+            await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+            self.assertEqual(cluster.inst("pile1").state.pending_pile_operation["kind"], "REMOVE")
+            origin = cluster.inst("pile1")
+            if remote:
+                origin.set_blocked([1, 2])
+            await self.control(cluster, "/topology", {"configured_piles": [survivor], "bridged": False}, survivor)
+            target = cluster.bridge(cluster.label(survivor))
+            converted = await target.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=3)
+            self.assertEqual(converted.operation.status, model.SUCCESS, converted.operation.issues)
+            if remote:
+                # The first snapshot seen after the partition is already bridged again.
+                self.assertIsNotNone(origin.state.pending_pile_operation)
+                origin.set_blocked([1])
+                await origin._pull(cluster.inst(survivor).index, why="reconnect")
+                await wait_until(lambda: origin.state.registry == [survivor] and origin.state.bridged)
+            await self.control(cluster, "/reset-prepare", {})
+            await self.control(cluster, "/reset-cancel", {})
+        finally:
+            await self.control(cluster, "/failpoints", dict(gate, action="release"))
+        result = (await removed).operation
+        self.assertEqual(result.status, model.INTERNAL_ERROR)
+        self.assertIn("topology replaced", result.issues[0].message)
 
     async def test_pending_disappearance_without_postcondition_is_not_success(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})

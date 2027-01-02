@@ -3,6 +3,8 @@
 Physical processes are provisioned by Topology; registry slots are independent of
 their inventory indexes. Dropped slots are reused and trailing holes are trimmed.
 """
+import uuid
+
 from ydb.apps.bridge_skipper.ydbd_mock.lib import model
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import MockError, Stored
 
@@ -41,6 +43,7 @@ def configure(current, values, names, initial=False):
         new.sync = {}
         new.conversion_in_progress = False
         new.pending_pile_operation = None
+        new.completed_pile_operations.clear()
     else:
         registry = list(current.registry) if current.registry is not None else list(names)
         registry = [name if name in wanted else None for name in registry]
@@ -77,6 +80,7 @@ def start(current, kind, name, names):
             return fail("Cluster is already bridged one")
         new = model.derive_metadata(current)
         new.bridged = True
+        new.conversion_id = uuid.uuid4().hex
         new.conversion_in_progress = True
         return new
     if not current.bridged:
@@ -103,6 +107,6 @@ def start(current, kind, name, names):
            else model.derive_metadata(current))
     new.pending_pile_operation = {
         "pile_name": name, "pile_index": index, "kind": kind.upper(), "error_reason": "",
-        "operation_id": new.revision,
+        "operation_id": uuid.uuid4().hex,
     }
     return new

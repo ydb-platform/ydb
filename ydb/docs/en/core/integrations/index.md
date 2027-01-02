@@ -30,7 +30,7 @@ In addition to its own native protocol, {{ ydb-name }} has a compatibility layer
 
 ## Data migrations {#data_migration}
 
-{% include notitle [Contents](data-migration/_includes/toc-table.md) %}
+{% include notitle [Contents](../database-management/data-migration/_includes/toc-table.md) %}
 
 ## Schema migrations {#schema_migration}
 

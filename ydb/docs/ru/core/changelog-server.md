@@ -8,7 +8,7 @@
 
 #### Функциональность
 
-* [Для колоночных таблиц доступны экспорт и импорт резервных копий, включая S3-совместимое хранилище](./recipes/backup/backup-collections/exporting-to-external-storage.md?version=main).
+* [Для колоночных таблиц доступны экспорт и импорт резервных копий, включая S3-совместимое хранилище](./database-management/backup-and-recovery/backup-collections/exporting-to-external-storage.md?version=main).
 * Колонки колоночных таблиц поддерживают [словарное кодирование](./yql/reference/syntax/create_table/index.md?version=v26.3#encoding). Используйте `ENCODING(DICT)` для значений с низкой кардинальностью.
 * Для колоночных таблиц включены [локальные min_max-индексы](./dev/min_max-skip-index.md?version=v26.3). Они пропускают фрагменты данных вне диапазона запроса, сокращая объём чтения. Используйте `ADD INDEX ... LOCAL USING min_max` для применения к колонке.
 * Добавлена [декомиссия групп хранения посредством использования виртуальных групп](./maintenance/manual/virtual_storage_groups_decommit.md?version=v26.3). Данные перемещаются в виртуальные группы в фоновом режиме, приложения продолжают чтение и запись.
@@ -76,7 +76,7 @@
 
 * Добавлена поддержка [инкрементальных резервных копий](./concepts/datamodel/backup-collection.md?version=v26.2), которые позволяют сохранять только изменения относительно предыдущей резервной копии в коллекции.
 * Поддерживаются [экспорт и импорт колоночных таблиц](./concepts/query_execution/federated_query/import_and_export.md?version=v26.2) через S3-совместимые хранилища.
-* Добавлены [экспорт и импорт строковых таблиц](./reference/ydb-cli/export-import/export-nfs.md?version=main) через локальную файловую систему, в том числе через файловые системы, подключённые по NFS.
+* Добавлены [экспорт и импорт строковых таблиц](./database-management/export-import/export-nfs.md?version=main) через локальную файловую систему, в том числе через файловые системы, подключённые по NFS.
 * Добавлено удержание snapshot для длительных аналитических запросов к колоночным таблицам, чтобы данные snapshot не удалялись до завершения запроса.
 * QueryService может уведомлять SDK о завершении работы узла или сессии, чтобы клиент перестал направлять туда новые запросы.
 * Для колоночных таблиц добавлены лимиты на количество и объём малых блобов на уровне базы данных. При превышении жёсткого лимита новые записи отклоняются.
@@ -129,7 +129,7 @@
 * Доступны YQL-запросы [`SHOW CREATE TABLE`](./yql/reference/syntax/show_create.md?version=v26.1) и [`SHOW CREATE VIEW`](./yql/reference/syntax/show_create.md?version=v26.1) для получения DDL-выражений, необходимых для воссоздания структуры таблицы или представления.
 * В `ALTER TABLE` добавлена поддержка значений по умолчанию при [`ADD COLUMN`](./yql/reference/syntax/alter_table/columns.md?version=v26.1) (`DEFAULT`).
 * [Shuffle Elimination](./concepts/query_execution/optimizer.md?version=v26.1) включён в продакшене: оптимизатор может устранять лишние перераспределения данных при соединениях.
-* Реализовано [резервное копирование и восстановление](./reference/ydb-cli/export-import/file-structure.md?version=v26.1) схемных объектов: [асинхронных репликаций](./concepts/async-replication.md?version=v26.1), [внешних источников данных](./concepts/datamodel/external_data_source.md?version=v26.1), [внешних таблиц](./concepts/datamodel/external_table.md?version=v26.1) и [трансферов](./concepts/transfer.md?version=v26.1).
+* Реализовано [резервное копирование и восстановление](./reference/ydb-cli/export-import/file-structure?version=v26.1) схемных объектов: [асинхронных репликаций](./concepts/async-replication.md?version=v26.1), [внешних источников данных](./concepts/datamodel/external_data_source.md?version=v26.1), [внешних таблиц](./concepts/datamodel/external_table.md?version=v26.1) и [трансферов](./concepts/transfer.md?version=v26.1).
 * Кластер сохраняет работоспособность при недоступности [CMS](./concepts/glossary.md?version=v26.1#cms).
 * Добавлена возможность [регистрации динамических узлов](./devops/configuration-management/configuration-v1/node-authorization.md?version=v26.1) по клиентским TLS-сертификатам.
 * Для [LDAP-аутентификации](./security/authentication.md?version=v26.1) сервисного аккаунта поддерживается протокол SASL с механизмом EXTERNAL — см. [`enable_sasl_external_bind`](./reference/configuration/auth_config.md?version=v26.1#ldap-auth-config).
@@ -211,8 +211,8 @@
 * Улучшения топиков:
   * в Kafka API теперь можно создавать [компактифицированные](https://docs.confluent.io/kafka/design/log_compaction.html#ak-log-compaction) топики; YDB автоматически создаёт и удаляет внутреннего служебного потребителя, используемого для компактификации топика;
   * API топиков расширен: в выдачу `DescribeConsumer` добавлены [новые параметры](./reference/ydb-sdk/topic.md), а [попартиционные метрики топиков можно отгружать в пользовательские квоты](./reference/observability/metrics/index.md#topics).
-* Реализованы [резервное копирование и восстановление](./reference/ydb-cli/export-import/file-structure.md?version=v25.3#topics) конфигурации топика в S3 и из S3.
-* Реализован [экспорт представлений](./reference/ydb-cli/export-import/file-structure.md#views) (`VIEW`) в S3 и из S3.
+* Реализованы [резервное копирование и восстановление](./reference/ydb-cli/export-import/file-structure?version=v25.3#topics) конфигурации топика в S3 и из S3.
+* Реализован [экспорт представлений](./database-management/export-import/file-structure.md#views) (`VIEW`) в S3 и из S3.
 
 #### Исправления ошибок
 

@@ -52,7 +52,7 @@ aws_client_config:
 ## См. также
 
 - [{#T}](log_config.md) — логирование серверного процесса {{ ydb-short-name }}; вложенный в `aws_client_config` блок `log_config` относится только к AWS SDK и с ним не связан.
-- [{#T}](../ydb-cli/export-import/index.md) — импорт и экспорт через S3 из CLI; доступ к хранилищу задается там, а не в `aws_client_config`.
+- [{#T}](../../database-management/export-import/index.md) — импорт и экспорт через S3 из CLI; доступ к хранилищу задается там, а не в `aws_client_config`.
 
 ## Связанные сценарии («S3 в YDB»)
 

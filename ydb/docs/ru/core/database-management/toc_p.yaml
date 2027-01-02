@@ -1,0 +1,57 @@
+items:
+- name: Импорт и экспорт данных
+  items:
+  - name: "Обзор: назначение и сценарии применения"
+    href: export-import/index.md
+  - name: Файловая структура выгрузки
+    href: export-import/file-structure.md
+  - name: Файловая система клиента
+    items:
+    - name: Выгрузка в файловую систему
+      href: export-import/tools-dump.md
+    - name: Загрузка из файловой системы
+      href: export-import/tools-restore.md
+  - name: S3-совместимое хранилище
+    items:
+    - name: Соединение и аутентификация с S3
+      href: export-import/auth-s3.md
+    - name: Выгрузка в S3
+      href: export-import/export-s3.md
+    - name: Загрузка из S3
+      href: export-import/import-s3.md
+  - name: Сетевая файловая система (NFS)
+    items:
+    - name: Настройка NFS для резервного копирования и восстановления
+      href: export-import/nfs-backup.md
+    - name: Выгрузка в NFS
+      href: export-import/export-nfs.md
+    - name: Загрузка из NFS
+      href: export-import/import-nfs.md
+  - name: Импорт данных из файла в существующую таблицу
+    href: export-import/import-file.md
+  - name: Экспорт результата запроса в файл
+    href: export-import/export-file.md
+- name: Асинхронная репликация
+  href: async-replication/initial-sync.md
+- name: Резервное копирование и восстановление
+  items:
+  - name: Обзор
+    href: ../devops/backup-and-recovery/index.md
+  - name: Рецепты резервного копирования
+    href: backup-and-recovery/recipes.md
+  - name: Коллекции резервных копий
+    href: backup-and-recovery/backup-collections/index.md
+    include:
+      mode: link
+      path: backup-and-recovery/backup-collections/toc_p.yaml
+- name: Миграция
+  items:
+  - name: Выбор способа миграции между кластерами YDB
+    href: ../recipes/async-replication/index.md
+  - name: Миграция с помощью асинхронной репликации
+    href: ../recipes/async-replication/migration.md
+  - name: Из других СУБД
+    href: data-migration/index.md
+    include:
+      mode: link
+      path: data-migration/toc-data-migration.yaml

@@ -138,13 +138,13 @@ block-beta
 
 #### Внешнее хранилище {#external-storage}
 
-Для **аварийного восстановления** и защиты от отказов всего кластера регулярно экспортируйте коллекции резервных копий во внешнее хранилище (S3-совместимое хранилище или файловую систему) с помощью [операций export/import](../../reference/ydb-cli/export-import/index.md).
+Для **аварийного восстановления** и защиты от отказов всего кластера регулярно экспортируйте коллекции резервных копий во внешнее хранилище (S3-совместимое хранилище или файловую систему) с помощью [операций export/import](../../database-management/export-import/index.md).
 
 Для экспорта резервных копий во внешнее хранилище используйте {{ ydb-short-name }} CLI:
 
-- [`ydb export s3`](../../reference/ydb-cli/export-import/export-s3.md) для S3-совместимого хранилища.
-- [`ydb export nfs`](../../reference/ydb-cli/export-import/export-nfs.md) для NFS на хостах кластера.
-- [`ydb tools dump`](../../reference/ydb-cli/export-import/tools-dump.md) для файловой системы на локальном компьютере.
+- [`ydb export s3`](../../database-management/export-import/export-s3.md) для S3-совместимого хранилища.
+- [`ydb export nfs`](../../database-management/export-import/export-nfs.md) для NFS на хостах кластера.
+- [`ydb tools dump`](../../database-management/export-import/tools-dump.md) для файловой системы на локальном компьютере.
 
 Каждую резервную копию в цепочке необходимо экспортировать отдельно. Сохраняйте порядок цепочки при экспорте/импорте для успешного восстановления.
 
@@ -154,7 +154,7 @@ block-beta
 
 ## Восстановление из резервных копий
 
-Восстановление возвращает данные к состоянию самой поздней резервной копии в цепочке, находящейся в кластере. Чтобы восстановиться к более раннему состоянию, импортируйте из внешнего хранилища только нужный префикс цепочки — см. [Импорт и восстановление](../../recipes/backup/backup-collections/importing-and-restoring.md).
+Восстановление возвращает данные к состоянию самой поздней резервной копии в цепочке, находящейся в кластере. Чтобы восстановиться к более раннему состоянию, импортируйте из внешнего хранилища только нужный префикс цепочки — см. [Импорт и восстановление](../../database-management/backup-and-recovery/backup-collections/importing-and-restoring.md).
 
 ### Процесс восстановления
 
@@ -180,7 +180,7 @@ block-beta
 
 - [Концепции резервного копирования](../backup.md): Обзор всех подходов к резервному копированию в {{ ydb-short-name }}
 - [Резервное копирование и восстановление: коллекции резервных копий](../../devops/backup-and-recovery/index.md#backup-collections): пошаговые сценарии и команды CLI
-- [Рецепты и примеры](../../recipes/backup/backup-collections/index.md): Типовые сценарии и примеры
+- [Рецепты и примеры](../../database-management/backup-and-recovery/backup-collections/index.md): Типовые сценарии и примеры
 - Справочник YQL:
   - [CREATE BACKUP COLLECTION](../../yql/reference/syntax/create-backup-collection.md)
   - [BACKUP](../../yql/reference/syntax/backup.md)

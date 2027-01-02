@@ -9,12 +9,17 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/net/source_address.h>
 
+#include <library/cpp/cgiparam/cgiparam.h>
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/size_literals.h>
 #include <util/generic/string.h>
 #include <util/stream/str.h>
+#include <util/string/cast.h>
+
+#include <limits>
 
 namespace NMonitoring::NAudit {
 
@@ -25,6 +30,7 @@ namespace {
     const TString X_FORWARDED_FOR_HEADER = "X-Forwarded-For";
     const TStringBuf TRUNCATED_SUFFIX = "**TRUNCATED_BY_YDB**";
     const TString REASON_EXECUTE = "Execute";
+    constexpr TStringBuf TABLET_DB_PATH = "/tablets/db";
 
     // audit event has limit of 4 MB, but we limit body size to 2 MB
     const size_t MAX_AUDIT_BODY_SIZE = 2_MB - TRUNCATED_SUFFIX.size();
@@ -59,6 +65,44 @@ namespace {
         TStringBuilder reason;
         reason << response.Get()->Status << " " << response.Get()->Message;
         return reason;
+    }
+
+    TString TabletAuditParams(const TCgiParameters& cgi) {
+        TStringBuilder result;
+        for (TStringBuf name : {"TabletID", "TableID", "FollowerID", "KillTabletID", "RestartTabletID", "SsId"}) {
+            TStringBuf value = cgi.Get(name);
+            const bool hex = value.SkipPrefix("0x");
+            ui64 id;
+            if (!(hex ? TryIntFromString<16>(value, id) : TryFromString(value, id))) {
+                continue;
+            }
+            // The proxy and viewer parse follower and table IDs as decimal ui32.
+            if ((name == "TableID" || name == "FollowerID") && (hex || id > std::numeric_limits<ui32>::max())) {
+                continue;
+            }
+            if (result) {
+                result << '&';
+            }
+            result << name << '=' << id;
+        }
+        return result;
+    }
+
+    TString BoundedTabletAuditParams(TStringBuf body) {
+        // Rejected requests need only complete fields within the existing audit byte limit.
+        auto rest = body.Head(MAX_AUDIT_BODY_SIZE);
+        size_t bytes = 0;
+        for (size_t i = 0; i < 1024 && rest; ++i) {
+            const auto field = rest.NextTok('&');
+            if (!rest.IsInited()) {
+                if (body.size() <= MAX_AUDIT_BODY_SIZE) {
+                    bytes = body.size();
+                }
+                break;
+            }
+            bytes += field.size() + 1;
+        }
+        return TabletAuditParams(TCgiParameters(body.Head(bytes)));
     }
 
     inline TUrlMatcher CreateDenylistMatcher() {
@@ -166,8 +210,11 @@ void TAuditCtx::InitAudit(const NHttp::TEvHttpProxy::TEvHttpIncomingRequest::TPt
     RemoteAddress = ExtractRemoteAddress(request.Get());
     Method = TString(request->Method);
     Url = TString(request->URL.Before('?'));
-    Params = ToString(request->URL.After('?'));
-    Body = ExtractAuditBody(*request);
+    // The tablet viewer supplies the filtered fields after the authorization decision.
+    if (Url != TABLET_DB_PATH) {
+        Params = ToString(request->URL.After('?'));
+        Body = ExtractAuditBody(*request);
+    }
 }
 
 void TAuditCtx::AddAuditLogParts(const TAuditParts& parts) {
@@ -214,6 +261,20 @@ void TAuditCtx::LogAudit(ERequestStatus status, const TString& reason, NKikimrCo
         AUDIT_PART("status", ToString(status));
         AUDIT_PART("reason", reason, !reason.empty());
     );
+}
+
+void TAuditCtx::LogOnReceived(const IMonHttpRequest& request, bool authorized) {
+    using TLogClass = NKikimrConfig::TAuditConfig::TLogClassConfig;
+    if (Auditable && Url == TABLET_DB_PATH && NKikimr::NAudit::AUDIT_LOG_ENABLED.load() &&
+        (AuditEnabled(TLogClass::Received, SubjectType) || AuditEnabled(TLogClass::Completed, SubjectType)))
+    {
+        // The proxy shares these cached parameters and handles actions beyond the viewer's field limit.
+        Params = authorized ? TabletAuditParams(request.GetParams()) : BoundedTabletAuditParams(request.GetUri().After('?'));
+        if (Method == "POST" && request.GetHeader("Content-Type").Before(';') == "application/x-www-form-urlencoded") {
+            Body = authorized ? TabletAuditParams(request.GetPostParams()) : BoundedTabletAuditParams(request.GetPostContent());
+        }
+    }
+    LogOnReceived();
 }
 
 void TAuditCtx::LogOnReceived() {

@@ -5,6 +5,7 @@ SRCS(
     mon.cpp
     mon.h
     crossref.cpp
+    detailed_metrics/page.cpp
     crossref.h
 )
 

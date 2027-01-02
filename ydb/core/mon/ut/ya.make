@@ -22,6 +22,7 @@ PEERDIR(
 SRCS(
     mon_audit_ut.cpp
     mon_ut.cpp
+    detailed_metrics/page_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

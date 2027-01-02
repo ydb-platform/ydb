@@ -209,7 +209,7 @@ namespace NKikimr {
         class TProcessorDatabaseMetricsAggregatorImpl: public TProcessorDatabaseMetricsAggregator {
         public:
             TProcessorDatabaseMetricsAggregatorImpl(
-                NMonitoring::TDynamicCounterPtr targetCounterGroup,
+                TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> targetCounterGroup,
                 const TString& databasePath,
                 TDetailedMetricsDescriptorGetter getDescriptor)
                 : TargetCounterGroup(targetCounterGroup)
@@ -253,6 +253,7 @@ namespace NKikimr {
             }
 
             void RecalculateAllCounters() override {
+                ++TargetCounterGroup->PublishedGeneration;
                 NProfiling::TMemoryTagScope memoryScope(ProcessorMemoryTag());
                 for (auto& [_, table] : Tables) {
                     for (auto& [key, bucket] : table.Buckets) {
@@ -277,6 +278,7 @@ namespace NKikimr {
                 auto& table = Tables[path];
                 if (table.Type == TTabletTypes::TypeInvalid) {
                     table.Type = type;
+                    ++TargetCounterGroup->PublishedGeneration;
                     table.PublicGroup = TargetCounterGroup->GetSubgroup(TABLE_LABEL, path);
                     table.Aggregator = CreateYdbMetricsAggregatorByTabletType(
                         type, table.PublicGroup, ECumulativeHistoryPolicy::RetainOnSourceRemoval);
@@ -285,8 +287,9 @@ namespace NKikimr {
                 }
                 auto& bucket = table.Buckets[key];
                 if (!bucket) {
+                    // A leaf's group is detached until published, inheriting the lookup counter as GetSubgroup does
                     auto mappedGroup = key
-                        ? GetOrCreateTabletGroup(table.PublicGroup, *key)
+                        ? MakeIntrusive<NMonitoring::TDynamicCounters>(table.PublicGroup.Get())
                         : MakeIntrusive<NMonitoring::TDynamicCounters>();
                     // The partial's mapped group is detached: only the combined table
                     // rollup is public, so partials and leaves never overwrite each other.
@@ -296,6 +299,10 @@ namespace NKikimr {
                     const bool isFollowerSource = key && key->second != 0;
                     bucket = MakeHolder<TPublishedBucket>(*descriptor, mappedGroup, nameScope, isFollowerSource);
                     table.Aggregator->AddSourceCountersGroup(SourceId(key), mappedGroup, isFollowerSource, nameScope);
+                    if (key) {
+                        ++TargetCounterGroup->PublishedGeneration;
+                        RegisterTabletGroup(table.PublicGroup, *key, mappedGroup);
+                    }
                 }
                 bucket->Apply(nodeId, values);
                 contributions.insert(contribution);
@@ -332,15 +339,17 @@ namespace NKikimr {
                 table.Aggregator->RemoveSourceCountersGroup(SourceId(key));
                 table.Buckets.erase(bucketIt);
                 if (key) {
+                    ++TargetCounterGroup->PublishedGeneration;
                     table.PublicGroup->RemoveSubgroupChain(MakeTabletPath(*key));
                 }
                 if (table.Buckets.empty()) {
+                    ++TargetCounterGroup->PublishedGeneration;
                     TargetCounterGroup->RemoveSubgroup(TABLE_LABEL, path);
                     Tables.erase(tableIt);
                 }
             }
 
-            NMonitoring::TDynamicCounterPtr TargetCounterGroup;
+            TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> TargetCounterGroup;
             const TString DatabasePrefix;
             const TDetailedMetricsDescriptorGetter GetDescriptor;
             THashMap<TString, TTableEntry> Tables;
@@ -350,7 +359,7 @@ namespace NKikimr {
     } // namespace
 
     TProcessorDatabaseMetricsAggregatorPtr CreateProcessorDatabaseMetricsAggregator(
-        NMonitoring::TDynamicCounterPtr targetCounterGroup,
+        TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> targetCounterGroup,
         const TString& databasePath,
         TDetailedMetricsDescriptorGetter getDescriptor) {
         NProfiling::TMemoryTagScope memoryScope(NDetailedMetrics::ProcessorMemoryTag());

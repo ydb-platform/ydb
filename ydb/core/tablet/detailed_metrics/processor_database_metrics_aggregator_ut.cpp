@@ -199,7 +199,7 @@ namespace {
         {
         }
 
-        NMonitoring::TDynamicCounterPtr PublicRoot = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        TIntrusivePtr<NDetailedMetrics::TDatabaseCounters> PublicRoot = MakeIntrusive<NDetailedMetrics::TDatabaseCounters>();
         TProcessorDatabaseMetricsAggregatorPtr Processor;
 
         void ApplyNode(ui32 nodeId, TSimulatedNode& node) {
@@ -326,6 +326,29 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(TProcessorDatabaseMetricsAggregatorTest) {
+
+    Y_UNIT_TEST(PublishedGenerationTracksCreationRecalculationAndRetirement) {
+        TProcessorFixture fixture;
+        const auto& generation = fixture.PublicRoot->PublishedGeneration;
+        auto before = generation;
+        TPublicReport report;
+        report.Leaf(1000, 0, TPublicValues().Gauge(PUBLIC_ROW_COUNT, 3));
+        fixture.ApplyPublicNode(1, report);
+        UNIT_ASSERT(generation != before);
+        before = generation;
+        fixture.ApplyPublicNode(1, report);
+        UNIT_ASSERT_VALUES_EQUAL(generation, before);
+        // A TABLE source joining an existing table stays detached until recalculation.
+        fixture.ApplyPublicNode(2, TPublicReport().Table(TPublicValues().Gauge(PUBLIC_ROW_COUNT, 7)));
+        UNIT_ASSERT_VALUES_EQUAL(generation, before);
+        fixture.Processor->DropNode(2);
+        UNIT_ASSERT_VALUES_EQUAL(generation, before);
+        fixture.Processor->RecalculateAllCounters();
+        UNIT_ASSERT(generation != before);
+        before = generation;
+        fixture.Processor->DropNode(1);
+        UNIT_ASSERT(generation != before);
+    }
 
     Y_UNIT_TEST(PartitionLevelUnionsLeavesLeaderOnlyMetricNotInflatedThenDropNodeShrinks) {
         TSimulatedNode node1;

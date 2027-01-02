@@ -13,20 +13,28 @@ namespace NKikimr::NBlobDepot {
             TStringBuf Key; // key buffer (view of key part of the Cache set)
             TResolvedValue Value; // recently resolved value, if any
             ui64 RouteRevision = 0;
-            ui32 OrdinaryResolvePending = 0;
-            ui32 MustRestoreFirstResolvePending = 0;
+            bool OrdinaryResolvePending = false;
+            bool MustRestoreFirstResolvePending = false;
             THashMap<ui64, bool> PendingQueries; // a set of queries waiting for this blob
 
-            TCachedKeyItem(TStringBuf key)
-                : Key(key)
-            {}
+            bool& ResolvePending(bool mustRestoreFirst) {
+                return mustRestoreFirst ? MustRestoreFirstResolvePending : OrdinaryResolvePending;
+            }
+
+            void FinishResolve(bool mustRestoreFirst) {
+                bool& pending = ResolvePending(mustRestoreFirst);
+                Y_ABORT_UNLESS(pending);
+                pending = false;
+            }
         };
 
         THashMap<TString, TCachedKeyItem> Cache;
-        TIntrusiveList<TCachedKeyItem> Queue;
+        TIntrusiveList<TCachedKeyItem> Queue; // only idle entries can be evicted
         ui64 RouteRevision = 0;
 
+        TCachedKeyItem& GetOrCreate(const TString& key);
         void CheckRouteRevision(TCachedKeyItem& entry);
+        void UpdateQueue(TCachedKeyItem& entry);
 
     public:
         TBlobMappingCache(TBlobDepotAgent& agent)
@@ -38,6 +46,7 @@ namespace NKikimr::NBlobDepot {
             NKikimrBlobStorage::TDataKind::E dataKind);
         void RefreshAfterMissing(const TString& key, const TResolvedValue& stale, const TResolvedValue& current);
         void InvalidateS3Mappings() { ++RouteRevision; }
+        void TrimTo(size_t maxKeys);
 
     private:
         void ProcessResponse(ui64 tag, TRequestContext::TPtr /*context*/, TResponse response) override;

@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/kqp/common/events
     ydb/services/scheme_secret
+    ydb/core/persqueue/events
     ydb/core/persqueue/public/schema
     ydb/core/protos
     ydb/core/scheme
@@ -99,6 +100,7 @@ SRCS(
     worker_lag_expiry_queue.cpp
 )
 
+GENERATE_ENUM_SERIALIZATION(private_events.h)
 GENERATE_ENUM_SERIALIZATION(replication.h)
 
 END()

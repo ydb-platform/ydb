@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
 
 #include <util/generic/algorithm.h>
 
@@ -72,6 +73,38 @@ bool RetryPausedBootstrap(
             NIceDb::TUpdate<TControllerSchema::Targets::Issue>(target->GetIssue()));
     }
 
+    return true;
+}
+
+bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& target,
+        NIceDb::TNiceDb& db, const TActorContext& ctx)
+{
+    const auto desiredState = replication.GetDesiredState();
+    const auto dstState = target.GetDstState();
+    const auto streamState = target.GetStreamState();
+    auto* child = TTargetCdcTopic::Cast(&target);
+    if (dstState == TReplication::EDstState::Done) {
+        // A skipped feed still has to remove its source consumer.
+        return child && streamState == TReplication::EStreamState::Removing;
+    }
+
+    if (dstState == TReplication::EDstState::PreparingCdc && desiredState != TReplication::EState::Done) {
+        target.Shutdown(ctx);
+        return true;
+    }
+
+    if (!child || !child->KeepCreateDuringAlter(ctx)) {
+        return false;
+    }
+
+    if (streamState != target.GetStreamState()) {
+        db.Table<TControllerSchema::SrcStreams>().Key(replication.GetId(), target.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::SrcStreams::State>(target.GetStreamState()));
+    }
+    if (dstState != target.GetDstState()) {
+        db.Table<TControllerSchema::Targets>().Key(replication.GetId(), target.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(target.GetDstState()));
+    }
     return true;
 }
 
@@ -445,7 +478,7 @@ public:
                 continue;
             }
 
-            if (KeepsRemovingOnAlter(*target, desiredState)) {
+            if (KeepsRemovingOnAlter(*target, desiredState) || KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
                 continue;
             }
 
@@ -593,6 +626,9 @@ public:
             if (!target || KeepsRemovingOnAlter(*target, Replication->GetDesiredState())
                 || Self->IsSchemaSyncRemoval(*Replication, *target))
             {
+                continue;
+            }
+            if (KeepCdcStateDuringAlter(*Replication, *target, db, ctx)) {
                 continue;
             }
             target->Shutdown(ctx);

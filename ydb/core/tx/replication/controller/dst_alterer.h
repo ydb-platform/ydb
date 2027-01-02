@@ -3,6 +3,8 @@
 #include "replication.h"
 #include "required.h"
 
+#include <util/generic/vector.h>
+
 namespace NKikimr::NReplication::NController {
 
 struct TTopicMirrorSettings;
@@ -16,6 +18,8 @@ struct TDstAltererSettings {
     TRequired<TPathId> DstPathId;
     TRequired<TReplication::EState> DesiredState;
     TPathId ReplicationPathId;
+    TVector<TPathId> CdcStreams;
+    bool CompletingCdcSetup = false;
 };
 
 struct TDstTopicAltererSettings {

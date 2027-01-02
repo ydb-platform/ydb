@@ -301,14 +301,15 @@ bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
         return false;
     }
 
-    const bool resuming = GetDstState() == EDstState::Alter
+    const bool resuming = GetDstState() == EDstState::Alter && GetDstPathId()
         && GetReplication()->GetDesiredState() == TReplication::EState::Ready;
     if (!EqualToOneOf(GetDstState(), EDstState::Ready, EDstState::PreparingCdc) && !resuming) {
         return false;
     }
 
     return AnyOf(GetReplication()->GetCdcChildren(GetId()), [](const auto* child) {
-        return child->GetDstState() != EDstState::Ready;
+        const bool skipped = child->GetDstState() == EDstState::Done && !child->GetDstPathId();
+        return !skipped && child->GetDstState() != EDstState::Ready;
     });
 }
 

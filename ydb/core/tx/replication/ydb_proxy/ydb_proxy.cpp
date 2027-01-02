@@ -453,6 +453,11 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         auto* client = EnsureClient<TTableClient>();
         auto request = MakeRequest(ev->Sender, ev->Cookie);
         auto args = std::move(ev->Get()->GetArgs());
+        NYdb::NTable::TCreateSessionSettings sessionSettings;
+        if constexpr (std::is_same_v<typename TEvResponse::TResult, TDescribeTableResult>) {
+            const auto& settings = std::get<TDescribeTableSettings>(args);
+            sessionSettings.Deadline(settings.Deadline_).ClientTimeout(settings.ClientTimeout_);
+        }
         auto cb = [request, func, args = std::move(args)](const TAsyncCreateSessionResult& result) {
             auto sessionResult = result.GetValueSync();
             if (!sessionResult.IsSuccess()) {
@@ -471,7 +476,7 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
             std::apply(func, std::tuple_cat(std::tie(session), std::move(args))).Subscribe(std::move(cb));
         };
 
-        client->GetSession().Subscribe(std::move(cb));
+        client->GetSession(sessionSettings).Subscribe(std::move(cb));
     }
 
     void Handle(TEvYdbProxy::TEvMakeDirectoryRequest::TPtr& ev) {

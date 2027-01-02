@@ -2,6 +2,7 @@
 #include "private_events.h"
 #include "replication.h"
 #include "schema_poller.h"
+#include "source_stream_probe.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
 #include "util.h"
@@ -57,6 +58,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         bool Denied = false; // that describe failed with UNAUTHORIZED
         ui64 TargetId = 0;
         TString StreamName;
+        ui64 IndexFeedCreationStep = 0;
         bool Recheck = false; // the identity check after the walk
         ui64 ListedStep = 0; // the plan step the listing gave the object a describe checks
     };
@@ -356,7 +358,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     break;
                 }
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
-                if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
+                if (table.Finished && (Request.RecheckIndexes.contains(src)
+                    || !Known.contains(std::make_pair(table.SrcPath, table.Identity))))
+                {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep});
                 }
@@ -420,14 +424,27 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
         const auto& result = ev->Get()->Result;
         if (req->Kind == EKind::CheckScan) {
-            if (result.IsSuccess() && AnyOf(result.GetTableDescription().GetChangefeedDescriptions(), [&](const auto& cf) {
-                return cf.GetName() == req->StreamName && cf.GetState() == NYdb::NTable::EChangefeedState::Enabled;
-            })) {
-                Result->ScanDone.push_back(req->TargetId);
+            if (result.IsSuccess()) {
+                const auto feeds = result.GetTableDescription().GetChangefeedDescriptions();
+                const auto* feed = FindIfPtr(feeds, [&](const auto& cf) { return cf.GetName() == req->StreamName; });
+                if (feed && feed->GetState() == NYdb::NTable::EChangefeedState::Enabled) {
+                    Result->ScanDone.push_back(req->TargetId);
+                } else if (!feed && IsNewerIndexTable(req->IndexFeedCreationStep, result.GetEntry().CreatedAt.PlanStep)) {
+                    Result->ReplacedIndexes.insert(req->TargetId);
+                }
             }
             return MaybeDone();
         }
         Y_ABORT_UNLESS(req->ObjectIdx < Result->Objects.size());
+        const auto& listed = Result->Objects[req->ObjectIdx];
+        if (Known.contains(std::make_pair(listed.SrcPath, listed.Identity))
+            && (!result.IsSuccess() || !result.GetEntry().CreatedAt.TxId))
+        {
+            // Rechecking indexes on a listed table. A denied or incomplete describe
+            // proves neither DROP INDEX nor the disappearance of its parent.
+            KeepUndescribed(*req);
+            return MaybeDone();
+        }
         if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             return Vanished(*req);
         }
@@ -463,6 +480,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         for (const auto& index : description.GetIndexDescriptions()) {
             table.Indexes.emplace_back(index.GetIndexName());
+            if (const auto* checks = Request.RecheckIndexes.FindPtr(req->SrcPath)) {
+                for (const auto& check : *checks) {
+                    if (check.Name == table.Indexes.back() && !MayHaveImplTable(index, check.ImplTable)) {
+                        Result->ReplacedIndexes.insert(check.TargetId);
+                    }
+                }
+            }
         }
         MaybeDone();
     }
@@ -1227,7 +1251,7 @@ public:
         checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
         for (const auto& check : checks) {
             TRequest req{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
-                .StreamName = check.StreamName};
+                .StreamName = check.StreamName, .IndexFeedCreationStep = check.IndexFeedCreationStep};
             THashSet<TString> fences;
             for (const auto& [src, dst] : Roots) {
                 if (gateOnRoots && Covers(src, CanonizePath(check.SrcPath)) && Request.SourceRootIdentities.contains(src)) {

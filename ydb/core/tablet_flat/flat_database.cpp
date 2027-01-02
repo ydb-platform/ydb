@@ -594,6 +594,11 @@ TDatabase::TChangeCounter TDatabase::Head(ui32 table) const
     }
 }
 
+ui32 TDatabase::GetBootDataGeneration() const noexcept
+{
+    return DatabaseImpl->GetBootDataGeneration();
+}
+
 TString TDatabase::SnapshotToLog(ui32 table, TTxStamp stamp)
 {
     Y_ENSURE(!Redo, "Cannot SnapshotToLog inside a transaction");

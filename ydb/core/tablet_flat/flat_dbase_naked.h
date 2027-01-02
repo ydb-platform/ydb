@@ -187,6 +187,17 @@ namespace NTable {
             CalculateAnnexEdge(); /* bring bootstrapped redo settings */
         }
 
+        ui32 GetBootDataGeneration() const noexcept
+        {
+            // Weak is one past the last redo stamp. Compaction can move
+            // the latest write entirely out of the log and into a table edge.
+            ui32 generation = Weak ? TTxStamp(Weak - 1).Gen() : 0;
+            for (const auto& [_, table] : Tables) {
+                generation = Max(generation, table.Edge.Gen());
+            }
+            return generation;
+        }
+
         ui64 Serial() const noexcept
         {
             return Serial_;

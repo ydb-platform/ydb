@@ -110,10 +110,8 @@ public:
         }
 
         Replication->SetState(TReplication::EState::Removing);
-        db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
-        );
+        PersistReplicationState(db, *Replication,
+            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false));
 
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);

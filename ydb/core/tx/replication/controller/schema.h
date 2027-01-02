@@ -37,6 +37,10 @@ struct TControllerSchema: NIceDb::Schema {
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
+        // Empty disables recovery. Other values identify the failed secret or a recovery marker.
+        struct AuthenticationRecoverySecretRevision: Column<17, NScheme::NTypeIds::String> {};
+        // The target whose worker, creator or registrar reported the authentication failure.
+        struct AuthenticationRecoveryTargetId: Column<18, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -53,7 +57,9 @@ struct TControllerSchema: NIceDb::Schema {
             CommittedStep,
             CommittedTxId,
             SourceOffsetMismatch,
-            FirstCommitProposed
+            FirstCommitProposed,
+            AuthenticationRecoverySecretRevision,
+            AuthenticationRecoveryTargetId
         >;
     };
 
@@ -151,9 +157,15 @@ struct TControllerSchema: NIceDb::Schema {
         struct State: Column<4, NScheme::NTypeIds::Uint8> { using Type = TReplication::EStreamState; };
         struct ConsumerName: Column<5, NScheme::NTypeIds::Utf8> {};
         struct SchemaChanges: Column<6, NScheme::NTypeIds::Bool> {};
+        // Missing ROW feed with State=Ready fences the whole table until a catalog DROP.
+        // State=Removed allows the base worker to read DROP INDEX from its stream.
+        struct MissingIndexStream: Column<7, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+
+        // Source plan step of a ROW index feed, if its registrar observed one.
+        struct CreationStep: Column<8, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         using TKey = TableKey<ReplicationId, TargetId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges>;
+        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges, MissingIndexStream, CreationStep>;
     };
 
     struct TxIds: Table<5> {
@@ -293,6 +305,15 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, SourceStep, SourceTxId, Result, ReplicaChecksumTable>;
     };
 
+    // Keep links for interrupted boots until TxInit can validate and prune them.
+    struct ControllerBoots: Table<15> {
+        struct Generation: Column<1, NScheme::NTypeIds::Uint32> {};
+        struct PreviousDataGeneration: Column<2, NScheme::NTypeIds::Uint32> {};
+
+        using TKey = TableKey<Generation>;
+        using TColumns = TableColumns<Generation, PreviousDataGeneration>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -306,10 +327,23 @@ struct TControllerSchema: NIceDb::Schema {
         CompletedSplitMergeWorkers,
         SchemaObjects,
         SchemaSync,
-        ChecksumResults
+        ChecksumResults,
+        ControllerBoots
     >;
 
 }; // TControllerSchema
+
+// Persist the cause with the state so a later generic error cannot resume a secret refresh after reboot.
+template <typename... TUpdates>
+void PersistReplicationState(NIceDb::TNiceDb& db, const TReplication& replication, const TUpdates&... updates) {
+    using TRow = TControllerSchema::Replications;
+    db.Table<TRow>().Key(replication.GetId()).Update(
+        NIceDb::TUpdate<TRow::State>(replication.GetState()),
+        NIceDb::TUpdate<TRow::Issue>(replication.GetIssue()),
+        NIceDb::TUpdate<TRow::AuthenticationRecoverySecretRevision>(replication.GetAuthenticationErrorRevision()),
+        NIceDb::TUpdate<TRow::AuthenticationRecoveryTargetId>(replication.GetAuthenticationErrorTargetId()),
+        updates...);
+}
 
 // Fills the reasons of the decoded names from the aligned reasons column; an older row has none.
 TVector<TNotReplicatedObject> MergeNotReplicatedReasons(

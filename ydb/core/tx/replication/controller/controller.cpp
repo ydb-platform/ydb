@@ -6,6 +6,9 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
+#include <ydb/core/tx/replication/ydb_proxy/authentication.h>
+
+#include <util/string/builder.h>
 
 #include <algorithm>
 
@@ -95,6 +98,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvBootPersistedWorkers, Handle);
         HFunc(TEvPrivate::TEvRemoveWorker, Handle);
         HFunc(TEvPrivate::TEvCompleteWorkerSet, Handle);
+        HFunc(TEvPrivate::TEvRefreshCredentials, Handle);
         HFunc(TEvPrivate::TEvResumeDeferredAlter, Handle);
         HFunc(TEvPrivate::TEvDescribeTargetsResult, Handle);
         HFunc(TEvPrivate::TEvRequestCreateStream, Handle);
@@ -469,6 +473,33 @@ void TController::Handle(TEvPrivate::TEvRequestCreateStream::TPtr& ev, const TAc
     ProcessCreateStreamQueue(ctx);
 }
 
+bool TController::TryRecoverSetupError(NIceDb::TNiceDb& db, TReplication& replication,
+        const TReplication::ITarget& target, NYdb::EStatus status) const
+{
+    // Catalog objects handle their own failures, ownership probes and cleanup.
+    if (ClassifyAuthFailure(status, GetAuthFailurePolicy(replication.GetConfig().GetSrcConnectionParams())) != EAuthFailure::Stop
+        || FindSchemaObject(replication, target))
+    {
+        return false;
+    }
+    if (replication.GetAuthenticationErrorTargetId()) {
+        return true;
+    }
+
+    // A creator may observe a shared login failure before the running reader.
+    // Initial setup without a reader has no working feed to probe.
+    if (!replication.CanRecoverAuthenticationError() || !AnyOf(replication.GetTargets(), [&](const auto* other) {
+        return other->RunsWorkers() && other->HasWorkers() && CanRunTargetWorkers(replication.GetId(), other->GetId());
+    })) {
+        return false;
+    }
+
+    replication.SetState(TReplication::EState::Error, "Source authentication failed");
+    replication.SetAuthenticationError(replication.GetSecretRevision(), target.GetId());
+    PersistReplicationState(db, replication);
+    return true;
+}
+
 void TController::Handle(TEvPrivate::TEvCreateStreamResult::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -525,6 +556,11 @@ void TController::Handle(TEvPrivate::TEvDropDstResult::TPtr& ev, const TActorCon
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
     RunTxDropDstResult(ev, ctx);
+}
+
+TString TController::AllocateCredentialInstanceId() {
+    // Workers can outlive the controller. The tablet generation fences their old credentials after a restart.
+    return TStringBuilder() << TabletID() << ':' << Executor()->Generation() << ':' << ++CredentialInstanceSequence;
 }
 
 void TController::Handle(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx) {
@@ -707,8 +743,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         } else if (!HasWorkerSession(id, nodeId)) {
             break;
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_SOURCE_OFFSET_MISMATCH) {
-            RunTxWorkerError(id, record.GetErrorDescription(), ctx, true,
-                record.HasSourceCommittedOffset() ? TMaybe<ui64>(record.GetSourceCommittedOffset()) : Nothing());
+            RunTxWorkerError(id, record, ctx);
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_INFO) {
             if (record.HasLagMilliSeconds() && !StoppingWorkers.contains(id)) {
                 LagExpiryQueue.SetDeadline(id, ctx.Monotonic() + WorkerLagTimeout);
@@ -723,6 +758,20 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         }
         break;
     case NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED:
+        if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR
+            && record.GetErrorKind() == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION)
+        {
+            const auto replication = Find(id.ReplicationId());
+            if (!replication || !replication->AreCredentialsSame(record.GetCredentialInstanceId())) {
+                // A controller restart can adopt a worker using the previous
+                // credentials. Retire its ownership through the stop handshake:
+                // ignoring its report would leave a dead worker assigned forever.
+                if (HasWorkerSession(id, nodeId)) {
+                    StopQueue.emplace(id, nodeId);
+                }
+                break;
+            }
+        }
         if (!HasWorkerSession(id, nodeId)) {
             session.DetachWorker(id);
             break;
@@ -733,7 +782,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
         UpdateStats(id, record.GetStatus());
         if (!MaybeRemoveWorker(id, ctx)) {
             if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR && !ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
-                RunTxWorkerError(id, record.GetErrorDescription(), ctx);
+                RunTxWorkerError(id, record, ctx);
             } else {
                 session.DetachWorker(id);
                 const auto worker = Workers.find(id);
@@ -941,13 +990,13 @@ bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
     }
 
     if (ReplicationsWithSourceOffsetMismatch.contains(replicationId)
-        || replication->GetState() != TReplication::EState::Ready)
+        || replication->GetOperationalState() != TReplication::EState::Ready)
     {
         return false;
     }
 
     auto* target = replication->FindTarget(targetId);
-    if (!target || replication->IsTargetHeld(targetId)) {
+    if (!target || replication->IsTargetHeld(targetId) || replication->AwaitsIndexDrop(*target)) {
         return false;
     }
 

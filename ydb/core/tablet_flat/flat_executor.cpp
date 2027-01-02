@@ -2313,6 +2313,9 @@ ui64 TExecutor::DoExecute(TAutoPtr<ITransaction> self, ETxMode mode) {
     // Submit resource broker task if there is no enough memory to start
     // new transaction.
     seat->CurrentTxDataLimit = Memory->Profile->GetInitialTxMemory();
+    if (staticRemain < seat->CurrentTxDataLimit && seat->Self->CanStartWithoutInitialMemory()) {
+        seat->CurrentTxDataLimit = 0;
+    }
     if (staticRemain < seat->CurrentTxDataLimit) {
         LWTRACK(TransactionNeedMemory, seat->Self->Orbit, seat->UniqID);
         Memory->RequestLimit(*seat, seat->CurrentTxDataLimit);
@@ -2321,7 +2324,7 @@ ui64 TExecutor::DoExecute(TAutoPtr<ITransaction> self, ETxMode mode) {
         return uniqId;
     }
 
-    Memory->AllocStatic(*seat, Memory->Profile->GetInitialTxMemory());
+    Memory->AllocStatic(*seat, seat->CurrentTxDataLimit);
 
     if (!CanExecuteTransaction()
             || Scheme().Executor.LimitInFlyTx && Stats->TxInFly > Scheme().Executor.LimitInFlyTx)

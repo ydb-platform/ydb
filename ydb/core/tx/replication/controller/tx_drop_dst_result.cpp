@@ -93,9 +93,7 @@ public:
             if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 // No round runs under DONE: fail it rather than finish with the destination left; a DONE retry retries.
                 Self->SetReplicationError(*Replication, *target);
-                db.Table<Schema::Replications>().Key(rid).Update(
-                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+                PersistReplicationState(db, *Replication);
             }
             return true;
         }
@@ -107,9 +105,7 @@ public:
             db.Table<Schema::Targets>().Key(rid, tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                 NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
-            db.Table<Schema::Replications>().Key(rid).Update(
-                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+            PersistReplicationState(db, *Replication);
             return true;
         }
         // The backoff stays while another target of the object (its table or an index) has a failed or retried removal.

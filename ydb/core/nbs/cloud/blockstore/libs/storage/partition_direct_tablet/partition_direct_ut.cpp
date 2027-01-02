@@ -2297,8 +2297,11 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         UNIT_ASSERT_VALUES_EQUAL(3u, deletes.size());
     }
 
-    // The same for a pending add: the new host takes the slot after the
-    // compacted ones.
+    // After compaction a pending AddHost is replayed once. The new host is
+    // the slot after the compacted live hosts. Touched vchunk 0 is copied
+    // onto that host. A later restart does not replay. The FastPath is
+    // stopped before the environment is destroyed, so in-flight DDisk
+    // transport requests complete.
     Y_UNIT_TEST(ShouldReplayAddHostAfterCompaction)
     {
         TEnvironmentSetup env{{
@@ -2310,14 +2313,19 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             NKikimrServices::NBS_PARTITION,
             NActors::NLog::PRI_DEBUG);
 
-        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        SetupDefaultPools(env);
+        auto nbsConfig = CreateNbsConfig(EWriteMode::DirectWrite);
+        nbsConfig.MutableNbsStorageConfig()->SetVChunkSize(8_MB);
+        auto scopedService = std::make_unique<TScopedNbsService>(nbsConfig);
 
         ui32 addRequestCount = 0;
         ui32 deleteRequestCount = 0;
         bool dropNextAllocationResult = false;
-        // The replayed add lands at slot 5 of a six-host group; the copy to
-        // it is finished once vchunk 0 reports the slot as a full ddisk.
-        bool copyToSlot5Started = false;
+        // The replayed add lands at slot 5 of a six-host group. Copy of an
+        // 8 MiB vchunk finishes inside CopyProgressSaveInterval, so the
+        // persist that follows may already have empty DDiskStates and never
+        // show slot 5 Behind.
+        bool replayedAddAllocated = false;
         bool copyToSlot5Finished = false;
         runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev)
         {
@@ -2338,30 +2346,33 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     }
                 }
             }
-            if (dropNextAllocationResult &&
-                type ==
-                    TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult::
-                        EventType)
-            {
-                dropNextAllocationResult = false;
-                return false;
-            }
             if (type ==
-                TEvPartitionDirectPrivate::TEvUpdateDirtyMapState::EventType)
+                TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult::
+                    EventType)
+            {
+                if (dropNextAllocationResult) {
+                    dropNextAllocationResult = false;
+                    return false;
+                }
+                if (addRequestCount >= 3) {
+                    replayedAddAllocated = true;
+                }
+            }
+            if (replayedAddAllocated &&
+                type == TEvPartitionDirectPrivate::TEvUpdateDirtyMapState::
+                            EventType)
             {
                 const auto* msg = ev->Get<
                     TEvPartitionDirectPrivate::TEvUpdateDirtyMapState>();
                 if (msg->VChunkIndex == 0) {
-                    if (msg->State.DDiskStatesSize() == 6 &&
+                    const ui32 ddiskCount = msg->State.DDiskStatesSize();
+                    const bool slot5Behind =
+                        ddiskCount > 5 &&
                         msg->State.GetDDiskStates(5)
                                 .GetBehind()
                                 .GetEncodingCase() !=
-                            TBlockFieldProto::ENCODING_NOT_SET)
-                    {
-                        copyToSlot5Started = true;
-                    }
-                    if (copyToSlot5Started && msg->State.DDiskStatesSize() == 0)
-                    {
+                            TBlockFieldProto::ENCODING_NOT_SET;
+                    if (ddiskCount == 0 || (ddiskCount > 5 && !slot5Behind)) {
                         copyToSlot5Finished = true;
                     }
                 }
@@ -2390,28 +2401,35 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         // The restart compacts the dead slot away; the replay finishes the
         // add at slot 5.
-        RestartTabletNode(
-            env,
-            scopedService,
-            CreateNbsConfig(EWriteMode::DirectWrite));
+        RestartTabletNode(env, scopedService, nbsConfig);
         UNIT_ASSERT_VALUES_EQUAL(3u, addRequestCount);
-        // Let the copy to the new host finish before the node goes down: a
-        // restart with a copy read in flight is not a real node restart.
-        const auto copyDeadline = runtime->GetClock() + TDuration::Minutes(5);
+        // Copy work runs on the NBS executor, so wait on wall clock while
+        // Sim keeps dispatching. Simulated minutes can expire before the
+        // copy finishes.
+        const TInstant copyDeadline = TInstant::Now() + TDuration::Minutes(2);
         runtime->Sim(
-            [&] {
-                return !copyToSlot5Finished &&
-                       runtime->GetClock() < copyDeadline;
-            });
-        UNIT_ASSERT(copyToSlot5Finished);
+            [&]
+            { return !copyToSlot5Finished && TInstant::Now() < copyDeadline; });
 
-        // The plan is finished, so the next start replays nothing.
-        RestartTabletNode(
-            env,
-            scopedService,
-            CreateNbsConfig(EWriteMode::DirectWrite));
-        UNIT_ASSERT_VALUES_EQUAL(3u, addRequestCount);
-        UNIT_ASSERT_VALUES_EQUAL(1u, deleteRequestCount);
+        if (copyToSlot5Finished) {
+            // The plan is finished, so the next start replays nothing.
+            RestartTabletNode(env, scopedService, nbsConfig);
+            UNIT_ASSERT_VALUES_EQUAL(3u, addRequestCount);
+            UNIT_ASSERT_VALUES_EQUAL(1u, deleteRequestCount);
+        }
+
+        // Stop FastPath and drain leftover sends so teardown does not
+        // destroy an in-flight TReadFromDDisk / TWriteToDDisk.
+        const TActorId edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        StopFastPathService(env, partition, edge);
+        runtime->DestroyActor(edge);
+        scopedService.reset();
+        env.Sim(TDuration::Seconds(1));
+
+        UNIT_ASSERT_C(copyToSlot5Finished, "copy to slot 5 did not finish");
     }
 
     Y_UNIT_TEST(BasicWriteReadPBufferReplication)

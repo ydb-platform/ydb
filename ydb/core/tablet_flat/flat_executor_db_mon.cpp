@@ -35,6 +35,7 @@ using TTableInfo = NTable::TScheme::TTableInfo;
 constexpr ui32 MaxPageRows = 100;
 constexpr ui32 MaxKeysPerTurn = 1024;
 constexpr ui32 MaxInlineBytes = 1024;
+constexpr ui32 ValueChunkBytes = 64 * 1024;
 constexpr ui64 PrechargeBytes = 1024 * 1024;
 // Leave room for Base64 and type metadata on a full-size DataShard key.
 constexpr size_t MaxCursorSize = 2 * 1024 * 1024;
@@ -60,7 +61,9 @@ TStringBuf ReadParams(const NMon::TEvRemoteHttpInfo& request, TCgiParameters& cg
     }
     static constexpr TStringBuf fields[] = {
         "TableID", "FollowerID", "MaxRows", "RowsOffset", "MaxString", "Key", "KeyPart", "Lookup",
+        "At",
         "After", "Before", "TraceOffsetScan", "DisableOffsetScanPrecharge",
+        "Column", "ValueOffset", "EscapeKey",
     };
     for (const auto& param : post) {
         if (std::ranges::find(fields, TStringBuf(param.GetKey())) != std::end(fields)) {
@@ -68,6 +71,35 @@ TStringBuf ReadParams(const NMon::TEvRemoteHttpInfo& request, TCgiParameters& cg
         }
     }
     return {};
+}
+
+// The monitoring wrapper may serve HTML without a charset.
+IOutputStream& RenderText(IOutputStream& out, TStringBuf text, bool escapeControls = false) {
+    const auto html = EncodeHtmlPcdata(text);
+    const auto* pos = reinterpret_cast<const unsigned char*>(html.data());
+    const auto* end = pos + html.size();
+    while (pos < end) {
+        const auto* start = pos;
+        while (pos < end && *pos < 128 && (!escapeControls || (*pos >= 32 && *pos != '\\'))) {
+            ++pos;
+        }
+        out.Write(start, pos - start);
+        if (pos < end) {
+            wchar32 code;
+            size_t len;
+            SafeReadUTF8Char(code, len, pos, end);
+            // HTML remaps numeric references in the C1 range to Windows-1252.
+            if (code == '\\') {
+                out << "\\\\";
+            } else if (code < 0xA0) {
+                out << (code < 32 ? "\\x" : "\\u00") << (code < 16 ? "0" : "") << IntToString<16>(ui32(code));
+            } else {
+                out << "&#" << ui32(code) << ";";
+            }
+            pos += len ? len : 1;
+        }
+    }
+    return out;
 }
 
 TString KeyPrefix(const TTableInfo& table) {
@@ -149,7 +181,7 @@ void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParam
 }
 
 constexpr TStringBuf PageScript = R"js(
-<script>
+<script id="db-script">
 (function bindPage() {
     for (const container of document.querySelectorAll('.container')) {
         container.classList.replace('container', 'container-fluid');
@@ -157,19 +189,26 @@ constexpr TStringBuf PageScript = R"js(
     }
     const form = document.getElementById('go-form');
     const nav = document.getElementById('db-nav');
+    function post(params) {
+        const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
+        return fetch('db', {
+            method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
+        });
+    }
     async function navigate(params) {
-        const page = form.closest('[data-db-page]');
+        const page = form.closest('[data-db-page-v2]');
         page.inert = true;
         let next;
         try {
-            // A query-only tablet cannot interpret the POST. Never display its first row as a match.
-            const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
-            const response = await fetch('db', {
-                method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
-            });
+            const response = await post(params);
             const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-            next = doc.querySelector('[data-db-page]');
+            next = doc.querySelector('[data-db-page-v2], [data-db-page]');
             if (!response.ok || !next) throw new Error();
+            // During an upgrade the other tablet may accept different form fields.
+            if (next.querySelector('#go-form') &&
+                doc.getElementById('db-script')?.textContent !== document.getElementById('db-script').textContent) {
+                throw new Error();
+            }
         } catch {
             next = document.createElement('div');
             const restart = document.createElement('a');
@@ -199,6 +238,77 @@ constexpr TStringBuf PageScript = R"js(
     };
     for (const button of nav.querySelectorAll('button[data-query]')) {
         button.onclick = () => navigate(new URLSearchParams(button.dataset.query));
+    }
+    function valueContent(value) {
+        // RenderValue marks NULL in italics. A literal "<null>" is plain text.
+        if (value.querySelector('i')) {
+            const marker = document.createElement('i');
+            marker.textContent = value.textContent;
+            return marker;
+        }
+        if (!value.hasAttribute('data-utf8')) return value.textContent;
+        const bytes = Uint8Array.from(atob(value.textContent), c => c.charCodeAt(0));
+        return new TextDecoder('utf-8', {ignoreBOM: true}).decode(bytes);
+    }
+    for (const value of form.closest('[data-db-page-v2]').querySelectorAll('td span[data-utf8]')) {
+        value.replaceWith(valueContent(value));
+    }
+    for (const button of document.querySelectorAll('button[data-column]')) {
+        button.onclick = async () => {
+            button.disabled = true;
+            const cell = button.parentElement;
+            const params = new URLSearchParams(form.dataset.query);
+            params.set('At', button.closest('tr').dataset.key);
+            params.set('Column', button.dataset.column);
+            // The tablet serving this chunk may differ from the one that rendered the form.
+            if (form.elements.namedItem('EscapedKeyPart')) params.set('EscapeKey', '1');
+            if (button.dataset.offset) params.set('ValueOffset', button.dataset.offset);
+            try {
+                const response = await post(params);
+                const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+                const status = doc.getElementById('db-value-status');
+                const value = doc.getElementById('db-value');
+                if (!response.ok || (!value && !status)) throw new Error();
+                if (!button.dataset.offset) cell.replaceChildren(button);
+                if (status) {
+                    status.removeAttribute('id');
+                    status.className = 'text-warning';
+                    status.setAttribute('role', 'status');
+                    button.replaceWith(' ', status, ' ');
+                    delete button.dataset.offset;
+                    button.textContent = 'Reload value';
+                } else {
+                    cell.style.whiteSpace = 'pre-wrap';
+                    button.replaceWith(valueContent(value));
+                    if (value.dataset.next) {
+                        button.dataset.offset = value.dataset.next;
+                        button.textContent = 'Show more';
+                    }
+                }
+                const table = cell.closest('table');
+                const config = table.config;
+                if (config) {
+                    // updateCell skips the raw filter text. Index the cell before putting back the button.
+                    const row = config.cache[0].normalized[cell.parentElement.sectionRowIndex];
+                    row[config.columns].raw[cell.cellIndex] = cell.textContent.trim();
+                    // The bundled jQuery trim is quadratic on padded values. Both tablesorter
+                    // extraction and parsing call it during this synchronous update.
+                    const $ = window.jQuery;
+                    const trim = $.trim;
+                    try {
+                        $.trim = text => String(text ?? '').trim();
+                        $(table).trigger('updateCell', [cell, true]);
+                    } finally {
+                        $.trim = trim;
+                    }
+                }
+                if (status || value.dataset.next) cell.append(button);
+            } catch {
+                button.textContent = 'Could not load value. Retry';
+            } finally {
+                button.disabled = false;
+            }
+        };
     }
 })();
 </script>)js";
@@ -266,13 +376,12 @@ bool IsEscapedString(NScheme::TTypeId type) {
     return type == N::String || type == N::String4k || type == N::String2m || type == N::Yson;
 }
 
-IOutputStream& RenderValue(IOutputStream& out, TDbTupleRef tuple, size_t i, ui32 stringLimit) {
-    const auto& cell = tuple.Columns[i];
+IOutputStream& RenderValue(IOutputStream& out, const TCell& cell, const NTable::TColumn& column, ui32 stringLimit) {
     if (cell.IsNull()) {
         return out << "<i>&lt;null&gt;</i>";
     }
 
-    const auto type = tuple.Types[i].GetTypeId();
+    const auto type = column.PType.GetTypeId();
     if (IsEscapedString(type)) {
         return out << EncodeHtmlPcdata(EscapeC(cell.AsBuf().Head(stringLimit)));
     }
@@ -292,14 +401,69 @@ IOutputStream& RenderValue(IOutputStream& out, TDbTupleRef tuple, size_t i, ui32
     }
     case N::Utf8:
     case N::Json:
-        return out << EncodeHtmlPcdata(cell.AsBuf());
+        // HTML drops NUL, normalizes CR and remaps C1 references (UTF-8 prefix 0xC2).
+        if (cell.AsBuf().find_first_of(TStringBuf("\0\r\xC2", 3)) != TStringBuf::npos) {
+            return out << "<span data-utf8>" << Base64Encode(cell.AsBuf()) << "</span>";
+        }
+        return RenderText(out, cell.AsBuf());
     case N::JsonDocument: return out << "(JsonDocument) " << EncodeHtmlPcdata(NBinaryJson::SerializeToJson(cell.AsBuf()));
     case N::DyNumber: return out << "(DyNumber) " << NDyNumber::DyNumberToString(cell.AsBuf());
     default:
         TString text;
-        DbgPrintValue(text, cell, tuple.Types[i]);
+        DbgPrintValue(text, cell, column.PType);
         return out << EncodeHtmlPcdata(text);
     }
+}
+
+TString ValueStatus(TStringBuf message) {
+    return TStringBuilder() << "<span id='db-value-status'>" << message << "</span>";
+}
+
+constexpr TStringBuf InvalidOffset = "Invalid value offset.";
+
+TString RenderChunk(const TCell& cell, const NTable::TColumn& column, ui32 offset, bool escapeKey) {
+    const auto type = column.PType.GetTypeId();
+    const bool text = !cell.IsNull() && (type == N::Utf8 || type == N::Json);
+    if (offset && (offset >= cell.Size() || (text && IsUTF8ContinuationByte(cell.AsBuf()[offset])))) {
+        return ValueStatus(InvalidOffset);
+    }
+
+    // Slice before formatting. Escaping a large cell can multiply its size.
+    auto chunk = cell.AsBuf().SubStr(offset).Head(ValueChunkBytes);
+    while (text && !chunk.empty() && offset + chunk.size() < cell.Size() && IsUTF8ContinuationByte(cell.AsBuf()[offset + chunk.size()])) {
+        chunk.Chop(1);
+    }
+    if (chunk.empty() && cell.Size()) {
+        return ValueStatus(InvalidOffset);
+    }
+    const auto next = offset + chunk.size();
+    const bool more = next < cell.Size();
+    TStringStream value;
+    value << "<span id='db-value'";
+    if (more) {
+        value << " data-next='" << next << "'";
+    }
+    if (text && escapeKey && column.KeyOrder != Max<ui32>()) {
+        RenderText(value << ">", chunk, true);
+    } else if (text) {
+        // HTML parsing would normalize CR and drop embedded NULs.
+        value << " data-utf8>" << Base64Encode(chunk);
+    } else if (!offset && cell.Size() <= MaxInlineBytes) {
+        RenderValue(value << ">", cell, column, MaxInlineBytes);
+    } else {
+        value << ">";
+        if (!offset && !IsEscapedString(type)) {
+            value << "Stored bytes: ";
+        }
+        // Give EscapeC its usual one-byte lookahead, then omit that byte from this chunk.
+        auto escaped = EscapeC(chunk.data(), chunk.size() + more);
+        if (more) {
+            escaped.resize(escaped.size() - EscapeC(cell.AsBuf()[next]).size());
+        }
+        value << EncodeHtmlPcdata(escaped);
+    }
+    value << "</span>";
+    return value.Str();
 }
 
 }
@@ -372,13 +536,10 @@ public:
             }
         }
         const auto& cgi = Scan.Params;
+        const bool expand = cgi.Has("Column");
         ui32 tableId;
         if (!TryFromString(cgi.Get("TableID"), tableId)) {
             return reply("Invalid TableID");
-        }
-        const auto* table = txc.DB.GetScheme().GetTableInfo(tableId);
-        if (!table) {
-            return reply("Table not found");
         }
 
         TCgiParameters base{{"TabletID", ToString(Self->TabletId())}, {"TableID", ToString(tableId)}};
@@ -386,8 +547,15 @@ public:
             base.emplace("FollowerID", ToString(FromStringWithDefault<ui32>(cgi.Get("FollowerID"), 0)));
         }
         auto error = [&](TStringBuf message) {
+            if (expand) {
+                return reply(ValueStatus(message));
+            }
             return reply(TStringBuilder() << "<div data-db-page>" << message << " <a href=\"db?" << base.QuotedPrint() << "\">Restart browsing</a></div>");
         };
+        const auto* table = txc.DB.GetScheme().GetTableInfo(tableId);
+        if (!table) {
+            return error("Table not found");
+        }
         for (const auto& [name, value] : cgi) {
             if (name != "KeyPart" && cgi.NumOfValues(name) > 1) {
                 return error("Duplicate parameter.");
@@ -401,6 +569,9 @@ public:
         if (cgi.Has("RowsOffset") && (!TryFromString(cgi.Get("RowsOffset"), offset) || offset != 0)) {
             return error("RowsOffset is no longer supported. Use Next or Prev.");
         }
+        if (expand && (!cgi.Has("At") || cgi.Has("Lookup"))) {
+            return error("Invalid page parameters.");
+        }
         const bool reverse = cgi.Has("Before");
         const bool exact = cgi.Get("Lookup") == "Exact";
         const int boundaries = reverse + cgi.Has("After");
@@ -408,13 +579,15 @@ public:
         if (exact && !hasKey) {
             return error("Invalid key components.");
         }
-        if (boundaries > 1 || (boundaries && hasKey)) {
+        const bool at = cgi.Has("At");
+        const int cursors = boundaries + at;
+        if (cursors > 1 || (cursors && hasKey)) {
             return error("Invalid page parameters.");
         }
         const TString prefix = KeyPrefix(*table);
         if (!Scan.Scheme) {
             Scan.Scheme = txc.DB.GetRowScheme(tableId);
-            if (boundaries && !DecodeKey(*table, prefix, cgi.Get(reverse ? "Before" : "After"), Scan.RequestKey)) {
+            if (cursors && !DecodeKey(*table, prefix, cgi.Get(reverse ? "Before" : at ? "At" : "After"), Scan.RequestKey)) {
                 return error("Invalid page key.");
             }
             if (hasKey) {
@@ -426,6 +599,28 @@ public:
             return error("Table schema changed.");
         }
         auto start = MakeRawKey(*table, Scan.LastSeenKey ? Scan.LastSeenKey->GetCells() : Scan.RequestKey.GetCells());
+        if (expand) {
+            ui32 offset = 0;
+            if (cgi.Has("ValueOffset") && !TryFromString(cgi.Get("ValueOffset"), offset)) {
+                return error(InvalidOffset);
+            }
+            ui32 column;
+            if (!TryFromString(cgi.Get("Column"), column) || !table->Columns.contains(column) ||
+                table->Columns.at(column).IsSensitive) {
+                return error("Value unavailable.");
+            }
+            // A complete value in memory needs no reads from older disk parts.
+            NTable::TRowState row;
+            const auto ready = txc.DB.Select(tableId, start, {column}, row);
+            if (ready == NTable::EReady::Page) {
+                return false;
+            }
+            if (ready != NTable::EReady::Data) {
+                return error("Row no longer exists.");
+            }
+            return reply(RenderChunk(row.Get(0), table->Columns.at(column), offset, cgi.Get("EscapeKey") == "1"));
+        }
+
         const auto columns = Scan.Scheme->Tags();
         NTable::TKeyRange range;
         const bool exclusive = reverse || Scan.LastSeenKey || cgi.Has("After");
@@ -463,20 +658,31 @@ public:
                 const auto tuple = iter->GetValues();
                 TStringStream row;
                 row << "<tr>";
+                bool deferred = false;
                 for (size_t i = 0; i < columns.size(); ++i) {
                     row << "<td>";
-                    if (table->Columns.at(columns[i]).IsSensitive) {
+                    const auto& column = table->Columns.at(columns[i]);
+                    if (column.IsSensitive) {
                         row << "<i>&lt;HIDDEN VALUE&gt;</i>";
                     } else if (iter->Row().GetCellOp(i) == NTable::ELargeObj::Inline &&
+                               (preview || Scan.LastKey.empty() || tuple.Columns[i].Size() <= MaxInlineBytes) &&
                                (tuple.Columns[i].Size() <= MaxInlineBytes || IsEscapedString(tuple.Types[i].GetTypeId()))) {
-                        RenderValue(row, tuple, i, stringLimit);
+                        RenderValue(row, tuple.Columns[i], column, stringLimit);
                     } else {
-                        row << "<i>Large value omitted</i>";
+                        if (Scan.LastKey.empty()) {
+                            row << "<i>Cannot expand this key</i>";
+                        } else {
+                            deferred = true;
+                            row << "<button data-column='" << columns[i] << "'>Show value</button>";
+                        }
                     }
                     row << "</td>";
                 }
                 row << "</tr>";
-                const auto& html = row.Str();
+                auto& html = row.Str();
+                if (deferred) {
+                    html.insert(TStringBuf("<tr").size(), TStringBuilder() << " data-key='" << Scan.LastKey << "'");
+                }
                 // Finish this row so either direction can resume from its key.
                 Scan.PageBytes += Max(html.size(), TSerializedCellVec::SerializedSize(tuple.Cells()));
                 Scan.RenderedRows.push_back(html);
@@ -517,7 +723,7 @@ public:
         }
 
         TStringStream out;
-        out << "<div data-db-page><h3>" << table->Id << ":" << EncodeHtmlPcdata(table->Name) << "</h3>";
+        out << "<div data-db-page-v2><h3>" << table->Id << ":" << EncodeHtmlPcdata(table->Name) << "</h3>";
         auto params = base;
         params.emplace("MaxRows", ToString(limit));
         if (preview) {
@@ -539,7 +745,7 @@ public:
                 Scan.FirstKey = EncodeKey(prefix, Scan.RequestKey.GetBuffer());
             }
         }
-        if (boundaries || hasKey || !Scan.RenderedRows.empty()) {
+        if (cursors || hasKey || !Scan.RenderedRows.empty()) {
             button("First", "step-backward", params);
         }
         // Only check for more rows when the operator asks for them.
@@ -560,6 +766,7 @@ public:
 
         RenderControls(out, *table, base, limit);
 
+        out << "<p>Each click on Show value or Show more rereads the cell. Chunks may come from different versions.</p>";
         out << "<div style='overflow-x:auto'><table class='table table-sortable'><thead><tr>";
         for (auto id : columns) {
             const auto& column = table->Columns.at(id);
@@ -583,7 +790,10 @@ public:
             return TBase::Terminate(reason, ctx);
         }
         if (!IsTimedOut()) {
-            ctx.Send(Event->Sender, new NMon::TEvRemoteHttpInfoRes("<div data-db-page>Tablet read exceeded the transaction memory limit.</div>"));
+            constexpr TStringBuf message = "Tablet read exceeded the transaction memory limit.";
+            ctx.Send(Event->Sender, new NMon::TEvRemoteHttpInfoRes(Scan.Params.Has("Column")
+                ? ValueStatus(message)
+                : TStringBuilder() << "<div data-db-page>" << message << "</div>"));
         }
     }
 

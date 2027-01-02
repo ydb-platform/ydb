@@ -40,15 +40,6 @@ struct TDbMonRowsModel {
                 .AddColumn(TableId, "secret", SecretId, NScheme::TString::TypeId, false, true)
                 .AddColumnToKey(TableId, ColumnKeyId)
                 .SetCompactionPolicy(TableId, policy);
-            txc.DB.Alter().AddTable("pair", 107)
-                .AddColumn(107, "a", 1, NScheme::TUtf8::TypeId, false, false).AddColumnToKey(107, 1)
-                .AddColumn(107, "b", 2, NScheme::TUtf8::TypeId, false, false).AddColumnToKey(107, 2);
-            using TText = NScheme::TUtf8::TInstance;
-            txc.DB.Update(107, NTable::ERowOp::Upsert, {TText("alpha"), {}}, {});
-            txc.DB.Update(107, NTable::ERowOp::Upsert, {TText(""), TText("alpha")}, {});
-            txc.DB.Alter().AddTable("private", 103)
-                .AddColumn(103, "key", 1, NScheme::TUtf8::TypeId, false, true).AddColumnToKey(103, 1);
-            txc.DB.Update(103, NTable::ERowOp::Upsert, {TText("private-key")}, {});
             if (Separate) {
                 txc.DB.Alter().AddFamily(TableId, 1, 0).AddColumnToFamily(TableId, ColumnValueId, 1);
             }
@@ -63,15 +54,16 @@ struct TDbMonRowsModel {
     };
 
     struct TTxAddRows : public ITransaction {
-        explicit TTxAddRows(ui32 rows, ui32 bytes = 512, ui32 erase = 0)
+        explicit TTxAddRows(ui32 rows, ui32 bytes = 512, ui32 erase = 0, char fill = 'x')
             : Rows(rows)
             , Bytes(bytes)
             , Erase(erase)
+            , Fill(fill)
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override
         {
-            const TString value(Bytes, 'x');
+            const TString value(Bytes, Fill);
             for (ui32 key = 0; key < Rows; ++key) {
                 const auto keyCell = NScheme::TInt64::TInstance(key);
                 const auto valueCell = NScheme::TString::TInstance(value);
@@ -96,6 +88,7 @@ struct TDbMonRowsModel {
         const ui32 Rows;
         const ui32 Bytes;
         const ui32 Erase;
+        const char Fill;
     };
 
     static NFake::TEvExecute* MakeScheme(bool separate)
@@ -252,7 +245,10 @@ public:
         auto profile = profiles->GetProfile(NKikimrTabletBase::TTabletTypes::Unknown, "default");
         profile->SetInitialTxMemory(0);
         profile->SetTxMemoryLimit(bytes);
+        // The next request uses a separate pipe and may otherwise reach the tablet first.
+        TWaitForFirstEvent<TEvTablet::TEvUpdateConfig> wait(Env);
         SendAsync(new TEvTablet::TEvUpdateConfig(profiles));
+        wait.Wait();
     }
 
     TActorId StartProxy()
@@ -392,6 +388,11 @@ private:
     THttpHeaders Headers;
 };
 
+TString RowKey(const TString& html)
+{
+    return TString(Attribute(html, "data-key='"));
+}
+
 struct TDbPageStats {
     TString Html;
     ui64 TxPostponed = 0;
@@ -449,6 +450,92 @@ ui64 GetOffsetScanDataSteps(const TString& html)
     const size_t valueEnd = html.find(" -->", valueBegin);
     UNIT_ASSERT_C(valueEnd != TString::npos, "Malformed offset scan trace in response");
     return FromString<ui64>(html.substr(valueBegin, valueEnd - valueBegin));
+}
+
+struct TAddKeys : ITransaction {
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        namespace N = NScheme::NTypeIds;
+        using TText = NScheme::TUtf8::TInstance;
+        using TBytes = NScheme::TString::TInstance;
+        using TNumber = NScheme::TUint64::TInstance;
+        auto& db = txc.DB;
+        auto table = [&](ui32 id, std::initializer_list<NScheme::TTypeId> keys, NScheme::TTypeId value = 0, bool sensitive = false) {
+            db.Alter().AddTable("keys" + ToString(id), id);
+            ui32 tag = 0;
+            for (auto type : keys) {
+                ++tag;
+                db.Alter().AddColumn(id, "key" + ToString(tag), tag, type, false, sensitive).AddColumnToKey(id, tag);
+            }
+            if (value) {
+                db.Alter().AddColumn(id, "value", tag + 1, value, false, false);
+            }
+        };
+        auto put = [&](ui32 id, TConstArrayRef<TRawTypeValue> key, TRawTypeValue value) {
+            NTable::TUpdateOp op{ui32(key.size() + 1), NTable::ECellOp::Set, value};
+            db.Update(id, NTable::ERowOp::Upsert, key, {op});
+        };
+
+        table(102, {N::String, N::Int8}, N::Utf8);
+        const TBytes prefix(TString(",\0", 2) + TString(1598, 'a'));
+        for (i8 suffix : {1, 2}) {
+            const auto text = suffix == 1 ? "\nfirst  line\n<a>&" + TString(1025, 'x') : TString(65535, 'x') + "é";
+            put(102, {prefix, NScheme::TInt8::TInstance(suffix)}, TText(text));
+        }
+        table(103, {N::String}, N::String, true);
+        put(103, {TBytes("private-key")}, TBytes(TString(1025, 'x')));
+        table(104, {N::Uint64, N::String}, N::String);
+        put(104, {TNumber(40), {}}, TBytes(TString(65535, 'x') + '\xff' + "A"));
+        put(104, {TNumber(41), {}}, TBytes(TString(65535, 'x') + '\0' + "1"));
+        put(104, {TNumber(42), {}}, TBytes("null suffix"));
+        put(104, {TNumber(42), TBytes("")}, TBytes("empty suffix"));
+        const TBytes wide(TString(800 * 1024, 'x'));
+        for (ui64 id = 43; id <= 48; ++id) {
+            put(104, {TNumber(id), wide}, TBytes("wide"));
+        }
+        table(105, {N::String}, N::String);
+        put(105, {TRawTypeValue{}}, TBytes("null key"));
+        put(105, {TBytes("")}, TBytes("empty key"));
+        put(105, {TBytes("\\N")}, TBytes("literal backslash N"));
+        put(105, {TBytes("alpha")}, TBytes("alpha"));
+        put(105, {TBytes("alpha,")}, TBytes("alpha,"));
+        table(106, {N::Utf8, N::Datetime});
+        table(107, {N::Utf8, N::Utf8});
+        db.Update(107, NTable::ERowOp::Upsert, {TText("alpha"), {}}, {});
+        db.Update(107, NTable::ERowOp::Upsert, {TText("alpha"), TText("")}, {});
+        db.Update(107, NTable::ERowOp::Upsert, {TText(""), TText("alpha")}, {});
+        db.Update(107, NTable::ERowOp::Upsert, {TText("\u0085"), TText("\\u0085")}, {});
+        db.Update(107, NTable::ERowOp::Upsert, {TText(TString(1023, 'a') + "\\\\"), TText(TString("a\0b", 3))}, {});
+        table(108, {N::Uint64, N::Uint64, N::Utf8});
+        db.Update(108, NTable::ERowOp::Upsert, {TNumber(7), {}, {}}, {});
+        db.Update(108, NTable::ERowOp::Upsert, {TNumber(7), {}, TText("")}, {});
+        table(109, {N::Uint64}, N::Utf8);
+        db.Alter().SetFamilyBlobs(109, 0, Max<ui32>(), 256);
+        put(109, {TNumber(1)}, TText("C:\\data"));
+        put(109, {TNumber(2)}, TText("C:\\data" + TString(1024, 'x')));
+        put(109, {TNumber(3)}, TText("\u0085"));
+        put(109, {TNumber(4)}, TText("\\u0085"));
+        put(109, {TNumber(5)}, TText(TString(512, 'x')));
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+    }
+};
+
+TString PostDbPage(TDbMonEnv& env, TActorId proxy, TCgiParameters params, ui32 id = 0)
+{
+    if (id) {
+        params.emplace("TabletID", ToString(env.Tablet));
+        params.emplace("TableID", ToString(id));
+        params.emplace("MaxRows", "1");
+    }
+    TDbMonHttpRequest request(std::move(params));
+    NMonitoring::TMonService2HttpRequest mon(nullptr, &request, nullptr, nullptr, "/db", nullptr);
+    env.Env.Send(IEventHandle::Create(proxy, env.Edge, NActors::NewEvent<NMon::TEvHttpInfo>(mon)));
+    TStringStream body;
+    env.GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Get()->Output(body);
+    return body.Str();
 }
 
 } // namespace
@@ -519,7 +606,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             }
         };
         TDbMonEnv env;
-        env.SendSync(TDbMonRowsModel::MakeRows(3, 1));
+        env.SendSync(TDbMonRowsModel::MakeRows(3, 1025));
         TTestMon mon(env.Env.SingleSys(), env.Edge);
         env.Env.GetAppData().Mon = &mon;
         env.StartProxy();
@@ -544,12 +631,20 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         const NHttp::THeaders headers(first->Headers);
         const auto cookie = headers["Set-Cookie"].Before(';');
         UNIT_ASSERT(cookie.StartsWith("csrf_token=") && !cookie.After('=').empty());
-        const auto body = Attribute(first->Body, "data-query=\"", true);
-        const TString post = TStringBuilder() << "POST /tablets/db HTTP/1.1\r\nHost: localhost\r\n"
-            << "Cookie: ydb_session_id=session; " << cookie << "\r\nX-CSRF-Token: " << cookie.After('=') << "\r\n"
-            << "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
-        AssertRenderedWindow(TString(request(post)->Body), 1, 1);
-        request(post, Ydb::StatusIds::UNAUTHORIZED);
+        auto post = [&](TStringBuf body) -> TString {
+            return TStringBuilder() << "POST /tablets/db HTTP/1.1\r\nHost: localhost\r\n"
+                << "Cookie: ydb_session_id=session; " << cookie << "\r\nX-CSRF-Token: " << cookie.After('=') << "\r\n"
+                << "Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\nContent-Length: " << body.size() << "\r\n\r\n" << body;
+        };
+        const auto next = post(Attribute(first->Body, "data-query=\"", true));
+        AssertRenderedWindow(TString(request(next)->Body), 1, 1);
+        request(next, Ydb::StatusIds::UNAUTHORIZED);
+
+        TCgiParameters expand(Attribute(first->Body, "data-query='"));
+        expand.emplace("At", Attribute(first->Body, "data-key='"));
+        expand.emplace("Column", Attribute(first->Body, "data-column='"));
+        const auto value = request(post(expand.QuotedPrint()));
+        UNIT_ASSERT_STRING_CONTAINS(value->Body, TString(1025, 'x'));
         UNIT_ASSERT_STRING_CONTAINS(first->Body, "document.cookie.match");
         UNIT_ASSERT_STRING_CONTAINS(first->Body, "'X-CSRF-Token': csrfToken");
         env.Env.GetAppData().Mon = nullptr;
@@ -558,30 +653,19 @@ Y_UNIT_TEST_SUITE(TabletMon) {
     Y_UNIT_TEST(BrowseThroughProxy)
     {
         TDbMonEnv env;
+        env.SendSync(new NFake::TEvExecute{new TAddKeys});
         env.AddRowsAndCompact(150);
         const auto proxy = env.StartProxy();
-        auto post = [&](TCgiParameters params) {
-            TDbMonHttpRequest request(std::move(params));
-            NMonitoring::TMonService2HttpRequest mon(nullptr, &request, nullptr, nullptr, "/db", nullptr);
-            env.Env.Send(IEventHandle::Create(proxy, env.Edge, NActors::NewEvent<NMon::TEvHttpInfo>(mon)));
-            TStringStream body;
-            env.GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Get()->Output(body);
-            return body.Str();
-        };
-        TCgiParameters params{{"TabletID", ToString(env.Tablet)}, {"TableID", "101"}, {"MaxRows", "1"}};
-        const auto first = post(params);
-        UNIT_ASSERT_STRING_CONTAINS(first, "<div data-db-page>");
+        const auto first = PostDbPage(env, proxy, {}, 101);
+        UNIT_ASSERT_STRING_CONTAINS(first, "<div data-db-page-v2>");
         AssertRenderedWindow(first, 0, 1);
-        AssertRenderedWindow(post(TCgiParameters(Attribute(first, "data-query=\"", true))), 1, 1);
-        UNIT_ASSERT_STRING_CONTAINS(post({{"TabletID", ToString(env.Tablet)}, {"TableID", "107"}, {"Lookup", "Exact"},
-            {"KeyPart", ""}, {"KeyPart", "alpha"}}), "<td></td><td>alpha</td>");
+        AssertRenderedWindow(PostDbPage(env, proxy, TCgiParameters(Attribute(first, "data-query=\"", true))), 1, 1);
+        UNIT_ASSERT_STRING_CONTAINS(PostDbPage(env, proxy, {{"KeyPart", ""}, {"KeyPart", "alpha"}, {"Lookup", "Exact"}}, 107), "<td></td><td>alpha</td>");
         UNIT_ASSERT_STRING_CONTAINS(env.Request("Key=,alpha&Lookup=Exact", 107), "<td>alpha</td><td><i>&lt;null&gt;</i></td>");
-        const auto sensitive = post({{"TabletID", ToString(env.Tablet)}, {"TableID", "103"}, {"Lookup", "Exact"},
-            {"KeyPart", "private-key"}});
+        const auto sensitive = PostDbPage(env, proxy, {{"KeyPart", "private-key"}, {"Lookup", "Exact"}}, 103);
         UNIT_ASSERT_STRING_CONTAINS(sensitive, "&lt;HIDDEN VALUE&gt;");
         UNIT_ASSERT(!sensitive.Contains("private-key"));
-        params.emplace("unused", TString(5 * 1024 * 1024, 'x'));
-        UNIT_ASSERT_STRING_CONTAINS(post(params), "POST form too large");
+        UNIT_ASSERT_STRING_CONTAINS(PostDbPage(env, proxy, {{"unused", TString(5 * 1024 * 1024, 'x')}}, 101), "POST form too large");
     }
 
     Y_UNIT_TEST(ResumeAcrossDeletedKeys)
@@ -660,6 +744,158 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         }
     }
 
+    Y_UNIT_TEST(ExpandThroughProxy)
+    {
+        TDbMonEnv env;
+        env.SendSync(new NFake::TEvExecute{new TAddKeys});
+        const auto proxy = env.StartProxy();
+        auto post = [&](TCgiParameters params, ui32 id = 102) {
+            return PostDbPage(env, proxy, std::move(params), id);
+        };
+        const auto limited = post({{"MaxString", "3"}});
+        UNIT_ASSERT_STRING_CONTAINS(limited, "<td>,\\0a</td>");
+        UNIT_ASSERT_STRING_CONTAINS(limited, "data-column='3'>Show value</button>");
+        const auto key = RowKey(post({}));
+        const auto second = post({{"After", key}});
+        AssertRenderedWindow(second, 2, 1);
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", key}, {"Column", "1"}}), TString(1598, 'a'));
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", key}, {"Column", "3"}}), "<span id='db-value' data-utf8>CmZpcnN0ICBsaW5lCjxhPiZ4");
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", key}, {"Column", "3"}}, 101), "Invalid page key");
+        const auto utf8 = RowKey(second);
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", utf8}, {"Column", "3"}}), "data-next='65535'");
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", utf8}, {"Column", "3"}, {"ValueOffset", "65535"}}), "data-utf8>w6k=</span>");
+        UNIT_ASSERT_STRING_CONTAINS(post({{"At", utf8}, {"Column", "3"}, {"ValueOffset", "65536"}}), "Invalid value offset");
+    }
+
+    Y_UNIT_TEST(ExpandEscapedKeysAndBytes)
+    {
+        TDbMonEnv env;
+        env.SendSync(new NFake::TEvExecute{new TAddKeys});
+        const auto longKey = env.Request("KeyPart=aaa&MaxRows=1", 107);
+        const auto query = "Column=1&At=" + RowKey(longKey);
+        UNIT_ASSERT_STRING_CONTAINS(env.Request(query, 107), "data-utf8>");
+        UNIT_ASSERT_STRING_CONTAINS(env.Request(query + "&EscapeKey=1", 107), TString(1023, 'a') + "\\\\\\\\</span>");
+        const auto literal = env.Request("KeyPart=%C2%85&KeyPart=%5Cu0085&Lookup=Exact", 107);
+        UNIT_ASSERT_STRING_CONTAINS(literal, literal.Contains("name='KeyPart'") ? "<td>\\u0085</td>" : "<td>\\\\u0085</td>");
+        for (const auto& [id, escaped, next] : {std::tuple{40, "\\377", "A"}, {41, "\\000", "1"}}) {
+            const auto boundary = "Column=3&At=" + RowKey(env.Request(TStringBuilder() << "Key=" << id << "&Lookup=Exact", 104));
+            const auto start = env.Request(boundary, 104);
+            UNIT_ASSERT_STRING_CONTAINS(start, "data-next='65536'");
+            UNIT_ASSERT_STRING_CONTAINS(start, TString(escaped) + "</span>");
+            UNIT_ASSERT_STRING_CONTAINS(env.Request(boundary + "&ValueOffset=65536", 104), TString(">") + next + "</span>");
+        }
+        auto page = env.Request("Key=43", 104);
+        const auto count = CountSubstrings(page, "<td>wide</td>");
+        UNIT_ASSERT_VALUES_EQUAL(count, 2);
+        UNIT_ASSERT(page.size() < 8 * 1024 * 1024);
+        AssertRenderedWindow(env.Follow(page, "Next"), 43 + count, count);
+        const auto html = env.Request("Key=private-key&Lookup=Exact", 103);
+        UNIT_ASSERT_STRING_CONTAINS(html, "<form id='go-form' method='post'");
+        UNIT_ASSERT(!html.Contains("private-key"));
+        UNIT_ASSERT(!html.Contains("data-key="));
+        UNIT_ASSERT(!html.Contains(">Show value</button>"));
+        UNIT_ASSERT_STRING_CONTAINS(html, "&lt;HIDDEN VALUE&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(html, TString(1024, 'x'));
+        UNIT_ASSERT(!html.Contains(TString(1025, 'x')));
+    }
+
+    Y_UNIT_TEST(InlineAndExpandedUtf8Values)
+    {
+        TDbMonEnv env;
+        env.SendSync(new NFake::TEvExecute{new TAddKeys});
+        env.SendSync(new NFake::TEvCompact(109));
+        env.WaitFor<NFake::TEvCompacted>();
+        const auto html = env.Request({}, 109);
+        UNIT_ASSERT_STRING_CONTAINS(html, "<td>C:\\data</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "<td><span data-utf8>woU=</span></td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "<td>\\u0085</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "<td>5</td><td><button data-column='2'>Show value</button>");
+        const auto external = env.Request("Key=5&Lookup=Exact", 109);
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=2&At=" + RowKey(external), 109), "data-utf8>eHh4eHh4eHh4");
+        const auto expanded = env.Request("Column=2&At=" + RowKey(html), 109);
+        UNIT_ASSERT_STRING_CONTAINS(expanded, "data-utf8>QzpcZGF0YX");
+    }
+
+    Y_UNIT_TEST(ExpandOnlyRequestedCell)
+    {
+        TDbMonEnv env;
+        env.SendSync(TDbMonRowsModel::MakeRows(3, 1024));
+        UNIT_ASSERT_STRING_CONTAINS(env.Request(), TString(1024, 'x'));
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("MaxString=3"), "<td>xxx</td>");
+        env.SendSync(TDbMonRowsModel::MakeRows(3, 1025));
+        const auto preview = env.Request("MaxRows=1&MaxString=32");
+        const TString prefix = "<td>" + TString(32, 'x') + "</td>";
+        UNIT_ASSERT_STRING_CONTAINS(preview, prefix);
+        UNIT_ASSERT_STRING_CONTAINS(env.Follow(preview, "Next"), prefix);
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("MaxString=4096"), "<td>" + TString(1024, 'x') + "</td>");
+        auto html = env.Request("MaxRows=1");
+        UNIT_ASSERT(!html.Contains(TString(1025, 'x')));
+        UNIT_ASSERT_STRING_CONTAINS(html, ">Show value</button>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "&lt;HIDDEN VALUE&gt;");
+        auto key = RowKey(html);
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=20"), "Invalid page parameters.");
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=20&Lookup=Exact&At=" + key), "Invalid page parameters.");
+        auto read = [&] { return env.Request("Column=20&At=" + key); };
+        UNIT_ASSERT_STRING_CONTAINS(read(), TString(1025, 'x'));
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=21&At=" + key), "<span id='db-value-status'>Value unavailable.</span>");
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=20&At=" + key + "AAAA"), "<span id='db-value-status'>Invalid page key.</span>");
+        env.SendSync(TDbMonRowsModel::MakeRows(1, 7));
+        UNIT_ASSERT_STRING_CONTAINS(read(), ">xxxxxxx</span>");
+        env.SendSync(TDbMonRowsModel::MakeRows(1, 0, 1));
+        UNIT_ASSERT_STRING_CONTAINS(read(), "Row no longer exists");
+        AssertRenderedWindow(env.Follow(html, "Next"), 1, 1);
+    }
+
+    Y_UNIT_TEST(ExpandUnderMemoryLimit)
+    {
+        TDbMonEnv env;
+        env.SendSync(TDbMonRowsModel::MakeRows(2, 2048));
+        const auto overwritten = RowKey(env.Request("Key=0&Lookup=Exact"));
+        const auto cold = RowKey(env.Request("Key=1&Lookup=Exact"));
+        env.AddRowsAndCompact(2, 256 * 1024);
+        env.SendSync(new NFake::TEvExecute{new TDbMonRowsModel::TTxAddRows(1, 2048, 0, 'y')});
+        env.SetSharedCacheLimit(0);
+        env.LimitMemory();
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=20&At=" + overwritten), TString(2048, 'y'));
+        UNIT_ASSERT_STRING_CONTAINS(env.Request("Column=20&At=" + cold),
+            "<span id='db-value-status'>Tablet read exceeded the transaction memory limit.</span>");
+    }
+
+    Y_UNIT_TEST(ExpandInChunks)
+    {
+        TDbMonEnv env;
+        constexpr ui32 chunk = 64 * 1024;
+        env.SendSync(TDbMonRowsModel::MakeRows(1, chunk + 7));
+        const auto query = "Column=20&At=" + RowKey(env.Request());
+        const auto first = env.Request(query);
+        UNIT_ASSERT_C(first.size() < chunk + 256, first.size());
+        UNIT_ASSERT_STRING_CONTAINS(first, TString(chunk, 'x'));
+        UNIT_ASSERT_STRING_CONTAINS(first, "data-next='65536'");
+        const auto last = env.Request(query + "&ValueOffset=65536");
+        UNIT_ASSERT_STRING_CONTAINS(last, ">xxxxxxx</span>");
+        UNIT_ASSERT(!last.Contains("data-next"));
+        for (auto offset : {"bad", "-1", "65543", "4294967295"}) {
+            UNIT_ASSERT_STRING_CONTAINS(env.Request(query + "&ValueOffset=" + offset), "Invalid value offset");
+        }
+
+        // C escaping followed by HTML escaping turns each quote into seven bytes.
+        env.SendSync(new NFake::TEvExecute{new TDbMonRowsModel::TTxAddRows(1, 12 * 1024 * 1024, 0, '"')});
+        const auto quotes = env.Request(query);
+        UNIT_ASSERT_C(quotes.size() < 7 * chunk + 256, quotes.size());
+        UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(quotes, "&quot;"), chunk);
+        UNIT_ASSERT_STRING_CONTAINS(quotes, "data-next='65536'");
+
+        env.SendSync(TDbMonRowsModel::MakeRows(1, 7));
+        const auto shorter = env.Request(query + "&ValueOffset=65536");
+        UNIT_ASSERT_STRING_CONTAINS(shorter, "id='db-value-status'");
+        UNIT_ASSERT(!shorter.Contains("id='db-value'"));
+        env.SendSync(TDbMonRowsModel::MakeRows(1, 0, 1));
+        const auto deleted = env.Request(query + "&ValueOffset=65536");
+        UNIT_ASSERT_STRING_CONTAINS(deleted, "id='db-value-status'");
+        UNIT_ASSERT_STRING_CONTAINS(deleted, "Row no longer exists.");
+        UNIT_ASSERT(!deleted.Contains("id='db-value'"));
+    }
+
     Y_UNIT_TEST(PageLargeInlineValues)
     {
         for (bool separate : {false, true}) {
@@ -675,7 +911,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             const auto bytes = env.GetExecutorCumulativeCounter("TxReadBytes") - before;
             UNIT_ASSERT_VALUES_EQUAL_C(GetOffsetScanDataSteps(first), 4, "Read " << bytes << " bytes");
             UNIT_ASSERT_C(bytes > 0 && bytes < 12 * 512 * 1024, "Unexpected read size: " << bytes);
-            UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(first, "<td>" + TString(1024, 'x') + "</td>"), 4);
+            UNIT_ASSERT_VALUES_EQUAL(CountSubstrings(first, ">Show value</button>"), 4);
             const auto next = env.Follow(first, "Next");
             AssertRenderedWindow(next, 4, 4);
             const auto prev = env.Follow(next, "Prev");

@@ -637,6 +637,14 @@ namespace NDiscoveryPrivate {
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
         }
 
+        void PassAway() override {
+            if (IsBridgeMode(ActorContext())) {
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+                    MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
+            }
+            TActor::PassAway();
+        }
+
         void WakeupOnInitialization() {
             EraseIf(AwaitingRequests, [](const auto& request) { return request.Waiter.Cancelled(); });
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());

@@ -184,6 +184,58 @@ TString TEvPrivate::TEvResolveSecretsResult::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvResolveBootstrapStorageResult::TEvResolveBootstrapStorageResult(ui64 rid,
+        TBootstrapStorage&& storage, const TString& accessKeyIdSecretName,
+        const TString& secretAccessKeySecretName)
+    : ReplicationId(rid)
+    , Storage(std::move(storage))
+    , AccessKeyIdSecretName(accessKeyIdSecretName)
+    , SecretAccessKeySecretName(secretAccessKeySecretName)
+    , Success(true)
+    , LocationResolved(true)
+{
+}
+
+TEvPrivate::TEvResolveBootstrapStorageResult::TEvResolveBootstrapStorageResult(ui64 rid,
+        const TString& error, const std::optional<TBootstrapStorage>& location)
+    : ReplicationId(rid)
+    , Storage(location.value_or(TBootstrapStorage()))
+    , Success(false)
+    , Error(error)
+    , LocationResolved(location.has_value())
+{
+}
+
+bool TEvPrivate::TEvResolveBootstrapStorageResult::IsSuccess() const {
+    return Success;
+}
+
+TString TEvPrivate::TEvResolveBootstrapStorageResult::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Bucket: " << Storage.Bucket
+        << " Success: " << Success
+        << " Error: " << Error
+    << " }";
+}
+
+TEvPrivate::TEvBootstrapMarkerVerified::TEvBootstrapMarkerVerified(ui64 rid, const TString& error)
+    : ReplicationId(rid)
+    , Error(error)
+{
+}
+
+bool TEvPrivate::TEvBootstrapMarkerVerified::IsSuccess() const {
+    return !Error;
+}
+
+TString TEvPrivate::TEvBootstrapMarkerVerified::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Error: " << Error
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }

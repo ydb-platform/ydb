@@ -9,6 +9,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <algorithm>
 #include <util/charset/utf8.h>
+#include <util/charset/wide_specific.h>
 #include <util/string/escape.h>
 #include <library/cpp/html/pcdata/pcdata.h>
 
@@ -47,19 +48,30 @@ TStringBuf ReadParams(const NMon::TEvRemoteHttpInfo& request, TCgiParameters& cg
         return {};
     }
     const auto& post = request.ExtendedQuery->GetPostParams();
+    // Allow four escape characters per key byte plus form names, key markers and controls.
     if (post.size() > 1024) {
         return "POST form too large.";
     }
-    size_t remaining = MaxCursorSize + 16 * 1024;
+    size_t remaining = 4 * MaxManualKeyBytes + 16 * 1024;
+    size_t keyBytes = 0;
     for (const auto& param : post) {
         const auto bytes = param.GetKey().size() + param.GetValue().size();
         if (bytes > remaining) {
             return "POST form too large.";
         }
         remaining -= bytes;
+        if (param.GetKey() == "Key" || param.GetKey() == "KeyPart" ||
+            (param.GetKey() == "EscapedKeyPart" && param.GetValue() != "\\N" && param.GetValue() != "\\E")) {
+            keyBytes += param.GetValue().size();
+        }
+    }
+    if (keyBytes > 4 * MaxManualKeyBytes) {
+        return "Key too large.";
     }
     static constexpr TStringBuf fields[] = {
+        "EscapedKeyPart",
         "TableID", "FollowerID", "MaxRows", "RowsOffset", "MaxString", "Key", "KeyPart", "Lookup",
+        "At",
         "After", "Before", "TraceOffsetScan", "DisableOffsetScanPrecharge",
     };
     for (const auto& param : post) {
@@ -68,6 +80,35 @@ TStringBuf ReadParams(const NMon::TEvRemoteHttpInfo& request, TCgiParameters& cg
         }
     }
     return {};
+}
+
+// The monitoring wrapper may serve HTML without a charset.
+IOutputStream& RenderText(IOutputStream& out, TStringBuf text, bool escapeControls = false) {
+    const auto html = EncodeHtmlPcdata(text);
+    const auto* pos = reinterpret_cast<const unsigned char*>(html.data());
+    const auto* end = pos + html.size();
+    while (pos < end) {
+        const auto* start = pos;
+        while (pos < end && *pos < 128 && (!escapeControls || (*pos >= 32 && *pos != '\\'))) {
+            ++pos;
+        }
+        out.Write(start, pos - start);
+        if (pos < end) {
+            wchar32 code;
+            size_t len;
+            SafeReadUTF8Char(code, len, pos, end);
+            // HTML remaps numeric references in the C1 range to Windows-1252.
+            if (code == '\\') {
+                out << "\\\\";
+            } else if (code < 0xA0) {
+                out << (code < 32 ? "\\x" : "\\u00") << (code < 16 ? "0" : "") << IntToString<16>(ui32(code));
+            } else {
+                out << "&#" << ui32(code) << ";";
+            }
+            pos += len ? len : 1;
+        }
+    }
+    return out;
 }
 
 TString KeyPrefix(const TTableInfo& table) {
@@ -134,42 +175,70 @@ bool DecodeKey(const TTableInfo& table, const TString& prefix, TStringBuf token,
     return true;
 }
 
-void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParameters& base, ui32 limit) {
+void RenderControls(IOutputStream& out, const TTableInfo& table, const TCgiParameters& base, TConstArrayRef<TString> values, ui32 limit, bool allowResize) {
     out << "<div class='alert alert-info'><b>Live data.</b> Rows may change between pages.</div>"
         << "<form id='go-form' method='post' class='form-inline' data-query='" << base.QuotedPrint() << "'>";
-    for (auto id : table.KeyColumns) {
+    for (size_t i = 0; i < table.KeyColumns.size(); ++i) {
+        const auto id = table.KeyColumns[i];
         const auto& column = table.Columns.at(id);
+        const auto type = column.PType.GetTypeId();
+        const bool string = type == N::String || type == N::Utf8;
         out << "<label for='key" << id << "'>" << EncodeHtmlPcdata(column.Name) << "</label> "
             << "<input class='form-control input-sm' type='" << (column.IsSensitive ? "password" : "text")
-            << "' name='KeyPart' id='key" << id << "'> ";
+            << "' name='EscapedKeyPart'"
+            << (string ? " placeholder='Text with C escapes'" : "")
+            << " id='key" << id << "' value='";
+        if (!column.IsSensitive && i < values.size()) {
+            RenderText(out, values[i]);
+        }
+        out << "'> ";
     }
     out << "<button type='submit' class='btn btn-primary btn-sm' value='exact'>Find one row</button> "
            "<button type='submit' class='btn btn-default btn-sm' value='browse'>Browse from here</button>"
-           "<input type='hidden' name='MaxRows' value='" << limit << "'></form>";
+           " &nbsp; <label for='page-size'>Rows per page</label> <select class='form-control input-sm' id='page-size'"
+        << (allowResize ? "" : " disabled") << ">";
+    constexpr ui32 sizes[] = {10, 25, 50, MaxPageRows};
+    for (ui32 size : sizes) {
+        out << "<option" << (size == limit ? " selected" : "") << ">" << size << "</option>";
+    }
+    if (std::ranges::find(sizes, limit) == std::end(sizes)) {
+        out << "<option selected>" << limit << "</option>";
+    }
+    out << "</select><p class='help-block'>Find one row requires an exact key match. "
+           "Browse starts at the entered key or the next higher key. "
+           "Use <code>\\N</code> for NULL. When browsing, blank trailing fields after the first mean NULL. Use <code>\\E</code> for an empty string suffix.</p></form>";
 }
 
 constexpr TStringBuf PageScript = R"js(
-<script>
+<script id="db-script">
 (function bindPage() {
     for (const container of document.querySelectorAll('.container')) {
         container.classList.replace('container', 'container-fluid');
         container.style.paddingInline = '5%';
     }
     const form = document.getElementById('go-form');
+    const size = document.getElementById('page-size');
     const nav = document.getElementById('db-nav');
+    function post(params) {
+        const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
+        return fetch('db', {
+            method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
+        });
+    }
     async function navigate(params) {
-        const page = form.closest('[data-db-page]');
+        const page = form.closest('[data-db-page-v2]');
         page.inert = true;
         let next;
         try {
-            // A query-only tablet cannot interpret the POST. Never display its first row as a match.
-            const csrfToken = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]*)/)?.[1] || '';
-            const response = await fetch('db', {
-                method: 'POST', headers: {'X-CSRF-Token': csrfToken}, body: params
-            });
+            const response = await post(params);
             const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-            next = doc.querySelector('[data-db-page]');
+            next = doc.querySelector('[data-db-page-v2], [data-db-page]');
             if (!response.ok || !next) throw new Error();
+            // During an upgrade the other tablet may accept different form fields.
+            if (next.querySelector('#go-form') &&
+                doc.getElementById('db-script')?.textContent !== document.getElementById('db-script').textContent) {
+                throw new Error();
+            }
         } catch {
             next = document.createElement('div');
             const restart = document.createElement('a');
@@ -177,13 +246,22 @@ constexpr TStringBuf PageScript = R"js(
             restart.textContent = 'Restart browsing';
             next.append('Could not load a compatible table page. ', restart);
         }
+        const exhausted = next.querySelector('#db-exhausted');
+        if (exhausted) {
+            nav.querySelector('#db-exhausted')?.remove();
+            nav.prepend(exhausted);
+            page.inert = false;
+            return;
+        }
         const table = page.querySelector('table.table-sortable');
         const settings = table.config?.originalSettings;
         if (settings) {
             const sorter = window.jQuery(table);
             // The filter widget finishes asynchronously and still needs the old table config.
             if (table.config.widgetOptions.filter_initialized) sorter.trigger('destroy');
-            else sorter.one('filterInit', () => queueMicrotask(() => sorter.trigger('destroy')));
+            else sorter.one('filterInit', () => queueMicrotask(() => {
+                if (!table.isConnected) sorter.trigger('destroy');
+            }));
         }
         page.replaceWith(next);
         if (next.querySelector('#go-form')) bindPage();
@@ -193,8 +271,30 @@ constexpr TStringBuf PageScript = R"js(
     form.onsubmit = event => {
         event.preventDefault();
         const params = new URLSearchParams(form.dataset.query);
-        for (const [name, value] of new FormData(form)) params.append(name, value);
-        if (event.submitter?.value !== 'browse') params.set('Lookup', 'Exact');
+        const parts = new FormData(form).getAll('EscapedKeyPart');
+        if (event.submitter?.value === 'browse') {
+            while (parts.length > 1 && !parts[parts.length - 1]) parts.pop();
+        } else {
+            params.set('Lookup', 'Exact');
+        }
+        for (const value of parts) params.append('EscapedKeyPart', value);
+        params.set('MaxRows', size.value);
+        navigate(params);
+    };
+    if (!size.disabled && window.jQuery) {
+        // Only the original first row has a resize cursor.
+        const table = window.jQuery(form).closest('[data-db-page-v2]').find('table.table-sortable');
+        const first = table.find('tbody tr')[0];
+        table.on('tablesorter-initialized sortEnd filterEnd', () => {
+            size.disabled = table.find('tbody tr:visible')[0] !== first;
+            size.title = size.disabled ? 'Restore the first row by clearing the filter or sort to resize.' : '';
+        });
+    }
+    size.onchange = () => {
+        // Keep edits locally and apply the new size on the next form submission.
+        if ([...form.querySelectorAll('input')].some(input => input.value !== input.defaultValue)) return;
+        const params = new URLSearchParams(nav.dataset.resize);
+        params.set('MaxRows', size.value);
         navigate(params);
     };
     for (const button of nav.querySelectorAll('button[data-query]')) {
@@ -203,23 +303,56 @@ constexpr TStringBuf PageScript = R"js(
 })();
 </script>)js";
 
+TStringBuf ValidateEscapes(TStringBuf text) {
+    // UnescapeC accepts unknown escapes and unpaired surrogates.
+    for (auto slash = text.find('\\'); slash != TStringBuf::npos; slash = text.find('\\')) {
+        text.Skip(slash);
+        const auto len = UnescapeCCharLen(text.data(), text.end());
+        if (len == 1 || (len == 2 && TStringBuf("xuU").Contains(text[1]))) {
+            return "Incomplete escape in key.";
+        }
+        const auto escape = text.Head(len);
+        text.Skip(len);
+        if (len == 2 && !TStringBuf("abfnrtv01234567\\\"'?").Contains(escape[1])) {
+            return "Unsupported escape in key.";
+        }
+        if (escape[1] == 'u' || escape[1] == 'U') {
+            const auto code = IntFromString<ui32, 16>(escape.SubStr(2));
+            if (len == 6 && IsW16SurrogateLead(code)) {
+                if (!text.StartsWith("\\u") || UnescapeCCharLen(text.data(), text.end()) != 6 ||
+                    !IsW16SurrogateTail(IntFromString<ui16, 16>(text.SubStr(2, 4)))) {
+                    return "Invalid Unicode escape in key.";
+                }
+                text.Skip(6);
+            } else if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+                return "Invalid Unicode escape in key.";
+            }
+        }
+    }
+    return {};
+}
+
 TStringBuf ParseKey(const TTableInfo& table, const TCgiParameters& cgi, bool exact, TSerializedCellVec& key) {
     TVector<TString> values;
-    if (cgi.Has("KeyPart")) {
-        const auto count = cgi.NumOfValues("KeyPart");
-        if (cgi.Has("Key") || count > table.KeyColumns.size() || (exact && count != table.KeyColumns.size())) {
+    // Existing KeyPart clients send literal strings, including backslashes.
+    const bool escaped = cgi.Has("EscapedKeyPart");
+    if (escaped || cgi.Has("KeyPart")) {
+        const TStringBuf field = escaped ? "EscapedKeyPart" : "KeyPart";
+        const auto count = cgi.NumOfValues(field);
+        if (cgi.Has("Key") || (escaped && cgi.Has("KeyPart")) ||
+            count > table.KeyColumns.size() || (exact && count != table.KeyColumns.size())) {
             return "Invalid key components.";
         }
-        for (const auto& value : cgi.Range("KeyPart")) {
+        for (const auto& value : cgi.Range(field)) {
             values.push_back(value);
         }
     } else {
-        // Legacy Key ignores empty fields. Only KeyPart represents positional empty strings.
+        // Legacy Key ignores empty fields.
         StringSplitter(cgi.Get("Key")).Split(',').SkipEmpty().Take(table.KeyColumns.size()).Collect(&values);
     }
 
     TVector<TCell> cells(table.KeyColumns.size());
-    // A blank browse suffix permits NULL for non-strings. Still parse empty strings in it.
+    // Literal KeyPart preserves empty strings even in a blank browse suffix.
     size_t required = values.size();
     while (!exact && required > 1 && values[required - 1].empty()) {
         --required;
@@ -227,6 +360,9 @@ TStringBuf ParseKey(const TTableInfo& table, const TCgiParameters& cgi, bool exa
     size_t bytes = 0;
     for (size_t i = 0; i < values.size(); ++i) {
         auto& value = values[i];
+        if (escaped && (i >= required || value == "\\N")) {
+            continue;
+        }
         auto number = [&](auto v) {
             if (TryFromString(value, v)) {
                 cells[i] = TCell::Make(v);
@@ -244,6 +380,14 @@ TStringBuf ParseKey(const TTableInfo& table, const TCgiParameters& cgi, bool exa
         case N::Uint64: number(ui64{}); break;
         case N::String:
         case N::Utf8:
+            if (escaped && i && value == "\\E") {
+                value.clear();
+            } else if (escaped) {
+                if (auto error = ValidateEscapes(value)) {
+                    return error;
+                }
+                value = UnescapeC(value);
+            }
             if (type == N::Utf8 && !IsUtf<StrictUTF8::Yes>(value)) return "Invalid or unsupported key value.";
             cells[i] = TCell(value.data(), value.size());
             break;
@@ -266,13 +410,12 @@ bool IsEscapedString(NScheme::TTypeId type) {
     return type == N::String || type == N::String4k || type == N::String2m || type == N::Yson;
 }
 
-IOutputStream& RenderValue(IOutputStream& out, TDbTupleRef tuple, size_t i, ui32 stringLimit) {
-    const auto& cell = tuple.Columns[i];
+IOutputStream& RenderValue(IOutputStream& out, const TCell& cell, const NTable::TColumn& column, ui32 stringLimit) {
     if (cell.IsNull()) {
         return out << "<i>&lt;null&gt;</i>";
     }
 
-    const auto type = tuple.Types[i].GetTypeId();
+    const auto type = column.PType.GetTypeId();
     if (IsEscapedString(type)) {
         return out << EncodeHtmlPcdata(EscapeC(cell.AsBuf().Head(stringLimit)));
     }
@@ -291,13 +434,17 @@ IOutputStream& RenderValue(IOutputStream& out, TDbTupleRef tuple, size_t i, ui32
         return out << "(" << first << "," << second << ")";
     }
     case N::Utf8:
+        if (column.KeyOrder != Max<ui32>()) {
+            return RenderText(out, cell.AsBuf(), true);
+        }
+        [[fallthrough]];
     case N::Json:
         return out << EncodeHtmlPcdata(cell.AsBuf());
     case N::JsonDocument: return out << "(JsonDocument) " << EncodeHtmlPcdata(NBinaryJson::SerializeToJson(cell.AsBuf()));
     case N::DyNumber: return out << "(DyNumber) " << NDyNumber::DyNumberToString(cell.AsBuf());
     default:
         TString text;
-        DbgPrintValue(text, cell, tuple.Types[i]);
+        DbgPrintValue(text, cell, column.PType);
         return out << EncodeHtmlPcdata(text);
     }
 }
@@ -389,7 +536,7 @@ public:
             return reply(TStringBuilder() << "<div data-db-page>" << message << " <a href=\"db?" << base.QuotedPrint() << "\">Restart browsing</a></div>");
         };
         for (const auto& [name, value] : cgi) {
-            if (name != "KeyPart" && cgi.NumOfValues(name) > 1) {
+            if (name != "KeyPart" && name != "EscapedKeyPart" && cgi.NumOfValues(name) > 1) {
                 return error("Duplicate parameter.");
             }
         }
@@ -404,17 +551,19 @@ public:
         const bool reverse = cgi.Has("Before");
         const bool exact = cgi.Get("Lookup") == "Exact";
         const int boundaries = reverse + cgi.Has("After");
-        const bool hasKey = cgi.Has("Key") || cgi.Has("KeyPart");
+        const bool hasKey = cgi.Has("Key") || cgi.Has("KeyPart") || cgi.Has("EscapedKeyPart");
         if (exact && !hasKey) {
             return error("Invalid key components.");
         }
-        if (boundaries > 1 || (boundaries && hasKey)) {
+        const bool at = cgi.Has("At");
+        const int cursors = boundaries + at;
+        if (cursors > 1 || (cursors && hasKey)) {
             return error("Invalid page parameters.");
         }
         const TString prefix = KeyPrefix(*table);
         if (!Scan.Scheme) {
             Scan.Scheme = txc.DB.GetRowScheme(tableId);
-            if (boundaries && !DecodeKey(*table, prefix, cgi.Get(reverse ? "Before" : "After"), Scan.RequestKey)) {
+            if (cursors && !DecodeKey(*table, prefix, cgi.Get(reverse ? "Before" : at ? "At" : "After"), Scan.RequestKey)) {
                 return error("Invalid page key.");
             }
             if (hasKey) {
@@ -465,11 +614,12 @@ public:
                 row << "<tr>";
                 for (size_t i = 0; i < columns.size(); ++i) {
                     row << "<td>";
-                    if (table->Columns.at(columns[i]).IsSensitive) {
+                    const auto& column = table->Columns.at(columns[i]);
+                    if (column.IsSensitive) {
                         row << "<i>&lt;HIDDEN VALUE&gt;</i>";
                     } else if (iter->Row().GetCellOp(i) == NTable::ELargeObj::Inline &&
                                (tuple.Columns[i].Size() <= MaxInlineBytes || IsEscapedString(tuple.Types[i].GetTypeId()))) {
-                        RenderValue(row, tuple, i, stringLimit);
+                        RenderValue(row, tuple.Columns[i], column, stringLimit);
                     } else {
                         row << "<i>Large value omitted</i>";
                     }
@@ -516,8 +666,24 @@ public:
             return false;
         }
 
+        const auto cells = Scan.RequestKey.GetCells();
+        TVector<TString> values(hasKey ? cells.size() : 0);
+        for (size_t i = 0; i < values.size(); ++i) {
+            const auto& cell = cells[i];
+            const auto& type = table->Columns.at(table->KeyColumns[i]).PType;
+            if (cell.IsNull()) {
+                values[i] = "\\N";
+            } else if (i && !cell.Size()) {
+                values[i] = "\\E";
+            } else if (type.GetTypeId() == N::Utf8 && cell.AsBuf().find_first_of(TStringBuf("\\\r\n\0", 4)) == TStringBuf::npos) {
+                values[i] = cell.AsBuf();
+            } else {
+                // Canonical numbers keep resize requests within the key input budget.
+                DbgPrintValue(values[i], cell, type);
+            }
+        }
         TStringStream out;
-        out << "<div data-db-page><h3>" << table->Id << ":" << EncodeHtmlPcdata(table->Name) << "</h3>";
+        out << "<div data-db-page-v2><h3>" << table->Id << ":" << EncodeHtmlPcdata(table->Name) << "</h3>";
         auto params = base;
         params.emplace("MaxRows", ToString(limit));
         if (preview) {
@@ -527,19 +693,32 @@ public:
             Scan.FirstKey.swap(Scan.LastKey);
             Reverse(Scan.RenderedRows.begin(), Scan.RenderedRows.end());
         }
-        const bool seek = !exact && hasKey && !prefix.empty();
-        out << "<nav id='db-nav' aria-label='Table pages' style='position:sticky;top:0;z-index:2;background:white;padding:6px 0'>";
+        const bool seek = !exact && !values.empty() && !prefix.empty();
+        auto resize = params;
+        if (seek) {
+            for (const auto& value : values) {
+                resize.emplace("EscapedKeyPart", value);
+            }
+        } else if (!exact && Scan.FirstKey) {
+            resize.emplace("At", Scan.FirstKey);
+        }
+        out << "<nav id='db-nav' aria-label='Table pages' style='position:sticky;top:0;z-index:2;background:white;padding:6px 0'"
+            << " data-resize=\"" << resize.QuotedPrint() << "\">";
         auto button = [&](TStringBuf label, TStringBuf icon, const TCgiParameters& query) {
             out << " <button type='button' class='btn btn-default btn-sm' data-query=\"" << query.QuotedPrint() << "\">"
                 << "<span class='glyphicon glyphicon-" << icon << "' aria-hidden='true'></span> " << label << "</button>";
         };
         if (Scan.RenderedRows.empty()) {
-            out << (exact ? "No matching row." : reverse ? "No earlier rows." : "No more rows.");
+            if (reverse || cgi.Has("After")) {
+                out << "<span id='db-exhausted' role='status'>" << (reverse ? "No earlier rows." : "No more rows.") << "</span>";
+            } else {
+                out << (exact ? "No matching row." : "No more rows.");
+            }
             if (seek) {
                 Scan.FirstKey = EncodeKey(prefix, Scan.RequestKey.GetBuffer());
             }
         }
-        if (boundaries || hasKey || !Scan.RenderedRows.empty()) {
+        if (cursors || hasKey || !Scan.RenderedRows.empty()) {
             button("First", "step-backward", params);
         }
         // Only check for more rows when the operator asks for them.
@@ -558,7 +737,8 @@ public:
         }
         out << "</nav>";
 
-        RenderControls(out, *table, base, limit);
+        const bool allowResize = !exact && ((!cursors && values.empty()) || (Scan.FirstKey && Scan.LastKey));
+        RenderControls(out, *table, base, values, limit, allowResize);
 
         out << "<div style='overflow-x:auto'><table class='table table-sortable'><thead><tr>";
         for (auto id : columns) {

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "analysis.h"
+#include "format/replay.h"
+
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
 #include <ydb/library/actors/core/actorsystem.h>
@@ -9,7 +12,7 @@
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
-#include <library/cpp/json/json_value.h>
+using TReplayPtr = std::shared_ptr<const NKikimrKqp::TQueryReplay>;
 
 struct TQueryReplayConfig {
     TString Cluster;
@@ -19,6 +22,10 @@ struct TQueryReplayConfig {
     ui32 ActorSystemThreadsCount = 5;
     TVector<TString> UdfFiles;
     TString QueryFile;
+    NQueryReplay::TAnalysisConfig Analysis;
+    TString AnalysisDst;
+    TString AnalysisImage;
+    NQueryReplay::TReplayOverrides Overrides;
     NActors::NLog::EPriority YqlLogLevel = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
 
@@ -55,6 +62,8 @@ enum EWriteType : ui32 {
 struct TTableWriteInfo {
     std::string WriteType;
     std::vector<std::string> WriteColumns;
+    // Keep the original list (including keys) for diagnostics and RETURNING.
+    std::vector<std::string> PlanColumns;
 
     constexpr bool operator==(const TTableWriteInfo& other) const {
         return std::tie(WriteType, WriteColumns) == std::tie(other.WriteType, other.WriteColumns);
@@ -106,9 +115,9 @@ struct TQueryReplayEvents {
     };
 
     struct TEvCompileRequest: public NActors::TEventLocal<TEvCompileRequest, EvCompileRequest> {
-        NJson::TJsonValue ReplayDetails;
+        TReplayPtr ReplayDetails;
 
-        TEvCompileRequest(NJson::TJsonValue replayDetails)
+        explicit TEvCompileRequest(TReplayPtr replayDetails)
             : ReplayDetails(std::move(replayDetails))
         {
         }
@@ -128,8 +137,6 @@ struct TQueryReplayEvents {
         }
     };
 };
-
-THashMap<TString, NYql::TKikimrTableMetadataPtr> ExtractStaticMetadata(const NJson::TJsonValue& data);
 
 NActors::IActor* CreateQueryCompiler(TIntrusivePtr<NKikimr::NKqp::TModuleResolverState> moduleResolverState,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, std::shared_ptr<NYql::IHTTPGateway> httpGateway,

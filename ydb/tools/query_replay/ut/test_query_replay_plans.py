@@ -14,6 +14,7 @@ from helpers import (
     TABLE_T1_INDEXED,
     YT_BINARY,
     assert_plan_ok,
+    assert_yt_ok,
     run_replay,
     table_meta,
     table_meta_encoded_proto,
@@ -110,7 +111,7 @@ def _xfail_both(query, reason, *, id):
     return tuple(_xfail(kind, query, reason, id=id) for kind in KINDS)
 
 
-# YT still compares MultiInsert; local ExtractTableStats drops it → no local plan signal.
+# YDBBUGS-1318. The replay plan may describe the RETURNING projection.
 INSERT_RETURNING_PLAN = {
     'query_id': 'plan-insert-returning',
     'query_text': 'INSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u) RETURNING id;',
@@ -124,13 +125,6 @@ INSERT_RETURNING_PLAN = {
 }
 
 KNOWN_FALSE_POSITIVE_CASES = (
-    _xfail(
-        'yt',
-        INSERT_RETURNING_PLAN,
-        'YDBBUGS-1318: YT flags MultiInsert write-column drift on INSERT RETURNING; '
-        'drop xfail after compare/normalize (local ignores MultiInsert entirely)',
-        id='insert-returning',
-    ),
     *_xfail_both(
         {
             'query_id': 'plan-update-indexes',
@@ -210,6 +204,51 @@ KNOWN_FALSE_POSITIVE_CASES = (
 
 
 class TestQueryReplayPlans:
+    def test_insert_returning_generated_key(self):
+        table = {
+            **TABLE_T1,
+            'Name': '/Root/Launch',
+            'Columns': [
+                {
+                    **TABLE_T1['Columns'][0],
+                    'DefaultKind': 2,  # DEFAULT_KIND_SEQUENCE
+                    'DefaultFromSequence': '/Root/Launch/_serial_column_id',
+                    'DefaultFromSequencePathId': {'OwnerId': 1, 'TableId': 3},
+                },
+                {'Name': 'context', 'Id': 2, 'Type': 'String', 'TypeId': 4097},
+            ],
+        }
+        output = assert_yt_ok({
+            'query_id': 'return-generated-id',
+            'query_text': "INSERT INTO Launch (context) VALUES ('{}') RETURNING id;",
+            'query_plan': json.dumps({'tables': [{
+                'name': '/Root/Launch',
+                'writes': [{'type': 'MultiInsert', 'columns': ['context', 'id']}],
+            }]}),
+            **table_meta(table),
+        })
+        assert 'recorded [context, id], replay [id]' in output, output
+
+    @pytest.mark.parametrize('columns', [['val'], ['val', 'id']])
+    def test_insert_returning_write_columns(self, columns):
+        plan = json.loads(INSERT_RETURNING_PLAN['query_plan'])
+        plan['tables'][0]['writes'][0]['columns'] = columns
+        query = {**INSERT_RETURNING_PLAN, 'query_plan': json.dumps(plan)}
+        assert_plan_ok('yt', query)
+
+    @pytest.mark.parametrize('returning', [' RETURNING id', ''])
+    def test_real_insert_write_mismatch(self, returning):
+        plan = json.loads(INSERT_RETURNING_PLAN['query_plan'])
+        plan['tables'][0]['writes'][0]['columns'] = ['other', 'id']
+        query = {
+            **INSERT_RETURNING_PLAN,
+            'query_text': f'INSERT INTO `/Root/t1` (id, val) VALUES (1u, 2u){returning};',
+            'query_plan': json.dumps(plan),
+        }
+        result = run_replay(YT_BINARY, query)
+        assert 'write_columns_mismatch' in result.stdout.splitlines(), result.stdout
+        assert 'table /Root/t1, recorded [other, id], replay [id' in result.stdout, result.stdout
+
     @pytest.mark.parametrize('kind', KINDS)
     @pytest.mark.parametrize('query', MATCHING_PLANS, ids=lambda q: q['query_id'])
     def test_matching_plans(self, query, kind):

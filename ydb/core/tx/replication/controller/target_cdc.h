@@ -53,6 +53,7 @@ private:
     struct TConfig;
 
     void Finish();
+    void PrepareImportPromotion();
     bool CanDetachWithoutStream() const override;
     IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const override;
     IActor* MakeStreamRemover(const TActorContext& ctx) const override;

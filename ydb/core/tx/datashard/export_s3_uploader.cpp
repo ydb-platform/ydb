@@ -9,6 +9,7 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
@@ -1256,6 +1257,13 @@ IActor* TS3Export::CreateUploader(const TActorId& dataShard, ui64 txId) const {
             Ydb::StatusIds::StatusCode status;
             TString error;
             FillTopicDescription(topic, pq.GetPersQueueGroup(), pq.GetSelf(), cdcStream.GetName(), status, error);
+
+            // Save only configured quotas, even if an explicit total equals the derived rate.
+            topic.clear_partition_consumer_read_speed_bytes_per_second();
+            if (!pq.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasReadSpeedInBytesPerSecond()) {
+                topic.clear_partition_total_read_speed_bytes_per_second();
+            }
+
             // Unnecessary fields
             topic.clear_self();
             topic.clear_topic_stats();

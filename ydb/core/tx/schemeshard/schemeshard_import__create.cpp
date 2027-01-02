@@ -16,6 +16,7 @@
 #include <ydb/public/api/protos/ydb_import.pb.h>
 #include <ydb/public/api/protos/ydb_issue_message.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 #include <ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
 
@@ -1391,7 +1392,7 @@ private:
         return true;
     }
 
-    void CreateConsumers(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+    bool CreateConsumers(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         auto& item = importInfo.Items.at(itemIdx);
         item.SubState = ESubState::Proposed;
@@ -1404,7 +1405,13 @@ private:
 
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
 
-        Send(Self->SelfId(), CreateConsumersPropose(Self, txId, importInfo, item));
+        auto propose = CreateConsumersPropose(Self, txId, importInfo, item, error);
+        if (!propose) {
+            return false;
+        }
+
+        Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     void AllocateTxId(TImportInfo& importInfo, ui32 itemIdx) {
@@ -2078,7 +2085,26 @@ private:
                     return CancelAndPersist(db, importInfo, msg.ItemIdx,
                         "A replica placeholder requires a row table backup", "invalid table scheme");
                 }
-                item.ReplicationConfig = Self->Tables.at(path.Base()->PathId)->ReplicationConfig();
+                const auto& config = Self->Tables.at(path.Base()->PathId)->ReplicationConfig();
+                const auto& expected = config.GetExpectedChangefeedEnabled();
+                for (const auto& entry : item.Changefeeds.GetChangefeeds()) {
+                    const auto& feed = entry.GetChangefeed();
+                    const auto it = expected.find(feed.name());
+                    if (it == expected.end()) {
+                        continue;
+                    }
+
+                    using TFeed = Ydb::Table::ChangefeedDescription;
+                    const auto state = it->second ? TFeed::STATE_ENABLED : TFeed::STATE_DISABLED;
+                    if (feed.state() != state) {
+                        return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                            TStringBuilder() << "State of changefeed '" << feed.name() << "' changed between discovery and backup",
+                            "incompatible changefeed state");
+                    }
+                }
+
+                item.ReplicationConfig = config;
+                item.ReplicationConfig->ClearExpectedChangefeedEnabled();
                 item.DstPathId = path.Base()->PathId;
                 Self->PersistImportItemDstPathId(db, *importInfo, msg.ItemIdx);
             }
@@ -2479,7 +2505,11 @@ private:
                         CancelAndPersist(db, importInfo, i, error, "creation changefeed failed");
                     }
                 } else {
-                    CreateConsumers(*importInfo, i, txId);
+                    TString error;
+                    if (!CreateConsumers(*importInfo, i, txId, error)) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        CancelAndPersist(db, importInfo, i, error, "creation of changefeed consumers failed");
+                    }
                 }
                 itemIdx = i;
                 break;

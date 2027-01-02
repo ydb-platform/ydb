@@ -383,6 +383,8 @@ message TTableReplicationConfig {
     // Empty is a mismatch; SnapshotFeedsKnown tells that apart from never enumerated.
     repeated TAsyncReplicationFeed SnapshotReplicationFeeds = 6;
     optional bool SnapshotFeedsKnown = 7 [default = false];
+    // Only on WAITING_IMPORT placeholders. Check the backup against discovery before replacing the table.
+    map<string, bool> ExpectedChangefeedEnabled = 8;
 }
 
 message TTableIncrementalBackupConfig {

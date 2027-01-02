@@ -9,7 +9,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
 
 #include <google/protobuf/util/message_differencer.h>
@@ -33,6 +32,14 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
     const auto& from = source.GetPartitionConfig();
     auto& to = *destination.MutablePartitionConfig();
     *to.MutableReadQuota() = from.GetReadQuota();
+    if (from.HasReadSpeedInBytesPerSecond()) {
+        to.SetReadSpeedInBytesPerSecond(from.GetReadSpeedInBytesPerSecond());
+        to.SetReadBurstBytes(from.GetReadBurstBytes());
+    }
+    if (from.HasReadSpeedInMessagesPerSecond()) {
+        to.SetReadSpeedInMessagesPerSecond(from.GetReadSpeedInMessagesPerSecond());
+        to.SetReadBurstMessages(from.GetReadBurstMessages());
+    }
     if (from.HasWriteSpeedInBytesPerSecond()) {
         to.SetWriteSpeedInBytesPerSecond(from.GetWriteSpeedInBytesPerSecond());
     }
@@ -59,42 +66,6 @@ void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& 
 }
 
 } // anonymous namespace
-
-bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
-        const Ydb::Table::ChangefeedDescription& expected) const
-{
-    const auto& feeds = table.GetChangefeedDescriptions();
-    const auto feed = FindIf(feeds, [&](const auto& item) { return item.GetName() == expected.name(); });
-    if (feed == feeds.end()) {
-        return false;
-    }
-
-    Ydb::Table::ChangefeedDescription actual;
-    feed->SerializeTo(actual);
-    return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
-}
-
-bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic) {
-    const auto& partitions = topic.GetPartitions();
-    if (partitions.empty()
-        || topic.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-    {
-        return false;
-    }
-
-    THashSet<ui64> ids;
-    for (const auto& partition : partitions) {
-        const bool activeUnsplit = partition.GetActive()
-            && partition.GetParentPartitionIds().empty()
-            && partition.GetChildPartitionIds().empty();
-        const auto id = partition.GetPartitionId();
-        if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
         const Ydb::Table::ChangefeedDescription& source, TString& error)

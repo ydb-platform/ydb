@@ -55,7 +55,10 @@ public:
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();
 
-        const bool initialLoad = config.GetInitialScan();
+        const bool importCdc = config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT
+            && flags.GetEnableChangefeedsImport();
+
+        const bool initialLoad = config.GetInitialScan() || importCdc;
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials()
             && !source.HasIamCredentials()

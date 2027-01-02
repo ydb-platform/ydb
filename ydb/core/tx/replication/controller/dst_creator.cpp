@@ -6,6 +6,7 @@
 #include "util.h"
 #include "topic_mirror.h"
 #include "target_base.h"
+#include "target_cdc.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -19,6 +20,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/scheme_board/subscriber.h>
@@ -29,6 +31,7 @@
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/algorithm.h>
@@ -403,6 +406,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
+        for (const auto& [name, enabled] : ExpectedChangefeedEnabled) {
+            (*desc->MutableReplicationConfig()->MutableExpectedChangefeedEnabled())[name] = enabled;
+        }
 
         if (scheme.indexes_size()) {
             for (auto& index : *TxBody.MutableCreateIndexedTable()->MutableIndexDescription()) {
@@ -1465,8 +1471,14 @@ public:
     {
     }
 
-    void PrepareCdcChildren() {
-        PrepareCdcTable = true;
+    void PrepareCdcChildren(TConstArrayRef<TTargetCdcTopic*> children) {
+        PrepareCdcTable = InitialScan && !children.empty();
+        if (CreatePlaceholder) {
+            for (const auto* child : children) {
+                const auto& feed = child->GetCdc().GetSourceStream();
+                ExpectedChangefeedEnabled.emplace(feed.name(), feed.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            }
+        }
     }
 
     void Bootstrap() {
@@ -1577,6 +1589,7 @@ private:
     const bool Switchover;
     const bool CreatePlaceholder;
     bool PrepareCdcTable = false;
+    THashMap<TString, bool> ExpectedChangefeedEnabled;
     const TReplication::EState DesiredState;
     bool AttachImportedTopic = false;
     const TTopicMirrorSettings TopicMirror;
@@ -1753,10 +1766,8 @@ IActor* TTargetBase::MakeDstCreator(const TActorContext& ctx, bool probeOnly) co
         .ProbeOnly = probeOnly,
         .IndexTargets = std::move(indexTargets),
     });
-    if (GetKind() == ETargetKind::Table && replication->GetConfig().GetInitialScan()
-        && !replication->GetCdcChildren(GetId()).empty())
-    {
-        creator->PrepareCdcChildren();
+    if (GetKind() == ETargetKind::Table) {
+        creator->PrepareCdcChildren(replication->GetCdcChildren(GetId()));
     }
     return creator;
 }

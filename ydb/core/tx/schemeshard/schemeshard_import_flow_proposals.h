@@ -68,7 +68,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     TSchemeShard* ss,
     TTxId txId,
     const TImportInfo& importInfo,
-    TImportInfo::TItem& item
+    TImportInfo::TItem& item,
+    TString& error
 );
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTopicPropose(

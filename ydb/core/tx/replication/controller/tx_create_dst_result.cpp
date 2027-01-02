@@ -114,6 +114,11 @@ public:
                     target->SetDstPathId({});
                     target->SetDstState(TReplication::EDstState::Alter);
                 }
+            } else if (wasAltering && Replication->GetDesiredState() == TReplication::EState::Ready
+                && !Replication->GetCdcChildren(tid).empty())
+            {
+                // Keep STANDBY pending until the restored table's mirrors are attached.
+                target->SetDstState(TReplication::EDstState::Alter);
             } else {
                 // Other attachments can keep the replication Ready while PAUSE
                 // is pending. Do not let this newly attached target start workers.
@@ -131,6 +136,12 @@ public:
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
         } else if (cdc && cdc->HandleCreateFailure(Ev->Get()->CdcFailure, ctx)) {
+            if (Ev->Get()->CdcFailure == ECdcCreateFailure::SourceRemoved) {
+                // A new feed may already use the same path. Do not send DROP CONSUMER to it.
+                Self->RemoveTarget(db, *Replication, tid);
+                return true;
+            }
+
             if (target->GetStreamState() != streamState) {
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
             }

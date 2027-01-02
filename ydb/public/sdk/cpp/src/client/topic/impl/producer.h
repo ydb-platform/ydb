@@ -488,8 +488,6 @@ private:
     THolder<IThreadFactory::IThread> MainWorkerThread;
     NYT::NThreading::TEventCount MainWorkerEvent;
 
-    NThreading::TPromise<void> ClosePromise;
-    NThreading::TFuture<void> CloseFuture;
     NThreading::TPromise<void> ShutdownPromise;
     NThreading::TFuture<void> ShutdownFuture;
 

@@ -1744,8 +1744,6 @@ TProducer::TProducer(
             break;
     }
 
-    ClosePromise = NThreading::NewPromise();
-    CloseFuture = ClosePromise.GetFuture();
     ShutdownPromise = NThreading::NewPromise();
     ShutdownFuture = ShutdownPromise.GetFuture();
 
@@ -1763,10 +1761,6 @@ TProducer::TProducer(
     if (auto handlersExecutor = Settings.EventHandlers_.HandlersExecutor_) {
         handlersExecutor->Start();
     }
-
-    CloseFuture.Subscribe([this](const NThreading::TFuture<void>&) {
-        RequestMainWorkerRun(-1);
-    });
 
     RunMainWorker(-1);
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefix() << "Producer created");
@@ -1807,6 +1801,7 @@ size_t TProducer::GetIdleSessionsCount() {
 }
 
 TCloseResult TProducer::Close(TDuration closeTimeout) {
+    auto self = weak_from_this().lock();
     if (Closed.exchange(true)) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TCloseResult{
@@ -1816,23 +1811,35 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     }
 
     SetCloseDeadline(closeTimeout);
-    ClosePromise.TrySetValue();
-
-    Flush().Wait(CloseDeadline);
+    RequestMainWorkerRun(-1);
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
-    Done.store(true);
-    WriterNameLease.Release();
-    if (WriterMetrics) {
-        WriterMetrics->OnClosed();
-    }
-    WakeMainWorkerThread();
+    NonBlockingClose();
 
+    std::vector<TClientRequest> queued;
+    std::vector<NThreading::TPromise<TFlushResult>> pending;
+    TFlushResult result;
     {
         std::lock_guard lock(GlobalLock);
-        if (MessagesWorker->IsQueueEmpty() && ClientRequests.IsEmpty()) {
-            return TCloseResult{ .Status = ECloseStatus::Success };
+        result.Status = MessagesWorker->IsQueueEmpty() ? EFlushStatus::Success : EFlushStatus::ProducerClosed;
+        result.LastWrittenSeqNo = LastWrittenSeqNo.load();
+        for (const auto& message : MessagesWorker->InFlightMessages) {
+            pending.insert(pending.end(), message.FlushPromises.begin(), message.FlushPromises.end());
         }
+        ClientRequests.DequeueAll(&queued);
+    }
+    for (auto& promise : pending) {
+        promise.TrySetValue(result);
+    }
+    for (auto& request : queued) {
+        if (request.Kind == TClientRequest::EKind::Message) {
+            result.Status = EFlushStatus::ProducerClosed;
+        } else {
+            request.FlushPromise.TrySetValue(result);
+        }
+    }
+    if (result.IsSuccess()) {
+        return TCloseResult{ .Status = ECloseStatus::Success };
     }
 
     auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
@@ -1865,7 +1872,7 @@ TProducer::~TProducer() {
     try {
         auto _ = Close(TDuration::Zero()); // Ignore the result, because we are destroying the producer
 
-        if (MainWorkerState.load() == Idle) {
+        if (!(MainWorkerState.load() & Running)) {
             ShutdownPromise.TrySetValue();
         }
 
@@ -2219,7 +2226,7 @@ void TProducer::HandleClientMessage(TMessageInfo&& message) {
 }
 
 void TProducer::HandleClientFlush(NThreading::TPromise<TFlushResult> promise) {
-    if (Closed.load() || MessagesWorker->InFlightMessages.empty()) {
+    if (MessagesWorker->InFlightMessages.empty()) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         bool isClosedDueToError = sessionClosedEvent &&
             sessionClosedEvent->GetStatus() != EStatus::SUCCESS;

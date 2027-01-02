@@ -2,6 +2,7 @@
 #include "../blob_limits.h"
 #include "../agent/agent.h"
 #include "../agent/agent_impl.h"
+#include "../agent/blob_mapping_cache.h"
 #include "../events.h"
 #include "../s3_request_timer.h"
 #include "../s3_router.h"
@@ -671,6 +672,23 @@ struct TS3ReadEnv : TS3WriteEnv {
             NKikimrBlobStorage::FastRead)));
     }
 
+    TBlobDepotAgent::TBlobMappingCache& MappingCache() {
+        return dynamic_cast<TBlobDepotAgent&>(*Runtime.FindActor(AgentId)).BlobMappingCache;
+    }
+
+    void GetIndex(ui64 cookie, bool mustRestoreFirst) {
+        Runtime.SendAsync(IEventHandle::New(AgentId, Edge, NActors::NewEvent<TEvBlobStorage::TEvGet>(Id, 0, 0,
+            TInstant::Max(), NKikimrBlobStorage::FastRead, mustRestoreFirst, true /*isIndexOnly*/), 0, cookie));
+    }
+
+    void ExpectIndex(ui64 cookie, NKikimrProto::EReplyStatus status) {
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(Edge, TDuration::Seconds(1));
+        UNIT_ASSERT_C(result, "no reply to Get " << cookie);
+        UNIT_ASSERT_VALUES_EQUAL(result->Cookie, cookie);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Status, status);
+    }
+
     void Reply(ui32 expectedOffset, bool slowDown = false) {
         Runtime.WaitFor("S3 range GET", [&] { return !Reads.empty(); }, TDuration::Seconds(1));
         auto request = std::move(Reads.front());
@@ -1136,6 +1154,50 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
 
     Y_UNIT_TEST(GetNodataResolveFailsOnDisconnect) {
         CheckGetCompletesAfterDisconnect(true);
+    }
+
+    Y_UNIT_TEST(FullMappingCacheKeepsWaitingGet) {
+        TS3ReadEnv env;
+        env.GetIndex(1, false);
+        env.ExpectIndex(1, NKikimrProto::OK);
+
+        // A route change makes the next Get wait for a fresh mapping of an already cached key.
+        env.MappingCache().InvalidateS3Mappings();
+        TBlockEvents<TEvBlobDepot::TEvResolveResult> resolves(env.Runtime);
+        env.GetIndex(2, true);
+        env.Runtime.WaitFor("fresh mapping", [&] { return !resolves.empty(); }, TDuration::Seconds(1));
+        env.MappingCache().TrimTo(0);
+        resolves.Unblock();
+        env.ExpectIndex(2, NKikimrProto::OK);
+
+        // Once idle, the same entry must be evictable again.
+        env.MappingCache().TrimTo(0);
+        env.GetIndex(3, false);
+        env.Runtime.WaitFor("resolve after eviction", [&] { return !resolves.empty(); }, TDuration::Seconds(1));
+        resolves.Stop().Unblock();
+        env.ExpectIndex(3, NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST(OverlappingResolvesDoNotBlockLaterGets) {
+        TS3ReadEnv env;
+        TBlockEvents<TEvBlobDepot::TEvResolveResult> resolves(env.Runtime);
+        env.GetIndex(1, false);
+        env.Runtime.WaitFor("ordinary resolve", [&] { return resolves.size() == 1; }, TDuration::Seconds(1));
+        env.GetIndex(2, true);
+        env.Runtime.WaitFor("restoring resolve", [&] { return resolves.size() == 2; }, TDuration::Seconds(1));
+
+        // The ordinary resolve fails while the restoring resolve is still in flight.
+        auto& first = resolves.front()->Get()->Record;
+        first.ClearResolvedKeys();
+        first.SetStatus(NKikimrProto::ERROR);
+        resolves.Unblock(1);
+        env.ExpectIndex(1, NKikimrProto::ERROR);
+        resolves.Stop().Unblock();
+        env.ExpectIndex(2, NKikimrProto::OK);
+
+        env.MappingCache().InvalidateS3Mappings();
+        env.GetIndex(3, false);
+        env.ExpectIndex(3, NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(DiscoverReturnsNodataWhenLastCandidateDisappears) {

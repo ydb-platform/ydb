@@ -116,7 +116,12 @@ public:
             const ITransactionMapPtr& visible = nullptr,
             const ITransactionObserverPtr& observer = nullptr) const;
 
-    // NOTE: the row refeneces data in some internal buffers that get invalidated on the next Select() or Commit() call
+    // Request the pages Select would need without materializing values. Reuse a
+    // remap from this table's current schema across keys. Invalidates the last Select.
+    EReady PrechargeRow(ui32 table, TRawVals key, const TRemap& remap,
+                        TRowVersion snapshot = TRowVersion::Max(), const ITransactionMapPtr& visible = nullptr) const;
+
+    // NOTE: the row references data in internal buffers invalidated by the next Select(), PrechargeRow() or Commit().
     EReady Select(ui32 table, TRawVals key, TTagsRef tags, TRowState& row,
                   ui64 readFlags = 0, TRowVersion snapshot = TRowVersion::Max(),
                   const ITransactionMapPtr& visible = nullptr,

@@ -240,6 +240,16 @@ public:
         return Rescheduled_;
     }
 
+    // Optional reads can pin more pages than the transaction needs on its next attempt.
+    // Remember them so a newly enabled profile limit can discard those pins before retry.
+    bool TryEnableSpeculativePrecharge() {
+        if (HasTxMemoryLimit_) {
+            return false;
+        }
+        HasSpeculativePins_ = true;
+        return true;
+    }
+
     void StartExecutionSpan() {
         TransactionExecutionSpan = NWilson::TSpan(TWilsonTablet::TabletDetailed, TransactionSpan.GetTraceId(), "Tablet.Transaction.Execute");
     }
@@ -259,6 +269,8 @@ public:
 
 private:
     bool Rescheduled_ = false;
+    bool HasTxMemoryLimit_ = false;
+    bool HasSpeculativePins_ = false;
 };
 
 struct TCompactedPartLoans {

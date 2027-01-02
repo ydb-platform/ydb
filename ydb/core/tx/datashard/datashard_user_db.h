@@ -241,10 +241,13 @@ public:
     NMiniKQL::TEngineHostCounters& GetCounters();
     const NMiniKQL::TEngineHostCounters& GetCounters() const;
 
-    bool PrechargeRow(
+    void PrechargeRow(
         const TTableId& tableId,
         const TArrayRef<const TRawTypeValue> key,
-        bool needsMvccRead);
+        bool needsMvccRead,
+        const NTable::TRemap* pageFaultRemap,
+        const NTable::ITransactionMapPtr& txMap,
+        bool existingRowsOnly);
 
 private:
     void EnsureVolatileTxId();
@@ -288,6 +291,7 @@ private:
     YDB_ACCESSOR_DEF(ui64, VolatileTxId);
     YDB_ACCESSOR_DEF(bool, IsImmediateTx);
     YDB_ACCESSOR_DEF(bool, IsWriteTx);
+    YDB_READONLY_DEF(TVector<NTable::TTag>, PageFaultTags);
     YDB_ACCESSOR_DEF(bool, UsesMvccSnapshot);
 
     YDB_ACCESSOR_DEF(TRowVersion, MvccVersion);

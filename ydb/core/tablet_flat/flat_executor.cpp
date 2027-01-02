@@ -2460,6 +2460,11 @@ void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTrans
     TActiveTransactionZone& activeTransaction) {
     TTransactionContext txc(Owner->TabletID(), Generation(), Step(), *Database, txEnv, seat->CurrentTxDataLimit,
         seat->TaskId, seat->Self->TxSpan);
+    txc.HasTxMemoryLimit_ = Memory->Profile->GetTxMemoryLimit() != 0;
+    if (txc.HasTxMemoryLimit_ && seat->HasSpeculativePins) {
+        // The profile changed while we waited. Rebuild the working set on demand.
+        UnpinTransactionPages(*seat);
+    }
     txc.NotEnoughMemory(seat->NotEnoughMemoryCount);
 
     Database->Begin(Stamp(), pages);
@@ -2546,6 +2551,7 @@ void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTrans
             Y_TABLET_ERROR(NFmt::Do(*this) << " " << NFmt::Do(*seat) << " type "
                     << NFmt::Do(*seat->Self) << " postponed w/o demands");
         }
+        seat->HasSpeculativePins |= txc.HasSpeculativePins_;
         PostponeTransaction(seat, pages, txEnv, prod.Change, cpuTimer);
     }
 
@@ -2566,6 +2572,7 @@ void TExecutor::UnpinTransactionPages(TSeat &seat) {
     TransactionPagesMemory -= seat.MemoryTouched;
 
     PageCache.ReleasePins(seat);
+    seat.HasSpeculativePins = false;
     seat.MemoryTouched = 0;
 
     Counters->Simple()[TExecutorCounters::CACHE_TOTAL_USED] = TransactionPagesMemory;

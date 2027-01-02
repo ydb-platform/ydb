@@ -30,27 +30,19 @@ namespace NTable {
 
         void Init(size_t slots)
         {
-            Rop = ERowOp::Absent;
-            Need_ = 0;
-            Left_ = slots;
+            ResetState(slots);
             Cells.assign(slots, { });
-            State.assign(slots, { });
-            BlobSources.clear();
         }
 
         void Reset(TArrayRef<const TCell> cellDefaults)
         {
-            Rop = ERowOp::Absent;
-            Need_ = 0;
-            Left_ = cellDefaults.size();
-            State.assign(Left_, { });
+            ResetState(cellDefaults.size());
             Cells.assign(cellDefaults.begin(), cellDefaults.end());
-            BlobSources.clear();
         }
 
         ui32 Need() const noexcept { return Need_; }
         ui32 Left() const noexcept { return Left_; }
-        TPos Size() const noexcept { return Cells.size(); }
+        TPos Size() const noexcept { return State.size(); }
         void SkipBlobPayloads() noexcept { BlobPayloads = EBlobPayloads::Skip; }
         bool LoadBlobPayloads() const noexcept { return BlobPayloads == EBlobPayloads::Load; }
 
@@ -86,7 +78,7 @@ namespace NTable {
             }
         }
 
-        void Set(TPos on, TCellOp code, const TCell &cell)
+        void SetOp(TPos on, TCellOp code)
         {
             Y_ENSURE(State[on] == ECellOp::Empty, "Updating cell that already has a value assigned");
 
@@ -99,23 +91,16 @@ namespace NTable {
             Y_ENSURE(Left_ > 0, "Cells update counter is out of sync");
             --Left_;
 
-            if (Y_UNLIKELY(code == ECellOp::Reset)) {
-                // Setting cell to a schema default value
-                // N.B. doesn't really happen in practice
-                State[on] = code;
-            } else if (code != ECellOp::Null || code != ELargeObj::Inline) {
-                State[on] = code;
-                Cells[on] = cell;
+            // Non-inline nulls stand for a missing group page or blob.
+            Need_ += bool(code == ECellOp::Null && code != ELargeObj::Inline);
+            State[on] = code == ECellOp::Null && code == ELargeObj::Inline ? TCellOp(ECellOp::Set) : code;
+        }
 
-                /* Required but not materialized external blobs are stored as
-                    ECellOp::Null with non-inline ELargeObj storage. Upper layers may
-                    check completeness of loaded row later.
-                 */
-
-                Need_ += bool(code == ECellOp::Null && code != ELargeObj::Inline);
-            } else {
-                State[on] = ECellOp::Set;
-                Cells[on] = { };
+        void Set(TPos on, TCellOp code, const TCell &cell)
+        {
+            SetOp(on, code);
+            if (code != ECellOp::Empty && code != ECellOp::Reset) {
+                Cells[on] = code == ECellOp::Null && code == ELargeObj::Inline ? TCell{} : cell;
             }
         }
 
@@ -187,6 +172,18 @@ namespace NTable {
 
     private:
         friend struct TSavedRow;
+        friend class TTable;
+
+        // A precharge only needs to know which columns have been resolved.
+        void ResetState(size_t slots)
+        {
+            Rop = ERowOp::Absent;
+            Need_ = 0;
+            Left_ = slots;
+            State.assign(slots, { });
+            BlobSources.clear();
+        }
+
         ERowOp Rop = ERowOp::Absent;
         EBlobPayloads BlobPayloads;
         ui32 Need_ = 0;     /* Dangled cells state      */

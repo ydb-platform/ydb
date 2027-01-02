@@ -90,6 +90,7 @@ namespace NTabletFlatExecutor {
         ESeatState State = ESeatState::None;
         bool LowPriority = false;
         bool Cancelled = false;
+        bool HasSpeculativePins = false;
 
         TAutoPtr<TMemoryToken> AttachedMemory;
         TIntrusivePtr<TMemoryGCToken> CapturedMemory;

@@ -212,6 +212,26 @@ TAutoPtr<TTableReverseIter> TDatabase::IterateRangeGeneric<TTableReverseIter>(ui
     return IterateRangeReverse(table, range, tags, snapshot, visible, observer);
 }
 
+static void AccountSelect(TChange::TStats& total, const TSelectStats& stats, const TSelectStats& prev)
+{
+    total.SelectSieved += stats.Sieved - prev.Sieved;
+    total.SelectWeeded += stats.Weeded - prev.Weeded;
+    total.SelectNoKey += stats.NoKey - prev.NoKey;
+    total.SelectInvisible += stats.InvisibleRowSkips - prev.InvisibleRowSkips;
+}
+
+EReady TDatabase::PrechargeRow(ui32 table, TRawVals key, const TRemap& remap,
+        TRowVersion snapshot, const ITransactionMapPtr& visible) const
+{
+    TempIterators.clear();
+    CheckReadAllowed(table);
+
+    TSelectStats stats;
+    auto ready = Require(table)->PrechargeRow(key, remap, Env, snapshot, TempIterators, stats, visible);
+    AccountSelect(Change->Stats, stats, {});
+    return ready;
+}
+
 EReady TDatabase::Select(ui32 table, TRawVals key, TTagsRef tags, TRowState &row, ui64 flg,
         TRowVersion snapshot,
         const ITransactionMapPtr& visible,
@@ -229,17 +249,9 @@ EReady TDatabase::Select(ui32 table, TRawVals key, TTagsRef tags, TRowState &row
     TempIterators.clear();
     CheckReadAllowed(table);
 
-    auto prevSieved = stats.Sieved;
-    auto prevWeeded = stats.Weeded;
-    auto prevNoKey = stats.NoKey;
-    auto prevInvisible = stats.InvisibleRowSkips;
-
+    const auto prev = stats;
     auto ready = Require(table)->Select(key, tags, Env, row, flg, snapshot, TempIterators, stats, visible, observer);
-    Change->Stats.SelectSieved += stats.Sieved - prevSieved;
-    Change->Stats.SelectWeeded += stats.Weeded - prevWeeded;
-    Change->Stats.SelectNoKey += stats.NoKey - prevNoKey;
-    Change->Stats.SelectInvisible += stats.InvisibleRowSkips - prevInvisible;
-
+    AccountSelect(Change->Stats, stats, prev);
     return ready;
 }
 

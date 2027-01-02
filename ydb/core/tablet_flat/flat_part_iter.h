@@ -1263,6 +1263,7 @@ namespace NTable {
             return EReady::Data;
         }
 
+        template<bool Precharge = false>
         void Apply(TRowState& row,
                    NTable::ITransactionMapSimplePtr committedTransactions,
                    NTable::ITransactionObserverSimplePtr transactionObserver) const
@@ -1287,7 +1288,7 @@ namespace NTable {
                             if (row.Touch(rop)) {
                                 for (auto& pin : Pinout) {
                                     if (!row.IsFinalized(pin.To)) {
-                                        Apply(row, pin, data, index);
+                                        Apply<Precharge>(row, pin, data, index);
                                     }
                                 }
                             }
@@ -1323,7 +1324,7 @@ namespace NTable {
             if (row.Touch(data->GetRop())) {
                 for (auto& pin: Pinout) {
                     if (!row.IsFinalized(pin.To)) {
-                        Apply(row, pin, data, index);
+                        Apply<Precharge>(row, pin, data, index);
                     }
                 }
             }
@@ -1354,6 +1355,7 @@ namespace NTable {
             }
         }
 
+        template<bool Precharge = false>
         void Apply(TRowState& row, TPinout::TPin pin, const NPage::TDataPage::TRecord* mainRecord, ui32 altIndex) const
         {
             auto& col = SkipMainVersion ? Part->Scheme->HistoryColumns[pin.From] : Part->Scheme->AllColumns[pin.From];
@@ -1375,7 +1377,11 @@ namespace NTable {
                         // Handling it during Seek/Next makes code too complicated,
                         // so we currently cheat by pretending this column has data
                         // in some outer blob that is waiting to be loaded.
-                        row.Set(pin.To, TCellOp(ECellOp::Null, ELargeObj::Outer), { } /* no useful data */);
+                        if constexpr (Precharge) {
+                            row.SetOp(pin.To, { ECellOp::Null, ELargeObj::Outer });
+                        } else {
+                            row.Set(pin.To, { ECellOp::Null, ELargeObj::Outer }, { });
+                        }
                         return;
                     case EReady::Gone:
                         Y_TABLET_ERROR("Unexpected failure to find RowId=" << altRowId
@@ -1383,9 +1389,10 @@ namespace NTable {
                 }
             }
 
-            Apply(row, pin, data, col);
+            Apply<Precharge>(row, pin, data, col);
         }
 
+        template<bool Precharge = false>
         void Apply(TRowState& row, TPinout::TPin pin, const NPage::TDataPage::TRecord* data,
                 const TPartScheme::TColumn& info) const
         {
@@ -1394,7 +1401,11 @@ namespace NTable {
             if (op == ECellOp::Empty) {
                 Y_ENSURE(!info.IsKey(), "Got an absent key cell");
             } else if (op == ELargeObj::Inline) {
-                row.Set(pin.To, op, data->Cell(info));
+                if constexpr (Precharge) {
+                    row.SetOp(pin.To, op);
+                } else {
+                    row.Set(pin.To, op, data->Cell(info));
+                }
             } else if (op == ELargeObj::Extern || op == ELargeObj::Outer) {
                 const auto ref = data->Cell(info).AsValue<ui64>();
 
@@ -1403,7 +1414,9 @@ namespace NTable {
                 }
 
                 const auto blob = row.LoadBlobPayloads() ? Env->Locate(Part, ref, op) : IPages::TResult{false, nullptr};
-                if (blob) {
+                if constexpr (Precharge) {
+                    row.SetOp(pin.To, !blob && blob.Need ? TCellOp(ECellOp::Null, op) : op);
+                } else if (blob) {
                     const auto got = NPage::TLabelWrapper().Read(**blob);
 
                     Y_ENSURE(got == NPage::ECodec::Plain && got.Version == 0);

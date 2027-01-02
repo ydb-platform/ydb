@@ -869,6 +869,11 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> GetStorageYaml(const NKikimrBlobStorage::TStorageConfig& config);
 
+    bool StartConnectedPileSync(NKikimrBlobStorage::TStorageConfig *config, const THashSet<TBridgePileId>& connected);
+
+    void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
+        ui64 generation);
+
     void UpdateClusterStateGuid(NKikimrBridge::TClusterState *clusterState);
 
 } // NKikimr::NStorage

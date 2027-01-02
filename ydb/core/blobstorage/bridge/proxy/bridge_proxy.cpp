@@ -1,5 +1,7 @@
 #include "bridge_proxy.h"
 
+#include <ydb/core/protos/blobstorage_distributed_config.pb.h>
+
 #include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/util/stlog.h>
 
@@ -34,6 +36,7 @@ namespace NKikimr {
             TActorId Sender;
             ui64 Cookie;
             TIntrusivePtr<TBlobStorageGroupInfo> Info;
+            TBridgeInfo::TPtr BridgeInfo;
             std::unique_ptr<IEventBase> OriginalRequest;
             ui32 ResponsesPending = 0;
             TStorageStatusFlags StatusFlags;
@@ -646,6 +649,7 @@ namespace NKikimr {
 
         std::deque<std::unique_ptr<IEventHandle>> PendingQ;
         std::deque<std::tuple<TMonotonic, std::unique_ptr<IEventHandle>>> PendingForNextGeneration;
+        decltype(PendingForNextGeneration) PendingForClusterState;
 
     public:
         TBridgedBlobStorageProxyActor(TIntrusivePtr<TBlobStorageGroupInfo> info)
@@ -661,23 +665,25 @@ namespace NKikimr {
 
         void HandleWakeup() {
             TMonotonic dropBefore = TActivationContext::Monotonic() - TDuration::Seconds(2);
-            while (!PendingForNextGeneration.empty()) {
-                if (auto& [timestamp, ev] = PendingForNextGeneration.front(); timestamp < dropBefore) {
-                    switch (ev->GetTypeRewrite()) {
+            for (auto *queue : {&PendingForNextGeneration, &PendingForClusterState}) {
+                while (!queue->empty()) {
+                    if (auto& [timestamp, ev] = queue->front(); timestamp < dropBefore) {
+                        switch (ev->GetTypeRewrite()) {
 #define MAKE_ERROR(TYPE) \
-                        case TYPE::EventType: \
-                            Send(ev->Sender, static_cast<TYPE*>(ev->GetBase())->MakeErrorResponse(NKikimrProto::ERROR, \
-                                "bridge request timed out", GroupId), 0, ev->Cookie); \
-                            break;
+                            case TYPE::EventType: \
+                                Send(ev->Sender, static_cast<TYPE*>(ev->GetBase())->MakeErrorResponse(NKikimrProto::ERROR, \
+                                    "bridge request timed out", GroupId), 0, ev->Cookie); \
+                                break;
 
-                        DSPROXY_ENUM_EVENTS(MAKE_ERROR)
+                            DSPROXY_ENUM_EVENTS(MAKE_ERROR)
 #undef MAKE_ERROR
-                        default:
-                            Y_ABORT();
+                            default:
+                                Y_ABORT();
+                        }
+                        queue->pop_front();
+                    } else {
+                        break;
                     }
-                    PendingForNextGeneration.pop_front();
-                } else {
-                    break;
                 }
             }
             TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(),
@@ -693,11 +699,49 @@ namespace NKikimr {
         void Handle(TEvNodeWardenStorageConfig::TPtr ev) {
             StorageConfig = std::move(ev->Get()->Config);
             BridgeInfo = std::move(ev->Get()->BridgeInfo);
+            if (StorageConfig->GetClusterState().GetGeneration() >= Info->Group->GetBridgeGroupState().GetClusterStateGeneration()) {
+                for (auto& [timestamp, pending] : std::exchange(PendingForClusterState, {})) {
+                    TActivationContext::Send(pending.release());
+                }
+            }
         }
 
         template<typename TEvent>
         void HandleProxyRequest(TAutoPtr<TEventHandle<TEvent>>& ev) {
             Y_ABORT_UNLESS(BridgeInfo);
+
+            Y_ABORT_UNLESS(Info->Group);
+            const auto& state = Info->Group->GetBridgeGroupState();
+            auto postpone = [&](auto& queue) {
+                // Restarted puts may arrive without a recipient. Always address retries to this proxy.
+                queue.emplace_back(TActivationContext::Monotonic(), std::make_unique<IEventHandle>(SelfId(), ev->Sender,
+                    ev->ReleaseBase().Release(), 0, ev->Cookie, nullptr, std::move(ev->TraceId)));
+            };
+            if (StorageConfig->GetClusterState().GetGeneration() < state.GetClusterStateGeneration()) {
+                postpone(PendingForClusterState);
+                return;
+            }
+
+            std::vector<std::pair<TBridgePileId, std::unique_ptr<IEventBase>>> subrequests;
+            for (size_t i = 0; i < state.PileSize(); ++i) {
+                const auto bridgePileId = TBridgePileId::FromPileIndex(i);
+                const TBridgeInfo::TPile *pile = BridgeInfo->GetPile(bridgePileId);
+                if (!NBridge::PileStateTraits(pile->State).RequiresDataQuorum) {
+                    continue; // skip this pile, no data quorum needed
+                }
+
+                // check the sync state for this group
+                const auto& groupPileInfo = state.GetPile(i);
+                if (auto eventToSend = PrepareEvent(groupPileInfo, *ev->Get(), pile->BridgePileId)) {
+                    subrequests.emplace_back(pile->BridgePileId, std::move(eventToSend));
+                }
+            }
+
+            if (subrequests.empty()) {
+                // All eligible piles may still be unsynced in our older group state.
+                postpone(PendingForNextGeneration);
+                return;
+            }
 
             std::unique_ptr<TEvent> evPtr(ev->Release().Release());
             const TEvent& originalRequest = *evPtr;
@@ -709,23 +753,10 @@ namespace NKikimr {
                 (BridgeGroupState, request->Info->Group->GetBridgeGroupState()),
                 (Request, originalRequest.ToString()));
 
-            Y_ABORT_UNLESS(request->Info->Group);
-            const auto& state = request->Info->Group->GetBridgeGroupState();
-            for (size_t i = 0; i < state.PileSize(); ++i) {
-                const auto bridgePileId = TBridgePileId::FromPileIndex(i);
-                const TBridgeInfo::TPile *pile = BridgeInfo->GetPile(bridgePileId);
-                if (!NBridge::PileStateTraits(pile->State).RequiresDataQuorum) {
-                    continue; // skip this pile, no data quorum needed
-                }
-
-                // check the sync state for this group
-                const auto& groupPileInfo = state.GetPile(i);
-                if (auto eventToSend = PrepareEvent(groupPileInfo, originalRequest, pile->BridgePileId)) {
-                    SendQuery(request, pile->BridgePileId, std::move(eventToSend));
-                }
+            request->BridgeInfo = BridgeInfo;
+            for (auto& [pileId, event] : subrequests) {
+                SendQuery(request, pileId, std::move(event));
             }
-
-            Y_ABORT_UNLESS(request->ResponsesPending);
         }
 
         void SendQuery(std::shared_ptr<TRequest> request, TBridgePileId bridgePileId, std::unique_ptr<IEventBase> ev,
@@ -744,8 +775,8 @@ namespace NKikimr {
 
             // allocate cookie for this specific request and bind it to the common one
             const ui64 cookie = ++LastRequestCookie;
-            const auto [it, inserted] = RequestsInFlight.try_emplace(cookie, request, BridgeInfo,
-                BridgeInfo->GetPile(bridgePileId), groupId, std::move(payload));
+            const auto [it, inserted] = RequestsInFlight.try_emplace(cookie, request, request->BridgeInfo,
+                request->BridgeInfo->GetPile(bridgePileId), groupId, std::move(payload));
             Y_DEBUG_ABORT_UNLESS(inserted);
             const auto [it1, inserted1] = request->CookiesInFlight.insert(cookie);
             Y_DEBUG_ABORT_UNLESS(inserted1);

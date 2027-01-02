@@ -1,6 +1,7 @@
 #pragma once
 #include "defs.h"
 #include "bsc.h"
+#include "bridge_sync.h"
 #include "cluster_balancing.h"
 #include "scheme.h"
 #include "mood.h"
@@ -2047,7 +2048,7 @@ private:
         const TGroupId BridgeProxyGroupId;
         const TGroupId TargetGroupId;
         THashMap<TNodeId, TPerNodeInfo> NodeIds;
-        bool InCommit = false;
+        TBridgeStageCommit Commit;
 
         TSyncerState(TGroupId bridgeProxyGroupId, TGroupId targetGroupId)
             : BridgeProxyGroupId(bridgeProxyGroupId)
@@ -2064,7 +2065,7 @@ private:
     bool RecheckUnsyncedBridgePiles = false;
     ui32 NumPendingBridgeSyncFinishedResponses = 0;
 
-    void CheckUnsyncedBridgePiles();
+    void CheckUnsyncedBridgePiles(std::optional<ui64> previousGeneration = std::nullopt);
 
     void ApplySyncerState(TNodeId nodeId, const NKikimrBlobStorage::TEvControllerUpdateSyncerState& update,
         TSet<TGroupId>& groupIdsToRead, bool comprehensive);
@@ -2273,6 +2274,9 @@ public:
         Loaded = true;
         LoadedAt = TActivationContext::Monotonic();
         ApplyStorageConfig();
+        if (BridgeInfo) {
+            CheckUnsyncedBridgePiles();
+        }
 
         for (const auto& [id, info] : GroupMap) {
             if (info->VirtualGroupState) {

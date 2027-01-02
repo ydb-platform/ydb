@@ -5383,6 +5383,48 @@ selector_config: []
         return config;
     }
 
+    Y_UNIT_TEST(BridgeFenceBeforePileSync) {
+        auto config = MakeBridgeStorageConfig();
+        auto *cluster = config.MutableClusterState();
+        cluster->SetGeneration(7);
+        cluster->SetPerPileState(1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        const auto id = TBridgePileId::FromPileIndex(1);
+        auto *sync = config.MutableClusterStateDetails()->AddPileSyncState();
+        id.CopyToProto(sync, &NKikimrBridge::TClusterStateDetails::TPileSyncState::SetBridgePileId);
+        sync->SetBecameUnsyncedGeneration(6);
+        sync->SetUnsyncedBSC(true);
+
+        auto *ss = config.MutableBlobStorageConfig()->MutableServiceSet();
+        auto *donor = ss->AddVDisks();
+        donor->CopyFrom(ss->GetVDisks(0));
+        donor->MutableDonorMode();
+        auto *destroyed = ss->AddVDisks();
+        destroyed->CopyFrom(ss->GetVDisks(0));
+        destroyed->SetEntityStatus(NKikimrBlobStorage::EEntityStatus::DESTROY);
+        auto *state = ss->MutableGroups(0)->MutableBridgeGroupState();
+        state->MutablePile(1)->SetStage(NKikimrBridge::TGroupState::WRITE_KEEP);
+        UNIT_ASSERT(!NStorage::StartConnectedPileSync(&config, {}));
+        UNIT_ASSERT_VALUES_EQUAL(ss->GetGroups(0).GetGroupGeneration(), 1);
+        UNIT_ASSERT(NStorage::StartConnectedPileSync(&config, {id}));
+        UNIT_ASSERT(cluster->GetPerPileState(1) == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        UNIT_ASSERT_VALUES_EQUAL(sync->GetBecameUnsyncedGeneration(), 8);
+        UNIT_ASSERT_VALUES_EQUAL(state->GetClusterStateGeneration(), 8);
+        UNIT_ASSERT(state->GetPile(0).GetStage() == NKikimrBridge::TGroupState::SYNCED);
+        UNIT_ASSERT(state->GetPile(1).GetStage() == NKikimrBridge::TGroupState::BLOCKS);
+        UNIT_ASSERT_VALUES_EQUAL(state->GetPile(1).GetBecameUnsyncedGeneration(), 8);
+        UNIT_ASSERT(!NStorage::StartConnectedPileSync(&config, {id}));
+        for (const auto& group : ss->GetGroups()) {
+            UNIT_ASSERT_VALUES_EQUAL(group.GetGroupGeneration(), 2);
+        }
+        for (const auto& pile : state->GetPile()) {
+            UNIT_ASSERT_VALUES_EQUAL(pile.GetGroupGeneration(), 2);
+        }
+        for (const auto& disk : ss->GetVDisks()) {
+            const bool historical = disk.HasDonorMode() || disk.GetEntityStatus() == NKikimrBlobStorage::EEntityStatus::DESTROY;
+            UNIT_ASSERT_VALUES_EQUAL(disk.GetVDiskID().GetGroupGeneration(), historical ? 1 : 2);
+        }
+    }
+
     Y_UNIT_TEST(BridgeRecoveryAdoptsPossiblyChosenCommittedConfig) {
         TCommitConfirmationFixture fixture(true, 8);
         fixture.Config = MakeBridgeStorageConfig();

@@ -19,21 +19,84 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (config->HasClusterStateDetails()) {
-            Y_DEBUG_ABORT_UNLESS(config->HasClusterState());
-            auto *clusterState = config->MutableClusterState();
+        return StartConnectedPileSync(config, ConnectedUnsyncedPiles) || changes;
+    }
 
-            // switch unsynced piles (NOT_SYNCHRONIZED_1) to NOT_SYNCHRONIZED_2 when connected
-            for (size_t i = 0; i < clusterState->PerPileStateSize(); ++i) {
-                if (clusterState->GetPerPileState(i) == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1 &&
-                        ConnectedUnsyncedPiles.contains(TBridgePileId::FromPileIndex(i))) {
-                    clusterState->SetPerPileState(i, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
-                    changes = true;
+    bool StartConnectedPileSync(NKikimrBlobStorage::TStorageConfig *config, const THashSet<TBridgePileId>& connected) {
+        if (!config->HasClusterStateDetails()) {
+            return false;
+        }
+        auto *cluster = config->MutableClusterState();
+        std::vector<TBridgePileId> switched;
+        for (size_t i = 0; i < cluster->PerPileStateSize(); ++i) {
+            const auto id = TBridgePileId::FromPileIndex(i);
+            if (cluster->GetPerPileState(i) == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1 && connected.contains(id)) {
+                cluster->SetPerPileState(i, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+                switched.push_back(id);
+            }
+        }
+        if (switched.empty()) {
+            return false;
+        }
+
+        // The pile joins the data quorum now. Fence writers that could still skip it before starting assimilation.
+        const ui64 generation = cluster->GetGeneration() + 1;
+        for (auto& sync : *config->MutableClusterStateDetails()->MutablePileSyncState()) {
+            const auto id = TBridgePileId::FromProto(&sync, &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId);
+            if (std::ranges::find(switched, id) != switched.end()) {
+                sync.SetBecameUnsyncedGeneration(generation);
+                sync.SetUnsyncedBSC(true);
+            }
+        }
+        ResetStaticGroupPileParts(config, switched, generation);
+        return true;
+    }
+
+    void ResetStaticGroupPileParts(NKikimrBlobStorage::TStorageConfig *config, const std::vector<TBridgePileId>& pileIds,
+            ui64 generation) {
+        // Advance every part once, even when several piles reconnect together.
+        auto *ss = config->MutableBlobStorageConfig()->MutableServiceSet();
+        THashMap<TGroupId, NKikimrBlobStorage::TGroupInfo*> groupMap;
+        for (auto& group : *ss->MutableGroups()) {
+            groupMap.emplace(TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID), &group);
+        }
+        THashSet<TGroupId> changedGroupIds;
+        for (const auto& [groupId, group] : groupMap) {
+            if (!group->HasBridgeGroupState()) {
+                continue;
+            }
+            auto *state = group->MutableBridgeGroupState();
+            for (const auto pileId : pileIds) {
+                Y_ABORT_UNLESS(pileId.GetPileIndex() < state->PileSize());
+                auto *pile = state->MutablePile(pileId.GetPileIndex());
+                pile->ClearStage();
+                pile->SetBecameUnsyncedGeneration(generation);
+            }
+            state->SetClusterStateGeneration(Max(state->GetClusterStateGeneration(), generation));
+            group->SetGroupGeneration(group->GetGroupGeneration() + 1);
+            for (auto& pile : *state->MutablePile()) {
+                const auto refGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
+                auto *refGroup = groupMap[refGroupId];
+                Y_ABORT_UNLESS(refGroup);
+                Y_ABORT_UNLESS(refGroup->GetGroupGeneration() == pile.GetGroupGeneration());
+                refGroup->SetGroupGeneration(refGroup->GetGroupGeneration() + 1);
+                pile.SetGroupGeneration(refGroup->GetGroupGeneration());
+                changedGroupIds.insert(refGroupId);
+            }
+        }
+        for (auto& vdisk : *ss->MutableVDisks()) {
+            if (vdisk.HasDonorMode() || vdisk.GetEntityStatus() == NKikimrBlobStorage::EEntityStatus::DESTROY) {
+                continue;
+            }
+            auto *id = vdisk.MutableVDiskID();
+            const auto groupId = TGroupId::FromProto(id, &std::decay_t<decltype(*id)>::GetGroupID);
+            if (changedGroupIds.contains(groupId)) {
+                const ui32 next = groupMap.at(groupId)->GetGroupGeneration();
+                if (id->GetGroupGeneration() + 1 == next) {
+                    id->SetGroupGeneration(next);
                 }
             }
         }
-
-        return changes;
     }
 
     void TDistributedConfigKeeper::GenerateBridgeInitialState(const TNodeWardenConfig& cfg,
@@ -60,7 +123,24 @@ namespace NKikimr::NStorage {
             return error;
         } else if (auto error = UpdateClusterStateGeneration(config)) { // transforms cluster state change into unsynced history
             return error;
-        } else if (auto error = TrimHistoryEntries(config)) { // trims unsynced history entries
+        }
+        if (config->HasClusterState() && config->GetBlobStorageConfig().HasServiceSet()) {
+            THashMap<ui32, ui32> previous;
+            for (const auto& group : config->GetPrevConfig().GetBlobStorageConfig().GetServiceSet().GetGroups()) {
+                previous.emplace(group.GetGroupID(), group.GetGroupGeneration());
+            }
+            for (auto& group : *config->MutableBlobStorageConfig()->MutableServiceSet()->MutableGroups()) {
+                if (group.HasBridgeGroupState()) {
+                    const auto it = previous.find(group.GetGroupID());
+                    if (it == previous.end() || it->second != group.GetGroupGeneration()) {
+                        auto *state = group.MutableBridgeGroupState();
+                        state->SetClusterStateGeneration(Max(state->GetClusterStateGeneration(),
+                            config->GetClusterState().GetGeneration()));
+                    }
+                }
+            }
+        }
+        if (auto error = TrimHistoryEntries(config)) { // trims unsynced history entries
             return error;
         } else if (auto error = ExtractStateStorageConfig(config)) { // extract final state storage config
             return error;

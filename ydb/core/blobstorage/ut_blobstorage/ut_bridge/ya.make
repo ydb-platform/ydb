@@ -9,6 +9,8 @@ UNITTEST_FOR(ydb/core/blobstorage/ut_blobstorage)
     )
 
     PEERDIR(
+        ydb/core/blobstorage/bridge/proxy
+        ydb/core/blobstorage/bridge/syncer
         ydb/core/blobstorage/ut_blobstorage/lib
     )
 

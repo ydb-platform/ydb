@@ -1,6 +1,7 @@
 UNITTEST_FOR(ydb/core/mind/bscontroller)
 
 SRCS(
+    bridge_sync_ut.cpp
     grouper_ut.cpp
     group_mapper_ut.cpp
     layout_helpers_ut.cpp

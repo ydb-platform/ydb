@@ -93,7 +93,7 @@ public:
                 if (!--self->NumPendingBridgeSyncFinishedResponses) {
                     Y_ABORT_UNLESS(self->CheckingUnsyncedBridgePiles);
                     self->CheckingUnsyncedBridgePiles = false;
-                    if (self->NotifyBridgeSyncFinishedErrors) {
+                    if (self->NotifyBridgeSyncFinishedErrors || self->RecheckUnsyncedBridgePiles) {
                         self->CheckUnsyncedBridgePiles();
                     }
                 }
@@ -149,8 +149,8 @@ public:
         const auto it = Self->TargetGroupToSyncerState.find(TargetGroupId);
         Y_ABORT_UNLESS(it != Self->TargetGroupToSyncerState.end());
         TSyncerState& syncerState = it->second;
-        Y_ABORT_UNLESS(syncerState.InCommit);
-        syncerState.InCommit = false;
+        Y_ABORT_UNLESS(syncerState.Commit.Generation.has_value());
+        syncerState.Commit.Generation.reset();
         if (!syncerState.NodeIds) {
             Self->SyncersRequiringAction.PushBack(&syncerState);
         }
@@ -244,19 +244,18 @@ public:
     }
 };
 
-void TBlobStorageController::CheckUnsyncedBridgePiles() {
-    if (!StorageConfig->HasClusterStateDetails() || CheckingUnsyncedBridgePiles) {
-        return; // no bridge mode cluster state details available
+void TBlobStorageController::CheckUnsyncedBridgePiles(std::optional<ui64> previousGeneration) {
+    if (!NeedsBridgeSyncCheck(StorageConfig->GetClusterStateDetails(),
+            StorageConfig->GetClusterState().GetGeneration(), previousGeneration)) {
+        return;
     }
-    const auto& details = StorageConfig->GetClusterStateDetails();
-    for (const auto& pss : details.GetPileSyncState()) {
-        if (pss.GetUnsyncedBSC()) {
-            CheckingUnsyncedBridgePiles = true;
-            RecheckUnsyncedBridgePiles = false;
-            Execute(std::make_unique<TTxCheckUnsynced>(this, *StorageConfig));
-            break;
-        }
+    if (CheckingUnsyncedBridgePiles) {
+        RecheckUnsyncedBridgePiles = true;
+        return;
     }
+    CheckingUnsyncedBridgePiles = true;
+    RecheckUnsyncedBridgePiles = false;
+    Execute(std::make_unique<TTxCheckUnsynced>(this, *StorageConfig));
 }
 
 void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobStorage::TEvControllerUpdateSyncerState& update,
@@ -391,7 +390,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             Y_ABORT_UNLESS(numErased == 1);
             numErased = syncerState.NodeIds.erase(nodeId);
             Y_ABORT_UNLESS(numErased == 1);
-            if (!syncerState.NodeIds && !syncerState.InCommit) {
+            if (!syncerState.NodeIds && !syncerState.Commit.Generation.has_value()) {
                 SyncersRequiringAction.PushBack(&syncerState);
             }
             updateNodeWarden = true;
@@ -410,8 +409,8 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
                 });
                 continue;
             }
-            if (syncerState.InCommit) {
-                // this is just a repeat
+            if (syncerState.Commit.Generation || TActivationContext::Monotonic() < syncerState.Commit.RetryAfter) {
+                // Ignore duplicate completions while committing or waiting to replan.
                 continue;
             }
 
@@ -440,7 +439,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             }
             Y_DEBUG_ABORT_UNLESS(found);
 
-            syncerState.InCommit = true; // we are committing syncer state right now
+            syncerState.Commit.Generation = generation; // we are committing syncer state right now
             syncerState.Unlink();
 
             updates.emplace_back(targetGroupId, TTxUpdateBridgeSyncState::TChangeStage{});
@@ -460,7 +459,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
         Y_ABORT_UNLESS(numErased == 1);
         numErased = NodeToSyncerState.erase({nodeId, syncerState});
         Y_ABORT_UNLESS(numErased == 1);
-        if (!syncerState->NodeIds && !syncerState->InCommit) {
+        if (!syncerState->NodeIds && !syncerState->Commit.Generation.has_value()) {
             SyncersRequiringAction.PushBack(syncerState);
         }
     }
@@ -483,18 +482,18 @@ void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, 
     groupId.CopyToProto(cmd, &std::decay_t<decltype(*cmd)>::SetGroupId);
     cmd->SetGroupGeneration(generation);
     cmd->MutableBridgeGroupInfo()->CopyFrom(bridgeGroupInfo);
-    InvokeOnRoot(std::move(request), [=](NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& result) {
-        if (result.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
-            YDB_LOG_ERROR("UpdateBridgeGroupInfo has unexpectedly failed",
+    InvokeOnRoot(std::move(request), [this, generation, targetGroupId](NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& result) {
+        const bool success = result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK;
+        if (!success) {
+            YDB_LOG_ERROR("UpdateBridgeGroupInfo failed, replanning sync",
                 {"marker", "BSCBR08"},
                 {"result", result});
-            return UpdateStaticGroupBridgeGroupInfo(groupId, generation, std::move(bridgeGroupInfo), targetGroupId);
         }
         if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
+            // Never replay a rejected stage change: another pile may have advanced
+            // the shared group generation. ProcessSyncers reads the latest state.
             TSyncerState& syncerState = it->second;
-            Y_ABORT_UNLESS(syncerState.InCommit);
-            syncerState.InCommit = false;
-            if (!syncerState.NodeIds) {
+            if (syncerState.Commit.Finish(generation, success, TActivationContext::Monotonic()) && !syncerState.NodeIds) {
                 SyncersRequiringAction.PushBack(&syncerState);
             }
         }
@@ -520,7 +519,7 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
                 const auto& [nodeId, syncerState] = *jt;
                 const size_t numErased = syncerState->NodeIds.erase(nodeId);
                 Y_ABORT_UNLESS(numErased == 1);
-                if (!syncerState->NodeIds && !syncerState->InCommit) {
+                if (!syncerState->NodeIds && !syncerState->Commit.Generation.has_value()) {
                     SyncersRequiringAction.PushBack(syncerState);
                 }
             }
@@ -540,9 +539,14 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
     for (auto it = SyncersRequiringAction.begin(); it != SyncersRequiringAction.end(); ) {
         TSyncerState& syncerState = *it++;
 
-        if (syncerState.InCommit || syncerState.NodeIds) { // can't happen
-            Y_FAIL_S("InCommit# " << syncerState.InCommit
+        if (syncerState.Commit.Generation.has_value() || syncerState.NodeIds) { // can't happen
+            Y_FAIL_S("InCommit# " << syncerState.Commit.Generation.has_value()
                 << " NodeIds# " << FormatList(syncerState.NodeIds | std::views::keys));
+        }
+
+        // StateWork also runs on the periodic disconnected-node check.
+        if (TActivationContext::Monotonic() < syncerState.Commit.RetryAfter) {
+            continue;
         }
 
         const NKikimrBlobStorage::TGroupInfo *bridgeGroupInfo = nullptr;
@@ -575,18 +579,21 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
                 continue; // this group is synced
             }
 
-            // pick the pile to sync from
-            std::optional<TGroupId> sourceGroupId;
-            for (const auto& pile : state.GetPile()) {
-                if (pile.GetStage() == NKikimrBridge::TGroupState::SYNCED) {
-                    sourceGroupId.emplace(TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId));
-                    break;
+            // The cluster state can arrive before the transaction resetting the dynamic group has committed.
+            if (StorageConfig) {
+                const auto& syncStates = StorageConfig->GetClusterStateDetails().GetPileSyncState();
+                if (std::ranges::any_of(syncStates, [&](const auto& sync) {
+                    const auto id = TBridgePileId::FromProto(&sync,
+                        &NKikimrBridge::TClusterStateDetails::TPileSyncState::GetBridgePileId);
+                    return id.GetPileIndex() == pileIndex && pile.GetBecameUnsyncedGeneration() < sync.GetBecameUnsyncedGeneration();
+                })) {
+                    continue;
                 }
             }
+
+            const auto sourceGroupId = FindBridgeSyncSource(state, *BridgeInfo);
             if (!sourceGroupId) {
-                // can't find origin group
-                Y_DEBUG_ABORT();
-                continue;
+                continue; // retry when a synchronized source becomes available
             }
 
             // find available nodes

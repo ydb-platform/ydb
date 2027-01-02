@@ -128,6 +128,8 @@ namespace NKikimr {
                     NKikimrBridge::TGroupState *mainGroupState = mainGroup.MutableBridgeGroupState();
                     const auto& bridgeInfo = State.BridgeInfo;
                     Y_ABORT_UNLESS(bridgeInfo);
+                    // New groups are not included in GroupContentChanged.
+                    FenceBridgeGroup(*mainGroupState, State.Self.StorageConfig->GetClusterState());
                     bridgeInfo->ForEachPile([&](TBridgePileId bridgePileId) {
                         const TGroupId groupId = CreateGroup(bridgePileId, mainGroupId);
                         NKikimrBridge::TGroupState::TPile *pile = mainGroupState->AddPile();

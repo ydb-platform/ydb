@@ -437,11 +437,9 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     ApplyStaticGroupUpdateForSyncers(prevStaticGroups);
     UpdateWaitingGroups(groupsToCheck);
 
-    if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
-            StorageConfig->GetClusterState().GetGeneration())) {
-        // cluster state has changed -- we need to recheck groups
-        RecheckUnsyncedBridgePiles = true;
-        CheckUnsyncedBridgePiles();
+    if (Loaded && BridgeInfo) {
+        CheckUnsyncedBridgePiles(prevStorageConfig
+            ? std::optional<ui64>(prevStorageConfig->GetClusterState().GetGeneration()) : std::nullopt);
     }
 }
 

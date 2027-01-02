@@ -50,4 +50,7 @@ message TGroupState {
     }
 
     repeated TPile Pile = 1; // for every pile, synced or unsynced
+
+    // Minimum cluster state generation needed to route requests with these pile stages (0 for older configs).
+    uint64 ClusterStateGeneration = 2;
 }

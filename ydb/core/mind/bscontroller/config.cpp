@@ -395,6 +395,9 @@ namespace NKikimr::NBsController {
                     Y_DEBUG_ABORT_UNLESS(pile.GetGroupGeneration() + 1 == referenced->Generation);
                     pile.SetGroupGeneration(referenced->Generation);
                 }
+                if (StorageConfig) {
+                    FenceBridgeGroup(*group->BridgeGroupInfo->MutableBridgeGroupState(), StorageConfig->GetClusterState());
+                }
             }
 
             bool errors = false;

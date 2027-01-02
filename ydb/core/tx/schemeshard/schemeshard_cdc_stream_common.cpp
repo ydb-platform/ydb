@@ -137,7 +137,7 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op,
-    bool internal)
+    const TCdcStreamAccess& access)
 {
     checks
         .NotEmpty()
@@ -146,13 +146,10 @@ void CheckSrcDirOnPropose(
         .IsResolved()
         .NotDeleted()
         .IsTable()
-        .NotUnderDeleting();
+        .NotUnderDeleting()
+        .CanCreateCdcStream(access);
 
     if (checks) {
-        if (!internal || !path.IsImportingReplica()) {
-            checks.NotAsyncReplicaTable();
-        }
-
         if (!path.IsInsideTableIndexPath(false)) {
             checks.IsCommonSensePath();
         }

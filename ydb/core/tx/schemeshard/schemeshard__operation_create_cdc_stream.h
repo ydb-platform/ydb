@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
@@ -21,7 +22,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 void DoCreateStreamImpl(
     TVector<ISubOperation::TPtr>& result,
@@ -30,7 +31,7 @@ void DoCreateStreamImpl(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 void DoCreateStream(
     TVector<ISubOperation::TPtr>& result,
@@ -40,7 +41,7 @@ void DoCreateStream(
     const TPath& tablePath,
     const bool acceptExisted,
     const bool initialScan,
-    const bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;

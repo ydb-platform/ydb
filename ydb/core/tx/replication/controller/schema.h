@@ -73,6 +73,8 @@ struct TControllerSchema: NIceDb::Schema {
             static constexpr Type Default = InvalidLocalPathId;
         };
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+        // CDC phase, path IDs and saved creation request for recovery.
+        struct CdcState: Column<23, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -90,6 +92,7 @@ struct TControllerSchema: NIceDb::Schema {
             DirectoryPath,
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
+            CdcState,
             SrcIsImpl
         >;
     };

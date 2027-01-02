@@ -1,22 +1,25 @@
 #pragma once
 
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard_identificators.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
-namespace NKikimr {
+#include <optional>
 
-struct TPathId;
-
-namespace NSchemeShard {
+namespace NKikimr::NSchemeShard {
 
 struct TOperationContext;
 struct TTxState;
 
-} // namespace NSchemeShard
+struct TCdcStreamAccess {
+    bool Internal = false;
+    bool Disabled = false;
+    std::optional<TPathId> ExpectedOwner;
+};
 
-} // namespace NKikimr
+} // namespace NKikimr::NSchemeShard
 
 namespace NKikimrTxDataShard {
 
@@ -41,6 +44,6 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op = InvalidTxId,
-    bool internal = false);
+    const TCdcStreamAccess& access = {});
 
 } // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

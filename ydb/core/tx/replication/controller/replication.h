@@ -6,6 +6,7 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
 
@@ -21,6 +22,8 @@ namespace NKikimrReplication {
 }
 
 namespace NKikimr::NReplication::NController {
+
+class TTargetCdcTopic;
 
 class TReplication: public TSimpleRefCount<TReplication> {
 public:
@@ -39,6 +42,7 @@ public:
         IndexTable,
         Transfer,
         Topic,
+        CdcTopic,
     };
 
     enum class EDstState: ui8 {
@@ -50,6 +54,7 @@ public:
         Paused,
         Attaching, // Deprecated.
         WaitingImport,
+        PreparingCdc,
         Error = Max<ui8>()
     };
 
@@ -157,6 +162,7 @@ public:
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
     const TVector<TString>& GetTargetTablePaths() const;
+    TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
     void FinishTargetDiscovery();
@@ -208,6 +214,8 @@ private:
     std::optional<TDropOp> DropOp;
 
 }; // TReplication
+
+bool IsTopicTarget(TReplication::ETargetKind kind);
 
 // Whether the replication takes over its destination tables as they are: they already exist and
 // already hold the data, so the controller demotes them in place instead of creating anything.

@@ -68,7 +68,7 @@ For each table in the database, there's a same-name directory in the file struct
 
 - The `scheme.pb` file describing the table structure and parameters in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
 - The `permissions.pb` file describes the table ACL and owner in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
-- One or more `data_XX.csv` files with the table data in `csv` format, where `XX` is the file's sequence number. The export starts with the `data_00.csv` file, with a next file created whenever the current file exceeds 100 MB
+- One or more [table data files](#datafiles), numbered from `00`
 - The `table_checksum.json` file when server-side export includes a [backup table checksum](#backup-table-checksums)
 - Directories describing the [changefeeds](https://ydb.tech/docs/en/concepts/cdc). Directory names match the names of the changefeeds. Each directory contains the following files:
   - The `changefeed_description.pb` file describing the changefeed in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
@@ -80,11 +80,21 @@ For each topic in the database, there's a same-name directory in the file struct
 
 ## Files with data {#datafiles}
 
-The format of data files is `.csv`, where each row corresponds to a record in the table (except the row with column headings). The urlencoded format is used for rows. For example, the file row for the table with the uint64 and utf8 columns that includes the number 1 and the Russian string "Привет" (translates to English as "Hi"), would look like this:
+### CSV {#csv}
+
+By default, {{ ydb-short-name }} writes table data to files named `data_00.csv`, `data_01.csv`, and so on. Server-side exports with Zstandard compression use the `.csv.zst` extension. When writing to the local file system, [`tools dump`](../tools-dump.md) starts a new file once the current file exceeds 128 MiB.
+
+Each line contains one table row. The files have no header row. String values are URL-encoded. The following example shows how the file stores the `Uint64` value `1` and the `Utf8` value `Привет` in a single row.
 
 ```text
 1,"%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82"
 ```
+
+### Apache Parquet {#parquet}
+
+With [`export s3 --file-format parquet`](../export-s3.md#parquet), {{ ydb-short-name }} writes table data to `data_00.parquet`, `data_01.parquet`, and so on. Each file stores data by column within groups of rows. The table schema and metadata remain in `scheme.pb` and `metadata.json`.
+
+Zstandard compression applies inside the Parquet file, so the extension remains `.parquet`. To verify the [file checksum](#file-checksums), use the file as exported.
 
 ## Checksums {#checksums}
 
@@ -92,7 +102,7 @@ The format of data files is `.csv`, where each row corresponds to a record in th
 
 With `enable_checksums_export` enabled, server-side exports to S3 or the filesystem write file checksums to accompanying `.sha256` files. The flag is enabled by default.
 
-{{ ydb-short-name }} calculates file checksums before compression and encryption. To verify a file manually, decrypt it if needed, then decompress it if needed. The following example verifies a table's `scheme.pb` with `sha256sum`.
+{{ ydb-short-name }} calculates file checksums before file-level compression and encryption. To verify a file manually, decrypt it if needed, then decompress it if its name ends in `.zst`. The following example verifies a table's `scheme.pb` with `sha256sum`.
 
 ```sh
 $ sha256sum -c scheme.pb.sha256

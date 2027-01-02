@@ -6,17 +6,25 @@
 {{ ydb-cli }} [connection options] import s3 [options]
 ```
 
-{% note info %}
-
-Импорт таблиц из S3-совместимого хранилища данных в других форматах возможен с использованием [внешних таблиц](../../../../concepts/query_execution/federated_query/s3/external_table.md), подробнее см. в статье [{#T}](../../../../concepts/query_execution/federated_query/import_and_export.md#import).
-
-{% endnote %}
-
 {% include [conn_options_ref.md](../../commands/_includes/conn_options_ref.md) %}
 
 В отличие от [команды `tools restore`](../tools-restore.md), команда `import s3` всегда создает объекты целиком, поэтому для её успешного выполнения ни один из загружаемых объектов (ни директорий, ни таблиц) не должен существовать.
 
-При необходимости догрузки данных в существующие таблицы из S3 вы можете скопировать содержимое S3 в файловую систему (например, с помощью [S3cmd](https://s3tools.org/s3cmd)) и воспользоваться [командой `tools restore`](../tools-restore.md).
+Чтобы догрузить данные в существующие таблицы из несжатой резервной копии в формате CSV, можно скопировать её из S3 в файловую систему (например, с помощью [S3cmd](https://s3tools.org/s3cmd)) и воспользоваться [командой `tools restore`](../tools-restore.md).
+
+## Восстановление резервной копии в формате Apache Parquet {#parquet}
+
+Для восстановления [резервной копии в формате Parquet, созданной командой `export s3`](../export-s3.md#parquet), на кластере назначения требуется сервер {{ ydb-short-name }} версии 26.4 или выше.
+
+Укажите префикс резервной копии в S3. Сервер автоматически определит [формат данных таблиц](../file-structure.md#datafiles). Команда `import s3` использует схему и метаданные таблицы из резервной копии и не принимает параметр `--file-format`.
+
+Загрузка завершится с ошибкой, если группа строк не поместится в буфер чтения на сервере назначения. Если исходная таблица доступна, выгрузите её с новым префиксом и меньшим значением [`--parquet-row-group-size`](../export-s3.md#parquet) и повторите загрузку.
+
+{% note info %}
+
+Для загрузки отдельных файлов из S3, в том числе файлов Parquet без метаданных резервной копии {{ ydb-short-name }}, используйте [федеративные запросы](../../../../concepts/query_execution/federated_query/import_and_export.md#import) к [внешним таблицам](../../../../concepts/query_execution/federated_query/s3/external_table.md).
+
+{% endnote %}
 
 ## Параметры командной строки {#pars}
 
@@ -131,6 +139,16 @@
   --access-key <access-key> --secret-key <secret-key> \
   --source-prefix export1
   --include dir1 --include dir2
+```
+
+### Восстановление таблицы из резервной копии в формате Parquet {#example-parquet}
+
+Восстановите таблицу `series` из [примера выгрузки в формате Parquet](../export-s3.md#example-parquet) под именем `series_copy`. Свойство `src` указывает на директорию таблицы в бакете `mybucket`. Таблица `series_copy` не должна существовать на момент загрузки.
+
+```bash
+{{ ydb-cli }} -p quickstart import s3 \
+  --s3-endpoint storage.yandexcloud.net --bucket mybucket \
+  --item src=export1/series,dst=series_copy
 ```
 
 ### Перечисление объектов в существующей зашифрованной выгрузке {#example-list}

@@ -51,6 +51,18 @@ An alternative way to specify the list of objects is supported:
 
 {% endcut %}
 
+### Table data format {#file-format}
+
+`--file-format FORMAT` selects the format of the [table data files](../file-structure.md#datafiles). The supported values are `csv` (default) and `parquet`. The `--format` parameter controls only the command output.
+
+#### Apache Parquet {#parquet}
+
+To export table data in [Apache Parquet format](../file-structure.md#parquet), specify `--file-format parquet`. This option requires [{{ ydb-short-name }} CLI 2.36.0](../../../../changelog-cli.md#2-36-0) or later and {{ ydb-short-name }} server 26.3 or later.
+
+`--parquet-row-group-size ROWS` sets the maximum number of rows in a Parquet row group. This option is available only with `--file-format parquet` and accepts integers from `1` to `10000000` (default `10000`). The server starts a new group earlier if adding another row would exceed the size limit (32 MiB by default).
+
+{{ ydb-short-name }} backup encryption is currently unavailable for Parquet. To encrypt the backup, use CSV.
+
 ### Additional parameters {#aux}
 
 | Parameter | Description |
@@ -168,6 +180,19 @@ Or using an alternative method:
   --item src=dir1,dst=export1/dir1 --item src=dir2,dst=export1/dir2
 ```
 
+
+### Exporting a table in Parquet format {#example-parquet}
+
+Export the `series` table to the `export1/series` prefix in the `mybucket` bucket. This example uses [Parquet](#parquet) with Zstandard compression and up to 50,000 rows per group.
+
+```bash
+{{ ydb-cli }} -p quickstart export s3 \
+  --s3-endpoint storage.yandexcloud.net --bucket mybucket \
+  --item src=series,dst=export1/series \
+  --file-format parquet --parquet-row-group-size 50000 --compression zstd
+```
+
+Once the [export completes](#status), you can [restore the table with `import s3`](../import-s3.md#example-parquet).
 
 ### Export with encryption {#example-encryption}
 

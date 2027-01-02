@@ -1,7 +1,10 @@
 #include "blob_depot_test_functions.h"
 
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
+#include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
 #include <ydb/library/testlib/helpers.h>
+
+#include <util/system/type_name.h>
 
 #include <set>
 
@@ -530,6 +533,115 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         f.Recommission(true);
         f.WaitFor([](const auto& group) { return group.GetVirtualGroupInfo().GetRecommissionPhase() == "decommitted"; });
         UNIT_ASSERT(!f.Describe().VSlotIdSize());
+        f.CheckReads();
+    }
+
+    // The target disks having the parts of a copied blob are replaced one by one before replication gets to it. The scan is
+    // started over then and copies the blob again. Replication may take the blob for a phantom, if the target has lost too
+    // many of the parts, but the source still has it. The blob missing in the source is a phantom indeed, and it must not hold
+    // the disks, as the group is published only when they are ready.
+    Y_UNIT_TEST_TWIN(RecommissionRestoresPartsLostByTarget, recoverable) {
+        TRecommissionFixture f(false, 11, TBlobStorageGroupType::Erasure4Plus2Block);
+        auto& runtime = *f.Env.Runtime;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const TBlobInfo& blob = f.Blobs.front(); // the kept one below the barrier
+        const ui64 depot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+
+        bool holdSeal = true, holdReplication = false, holdCopy = false;
+        bool scanned = false;
+        std::set<TLogoBlobID> phantoms;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> tokens, copies;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobDepot::EvApplyConfigResult:
+                    if (const auto& record = ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+                            holdSeal && record.GetTabletId() == depot && record.GetRecommissionSealToken()) {
+                        scanned = true; // the worker has sent the barriers too
+                        return false;
+                    }
+                    break;
+                case BS::EvDetectedPhantomBlob: {
+                    const auto& detected = ev->Get<TEvDetectedPhantomBlob>()->Phantoms;
+                    phantoms.insert(detected.begin(), detected.end());
+                    break;
+                }
+                case BS::EvQueryReplToken:
+                    if (holdReplication) {
+                        tokens.emplace_back(node, std::move(ev));
+                        return false;
+                    }
+                    break;
+                case BS::EvGetResult:
+                    if (const auto& get = *ev->Get<BS::TEvGetResult>(); holdCopy && get.ResponseSz == 1 &&
+                            get.Responses[0].Id == blob.Id) {
+                        if (IActor *actor = runtime.GetActor(ev->GetRecipientRewrite()); actor &&
+                                TypeName(*actor).Contains("TRecommissioner")) {
+                            copies.emplace_back(node, std::move(ev)); // the scan hasn't got to this blob yet
+                            return false;
+                        }
+                    }
+                    break;
+            }
+            return true;
+        };
+        auto release = [&](auto& events) {
+            for (auto& [node, ev] : std::exchange(events, {})) {
+                runtime.Send(ev.release(), node);
+            }
+        };
+
+        f.Recommission();
+        f.WaitFor([&](const auto&) { return scanned; });
+
+        const auto info = f.Env.GetGroupInfo(f.Group);
+        TLogoBlobID missingInSource = blob.Id;
+        const auto sameDisks = [&](const TLogoBlobID& id) {
+            for (ui32 idx = 0; idx < 3; ++idx) {
+                if (info->GetIdxInSubgroup(info->GetVDiskInSubgroup(idx, blob.Id.Hash()), id.Hash()) != idx) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        do {
+            missingInSource = TLogoBlobID(blob.Id.TabletID(), blob.Id.Generation(), blob.Id.Step(), blob.Id.Channel(),
+                blob.Id.BlobSize(), missingInSource.Cookie() + 1);
+        } while (!sameDisks(missingInSource));
+        const auto put = Query<BS::TEvPutResult>(f, NActors::MakeEventUnique<BS::TEvPut>(BS::TEvPut::TParameters{
+            .BlobId = missingInSource,
+            .Buffer = TRope(TString(missingInSource.BlobSize(), 'x')),
+            .Deadline = TInstant::Max(),
+            .WriteSource = TWriteSource::BlobDepotRestore,
+            .IssueKeepFlag = true,
+            .IgnoreBlock = true,
+        }), f.Describe().GetGroupGeneration());
+        UNIT_ASSERT_VALUES_EQUAL_C(put->Get()->Status, NKikimrProto::OK, put->Get()->ToString());
+        f.Env.Sim(TDuration::Minutes(1)); // let the metadata spread over the target
+
+        holdSeal = false;
+        holdReplication = holdCopy = true;
+        for (ui32 idx = 0; idx < (recoverable ? 2 : 3); ++idx) {
+            ReplaceTargetDisks(f, {info->GetVDiskInSubgroup(idx, blob.Id.Hash())});
+            f.Env.Sim(TDuration::Minutes(1)); // the new disk gets the metadata
+        }
+        UNIT_ASSERT(!tokens.empty());
+        UNIT_ASSERT(!copies.empty());
+        CheckRead(f, 2, blob);
+        if (!recoverable) {
+            CheckRead(f, 2, blob, f.Describe().GetGroupGeneration()); // the target has lost the blob
+        }
+
+        holdReplication = false;
+        release(tokens);
+        f.Env.Sim(TDuration::Minutes(5));
+        UNIT_ASSERT(!phantoms.contains(blob.Id));
+        UNIT_ASSERT_VALUES_EQUAL(phantoms.contains(missingInSource), !recoverable);
+
+        holdCopy = false;
+        release(copies);
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        runtime.FilterFunction = {};
         f.CheckReads();
     }
 

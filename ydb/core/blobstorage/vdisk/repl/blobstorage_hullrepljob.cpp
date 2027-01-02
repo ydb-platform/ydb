@@ -332,6 +332,7 @@ namespace NKikimr {
         using TPhantomCheck = std::tuple<TLogoBlobID, NMatrix::TVectorType, TRecoveryMachine::TPartSet, TIngress>;
         std::deque<TPhantomCheck> PhantomChecksPending;
         std::unordered_multimap<ui64, TPhantomCheck> PhantomChecksInFlight;
+        std::unordered_set<ui64> OtherCopyChecksInFlight; // cookies of the checks sent by CheckOtherCopies
         ui32 LastPhantomCheckId = 0;
         TDeque<TLogoBlobID> Phantoms;
 
@@ -825,6 +826,36 @@ namespace NKikimr {
             }
         }
 
+        // This group may lack a blob because the blob is still being copied here: from another pile of the bridged group, or
+        // from the BlobDepot when the group is being recommissioned. Returns the group which all the copies are read through.
+        std::optional<TGroupId> GetGroupWithOtherCopies() const {
+            if (const auto groupId = GInfo->GetBridgeProxyGroupId()) {
+                return groupId;
+            } else if (GInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                return GInfo->GroupID; // served by the BlobDepot agent
+            }
+            return std::nullopt;
+        }
+
+        // The DoNotKeep flag of a phantom can't be revoked, so a blob missing in this group is a phantom only when there are
+        // no other copies of it. The blob stays unreplicated until the next pass if they can't be checked now.
+        void CheckOtherCopies(TGroupId groupId, std::vector<TPhantomCheck>&& checks) {
+            const ui64 cookie = ++LastPhantomCheckId;
+            TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[checks.size()]);
+            for (size_t i = 0; i < checks.size(); ++i) {
+                queries[i].Set(std::get<0>(checks[i]));
+            }
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, checks.size(),
+                ReplCtx->VDiskCfg->ReplRequestTimeout.ToDeadLine(TAppData::TimeProvider->Now()),
+                NKikimrBlobStorage::EGetHandleClass::AsyncRead);
+            ev->PhantomCheck = true;
+            SendToBSProxy(SelfId(), groupId, ev.release(), cookie);
+            OtherCopyChecksInFlight.insert(cookie);
+            for (auto& check : checks) {
+                PhantomChecksInFlight.emplace(cookie, std::move(check));
+            }
+        }
+
         void Handle(TEvBlobStorage::TEvGetResult::TPtr ev) {
             if (ev->Cookie >= FirstPeerCookie) {
                 HandlePeerResult(ev);
@@ -853,12 +884,19 @@ namespace NKikimr {
                 isPhantom.try_emplace(r.Id, isNoData, *looksLikePhantom);
             }
 
+            const auto groupWithOtherCopies = OtherCopyChecksInFlight.erase(ev->Cookie) ? std::nullopt : GetGroupWithOtherCopies();
+            std::vector<TPhantomCheck> otherCopyChecks;
+
             for (auto it = begin; it != end; ++it) {
-                const auto& [_, item] = *it;
+                auto& [_, item] = *it;
                 const auto& [id, parts, partSet, ingress] = item;
                 auto node = isPhantom.extract(id);
                 Y_VERIFY_S(node, ReplCtx->VCtx->VDiskLogPrefix);
                 auto [phantom, looksLikePhantom] = node.mapped();
+                if (phantom && groupWithOtherCopies) {
+                    otherCopyChecks.push_back(std::move(item));
+                    continue;
+                }
                 RecoveryMachine->ProcessPhantomBlob(partSet, parts, phantom, looksLikePhantom, ingress, *this);
                 if (phantom) {
                     Phantoms.push_back(id);
@@ -867,6 +905,9 @@ namespace NKikimr {
 
             PhantomChecksInFlight.erase(begin, end);
             Y_VERIFY_S(isPhantom.empty(), ReplCtx->VCtx->VDiskLogPrefix);
+            if (!otherCopyChecks.empty()) {
+                CheckOtherCopies(*groupWithOtherCopies, std::move(otherCopyChecks));
+            }
 
             Merge();
         }

@@ -2,6 +2,7 @@
 #include "bridge_pile_ops.h"
 
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/repl/blobstorage_repl.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <util/system/type_name.h>
@@ -593,6 +594,186 @@ namespace {
         }
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, pileGroups[1], 9, ids[1], data), NKikimrProto::OK);
+    }
+
+    void WipeDisk(TEnvironmentSetup& env, ui32 pileGroupId, const TVDiskID& vdiskId) {
+        const auto info = env.GetGroupInfo(pileGroupId);
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(info->GetActorId(info->GetOrderNumber(vdiskId)));
+        env.Wipe(nodeId, pdiskId, vslotId, vdiskId);
+    }
+
+    void WaitForReplication(TEnvironmentSetup& env, ui32 pileGroupId, const TVDiskIdShort& vdiskId) {
+        WaitUntil(env, [&] {
+            const auto info = env.GetGroupInfo(pileGroupId);
+            const TActorId actorId = info->GetActorId(vdiskId);
+            const TActorId edge = env.Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
+            env.Runtime->Send(IEventHandle::New(actorId, edge, new TEvBlobStorage::TEvVStatus(info->CreateVDiskID(vdiskId)),
+                IEventHandle::FlagTrackDelivery), edge.NodeId());
+            const auto res = env.Runtime->WaitForEdgeActorEvent({edge});
+            const auto *msg = res->CastAsLocal<TEvBlobStorage::TEvVStatusResult>();
+            return msg && msg->Record.GetStatus() == NKikimrProto::OK && msg->Record.GetReplicated();
+        }, "replicated disk");
+    }
+
+    enum class EInterruptedCopy {
+        DisksStall, // the copy resumes and completes
+        SyncerRestarts, // another syncer copies the blob anew
+    };
+
+    // The syncer copies a kept blob, which is below the barrier already, to the rejoining pile. The copy is interrupted when
+    // the group has just some of the parts, and one of the disks having them loses its data. Replication of this disk can't
+    // restore the blob and takes it for a phantom. The verdict must not affect the blob, as the other pile still has it.
+    void CheckBlobSurvivesPhantomCheckDuringCopy(EInterruptedCopy interruption, bool sourceRejoins) {
+        TEnvironmentSetup env({
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .ConfigPreprocessor = [](ui32, TNodeWardenConfig& config) { config.EnableVDiskCooldownTimeout = true; },
+            .LocationGenerator = GetBridgedLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        });
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        const auto piles = GetPileGroups(env, groupId);
+        const ui32 source = piles[0], target = piles[1];
+        constexpr ui32 targetNode = 9;
+
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        env.Sim(TDuration::Seconds(30));
+        const TString data = "copied while a disk of the target pile is being replaced";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID probe(100500, 1, 2, 0, data.size(), 0);
+        PutToPileGroup(env, source, 1, id, data);
+        PutToPileGroup(env, source, 1, probe, data);
+        CollectGarbage(env, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, id.Channel(), true, 1, 10,
+            new TVector<TLogoBlobID>{id}, nullptr, TInstant::Max(), false), {}, groupId);
+        WaitForBarrierInEffect(env, source, 1, probe, data); // the syncer copies such barriers only
+
+        // The first disk of the subgroup is the one to be lost. The stalled copy has enough parts to restore the blob until then;
+        // the abandoned one hasn't, so the next syncer has to copy the blob again.
+        const std::set<ui32> writable = interruption == EInterruptedCopy::DisksStall ? std::set<ui32>{0, 3, 4, 5}
+            : std::set<ui32>{0, 4, 5};
+        const auto info = env.GetGroupInfo(target);
+        std::set<ui32> written;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> stalled;
+        bool stall = true;
+        bool checked = false;
+        ui32 syncerNode = 0;
+
+        TFilterChain chain(env);
+        chain.Add([&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut && stall) {
+                // the queue forwards the message to the disk, so it has to be counted just once
+                if (IActor *actor = env.Runtime->GetActor(ev->GetRecipientRewrite());
+                        !actor || !TypeName(*actor).Contains("TVDiskBackpressureClientActor")) {
+                    return true;
+                }
+                const auto& record = ev->Get<TEvBlobStorage::TEvVPut>()->Record;
+                const auto vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
+                if (vdiskId.GroupID.GetRawId() == target && LogoBlobIDFromLogoBlobID(record.GetBlobID()).FullID() == id) {
+                    syncerNode = nodeId;
+                    const ui32 idx = info->GetTopology().GetIdxInSubgroup(vdiskId, id.Hash());
+                    if (!writable.contains(idx) || !written.insert(idx).second) {
+                        stalled.emplace_back(nodeId, std::move(ev));
+                        return false;
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGetResult && ev->HasEvent()) {
+                const auto& msg = *ev->Get<TEvBlobStorage::TEvGetResult>();
+                if (msg.GroupId == target && msg.ResponseSz == 1 && msg.Responses[0].Id == id && msg.Responses[0].LooksLikePhantom) {
+                    checked |= msg.Responses[0].Status == NKikimrProto::NODATA;
+                }
+            }
+            return true;
+        });
+        auto& verdicts = chain.AddHold([](IEventHandle& ev) {
+            return ev.GetTypeRewrite() == TEvBlobStorage::EvDetectedPhantomBlob;
+        });
+        auto holdCopy = [&]() -> TEventHold& {
+            return chain.AddHold([target](IEventHandle& ev) {
+                return ev.GetTypeRewrite() == TEvBlobStorage::EvPut && ev.HasEvent() &&
+                    ev.Recipient == MakeBlobStorageProxyID(target) &&
+                    ev.Get<TEvBlobStorage::TEvPut>()->WriteSource == TWriteSource::SyncerMergePut;
+            });
+        };
+        // The syncer gets to the blob some time after its start, when BSC considers the disks of the pile ready and allows to
+        // replace one of them.
+        auto waitForCopy = [&](TEventHold& copy) {
+            copy.WaitForHeld();
+            env.Sim(TDuration::Minutes(1));
+        };
+        // Replication reports its verdicts when the job is done. The other disks have finished the full sync with the recovered one
+        // by then.
+        auto applyVerdicts = [&] {
+            env.Sim(TDuration::Seconds(30));
+            verdicts.Release();
+            env.Sim(TDuration::Minutes(1));
+        };
+
+        auto& firstCopy = holdCopy();
+        SwitchPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        waitForCopy(firstCopy);
+        firstCopy.Release();
+        WaitUntil(env, [&] { return written == writable; }, "partially written copy", TDuration::MilliSeconds(100), 300);
+        env.Sim(TDuration::Seconds(5)); // let the disks learn about the written parts
+
+        TEventHold *nextCopy = nullptr;
+        if (interruption == EInterruptedCopy::SyncerRestarts) {
+            nextCopy = &holdCopy();
+            env.RestartNode(syncerNode);
+            stall = false;
+            stalled.clear();
+            waitForCopy(*nextCopy);
+        }
+
+        const auto current = env.GetGroupInfo(target);
+        const TVDiskID lost = current->GetVDiskInSubgroup(0, id.Hash());
+        WipeDisk(env, target, lost);
+        WaitUntil(env, [&] { return checked; }, "phantom check", TDuration::MilliSeconds(100), 3000);
+
+        if (nextCopy) {
+            applyVerdicts();
+            nextCopy->Release();
+        } else {
+            stall = false;
+            for (auto& [nodeId, ev] : std::exchange(stalled, {})) {
+                ResendEvent(env, nodeId, std::move(ev));
+            }
+        }
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::SYNCHRONIZED);
+        if (!nextCopy) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, target, targetNode, id, data), NKikimrProto::OK);
+            applyVerdicts();
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, source, 1, id, data), NKikimrProto::OK);
+        WaitForReplication(env, target, lost); // the blob doesn't hold the disk after it is copied
+
+        // The synchronized pile takes over.
+        auto state = QueryStorageConfig(env).GetClusterState();
+        TBridgePileId::FromPileIndex(1).CopyToProto(&state, &NKikimrBridge::TClusterState::SetPrimaryPile);
+        TBridgePileId::FromPileIndex(1).CopyToProto(&state, &NKikimrBridge::TClusterState::SetPromotedPile);
+        state.SetPerPileState(0, NKikimrBridge::TClusterState::DISCONNECTED);
+        state.SetGeneration(state.GetGeneration() + 1);
+        const auto switched = InvokeDistconf(env, [&](auto& record) {
+            record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(state);
+        }, targetNode);
+        UNIT_ASSERT_EQUAL_C(switched.GetStatus(), NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
+            switched.GetErrorReason());
+        env.Sim(TDuration::Seconds(30));
+        if (sourceRejoins) {
+            SwitchBridgePileState(env, 0, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, targetNode);
+            WaitUntil(env, [&] {
+                return QueryStorageConfig(env, targetNode).GetClusterState().GetPerPileState(0) ==
+                    NKikimrBridge::TClusterState::SYNCHRONIZED;
+            }, "former primary pile synchronized");
+        }
+
+        const TActorId edge = env.Runtime->AllocateEdgeActor(targetNode, __FILE__, __LINE__);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                NKikimrBlobStorage::FastRead));
+        });
+        CheckGetResult(*env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false)->Get(), data);
     }
 
 } // anonymous
@@ -1254,6 +1435,77 @@ Y_UNIT_TEST_SUITE(BridgeKeepFlags) {
         UNIT_ASSERT_VALUES_EQUAL(ReadFromPileGroup(env, pileGroups[1], 9, id, data), NKikimrProto::OK);
     }
 
+
+    Y_UNIT_TEST_TWIN(PhantomCheckDuringCopyKeepsBlob, sourceRejoins) {
+        CheckBlobSurvivesPhantomCheckDuringCopy(EInterruptedCopy::DisksStall, sourceRejoins);
+    }
+
+    Y_UNIT_TEST(PhantomCheckBeforeRepeatedCopyKeepsBlob) {
+        CheckBlobSurvivesPhantomCheckDuringCopy(EInterruptedCopy::SyncerRestarts, false);
+    }
+
+    // The kept blob has never been written in full to any pile, so replication has to give it up instead of waiting for it.
+    Y_UNIT_TEST(BlobMissingInAllPilesIsPhantom) {
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        const ui32 groupId = CreatePoolAndGetGroup(env);
+        const auto piles = GetPileGroups(env, groupId);
+        const ui32 other = piles[0], target = piles[1];
+        constexpr ui32 targetNode = 9;
+        const TString data = "written partially to a single pile";
+        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID probe(100500, 1, 2, 0, data.size(), 0);
+        PutToPileGroup(env, target, targetNode, probe, data);
+        CollectGarbage(env, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(id.TabletID(), 1, 0, id.Channel(), true, 1, 10,
+            nullptr, nullptr, TInstant::Max(), false), {}, groupId);
+        WaitForBarrierInEffect(env, target, targetNode, probe, data);
+
+        const auto info = env.GetGroupInfo(target);
+        std::set<ui32> written;
+        bool otherPileChecked = false, dropped = false;
+        TFilterChain chain(env);
+        chain.Add([&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            switch (ev->GetTypeRewrite()) {
+                case TEvBlobStorage::EvVPut: {
+                    const auto& record = ev->Get<TEvBlobStorage::TEvVPut>()->Record;
+                    if (LogoBlobIDFromLogoBlobID(record.GetBlobID()).FullID() == id) {
+                        const ui32 idx = info->GetTopology().GetIdxInSubgroup(VDiskIDFromVDiskID(record.GetVDiskID()), id.Hash());
+                        if (idx != 0 && idx != 4) {
+                            return false;
+                        }
+                        written.insert(idx);
+                    }
+                    break;
+                }
+                case TEvBlobStorage::EvGet:
+                    if (const auto& get = *ev->Get<TEvBlobStorage::TEvGet>(); get.PhantomCheck && get.Queries[0].Id == id) {
+                        otherPileChecked |= ev->Recipient == MakeBlobStorageProxyID(other);
+                    }
+                    break;
+                case TEvBlobStorage::EvDetectedPhantomBlob:
+                    dropped |= IsIn(ev->Get<TEvDetectedPhantomBlob>()->Phantoms, id);
+                    break;
+            }
+            return true;
+        });
+
+        auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+            .BlobId = id,
+            .Buffer = TRope(data),
+            .Deadline = TInstant::Max(),
+            .IssueKeepFlag = true,
+        });
+        put->ForceGroupGeneration = GetNodeGroupGeneration(env, target, targetNode);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(targetNode, __FILE__, __LINE__);
+        env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, target, put.release()); });
+        WaitUntil(env, [&] { return written.size() == 2; }, "partially written blob", TDuration::MilliSeconds(100), 300);
+        env.Sim(TDuration::Seconds(5)); // let the disks learn about the written parts
+
+        const TVDiskID lost = info->GetVDiskInSubgroup(0, id.Hash());
+        WipeDisk(env, target, lost);
+        WaitUntil(env, [&] { return dropped; }, "dropped phantom");
+        UNIT_ASSERT(otherPileChecked);
+        WaitForReplication(env, target, lost);
+    }
 
     // the blob put behind the barrier is reported so by the bridged group as by any other, which BlobDepot checks
     Y_UNIT_TEST(PutBeyondBarrierReported) {

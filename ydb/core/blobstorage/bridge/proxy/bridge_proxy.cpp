@@ -459,8 +459,6 @@ namespace NKikimr {
                 DataKind = request->DataKind;
 
                 if constexpr (std::is_same_v<TEvRequest, TEvBlobStorage::TEvGet>) {
-                    Y_ABORT_UNLESS(!request->PhantomCheck);
-
                     State = TGetState{
                         .NumResponses = request->QuerySize,
                     };
@@ -838,6 +836,9 @@ namespace NKikimr {
                         }
                         const bool keep = existing.Keep || current.Keep;
                         const bool doNotKeep = existing.DoNotKeep || current.DoNotKeep;
+                        // the blob is a phantom only if it looks like one in every pile
+                        const bool looksLikePhantom = existing.LooksLikePhantom.value_or(false) &&
+                            current.LooksLikePhantom.value_or(false);
 
                         if (state.PayloadConflicts.Get(queryIndex)) {
                             // conflicting successful payloads must not be replaced by another copy
@@ -871,6 +872,9 @@ namespace NKikimr {
                         }
 
                         existing.MergeKeepFlags(keep, doNotKeep);
+                        if (static_cast<const TEvBlobStorage::TEvGet&>(*OriginalRequest).PhantomCheck) {
+                            existing.LooksLikePhantom = looksLikePhantom;
+                        }
                     }
                 }
 

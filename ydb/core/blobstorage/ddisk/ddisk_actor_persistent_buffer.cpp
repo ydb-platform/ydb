@@ -2084,7 +2084,7 @@ namespace NKikimr::NDDisk {
         if (IsBroken()) {
             if (removal.Request) {
                 SendReply(*removal.Request, std::make_unique<TEvUnregisterPersistentBufferResult>(
-                    NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason()));
+                    NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason()));
             }
             PersistentBufferRemovals.erase(it);
             UpdatePersistentBufferMonRegistration(key);
@@ -2969,7 +2969,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TEvPrivate::TEvRetryListPersistentBuffer::TPtr ev) {
         if (IsBroken()) {
-            RejectQuery(*ev->Get()->Ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+            RejectQuery(*ev->Get()->Ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
             return;
         }
         ProcessListPersistentBuffer(ev->Get()->Ev, ev->Get()->RetriesLeft);

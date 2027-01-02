@@ -25,6 +25,15 @@ using namespace NThreading;
 
 namespace {
 
+// A relayed reply can outlive a reconnect that was pending at dispatch.
+bool IsCurrentConnection(
+    const TDDiskConnection& connection,
+    ui64 lastConfirmedId)
+{
+    return connection.IsConnected() &&
+           connection.ConfirmedConnectionId <= lastConfirmedId;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 constexpr auto DefaultOracleThinkInterval = TDuration::Seconds(1);
@@ -870,8 +879,10 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
 
     OnRequest(coordinatorHostIndex, EOperation::WriteToManyPBuffers);
 
+    // A coordinator can reply after a forwarded target reconnects.
     auto writeToManyPBuffersCB =
         [startAt,
+         lastConfirmedId = LastConfirmedId,
          coordinatorHostIndex,
          hostIndexes,
          executor = Executor,
@@ -891,6 +902,7 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
         executor->ExecuteSimple(
             [responseSpan = std::move(responseSpan),
              startAt,
+             lastConfirmedId,
              coordinatorHostIndex,
              hostIndexes,
              threadChecker,
@@ -907,6 +919,7 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
                     self->OnWriteBlocksToManyPBuffersResponse(
                         result,
                         coordinatorHostIndex,
+                        lastConfirmedId,
                         std::move(callback),
                         TMonotonic::Now() - startAt);
                 } else {
@@ -936,10 +949,25 @@ void TDirectBlockGroup::WriteBlocksToManyPBuffers(
 void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
     THostIndex hostIndex,
     bool isCoordinator,
+    ui64 lastConfirmedId,
     TDuration executionTime,
     const NProto::TError& error)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
+
+    if (IsDeviceBrokenError(error) && !IsCurrentConnection(
+                                          Connections.GetPBuffer(hostIndex),
+                                          lastConfirmedId))
+    {
+        // Only the coordinator has an outstanding request to retire.
+        if (isCoordinator) {
+            Oracle.OnRequestCancelled(
+                hostIndex,
+                EOperation::WriteToManyPBuffers,
+                TInstant::Now());
+        }
+        return;
+    }
 
     if (isCoordinator) {
         // Closes the coordinator's request and records its result.
@@ -969,6 +997,7 @@ void TDirectBlockGroup::UpdateIndirectWriteHostHealth(
 void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
     const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult& response,
     THostIndex coordinatorHostIndex,
+    ui64 lastConfirmedId,
     TWriteBlocksToManyPBuffersCallback callback,
     TDuration executionTime)
 {
@@ -1003,6 +1032,7 @@ void TDirectBlockGroup::OnWriteBlocksToManyPBuffersResponse(
         UpdateIndirectWriteHostHealth(
             *hostIndex,
             isCoordinator,
+            lastConfirmedId,
             executionTime,
             error);
 
@@ -1083,6 +1113,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
         OnRequest(ddiskHostIndex, EOperation::FlushCrossNode);
     }
 
+    const ui64 lastConfirmedId = LastConfirmedId;
     auto future = StorageTransport->SyncWithPBuffer(
         Connections.GetPBuffer(pbufferHostIndex).HostConnection,
         Connections.GetDDisk(ddiskHostIndex).HostConnection,
@@ -1096,6 +1127,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
          childSpan = std::move(childSpan),
          pbufferHostIndex,
          ddiskHostIndex,
+         lastConfirmedId,
          startAt,
          executor = Executor,
          threadChecker = ExecutorThreadChecker.CreateDelegate(),
@@ -1111,6 +1143,7 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
                  childSpan = std::move(childSpan),
                  pbufferHostIndex,
                  ddiskHostIndex,
+                 lastConfirmedId,
                  startAt,
                  segmentCount,
                  threadChecker]   //
@@ -1122,14 +1155,12 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
 
                     if (auto self = weakSelf.lock()) {
                         flushResponse = self->HandleSyncWithPBufferResponse(
-                            ddiskHostIndex,
-                            f.GetValue(),
-                            segmentCount);
-                        self->OnMultiFlushResponse(
                             pbufferHostIndex,
                             ddiskHostIndex,
+                            lastConfirmedId,
                             TMonotonic::Now() - startAt,
-                            flushResponse.Errors);
+                            f.GetValue(),
+                            segmentCount);
                     } else {
                         for (size_t i = 0; i < segmentCount; ++i) {
                             flushResponse.Errors.push_back(
@@ -1145,17 +1176,34 @@ NThreading::TFuture<TDBGFlushResponse> TDirectBlockGroup::SyncWithPBuffer(
 }
 
 TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
+    THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
+    ui64 lastConfirmedId,
+    TDuration executionTime,
     const TEvSyncResult& response,
     size_t segmentCount)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
-    TDBGFlushResponse result;
+    using TReplyStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+    const bool hasAllSegments =
+        response.GetSegmentResults().size() == static_cast<int>(segmentCount);
+    // A healthy destination reports a failed source read in the segment
+    // results and returns ERROR for the request as a whole.
+    const bool sourceBroken =
+        response.GetStatus() == TReplyStatus::ERROR && hasAllSegments &&
+        AnyOf(
+            response.GetSegmentResults(),
+            [](const auto& segment)
+            { return segment.GetStatus() == TReplyStatus::BROKEN; });
 
-    if (HasSuccess(response) &&
-        response.GetSegmentResults().size() == static_cast<int>(segmentCount))
-    {
+    TDBGFlushResponse result;
+    std::optional<THostIndex> brokenHostIndex;
+    if (sourceBroken) {
+        brokenHostIndex = pbufferHostIndex;
+    }
+
+    if (hasAllSegments && (HasSuccess(response) || sourceBroken)) {
         for (size_t i = 0; i < segmentCount; ++i) {
             const auto& segmentResult = response.GetSegmentResults(i);
             result.Errors.push_back(TranslateError(
@@ -1176,7 +1224,7 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
         if (IsSessionBlockedError(error)) {
             HandleBlockedGeneration(ddiskHostIndex, "SyncWithPBuffer");
         } else if (IsDeviceBrokenError(error)) {
-            Oracle.OnDDiskBroken(ddiskHostIndex);
+            brokenHostIndex = ddiskHostIndex;
         }
 
         for (size_t i = 0; i < segmentCount; ++i) {
@@ -1184,6 +1232,22 @@ TDBGFlushResponse TDirectBlockGroup::HandleSyncWithPBufferResponse(
         }
     }
 
+    // The DDisk may deliver a source failure from an earlier PBuffer
+    // connection. Keep the failure for the caller, but retire both requests
+    // without charging either current connection.
+    const bool staleFailure =
+        brokenHostIndex &&
+        !IsCurrentConnection(
+            sourceBroken ? Connections.GetPBuffer(pbufferHostIndex)
+                         : Connections.GetDDisk(ddiskHostIndex),
+            lastConfirmedId);
+    OnMultiFlushResponse(
+        pbufferHostIndex,
+        ddiskHostIndex,
+        executionTime,
+        result.Errors,
+        brokenHostIndex,
+        staleFailure);
     return result;
 }
 
@@ -1453,6 +1517,9 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
         [promise = std::move(promise),
          executor = Executor,
          threadChecker = ExecutorThreadChecker.CreateDelegate(),
+         weakSelf = weak_from_this(),
+         hostIndex,
+         connectAttempt = connection.ConnectAttempt,
          blockSize = BlockSize]   //
         (const TFuture<TEvListPersistentBufferResult>& f) mutable
         {
@@ -1461,13 +1528,28 @@ NThreading::TFuture<TListPBufferResponse> TDirectBlockGroup::ListPBuffers(
                 [promise = std::move(promise),
                  threadChecker,
                  f,
+                 weakSelf,
+                 hostIndex,
+                 connectAttempt,
                  blockSize]   //
                 () mutable
                 {
                     Y_ABORT_UNLESS(threadChecker.Check());
 
-                    promise.SetValue(
-                        MakeListPBufferResponse(f.GetValue(), blockSize));
+                    auto response =
+                        MakeListPBufferResponse(f.GetValue(), blockSize);
+                    if (IsDeviceBrokenError(response.Error)) {
+                        // A late listing must not condemn a replacement
+                        // session.
+                        auto self = weakSelf.lock();
+                        if (self && !self->Connections.IsSlotDead(hostIndex) &&
+                            self->Connections.GetPBuffer(hostIndex)
+                                    .ConnectAttempt == connectAttempt)
+                        {
+                            self->Oracle.OnDDiskBroken(hostIndex);
+                        }
+                    }
+                    promise.SetValue(std::move(response));
                 });
         });
 
@@ -1934,6 +2016,7 @@ void TDirectBlockGroup::OnConnectResponse(
             }
         }
 
+        connection.ConfirmedConnectionId = ++LastConfirmedId;
         connection.HostConnection.Credentials.DDiskInstanceGuid =
             result.GetDDiskInstanceGuid();
         if (result.HasConnectionToken()) {
@@ -1974,6 +2057,13 @@ void TDirectBlockGroup::OnConnectResponse(
             LogTitle.GetWithTime().c_str(),
             PrintHostAndNode(hostIndex).c_str(),
             FormatError(error).Quote().c_str());
+        if (IsDeviceBrokenError(error)) {
+            // Fail this attempt before ResetSession can replace BROKEN with
+            // a generic reset. Restore still needs a complete PB listing.
+            Oracle.OnDDiskBroken(hostIndex);
+            Connections.Get(connectionType, hostIndex)
+                .AbandonPendingConnect(error);
+        }
         ReEstablishConnection(connectionType, hostIndex);
         return;
     }
@@ -2307,6 +2397,7 @@ void TDirectBlockGroup::OnResponse(
         {
             HandleBlockedGeneration(hostIndex, ToString(operation));
         } else if (IsDeviceBrokenError(error)) {
+            Oracle.OnRequestFailed(hostIndex, operation, TInstant::Now());
             Oracle.OnDDiskBroken(hostIndex);
         } else {
             Oracle.OnRequestFailed(hostIndex, operation, TInstant::Now());
@@ -2324,11 +2415,28 @@ void TDirectBlockGroup::OnMultiFlushResponse(
     THostIndex pbufferHostIndex,
     THostIndex ddiskHostIndex,
     TDuration executionTime,
-    const TVector<NProto::TError>& errors)
+    const TVector<NProto::TError>& errors,
+    std::optional<THostIndex> brokenHostIndex,
+    bool staleFailure)
 {
     Y_ABORT_UNLESS(ExecutorThreadChecker.Check());
 
     const auto now = TInstant::Now();
+
+    if (brokenHostIndex && !staleFailure) {
+        const bool sameHost = pbufferHostIndex == ddiskHostIndex;
+        const auto operation =
+            sameHost ? EOperation::Flush : EOperation::FlushCrossNode;
+        Oracle.OnRequestFailed(*brokenHostIndex, operation, now);
+        if (!sameHost) {
+            const auto peerIndex = *brokenHostIndex == pbufferHostIndex
+                                       ? ddiskHostIndex
+                                       : pbufferHostIndex;
+            Oracle.OnRequestCancelled(peerIndex, operation, now);
+        }
+        Oracle.OnDDiskBroken(*brokenHostIndex);
+        return;
+    }
 
     const bool hasError = AnyOf(
         errors,
@@ -2336,12 +2444,13 @@ void TDirectBlockGroup::OnMultiFlushResponse(
         {   //
             return HasError(error);
         });
-    const bool cancelled = AllOf(
-        errors,
-        [](const NProto::TError& error)
-        {   //
-            return IsCanNotAcquireDataError(error);
-        });
+    const bool cancelled =
+        staleFailure || AllOf(
+                            errors,
+                            [](const NProto::TError& error)
+                            {   //
+                                return IsCanNotAcquireDataError(error);
+                            });
 
     if (cancelled) {
         if (pbufferHostIndex == ddiskHostIndex) {

@@ -40,6 +40,72 @@ using TDDiskId = NBsController::TDDiskId;
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Holds replies routed through a different host until the PBuffer reconnects.
+class TDelayedReplyTransport final: public TStorageTransportMock
+{
+public:
+    TPromise<TEvSyncResult> Sync = NewPromise<TEvSyncResult>();
+    std::function<void()> ReplyToWrite;
+
+    TFuture<TEvSyncResult> SyncWithPBuffer(
+        const NTransport::THostConnection&,
+        const NTransport::THostConnection&,
+        TVector<NKikimr::NDDisk::TBlockSelector>,
+        TVector<TPBufferKey>,
+        NWilson::TSpan*) override
+    {
+        return Sync.GetFuture();
+    }
+
+    void WriteToManyPBuffers(
+        const NTransport::THostConnection&,
+        const NKikimr::NDDisk::TBlockSelector&,
+        ui64,
+        NKikimr::NDDisk::TWriteInstruction,
+        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> ids,
+        TDuration,
+        const TGuardedSgList&,
+        const TBlockChecksums&,
+        std::shared_ptr<NWilson::TSpan>,
+        TWriteToManyPBuffersCallback callback) override
+    {
+        UNIT_ASSERT_VALUES_EQUAL(2, ids.size());
+        ReplyToWrite = [ids = std::move(ids), callback = std::move(callback)]
+        {
+            TEvWriteToManyPersistentBuffersResult result;
+            auto* coordinator = result.AddResult();
+            *coordinator->MutablePersistentBufferId() = ids.front();
+            coordinator->MutableResult()->SetStatus(TReplyStatus::OK);
+            auto* peer = result.AddResult();
+            *peer->MutablePersistentBufferId() = ids.back();
+            peer->MutableResult()->SetStatus(TReplyStatus::BROKEN);
+            callback(result, nullptr);
+        };
+    }
+};
+
+class TSyncResultTransportMock final: public TStorageTransportMock
+{
+public:
+    TEvSyncResult SyncResult;
+
+    TFuture<TEvSyncResult> SyncWithPBuffer(
+        const NTransport::THostConnection& pbufferConnection,
+        const NTransport::THostConnection& ddiskConnection,
+        TVector<NKikimr::NDDisk::TBlockSelector> selectors,
+        TVector<TPBufferKey> pBufferKeys,
+        NWilson::TSpan* span) override
+    {
+        Y_UNUSED(
+            pbufferConnection,
+            ddiskConnection,
+            selectors,
+            pBufferKeys,
+            span);
+        return MakeFuture(TEvSyncResult(SyncResult));
+    }
+};
+
 TVector<TDDiskId> MakeDDiskIds(ui32 baseNodeId, ui32 count)
 {
     TVector<TDDiskId> ids;
@@ -166,6 +232,121 @@ void AssertConnectionToken(
     UNIT_ASSERT_VALUES_EQUAL(expected.Low, token->Low);
     UNIT_ASSERT_VALUES_EQUAL(expected.High, token->High);
 }
+
+// Exercises the same delayed Sync and forwarded write at both send times.
+struct TRelayedBrokenFixture: public TDBGFixture
+{
+    enum class ESendTime
+    {
+        BeforeReconnect,
+        DuringReconnect,
+    };
+
+    void CheckRelayedBroken(ESendTime send)
+    {
+        const auto source = THostIndex(0);
+        const auto peer = THostIndex(1);
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TDelayedReplyTransport>();
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        WaitReady(executor, RunAndGetInitialReady(dbg, false));
+
+        // Neither the DDisk nor the write coordinator loses its connection.
+        const auto id = transport->GetPBufferIds().front();
+        TStorageTransportMock::TConnectPromise reconnect;
+        auto startReconnect = [&]
+        {
+            const auto type = EConnectionType::PBuffer;
+            reconnect = transport->SetPendingConnect(type, id);
+            transport->FireDisconnect(type, id, id.NodeId);
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+            UNIT_ASSERT_VALUES_EQUAL(
+                2,
+                transport->GetConnectCredentials(type, id).size());
+        };
+        if (send == ESendTime::DuringReconnect) {
+            startReconnect();
+        }
+
+        auto write = NewPromise<TDBGWriteBlocksToManyPBuffersResponse>();
+        auto written = write.GetFuture();
+        TString data(DefaultBlockSize, 'p');
+        auto sglist = MakeSgList(data);
+        auto flush = RunOnExecutor(
+                         executor,
+                         [&]
+                         {
+                             THostMask hosts;
+                             hosts.Set(peer);
+                             hosts.Set(source);
+                             const auto range = TBlockRange16::WithLength(0, 1);
+                             dbg->WriteBlocksToManyPBuffers(
+                                 0,
+                                 peer,
+                                 hosts,
+                                 TPBufferKey{.Generation = 1, .Lsn = 101},
+                                 range,
+                                 TDuration::Seconds(1),
+                                 sglist,
+                                 TBlockChecksums(),
+                                 CreateTraceId(),
+                                 [write](TDBGWriteBlocksToManyPBuffersResponse
+                                             response) mutable
+                                 { write.SetValue(std::move(response)); });
+                             return dbg->SyncWithPBuffer(
+                                 0,
+                                 source,
+                                 peer,
+                                 {TPBufferSegment(
+                                     TPBufferKey{.Generation = 1, .Lsn = 100},
+                                     range)},
+                                 CreateTraceId());
+                         })
+                         .GetValue(WaitTimeout);
+        UNIT_ASSERT(!flush.HasValue());
+        UNIT_ASSERT(transport->ReplyToWrite);
+
+        if (send == ESendTime::BeforeReconnect) {
+            startReconnect();
+        }
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+        DrainExecutor(executor);
+        AssertConnectionToken(executor, dbg, EConnectionType::PBuffer, token);
+
+        TStorageTransportMock::TEvSyncResult result;
+        result.SetStatus(TStorageTransportMock::TReplyStatus::ERROR);
+        result.AddSegmentResults()->SetStatus(
+            TStorageTransportMock::TReplyStatus::BROKEN);
+        transport->Sync.SetValue(std::move(result));
+        const auto flushed = WaitFuture(executor, flush, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(1, flushed.Errors.size());
+        UNIT_ASSERT(IsDeviceBrokenError(flushed.Errors.front()));
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
+
+        transport->ReplyToWrite();
+        transport->ReplyToWrite = {};
+        const auto reply = WaitFuture(executor, written, WaitTimeout);
+        UNIT_ASSERT_VALUES_EQUAL(2, reply.Responses.size());
+        UNIT_ASSERT(!HasError(reply.Responses.front().Error));
+        UNIT_ASSERT_VALUES_EQUAL(source, reply.Responses.back().HostIndex);
+        UNIT_ASSERT(IsDeviceBrokenError(reply.Responses.back().Error));
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
+        for (auto host: {source, peer}) {
+            const auto& stats = dbg->GetOracle()->GetHostStatistics(host);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.InflightCount(EOperation::FlushCrossNode));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.InflightCount(EOperation::WriteToManyPBuffers));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                stats.GetErrorsInfo(TInstant::Now()).ConsecutiveErrorCount);
+        }
+    }
+};
 
 }   // namespace
 
@@ -1951,6 +2132,99 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT_VALUES_EQUAL(1, service.BlockedGenerationCount);
     }
 
+    Y_UNIT_TEST_F(
+        ShouldIgnoreRelayedBrokenAfterPBufferReconnect,
+        TRelayedBrokenFixture)
+    {
+        CheckRelayedBroken(ESendTime::BeforeReconnect);
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldIgnoreRelayedBrokenSentDuringPBufferReconnect,
+        TRelayedBrokenFixture)
+    {
+        CheckRelayedBroken(ESendTime::DuringReconnect);
+    }
+
+    Y_UNIT_TEST_F(ShouldAttributeBrokenCrossNodeFlushToFailedHost, TDBGFixture)
+    {
+        using TReplyStatus = TStorageTransportMock::TReplyStatus;
+        const auto pbufferHost = THostIndex(1);
+        const auto ddiskHost = THostIndex(2);
+        const TVector<TPBufferSegment> segments = {
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 100},
+                TBlockRange16::WithLength(0, 3)),
+            TPBufferSegment(
+                TPBufferKey{.Generation = 1, .Lsn = 101},
+                TBlockRange16::WithLength(3, 3))};
+
+        for (const bool sourceBroken: {true, false}) {
+            auto transport = std::make_shared<TSyncResultTransportMock>();
+            transport->SyncResult.SetStatus(
+                sourceBroken ? TReplyStatus::ERROR : TReplyStatus::BROKEN);
+            transport->SyncResult.AddSegmentResults()->SetStatus(
+                sourceBroken ? TReplyStatus::OK : TReplyStatus::BROKEN);
+            transport->SyncResult.AddSegmentResults()->SetStatus(
+                TReplyStatus::BROKEN);
+
+            auto executor = MakeExecutor();
+            TPartitionDirectServiceMock service(true);
+            auto dbg = MakeDirectBlockGroup(executor, std::move(transport));
+            auto initialReady = dbg->Run(TraceService.get(), &service);
+            initialReady.Wait(WaitTimeout);
+            UNIT_ASSERT(initialReady.HasValue());
+
+            auto pendingFlush = RunOnExecutor(
+                executor,
+                [&]
+                {
+                    return dbg->SyncWithPBuffer(
+                        10,
+                        pbufferHost,
+                        ddiskHost,
+                        segments,
+                        CreateTraceId());
+                });
+            const auto response = GetResponse(pendingFlush);
+            UNIT_ASSERT_VALUES_EQUAL(2, response.Errors.size());
+            UNIT_ASSERT_VALUES_EQUAL(
+                sourceBroken ? S_OK : E_INVALID_STATE,
+                response.Errors[0].GetCode());
+            UNIT_ASSERT(IsDeviceBrokenError(response.Errors[1]));
+
+            const auto failedHost = sourceBroken ? pbufferHost : ddiskHost;
+            const auto healthyHost = sourceBroken ? ddiskHost : pbufferHost;
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                service.PersistHostHealthRequests.size());
+            UNIT_ASSERT_VALUES_EQUAL(
+                failedHost,
+                service.PersistHostHealthRequests[0].HostIndex);
+            UNIT_ASSERT(
+                service.PersistHostHealthRequests[0].NewHealth ==
+                EHostHealth::Broken);
+
+            const auto& failedHostStats =
+                dbg->GetOracle()->GetHostStatistics(failedHost);
+            const auto& healthyHostStats =
+                dbg->GetOracle()->GetHostStatistics(healthyHost);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                failedHostStats.InflightCount(EOperation::FlushCrossNode));
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                healthyHostStats.InflightCount(EOperation::FlushCrossNode));
+            const auto now = TInstant::Now();
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                failedHostStats.GetErrorsInfo(now).ConsecutiveErrorCount);
+            UNIT_ASSERT_VALUES_EQUAL(
+                0,
+                healthyHostStats.GetErrorsInfo(now).ConsecutiveErrorCount);
+        }
+    }
+
     // BLOCKED on SyncWithPBuffer: the DDisk receiver is stale. All segments
     // are rejected and the suicide is attributed to the DDisk host.
     Y_UNIT_TEST_F(ShouldSuicideOnBlockedSyncWithPBuffer, TDBGFixture)
@@ -2176,6 +2450,51 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         const auto seqNos = ReadAllDDiskSeqNos(executor, dbg, WaitTimeout);
         UNIT_ASSERT_VALUES_EQUAL(2, seqNos[0]);
         UNIT_ASSERT_VALUES_EQUAL(0, Service->BlockedGenerationCount);
+    }
+
+    Y_UNIT_TEST_F(ShouldMarkBrokenPBufferDuringStartup, TDBGFixture)
+    {
+        using TReplyStatus = TStorageTransportMock::TReplyStatus;
+        for (const bool failConnect: {true, false}) {
+            auto executor = MakeExecutor();
+            auto transport = std::make_shared<TStorageTransportMock>();
+            const auto id = transport->GetPBufferIds().front();
+            auto connect =
+                transport->SetPendingConnect(EConnectionType::PBuffer, id);
+            auto listing = NewPromise<TListPersistentBufferResult>();
+            transport->ListResponsesByPBufferId[id] = listing.GetFuture();
+
+            auto dbg = MakeDirectBlockGroup(executor, transport);
+            auto ready = RunAndGetInitialReady(dbg, true);
+            WaitReady(executor, ready);
+            auto restored = RunOnExecutor(
+                                executor,
+                                [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                                .GetValue(WaitTimeout);
+            DrainExecutor(executor);
+            connect.SetValue(TStorageTransportMock::MakeConnectResult(
+                1,
+                failConnect ? TReplyStatus::BROKEN : TReplyStatus::OK));
+            if (!failConnect) {
+                TListPersistentBufferResult result;
+                result.SetStatus(TReplyStatus::BROKEN);
+                listing.SetValue(std::move(result));
+            }
+            DrainExecutor(executor);
+            DrainExecutor(executor);
+
+            // Mark only the failed host and never publish a partial restore.
+            UNIT_ASSERT_VALUES_EQUAL(
+                1,
+                Service->PersistHostHealthRequests.size());
+            const auto& request = Service->PersistHostHealthRequests.front();
+            UNIT_ASSERT_VALUES_EQUAL(0, request.HostIndex);
+            UNIT_ASSERT(request.NewHealth == EHostHealth::Broken);
+            UNIT_ASSERT_VALUES_EQUAL(
+                failConnect ? 0u : 1u,
+                CountListRequests(*transport, id));
+            UNIT_ASSERT(!restored.HasValue());
+        }
     }
 
     // A non-BLOCKED connect failure on PBuffer is retried the same way. PBuffer
@@ -2448,6 +2767,51 @@ Y_UNIT_TEST_SUITE(TDirectBlockGroupTest)
         UNIT_ASSERT_VALUES_EQUAL(0, response.Meta[0].HostIndex);
         UNIT_ASSERT_VALUES_EQUAL(key.Lsn, response.Meta[0].PBufferKey.Lsn);
         Y_UNUSED(firstConnect);
+    }
+
+    Y_UNIT_TEST_F(ShouldIgnoreBrokenListingFromOldPBufferSession, TDBGFixture)
+    {
+        auto executor = MakeExecutor();
+        auto transport = std::make_shared<TStorageTransportMock>();
+        const auto id = transport->GetPBufferIds().front();
+        auto oldListing = NewPromise<TListPersistentBufferResult>();
+        transport->ListResponsesByPBufferId[id] = oldListing.GetFuture();
+
+        auto dbg = MakeDirectBlockGroup(executor, transport);
+        auto ready = RunAndGetInitialReady(dbg, false);
+        WaitReady(executor, ready);
+        auto restored = RunOnExecutor(
+                            executor,
+                            [dbg] { return dbg->RestoreDBGPBuffers(0); })
+                            .GetValue(WaitTimeout);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(1, CountListRequests(*transport, id));
+
+        // Deliver the old failure only after a replacement session is ready.
+        auto reconnect =
+            transport->SetPendingConnect(EConnectionType::PBuffer, id);
+        transport->FireDisconnect(EConnectionType::PBuffer, id, id.NodeId);
+        DrainExecutor(executor);
+        DrainExecutor(executor);
+        UNIT_ASSERT_VALUES_EQUAL(
+            2,
+            transport->GetConnectCredentials(EConnectionType::PBuffer, id)
+                .size());
+        const NDDisk::TConnectionToken token{2, 22};
+        reconnect.SetValue(MakeConnectResultWithToken(token));
+        DrainExecutor(executor);
+        AssertConnectionToken(executor, dbg, EConnectionType::PBuffer, token);
+
+        transport->ListResponsesByPBufferId.erase(id);
+        TListPersistentBufferResult failed;
+        failed.SetStatus(TStorageTransportMock::TReplyStatus::BROKEN);
+        oldListing.SetValue(std::move(failed));
+
+        const auto response = WaitFuture(executor, restored, WaitTimeout);
+        UNIT_ASSERT_C(!HasError(response.Error), FormatError(response.Error));
+        UNIT_ASSERT_VALUES_EQUAL(2, CountListRequests(*transport, id));
+        AssertLastListRequestToken(*transport, id, token);
+        UNIT_ASSERT(Service->PersistHostHealthRequests.empty());
     }
 
     // A listing lost with its connection fails, and the PBuffer is listed

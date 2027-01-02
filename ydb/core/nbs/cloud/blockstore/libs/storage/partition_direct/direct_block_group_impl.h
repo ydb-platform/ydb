@@ -241,17 +241,22 @@ private:
     void UpdateIndirectWriteHostHealth(
         THostIndex hostIndex,
         bool isCoordinator,
+        ui64 lastConfirmedId,
         TDuration executionTime,
         const NProto::TError& error);
     void OnWriteBlocksToManyPBuffersResponse(
         const NKikimrBlobStorage::NDDisk::TEvWritePersistentBuffersResult&
             response,
         THostIndex coordinatorHostIndex,
+        ui64 lastConfirmedId,
         TWriteBlocksToManyPBuffersCallback callback,
         TDuration executionTime);
 
     TDBGFlushResponse HandleSyncWithPBufferResponse(
+        THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
+        ui64 lastConfirmedId,
+        TDuration executionTime,
         const TEvSyncResult& response,
         size_t segmentCount);
 
@@ -282,7 +287,9 @@ private:
         THostIndex pbufferHostIndex,
         THostIndex ddiskHostIndex,
         TDuration executionTime,
-        const TVector<NProto::TError>& errors);
+        const TVector<NProto::TError>& errors,
+        std::optional<THostIndex> brokenHostIndex,
+        bool staleFailure);
 
     void Thinking();
     void ScheduleOracleThinking();
@@ -329,6 +336,8 @@ private:
     TDBGConnections Connections;
     // Source of TDDiskConnection::ConnectAttempt, unique within the group.
     ui64 LastConnectAttempt = 0;
+    // One sequence across all hosts lets a fan-out capture a single bound.
+    ui64 LastConfirmedId = 0;
     TVector<TVChunkWeakPtr> VChunks;
     THashMap<ui32, THostIndex> PendingDDiskAllocations;
 

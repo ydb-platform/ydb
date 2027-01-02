@@ -3,6 +3,7 @@
 #include <ydb/core/nbs/cloud/storage/core/protos/error.pb.h>
 
 #include <ydb/core/protos/blobstorage_ddisk.pb.h>
+#include <ydb/core/protos/blobstorage_ddisk_errors.h>
 
 namespace NYdb::NBS {
 
@@ -13,7 +14,7 @@ constexpr TStringBuf DestroyErrorMessage =
 constexpr TStringBuf CantAcquireDataErrorMessage = "can't acquire data";
 constexpr TStringBuf UndeliveryErrorMessage = "Undelivered";
 constexpr TStringBuf CoordinatorFailedErrorMessage =
-    "Indirect write coordinator failed";
+    NKikimr::NDDisk::IndirectWriteCoordinatorFailed;
 constexpr TStringBuf SessionBrokenErrorMessage = "Session broken";
 constexpr TStringBuf TabletGenerationBlockedErrorMessage =
     "Tablet generation blocked";

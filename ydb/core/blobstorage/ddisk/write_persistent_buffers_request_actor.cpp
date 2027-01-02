@@ -154,7 +154,9 @@ namespace NKikimr::NDDisk {
                 pbId->SetPDiskId(std::get<1>(pb));
                 pbId->SetDDiskSlotId(std::get<2>(pb));
                 auto* res2 = res->MutableResult();
-                res2->SetStatus(record.GetStatus());
+                // A failed source read did not attempt any of these destination writes.
+                using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+                res2->SetStatus(record.GetStatus() == TStatus::BROKEN ? TStatus::ERROR : record.GetStatus());
                 res2->SetErrorReason(record.GetErrorReason());
                 res2->SetFreeSpace(-1);
                 res2->SetPDiskNormalizedOccupancy(-1);

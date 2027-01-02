@@ -8,6 +8,25 @@ namespace {
 auto CreateTestGateway(const NFq::NConfig::TWasmServicesConfig& config, const THashMap<TString, FederatedQuery::Connection>& connections) {
     return CreateServiceGatewayFactory(*CreateServiceModuleSource(config), config, connections);
 }
+
+auto ResolveWithPendingConnection(NThreading::TPromise<TResolvedServiceConnection> promise) {
+    TTempFile manifest(MakeTempName());
+    TFileOutput(manifest.Name()).Write(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
+    NFq::NConfig::TWasmServicesConfig config;
+    config.SetEnabled(true);
+    config.SetModuleSource(NFq::NConfig::TWasmServicesConfig::LOCAL_FILES);
+    auto* module = config.AddModules();
+    module->SetModulePath("unused");
+    module->SetManifestPath(manifest.Name());
+    auto factory = CreateServiceGatewayFactoryWithResolver(*CreateServiceModuleSource(config), config, [promise](const TString& name) {
+        UNIT_ASSERT_VALUES_EQUAL(name, "/Root/profiles");
+        return promise.GetFuture();
+    });
+    auto gateway = factory->CreateDqFunctionGateway("WASM_PROFILE", {}, "/Root/profiles");
+    auto pending = gateway->ResolveFunction({}, "Profile");
+    UNIT_ASSERT(!pending.IsReady());
+    return pending;
+}
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
@@ -151,6 +170,23 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         }
     }
 
+    Y_UNIT_TEST(ServiceConnectionErrorOutlivesGateway) {
+        auto promise = NThreading::NewPromise<TResolvedServiceConnection>();
+        auto pending = ResolveWithPendingConnection(promise);
+        promise.SetException(std::make_exception_ptr(yexception() << "Access denied"));
+        UNIT_ASSERT_EXCEPTION_CONTAINS(pending.GetValueSync(), yexception, "Access denied");
+    }
+
+    Y_UNIT_TEST(ServiceConnectionResolutionOutlivesGateway) {
+        auto promise = NThreading::NewPromise<TResolvedServiceConnection>();
+        auto pending = ResolveWithPendingConnection(promise);
+        promise.SetValue(TResolvedServiceConnection{ "resolved-id", "public settings" });
+        const auto description = pending.GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(description.Connection, "/Root/profiles");
+        UNIT_ASSERT_VALUES_EQUAL(ServiceInvocationConnection(description.InvokeUrl), "resolved-id");
+        UNIT_ASSERT_VALUES_EQUAL(ParseServiceInvocationConnection(description.InvokeUrl).Settings, "public settings");
+    }
+
     Y_UNIT_TEST(ServiceRegistrySelectsModuleAndMethod) {
         TTempFile profile(MakeTempName()), echo(MakeTempName());
         TFileOutput(profile.Name()).Write(NResource::Find("/ydb/udfs/wasm/profile/manifest.json"));
@@ -176,6 +212,8 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         wrongType.at("service").mutable_content()->mutable_setting()->mutable_monitoring();
         UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, wrongType)->CreateDqFunctionGateway("Echo", {}, "service"), yexception);
         UNIT_ASSERT(!description.InvokeUrl.Contains("http://"));
+        UNIT_ASSERT(!description.InvokeUrl.Contains("connection_settings"));
+        UNIT_ASSERT(ParseServiceInvocationConnection(description.InvokeUrl).Settings.empty());
         config.MutableModules(1)->SetManifestPath(profile.Name());
         UNIT_ASSERT_EXCEPTION(CreateTestGateway(config, TestServiceConnections()), yexception);
         config.MutableModules(1)->SetManifestPath(echo.Name());

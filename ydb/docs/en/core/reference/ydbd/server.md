@@ -31,26 +31,36 @@ Option | Description
 
 ### Dynamic node {#dynamic}
 
-To start a database node, specify `--tenant`, `--ic-port`, and either `--node-broker` or `--node-broker-port`. [NodeBroker](../../concepts/glossary.md#node-broker) assigns the node ID during registration.
+Specify the absolute database path (`--tenant /Root/testdb`) and the node’s own Interconnect port (`--ic-port 19002`). To obtain a node ID from [NodeBroker](../../concepts/glossary.md#node-broker), the dynamic node connects to a static node over gRPC.
+
+Choose how to specify the addresses of the static nodes for registration:
+
+- **List addresses explicitly**. Specify a host and port, for example, `--node-broker grpcs://ydb-node-zone-a.local:2135`. Repeat `--node-broker` for each additional address.
+- **Use the hosts in the YAML configuration**. If all static nodes use the same gRPC port, set `--node-broker-port` to that port. The dynamic node appends the port to each hostname in the [`hosts`](../configuration/hosts.md) section. For a TLS connection on port `2135`, use `--node-broker-port 2135 --node-broker-use-tls true`.
+
+If you specify both `--node-broker` and `--node-broker-port`, the server uses only the addresses from `--node-broker`.
 
 Option | Description
 --- | ---
-`--tenant PATH` | Absolute database path, for example, `/Root/testdb`.
-`--node-broker ADDR` | Static node address, for example, `grpcs://ydb-node-zone-a.local:2135`. Repeat this option to specify multiple addresses.
-`--node-broker-port PORT` | Shared port for hosts listed in the cluster configuration. Use this instead of listing individual addresses. To connect over TLS, add `--node-broker-use-tls true`.
 `--yaml-config PATH` | Path to the YAML file with startup settings. Both the V1 and V2 examples use this file.
 `--bridge-pile-name NAME` | Name of the [pile](../../concepts/glossary.md#pile) that the node belongs to in [bridge mode](../../devops/deployment-options/manual/bridge-management.md#add-pile).
 
 ## Network options {#server-network}
 
-Option | Description
---- | ---
-`--ic-port PORT` | Interconnect port for node-to-node communication.
-`--tcp` | Enables TCP for node-to-node communication.
-`--grpc-port PORT`; `--grpcs-port PORT` | Ports for gRPC client connections without and with TLS, respectively.
-`--grpc-public-host HOST`; `--grpc-public-port PORT`; `--grpcs-public-port PORT` | Hostname and gRPC ports advertised to clients by the discovery service.
-`--mon-address ADDR`; `--mon-port PORT` | Monitoring HTTP server address and port.
-`--kafka-port PORT` | Kafka proxy port.
+The `--tcp` option lets other cluster nodes connect to this node over TCP using Interconnect. Use `--ic-port` to set the port for these connections. The YAML configurations in the [deployment examples](#example) already enable TCP for Interconnect. The `--tcp` option does not affect gRPC client connections.
+
+Option | Purpose | If omitted
+--- | --- | ---
+`--ic-port PORT` | Interconnect port. | Required with `--node static` and when registering a dynamic node. For a static node, the port must match `hosts[].port` (defaults to `19001` in YAML).
+`--grpc-port PORT` | gRPC client connections without TLS. | Uses `grpc_config.port`. If the YAML lists multiple hosts and has no `grpc_config` section, the port defaults to `2135`.
+`--grpcs-port PORT` | gRPC client connections with [TLS](#tls). | Uses `grpc_config.ssl_port`. If no port is set, the node does not accept gRPC connections over TLS.
+`--mon-address ADDR`; `--mon-port PORT` | Address and port of the monitoring HTTP server. | Uses `monitoring_config`. If no port is set, the monitoring HTTP server does not start.
+`--kafka-port PORT` | Enables the Kafka proxy and sets its port. | The proxy is disabled by default. If enabled in YAML without an explicit port, it uses `9092`.
+
+If clients connect to a different address, specify the address that the discovery service advertises. These options do not change the address or ports on which the node listens:
+
+- `--grpc-public-host HOST`: hostname. Defaults to `grpc_config.host` or, if that value is empty or `[::]`, the node’s fully qualified domain name.
+- `--grpc-public-port PORT` and `--grpcs-public-port PORT`: ports without and with TLS, respectively. If the configuration does not specify separate public ports, the discovery service advertises the actual gRPC ports.
 
 ### TLS certificates {#tls}
 

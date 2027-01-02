@@ -1,32 +1,28 @@
 # admin cluster config generate
 
-С помощью команды `admin cluster config generate` вы можете сгенерировать для кластера {{ ydb-short-name }} [конфигурацию V2](../../../../../devops/configuration-management/configuration-v2/index.md) на основе его текущей [конфигурации V1](../../../../../devops/configuration-management/configuration-v1/index.md). Это один из шагов при [миграции кластера на конфигурацию V2](../../../../../devops/configuration-management/migration/migration-to-v2.md).
+Команда `admin cluster config generate` готовит [динамическую конфигурацию](../../../../../devops/configuration-management/configuration-v1/dynamic-config.md) кластера на основе статической. Для этого CLI запрашивает у кластера стартовый YAML узла, на котором работает системная таблетка [Console](../../../../../concepts/glossary.md#console).
+
+CLI помещает исходный YAML в секцию `config`, добавляет секцию `metadata` и выводит документ `MainConfig` в стандартный поток вывода. Конфигурация кластера не меняется.
 
 {% include [experimental-command](../../_includes/experimental-command.md) %}
 
-Общий вид команды:
-
 ```bash
-ydb [global options...] admin cluster config generate
+{{ ydb-cli }} [global options...] admin cluster config generate
 ```
 
-* `global options` — глобальные параметры.
+Укажите [параметры подключения](../../../connect.md) к кластеру. Путь к базе данных можно не указывать. Если используете `-d`, укажите корень домена, например `/Root`.
 
-Посмотрите описание команды генерации конфигурации V2:
+Если в исходном YAML уже есть секция `metadata`, команда выведет `Startup config is already dynamic` вместо YAML. Чтобы получить текущую конфигурацию кластера, используйте [`admin cluster config fetch`](fetch.md).
 
-```bash
-ydb admin cluster config generate --help
-```
+## Пример {#examples}
 
-## Примеры {#examples}
-
-Сгенерируйте конфигурацию V2 на основе конфигурации V1:
+В [примере развёртывания V1](../../../../../devops/deployment-options/manual/initial-deployment/deployment-configuration-v1.md#config) на вкладке `mirror-3-dc-9nodes` статический YAML начинается со строки `static_erasure: mirror-3-dc`. Предположим, что параметры подключения к этому кластеру и учётные данные администратора сохранены в [профиле](../../../profile/index.md) `cluster-admin`.
 
 ```bash
-ydb admin cluster config generate > config.yaml
+{{ ydb-cli }} -p cluster-admin admin cluster config generate
 ```
 
-После выполнения данной команды в файле `config.yaml` будет содержаться YAML-документ следующего вида:
+В начале результата видно, что `static_erasure` теперь находится в секции `config`:
 
 ```yaml
 metadata:
@@ -34,14 +30,7 @@ metadata:
   cluster: ""
   version: 0
 config:
-  <настройки кластера>
+  static_erasure: mirror-3-dc
 ```
 
-## Использование сгенерированной конфигурации V2
-
-После генерации конфигурации V2 выполните следующие шаги:
-
-1. Добавьте необходимые параметры конфигурации в конфигурационный файл.
-2. Примените конфигурацию к кластеру с помощью команды [`admin cluster config replace`](replace.md).
-
-Если вы используете данную команду для миграции на V2, следуйте указаниям [инструкции](../../../../../devops/configuration-management/migration/migration-to-v2.md).
+При [миграции на V2](../../../../../devops/configuration-management/migration/migration-to-v2.md) используйте `generate`, только если в кластере ещё нет динамической конфигурации. Для перехода на V2 полученный YAML нужно дополнить и применить по инструкции.

@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/scheme_board/events_schemeshard.h>
@@ -428,21 +429,17 @@ Y_UNIT_TEST_SUITE(TruncateTable) {
         TruncateTableWithIndex(NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance);
     }
 
-    Y_UNIT_TEST(TruncateColumnTableInStoreFails) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        ui64 txId = 100;
-
+    void CreateTableInStore(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, ui32 storeShards = 1) {
         runtime.GetAppData().FeatureFlags.SetEnableTruncateColumnTable(true);
-        TestCreateOlapStore(runtime, ++txId, "/MyRoot", R"(
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
             Name: "OlapStore"
-            ColumnShardCount: 1
+            ColumnShardCount: )" << storeShards << R"(
             SchemaPresets {
                 Name: "default"
                 Schema {
-                    Columns { Name: "timestamp" Type: "Timestamp" NotNull: true }
+                    Columns { Name: "id" Type: "Uint64" NotNull: true }
                     Columns { Name: "data" Type: "Utf8" }
-                    KeyColumnNames: "timestamp"
+                    KeyColumnNames: "id"
                 }
             }
         )");
@@ -452,10 +449,105 @@ Y_UNIT_TEST_SUITE(TruncateTable) {
             ColumnShardCount: 1
         )");
         env.TestWaitNotification(runtime, txId);
+    }
 
-        TestTruncateTable(runtime, ++txId, "/MyRoot/OlapStore", "TestTable",
-            {{NKikimrScheme::StatusPreconditionFailed,
-                "TRUNCATE TABLE is not supported for column tables in a column store"}});
+    Y_UNIT_TEST(TruncateOnlyTargetTableOnSharedShard) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateTableInStore(runtime, env, txId);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "OtherTable"
+            ColumnShardCount: 1
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteTableData(runtime, txId, "/MyRoot/OlapStore/TestTable", true);
+        WriteTableData(runtime, txId, "/MyRoot/OlapStore/OtherTable", true);
+        UNIT_ASSERT_VALUES_EQUAL(CountTableRows(runtime, "/MyRoot/OlapStore/TestTable", true, env.GetCoordinatorStep()), 5);
+
+        TestTruncateTable(runtime, ++txId, "/MyRoot/OlapStore", "TestTable");
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT_VALUES_EQUAL(CountTableRows(runtime, "/MyRoot/OlapStore/TestTable", true, env.GetCoordinatorStep()), 0);
+        UNIT_ASSERT_VALUES_EQUAL(CountTableRows(runtime, "/MyRoot/OlapStore/OtherTable", true, env.GetCoordinatorStep()), 5);
+    }
+
+    Y_UNIT_TEST(TruncateOnlyTableShardsInStore) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateTableInStore(runtime, env, txId, 3);
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot/OlapStore", R"(
+            Name: "Target"
+            ColumnShardCount: 2
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto tablets = GetColumnShardTabletIds(runtime, "/MyRoot/OlapStore/Target");
+        const THashSet<ui64> expected(tablets.begin(), tablets.end());
+        UNIT_ASSERT_VALUES_EQUAL(expected.size(), 2);
+
+        const ui64 truncateTxId = ++txId;
+        THashSet<ui64> responders;
+        auto observer = runtime.AddObserver<TEvColumnShard::TEvProposeTransactionResult>([&](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (result.GetTxId() == truncateTxId) {
+                UNIT_ASSERT_C(expected.contains(result.GetOrigin()), "Unexpected truncate participant " << result.GetOrigin());
+                responders.insert(result.GetOrigin());
+            }
+        });
+
+        TestTruncateTable(runtime, truncateTxId, "/MyRoot/OlapStore", "Target");
+        env.TestWaitNotification(runtime, truncateTxId);
+        UNIT_ASSERT_VALUES_EQUAL(responders.size(), expected.size());
+    }
+
+    constexpr char AlterStoreAddColumn[] = R"(
+        Name: "OlapStore"
+        AlterSchemaPresets {
+            Name: "default"
+            AlterSchema { AddColumns { Name: "value" Type: "Int32" } }
+        }
+    )";
+
+    Y_UNIT_TEST(TruncateWaitsForStoreAlter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateTableInStore(runtime, env, txId);
+
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> proposals(runtime);
+        const ui64 alterTxId = ++txId;
+        TestAlterOlapStore(runtime, alterTxId, "/MyRoot", AlterStoreAddColumn);
+        runtime.WaitFor("store alter proposal blocked", [&]() { return !proposals.empty(); });
+
+        const ui64 truncateTxId = ++txId;
+        TestTruncateTable(runtime, truncateTxId, "/MyRoot/OlapStore", "TestTable");
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(proposals.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(proposals.front()->Get()->Record.GetTxId(), alterTxId);
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+        env.TestWaitNotification(runtime, truncateTxId);
+    }
+
+    Y_UNIT_TEST(TruncateBlocksStoreAlterUntilDone) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateTableInStore(runtime, env, txId);
+
+        TBlockEvents<TEvColumnShard::TEvProposeTransaction> proposals(runtime);
+        const ui64 truncateTxId = ++txId;
+        TestTruncateTable(runtime, truncateTxId, "/MyRoot/OlapStore", "TestTable");
+        runtime.WaitFor("truncate proposal blocked", [&]() { return !proposals.empty(); });
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", AlterStoreAddColumn, {NKikimrScheme::StatusMultipleModifications});
+
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, truncateTxId);
+        TestAlterOlapStore(runtime, ++txId, "/MyRoot", AlterStoreAddColumn);
         env.TestWaitNotification(runtime, txId);
     }
 

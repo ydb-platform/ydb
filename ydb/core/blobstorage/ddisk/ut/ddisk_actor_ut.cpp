@@ -1015,6 +1015,22 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->GetPayload(0).ConvertToString(), payload);
     }
 
+    Y_UNIT_TEST(PersistentBufferReadJoinsNoncontiguousRangesInOrder) {
+        NDDisk::TDDiskActor::TPersistentBufferDiskOperationInFlight::TRecord record{};
+        record.PartsCount = 3;
+        record.Sectors.resize(5); // Header and four data sectors in three ranges.
+        const TString first(BlockSize, 'A');
+        const TString middle(2 * BlockSize, 'B');
+        const TString last(BlockSize, 'C');
+
+        // Simulate out-of-order completions with gaps between part cookies.
+        record.DataParts.emplace(17, TRope(middle));
+        record.DataParts.emplace(23, TRope(last));
+        record.DataParts.emplace(11, TRope(first));
+
+        UNIT_ASSERT_VALUES_EQUAL(record.JoinData(BlockSize).ConvertToString(), first + middle + last);
+    }
+
     Y_UNIT_TEST(PersistentBufferReadPart) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(6, 1);

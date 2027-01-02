@@ -487,7 +487,7 @@ Y_FORCE_INLINE void ConvertData(NUdf::TDataTypeId typeId, const Ydb::Value& valu
             break;
         case NUdf::TDataType<NUdf::TInterval>::Id:
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval");
-            if ((ui64)std::abs(value.int64_value()) >= NUdf::MAX_TIMESTAMP) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval>(value.int64_value())) {
                 throw yexception() << "Invalid Interval value";
             }
             res.SetInt64(value.int64_value());
@@ -515,7 +515,7 @@ Y_FORCE_INLINE void ConvertData(NUdf::TDataTypeId typeId, const Ydb::Value& valu
             break;
         case NUdf::TDataType<NUdf::TInterval64>::Id:
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval64");
-            if (std::abs(value.int64_value()) > NUdf::MAX_INTERVAL64) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval64>(value.int64_value())) {
                 throw yexception() << "Invalid Interval64 value";
             }
             res.SetInt64(value.int64_value());
@@ -1167,7 +1167,7 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
         break;
 
     case NScheme::NTypeIds::Interval:
-        ok = (ui64)std::abs(cell.AsValue<i64>()) < NUdf::MAX_TIMESTAMP;
+        ok = NUdf::IsValidLayoutValue<NUdf::TInterval>(cell.AsValue<i64>());
         break;
 
     case NScheme::NTypeIds::Date32:
@@ -1183,7 +1183,7 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
         break;
 
     case NScheme::NTypeIds::Interval64:
-        ok = std::abs(cell.AsValue<i64>()) <= NUdf::MAX_INTERVAL64;
+        ok = NUdf::IsValidLayoutValue<NUdf::TInterval64>(cell.AsValue<i64>());
         break;
 
     case NScheme::NTypeIds::Utf8:

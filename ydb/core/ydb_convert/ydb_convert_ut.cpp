@@ -722,6 +722,17 @@ variant_index: 1
 } // ConvertMiniKQLValueToYdbValueTest
 
 Y_UNIT_TEST_SUITE(ConvertYdbValueToMiniKQLValueTest) {
+    Y_UNIT_TEST(InvalidIntervalMinInt64) {
+        Ydb::Value value;
+        value.set_int64_value(Min<i64>());
+        for (auto typeId : {Ydb::Type::INTERVAL, Ydb::Type::INTERVAL64}) {
+            Ydb::Type type;
+            type.set_type_id(typeId);
+            NKikimrMiniKQL::TValue result;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(ConvertYdbValueToMiniKQLValue(type, value, result), yexception, "Invalid Interval");
+        }
+    }
+
     Y_UNIT_TEST(Void) {
         TestConvertValueFromYdb("void_type: NULL_VALUE\n", "", "");
     }

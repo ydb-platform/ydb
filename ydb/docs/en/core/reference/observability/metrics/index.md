@@ -110,23 +110,40 @@ Transaction execution duration can be analyzed using a histogram counter. Interv
 
 ## Row table partition metrics {#datashards}
 
+Each [row table partition](../../../concepts/datamodel/table.md#partitioning_row_table) stores rows from one range of primary key values. The metrics below summarize activity across row tables. You can also [enable detailed metrics](detailed-table-metrics.md) for a specific table and its partitions.
+
 | Metric name<br/>Type, units of measurement | Description<br/>Labels |
 | --- | --- |
-| `table.datashard.row_count`<br/>`GAUGE`, count | Number of rows in all row tables of the database. |
+| `table.datashard.row_count`<br/>`GAUGE`, count | Estimated row count across all row tables. The statistics update with a delay and can include deleted rows, so the estimate can differ from `COUNT(*)`. |
 | `table.datashard.size_bytes`<br/>`GAUGE`, bytes | Size of data in all row tables of the database. |
-| `table.datashard.used_core_percents`<br/>`HIST_GAUGE`, % | Histogram counter. Intervals are specified in percentages. Shows the number of partitions of row tables that use computing resources in a proportion that falls within a certain interval. |
-| `table.datashard.read.rows`<br/>`RATE`, count | Number of rows read by all partitions of all row tables in the database during a given period of time. |
-| `table.datashard.read.bytes`<br/>`RATE`, bytes | Size of data read by all partitions of all row tables in the database during a given period of time. |
-| `table.datashard.write.rows`<br/>`RATE`, count | Number of rows written by all partitions of all row tables in the database during a given period of time. |
-| `table.datashard.write.bytes`<br/>`RATE`, bytes | Size of data written by all partitions of all row tables in the database during a given period of time. |
-| `table.datashard.scan.rows`<br/>`RATE`, count | Number of rows read via gRPC API calls `StreamExecuteScanQuery` or `StreamReadTable` by all partitions of all row tables in the database over a certain time period. |
-| `table.datashard.scan.bytes`<br/>`RATE`, bytes | Size of data read via gRPC API call `StreamExecuteScanQuery` or `StreamReadTable` by all partitions of all row tables in the database over a certain time period. |
-| `table.datashard.bulk_upsert.rows`<br/>`RATE`, count | Number of rows added via gRPC API call `BulkUpsert` to all partitions of all row tables in the database over a certain time period. |
-| `table.datashard.bulk_upsert.bytes`<br/>`RATE`, bytes | Size of data added via gRPC API call `BulkUpsert` to all partitions of all row tables in the database over a certain time period. |
-| `table.datashard.erase.rows`<br/>`RATE`, count | Number of rows deleted from all row tables in the database during a given period of time. |
-| `table.datashard.erase.bytes`<br/>`RATE`, bytes | Size of data deleted from all row tables in the database during a given period of time. |
-| `table.datashard.cache_hit.bytes`<br/>`RATE`, bytes | Total volume of row table data successfully retrieved from memory (cache). A larger volume of data retrieved from the cache indicates efficient cache usage without accessing the distributed storage. |
-| `table.datashard.cache_miss.bytes`<br/>`RATE`, bytes | Total volume of row table data that was requested but not found in memory (cache) and was read from distributed storage. Indicates potential areas for cache optimization. |
+| `table.datashard.used_core_percents`<br/>`HIST_GAUGE`, % | Histogram of CPU usage as a percentage of one core. |
+| `table.datashard.read.rows`<br/>`RATE`, count | Number of key lookups plus the number of rows read from key ranges. The count can include lookups for missing keys. |
+| `table.datashard.read.bytes`<br/>`RATE`, bytes | Bytes read by key lookups and range reads. |
+| `table.datashard.write.rows`<br/>`RATE`, count | Rows processed by regular writes, including writes that YDB later rolls back. Excludes bulk uploads. |
+| `table.datashard.write.bytes`<br/>`RATE`, bytes | Bytes written, excluding bulk uploads. |
+| `table.datashard.scan.rows`<br/>`RATE`, count | Number of rows reported by scan operations, including scans in `StreamExecuteScanQuery`. |
+| `table.datashard.scan.bytes`<br/>`RATE`, bytes | Bytes reported by scan operations, including scans in `StreamExecuteScanQuery`. |
+| `table.datashard.bulk_upsert.rows`<br/>`RATE`, count | Rows in bulk upload batches that a partition successfully processed. This includes batches from `BulkUpsert`. |
+| `table.datashard.bulk_upsert.bytes`<br/>`RATE`, bytes | Total size of serialized keys and values in the batches counted by `table.datashard.bulk_upsert.rows`. |
+| `table.datashard.erase.rows`<br/>`RATE`, count | Number of delete operations performed by the query engine, excluding [TTL cleanup](../../../concepts/glossary.md#ttl). |
+| `table.datashard.erase.bytes`<br/>`RATE`, bytes | Each operation counted in `table.datashard.erase.rows` contributes the size of the key plus 8 bytes. |
+| `table.datashard.consumed_cpu_us`<br/>`RATE`, microseconds | CPU time consumed by row table partitions during a given period. |
+| `table.datashard.cache_hit.bytes`<br/>`RATE`, bytes | Bytes read from the local page cache. |
+| `table.datashard.cache_miss.bytes`<br/>`RATE`, bytes | Bytes requested after a local page cache miss. The shared cache can serve these requests without reading from storage. |
+
+Both bulk upload counters include rows skipped during background uploads. Rejected batches contribute to neither counter.
+
+Automatic TTL cleanup bypasses the query engine, so `erase.rows` and `erase.bytes` can stay at zero while YDB deletes rows. In [`.sys/partition_stats`](../../../dev/system-views.md#partitions), find the partition leader (`FollowerId = 0`). `LastTtlRunTime` shows when YDB last processed a final response to a TTL cleanup request.
+
+### Table and partition labels {#detailed-table-metrics}
+
+When you [enable detailed metrics](detailed-table-metrics.md#enable), {{ ydb-short-name }} uses the same metric names for table totals as for database totals. The `database` label contains the full database path. The `table` label contains the relative path to the table, for example `sales/orders`.
+
+At the `TABLE` level, only [partition leaders](../../../concepts/glossary.md#tablet-leader) contribute new data to table totals. At the `PARTITION` level, [followers](../../../concepts/glossary.md#tablet-follower) also contribute to the read counters and the `used_core_percents` histogram when `enable_follower_stats` is on (the default). Switching levels can therefore change the read rate even if the workload stays the same.
+
+After you switch from `PARTITION` to `TABLE`, cumulative read counters can still include earlier follower reads. Wait until all partitions use the new level, then take two samples. To calculate the read rate, divide the increase in the counter by the number of seconds between samples.
+
+Partition metrics use the prefix `table.datashard.partition.`, for example `table.datashard.partition.row_count`. The `tablet_id` label identifies the partition and `follower_id` identifies the replica. Only the leader (`follower_id="0"`) reports `row_count`, `size_bytes`, `write.*`, `bulk_upsert.*` and `erase.*`.
 
 ## Columnar table partition metrics {#columnshards}
 

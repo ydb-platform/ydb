@@ -1,5 +1,7 @@
 items:
 - name: Metrics reference
   href: index.md
+- name: Detailed metrics for row tables
+  href: detailed-table-metrics.md
 - name: Grafana dashboards
   href: grafana-dashboards.md

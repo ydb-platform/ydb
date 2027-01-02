@@ -10,6 +10,11 @@ message TPath {
     uint64 Size = 2;
 }
 
+enum EParquetUuidByteOrder {
+    YQL = 0;      // Interpret the bytes directly as a YQL UUID.
+    Rfc4122 = 1;  // Read annotated UUIDs in network byte order.
+}
+
 message TSource {
     string Url = 1;
     string Token = 2;
@@ -28,4 +33,5 @@ message TSource {
     NYql.NConnector.NApi.TPredicate Predicate = 15;
     bool AsyncDecompressing = 16;
     repeated string UserSchemaColumns = 17;
+    EParquetUuidByteOrder ParquetUuidByteOrder = 18;
 }

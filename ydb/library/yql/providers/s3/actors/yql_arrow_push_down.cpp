@@ -1,11 +1,16 @@
 #include "yql_arrow_push_down.h"
+#include "yql_parquet_uuid.h"
 
 #include <ydb/library/yql/providers/generic/pushdown/yql_generic_match_predicate.h>
 
 #include <parquet/statistics.h>
 #include <util/generic/vector.h>
 
+#include <utility>
+
 namespace {
+
+using NYql::NDq::EParquetUuidByteOrder;
 
 TMaybe<NYql::NGenericPushDown::TTimestampColumnStatsData> GetDateStatistics(
     parquet::Type::type physicalType, std::shared_ptr<parquet::Statistics> statistics) {
@@ -95,7 +100,8 @@ NYql::NGenericPushDown::TColumnStatistics MakeTimestampStatistics(
     return columnStatistics;
 }
 
-bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, const NYql::NConnector::NApi::TPredicate& predicate) {
+bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, const NYql::NConnector::NApi::TPredicate& predicate,
+    EParquetUuidByteOrder uuidByteOrder) {
     TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns;
     for (int i = 0; i < rowGroupMetadata->schema()->num_columns(); i++) {
         auto columnChunkMetadata = rowGroupMetadata->ColumnChunk(i);
@@ -107,17 +113,34 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
         parquet::Type::type physicalType = column->physical_type();
         switch (logicalType->type()) {
             case parquet::LogicalType::Type::type::UUID: {
+                // Predicates refer to top-level columns. A nested UUID may share a name with an unannotated column.
+                if (!rowGroupMetadata->schema()->GetColumnRoot(i)->is_primitive()) {
+                    break;
+                }
                 if (physicalType != parquet::Type::type::FIXED_LEN_BYTE_ARRAY || column->type_length() != 16) {
                     break;
                 }
-                const auto* typedStatistics = static_cast<const parquet::FLBAStatistics*>(columnChunkMetadata->statistics().get());
+                const auto stats = std::static_pointer_cast<parquet::FLBAStatistics>(columnChunkMetadata->statistics());
+                TString lowValue(reinterpret_cast<const char*>(stats->min().ptr), 16);
+                TString highValue(reinterpret_cast<const char*>(stats->max().ptr), 16);
+                if (lowValue > highValue) {
+                    break;
+                }
+                if (uuidByteOrder == EParquetUuidByteOrder::Rfc4122) {
+                    // Converting RFC 4122 bytes to YQL does not preserve the order of distinct values.
+                    if (lowValue != highValue) {
+                        break;
+                    }
+                    NYql::NDq::ParquetUuidToYql(lowValue.begin());
+                    highValue = lowValue;
+                }
                 const TString columnName{ column->name() };
                 NYql::NGenericPushDown::TColumnStatistics columnStatistics;
                 columnStatistics.ColumnName = columnName;
                 columnStatistics.ColumnType.set_type_id(::Ydb::Type::UUID);
                 columnStatistics.UuidStats.ConstructInPlace();
-                columnStatistics.UuidStats->lowValue = TString(reinterpret_cast<const char*>(typedStatistics->min().ptr), 16);
-                columnStatistics.UuidStats->highValue = TString(reinterpret_cast<const char*>(typedStatistics->max().ptr), 16);
+                columnStatistics.UuidStats->lowValue = std::move(lowValue);
+                columnStatistics.UuidStats->highValue = std::move(highValue);
                 columns[columnName] = columnStatistics;
             } break;
             case parquet::LogicalType::Type::type::DATE: {
@@ -150,29 +173,16 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
             case parquet::LogicalType::Type::type::NONE:
                 break;
         }
-        // FLBA(16) without UUID logical type: treat as UUID (pyarrow 5 compatibility).
-        // FLBA has SortOrder::UNSIGNED by default, so this check is independent of sort_order.
-        if (physicalType == parquet::Type::type::FIXED_LEN_BYTE_ARRAY && column->type_length() == 16 &&
-            logicalType->type() == parquet::LogicalType::Type::type::NONE) {
-            const auto* typedStatistics = static_cast<const parquet::FLBAStatistics*>(columnChunkMetadata->statistics().get());
-            const TString columnName{ column->name() };
-            NYql::NGenericPushDown::TColumnStatistics columnStatistics;
-            columnStatistics.ColumnName = columnName;
-            columnStatistics.ColumnType.set_type_id(::Ydb::Type::UUID);
-            columnStatistics.UuidStats.ConstructInPlace();
-            columnStatistics.UuidStats->lowValue = TString(reinterpret_cast<const char*>(typedStatistics->min().ptr), 16);
-            columnStatistics.UuidStats->highValue = TString(reinterpret_cast<const char*>(typedStatistics->max().ptr), 16);
-            columns[columnName] = columnStatistics;
-        }
     }
     return NYql::NGenericPushDown::MatchPredicate(columns, predicate);
 }
 
-TVector<ui64> MatchedRowGroupsImpl(parquet::FileMetaData* fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate) {
+TVector<ui64> MatchedRowGroupsImpl(
+    parquet::FileMetaData* fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate, EParquetUuidByteOrder uuidByteOrder) {
     TVector<ui64> matchedRowGroups;
     matchedRowGroups.reserve(fileMetadata->num_row_groups());
     for (int i = 0; i < fileMetadata->num_row_groups(); i++) {
-        if (MatchRowGroup(fileMetadata->RowGroup(i), predicate)) {
+        if (MatchRowGroup(fileMetadata->RowGroup(i), predicate, uuidByteOrder)) {
             matchedRowGroups.push_back(i);
         }
     }
@@ -183,12 +193,14 @@ TVector<ui64> MatchedRowGroupsImpl(parquet::FileMetaData* fileMetadata, const NY
 
 namespace NYql::NDq {
 
-TVector<ui64> MatchedRowGroups(std::shared_ptr<parquet::FileMetaData> fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate) {
-    return MatchedRowGroupsImpl(fileMetadata.get(), predicate);
+TVector<ui64> MatchedRowGroups(std::shared_ptr<parquet::FileMetaData> fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate,
+    EParquetUuidByteOrder uuidByteOrder) {
+    return MatchedRowGroupsImpl(fileMetadata.get(), predicate, uuidByteOrder);
 }
 
-TVector<ui64> MatchedRowGroups(const std::unique_ptr<parquet::FileMetaData>& fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate) {
-    return MatchedRowGroupsImpl(fileMetadata.get(), predicate);
+TVector<ui64> MatchedRowGroups(const std::unique_ptr<parquet::FileMetaData>& fileMetadata, const NYql::NConnector::NApi::TPredicate& predicate,
+    EParquetUuidByteOrder uuidByteOrder) {
+    return MatchedRowGroupsImpl(fileMetadata.get(), predicate, uuidByteOrder);
 }
 
 }   // namespace NYql::NDq

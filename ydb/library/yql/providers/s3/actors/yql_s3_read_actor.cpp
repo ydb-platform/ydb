@@ -1,5 +1,6 @@
 #include "yql_arrow_column_converters.h"
 #include "yql_arrow_push_down.h"
+#include "yql_parquet_uuid.h"
 #include "yql_s3_actor_stats.h"
 #include "yql_s3_actors_util.h"
 #include "yql_s3_decompressor_actor.h"
@@ -176,6 +177,7 @@ struct TReadSpec {
     bool Arrow = false;
     ui64 ParallelRowGroupCount = 0;
     bool RowGroupReordering = true;
+    EParquetUuidByteOrder UuidByteOrder = EParquetUuidByteOrder::YQL;
     ui64 ParallelDownloadCount = 0;
     std::unordered_map<TStringBuf, TType*, THash<TStringBuf>> RowSpec;
     NDB::ColumnsWithTypeAndName CHColumns;
@@ -948,7 +950,7 @@ public:
         auto fileMetadata = readers[0]->parquet_reader()->metadata();
 
         bool hasPredicate = ReadSpec->Predicate.payload_case() != NYql::NConnector::NApi::TPredicate::PayloadCase::PAYLOAD_NOT_SET;
-        auto matchedRowGroups = hasPredicate ? MatchedRowGroups(fileMetadata, ReadSpec->Predicate) : TVector<ui64>();
+        auto matchedRowGroups = hasPredicate ? MatchedRowGroups(fileMetadata, ReadSpec->Predicate, ReadSpec->UuidByteOrder) : TVector<ui64>();
         ui64 numGroups = hasPredicate ? matchedRowGroups.size() : readers[0]->num_row_groups();
 
         if (numGroups) {
@@ -958,8 +960,8 @@ public:
             std::vector<TColumnConverter> columnConverters;
             TMissingColumns missingColumns;
 
-            BuildColumnConverters(
-                ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec, ReadSpec->Settings);
+            BuildColumnConverters(ReadSpec->ArrowSchema, schema, fileMetadata->schema(), ReadSpec->RowSpec, ReadSpec->Settings,
+                ReadSpec->UuidByteOrder, columnIndices, columnConverters, missingColumns);
 
             // no columns to read (select count(*) or all requested columns are absent in file) - single reader is enough
             if (!columnIndices.empty()) {
@@ -1119,8 +1121,8 @@ public:
         std::vector<TColumnConverter> columnConverters;
         TMissingColumns missingColumns;
 
-        BuildColumnConverters(
-            ReadSpec->ArrowSchema, schema, columnIndices, columnConverters, missingColumns, ReadSpec->RowSpec, ReadSpec->Settings);
+        BuildColumnConverters(ReadSpec->ArrowSchema, schema, fileReader->parquet_reader()->metadata()->schema(), ReadSpec->RowSpec,
+            ReadSpec->Settings, ReadSpec->UuidByteOrder, columnIndices, columnConverters, missingColumns);
 
         for (int group = 0; group < fileReader->num_row_groups(); group++) {
             if (IsPaused()) {
@@ -2595,6 +2597,7 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateS3ReadActor(cons
         readSpec->Arrow = params.GetFormat() == "parquet";
         readSpec->ParallelRowGroupCount = params.GetParallelRowGroupCount();
         readSpec->RowGroupReordering = params.GetRowGroupReordering();
+        readSpec->UuidByteOrder = params.GetParquetUuidByteOrder();
         readSpec->ParallelDownloadCount = params.GetParallelDownloadCount();
         readSpec->Predicate = params.GetPredicate();
 

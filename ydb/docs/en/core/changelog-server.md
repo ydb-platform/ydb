@@ -367,6 +367,12 @@ Release date: July 14, 2025.
   * [`enable_strict_user_management`](./reference/configuration/feature_flags.md) – enables strict checks for local users (i.e. only the cluster or database administrator can administer local users);
   * [`enable_database_admin`](./reference/configuration/feature_flags.md) – add the role of database administrator;
 
+#### Disabled functionality
+
+The functionality listed below is not enabled by default.
+
+* Added support for default values (`DEFAULT`) in [ADD COLUMN](./yql/reference/syntax/alter_table/columns.md?version=v25.1) in `ALTER TABLE`. Enabled by setting the `enable_add_colums_with_defaults` flag in the cluster configuration.
+
 #### Backward Incompatible Changes
 
 * If you are using queries that access named expressions as tables using the AS_TABLE function, update [temporary over YDB](https://github.com/yandex/temporal-over-ydb) to version [v1.23.0-ydb-compat](https://github.com/yandex/temporal-over-ydb/releases/tag/v1.23.0-ydb-compat) before updating {{ ydb-short-name }} to the current version to avoid errors in query execution.

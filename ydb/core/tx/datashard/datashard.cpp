@@ -1727,6 +1727,27 @@ void TDataShard::PersistSchemeTxResult(NIceDb::TNiceDb &db, const TSchemaOperati
     );
 }
 
+void TDataShard::CleanupBuildScan(TTransactionContext& txc, ui32 localTid, ui64 buildId) {
+    Y_ENSURE(buildId != 0);
+    // Another build may own the scan slot by the time we finalize or drop this one.
+    if (const auto* scan = ScanManager.Find(buildId)) {
+        for (auto scanId : scan->ScanIds) {
+            CancelScan(localTid, scanId);
+        }
+        ScanManager.Drop(buildId);
+    }
+
+    if (const auto* info = BuildIndexScanManager.GetScans().FindPtr(buildId)) {
+        NIceDb::TNiceDb db(txc.DB);
+        BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
+    }
+
+    // An earlier progress transaction can still publish its reply before this commit.
+    txc.DB.OnPersistent([this, buildId] {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    });
+}
+
 void TDataShard::SendPendingBuildIndexFinalResponses(const TActorContext& ctx) {
     for (auto& [buildId, response] : PendingBuildIndexFinalResponses) {
         auto copy = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
@@ -2348,6 +2369,14 @@ void TDataShard::DropUserTable(TTransactionContext& txc, ui64 tableId) {
     if (ti->second->ShadowTid) {
         txc.DB.Alter().DropTable(ti->second->ShadowTid);
     }
+
+    // A restart in PreOffline still replays persisted build reports.
+    for (const auto& [_, column] : ti->second->Columns) {
+        if (column.IsBuildingStoredColumn() && column.BuildIndexId) {
+            CleanupBuildScan(txc, ti->second->LocalTid, column.BuildIndexId);
+        }
+    }
+
     db.Table<Schema::UserTables>().Key(ti->first).Delete();
     db.Table<Schema::UserTablesStats>().Key(ti->first).Delete();
 

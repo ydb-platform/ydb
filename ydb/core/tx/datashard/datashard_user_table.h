@@ -23,6 +23,8 @@ class TTransactionContext;
 
 namespace NDataShard {
 
+bool SetsStoredExpression(const NKikimrSchemeOp::TColumnDescription& column);
+
 //
 struct TUserTable : public TThrRefBase {
     using TPtr = TIntrusivePtr<TUserTable>;
@@ -348,6 +350,10 @@ struct TUserTable : public TThrRefBase {
             return buildIndexId && IsBuildInProgress && BuildIndexId == buildIndexId;
         }
 
+        bool IsBuildingStoredColumn() const {
+            return IsStoredGenerated && IsBuildInProgress;
+        }
+
         TUserColumn(NScheme::TTypeInfo type, TString typeMod, TString name, bool isKey = false)
             : Type(type)
             , TypeMod(typeMod)
@@ -644,7 +650,13 @@ struct TUserTable : public TThrRefBase {
     ui64 GetTableSchemaVersion() const { return TableSchemaVersion; }
     void SetTableSchemaVersion(ui64 schemaVersion);
     bool ResetTableSchemaVersion();
+    enum class EColumnBuildPhase { Initiate, Finalize };
+    bool CheckGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId, EColumnBuildPhase phase) const;
+    void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
+
+    // Returns whether a column became visible.
     bool FinishColumnBuilding();
+    bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;
@@ -678,6 +690,7 @@ private:
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();
+    bool FinishColumnBuilding(std::optional<ui32> generatedColumnId);
     void AlterSchema(const NKikimrSchemeOp::TTableDescription* delta = nullptr);
     void ParseProto(const NKikimrSchemeOp::TTableDescription& descr);
 };

@@ -617,6 +617,21 @@ message TFinalizeBuildIndex {
     optional uint64 ExtraSnapshotTxId = 8;
 }
 
+// STORED columns are filled from current rows. Each build currently targets one column.
+message TInitiateBuildGeneratedColumn {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional uint64 TableSchemaVersion = 2;
+    optional uint64 BuildIndexId = 3;
+    repeated uint32 BuildColumnIds = 4;
+}
+
+message TFinalizeBuildGeneratedColumn {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional uint64 TableSchemaVersion = 2;
+    optional uint64 BuildIndexId = 3;
+    repeated uint32 BuildColumnIds = 4;
+}
+
 message TDropIndexNotice {
     // Path id of the table that the index is being dropped from
     optional NKikimrProto.TPathID PathId = 1;
@@ -738,6 +753,9 @@ message TFlatSchemeTransaction {
 
     // Seed the sole leaf of an inline, unprefixed HNSW index during table creation.
     optional bytes InitialHnswCentroid = 27;
+
+    optional TInitiateBuildGeneratedColumn InitiateBuildGeneratedColumn = 28;
+    optional TFinalizeBuildGeneratedColumn FinalizeBuildGeneratedColumn = 29;
 }
 
 message TDistributedWriteRow {

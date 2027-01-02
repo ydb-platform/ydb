@@ -142,6 +142,8 @@ THolder<TExecutionUnit> CreateExecutionUnit(EExecutionUnitKind kind,
         return CreateInitiateBuildIndexUnit(dataShard, pipeline);
     case EExecutionUnitKind::FinalizeBuildIndex:
         return CreateFinalizeBuildIndexUnit(dataShard, pipeline);
+    case EExecutionUnitKind::BuildGeneratedColumn:
+        return CreateBuildGeneratedColumnUnit(dataShard, pipeline);
     case EExecutionUnitKind::DropIndexNotice:
         return CreateDropIndexNoticeUnit(dataShard, pipeline);
     case EExecutionUnitKind::MoveTable:

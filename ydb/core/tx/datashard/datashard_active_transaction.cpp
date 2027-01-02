@@ -397,6 +397,16 @@ bool TActiveTransaction::BuildSchemeTx()
         count++;
     }
 
+    if (SchemeTx->HasInitiateBuildGeneratedColumn()) {
+        SchemeTxType = TSchemaOperation::ETypeInitiateBuildGeneratedColumn;
+        count++;
+    }
+
+    if (SchemeTx->HasFinalizeBuildGeneratedColumn()) {
+        SchemeTxType = TSchemaOperation::ETypeFinalizeBuildGeneratedColumn;
+        count++;
+    }
+
     if (SchemeTx->HasDropIndexNotice()) {
         SchemeTxType = TSchemaOperation::ETypeDropIndexNotice;
         count++;
@@ -834,6 +844,7 @@ void TActiveTransaction::BuildExecutionPlan(bool loaded)
         plan.push_back(EExecutionUnitKind::DropPersistentSnapshot);
         plan.push_back(EExecutionUnitKind::InitiateBuildIndex);
         plan.push_back(EExecutionUnitKind::FinalizeBuildIndex);
+        plan.push_back(EExecutionUnitKind::BuildGeneratedColumn);
         plan.push_back(EExecutionUnitKind::DropIndexNotice);
         plan.push_back(EExecutionUnitKind::MoveTable);
         plan.push_back(EExecutionUnitKind::MoveIndex);

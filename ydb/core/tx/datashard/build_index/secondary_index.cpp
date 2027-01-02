@@ -391,7 +391,12 @@ protected:
         }
 
         UploadStatus.StatusCode = ev->Get()->Status;
-        UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        if (ColumnBuild) {
+            // A successful STORED retry must not report earlier errors in progress or DONE.
+            UploadStatus.Issues = ev->Get()->Issues;
+        } else {
+            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
+        }
 
         if (UploadStatus.IsSuccess()) {
             HandleSuccessfulUpload();

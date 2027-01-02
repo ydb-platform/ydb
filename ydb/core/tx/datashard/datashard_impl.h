@@ -306,7 +306,9 @@ class TDataShard
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
     friend class TAlterTableUnit;
+    friend class TCheckSchemeTxUnit;
     friend class TFinalizeBuildIndexUnit;
+    friend class TBuildGeneratedColumnUnit;
     friend class TTableScan;
     friend class TKqpScan;
 
@@ -1798,6 +1800,8 @@ class TDataShard
     void PersistUserTableFullCompactionTs(NIceDb::TNiceDb& db, ui64 tableId, ui64 ts);
     void PersistMoveUserTable(NIceDb::TNiceDb& db, ui64 prevTableId, ui64 tableId, const TUserTable& tableInfo);
 
+    void CleanupBuildScan(TTransactionContext& txc, ui32 localTid, ui64 buildId);
+
     void DropAllUserTables(TTransactionContext& txc);
     void PurgeTxTables(TTransactionContext& txc);
 
@@ -2631,10 +2635,6 @@ public:
 
     TBuildIndexScanManager& GetBuildIndexScanManager() { return BuildIndexScanManager; }
     const TBuildIndexScanManager& GetBuildIndexScanManager() const { return BuildIndexScanManager; }
-
-    void ClearPendingBuildIndexFinalResponse(ui64 buildId) {
-        PendingBuildIndexFinalResponses.erase(buildId);
-    }
 
     TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() { return CdcStreamHeartbeatManager; }
     const TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() const { return CdcStreamHeartbeatManager; }

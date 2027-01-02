@@ -60,7 +60,7 @@ public:
 
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
-            // Column builds carry no outcome. Successful builds make their columns ready;
+            // DEFAULT column builds carry no outcome. Successful builds make their columns ready;
             // cancelled builds have already dropped their columns.
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
             schemaChanged = tableInfo->FinishColumnBuilding();
@@ -84,20 +84,7 @@ public:
         ui64 txId = params.GetSnapshotTxId();
         Y_ENSURE(step != 0);
 
-        const ui64 buildIndexId = params.GetBuildIndexId();
-        if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
-            for (auto scanId : record->ScanIds) {
-                DataShard.CancelScan(tableInfo->LocalTid, scanId);
-            }
-            DataShard.GetScanManager().Drop(buildIndexId);
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-        const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();
-        if (const auto* info = scans.FindPtr(buildIndexId)) {
-            DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
-        }
-        DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
+        DataShard.CleanupBuildScan(txc, tableInfo->LocalTid, params.GetBuildIndexId());
 
         const TSnapshotKey key(pathId, step, txId);
         DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);

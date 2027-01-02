@@ -85,6 +85,7 @@ JOIN_SRCS(
     build_and_wait_dependencies_unit.cpp
     build_data_tx_out_rs_unit.cpp
     build_distributed_erase_tx_out_rs_unit.cpp
+    build_generated_column_unit.cpp
     build_index/build_index_scan_manager.cpp
     build_scheme_tx_out_rs_unit.cpp
     build_write_out_rs_unit.cpp

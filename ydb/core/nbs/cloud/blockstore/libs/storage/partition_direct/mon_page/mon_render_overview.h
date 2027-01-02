@@ -11,7 +11,8 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 struct TMonPageData;
 
-// Renders the Overview summary and node-by-DBG table.
+// Renders the Overview identity rows, the stub note, and, when BlockSize is
+// not 0, the geometry summary and the node-by-DBG table.
 void RenderOverview(
     IOutputStream& str,
     const TMonPageData& data,

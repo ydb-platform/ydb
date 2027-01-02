@@ -1,7 +1,10 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/mon_page/mon_render.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/format.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/set.h>
 #include <util/generic/size_literals.h>
 
@@ -79,7 +82,17 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
                  .VolumeDirectBlockGroupCount = 32,
                  .TouchedVChunkCount = 17,
                  .DiskId = "vol-1",
-                 .State = "WORK"},
+                 .State = "WORK",
+                 .FolderId = "folder-1",
+                 .CloudId = "cloud-1",
+                 .ProjectId = "project-1",
+                 .StorageMediaKind =
+                     "STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP",
+                 .TabletVersion = 3,
+                 .StoragePoolName = "pool-1",
+                 .CreationTime = TInstant::Seconds(1700000000),
+                 .MountedClientId = "nbsd-1",
+                 .StartTime = TInstant::Now() - TDuration::Seconds(5)},
             .FastPathServiceInfo = TFastPathServiceInfo{.LsnCounter = 100},
         };
     }
@@ -184,6 +197,110 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
             "Disk size</td><td>64.00 MiB = 4.00 KiB * 16384 (block) = "
             "1.00 MiB * 64 (vchunk) = 32.00 MiB * 2 (region)");
         UNIT_ASSERT_STRING_CONTAINS(html, "Regions</td><td>2</td>");
+    }
+
+    Y_UNIT_TEST(OverviewShowsOwnerClientAndRestarts)
+    {
+        // Loaded Overview shows owner, config, mounted client, uptime,
+        // Restarts equal to Generation, and the stub note.
+        const TMonPageData data = MakeData();
+        const TString html =
+            RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
+        UNIT_ASSERT_STRING_CONTAINS(html, "Folder Id</td><td>folder-1</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Cloud Id</td><td>cloud-1</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Project Id</td><td>project-1</td>");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "Storage media kind</td><td>"
+            "STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP</td>");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "Partition tablet version</td><td>3</td>");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "Storage pool name</td><td>pool-1</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Creation time");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            NYdb::NBS::FormatTimestamp(data.TabletInfo.CreationTime));
+        UNIT_ASSERT_STRING_CONTAINS(html, "Mounted client</td><td>nbsd-1</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Uptime");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Restarts</td><td>7</td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Generation</td><td>7</td>");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "This is the disk tablet. The partition tablet is a stub.");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "VChunk size</td><td>1.00 MiB = 4.00 KiB * 256 (block)");
+    }
+
+    Y_UNIT_TEST(OverviewShowsNoneWhenClientEmpty)
+    {
+        // Empty MountedClientId prints none.
+        TMonPageData data = MakeData();
+        data.TabletInfo.MountedClientId.clear();
+
+        const TString html =
+            RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
+        UNIT_ASSERT_STRING_CONTAINS(html, "Mounted client</td><td>none</td>");
+    }
+
+    Y_UNIT_TEST(OverviewEscapesOwnerAndClient)
+    {
+        // Owner and client strings with HTML markup are escaped.
+        TMonPageData data = MakeData();
+        data.TabletInfo.FolderId = "<script>folder</script>";
+        data.TabletInfo.CloudId = "<script>cloud</script>";
+        data.TabletInfo.ProjectId = "<script>project</script>";
+        data.TabletInfo.StorageMediaKind = "<script>media</script>";
+        data.TabletInfo.StoragePoolName = "<script>pool</script>";
+        data.TabletInfo.MountedClientId = "<script>client</script>";
+
+        const TString html =
+            RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
+        UNIT_ASSERT(!html.Contains("<script>folder</script>"));
+        UNIT_ASSERT(!html.Contains("<script>cloud</script>"));
+        UNIT_ASSERT(!html.Contains("<script>project</script>"));
+        UNIT_ASSERT(!html.Contains("<script>media</script>"));
+        UNIT_ASSERT(!html.Contains("<script>pool</script>"));
+        UNIT_ASSERT(!html.Contains("<script>client</script>"));
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "&lt;script&gt;folder&lt;/script&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(html, "&lt;script&gt;cloud&lt;/script&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "&lt;script&gt;project&lt;/script&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(html, "&lt;script&gt;media&lt;/script&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(html, "&lt;script&gt;pool&lt;/script&gt;");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "&lt;script&gt;client&lt;/script&gt;");
+    }
+
+    Y_UNIT_TEST(OverviewInitSkipsGeometryWhenBlockSizeZero)
+    {
+        // INIT Overview with BlockSize 0 keeps the initializing banner and
+        // the stub note, and does not call geometry helpers.
+        TMonPageData data = MakeData();
+        data.TabletInfo.BlockSize = 0;
+        data.TabletInfo.State = "INIT";
+        data.TabletInfo.CreationTime = {};
+        data.TabletInfo.StartTime = {};
+        data.FastPathServiceInfo.reset();
+        data.RuntimeError = "tablet is still initializing";
+
+        const TString html =
+            RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
+        UNIT_ASSERT_STRING_CONTAINS(html, "tablet is still initializing");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "This is the disk tablet. The partition tablet is a stub.");
+        UNIT_ASSERT_STRING_CONTAINS(html, "vol-1");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Creation time</td><td></td>");
+        UNIT_ASSERT_STRING_CONTAINS(html, "Uptime</td><td></td>");
+        UNIT_ASSERT(!html.Contains("VChunk size"));
     }
 
     Y_UNIT_TEST(OverviewRendersTouchedDDisks)
@@ -584,6 +701,10 @@ Y_UNIT_TEST_SUITE(TMonRenderTest)
         const TString html =
             RenderMonPage(data, EmptyVChunkConfigs, EmptyTouchedProvider);
         UNIT_ASSERT_STRING_CONTAINS(html, "initializing");
+        UNIT_ASSERT_STRING_CONTAINS(
+            html,
+            "This is the disk tablet. The partition tablet is a stub.");
+        UNIT_ASSERT_STRING_CONTAINS(html, "VChunk size");
     }
 
     Y_UNIT_TEST(ChaosPageShowsNodeByDbgControls)

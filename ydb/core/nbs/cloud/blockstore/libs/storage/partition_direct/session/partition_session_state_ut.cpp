@@ -150,6 +150,46 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
         }
     }
 
+    Y_UNIT_TEST(ShouldExposeMountedClientId)
+    {
+        // GetClientId is empty until Mount, then the mounted writer id.
+        // Unmount and Stop clear it. A failed Mount leaves it unchanged.
+        const auto config = MakeMetadata();
+        const auto session = TPartitionSession::Create(
+                                 config,
+                                 std::make_shared<TTestStorage>(),
+                                 MakeGeometry(config))
+                                 .ExtractResult();
+        UNIT_ASSERT(session->GetClientId().empty());
+
+        const auto first = session->Mount("client", 0).ExtractResult();
+        UNIT_ASSERT_VALUES_EQUAL(session->GetClientId(), "client");
+        UNIT_ASSERT_VALUES_EQUAL(
+            session->Mount("client", 0).GetResult(),
+            first);
+        UNIT_ASSERT_VALUES_EQUAL(session->GetClientId(), "client");
+        UNIT_ASSERT_VALUES_EQUAL(
+            session->Mount("other", 0).GetError().GetCode(),
+            E_BS_MOUNT_CONFLICT);
+        UNIT_ASSERT_VALUES_EQUAL(session->GetClientId(), "client");
+
+        // A greater mountSeqNumber replaces the active session and its client.
+        const auto taken = session->Mount("other", 1).ExtractResult();
+        UNIT_ASSERT_VALUES_EQUAL(session->GetClientId(), "other");
+
+        UNIT_ASSERT(!HasError(session->Unmount("other", taken)));
+        UNIT_ASSERT(session->GetClientId().empty());
+
+        UNIT_ASSERT(!HasError(session->Mount("other", 0)));
+        UNIT_ASSERT_VALUES_EQUAL(session->GetClientId(), "other");
+
+        session->Stop();
+        UNIT_ASSERT(session->GetClientId().empty());
+        UNIT_ASSERT_VALUES_EQUAL(
+            session->Mount("client", 0).GetError().GetCode(),
+            E_REJECTED);
+    }
+
     Y_UNIT_TEST(ShouldPublishChangesThroughPartitionSession)
     {
         const TString clientId = "client";

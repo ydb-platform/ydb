@@ -36,6 +36,11 @@ public:
     // Prevents a stale unregister from removing a replacement registration.
     const TString& GetRegistrationId() const;
 
+    // ClientId of this published session version.
+    // Empty: not mounted, unmounted, or stopped.
+    // Threads: any thread; the version is immutable after publication.
+    const TString& GetClientId() const;
+
     // Creates or reuses the writer session. A greater mountSeqNumber replaces
     // the active session.
     TResultOrError<TString> Mount(const TString& clientId, ui64 mountSeqNumber);

@@ -645,7 +645,86 @@ void RenderDbgConfigTable(
     }
 }
 
-void RenderOverviewInfo(
+TString FormatCreationTime(TInstant creationTime)
+{
+    if (!creationTime) {
+        return {};
+    }
+    return FormatTimestamp(creationTime);
+}
+
+TString FormatUptime(TInstant startTime)
+{
+    if (!startTime) {
+        return {};
+    }
+    const TInstant now = TInstant::Now();
+    const TDuration uptime =
+        now > startTime ? now - startTime : TDuration::Zero();
+    return FormatDuration(uptime);
+}
+
+void RenderOverviewInfo(IOutputStream& str, const TTabletInfo& tabletInfo)
+{
+    HTML (str) {
+        TAG (TH3) {
+            str << "Overview";
+        }
+        TABLE_CLASS ("table table-condensed") {
+            TABLEBODY () {
+                RenderValue(
+                    str,
+                    "TabletId",
+                    TStringBuilder() << tabletInfo.TabletId);
+                RenderValue(
+                    str,
+                    "Generation",
+                    TStringBuilder() << tabletInfo.Generation);
+                RenderValue(str, "DiskId", HtmlEscape(tabletInfo.DiskId));
+                RenderValue(str, "State", HtmlEscape(tabletInfo.State));
+                RenderValue(str, "Folder Id", HtmlEscape(tabletInfo.FolderId));
+                RenderValue(str, "Cloud Id", HtmlEscape(tabletInfo.CloudId));
+                RenderValue(
+                    str,
+                    "Project Id",
+                    HtmlEscape(tabletInfo.ProjectId));
+                RenderValue(
+                    str,
+                    "Storage media kind",
+                    HtmlEscape(tabletInfo.StorageMediaKind));
+                RenderValue(
+                    str,
+                    "Partition tablet version",
+                    TStringBuilder() << tabletInfo.TabletVersion);
+                RenderValue(
+                    str,
+                    "Storage pool name",
+                    HtmlEscape(tabletInfo.StoragePoolName));
+                RenderValue(
+                    str,
+                    "Creation time",
+                    FormatCreationTime(tabletInfo.CreationTime));
+                RenderValue(
+                    str,
+                    "Mounted client",
+                    tabletInfo.MountedClientId.empty()
+                        ? TString("none")
+                        : HtmlEscape(tabletInfo.MountedClientId));
+                RenderValue(str, "Uptime", FormatUptime(tabletInfo.StartTime));
+                RenderValue(
+                    str,
+                    "Restarts",
+                    TStringBuilder() << tabletInfo.Generation);
+            }
+        }
+        str << "<p>This is the disk tablet. The partition tablet is a "
+               "stub.</p>";
+    }
+}
+
+// Geometry helpers abort when BlockSize is 0, so the caller skips this
+// until the volume config is loaded.
+void RenderOverviewGeometry(
     IOutputStream& str,
     const TTabletInfo& tabletInfo,
     size_t customizedVChunkCount,
@@ -670,21 +749,8 @@ void RenderOverviewInfo(
     const ui64 totalDDiskSize = tabletInfo.VChunkSize * touchedDDiskCount;
 
     HTML (str) {
-        TAG (TH3) {
-            str << "Overview";
-        }
         TABLE_CLASS ("table table-condensed") {
             TABLEBODY () {
-                RenderValue(
-                    str,
-                    "TabletId",
-                    TStringBuilder() << tabletInfo.TabletId);
-                RenderValue(
-                    str,
-                    "Generation",
-                    TStringBuilder() << tabletInfo.Generation);
-                RenderValue(str, "DiskId", HtmlEscape(tabletInfo.DiskId));
-                RenderValue(str, "State", HtmlEscape(tabletInfo.State));
                 RenderValue(
                     str,
                     "Block size",
@@ -798,7 +864,11 @@ void RenderOverview(
     const TVChunkConfigs& vChunkConfigs,
     const ITouchedProvider& touchedProvider)
 {
-    RenderOverviewInfo(
+    RenderOverviewInfo(str, data.TabletInfo);
+    if (data.TabletInfo.BlockSize == 0) {
+        return;
+    }
+    RenderOverviewGeometry(
         str,
         data.TabletInfo,
         vChunkConfigs.size(),

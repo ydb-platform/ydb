@@ -1090,6 +1090,11 @@ TString RenderMonPage(
                 str << HtmlEscape(*data.RuntimeError);
             }
         }
+        // INIT Overview still shows identity rows and the stub note.
+        // Geometry appears once the volume config is loaded.
+        if (data.Page == EMonPage::Overview) {
+            RenderOverview(str, data, vChunkConfigs, touchedProvider);
+        }
         return str.Str();
     }
 

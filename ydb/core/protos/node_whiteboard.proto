@@ -368,7 +368,8 @@ message TSystemStateInfo {
         optional string Name = 1;
         optional double Usage = 2 [(InsignificantChangePercent) = 30];
         optional uint32 Threads = 3;
-        optional uint32 Limit = 4;
+        optional uint32 Limit = 4; // Whole threads for older readers.
+        optional uint64 LimitMicroCores = 5; // CPU microseconds per second, including fractional shared threads.
     }
 
     message TEndpoint {

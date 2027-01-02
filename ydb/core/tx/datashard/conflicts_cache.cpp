@@ -186,28 +186,29 @@ bool TTableConflictsCache::RegisterDistributedWrite(ui64 txId, const TOwnedCellV
     return true;
 }
 
-void TTableConflictsCache::UnregisterDistributedWrites(ui64 txId) {
-    if (!RollbackOps.empty()) {
-        RollbackAllowed = false;
-    }
-
+void TTableConflictsCache::UnregisterDistributedWrites(ui64 txId, NTable::TDatabase& db) {
     auto it = DistributedWrites.find(txId);
     if (it == DistributedWrites.end()) {
         return;
     }
 
-    std::unique_ptr<TDistributedWrite> p = std::move(it->second);
+    TRollbackOpUnregisterDistributedWrites op{ txId, std::move(it->second), {} };
     DistributedWrites.erase(it);
 
-    for (auto* k : p->WriteKeys) {
+    for (auto* k : op.Data->WriteKeys) {
         Y_ENSURE(k->DistributedWrites > 0);
         if (0 == --k->DistributedWrites) {
-            DropWriteKey(k);
+            auto dropped = DropWriteKey(k);
+            Y_ENSURE(dropped);
+            auto r = op.DroppedKeys.emplace(k, std::move(dropped));
+            Y_ENSURE(r.second);
         }
     }
+
+    AddRollbackOp(std::move(op), db);
 }
 
-void TTableConflictsCache::DropWriteKey(TWriteKey* k) {
+std::unique_ptr<TTableConflictsCache::TWriteKey> TTableConflictsCache::DropWriteKey(TWriteKey* k) {
     Y_ENSURE(k->DistributedWrites == 0);
 
     auto itWriteKey = WriteKeys.find(k->Key);
@@ -225,6 +226,8 @@ void TTableConflictsCache::DropWriteKey(TWriteKey* k) {
             UncommittedWrites.erase(it);
         }
     }
+
+    return saved;
 }
 
 const absl::flat_hash_set<ui64>* TTableConflictsCache::FindUncommittedWrites(TConstArrayRef<TCell> key) {
@@ -255,12 +258,9 @@ void TTableConflictsCache::AddRollbackOp(TRollbackOp&& op, NTable::TDatabase& db
 
 void TTableConflictsCache::OnCommitChanges() {
     RollbackOps.clear();
-    RollbackAllowed = true;
 }
 
 void TTableConflictsCache::OnRollbackChanges() {
-    Y_ENSURE(RollbackAllowed, "Unexpected transaction rollback");
-
     struct TPerformRollback {
         TTableConflictsCache* Self;
 
@@ -296,6 +296,29 @@ void TTableConflictsCache::OnRollbackChanges() {
             for (auto* k : p->WriteKeys) {
                 auto r2 = k->UncommittedWrites.insert(op.TxId);
                 Y_ENSURE(r2.second);
+            }
+        }
+
+        void operator()(TRollbackOpUnregisterDistributedWrites& op) const {
+            auto r1 = Self->DistributedWrites.emplace(op.TxId, std::move(op.Data));
+            Y_ENSURE(r1.second);
+            auto& p = r1.first->second;
+            for (auto* k : p->WriteKeys) {
+                auto itDropped = op.DroppedKeys.find(k);
+                if (itDropped != op.DroppedKeys.end()) {
+                    auto r2 = Self->WriteKeys.emplace(k->Key, std::move(itDropped->second));
+                    Y_ENSURE(r2.second);
+                    Y_ENSURE(r2.first->second.get() == k);
+                    for (ui64 txId : k->UncommittedWrites) {
+                        auto& up = Self->UncommittedWrites[txId];
+                        if (!up) {
+                            up = std::make_unique<TUncommittedWrite>();
+                        }
+                        auto r3 = up->WriteKeys.insert(k);
+                        Y_ENSURE(r3.second);
+                    }
+                }
+                ++k->DistributedWrites;
             }
         }
     };
@@ -367,9 +390,9 @@ void TConflictsCache::RegisterDistributedWrites(ui64 txId, TPendingWrites&& writ
     }
 }
 
-void TConflictsCache::UnregisterDistributedWrites(ui64 txId) {
+void TConflictsCache::UnregisterDistributedWrites(ui64 txId, NTable::TDatabase& db) {
     for (auto& pr : Tables) {
-        pr.second.UnregisterDistributedWrites(txId);
+        pr.second.UnregisterDistributedWrites(txId, db);
     }
     PendingWrites.erase(txId);
 }

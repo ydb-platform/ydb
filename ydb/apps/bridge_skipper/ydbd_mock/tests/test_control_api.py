@@ -28,6 +28,13 @@ class ApiCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, expect, out)
         return out
 
+    async def _update_pile2_down(self):
+        from ydb.public.api.protos.draft import ydb_bridge_pb2
+        req = ydb_bridge_pb2.UpdateClusterStateRequest()
+        req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+        resp = await self.c.bridge(self.c.label("pile1")).UpdateClusterState(req)
+        return resp.operation.status == model.SUCCESS
+
     def node_faults(self, state, label):
         return next(n["faults"] for n in state["nodes"] if n["label"] == label)
 
@@ -323,6 +330,62 @@ class TimingsAndPoliciesTest(ApiCase):
                     changed.assert_not_called()
 
 
+class ResetOwnershipTest(ApiCase):
+    async def test_prepare_is_retryable_only_for_the_same_reset(self):
+        owner = {"reset_id": "first"}
+        await self.post("pile1", "/reset-prepare", owner)
+        await self.post("pile1", "/reset-prepare", owner)
+        events = await self.get("pile1", "/events", kind="reset.prepare")
+        self.assertEqual(len(events["events"]), 1)
+        await self.post("pile1", "/reset-prepare", {"reset_id": "second"}, expect=409)
+
+    async def test_only_the_owner_can_install_and_retry_its_generation(self):
+        owner = {"reset_id": "first"}
+        await self.post("pile1", "/reset-prepare", owner)
+        await self.post("pile1", "/reset-local", {"generation": 20}, expect=409)
+        await self.post("pile1", "/reset-local", {"reset_id": "second", "generation": 20}, expect=409)
+        await self.post("pile1", "/reset-local", dict(owner, generation=20))
+        await self.post("pile1", "/reset-local", dict(owner, generation=20))
+        await self.post("pile1", "/reset-local", dict(owner, generation=21), expect=409)
+        events = await self.get("pile1", "/events", kind="reset")
+        self.assertEqual(sum(event["kind"] == "reset" for event in events["events"]), 1)
+
+    async def test_barrier_requires_a_non_empty_id(self):
+        for body in ({}, {"reset_id": None}, {"reset_id": " "}, {"reset_id": 5}):
+            await self.post("pile1", "/reset-prepare", body, expect=400)
+            await self.post("pile1", "/reset-cancel", body, expect=400)
+
+    async def test_cleanup_after_a_lost_reply_cannot_release_another_reset(self):
+        owner = {"reset_id": "first"}
+        await self.post("pile1", "/reset-prepare", owner)
+        # The supervisor attempts cleanup even for a pile whose prepare did not succeed.
+        state = await self.post("pile1", "/reset-cancel", {"reset_id": "second"})
+        self.assertTrue(state["reset_pending"])
+        self.assertFalse(await self._update_pile2_down())
+        await self.post("pile1", "/reset-local", dict(owner, generation=20))
+        state = await self.post("pile1", "/reset-cancel", owner)
+        self.assertFalse(state["reset_pending"])
+        self.assertEqual(state["generation"], 20)
+
+    async def test_cancel_can_overtake_prepare(self):
+        owner = {"reset_id": "first"}
+        await self.post("pile1", "/reset-cancel", owner)
+        await self.post("pile1", "/reset-prepare", owner, expect=409)
+        await self.post("pile1", "/reset-prepare", {"reset_id": "next"})
+
+    async def test_late_install_cannot_erase_an_accepted_update(self):
+        owner = {"reset_id": "first"}
+        await self.post("pile1", "/reset-prepare", owner)
+        await self.post("pile1", "/reset-cancel", owner)
+        self.assertTrue(await self._update_pile2_down())
+        before = await self.get("pile1", "/state")
+        await self.post("pile1", "/reset-prepare", owner, expect=409)
+        await self.post("pile1", "/reset-local", dict(owner, generation=20), expect=409)
+        after = await self.get("pile1", "/state")
+        self.assertEqual(after["generation"], before["generation"])
+        self.assertEqual(after["piles"][1]["public"], "DISCONNECTED")
+
+
 class ResetAndScenarioTest(ApiCase):
     async def test_reset_local_restores_a_clean_node(self):
         op = await self._update_pile2_down()
@@ -340,13 +403,6 @@ class ResetAndScenarioTest(ApiCase):
         writer.close()
         resets = (await self.get("pile1", "/events", kind="reset"))["events"]
         self.assertEqual(resets[-1]["generation"], 20)
-
-    async def _update_pile2_down(self):
-        from ydb.public.api.protos.draft import ydb_bridge_pb2
-        req = ydb_bridge_pb2.UpdateClusterStateRequest()
-        req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
-        resp = await self.c.bridge(self.c.label("pile1")).UpdateClusterState(req)
-        return resp.operation.status == model.SUCCESS
 
     async def test_reset_local_needs_a_positive_generation(self):
         for body in ({}, {"generation": 0}, {"generation": "5"}):

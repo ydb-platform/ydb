@@ -387,8 +387,8 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         await self.control(cluster, "/topology", {"configured_piles": ["pile1"], "bridged": False})
         await asyncio.sleep(0)
         self.assertFalse(pending.done())
-        await self.control(cluster, "/reset-prepare", {})
-        await self.control(cluster, "/reset-cancel", {})
+        await self.control(cluster, "/reset-prepare", {"reset_id": "interrupt"})
+        await self.control(cluster, "/reset-cancel", {"reset_id": "interrupt"})
         outcome = await asyncio.wait_for(pending, 1)
         self.assertEqual(outcome.error.status, model.INTERNAL_ERROR)
 

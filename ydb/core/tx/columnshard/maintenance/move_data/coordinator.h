@@ -41,6 +41,7 @@ private:
         TPortionQueue Portions;
         THashSet<TString> InFlightRewrites;
         TActorId ScanActor;
+        bool RetryOnWakeup = false;
         bool LocalDbVacuumCompleted = false;
     };
 

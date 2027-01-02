@@ -14,7 +14,11 @@ namespace NKikimr::NOlap {
 
 bool TChangesWithAppend::ShouldCancel(const TColumnEngineForLogs& engine) const {
     for (const auto& portion : GetPortionsToAccess()) {
-        const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
+        const auto& granule = engine.GetGranuleVerified(portion->GetPathId());
+        if (granule.IsDropped()) {
+            return true;
+        }
+        const auto truncate = granule.GetLastTruncate();
         if (!truncate) {
             continue;
         }
@@ -38,24 +42,6 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
-    const auto predRemoveDroppedTable = [this, self](const TWritePortionInfoWithBlobsResult& item) {
-        auto& portionInfo = item.GetPortionResult();
-        if (!!self && !self->TablesManager.HasTable(portionInfo.GetPortionInfo().GetPathId(), false)) {
-            YDB_LOG_WARN("",
-                {"event", "skip_inserted_data"},
-                {"reason", "table_removed"},
-                {"pathId", portionInfo.GetPortionInfo().GetPathId()});
-            // The successful write batch still records Keep for these blobs, but no portion will own them.
-            for (const auto& blob : item.GetBlobs()) {
-                BlobsAction.GetRemoving(blob.GetOperator()->GetStorageId())->DeclareRemove(static_cast<TTabletId>(self->TabletID()),
-                    blob.GetBlobIdVerified());
-            }
-            return true;
-        } else {
-            return false;
-        }
-    };
-    AppendedPortions.erase(std::remove_if(AppendedPortions.begin(), AppendedPortions.end(), predRemoveDroppedTable), AppendedPortions.end());
     for (auto& portionInfoWithBlobs : AppendedPortions) {
         const auto& portionInfo = portionInfoWithBlobs.GetPortionResult().GetPortionInfoPtr();
         YDB_LOG_VERIFY(usedPortionIds.emplace(portionInfo->GetPortionId()).second,

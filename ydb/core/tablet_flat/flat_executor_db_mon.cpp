@@ -1,4 +1,5 @@
 #include "flat_executor.h"
+#include "flat_exec_memory.h"
 
 #include <ydb/core/base/appdata.h>
 
@@ -499,7 +500,8 @@ public:
         if (ready == NTable::EReady::Page) {
             // Storage adds one row for truncation checks. This viewer needs no lookahead.
             const auto remaining = limit - Scan.RenderedRows.size();
-            if (!exact && remaining > 1 && !cgi.Has("DisableOffsetScanPrecharge")) {
+            // Speculative pages count against the same hard limit as required reads.
+            if (!exact && remaining > 1 && !Self->Memory->Profile->GetTxMemoryLimit() && !cgi.Has("DisableOffsetScanPrecharge")) {
                 if (Scan.LastSeenKey) {
                     start = MakeRawKey(*table, Scan.LastSeenKey->GetCells());
                     (reverse ? range.MaxKey : range.MinKey) = start;
@@ -508,7 +510,7 @@ public:
                 if (exclusive || Scan.LastSeenKey) {
                     flags |= NTable::EHint::ExclusiveStart;
                 }
-                // One main page can span many large secondary pages. Fetch those on demand.
+                // Only the iterator knows which secondary groups survive newer writes.
                 txc.DB.Precharge(tableId, range.MinKey, range.MaxKey, {}, flags,
                     remaining - 1, PrechargeBytes,
                     reverse ? NTable::EDirection::Reverse : NTable::EDirection::Forward);

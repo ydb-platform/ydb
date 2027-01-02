@@ -257,6 +257,9 @@ namespace NTable {
                     auto currentLastRowId = currentExt ? (currentExt->GetRowId() - 1) : Max<TRowId>();
 
                     auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    if (FirstSliceOnly && current != first && LimitExceeded(bytes + location.Size, bytesLimit)) {
+                        break;
+                    }
                     auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
                         bytes += location.Size;
@@ -363,6 +366,9 @@ namespace NTable {
                     auto currentLastRowId = current->GetRowId();
 
                     auto location = Part->GetPageLocation(current->GetPageId(), {});
+                    if (FirstSliceOnly && current != first && LimitExceeded(bytes + location.Size, bytesLimit)) {
+                        break;
+                    }
                     auto page = Env->TryGetPage(Part, location, {});
                     if (bytesLimit) {
                         bytes += location.Size;

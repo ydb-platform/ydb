@@ -252,7 +252,10 @@ public:
         auto profile = profiles->GetProfile(NKikimrTabletBase::TTabletTypes::Unknown, "default");
         profile->SetInitialTxMemory(0);
         profile->SetTxMemoryLimit(bytes);
+        // The next request uses a separate pipe and may otherwise reach the tablet first.
+        TWaitForFirstEvent<TEvTablet::TEvUpdateConfig> wait(Env);
         SendAsync(new TEvTablet::TEvUpdateConfig(profiles));
+        wait.Wait();
     }
 
     TActorId StartProxy()
@@ -643,6 +646,62 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         AssertRenderedWindow(env.Request("Key=0&Lookup=Exact"), 0, 1);
     }
 
+    Y_UNIT_TEST(PrevFromMemtableUnderMemoryLimit)
+    {
+        TDbMonEnv env;
+        env.SetIndex(false);
+        env.AddRowsAndCompact(8, 400 * 1024);
+        env.SendSync(TDbMonRowsModel::MakeRows(11, 1025));
+        const auto page = env.Request("Key=10&MaxRows=2");
+        env.SetSharedCacheLimit(0);
+        env.LimitMemory(768 * 1024);
+        AssertRenderedWindow(env.Follow(page, "Prev"), 8, 2);
+    }
+
+    Y_UNIT_TEST(OverwrittenValuesUnderMemoryLimit)
+    {
+        for (bool btree : {false, true}) {
+            TDbMonEnv env(true);
+            env.SetIndex(btree);
+            env.SendSync(TDbMonRowsModel::MakeRows(4, 32 * 1024));
+            env.AddRowsAndCompact(1, 256 * 1024);
+            env.SendSync(TDbMonRowsModel::MakeRows(1, 64));
+            const auto page = env.Request("Key=3&MaxRows=3");
+            env.SetSharedCacheLimit(0);
+            env.LimitMemory();
+            AssertRenderedWindow(env.Follow(page, "Prev"), 0, 3);
+        }
+    }
+
+    Y_UNIT_TEST(AvoidUnneededLargePages)
+    {
+        for (auto [btree, separate] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}}) {
+            auto check = [&](ui32 rows, bool overwritten) {
+                TDbMonEnv env(separate);
+                env.SetIndex(btree);
+                if (overwritten) {
+                    env.AddRowsAndCompact(rows, 256 * 1024);
+                    env.SendSync(TDbMonRowsModel::MakeRows(rows, 64));
+                } else {
+                    env.SendSync(TDbMonRowsModel::MakeRows(rows + 1, 2 * 1024 * 1024));
+                    env.AddRowsAndCompact(rows, 64 * 1024);
+                }
+                env.SetSharedCacheLimit(0);
+                const auto before = env.GetExecutorCumulativeCounter("TxReadBytes");
+                AssertRenderedWindow(env.Request("MaxRows=" + ToString(rows)), 0, rows);
+                const auto bytes = env.GetExecutorCumulativeCounter("TxReadBytes") - before;
+                UNIT_ASSERT_C(bytes > 0 && bytes < 256 * 1024, "btree " << btree << ", separate " << separate
+                    << ", rows " << rows << ", overwritten " << overwritten << ", read " << bytes);
+            };
+            check(1, false);
+            check(2, false);
+            check(3, false);
+            if (separate) {
+                check(3, true);
+            }
+        }
+    }
+
     Y_UNIT_TEST(ColdTwoRowWindow)
     {
         for (bool btree : {true, false}) {
@@ -686,48 +745,45 @@ Y_UNIT_TEST_SUITE(TabletMon) {
 
     Y_UNIT_TEST(ExecutorDbMonPrechargeReducesRetries)
     {
-        constexpr ui32 Rows = 6000;
-        constexpr ui32 FirstKey = 5000;
-        constexpr ui32 MaxRows = 100;
-
-        auto runRequest = [=](bool disableOffsetScanPrecharge) {
-            TDbMonEnv env;
-            env.AddRowsAndCompact(Rows);
+        auto runRequest = [](bool separate, bool reverse, bool disableOffsetScanPrecharge) {
+            TDbMonEnv env(separate);
+            env.AddRowsAndCompact(400, 8192);
+            TString query = "Key=100";
+            if (reverse) {
+                const TCgiParameters next(Attribute(env.Request("Key=200&MaxRows=1"), "data-query=\"", true));
+                query = "Before=" + next.Get("After");
+            }
+            if (disableOffsetScanPrecharge) {
+                query += "&DisableOffsetScanPrecharge=1";
+            }
             env.SetSharedCacheLimit(0);
 
-            if (disableOffsetScanPrecharge) {
+            if (!separate && !reverse && disableOffsetScanPrecharge) {
                 const auto before = env.GetExecutorCumulativeCounter("TxReadBytes");
                 AssertRenderedWindow(env.Request("MaxRows=10"), 0, 10);
                 const auto bytes = env.GetExecutorCumulativeCounter("TxReadBytes") - before;
                 UNIT_ASSERT_C(bytes > 0 && bytes < 1024 * 1024, "Unexpected read size for ten rows: " << bytes);
             }
-            TStringBuilder query;
-            query << "Key=" << FirstKey << "&MaxRows=" << MaxRows;
-            if (disableOffsetScanPrecharge) {
-                query << "&DisableOffsetScanPrecharge=1";
-            }
             return RequestDbPageWithStats(env, query);
         };
 
-        const TDbPageStats withoutPrecharge = runRequest(true);
-        const TDbPageStats withPrecharge = runRequest(false);
-
-        for (auto* page : {&withoutPrecharge, &withPrecharge}) {
-            AssertRenderedWindow(page->Html, FirstKey, MaxRows);
-            UNIT_ASSERT_VALUES_EQUAL(GetOffsetScanDataSteps(page->Html), MaxRows);
-            UNIT_ASSERT(page->TxPageCacheMisses > 0);
+        for (bool separate : {false, true}) {
+            for (bool reverse : {false, true}) {
+                const TDbPageStats withoutPrecharge = runRequest(separate, reverse, true);
+                const TDbPageStats withPrecharge = runRequest(separate, reverse, false);
+                for (auto* page : {&withoutPrecharge, &withPrecharge}) {
+                    AssertRenderedWindow(page->Html, 100, 100);
+                    UNIT_ASSERT_VALUES_EQUAL(GetOffsetScanDataSteps(page->Html), 100);
+                    UNIT_ASSERT(page->TxPageCacheMisses > 0);
+                }
+                // All keys fit on one main page for separate values. Only demand reads should fault there.
+                UNIT_ASSERT(withPrecharge.TxPostponed > 0);
+                UNIT_ASSERT_C(separate ? withPrecharge.TxPostponed == withoutPrecharge.TxPostponed
+                                       : withPrecharge.TxPostponed < withoutPrecharge.TxPostponed,
+                    "secondary " << separate << ", reverse " << reverse << ", retries with " << withPrecharge.TxPostponed
+                    << ", without " << withoutPrecharge.TxPostponed);
+            }
         }
-
-        UNIT_ASSERT_C(withoutPrecharge.TxPostponed > 1,
-            "Expected multiple retries without precharge, got "
-                << withoutPrecharge.TxPostponed);
-        UNIT_ASSERT_C(withPrecharge.TxPostponed > 0,
-            "Expected precharge request to start from a real page miss");
-        UNIT_ASSERT_C(withPrecharge.TxPostponed < withoutPrecharge.TxPostponed,
-            "Expected precharge to reduce retries, with precharge: "
-                << withPrecharge.TxPostponed
-                << ", without precharge: "
-                << withoutPrecharge.TxPostponed);
     }
 
     Y_UNIT_TEST(TabletMonitoringProxyTimeoutStopsDbMonTransaction)

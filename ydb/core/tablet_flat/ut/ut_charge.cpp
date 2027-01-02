@@ -529,25 +529,27 @@ Y_UNIT_TEST_SUITE(Charge) {
     using TArr = TModel::TArr;
     using TGroupId = NPage::TGroupId;
 
-    Y_UNIT_TEST(PrechargeBTreeMainBytes)
+    Y_UNIT_TEST(PrechargeMainBytes)
     {
-        TLayoutCook layout;
-        layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
-        NPage::TConf conf;
-        conf.WriteBTreeIndexV1 = true;
-        conf.Group(0).PageRows = 1;
         const TString value(8192, 'x');
-        auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
-        const auto& keys = *layout.RowScheme()->Keys;
-        TRun run(keys);
-        run.Insert(part, part->Slices->front());
-        TTestEnv env;
-        for (auto charge : {ChargeRange, ChargeRangeReverse}) {
-            // The first page is needed even if oversized. A second page must fit in full.
-            for (ui64 budget : {4096, 12288}) {
-                auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
-                UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
-                    result.BytesPrecharged);
+        for (bool btree : {false, true}) {
+            TLayoutCook layout;
+            layout.Col(0, 0, NScheme::NTypeIds::Uint32).Col(0, 1, NScheme::NTypeIds::String).Key({0});
+            NPage::TConf conf;
+            conf.WriteBTreeIndexV1 = btree;
+            conf.Group(0).PageRows = 1;
+            auto part = TPartCook(layout, conf).AddN(1_u32, value).AddN(2_u32, value).Finish().Lone();
+            const auto& keys = *layout.RowScheme()->Keys;
+            TRun run(keys);
+            run.Insert(part, part->Slices->front());
+            TTestEnv env;
+            for (auto charge : {ChargeRange, ChargeRangeReverse}) {
+                // The first page is needed even if oversized. A second page must fit in full.
+                for (ui64 budget : {4096, 12288}) {
+                    auto result = charge(&env, {}, {}, run, keys, {}, 100, budget, false, EHint::FirstSliceOnly);
+                    UNIT_ASSERT_C(result.BytesPrecharged >= value.size() && result.BytesPrecharged < 2 * value.size(),
+                        result.BytesPrecharged);
+                }
             }
         }
     }

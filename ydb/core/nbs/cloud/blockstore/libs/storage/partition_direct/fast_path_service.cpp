@@ -282,7 +282,7 @@ NThreading::TFuture<void> TFastPathService::Stop()
 
 NThreading::TFuture<TReadBlocksLocalResponse> TFastPathService::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     auto startAt = TMonotonic::Now();
 
@@ -334,7 +334,7 @@ NThreading::TFuture<TReadBlocksLocalResponse> TFastPathService::ReadBlocksLocal(
 NThreading::TFuture<TWriteBlocksLocalResponse>
 TFastPathService::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     auto startAt = TMonotonic::Now();
 
@@ -385,7 +385,7 @@ TFastPathService::WriteBlocksLocal(
 
 NThreading::TFuture<TZeroBlocksLocalResponse> TFastPathService::ZeroBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     Y_UNUSED(callContext);
     Y_UNUSED(request);

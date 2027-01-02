@@ -84,7 +84,7 @@ class TSplittedRequest
     : public std::enable_shared_from_this<TSplittedRequest<TRequest, TResponse>>
 {
 private:
-    std::shared_ptr<TRequest> Request;
+    std::shared_ptr<const TRequest> Request;
     TVector<std::shared_ptr<TRequest>> SubRequests;
     TPromise<TResponse> Promise = NewPromise<TResponse>();
 
@@ -92,7 +92,7 @@ private:
     size_t SubResponseReceived = 0;
 
 public:
-    explicit TSplittedRequest(std::shared_ptr<TRequest> request)
+    explicit TSplittedRequest(std::shared_ptr<const TRequest> request)
         : Request(std::move(request))
         , SubRequests(SplitRequest(*Request))
     {}
@@ -178,17 +178,18 @@ public:
     ~TSplitRequestsStorageWrapper() override;
 
     // implements IStorage
-    NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request) override;
+        std::shared_ptr<const TReadBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TWriteBlocksLocalResponse>
+    WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request) override;
+        std::shared_ptr<const TWriteBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TZeroBlocksLocalRequest> request) override;
+        std::shared_ptr<const TZeroBlocksLocalRequest> request) override;
 
     void ReportIOError() override;
 
@@ -196,7 +197,7 @@ private:
     template <typename TResponse, typename TRequest>
     NThreading::TFuture<TResponse> ExecuteRequest(
         TCallContextPtr callContext,
-        std::shared_ptr<TRequest> request);
+        std::shared_ptr<const TRequest> request);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -212,7 +213,7 @@ TSplitRequestsStorageWrapper::~TSplitRequestsStorageWrapper() = default;
 NThreading::TFuture<TReadBlocksLocalResponse>
 TSplitRequestsStorageWrapper::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     return ExecuteRequest<TReadBlocksLocalResponse>(
         std::move(callContext),
@@ -222,7 +223,7 @@ TSplitRequestsStorageWrapper::ReadBlocksLocal(
 NThreading::TFuture<TWriteBlocksLocalResponse>
 TSplitRequestsStorageWrapper::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     return ExecuteRequest<TWriteBlocksLocalResponse>(
         std::move(callContext),
@@ -232,7 +233,7 @@ TSplitRequestsStorageWrapper::WriteBlocksLocal(
 NThreading::TFuture<TZeroBlocksLocalResponse>
 TSplitRequestsStorageWrapper::ZeroBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     return ExecuteRequest<TZeroBlocksLocalResponse>(
         std::move(callContext),
@@ -247,7 +248,7 @@ void TSplitRequestsStorageWrapper::ReportIOError()
 template <typename TResponse, typename TRequest>
 NThreading::TFuture<TResponse> TSplitRequestsStorageWrapper::ExecuteRequest(
     TCallContextPtr callContext,
-    std::shared_ptr<TRequest> request)
+    std::shared_ptr<const TRequest> request)
 {
     if (NeedToSplitRequest(request->Headers)) {
         auto splittedRequest =

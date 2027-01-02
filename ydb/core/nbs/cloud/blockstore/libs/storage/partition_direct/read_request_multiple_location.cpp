@@ -19,7 +19,7 @@ TReadMultipleLocationRequestExecutor::TReadMultipleLocationRequestExecutor(
     IDirectBlockGroupPtr directBlockGroup,
     TReadHint readHint,
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request,
+    std::shared_ptr<const TReadBlocksLocalRequest> request,
     NWilson::TTraceId traceId)
     : ActorSystem(actorSystem)
     , LogTitle(logTitle.GetChildWithTags(

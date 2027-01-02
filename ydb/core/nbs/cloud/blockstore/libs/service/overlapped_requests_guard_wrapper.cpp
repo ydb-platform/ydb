@@ -35,17 +35,18 @@ public:
     ~TOverlappedRequestsGuardStorageWrapper() override;
 
     // implements IStorage
-    NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TReadBlocksLocalResponse> ReadBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TReadBlocksLocalRequest> request) override;
+        std::shared_ptr<const TReadBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TWriteBlocksLocalResponse> WriteBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TWriteBlocksLocalResponse>
+    WriteBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TWriteBlocksLocalRequest> request) override;
+        std::shared_ptr<const TWriteBlocksLocalRequest> request) override;
 
-    NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
+    [[nodiscard]] NThreading::TFuture<TZeroBlocksLocalResponse> ZeroBlocksLocal(
         TCallContextPtr callContext,
-        std::shared_ptr<TZeroBlocksLocalRequest> request) override;
+        std::shared_ptr<const TZeroBlocksLocalRequest> request) override;
 
     void ReportIOError() override;
 
@@ -58,7 +59,7 @@ struct TCoveredRequest
 {
     NThreading::TPromise<TResponse> Promise =
         NThreading::NewPromise<TResponse>();
-    std::shared_ptr<TRequest> Request;
+    std::shared_ptr<const TRequest> Request;
 };
 
 using TCoveredWriteRequest =
@@ -72,7 +73,7 @@ struct TDelayedRequest
     TCallContextPtr CallContext;
     NThreading::TPromise<TResponse> Promise =
         NThreading::NewPromise<TResponse>();
-    std::shared_ptr<TRequest> Request;
+    std::shared_ptr<const TRequest> Request;
 };
 
 using TDelayedWriteRequest =
@@ -144,7 +145,7 @@ TOverlappedRequestsGuardStorageWrapper::
 NThreading::TFuture<TReadBlocksLocalResponse>
 TOverlappedRequestsGuardStorageWrapper::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     return Storage->ReadBlocksLocal(std::move(callContext), std::move(request));
 }
@@ -152,7 +153,7 @@ TOverlappedRequestsGuardStorageWrapper::ReadBlocksLocal(
 NThreading::TFuture<TWriteBlocksLocalResponse>
 TOverlappedRequestsGuardStorageWrapper::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     auto guard = Guard(Lock);
 
@@ -202,7 +203,7 @@ TOverlappedRequestsGuardStorageWrapper::WriteBlocksLocal(
 NThreading::TFuture<TZeroBlocksLocalResponse>
 TOverlappedRequestsGuardStorageWrapper::ZeroBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     auto guard = Guard(Lock);
 

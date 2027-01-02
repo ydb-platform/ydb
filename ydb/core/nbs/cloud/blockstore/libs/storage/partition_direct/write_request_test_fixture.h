@@ -44,6 +44,9 @@ struct TWriteRequestTestFixture: public TBaseFixture
     std::shared_ptr<TWriteClientMock> WriteClient =
         std::make_shared<TWriteClientMock>();
 
+    // Request created by the last CreateRequestExecutor call.
+    std::shared_ptr<const TWriteBlocksLocalRequest> LastRequest;
+
     void Init() override;
 
     static TDBGWriteBlocksResponse CreateOkDirectResponse();

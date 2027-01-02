@@ -43,7 +43,7 @@ void TStorageGate::Detach()
 
 NThreading::TFuture<TReadBlocksLocalResponse> TStorageGate::ReadBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TReadBlocksLocalRequest> request)
+    std::shared_ptr<const TReadBlocksLocalRequest> request)
 {
     auto holder = Holder.AtomicLoad();
     if (!holder) {
@@ -58,7 +58,7 @@ NThreading::TFuture<TReadBlocksLocalResponse> TStorageGate::ReadBlocksLocal(
 
 NThreading::TFuture<TWriteBlocksLocalResponse> TStorageGate::WriteBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TWriteBlocksLocalRequest> request)
+    std::shared_ptr<const TWriteBlocksLocalRequest> request)
 {
     auto holder = Holder.AtomicLoad();
     if (!holder) {
@@ -73,7 +73,7 @@ NThreading::TFuture<TWriteBlocksLocalResponse> TStorageGate::WriteBlocksLocal(
 
 NThreading::TFuture<TZeroBlocksLocalResponse> TStorageGate::ZeroBlocksLocal(
     TCallContextPtr callContext,
-    std::shared_ptr<TZeroBlocksLocalRequest> request)
+    std::shared_ptr<const TZeroBlocksLocalRequest> request)
 {
     auto holder = Holder.AtomicLoad();
     if (!holder) {

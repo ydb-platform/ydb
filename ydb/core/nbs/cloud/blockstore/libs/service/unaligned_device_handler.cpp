@@ -319,11 +319,9 @@ TWriteRequest::TResponseFuture TWriteRequest::ReadModifyWrite(
 {
     AllocateRMWBuffer();
 
-    // The read request executor at the partition layer calls Close() on the
-    // request's Sglist when the read completes. The RMW path needs the user's
-    // Sglist to stay open afterwards so we can copy the user's payload into
-    // the RMW buffer in ModifyAndWrite(). Use CreateDepender so that closing
-    // the read's sglist does not propagate back to the user's Sglist.
+    // The aligned read fills the RMW buffer, not the user's Sglist.
+    // CreateDepender ties that buffer to the user's list and keeps the
+    // user's Sglist open for the copy in ModifyAndWrite().
     auto read = backend.ExecuteReadRequest(
         CallContext,
         BlocksInfo.MakeAligned(),
@@ -368,8 +366,8 @@ TWriteRequest::TResponseFuture TWriteRequest::ModifyAndWrite()
             {.Error = CreateErrorAcquireResponse()});
     }
 
-    // The aligned write request will Close() its Sglist after completion. Use
-    // CreateDepender so the user's Sglist is not unilaterally closed by us.
+    // The aligned write uses the RMW buffer. CreateDepender keeps ownership
+    // of the user's Sglist on this request.
     return backend->ExecuteWriteRequest(
         CallContext,
         BlocksInfo.MakeAligned(),
@@ -428,10 +426,9 @@ TZeroRequest::TResponseFuture TZeroRequest::ReadModifyWrite(
     AllocateRMWBuffer();
     SgList.SetSgList(RMWBufferSgList);
 
-    // The partition's read executor calls Close() on the request's Sglist on
-    // completion. We must not let that close TZeroRequest::SgList directly,
-    // because the follow-up write in ModifyAndWrite() reuses the same RMW
-    // buffer via SgList. Pass a depender so the close stays local to the read.
+    // The aligned read uses TZeroRequest::SgList, the RMW buffer.
+    // CreateDepender so the read closes only its own list; ModifyAndWrite()
+    // still needs SgList open.
     auto read = backend.ExecuteReadRequest(
         CallContext,
         BlocksInfo.MakeAligned(),
@@ -470,8 +467,8 @@ TZeroRequest::TResponseFuture TZeroRequest::ModifyAndWrite()
         0,
         BlocksInfo.BufferSize());
 
-    // The aligned write request will Close() its Sglist after completion. Use
-    // a depender so we keep ownership of TZeroRequest::SgList ourselves.
+    // The aligned write uses the RMW buffer through a depender, so this
+    // request keeps ownership of SgList until the destructor closes it.
     auto result = backend->ExecuteWriteRequest(
         CallContext,
         BlocksInfo.MakeAligned(),
@@ -662,10 +659,8 @@ TUnalignedDeviceHandler::ExecuteUnalignedReadRequest(
             {.Error = sgListOrError.GetError()});
     }
 
-    // The partition's read executor calls Close() on the request's Sglist on
-    // completion. The callback below needs the user's Sglist to remain open so
-    // we can copy the unaligned slice of the read buffer back into it. Use
-    // CreateDepender so the close does not propagate to the user's Sglist.
+    // The aligned read fills a temporary buffer. CreateDepender keeps the
+    // user's Sglist open so the callback can copy the unaligned slice back.
     auto alignedRequest = Backend->ExecuteReadRequest(
         std::move(ctx),
         blocksInfo.MakeAligned(),

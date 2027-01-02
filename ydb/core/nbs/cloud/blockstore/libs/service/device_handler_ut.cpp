@@ -60,7 +60,7 @@ public:
         auto testStorage = std::make_shared<TTestStorage>();
         testStorage->ReadBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             ++ReadRequestCount;
             ctx->AddTime(EProcessingStage::Postponed, TDuration::Seconds(1));
@@ -82,7 +82,7 @@ public:
         };
         testStorage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             ++WriteRequestCount;
             ctx->AddTime(EProcessingStage::Postponed, TDuration::Seconds(10));
@@ -112,7 +112,7 @@ public:
         };
         testStorage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             ++ZeroRequestCount;
             ZeroedBlocksCount += request->Headers.Range.Size();
@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -460,7 +460,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
             Y_UNUSED(request);
@@ -505,7 +505,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -530,7 +530,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -554,7 +554,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr ctx,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             Y_UNUSED(ctx);
 
@@ -740,7 +740,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ZeroBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TZeroBlocksLocalRequest> request)
+                std::shared_ptr<const TZeroBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -766,7 +766,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -791,7 +791,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -870,7 +870,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
             Y_UNUSED(request);
@@ -879,7 +879,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
             Y_UNUSED(request);
@@ -941,7 +941,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
             Y_UNUSED(request);
@@ -950,7 +950,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
             Y_UNUSED(request);
@@ -1032,7 +1032,7 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
 
         storage->ReadBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TReadBlocksLocalRequest> request)
+                std::shared_ptr<const TReadBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -1053,18 +1053,12 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
                 UNIT_ASSERT_VALUES_EQUAL(src.Size(), bytesCount);
             }
 
-            // Mirror the real partition's read executor, which closes the
-            // request's Sglist after handling the read. The unaligned device
-            // handler must keep the user's Sglist usable for the follow-up
-            // modify-and-write step regardless of this.
-            request->Sglist.Close();
-
             return MakeFuture(TReadBlocksLocalResponse());
         };
 
         storage->WriteBlocksLocalHandler =
             [&](TCallContextPtr callContext,
-                std::shared_ptr<TWriteBlocksLocalRequest> request)
+                std::shared_ptr<const TWriteBlocksLocalRequest> request)
         {
             Y_UNUSED(callContext);
 
@@ -1090,10 +1084,6 @@ Y_UNIT_TEST_SUITE(TDeviceHandlerTest)
                 auto bytesCount = SgListCopy(guard.Get(), dst);
                 UNIT_ASSERT_VALUES_EQUAL(dst.Size(), bytesCount);
             }
-
-            // Mirror the real partition's write executor, which closes the
-            // request's Sglist after handling the write.
-            request->Sglist.Close();
 
             return MakeFuture(TWriteBlocksLocalResponse());
         };

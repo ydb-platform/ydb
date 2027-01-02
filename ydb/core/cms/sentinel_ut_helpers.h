@@ -96,6 +96,10 @@ public:
         WaitForSentinelBoot();
     }
 
+    void SetStateStorageSelfHealEnabled(bool enabled) {
+        State->Config.SentinelConfig.StateStorageSelfHealConfig.Enable = enabled;
+    }
+
     void SetEvictVDisksStatus(EEvictVDisksStatus status) {
         State->Config.SentinelConfig.EvictVDisksStatus = status;
     }

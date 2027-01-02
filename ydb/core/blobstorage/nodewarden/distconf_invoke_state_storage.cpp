@@ -373,7 +373,14 @@ namespace NKikimr::NStorage {
         auto needReconfigSB = NEED_RECONFIG(SchemeBoard);
         #undef NEED_RECONFIG
 
+        const auto& op = std::get<TInvokeExternalOperation>(Query);
+        const bool waitForCompletion = op.Command.GetSelfHealNodesStateUpdate().GetWaitForCompletion();
         if (needReconfigSS == ReconfigType::NONE && needReconfigSSB == ReconfigType::NONE && needReconfigSB == ReconfigType::NONE) {
+            if (waitForCompletion) {
+                return Finish(TResult::OK, std::nullopt, [](auto* record) {
+                    record->SetSelfHealCompleted(true);
+                });
+            }
             throw TExError() << "Current configuration is recommended. Nothing to self-heal.";
         }
         if (nodesToReplace.size() == 1 && needReconfigSS != ReconfigType::FULL && needReconfigSSB != ReconfigType::FULL && needReconfigSB != ReconfigType::FULL) {
@@ -383,13 +390,10 @@ namespace NKikimr::NStorage {
                 {"toNode", std::get<2>(nodesToReplace.begin()->second)},
                 {"currentConfig", currentConfig},
                 {"targetConfig", targetConfig});
-            auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-            Y_ABORT_UNLESS(op);
-            Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageReassignNodeSelfhealActor(op->Sender, op->Cookie
+            Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageReassignNodeSelfhealActor(op.Sender, op.Cookie
                 , TDuration::Seconds(waitForConfigStep), nodesToReplace.begin()->first, std::get<2>(nodesToReplace.begin()->second)
-                , needReconfigSS == ReconfigType::ONE_NODE, needReconfigSSB == ReconfigType::ONE_NODE, needReconfigSB == ReconfigType::ONE_NODE));
-            Finish(TResult::OK, std::nullopt);
-            return;
+                , needReconfigSS == ReconfigType::ONE_NODE, needReconfigSSB == ReconfigType::ONE_NODE, needReconfigSB == ReconfigType::ONE_NODE, waitForCompletion));
+            return Finish(TResult::OK, std::nullopt, {}, !waitForCompletion);
         }
 
         AdjustRingGroupActorIdOffsetInRecommendedStateStorageConfig(&targetConfig);
@@ -449,11 +453,9 @@ namespace NKikimr::NStorage {
             {"currentConfig", currentConfig},
             {"targetConfig", targetConfig});
 
-        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-        Y_ABORT_UNLESS(op);
-        Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageSelfhealActor(op->Sender, op->Cookie,
-            TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig));
-        Finish(TResult::OK, std::nullopt);
+        Self->StateStorageSelfHealActor = RegisterWithSameMailbox(new TStateStorageSelfhealActor(op.Sender, op.Cookie,
+            TDuration::Seconds(waitForConfigStep), std::move(currentConfig), std::move(targetConfig), prepareCurrentConfig, waitForCompletion));
+        Finish(TResult::OK, std::nullopt, {}, !waitForCompletion);
     }
 
     void TInvokeRequestHandlerActor::FilterStateStorageSelfHealStep(TQuery& command) const {

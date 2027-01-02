@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/fast_path_service.h>
 
@@ -13,10 +14,14 @@ class TLoadActorAdapter: public NActors::TActorBootstrapped<TLoadActorAdapter>
 {
 private:
     std::shared_ptr<TFastPathService> FastPathService;
+    // With Enabled, every write request carries the DDisk-format checksums
+    // of its sglist.
+    const EChecksumMode ChecksumMode;
 
 public:
-    explicit TLoadActorAdapter(
-        std::shared_ptr<TFastPathService> fastPathService);
+    TLoadActorAdapter(
+        std::shared_ptr<TFastPathService> fastPathService,
+        EChecksumMode checksumMode);
 
     void Bootstrap(const NActors::TActorContext& ctx);
 
@@ -34,6 +39,7 @@ private:
 
 NActors::TActorId CreateLoadActorAdapter(
     const NActors::TActorId& owner,
-    std::shared_ptr<TFastPathService> fastPathService);
+    std::shared_ptr<TFastPathService> fastPathService,
+    EChecksumMode checksumMode);
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

@@ -8,6 +8,9 @@ Export is available only for objects of the following types:
 - [full-text index](../../../../concepts/glossary.md#fulltext-index).
 - [topic](../../../../concepts/datamodel/topic.md) (schema only).
 - [view](../../../../concepts/datamodel/view.md).
+{% if feature_federated_queries %}
+- [streaming query](../../../../concepts/streaming-query/streaming-query.md).
+{% endif %}
 - [asynchronous replication](../../../../concepts/async-replication.md).
 - [transfer](../../../../concepts/transfer.md).
 - [external data source](../../../../concepts/datamodel/external_data_source.md).

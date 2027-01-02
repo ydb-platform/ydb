@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
 import json
 import logging
+import socket
 import subprocess
 import tempfile
 import os
 import stat
-import time
 from typing import Optional
 import urllib.request
 import urllib.error
@@ -221,7 +221,6 @@ class YdbTestShardWorkload(WorkloadBase):
         self.tablet_ids = []
         self._unpack_resource('ydb_cli')
         self._unpack_resource('tsserver')
-        self._prepare_config()
 
     def __del__(self):
         self._stop_tsserver()
@@ -247,24 +246,21 @@ class YdbTestShardWorkload(WorkloadBase):
         elif name == 'tsserver':
             self.tsserver_path = path_to_unpack
 
-    def _prepare_config(self):
+    def _prepare_config(self, port):
         if self.custom_config_path and os.path.exists(self.custom_config_path):
+            if not self.tsserver_port:
+                raise ValueError("A custom config requires an explicit nonzero --tsserver-port")
             self.config_path = self.custom_config_path
             logger.info(f"Using custom config: {self.config_path}")
             return
 
-        if self.tempdir is None:
-            self.tempdir = tempfile.TemporaryDirectory(dir=os.getcwd())
-            self.working_dir = os.path.join(self.tempdir.name, "testshard_ydb_cli")
-            os.makedirs(self.working_dir, exist_ok=True)
-
         self.config_path = os.path.join(self.working_dir, "default_config.yaml")
         config_content = DEFAULT_CONFIG \
-            .replace("__TSSERVER_PORT__", str(self.tsserver_port)) \
+            .replace("__TSSERVER_PORT__", str(port)) \
             .replace("__TSSERVER_HOST__", str(self.tsserver_host))
         with open(self.config_path, "w") as f:
             f.write(config_content)
-        logger.info(f"Created default config: {self.config_path} with tsserver port: {self.tsserver_port}")
+        logger.info(f"Created default config: {self.config_path} with tsserver port: {port}")
 
     def _get_cli_common_args(self) -> list[str]:
         return [
@@ -328,19 +324,27 @@ class YdbTestShardWorkload(WorkloadBase):
             logger.warning("tsserver already running")
             return
 
-        logger.info(f"Starting tsserver on port {self.tsserver_port}, path: {self.tsserver_path}")
-        self.tsserver_process = subprocess.Popen(
-            [self.tsserver_path, str(self.tsserver_port)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-        )
-        time.sleep(1)
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+            if self.tsserver_port:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(('::', self.tsserver_port))
+            listener.listen(10)
+            port = listener.getsockname()[1]
+            self._prepare_config(port)
+            self.tsserver_process = subprocess.Popen(
+                [self.tsserver_path, '--from-workload', str(listener.fileno()), str(os.getpid())],
+                pass_fds=(listener.fileno(),),
+                stdout=subprocess.DEVNULL,
+            )
+        self._wait_with_tsserver(1)
+        logger.info(f"Started tsserver for {self.path} on {self.tsserver_host}:{port} (PID: {self.tsserver_process.pid})")
 
-        if self.tsserver_process.poll() is not None:
-            returncode = self.tsserver_process.returncode
-            raise RuntimeError(f"Failed to start tsserver, exit code: {returncode}")
-
-        logger.info(f"tsserver started successfully (PID: {self.tsserver_process.pid}) on port {self.tsserver_port}")
+    def _wait_with_tsserver(self, seconds):
+        try:
+            returncode = self.tsserver_process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return
+        raise RuntimeError(f"tsserver exited unexpectedly for {self.path}, exit code: {returncode}")
 
     def _stop_tsserver(self):
         if self.tsserver_process is None:
@@ -359,10 +363,10 @@ class YdbTestShardWorkload(WorkloadBase):
         self.tsserver_process = None
 
     def __loop(self):
-        self._start_tsserver()
         created = False
 
         try:
+            self._start_tsserver()
             cmd = [
                 *self._get_cli_common_args(),
                 'workload', 'testshard', 'init',
@@ -384,7 +388,7 @@ class YdbTestShardWorkload(WorkloadBase):
             elapsed = 0
             while elapsed < self.duration:
                 sleep_time = min(self.stats_interval, self.duration - elapsed)
-                time.sleep(sleep_time)
+                self._wait_with_tsserver(sleep_time)
                 elapsed += sleep_time
 
                 logger.info(f"=== Stats at {elapsed}s / {self.duration}s ===")

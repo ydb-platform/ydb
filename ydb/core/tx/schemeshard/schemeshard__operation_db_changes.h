@@ -37,6 +37,10 @@ class TStorageChanges: public TSimpleRefCount<TStorageChanges> {
 
     TDeque<TOperationId> TxStates;
 
+    TDeque<TPathId> BackupSettings;
+    TDeque<TPathId> TableSchemeSnapshots;
+    TDeque<std::pair<ui64, ui32>> ExportItems;
+
     TDeque<TPathId> AlterSubDomains;
 
     TDeque<TPathId> Views;
@@ -149,6 +153,18 @@ public:
 
     void PersistTxState(const TOperationId& opId) {
         TxStates.push_back(opId);
+    }
+
+    void PersistBackupSettings(const TPathId& pathId) {
+        BackupSettings.push_back(pathId);
+    }
+
+    void PersistTableSchemeSnapshot(TPathId pathId) {
+        TableSchemeSnapshots.push_back(pathId);
+    }
+
+    void PersistExportItemState(ui64 exportId, ui32 itemIdx) {
+        ExportItems.emplace_back(exportId, itemIdx);
     }
 
     void PersistShard(const TShardIdx& shardIdx) {

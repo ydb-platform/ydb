@@ -259,6 +259,11 @@ public:
     // Shared with NTabletFlatExecutor::TExecutor
     TControlWrapper MaxCommitRedoMB;
 
+    ui64 GetCommitRedoLimitBytes() const {
+        // Reserve 1 MiB for additional writes by the executor and the tablet.
+        return (ui64(MaxCommitRedoMB) - 1) << 20;
+    }
+
     TSplitSettings SplitSettings;
 
     TBackupSettings BackupSettings;
@@ -324,6 +329,9 @@ public:
     TDbRefMap<TSequenceInfo::TPtr> Sequences{"Sequences", this, DbRefMaps};
     TDbRefMap<TReplicationInfo::TPtr> Replications{"Replications", this, DbRefMaps};
     TDbRefMap<TBlobDepotInfo::TPtr> BlobDepots{"BlobDepots", this, DbRefMaps};
+
+    // Copy-time schemas keyed by destination path, independent of backup tasks.
+    THashMap<TPathId, const NKikimrSchemeOp::TBackupTask> TableSchemeSnapshots;
 
     THashMap<TPathId, TSet<TTxId>> TablesWithSnapshots;
     THashMap<TTxId, TSet<TPathId>> SnapshotTables;
@@ -980,6 +988,8 @@ public:
     void PersistShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx, const TChannelsBindings& bindedChannels);
     void PersistUnknownShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx);
     void PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, TShardIdx shardIdx, const TTxState::TShardStatus& status);
+    void PersistTableSchemeSnapshots(NIceDb::TNiceDb& db, const TDeque<TPathId>& pathIds, ui64 redoBytes);
+    void RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistBackupSettings(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
     void PersistBackupDone(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistCompletedBackupRestore(NIceDb::TNiceDb& db, TTxId txId, const TTxState& txState, const TTableInfo::TBackupRestoreResult& info, TTableInfo::TBackupRestoreResult::EKind kind);
@@ -1757,7 +1767,7 @@ public:
     THashMap<TString, TExportInfo::TPtr> ExportsByUid;
     TSet<std::pair<TInstant, ui64>> ExportsByTime;
     THashMap<TTxId, std::pair<ui64, ui32>> TxIdToExport;
-    THashMap<TTxId, THashSet<ui64>> TxIdToDependentExport;
+    THashMap<TTxId, THashSet<std::pair<ui64, ui32>>> TxIdToDependentExport;
     THashMap<TTxId, THashSet<TIndexBuildId>> TxIdToDependentIndexBuild;
     // This set is needed to kill all the running scheme uploaders on SchemeShard death.
     THashSet<TActorId> RunningExportSchemeUploaders;

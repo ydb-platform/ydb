@@ -41,23 +41,15 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenRowTableScheme(
     }
     NKikimrMiniKQL::TType mkqlKeyType;
 
-    try {
-        FillColumnDescription(scheme, mkqlKeyType, tableDesc);
-    } catch (const yexception&) {
-        return Nothing();
-    }
+    FillColumnDescription(scheme, mkqlKeyType, tableDesc);
 
     ResortColumns(*scheme.mutable_columns(), columns);
 
     scheme.mutable_primary_key()->CopyFrom(tableDesc.GetKeyColumnNames());
 
-    try {
-        FillTableBoundary(scheme, tableDesc, mkqlKeyType);
-        const bool physicalBloomOnly = HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
-        FillIndexDescription(scheme, tableDesc, physicalBloomOnly);
-    } catch (const yexception&) {
-        return Nothing();
-    }
+    FillTableBoundary(scheme, tableDesc, mkqlKeyType);
+    const bool physicalBloomOnly = HasAppData() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    FillIndexDescription(scheme, tableDesc, physicalBloomOnly);
 
     FillStorageSettings(scheme, tableDesc);
     FillColumnFamilies(scheme, tableDesc);
@@ -89,11 +81,7 @@ static TMaybe<Ydb::Table::CreateTableRequest> GenColumnTableScheme(
     const auto& tableDesc = pathDesc.GetColumnTableDescription();
     NKikimrMiniKQL::TType mkqlKeyType;
 
-    try {
-        FillColumnDescription(scheme, tableDesc);
-    } catch (const yexception&) {
-        return Nothing();
-    }
+    FillColumnDescription(scheme, tableDesc);
 
     ResortColumns(*scheme.mutable_columns(), columns);
 
@@ -108,11 +96,16 @@ TMaybe<Ydb::Table::CreateTableRequest> GenYdbScheme(
         const TMap<ui32, TUserTable::TUserColumn>& columns,
         const NKikimrSchemeOp::TPathDescription& pathDesc)
 {
-    if (pathDesc.HasTable()) {
-        return GenRowTableScheme(columns, pathDesc);
-    }
-    if (pathDesc.HasColumnTableDescription()) {
-        return GenColumnTableScheme(columns, pathDesc);
+    try {
+        if (pathDesc.HasTable()) {
+            return GenRowTableScheme(columns, pathDesc);
+        }
+        if (pathDesc.HasColumnTableDescription()) {
+            return GenColumnTableScheme(columns, pathDesc);
+        }
+    } catch (const yexception&) {
+        // A scheme that cannot be converted must fail the upload.
+        return Nothing();
     }
     return Nothing();
 }

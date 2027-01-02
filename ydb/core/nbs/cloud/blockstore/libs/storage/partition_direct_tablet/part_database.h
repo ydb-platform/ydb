@@ -67,6 +67,10 @@ public:
     void StoreRemoveHostInProgress(
         const TRemoveHostInProgress& removeHostInProgress);
     void ClearRemoveHostInProgress();
+
+    bool ReadPBufferRetirements(TVector<std::pair<ui32, TString>>& out);
+    void StorePBufferRetirement(ui32 dbgId, const TString& pbufferId);
+    void DeletePBufferRetirement(ui32 dbgId, const TString& pbufferId);
 };
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

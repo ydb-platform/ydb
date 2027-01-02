@@ -34,6 +34,7 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
     xxx(AddHostToDBG, __VA_ARGS__)                                             \
     xxx(StartRemoveHost, __VA_ARGS__)                                          \
     xxx(CommitRemoveHost, __VA_ARGS__)                                         \
+    xxx(FinishPBufferRetirement, __VA_ARGS__)                                  \
     xxx(Monitoring, __VA_ARGS__)
 
 // BLOCKSTORE_PARTITION_TRANSACTIONS
@@ -72,6 +73,7 @@ struct TTxPartition
         TTouchedVChunks TouchedVChunks;
         TMaybe<TAddHostInProgress> AddHostInProgress;
         TMaybe<TRemoveHostInProgress> RemoveHostInProgress;
+        TVector<std::pair<ui32, TString>> PBufferRetirements;
 
         void Clear()
         {
@@ -82,6 +84,7 @@ struct TTxPartition
             TouchedVChunks = {};
             AddHostInProgress.Clear();
             RemoveHostInProgress.Clear();
+            PBufferRetirements.clear();
         }
     };
 
@@ -203,6 +206,25 @@ struct TTxPartition
                   std::move(directBlockGroupsConnections))
             , DirectBlockGroupId(directBlockGroupId)
             , NewHostIndex(newHostIndex)
+        {}
+
+        void Clear()
+        {}
+    };
+
+    struct TFinishPBufferRetirement
+    {
+        const NActors::TActorId Actor;
+        const ui32 DBGIndex;
+        const TString PBufferId;
+
+        TFinishPBufferRetirement(
+            NActors::TActorId actor,
+            ui32 dbgIndex,
+            TString pbufferId)
+            : Actor(actor)
+            , DBGIndex(dbgIndex)
+            , PBufferId(std::move(pbufferId))
         {}
 
         void Clear()

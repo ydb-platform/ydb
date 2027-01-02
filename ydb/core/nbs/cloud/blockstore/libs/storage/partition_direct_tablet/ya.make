@@ -6,6 +6,7 @@ SRCS(
     load_actor_adapter.cpp
     part_add_host_to_dbg.cpp
     part_remove_host_from_dbg.cpp
+    part_retire_pbuffer.cpp
     part_database.cpp
     part_initschema.cpp
     part_loadstate.cpp

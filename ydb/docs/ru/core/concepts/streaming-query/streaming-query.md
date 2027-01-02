@@ -43,7 +43,7 @@
 
 При этом важно учитывать ограничения текущей реализации:
 
-- **Сброс смещений при пересоздании запроса:** изменение текста запроса через [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) приводит к удалению чекпоинта. Новый запрос начинает чтение с конца топика, пропуская события, поступившие в интервале между удалением старой версии и стартом новой.
+- **Сброс смещений при пересоздании запроса:** изменение текста запроса через [DROP](../../yql/reference/syntax/drop-streaming-query.md) + [CREATE](../../yql/reference/syntax/create-streaming-query.md) приводит к удалению чекпоинта. Без параметра [`READ_FROM`](../../dev/streaming-query/read-from.md) новый запрос начинает чтение с конца топика, пропуская события, поступившие в интервале между удалением старой версии и стартом новой.
 - **Неполнота агрегатов из-за отсутствия watermarks:** из-за отсутствия механизма [watermarks](https://en.wikipedia.org/wiki/Watermark_(data_synchronization)) временные окна закрываются по системному времени (wall-clock). События, поступившие с задержкой (например, из-за медленных партиций или сетевых лагов), не попадают в агрегаты уже закрытых окон.
 
 Подробное описание гарантий, аномалий и способов их минимизации — в разделе [{#T}](../../dev/streaming-query/guarantees.md).
@@ -68,7 +68,6 @@
 
 - Создание [важного читателя](../datamodel/topic.md#important-consumer) в тексте потокового запроса. Чтобы использовать важного читателя, создайте его в источнике заранее и укажите в прагме `PRAGMA pq.Consumer` — пример в [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-consumer).
 - [Автопартиционирование](../datamodel/topic.md#autopartitioning) (split/merge партиций) топиков, используемых потоковыми запросами. При увеличении числа партиций в топике, из которого читает работающий потоковый запрос, новые партиции не будут обрабатываться.
-- Изменение текста работающего запроса. Чтобы изменить запрос, его нужно пересоздать — удалить с помощью [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) и создать заново с помощью [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md).
 
 ## Управление {#control}
 
@@ -77,6 +76,14 @@
 - [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md) — создание;
 - [ALTER STREAMING QUERY](../../yql/reference/syntax/alter-streaming-query.md) — изменение и управление состоянием;
 - [DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md) — удаление.
+
+Команда [CREATE OR REPLACE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md) позволяет изменить текст работающего запроса. С помощью параметра [`READ_FROM`](../../dev/streaming-query/read-from.md#change-query-text) можно указать, с какого сообщения начать чтение после перезапуска.
+
+{% note warning %}
+
+Чтобы сохранить гарантию [at-least-once](../../dev/streaming-query/guarantees.md#at-least-once) при изменении текста запроса с оконной агрегацией, необходимо задать начальную позицию чтения с помощью параметра `READ_FROM`. Подробнее см. в разделе [Пересчёт окон при изменении текста запроса](../../dev/streaming-query/read-from.md#recompute-windows).
+
+{% endnote %}
 
 {% if feature_federated_queries %}Чтобы посмотреть текущее определение запроса, используйте [SHOW CREATE STREAMING QUERY](../../yql/reference/syntax/show_create.md#streaming-queries).{% endif %}
 Состояние запросов доступно в системной таблице [`.sys/streaming_queries`](../../dev/system-views.md#streaming).

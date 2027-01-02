@@ -3,6 +3,8 @@ items:
   href: local-and-external-topics.md
 - name: Typical Patterns
   href: patterns.md
+- name: Starting Position in a Topic
+  href: read-from.md
 - name: Writing to Tables
   href: table-writing.md
 - name: Data Enrichment

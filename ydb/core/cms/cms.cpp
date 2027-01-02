@@ -986,8 +986,9 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
     const ui32 maxAvailabilityLimit = 1;
     const ui32 keepAvailableLimit = (nToSelect - 1) / 2;
 
-    const bool maxAvailabilityOk = restartRings + lockedRings <= maxAvailabilityLimit;
-    const bool keepAvailableOk = restartRings + lockedRings + disabledRings <= keepAvailableLimit;
+    const ui32 unavailableCount = restartRings + lockedRings + disabledRings;
+    const bool maxAvailabilityOk = unavailableCount <= maxAvailabilityLimit;
+    const bool keepAvailableOk = unavailableCount <= keepAvailableLimit;
 
     switch (opts.AvailabilityMode) {
         case MODE_MAX_AVAILABILITY:
@@ -999,6 +1000,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
                     << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
                     << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
                     << (currentRingState == TStateStorageRingInfo::Locked ? lockedRings + 1 : lockedRings)
+                    << ". Disabled rings: " << disabledRings
                     << ". Maximum allowed number of unavailable rings for this mode: " << maxAvailabilityLimit
                     << DescribeStateStorageRings(ringGroupId, *currentRingInfo, unavailableRings),
                     TReason::EType::TooManyUnavailableStateStorageRings
@@ -1047,6 +1049,7 @@ bool TCms::CheckStateStorageRingGroup(ui32 ringGroupId,
                 << (currentRingState == TStateStorageRingInfo::Restart ? restartRings : restartRings - 1)
                 << ". Temporarily locked rings (restart cooldown: " << State->Config.StateStorageRestartCooldown << "): "
                 << (currentRingState == TStateStorageRingInfo::Locked ? lockedRings + 1 : lockedRings)
+                << ". Disabled rings: " << disabledRings
                 << ". Maximum allowed number of unavailable rings for this mode: " << limit
                 << DescribeStateStorageRings(ringGroupId, *currentRingInfo, unavailableRings),
                 TReason::EType::TooManyUnavailableStateStorageRings

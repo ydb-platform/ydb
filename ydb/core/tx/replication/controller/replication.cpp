@@ -940,6 +940,38 @@ const TSchemaSyncState& TReplication::GetSchemaSync() const {
     return Impl->SchemaSync;
 }
 
+TReplication::EBootstrapPhase TReplication::TBootstrap::OutstandingCreate() const {
+    const auto phase = Phase == EBootstrapPhase::Completed ? CreatePending : Phase;
+    if (Prefix && ((phase == EBootstrapPhase::Exporting && !ExportId) || (phase == EBootstrapPhase::Importing && !ImportId))) {
+        return phase;
+    }
+    return EBootstrapPhase::None;
+}
+
+bool TReplication::TBootstrap::ResumesOnRetry() const {
+    return !Released && OutstandingCreate() != EBootstrapPhase::None;
+}
+
+bool TReplication::TBootstrap::ApplyRelease(ui64 exportId, ui64 importId, bool failed) {
+    if (failed || exportId != ExportId || importId != ImportId) {
+        return false;
+    }
+    if (Phase == EBootstrapPhase::Preparing) {
+        // A retried attempt released its predecessor's operations and starts clean.
+        ExportId = 0;
+        ImportId = 0;
+        Released = false;
+    } else {
+        Released = true;
+    }
+    return true;
+}
+
+void TReplication::TBootstrap::Complete() {
+    CreatePending = OutstandingCreate();
+    Phase = EBootstrapPhase::Completed;
+}
+
 bool TReplication::IsCredentialsReady() const {
     const auto& params = Impl->Config.GetSrcConnectionParams();
     if (params.GetEndpoint().empty()) {

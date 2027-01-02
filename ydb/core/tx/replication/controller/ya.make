@@ -19,8 +19,12 @@ PEERDIR(
     ydb/core/tx/replication/ydb_proxy
     ydb/core/tx/replication/ydb_proxy/local_proxy
     ydb/core/tx/scheme_board
+    ydb/core/tx/scheme_cache
+    ydb/core/tx/tx_proxy
+    ydb/core/wrappers
     ydb/core/tx/tx_allocator_client
     ydb/core/util
+    ydb/core/util/s3_uri
     ydb/core/ydb_convert
     ydb/library/naming_conventions
     ydb/library/yql/public/ydb_issue
@@ -36,6 +40,8 @@ PEERDIR(
 
 SRCS(
     allocated_tx_ids.cpp
+    bootstrap_storage.cpp
+    bootstrapper.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
@@ -98,6 +104,16 @@ SRCS(
     tx_source_offset_report.cpp
     worker_lag_expiry_queue.cpp
 )
+
+IF (OS_WINDOWS)
+    SRCS(
+        bootstrap_marker_fallback.cpp
+    )
+ELSE()
+    SRCS(
+        bootstrap_marker.cpp
+    )
+ENDIF()
 
 GENERATE_ENUM_SERIALIZATION(replication.h)
 

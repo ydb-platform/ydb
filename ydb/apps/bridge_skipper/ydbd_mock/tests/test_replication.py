@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model, peers
+from ydb.apps.bridge_skipper.ydbd_mock.lib import lifecycle, model, peers
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import Stored
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork, PeerError
@@ -509,10 +509,14 @@ class ConcurrencyTest(ReplicationCase):
         )
         self.assertTrue(a.ok, a.error)
         self.assertTrue(b.ok, b.error)
-        await wait_until(lambda: h.gens() == [4, 4, 4], message="two admin commits plus promote")
-        for inst in h.instances:
+        # Pile3 receives its disconnect, but no later commits. The promotion
+        # can finish on either side of that update.
+        await wait_until(lambda: h.gens() == [4, 4, b.state.generation], message="two admin commits plus promote")
+        for inst in h.instances[:2]:
             self.assertEqual(inst.state.per_pile, [S, S, D])
             self.assertEqual(inst.state.primary, 1)
+        self.assertEqual(b.state.per_pile[2], D)
+        self.assertEqual(h.instances[2].state.to_json(), b.state.to_json())
         self.assertCommitsAreConsistent(h)
 
     async def test_conflicting_commits_end_committed_once_or_with_a_distconf_style_error(self):
@@ -544,6 +548,207 @@ class ConcurrencyTest(ReplicationCase):
         await wait_until(lambda: h.gens()[:2] == [7, 7], message="six no-op commits after the first")
         self.assertEqual(h.gens()[2], 2, "a DISCONNECTED pile is not pushed to again")
         self.assertCommitsAreConsistent(h)
+
+
+class ExpiredProposalTest(ReplicationCase):
+    async def test_required_vote_expires_before_the_proposer_slot(self):
+        h = await self.make(3, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b, c = h.instances
+        b.timings.update({"prepare_ttl": 0.2})
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+
+        async def delay_vote(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare" and peer == b.index:
+                self.assertTrue(reply["ok"])
+                clock.return_value = 0.35
+                b.set_blocked([a.index, c.index])
+                winner = await b.admin_update([(a.name, DISC), (b.name, PRIMARY), (c.name, DISC)])
+                self.assertTrue(winner.ok, winner.error)
+            return reply
+
+        a.set_blocked([c.index])
+        proposal = model.derive(a.state, updates={c.index: D})
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delay_vote):
+                stale = await a._two_phase(proposal, "admin")
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertEqual(b.state.primary, b.index)
+        self.assertFalse(stale.committed)
+        self.assertIsNone(a.replica.prepared)
+        self.assertEqual(a.state.generation, 1)
+
+    async def test_expired_observer_vote_cannot_authorize_a_conflicting_primary(self):
+        h = await self.make(3, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b, c = h.instances
+        b.timings.update({"prepare_ttl": 0.2})
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+
+        def lose_quorum(pile):
+            for node in pile.node_faults[:2]:
+                node.down = True
+            pile.on_nodes_changed()
+            self.assertFalse(pile.ready())
+
+        async def delay_observer_reply(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare" and peer == b.index:
+                self.assertTrue(reply["ok"])
+                clock.return_value = 0.1
+                b.timings.update({"prepare_ttl": 1.5})
+                lose_quorum(a)
+                clock.return_value = 0.25
+                # B can now reserve its expired slot. Delay the push to A until A decides.
+                winner = await b.admin_update([(a.name, DISC), (b.name, PRIMARY), (c.name, DISC)])
+                self.assertTrue(winner.ok, winner.error)
+                clock.return_value = 0.4
+            return reply
+
+        lose_quorum(c)
+        proposal = model.derive(a.state, updates={b.index: D, c.index: D})
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delay_observer_reply), mock.patch.object(b, "_schedule_push"):
+                stale = await a._two_phase(proposal, "admin")
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertEqual(b.state.primary, b.index)
+        self.assertFalse(stale.committed)
+        self.assertEqual(stale.refusals[b.index]["reason"], "prepare_expired")
+        self.assertIsNone(a.replica.prepared)
+        self.assertEqual(a.state.generation, 1)
+
+    async def test_not_ready_observer_already_committed_before_delivery(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=0.2))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        send = a._send_commit
+
+        async def delay_commit(peer, proposal_id, snapshot, cause):
+            self.assertEqual(peer, b.index)
+            self.assertEqual(a.state.version, (2, 1))
+            self.assertEqual(b.replica.prepared.proposal_id, proposal_id)
+            clock.return_value = 0.1
+            b.timings.update({"prepare_ttl": 1.5})
+            for node in a.node_faults[:2]:
+                node.down = True
+            a.on_nodes_changed()
+            self.assertFalse(a.ready())
+            # B can reuse its slot, but A has already decided this version.
+            clock.return_value = 0.25
+            other = await b.admin_update([(a.name, DISC), (b.name, PRIMARY)], expected_generation=1)
+            self.assertFalse(other.ok)
+            self.assertIsNone(b.replica.prepared)
+            clock.return_value = 0.35
+            await send(peer, proposal_id, snapshot, cause)
+
+        with mock.patch.object(b.replica, "_clock", clock), mock.patch.object(a, "_send_commit", delay_commit):
+            winner = await a.admin_update([(b.name, DISC)], expected_generation=1)
+        self.assertTrue(winner.ok, winner.error)
+        self.assertEqual(a.state.primary, a.index)
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
+    async def test_timing_change_does_not_shorten_an_existing_vote(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        proposal = model.derive(a.state, updates={b.index: D})
+        with mock.patch.object(b.replica, "_clock", clock):
+            self.assertTrue(b._local_prepare("first", proposal, a.index)["ok"])
+            b.timings.update({"prepare_ttl": 0.2})
+            clock.return_value = 0.35
+            await b.heartbeat_once()
+            self.assertEqual(b._local_prepare("second", proposal, a.index).get("reason"), "busy")
+            clock.return_value = 1.6
+            self.assertTrue(b._local_prepare("second", proposal, a.index)["ok"])
+
+    async def test_observer_can_disconnect_itself_without_local_quorum(self):
+        h = await self.make(2, timings=tiny_timings(quorum_fail_delay=0.1))
+        a, b = h.instances
+        for node in b.node_faults[:2]:
+            node.down = True
+        b.on_nodes_changed()
+        self.assertFalse(b.ready())
+        result = await b.admin_update([(b.name, DISC)])
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(a.state.per_pile, [S, D])
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
+    async def test_expired_vote_releases_peers_and_retries_without_a_heartbeat(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+        attempts = []
+
+        async def delay_first_vote(peer, op, payload):
+            if op == "prepare" and attempts:
+                self.assertIsNone(b.replica.prepared)
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                attempts.append(payload["proposal_id"])
+                if len(attempts) == 1:
+                    clock.return_value += 2 * h.topo.timings.prepare_ttl
+            return reply
+
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(a, "_call", delay_first_vote):
+            result = await a.configure_topology({"self_management": False})
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(*attempts)
+        self.assertFalse(a.state.self_management)
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
+    async def test_aborting_a_lost_vote_preserves_the_replacement_slot(self):
+        h = await self.make(2)
+        a, b = h.instances
+        call = a._call
+        proposal = lifecycle.configure(a.state, {"self_management": False}, a.names)
+
+        async def replace_slot(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                a.replica.abort(payload["proposal_id"])
+                self.assertTrue(a._local_prepare("replacement", proposal, b.index)["ok"])
+            return reply
+
+        with mock.patch.object(a, "_call", replace_slot):
+            result = await a._two_phase(proposal, "configure")
+        self.assertFalse(result.committed)
+        self.assertEqual(a.replica.prepared.proposal_id, "replacement")
+        self.assertIsNone(b.replica.prepared)
+
+    async def test_delayed_vote_cannot_commit_after_slot_reuse(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+        order = [b.name, a.name]
+
+        async def delayed_reply(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                self.assertTrue(reply["ok"])
+                self.assertIsNotNone(a.replica.prepared)
+                # Both votes expire before A sees B's reply. B reuses both slots
+                # and decides the same revision, but its commit is lost.
+                clock.return_value += 2 * h.topo.timings.prepare_ttl
+                with mock.patch.object(b, "_send_commit", return_value=None):
+                    winner = await b.configure_topology({"configured_piles": order})
+                self.assertTrue(winner.ok, winner.error)
+            return reply
+
+        proposal = lifecycle.configure(a.state, {"self_management": False}, a.names)
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delayed_reply):
+                stale = await a._two_phase(proposal, "configure")
+
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertFalse(stale.committed)
+        await a.heartbeat_once()
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+        self.assertEqual(a.state.configured_piles, order)
+        self.assertTrue(a.state.self_management)
 
 
 class PrepareSlotTest(ReplicationCase):
@@ -816,7 +1021,7 @@ class FailedPeerCommitTest(ReplicationCase):
         inst = h.instances[1]
         before = inst.state.copy()
         candidate = model.derive(before, updates={1: D})
-        inst.replica.prepared = Prepared("proposal", candidate.copy(), 0, 1.0)
+        inst.replica.prepared = Prepared("proposal", candidate.copy(), 0, 1.0, ttl=5.0)
         before_tracker = inst.tracker.to_json()
         before_commits = len(inst.events.query(kind="commit"))
         notifications = []

@@ -61,7 +61,7 @@ class ReplicaAtomicityTest(unittest.TestCase):
                 before_disk = json.load(f)
             before_state = replica.state.copy()
             prepared_state = model.derive(before_state, updates={1: model.Stored.DISCONNECTED})
-            replica.prepared = Prepared("pending", prepared_state, 0, 1.0)
+            replica.prepared = Prepared("pending", prepared_state, 0, 1.0, ttl=5.0)
             before_prepared = copy.deepcopy(replica.prepared)
             proposed = model.derive(before_state, updates={1: model.Stored.DISCONNECTED})
             proposed.generation = 2
@@ -76,7 +76,7 @@ class ReplicaAtomicityTest(unittest.TestCase):
 
             # The original reservation expires at 6, a refreshed one would last until 9.
             clock.return_value = 7.0
-            self.assertTrue(replica.expire_prepared(ttl=5.0))
+            self.assertTrue(replica.expire_prepared())
             self.assertIsNone(replica.prepared)
 
     def test_failed_force_preserves_detached_flag_and_prepared_state(self):
@@ -86,7 +86,7 @@ class ReplicaAtomicityTest(unittest.TestCase):
             replica.save()
             before_state = replica.state.copy()
             prepared_state = model.derive(before_state, updates={1: model.Stored.DISCONNECTED})
-            replica.prepared = Prepared("pending", prepared_state, 0, 1.0)
+            replica.prepared = Prepared("pending", prepared_state, 0, 1.0, ttl=5.0)
             with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace",
                             side_effect=OSError("injected replace failure")):
                 with self.assertRaisesRegex(OSError, "injected replace failure"):

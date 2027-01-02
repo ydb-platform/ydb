@@ -282,14 +282,14 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
     }
 
 private:
-    void CollectYdbValues(Ydb::ResultSet& resultSet, const Ydb::ResultSet& inRsProto) {
+    void CollectYdbValues(Ydb::ResultSet& resultSet, Ydb::ResultSet& inRsProto) {
         if (resultSet.columns().empty()) {
             resultSet.mutable_columns()->CopyFrom(inRsProto.columns());
         }
 
         resultSet.mutable_rows()->Reserve(resultSet.mutable_rows()->size() + inRsProto.rows_size());
-        for (const auto& row : inRsProto.rows()) {
-            *resultSet.mutable_rows()->Add() = row;
+        for (auto& row : *inRsProto.mutable_rows()) {
+            *resultSet.mutable_rows()->Add() = std::move(row);
         }
     }
 

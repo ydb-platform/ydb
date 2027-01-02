@@ -17,6 +17,9 @@
 #include <util/stream/output.h>
 #include <ydb/library/conclusion/verify/verify.h>
 
+#include <algorithm>
+#include <vector>
+
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 class TDictStats {
@@ -27,10 +30,6 @@ public:
         TString RemainingPath;
 
         bool operator==(const TResolvedPath&) const = default;
-
-        static bool IsBetterOrEqualMatchThan(const TResolvedPath& first, const TResolvedPath& second) {
-            return first.RemainingPath.size() <= second.RemainingPath.size();
-        }
 
         friend IOutputStream& operator<<(IOutputStream& out, const TResolvedPath& pathInfo) {
             return out << "{ " << pathInfo.ColumnIndex << ", " << static_cast<ui32>(pathInfo.ValueType) << ", " << pathInfo.RemainingPath << " }";
@@ -86,57 +85,46 @@ public:
     // and the legacy (4-column) layout via try-decode-fallback.
     static TDictStats DeserializeFromBlob(const TString& blob);
 
-    template <class TColumnPredicate>
-    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TParsedJsonPath& jsonPath, const TColumnPredicate& isColumnAvailable) const {
+    // Returns every stored member-wise prefix of the path, the longest one first.
+    std::vector<TResolvedPath> ResolveAllPaths(const TParsedJsonPath& jsonPath) const {
         const auto& [pathItems, pathTypes, startPositions] = jsonPath.Items;
         YDB_LOG_VERIFY_OR_THROW(pathItems.size() == pathTypes.size());
         YDB_LOG_VERIFY_OR_THROW(pathItems.size() == startPositions.size());
 
+        std::vector<TResolvedPath> result;
         TString columnName;
         columnName.reserve(EstimateSubcolumnNameSize(jsonPath.Source, pathItems.size()));
-        std::optional<ui32> columnIndex;
-        ui32 matchedItemsCount = 0;
         for (ui32 i = 0; i < pathItems.size(); ++i) {
             if (pathTypes[i] != NYql::NJsonPath::EJsonPathItemType::MemberAccess) {
                 break;
             }
             AppendSubcolumnName(columnName, pathItems[i]);
-            if (auto index = GetExactKeyIndexOptional(columnName); index && isColumnAvailable(*index)) {
-                columnIndex = index;
-                matchedItemsCount = i + 1;
+            const auto columnIndex = GetExactKeyIndexOptional(columnName);
+            if (!columnIndex) {
+                continue;
             }
+            TString remainingPath;
+            // strict is required, because there is a memory problem in NYql::NJsonPath::ExecuteJsonPath with lax and BinaryJson
+            if (i + 1 < startPositions.size()) {
+                remainingPath = "strict $" + TString(jsonPath.Source.SubStr(startPositions[i + 1]));
+            }
+            result.emplace_back(TResolvedPath{ *columnIndex, GetValueType(*columnIndex), std::move(remainingPath) });
         }
-        if (!columnIndex) {
-            return std::optional<TResolvedPath>();
-        }
-
-        TString remainingPath;
-        // strict is required, because there is a memory problem in NYql::NJsonPath::ExecuteJsonPath with lax and BinaryJson
-        if (matchedItemsCount < startPositions.size()) {
-            remainingPath = "strict $" + TString(jsonPath.Source.data() + startPositions[matchedItemsCount], jsonPath.Source.size() - startPositions[matchedItemsCount]);
-        }
-        return std::optional<TResolvedPath>(TResolvedPath{ *columnIndex, GetValueType(*columnIndex), std::move(remainingPath) });
+        std::ranges::reverse(result);
+        return result;
     }
 
-    template <class TColumnPredicate>
-    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TJsonPathBuf jsonPath, const TColumnPredicate& isColumnAvailable) const {
+    // Returns the longest stored member-wise prefix of the path.
+    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TJsonPathBuf jsonPath) const {
         auto parsed = ParseJsonPathAsSubcolumn(jsonPath);
         if (parsed.IsFail()) {
             return TConclusionStatus::Fail(parsed.GetErrorMessage());
         }
-        return ResolvePath(parsed.GetResult(), isColumnAvailable);
-    }
-
-    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TParsedJsonPath& jsonPath) const {
-        return ResolvePath(jsonPath, [](const ui32) {
-            return true;
-        });
-    }
-
-    TConclusion<std::optional<TResolvedPath>> ResolvePath(const TJsonPathBuf jsonPath) const {
-        return ResolvePath(jsonPath, [](const ui32) {
-            return true;
-        });
+        auto paths = ResolveAllPaths(parsed.GetResult());
+        if (paths.empty()) {
+            return std::optional<TResolvedPath>();
+        }
+        return std::optional<TResolvedPath>(std::move(paths.front()));
     }
 
     // Returns the longest stored member-wise prefix; malformed paths do not match.
@@ -315,31 +303,26 @@ struct TResolvedPathMatch {
     bool IsColumn = false;
 };
 
-inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
+// Returns all stored paths that can hold values for the requested path, the most specific one first.
+// One chunk may keep the same document path at different depths: compaction merges portions written with
+// different SCAN_DEPTH, e.g. 1 ("a" holding {"b": 1}) and 0 ("a"."b" holding 1).
+inline std::vector<TResolvedPathMatch> ResolvePathMatches(
     const TDictStats& columnsStats, const TDictStats& othersStats, const TParsedJsonPath& path) {
-    auto columnsResult = columnsStats.ResolvePath(path);
-    if (columnsResult.IsFail()) {
-        return TConclusionStatus::Fail(columnsResult.GetErrorMessage());
-    }
-    auto othersResult = othersStats.ResolvePath(path);
-    if (othersResult.IsFail()) {
-        return TConclusionStatus::Fail(othersResult.GetErrorMessage());
-    }
-    const auto columnsPath = columnsResult.DetachResult();
-    const auto othersPath = othersResult.DetachResult();
-    if (!othersPath || (columnsPath && TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
-        return columnsPath ? std::optional<TResolvedPathMatch>(TResolvedPathMatch{ *columnsPath, true }) : std::nullopt;
-    }
-    return TResolvedPathMatch{ *othersPath, false };
-}
-
-inline TConclusion<std::optional<TResolvedPathMatch>> ResolveBestPath(
-    const TDictStats& columnsStats, const TDictStats& othersStats, const TJsonPathBuf path) {
-    auto parsed = ParseJsonPathAsSubcolumn(path);
-    if (parsed.IsFail()) {
-        return TConclusionStatus::Fail(parsed.GetErrorMessage());
-    }
-    return ResolveBestPath(columnsStats, othersStats, parsed.GetResult());
+    std::vector<TResolvedPathMatch> result;
+    const auto addMatches = [&](const TDictStats& stats, const bool isColumn) {
+        for (auto&& resolved : stats.ResolveAllPaths(path)) {
+            // A native scalar has no sub-structure, so a remaining path cannot resolve against it.
+            if (resolved.RemainingPath.empty() || resolved.ValueType == EValueType::BinaryJson) {
+                result.emplace_back(TResolvedPathMatch{ std::move(resolved), isColumn });
+            }
+        }
+    };
+    addMatches(columnsStats, true);
+    addMatches(othersStats, false);
+    std::ranges::stable_sort(result, {}, [](const TResolvedPathMatch& match) {
+        return match.Path.RemainingPath.size();
+    });
+    return result;
 }
 
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

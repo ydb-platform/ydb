@@ -110,11 +110,11 @@ inline constexpr TStringBuf RestoreScenario = R"(
         EXPECTED: [[1u;["{\"a\":\"a1\",\"b\":\"b1\",\"c\":\"c1\",\"d\":null,\"e.v\":{\"c\":1,\"e\":{\"c.a\":2}}}"]];[2u;["{\"a\":\"a2\"}"]];[3u;["{\"b\":\"b3\",\"d\":\"d3\",\"e\":[\"a\",{\"v\":[\"c\",5]}]}"]];[4u;["{\"a\":\"a4\",\"b\":\"b4asdsasdaa\"}"]]])";
 
 inline TString RestoreFullJson(const bool isDictionary) {
-    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`, )", isDictionary, RestoreScenario);
+    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`, )", isDictionary, RestoreScenario);
 }
 
 inline TString RestoreFirstLevel(const bool isDictionary) {
-    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`, )", isDictionary, RestoreScenario);
+    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`1`, )", isDictionary, RestoreScenario);
 }
 
 // JSON_VALUE filters (single, full read, and nested/dotted-key filters) over a heterogeneous dataset.
@@ -136,7 +136,7 @@ inline constexpr TStringBuf FilterScenario = R"(
         EXPECTED: [[1u;["{\"a\":\"a1\",\"b\":\"b1\",\"c\":\"c1\",\"d\":null,\"e.v\":{\"c\":1,\"e\":{\"c.a\":2}}}"]]])";
 
 inline TString Filter(const bool isDictionary) {
-    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`, )", isDictionary, FilterScenario);
+    return BuildScenario(R"(`DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`, )", isDictionary, FilterScenario);
 }
 
 // Heterogeneous-schema dataset (keys present in only some rows), shared by SimpleReadAll/SimpleReadExists.

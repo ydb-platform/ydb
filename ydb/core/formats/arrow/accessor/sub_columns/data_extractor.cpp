@@ -32,7 +32,7 @@ TConclusionStatus TJsonScanExtractor::DoAddDataToBuilders(const std::shared_ptr<
         std::deque<std::unique_ptr<IJsonObjectExtractor>> iterators;
 
         if (cursor.GetType() == NBinaryJson::EContainerType::Object) {
-            iterators.push_back(std::make_unique<TKVExtractor>(cursor.GetObjectIterator(), TStringBuf(), FirstLevelOnly));
+            iterators.push_back(std::make_unique<TKVExtractor>(cursor.GetObjectIterator(), TStringBuf(), ScanDepth));
         } else {
             return TConclusionStatus::Fail("Only top-level objects are supported in JSON subcolumns");
         }

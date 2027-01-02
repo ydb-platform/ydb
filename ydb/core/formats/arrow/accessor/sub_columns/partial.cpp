@@ -17,42 +17,29 @@ void TSubColumnsPartialArray::InitOthers(const TString& blob, const TChunkConstr
 
 TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialArray::GetPathAccessor(
     const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const {
-    const auto& headerStats = Header.GetColumnStats();
-    auto columnsResult = headerStats.ResolvePath(parsedPath, [this](const ui32 columnIndex) {
-        return PartialColumnsData.HasColumn(columnIndex);
-    });
-    if (columnsResult.IsFail()) {
-        return TConclusionStatus::Fail(columnsResult.GetErrorMessage());
-    }
-    auto columnsPath = columnsResult.DetachResult();
-    std::optional<NSubColumns::TDictStats::TResolvedPath> othersPath;
-    if (OthersData) {
-        auto othersResult = Header.GetOtherStats().ResolvePath(parsedPath);
-        if (othersResult.IsFail()) {
-            return TConclusionStatus::Fail(othersResult.GetErrorMessage());
+    std::vector<std::shared_ptr<NSubColumns::TJsonPathAccessor>> accessors;
+    bool hasNotLoadedMatch = false;
+    for (auto&& match : NSubColumns::ResolvePathMatches(Header.GetColumnStats(), Header.GetOtherStats(), parsedPath)) {
+        auto& path = match.Path;
+        if (!IsLoaded(match)) {
+            hasNotLoadedMatch = true;
+        } else if (match.IsColumn) {
+            accessors.emplace_back(std::make_shared<NSubColumns::TJsonPathAccessor>(
+                PartialColumnsData.GetAccessorVerified(path.ColumnIndex), std::move(path.RemainingPath), path.ValueType));
+        } else if (const auto keyIndex =
+                       OthersData->GetStats().GetExactKeyIndexOptional(Header.GetOtherStats().GetColumnName(path.ColumnIndex))) {
+            // Filter and slice renumber the keys left in Others, so the index from the header cannot be used here.
+            path.ColumnIndex = *keyIndex;
+            accessors.emplace_back(OthersData->GetPathAccessor(std::move(path), recordsCount));
         }
-        othersPath = othersResult.DetachResult();
     }
-    if (othersPath && (!columnsPath || !NSubColumns::TDictStats::TResolvedPath::IsBetterOrEqualMatchThan(*columnsPath, *othersPath))) {
-        return OthersData->GetPathAccessor(std::move(*othersPath), recordsCount);
+    if (accessors.empty()) {
+        // A matching path must be loaded before accessor creation.
+        // Fetch planning and lookup use the same canonical path resolution.
+        YDB_LOG_VERIFY_OR_THROW(!hasNotLoadedMatch);
+        return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
     }
-    if (columnsPath) {
-        return std::make_shared<NSubColumns::TJsonPathAccessor>(PartialColumnsData.GetAccessorVerified(columnsPath->ColumnIndex),
-            std::move(columnsPath->RemainingPath), columnsPath->ValueType);
-    }
-    auto headerColumnsResult = Header.GetColumnStats().ResolvePath(parsedPath);
-    if (headerColumnsResult.IsFail()) {
-        return TConclusionStatus::Fail(headerColumnsResult.GetErrorMessage());
-    }
-    auto headerOthersResult = Header.GetOtherStats().ResolvePath(parsedPath);
-    if (headerOthersResult.IsFail()) {
-        return TConclusionStatus::Fail(headerOthersResult.GetErrorMessage());
-    }
-    // A matching path must be loaded before accessor creation.
-    // Fetch planning and lookup use the same canonical path resolution.
-    YDB_LOG_VERIFY_OR_THROW(!headerColumnsResult.DetachResult());
-    YDB_LOG_VERIFY_OR_THROW(!headerOthersResult.DetachResult());
-    return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+    return NSubColumns::MergePathAccessors(accessors);
 }
 
 }   // namespace NKikimr::NArrow::NAccessor

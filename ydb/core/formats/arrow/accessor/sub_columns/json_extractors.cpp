@@ -54,14 +54,14 @@ TConclusionStatus IJsonObjectExtractor::AddDataToBuilder(TDataBuilder& dataBuild
 
     if (value.GetType() == NBinaryJson::EEntryType::Container) {
         auto container = value.GetContainer();
-        if (FirstLevelOnly || container.GetType() == NBinaryJson::EContainerType::Array) {
+        if (ScanDepth == 1 || container.GetType() == NBinaryJson::EContainerType::Array) {
             res = NBinaryJson::SerializeToBinaryJson(value);
         } else if (container.GetType() == NBinaryJson::EContainerType::Object) {
             auto containerIt = container.GetObjectIterator();
             if (!containerIt.HasNext()) {
                 res = NBinaryJson::SerializeToBinaryJson("{}");
             } else {
-                iterators.emplace_back(std::make_unique<TKVExtractor>(containerIt, key));
+                iterators.emplace_back(std::make_unique<TKVExtractor>(containerIt, key, ScanDepth ? ScanDepth - 1 : 0));
                 addRes = false;
             }
         } else {

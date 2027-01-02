@@ -2124,22 +2124,14 @@ void TCreateTableFormatter::FormatAlterColumn(const TString& fullPath, const NKi
                         if (dataExtractor.HasJsonScanner()) {
                             const auto& jsonScanner = dataExtractor.GetJsonScanner();
                             paramsStr << del;
-                            EscapeName("SCAN_FIRST_LEVEL_ONLY", paramsStr);
+                            EscapeName("SCAN_DEPTH", paramsStr);
                             paramsStr << "=";
-                            EscapeValue(jsonScanner.GetFirstLevelOnly(), paramsStr);
+                            EscapeValue(jsonScanner.GetScanDepth(), paramsStr);
                             del = ", ";
                             paramsStr << del;
                             EscapeName("FORCE_SIMD_PARSING", paramsStr);
                             paramsStr << "=";
                             EscapeValue(jsonScanner.GetForceSIMDJsonParsing(), paramsStr);
-                            del = ", ";
-                        }
-                        if (dataExtractor.HasSIMDJsonScanner()) {
-                            const auto& simdJsonScanner = dataExtractor.GetSIMDJsonScanner();
-                            paramsStr << del;
-                            EscapeName("SCAN_FIRST_LEVEL_ONLY", paramsStr);
-                            paramsStr << "=";
-                            EscapeValue(simdJsonScanner.GetFirstLevelOnly(), paramsStr);
                             del = ", ";
                         }
                     }

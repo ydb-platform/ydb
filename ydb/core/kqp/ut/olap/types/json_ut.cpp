@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`)
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`,
                     `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `COLUMNS_LIMIT`=`$$1024|0|1$$`,
                     `SPARSED_DETECTOR_KFF`=`$$0|10|1000$$`, `MEM_LIMIT_CHUNK`=`$$0|100|1000000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -332,7 +332,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`)
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`,
                     `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `COLUMNS_LIMIT`=`$$1024|0|1$$`,
                     `SPARSED_DETECTOR_KFF`=`$$0|10|1000$$`, `MEM_LIMIT_CHUNK`=`$$0|100|1000000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -370,7 +370,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`)
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`$$1|0$$`,
                     `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `COLUMNS_LIMIT`=`$$1024|0$$`,
                     `SPARSED_DETECTOR_KFF`=`$$0|10$$`, `MEM_LIMIT_CHUNK`=`$$0|1000000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`)
         ------
@@ -457,7 +457,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`)
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`,
                     `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `COLUMNS_LIMIT`=`$$1024|0|1$$`,
                     `SPARSED_DETECTOR_KFF`=`$$0|10|1000$$`, `MEM_LIMIT_CHUNK`=`$$0|100|1000000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -488,7 +488,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`SIMPLE`)
         ------
         SCHEMA:
-        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`$$1|0$$`,
         `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `COLUMNS_LIMIT`=`1`,
         `SPARSED_DETECTOR_KFF`=`1000`, `MEM_LIMIT_CHUNK`=`1000000`, `OTHERS_ALLOWED_FRACTION`=`0.5`)
         ------
@@ -771,7 +771,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_DEPTH`=`$$1|0$$`,
                     `COLUMNS_LIMIT`=`$$0|1|1024$$`, `SPARSED_DETECTOR_KFF`=`$$0|10$$`,
                     `MEM_LIMIT_CHUNK`=`$$0|1000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -889,7 +889,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_DEPTH`=`$$1|0$$`,
                     `COLUMNS_LIMIT`=`$$0|1|1024$$`, `SPARSED_DETECTOR_KFF`=`$$0|10$$`,
                     `MEM_LIMIT_CHUNK`=`$$0|1000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -995,7 +995,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_DEPTH`=`$$1|0$$`,
                     `COLUMNS_LIMIT`=`$$0|1|1024$$`, `SPARSED_DETECTOR_KFF`=`$$0|10$$`,
                     `MEM_LIMIT_CHUNK`=`$$0|1000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -1069,7 +1069,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_DEPTH`=`$$1|0$$`,
                     `COLUMNS_LIMIT`=`$$0|1|1024$$`, `SPARSED_DETECTOR_KFF`=`$$0|10$$`,
                     `MEM_LIMIT_CHUNK`=`$$0|1000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -1164,7 +1164,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ------
         SCHEMA:
         ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
-                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_FIRST_LEVEL_ONLY`=`$$true|false$$`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `FORCE_SIMD_PARSING`=`$$true|false$$`, `SCAN_DEPTH`=`$$1|0$$`,
                     `COLUMNS_LIMIT`=`$$0|1|1024$$`, `SPARSED_DETECTOR_KFF`=`$$0|10$$`,
                     `MEM_LIMIT_CHUNK`=`$$0|1000$$`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5$$`)
         ------
@@ -1343,7 +1343,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
                 ALTER OBJECT `/Root/olapTable`
                 (TYPE TABLE)
                 SET (ACTION=ALTER_COLUMN, NAME=json_payload,
-                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`false`,
+                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`,
                 `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`false`, `COLUMNS_LIMIT`=`1024`,
                 `SPARSED_DETECTOR_KFF`=`20`, `MEM_LIMIT_CHUNK`=`52428800`, `OTHERS_ALLOWED_FRACTION`=`0`,
                 `SERIALIZER.CLASS_NAME`=`ARROW_SERIALIZER`, `COMPRESSION.TYPE`=`zstd`, `COMPRESSION.LEVEL`=`4`);
@@ -1503,7 +1503,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
                 ALTER OBJECT `/Root/olapTable`
                 (TYPE TABLE)
                 SET (ACTION=ALTER_COLUMN, NAME=json_payload,
-                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`,
+                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`1`,
                 `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`false`, `COLUMNS_LIMIT`=`1024`,
                 `SPARSED_DETECTOR_KFF`=`20`, `MEM_LIMIT_CHUNK`=`52428800`, `OTHERS_ALLOWED_FRACTION`=`0`,
                 `SERIALIZER.CLASS_NAME`=`ARROW_SERIALIZER`, `COMPRESSION.TYPE`=`zstd`, `COMPRESSION.LEVEL`=`4`);
@@ -1559,7 +1559,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         }
     }
 
-    Y_UNIT_TEST(ScanFirstLevelOnly) {
+    void CheckScanDepth(const ui32 scanDepth) {
         auto settings = TKikimrSettings();
         settings.AppConfig.MutableColumnShardConfig()->SetAlterObjectEnabled(true);
         TKikimrRunner kikimr(settings);
@@ -1582,7 +1582,7 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
                 ALTER OBJECT `/Root/olapTable`
                 (TYPE TABLE)
                 SET (ACTION=ALTER_COLUMN, NAME=json_payload,
-                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_FIRST_LEVEL_ONLY`=`true`,
+                `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`)" + ToString(scanDepth) + R"(`,
                 `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `FORCE_SIMD_PARSING`=`false`, `COLUMNS_LIMIT`=`1024`,
                 `SPARSED_DETECTOR_KFF`=`20`, `MEM_LIMIT_CHUNK`=`52428800`, `OTHERS_ALLOWED_FRACTION`=`0`,
                 `SERIALIZER.CLASS_NAME`=`ARROW_SERIALIZER`, `COMPRESSION.TYPE`=`zstd`, `COMPRESSION.LEVEL`=`4`);
@@ -1708,6 +1708,144 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
 
             CompareYson(result, R"([[#]])");
         }
+    }
+
+    Y_UNIT_TEST(ScanDepth) {
+        for (const ui32 scanDepth : { 0, 1, 2 }) {
+            CheckScanDepth(scanDepth);
+        }
+    }
+
+    Y_UNIT_TEST(InvalidScanDepth) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true));
+        const auto execute = [&](const TString& query) {
+            return kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        };
+        const auto alter = [&](const TString& option) {
+            return execute(R"(
+                ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2,
+                    `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, )" + option + ");");
+        };
+
+        auto result = execute(R"(
+            CREATE TABLE `/Root/ColumnTable` (
+                Col1 Uint64 NOT NULL,
+                Col2 JsonDocument,
+                PRIMARY KEY (Col1)
+            )
+            PARTITION BY HASH(Col1)
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+
+        for (const TString option : { "`SCAN_DEPTH`=`-1`", "`SCAN_DEPTH`=`true`", "`SCAN_FIRST_LEVEL_ONLY`=`true`" }) {
+            result = alter(option);
+            UNIT_ASSERT_C(!result.IsSuccess(), option);
+            UNIT_ASSERT_STRING_CONTAINS_C(result.GetIssues().ToOneLineString(), "there are undefined parameters", option);
+        }
+
+        result = alter("`SCAN_DEPTH`=`2`");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToOneLineString());
+    }
+
+    // YDBBUGS-787: after compaction one chunk keeps "a", "a"."b" and "a"."b"."c" written with different SCAN_DEPTH.
+    TString scriptMixedScanDepth = R"(
+        STOP_COMPACTION
+        ------
+        SCHEMA:
+        CREATE TABLE `/Root/ColumnTable` (
+            Col1 Uint64 NOT NULL,
+            Col2 JsonDocument,
+            PRIMARY KEY (Col1)
+        )
+        PARTITION BY HASH(Col1)
+        WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`tiling++`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_OPTIONS, `SCAN_READER_POLICY_NAME`=`$$SIMPLE|TRIVIAL$$`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`1`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=b_index, TYPE=BLOOM_NGRAMM_FILTER,
+            FEATURES=`{"column_name" : "Col2", "ngramm_size" : 3, "hashes_count" : 2, "filter_size_bytes" : 4096,
+                        "records_count" : 1024, "case_sensitive" : true, "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=UPSERT_INDEX, NAME=bloom_index, TYPE=BLOOM_FILTER,
+            FEATURES=`{"column_name" : "Col2", "false_positive_probability" : 0.01,
+                        "data_extractor" : {"class_name" : "SUB_COLUMN", "sub_column_name" : '"a"."b"'}}`);
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (1u, JsonDocument('{"a":{"b":"first"}}')), (2u, JsonDocument('{"a":"scalar"}')),
+                                                                (5u, JsonDocument('{"a":{"b":12345678912}}')), (7u, JsonDocument('{"a":{"b":{"c":"depth1"}}}'))
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`2`, `OTHERS_ALLOWED_FRACTION`=`0.5`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (8u, JsonDocument('{"a":{"b":{"c":"depth2"}}}'))
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2, `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`,
+                    `DATA_EXTRACTOR_CLASS_NAME`=`JSON_SCANNER`, `SCAN_DEPTH`=`0`, `OTHERS_ALLOWED_FRACTION`=`$$0|0.5|1$$`,
+                    `DICTIONARY_UNIQUE_FRACTION`=`1`, `SPARSED_DETECTOR_KFF`=`0`)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES (3u, JsonDocument('{"a":{"b":"second"}}')), (4u, JsonDocument('{"c":1}')),
+                                                                (6u, JsonDocument('{"a":{"b":12345678912}}')), (9u, JsonDocument('{"a":{"b":{"c":"depth0"}}}'))
+        ------
+        ONE_COMPACTION
+        ------
+        READ: SELECT COUNT(*) FROM `/Root/ColumnTable/.sys/primary_index_portion_stats` WHERE Activity == 1;
+        EXPECTED: [[1u]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b.c") FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;#];[2u;#];[3u;#];[4u;#];[5u;#];[6u;#];[7u;["depth1"]];[8u;["depth2"]];[9u;["depth0"]]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b.c") = "depth1" ORDER BY Col1;
+        EXPECTED: [[7u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b.c") = "depth2" ORDER BY Col1;
+        EXPECTED: [[8u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b.c") = "depth0" ORDER BY Col1;
+        EXPECTED: [[9u]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["first"]];[2u;#];[3u;["second"]];[4u;#];[5u;["12345678912"]];[6u;["12345678912"]];[7u;#];[8u;#];[9u;#]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a"), JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;#;["first"]];[2u;["scalar"];#];[3u;#;["second"]];[4u;#;#];[5u;#;["12345678912"]];[6u;#;["12345678912"]];[7u;#;#];[8u;#;#];[9u;#;#]]
+        ------
+        READ: SELECT Col1, JSON_VALUE(Col2, "$.a.b") FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a") = "scalar" OR Col1 = 1u ORDER BY Col1;
+        EXPECTED: [[1u;["first"]];[2u;#]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "first" ORDER BY Col1;
+        EXPECTED: [[1u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "second" ORDER BY Col1;
+        EXPECTED: [[3u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.a.b") = "12345678912" ORDER BY Col1;
+        EXPECTED: [[5u];[6u]]
+        ------
+        READ: SELECT DISTINCT JSON_VALUE(Col2, "$.a.b") AS b FROM `/Root/ColumnTable` ORDER BY b;
+        EXPECTED: [[#];[["12345678912"]];[["first"]];[["second"]]]
+        ------
+        READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["{\"a\":{\"b\":\"first\"}}"]];[2u;["{\"a\":\"scalar\"}"]];[3u;["{\"a\":{\"b\":\"second\"}}"]];[4u;["{\"c\":1}"]];[5u;["{\"a\":{\"b\":12345678912}}"]];[6u;["{\"a\":{\"b\":12345678912}}"]];[7u;["{\"a\":{\"b\":{\"c\":\"depth1\"}}}"]];[8u;["{\"a\":{\"b\":{\"c\":\"depth2\"}}}"]];[9u;["{\"a\":{\"b\":{\"c\":\"depth0\"}}}"]]]
+    )";
+    Y_UNIT_TEST_STRING_VARIATOR(MixedScanDepth, scriptMixedScanDepth) {
+        Variator::ToExecutor(Variator::SingleScript(__SCRIPT_CONTENT)).Execute();
     }
 
     Y_UNIT_TEST(DenseEncoding) {

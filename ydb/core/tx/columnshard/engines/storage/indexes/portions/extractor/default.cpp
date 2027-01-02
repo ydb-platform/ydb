@@ -44,6 +44,10 @@ void TDefaultDataExtractor::DoVisitAll(const std::shared_ptr<NArrow::NAccessor::
 
 bool TDefaultDataExtractor::DoCheckForIndex(const NRequest::TOriginalDataAddress& request, ui64* hashBase) const {
     if (request.GetSubColumnName()) {
+        // Array elements are not indexed, the index knows nothing about such paths.
+        if (request.GetSubColumnName().HasArrayAccess()) {
+            return false;
+        }
         if (hashBase) {
             *hashBase = NRequest::TOriginalDataAddress::CalcSubColumnHash(request.GetSubColumnName().GetValue());
         }

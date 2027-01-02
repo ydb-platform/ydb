@@ -4,12 +4,13 @@ message TDataExtractor {
     optional string ClassName = 1;
 
     message TJsonScanner {
-        optional bool FirstLevelOnly = 1 [default = false];
+        optional bool FirstLevelOnly = 1 [default = false, deprecated = true];
         optional bool ForceSIMDJsonParsing = 2 [default = false];
+        optional uint32 ScanDepth = 3 [default = 0];
     }
 
     message TSIMDJsonScanner {
-        optional bool FirstLevelOnly = 1 [default = false];
+        optional bool FirstLevelOnly = 1 [default = false, deprecated = true];
     }
 
     oneof Implementation {

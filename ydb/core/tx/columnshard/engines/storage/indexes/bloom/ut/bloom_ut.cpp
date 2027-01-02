@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/const.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/bloom/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/sub_column.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
@@ -26,8 +27,9 @@ constexpr ui32 PkColumnId = 1;
 constexpr ui32 ValueColumnId = 2;
 constexpr ui32 BloomIndexId = 1002;
 
-ISnapshotSchema::TPtr MakeBloomSchema(
-    const NScheme::TTypeInfo& valueType, const double falsePositiveProbability, const std::optional<ui32> subColumnsLimit) {
+ISnapshotSchema::TPtr MakeBloomSchema(const NScheme::TTypeInfo& valueType, const double falsePositiveProbability,
+    const std::optional<ui32> subColumnsLimit,
+    const std::shared_ptr<NIndexes::IReadDataExtractor>& extractor = std::make_shared<NIndexes::TDefaultDataExtractor>()) {
     auto storages = TTestStoragesManager::GetInstance();
     auto cache = std::make_shared<TSchemaObjectsCache>();
 
@@ -51,8 +53,7 @@ ISnapshotSchema::TPtr MakeBloomSchema(
     bloomRequest.FalsePositiveProbability = falsePositiveProbability;
     *proto.AddIndexes() = NIndexes::TIndexMetaContainer(
         std::make_shared<NIndexes::TBloomIndexMeta>(BloomIndexId, "bloom_value", IStoragesManager::DefaultStorageId, false, ValueColumnId,
-            bloomRequest, NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
-            NIndexes::IBitsStorageConstructor::GetDefault()))
+            bloomRequest, NIndexes::TReadDataExtractorContainer(extractor), NIndexes::IBitsStorageConstructor::GetDefault()))
                               .SerializeToProto();
 
     auto indexInfoOpt = TIndexInfo::BuildFromProto(1, proto, storages, cache);
@@ -252,6 +253,48 @@ Y_UNIT_TEST_SUITE(TBloomReuseCompatibility) {
 }
 
 Y_UNIT_TEST_SUITE(TBloomIndexCheck) {
+    // The probe has to use the same hashes as the builder: SUB_COLUMN stores raw value hashes, without a path prefix.
+    Y_UNIT_TEST(SubColumnExtractorFindsStoredValues) {
+        const auto extractor = std::make_shared<NIndexes::TSubColumnDataExtractor>();
+        NJson::TJsonValue config(NJson::JSON_MAP);
+        config.InsertValue("sub_column_name", R"("a"."b")");
+        UNIT_ASSERT(extractor->DeserializeFromJson(config).IsSuccess());
+        const auto schema = MakeBloomSchema(NScheme::TTypeInfo(NScheme::NTypeIds::JsonDocument), 0.01, 1024, extractor);
+
+        constexpr ui32 ValuesCount = 12;
+        arrow::BinaryBuilder builder;
+        const auto append = [&](const TString& json) {
+            const auto binaryJson = NBinaryJson::SerializeToBinaryJson(json);
+            UNIT_ASSERT(std::holds_alternative<NBinaryJson::TBinaryJson>(binaryJson));
+            const auto& value = std::get<NBinaryJson::TBinaryJson>(binaryJson);
+            UNIT_ASSERT(builder.Append(value.data(), value.size()).ok());
+        };
+        for (ui32 i = 0; i < ValuesCount; ++i) {
+            append(TStringBuilder() << R"({"a":{"b":")" << i << R"("}})");
+        }
+        for (ui32 i = 0; i < 4; ++i) {
+            append(R"({"a":"scalar"})");
+        }
+        const ui32 recordsCount = builder.length();
+        const auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, builder.Finish().ValueOrDie());
+        const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };
+        const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId).GetObjectPtrVerifiedAs<NIndexes::TBloomIndexMeta>();
+        const auto result = index->BuildIndexOptional(data, recordsCount, schema->GetIndexInfo());
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
+
+        const auto category = index->CalcCategory(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$.a.b"));
+        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+        const auto check = [&](const TString& value) {
+            return index->CheckValue(result->front()->GetData(), category, std::make_shared<arrow::StringScalar>(std::string(value)), operation,
+                schema->GetIndexInfo());
+        };
+        for (ui32 i = 0; i < ValuesCount; ++i) {
+            UNIT_ASSERT_C(check(ToString(i)), i);
+        }
+        UNIT_ASSERT(!check("absent"));
+    }
+
     Y_UNIT_TEST(MismatchedIntegerScalars) {
         CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int64), std::make_shared<arrow::Int64Scalar>(5),
             {

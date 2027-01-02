@@ -212,10 +212,12 @@ bool TBloomIndexMeta::DoCheckValueImpl(const IBitsStorageViewer& data, const std
     YDB_LOG_VERIFY(op.GetOperation() == EOperation::Equals,
         {"op", op.DebugString()});
     const ui32 bitsCount = data.GetBitsCount();
+    // Zero means "no path prefix", as in DoBuildIndexImpl: the SUB_COLUMN extractor stores raw value hashes.
+    const ui64 hashBase = category.value_or(0);
     const auto checkCandidate = [&](const std::shared_ptr<arrow::Scalar>& candidate) {
         for (ui64 hashSeed = 0; hashSeed < hashesCount; ++hashSeed) {
             const ui64 hash = NArrow::NHash::TXX64::CalcForScalar(candidate, hashSeed);
-            if (!data.Get((category ? CombineHashes(*category, hash) : hash) % bitsCount)) {
+            if (!data.Get((hashBase ? CombineHashes(hashBase, hash) : hash) % bitsCount)) {
                 return false;
             }
         }

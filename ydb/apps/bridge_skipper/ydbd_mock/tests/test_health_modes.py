@@ -79,9 +79,21 @@ class HealthModesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_bsc_host_requires_its_static_quorum(self):
         c = await self.make()
-        for f in c.inst("pile1").node_faults[:2]:
-            f.down = True
-        await c.inst("pile2").heartbeat_once()
+        host = c.inst("pile1")
+        source = c.inst("pile2")
+        # Only a BSC-backed reply can report this bridge group.
+        source.node_faults[0].blame_storage = {"pile3"}
+
+        host.node_faults[0].down = True
+        await source.heartbeat_once()
+        self.assertEqual(source.connected_static_nodes(host.index), 2)
+        result = self.build(c, "pile2")
+        self.assertEqual(self.parts(result)["pile3"].type, "BRIDGE_GROUP")
+        self.assertFalse(any(i.type == "STORAGE" for i in result.issue_log))
+
+        host.node_faults[1].down = True
+        await source.heartbeat_once()
+        self.assertEqual(source.connected_static_nodes(host.index), 1)
         result = self.build(c, "pile2")
         self.assertTrue(any(i.type == "STORAGE" for i in result.issue_log))
         self.assertFalse(any(i.type == "BRIDGE_GROUP" for i in result.issue_log))

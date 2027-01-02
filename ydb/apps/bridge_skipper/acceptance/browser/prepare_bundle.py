@@ -325,8 +325,11 @@ def main():
     parser.add_argument("--native", type=Path, help="Linux shared library closure, without glibc/loader")
     parser.add_argument("--readelf", type=Path, help="cross-platform llvm-readelf for static Linux dependency-closure verification")
     parser.add_argument("--provenance", type=Path, required=True, help="sources, SHA256 and licenses")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", required=True)
     args = parser.parse_args()
+    if not args.output:
+        parser.error("--output must not be empty")
+    args.output = Path(args.output)
     try:
         prepare(args)
     except (ValueError, OSError, KeyError, StopIteration, tarfile.TarError, zipfile.BadZipFile) as error:

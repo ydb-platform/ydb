@@ -111,10 +111,12 @@ def extract_libraries(archive, libraries, licenses):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--staging", required=True, type=Path)
+    parser.add_argument("--staging", required=True)
     parser.add_argument("--platform", choices=("darwin-arm64", "linux-x86_64", "all"), default="all")
     args = parser.parse_args()
-    root = args.staging.resolve()
+    if not args.staging:
+        parser.error("--staging must not be empty")
+    root = Path(args.staging).resolve()
     root.mkdir(parents=True, exist_ok=True)
     lock = json.loads((HERE / "resources/upstream.json").read_text())
     package = fetch(lock["playwright"], root / "playwright-core-1.64.1.tgz")

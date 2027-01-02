@@ -33,6 +33,30 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+class DestinationArgumentTest(unittest.TestCase):
+    def test_empty_destination_is_rejected_before_preparation(self):
+        inputs = ["--platform", PLATFORM]
+        for option in ("playwright", "playwright-archive", "browser", "browser-archive",
+                       "font", "font-license", "provenance"):
+            inputs.extend(["--" + option, "input"])
+        for script, option, operation, extra in (
+            ("fetch_inputs.py", "--staging", "fetch", []),
+            ("prepare_bundle.py", "--output", "prepare", inputs),
+        ):
+            with self.subTest(option=option):
+                module = load_source("skipper_destination", script)
+                with (
+                    mock.patch("sys.argv", [script, *extra, option, ""]),
+                    mock.patch.object(module, operation) as run,
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as error,
+                ):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        module.main()
+                    self.assertEqual(exit_info.exception.code, 2)
+                    self.assertIn(option + " must not be empty", error.getvalue())
+                    run.assert_not_called()
+
+
 class NativeLibraryExtractionTest(unittest.TestCase):
     def test_tar_hardlinks_use_archive_root_and_symlinks_use_parent_directory(self):
         fetcher = load_source("skipper_fetch_inputs", "fetch_inputs.py")

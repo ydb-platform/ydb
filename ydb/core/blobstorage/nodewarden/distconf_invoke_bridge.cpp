@@ -96,15 +96,13 @@ namespace NKikimr::NStorage {
             switch (clusterState->GetPerPileState(changedPileIndex)) {
                 case NKikimrBridge::TClusterState::DISCONNECTED:
                 case NKikimrBridge::TClusterState::SUSPENDED:
-                    // this pile is not disconnected, there is no reason to synchronize it anymore
-                    for (size_t i = 0; i < details->PileSyncStateSize(); ++i) {
-                        const auto& item = details->GetPileSyncState(i);
+                    // Drop all previous attempts for this pile, including duplicates left by older versions.
+                    for (size_t i = details->PileSyncStateSize(); i > 0; --i) {
+                        const auto& item = details->GetPileSyncState(i - 1);
                         const auto bridgePileId = TBridgePileId::FromProto(&item, &std::decay_t<decltype(item)>::GetBridgePileId);
-                        if (bridgePileId.GetPileIndex() != changedPileIndex) {
-                            break;
+                        if (bridgePileId.GetPileIndex() == changedPileIndex) {
+                            details->MutablePileSyncState()->DeleteSubrange(i - 1, 1);
                         }
-                        details->MutablePileSyncState()->DeleteSubrange(i, 1);
-                        break;
                     }
                     {
                         // mark pile unsynced

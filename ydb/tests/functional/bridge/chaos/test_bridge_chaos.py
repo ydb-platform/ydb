@@ -32,6 +32,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 import socket
 import tempfile
 import threading
@@ -954,6 +955,15 @@ class TestBridgeChaos(object):
             raise ChaosFailure("update of pile states {} is refused: {}".format(names, response.operation))
         self.bridge(attempt, "update of pile states {}".format(names), piles=piles)
 
+    def missing_bridge_reports(self, operation):
+        # After a restart, workloads can recover before the surviving nodes report their capabilities.
+        if operation.status != StatusIds.GENERIC_ERROR or len(operation.issues) != 1:
+            return False
+        match = re.fullmatch(
+            r"Some static nodes did not report their BridgeConfig, they must be running and connected NodeIds#((?: [0-9]+)+)",
+            operation.issues[0].message)
+        return match is not None and set(map(int, match.group(1).split())).issubset(self.serving_nodes())
+
     def pile_operation(self, name, add):
         what = "{} of pile {}".format("addition" if add else "removal", name)
         logger.info("Starting %s", what)
@@ -966,6 +976,8 @@ class TestBridgeChaos(object):
             elif result.HasField("pending_pile_operation"):
                 raise NotYet("pending operation {}".format(result.pending_pile_operation))
             response = client.add_pile(name) if add else client.remove_pile(name)
+            if not add and self.missing_bridge_reports(response.operation):
+                raise NotYet(str(response.operation))
             issues = str(response.operation.issues)
             if response.operation.status in (StatusIds.SUCCESS,) + TRANSIENT_STATUSES or \
                     "this is retried until it succeeds" in issues or \

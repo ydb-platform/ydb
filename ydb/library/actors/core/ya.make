@@ -62,6 +62,8 @@ SRCS(
     executor_thread_ctx.cpp
     executor_thread.cpp
     executor_thread.h
+    united_jail_controller.cpp
+    united_jail_controller.h
     hfunc.h
     interconnect.cpp
     interconnect.h
@@ -141,6 +143,7 @@ END()
 
 RECURSE(
     harmonizer
+    manual
     manual_test
 )
 

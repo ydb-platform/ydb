@@ -57,7 +57,9 @@ Conversion enables bridge mode for system storage and, by default, for all exist
     {{ ydb-cli }} admin cluster bridge list piles
     ```
 
-    While the output contains `Conversion from non-bridged cluster is in progress, piles can't be added yet`, do not change the pile list. After completion, the single pile is `PRIMARY`. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
+    While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, do not change the pile list. If you see `Rollback: storage in progress`, follow the [rollback procedure](#rollback) instead. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
+
+    Run `admin cluster bridge list piles --format json`. If the command exits with code `1`, use the JSON output only if it contains the cluster state and `incomplete_reason` refers solely to the synchronization summary. For any other error, resolve the cause and retry. Proceed only if `conversion_in_progress` is `false`, the only pile is `PRIMARY`, and the `pending_pile_operation` field is absent. During rollback, the first two conditions can hold, but `pending_pile_operation.kind` is `rollback`.
 
 Conversion puts all existing nodes into one pile; it does not create a separate pile for each existing data center. For command details, see [admin cluster bridge convert](../../../reference/ydb-cli/commands/bridge/convert.md).
 
@@ -105,9 +107,9 @@ If you only added `bridge_config` and restarted nodes but did not run [convert](
     {{ ydb-cli }} admin cluster bridge list piles
     ```
 
-    While the output contains `Rollback: storage in progress`, the operation is still running. If an attempt fails, the output contains `Last attempt has failed (being retried): <error>`; resolve the cause, and the storage controller retries automatically. During rollback, do not change the pile list or database storage modes and do not start decommissioning bridged groups.
+    While the output contains `Rollback: storage in progress`, the operation is still running. If an attempt fails, the output contains `Rollback last error (being retried): <error>`; resolve the cause, and the storage controller retries automatically. During rollback, do not change the pile list or database storage modes and do not start decommissioning bridged groups.
 
-    When the bridge cluster state is removed, the output changes to `Bridge configuration still in use` and shows the nodes still running with `bridge_config`. Running nodes continue serving groups; the command does not restart them automatically.
+    When the bridge cluster state is removed, the line `Bridge configuration: present on N nodes` shows how many nodes still use `bridge_config`. Running nodes continue serving groups; the command does not restart them automatically.
 
 5. Fetch the current configuration:
 
@@ -131,7 +133,7 @@ If you only added `bridge_config` and restarted nodes but did not run [convert](
     {{ ydb-cli }} admin cluster bridge list
     ```
 
-    The final output must be `Cluster mode: ordinary`, with no nodes running with `bridge_config` and no static nodes that have not reported. The report covers static and connected dynamic nodes.
+    Wait for `Cluster mode: non-bridged`. Check that the output contains none of the following messages: `Bridge configuration: present on N nodes`, `Bridge configuration status incomplete`, or `Unreported static nodes: N`. Use `list piles --all` to see node IDs. The report covers static and connected dynamic nodes.
 
 For command details and limitations, see [admin cluster bridge rollback](../../../reference/ydb-cli/commands/bridge/rollback.md).
 
@@ -145,7 +147,7 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
     {{ ydb-cli }} admin cluster bridge list
     ```
 
-    Wait until the `Conversion from non-bridged cluster is in progress, piles can't be added yet` message and any pending `ADD` or `REMOVE` operations disappear.
+    Wait until the `Conversion: storage in progress; piles cannot be provisioned yet` message and any `provision-pile` or `destroy-pile` entries in `CurrentOperation` disappear. If `Rollback: storage in progress` appears below the table, do not add a pile even if `CurrentOperation` shows a dash.
 
 2. If every existing node already has its pile name assigned, skip this step. Otherwise, assign the names before adding the new pile to `bridge_config`.
 
@@ -233,7 +235,7 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
     {{ ydb-cli }} -e grpc://<node>:2135 admin cluster bridge list
     ```
 
-    The nodes remain idle while the command output shows the pile as `INACTIVE`.
+    The nodes remain idle while the command output shows the pile as `NOT_PROVISIONED`.
 
 5. Provision storage for the pile:
 
@@ -241,7 +243,7 @@ Adding a pile allocates its storage and synchronizes bridged data without stoppi
     {{ ydb-cli }} -y admin cluster bridge provision-pile --pile pile-b
     ```
 
-    This starts an `ADD` operation that creates the new pile's parts of static and bridged storage groups. Ordinary groups are not changed. Use [bridge list](#list) to wait until the pending operation clears and the pile becomes `DISCONNECTED`.
+    This starts a `provision-pile` operation that creates the new pile's parts of static and bridged storage groups. Ordinary groups are not changed. Use [bridge list](#list) to wait until the pending operation clears and the pile becomes `DISCONNECTED`.
 
 6. Join the provisioned pile to the cluster:
 
@@ -281,11 +283,11 @@ Removing a pile permanently deletes its storage-group parts and all data in them
     {{ ydb-cli }} -y admin cluster bridge destroy-pile --pile pile-b
     ```
 
-    Before starting the `REMOVE` operation, {{ ydb-short-name }} checks that no ordinary storage group has VDisks in this pile and no bridged group depends solely on its part there. If this check fails, the command returns an error with the group ID and does not start removal. Resolve the cause of the error and rerun the command.
+    Before starting the `destroy-pile` operation, {{ ydb-short-name }} checks that no ordinary storage group has VDisks in this pile and no bridged group depends solely on its part there. If this check fails, the command returns an error with the group ID and does not start removal. Resolve the cause of the error and rerun the command.
 
-    After the check succeeds, the command starts a `REMOVE` operation. Use [bridge list](#list) to wait until the pending operation clears and the pile becomes `INACTIVE`. Without the global `-y` option, the command asks for confirmation before deleting data.
+    After the check succeeds, the command starts a `destroy-pile` operation. Use [bridge list](#list) to wait until the pending operation clears and the pile becomes `NOT_PROVISIONED`. Without the global `-y` option, the command asks for confirmation before deleting data.
 
-4. After the pile becomes `INACTIVE`, remove its entry from `bridge_config.piles`, its hosts from `hosts`, and its node IDs from any explicit `system_tablets` lists. From `host_configs`, remove only configurations that are no longer referenced by any remaining host. In the example above, keep the configuration with `host_config_id: 1` because it is used by `node-a1`.
+4. After the pile becomes `NOT_PROVISIONED`, remove its entry from `bridge_config.piles`, its hosts from `hosts`, and its node IDs from any explicit `system_tablets` lists. From `host_configs`, remove only configurations that are no longer referenced by any remaining host. In the example above, keep the configuration with `host_config_id: 1` because it is used by `node-a1`.
 
 For command details, see [admin cluster bridge destroy-pile](../../../reference/ydb-cli/commands/bridge/destroy-pile.md).
 
@@ -331,7 +333,7 @@ To view the storage mode and synchronization summary by pile, use [list database
 {{ ydb-cli }} admin cluster bridge list databases --database-path /Root/db1 --detailed
 ```
 
-`SYNCED` means that all required groups are synchronized. Ordinary storage does not require synchronization and is shown as `NOT_REQUIRED`. The detailed output also contains group counters and the last synchronization error.
+`SYNCED` means that all required groups are synchronized. Ordinary storage does not require synchronization and is shown as `NOT_APPLICABLE`. The detailed output also contains group counters and the last synchronization error.
 
 To inspect individual group parts, use [list groups](../../../reference/ydb-cli/commands/bridge/list.md#groups):
 
@@ -345,9 +347,9 @@ Completion criteria depend on the selected mode:
 
 - **Full transition to bridged storage:** every participating pile is `PRIMARY` or `SYNCHRONIZED`, every part of every group is `SYNCED`, and the output with `--not-synced` is empty.
 - **Readiness to switch to ordinary storage with `--retain-pile`:** the selected pile is `PRIMARY` or `SYNCHRONIZED`, and its part of every group being converted is already `SYNCED`. To inspect only this pile, add `--pile <pile>` to the `list groups` command.
-- **Ordinary mode and retained placement:** the database view shows `ordinary` and `NOT_REQUIRED`, and the group view shows only retained placement. This confirms the mode and retained copies, but does not confirm deletion of redundant physical groups.
+- **Ordinary mode and retained placement:** the database view shows `non-bridged` and `NOT_APPLICABLE`, and the group view shows only retained placement. This confirms the mode and retained copies, but does not confirm deletion of redundant physical groups.
 
-Do not treat the absence of `SYNCING` as completion: synchronization may be `PENDING` or `UNKNOWN`.
+Do not treat the absence of `SYNCING` as completion: synchronization may be `PENDING` or `STATUS_UNAVAILABLE`.
 
 To verify deletion of redundant physical groups after switching to ordinary storage, use the [`.sys/ds_groups` system view](../../../devops/observability/system-views.md#ds_groups). First, find the database's storage pool IDs:
 
@@ -375,7 +377,7 @@ ORDER BY GroupId;
 '
 ```
 
-Here, `<box-id>` and `<storage-pool-id>` are the IDs returned by the first query. Inspect physical group-part rows with `BridgePileId` set. Redundant rows may show `BLOCKS` before they disappear. Cleanup is complete only when no redundant physical groups remain; `NOT_REQUIRED` in `bridge list` alone does not prove this.
+Here, `<box-id>` and `<storage-pool-id>` are the IDs returned by the first query. Inspect physical group-part rows with `BridgePileId` set. Redundant rows may show `BLOCKS` before they disappear. Cleanup is complete only when no redundant physical groups remain; `NOT_APPLICABLE` in `bridge list` alone does not prove this.
 
 ## Switching piles {#switching}
 
@@ -387,13 +389,7 @@ Shows the current state of each pile configured on the {{ ydb-short-name }} clus
 {{ ydb-cli }} admin cluster bridge list
 ```
 
-Example output:
-
-```text
-Pile pile-a: PRIMARY
-Pile pile-b: SYNCHRONIZED
-Generation: 4
-```
+Check `PileState`, `CurrentOperation`, and `LastError` for each pile. The cluster state generation and any conversion or rollback messages appear below the table. See [output examples](../../../reference/ydb-cli/commands/bridge/list.md#examples).
 
 ### Planned `PRIMARY` change (switchover) {#switchover}
 

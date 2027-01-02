@@ -54,4 +54,6 @@ Convert system storage and leave existing database pools ordinary:
 
 ### Verifying the result {#verify}
 
-Use [list piles](list.md#piles) to wait until conversion is complete. While the output contains `Conversion from non-bridged cluster is in progress, piles can't be added yet`, the pile list cannot be changed. After completion, the single pile is shown as `PRIMARY`. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
+Use [list piles](list.md#piles) to wait until conversion is complete. While the output contains `Conversion: storage in progress; piles cannot be provisioned yet`, the pile list cannot be changed. If you see `Rollback: storage in progress`, follow the [rollback procedure](rollback.md) instead. To diagnose synchronization of individual databases, use `admin cluster bridge list databases --not-synced`.
+
+Run `admin cluster bridge list piles --format json`. If the command exits with code `1`, use the JSON output only if it contains the cluster state and `incomplete_reason` refers solely to the synchronization summary. For any other error, resolve the cause and retry. Proceed only if `conversion_in_progress` is `false`, the only pile is `PRIMARY`, and the `pending_pile_operation` field is absent. During rollback, the first two conditions can hold, but `pending_pile_operation.kind` is `rollback`.

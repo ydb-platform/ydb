@@ -78,6 +78,8 @@
 Rollback: storage in progress
 ```
 
-Если последняя попытка завершилась ошибкой, вывод содержит `Last attempt has failed (being retried): <error>`. Устраните указанную причину; контроллер хранилища продолжит попытки автоматически. Повторный вызов `rollback` при уже выполняющемся откате не создаёт новую операцию.
+Если последняя попытка завершилась ошибкой, вывод содержит `Rollback last error (being retried): <error>`. Устраните указанную причину; контроллер хранилища продолжит попытки автоматически. Повторный вызов `rollback` при уже выполняющемся откате не создаёт новую операцию.
 
-После удаления состояния bridge команда `list` сообщает `Bridge configuration still in use` и показывает, сколько узлов всё ещё работают с `bridge_config`. На этом этапе удалите bridge-настройки и перезапустите узлы по [полной процедуре](../../../../devops/deployment-options/manual/bridge-management.md#rollback). После завершения отката команда выводит `Cluster mode: ordinary`.
+После удаления состояния bridge команда `list` сообщает `Bridge configuration: present on N nodes` и показывает, сколько узлов всё ещё работают с `bridge_config`. На этом этапе удалите bridge-настройки и перезапустите узлы по [полной процедуре](../../../../devops/deployment-options/manual/bridge-management.md#rollback). После завершения отката команда выводит `Cluster mode: non-bridged`.
+
+Самой строки `Cluster mode: non-bridged` недостаточно. Убедитесь, что в выводе нет строк `Bridge configuration: present on N nodes`, `Bridge configuration status incomplete` и `Unreported static nodes: N`. Для просмотра идентификаторов узлов используйте `list piles --all`.

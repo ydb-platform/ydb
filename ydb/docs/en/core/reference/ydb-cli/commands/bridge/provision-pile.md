@@ -27,13 +27,13 @@ View command help:
 
 | Name | Description |
 | --- | --- |
-| `--pile <pile>` | Name of the `INACTIVE` pile to provision. |
+| `--pile <pile>` | Name of the `NOT_PROVISIONED` pile to provision. |
 
 ## Requirements {#requirements}
 
-- Cluster conversion must be complete. Check this with [`admin cluster bridge list piles`](list.md#piles): its output must not contain `Conversion from non-bridged cluster is in progress, piles can't be added yet`.
-- The pile and its hosts must be present in the configuration, its static nodes must be running, and [list](list.md) must show it as `INACTIVE`.
-- The pile must have enough drives and failure domains for static groups, State Storage, and all bridged pools. The command validates resource allocation before starting the operation: if resources are insufficient, it returns an error without starting `ADD`. Add the missing resources and rerun the command.
+- Cluster conversion must be complete. Check this with [`admin cluster bridge list piles`](list.md#piles): the output must contain neither `Conversion: storage in progress; piles cannot be provisioned yet` nor `Rollback: storage in progress`.
+- The pile and its hosts must be present in the configuration, its static nodes must be running, and [list](list.md) must show it as `NOT_PROVISIONED`.
+- The pile must have enough drives and failure domains for static groups, State Storage, and all bridged pools. The command validates resource allocation before starting the operation: if resources are insufficient, it returns an error without starting `provision-pile`. Add the missing resources and rerun the command.
 - No other pile addition or removal can be in progress.
 
 For the full procedure, see [Adding a pile](../../../../devops/deployment-options/manual/bridge-management.md#add-pile).
@@ -48,7 +48,7 @@ Provision the registered pile `pile-b`:
 
 ### Verifying the result {#verify}
 
-The command starts a pending `ADD` operation. Use [list](list.md) to wait until this operation clears and the pile becomes `DISCONNECTED`, then join it:
+The command starts a pending `provision-pile` operation. Use [list](list.md) to wait until `CurrentOperation` shows a dash and `PileState` changes to `DISCONNECTED`, then join it:
 
 ```bash
 {{ ydb-cli }} -y admin cluster bridge join-pile --pile pile-b

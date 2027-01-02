@@ -4,6 +4,8 @@
 
 Ниже приведены типовые операции по преобразованию кластера в [режим bridge](../../../concepts/bridge.md) и управлению им с использованием [соответствующих команд {{ ydb-short-name }} CLI](../../../reference/ydb-cli/commands/bridge/index.md).
 
+Если кластером управляет [YDB Bridge Skipper](bridge-skipper.md), перед изменениями через CLI включите [режим Observe](bridge-skipper.md#modes). Если результат предыдущего запроса неизвестен, [уточните его в Skipper](bridge-skipper.md#pending), чтобы избежать одновременных изменений.
+
 ## Создание bridge {#create}
 
 ### Преобразовать обычный кластер в bridge с одним pile {#convert}

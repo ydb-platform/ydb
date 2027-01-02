@@ -104,6 +104,8 @@ Normally, a pair of piles operates in `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PR
 
 When a pile fails, the cluster becomes unavailable. To resume cluster operation, the failed pile must be disabled by moving it to the `DISCONNECTED` state.
 
+You can disconnect failed piles manually or use an external controller, [YDB Bridge Skipper](../devops/deployment-options/manual/bridge-skipper.md#failover). In **Auto** mode, Skipper performs failover once it confirms the failure.
+
 The administrator can issue a transition from `PRIMARY/SYNCHRONIZED` or `SYNCHRONIZED/PRIMARY` to either `PRIMARY/DISCONNECTED` or `DISCONNECTED/PRIMARY`. The command updates the storage group configuration and changes how data is written to those groups. [Interconnect](glossary.md#actor-system-interconnect) tears down sessions with all nodes of the pile in `DISCONNECTED`; data exchange sessions are not established (TCP connections for exchanging pile state metadata may remain active).
 
 When `PRIMARY` changes under `PRIMARY_PILE_ONLY`, Hive attempts to restart database tablet leaders on eligible nodes in the new `PRIMARY`. Starting the leaders and serving requests also require access to the relevant storage groups.

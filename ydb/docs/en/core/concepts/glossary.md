@@ -196,6 +196,10 @@ A monotonically increasing lower bound on the event times in a [streaming query]
 
 **Bridge mode** is a special cluster topology in which data is stored with synchronous replication between multiple [piles](#pile). The specifics of the mode are described in [{#T}](topology.md#bridge) and also in [{#T}](bridge.md).
 
+#### YDB Bridge Skipper {#skipper}
+
+[YDB Bridge Skipper](../devops/deployment-options/manual/bridge-skipper.md) is an external controller that monitors [piles](#pile) in one cluster running in [bridge mode](#bridge). Operators can use it to switch pile roles. Skipper can also disconnect failed piles automatically.
+
 ### Table {#table}
 
 A **table** is a structured piece of information organized into rows and columns. Each row represents a single record or item, and each column is a specific attribute or field with a defined data type.

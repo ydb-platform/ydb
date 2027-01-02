@@ -527,6 +527,10 @@ struct TBSGroupInfo {
     ui32 GroupId = 0;
     TErasureType Erasure;
     TSet<TVDiskID> VDisks;
+    // True when BaseConfig published this group as a DDisk group.
+    // Absent or false: ordinary BlobStorage group. CMS permission
+    // skips the group availability check when this is true.
+    bool DDisk = false;
 };
 
 /**
@@ -1027,6 +1031,9 @@ public:
     void AddVDisk(const NKikimrBlobStorage::TBaseConfig::TVSlot &info);
     void UpdateVDiskState(const TVDiskID &id, const NKikimrWhiteboard::TVDiskStateInfo &info);
     void AddNodeVDiskState(ui32 nodeId, const NKikimrWhiteboard::TEvVDiskStateResponse &info);
+    // Fill TBSGroupInfo from BaseConfig and attach the group to its VDisks.
+    // Copies GroupId, ErasureSpecies, VSlotIds, and DDisk. Default DDisk is
+    // false when the field is absent.
     void AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &info);
     void AddNodeTenants(ui32 nodeId, const NKikimrTenantPool::TTenantPoolStatus &info);
 

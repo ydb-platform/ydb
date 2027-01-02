@@ -677,6 +677,7 @@ void TClusterInfo::AddBSGroup(const NKikimrBlobStorage::TBaseConfig::TGroup &inf
 {
     TBSGroupInfo bsgroup;
     bsgroup.GroupId = info.GetGroupId();
+    bsgroup.DDisk = info.GetDDisk();
     if (info.GetErasureSpecies())
         bsgroup.Erasure = {TErasureType::ErasureSpeciesByName(info.GetErasureSpecies())};
     for (const auto &vdisk : info.GetVSlotId()) {

@@ -340,6 +340,95 @@ void TestWalleHostDrainChecksAvailabilityDuringStaticVDiskRelocation(bool mirror
     CheckWalleHostDrainRequest(env, peer, "ok");
 }
 
+constexpr ui32 DDiskPermissionGroupId = 100;
+constexpr ui32 DDiskPermissionVSlotId = 2000;
+constexpr ui32 DDiskPermissionFailDomains = 5;
+constexpr ui32 DDiskPermissionDedicatedPDiskOffset = 10000;
+
+// PDisk id of the default disk, or of the extra disk used when the
+// fixture must not share a PDisk with ordinary VDisks.
+ui32 DDiskPermissionPDiskId(
+    TCmsTestEnv &env,
+    ui32 domain,
+    bool dedicatedPDisk)
+{
+    if (dedicatedPDisk) {
+        return env.GetNodeId(domain) + DDiskPermissionDedicatedPDiskOffset;
+    }
+    return env.PDiskId(domain).DiskId;
+}
+
+// Add an erasure=none group to the fake BaseConfig. DDisk VDisks stay DOWN:
+// no whiteboard VDisk state is published. dedicatedPDisk puts the slots on a
+// second PDisk that holds only this group.
+void AddFakeNoneErasureGroup(TCmsTestEnv &env, bool ddisk, bool dedicatedPDisk)
+{
+    TVector<ui32> nodeIds;
+    TVector<ui32> pdiskIds;
+    nodeIds.reserve(DDiskPermissionFailDomains);
+    pdiskIds.reserve(DDiskPermissionFailDomains);
+    // Collect PDisk ids before adding a second PDisk: TCmsTestEnv::PDiskId
+    // derives the id from the current PDisk count on a node.
+    for (ui32 domain = 0; domain < DDiskPermissionFailDomains; ++domain) {
+        const ui32 nodeId = env.GetNodeId(domain);
+        nodeIds.push_back(nodeId);
+        pdiskIds.push_back(
+            DDiskPermissionPDiskId(env, domain, dedicatedPDisk));
+    }
+
+    TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+    auto *config = TFakeNodeWhiteboardService::Config.MutableResponse()
+        ->MutableStatus(0)->MutableBaseConfig();
+    auto &group = *config->AddGroup();
+    group.SetGroupId(DDiskPermissionGroupId);
+    group.SetGroupGeneration(1);
+    group.SetErasureSpecies("none");
+    if (ddisk) {
+        group.SetDDisk(true);
+    }
+
+    const auto now = env.GetCurrentTime();
+    for (ui32 domain = 0; domain < DDiskPermissionFailDomains; ++domain) {
+        const ui32 nodeId = nodeIds[domain];
+        const ui32 pdiskId = pdiskIds[domain];
+        if (dedicatedPDisk) {
+            auto &pdisk = *config->AddPDisk();
+            pdisk.SetNodeId(nodeId);
+            pdisk.SetPDiskId(pdiskId);
+            pdisk.SetPath(Sprintf(
+                "/%" PRIu32 "/pdisk-%" PRIu32 ".data",
+                nodeId,
+                pdiskId));
+            pdisk.SetGuid(1);
+            pdisk.SetDriveStatus(NKikimrBlobStorage::ACTIVE);
+            pdisk.SetMaintenanceStatus(
+                NKikimrBlobStorage::TMaintenanceStatus::NO_REQUEST);
+
+            auto &nodeInfo = TFakeNodeWhiteboardService::Info[nodeId];
+            auto &pdiskState = nodeInfo.PDiskStateInfo[pdiskId];
+            pdiskState.SetPDiskId(pdiskId);
+            pdiskState.SetCreateTime(now.GetValue());
+            pdiskState.SetChangeTime(now.GetValue());
+            pdiskState.SetPath(pdisk.GetPath());
+            pdiskState.SetGuid(1);
+            pdiskState.SetAvailableSize(100ULL << 30);
+            pdiskState.SetTotalSize(200ULL << 30);
+            pdiskState.SetState(NKikimrBlobStorage::TPDiskState::Normal);
+        }
+
+        auto &vslot = *config->AddVSlot();
+        vslot.MutableVSlotId()->SetNodeId(nodeId);
+        vslot.MutableVSlotId()->SetPDiskId(pdiskId);
+        vslot.MutableVSlotId()->SetVSlotId(DDiskPermissionVSlotId);
+        vslot.SetGroupId(DDiskPermissionGroupId);
+        vslot.SetGroupGeneration(1);
+        vslot.SetFailRealmIdx(0);
+        vslot.SetFailDomainIdx(domain);
+        vslot.SetVDiskIdx(0);
+        group.AddVSlotId()->CopyFrom(vslot.GetVSlotId());
+    }
+}
+
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TCmsTest) {
@@ -5863,6 +5952,84 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
                 "Current leader node 8 must be granted only in the final batch");
         }
         releaseAll(batch4);
+    }
+
+    Y_UNIT_TEST(DDiskPermissionShutdownHostAllow)
+    {
+        // Contract: SHUTDOWN_HOST of a host with a DOWN DDisk group is ALLOW.
+        TCmsTestEnv env(8);
+        AddFakeNoneErasureGroup(env, true, false);
+
+        const auto rec = env.CheckPermissionRequest(
+            "user", false, false, false, true, TStatus::ALLOW,
+            MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000));
+        UNIT_ASSERT_VALUES_EQUAL(rec.PermissionsSize(), 1);
+        const auto &reason = rec.GetStatus().GetReason();
+        UNIT_ASSERT_C(!reason.Contains("no parity parts"), reason);
+        UNIT_ASSERT_C(
+            !reason.Contains("too many unavailable vdisks"),
+            reason);
+    }
+
+    Y_UNIT_TEST(DDiskPermissionBlock42StillRefused)
+    {
+        // Contract: a mixed host is still refused when block-4-2 fails
+        // MODE_MAX_AVAILABILITY. The reason names the ordinary group.
+        TCmsTestEnv env(8);
+        AddFakeNoneErasureGroup(env, true, false);
+        {
+            TGuard<TMutex> guard(TFakeNodeWhiteboardService::Mutex);
+            auto &info = TFakeNodeWhiteboardService::Info.at(env.GetNodeId(1));
+            info.VDiskStateInfo.clear();
+        }
+
+        const auto rec = env.CheckPermissionRequest(
+            "user", false, false, false, true, TStatus::DISALLOW_TEMP,
+            MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000));
+        const auto &reason = rec.GetStatus().GetReason();
+        UNIT_ASSERT_STRING_CONTAINS(reason, "too many unavailable vdisks");
+        UNIT_ASSERT_STRING_CONTAINS(reason, "affected group with id '0'");
+        UNIT_ASSERT_C(!reason.Contains("no parity parts"), reason);
+    }
+
+    Y_UNIT_TEST(DDiskPermissionOrdinaryNoneStillDisallow)
+    {
+        // Contract: ordinary erasure=none that is not DDisk is still DISALLOW.
+        TCmsTestEnv env(8);
+        AddFakeNoneErasureGroup(env, false, false);
+
+        const auto rec = env.CheckPermissionRequest(
+            "user", false, false, false, true, TStatus::DISALLOW,
+            MakeAction(TAction::SHUTDOWN_HOST, env.GetNodeId(0), 60000000));
+        UNIT_ASSERT_STRING_CONTAINS(
+            rec.GetStatus().GetReason(),
+            Sprintf(
+                "Affected group %" PRIu32 " has no parity parts",
+                DDiskPermissionGroupId));
+    }
+
+    Y_UNIT_TEST(DDiskPermissionReplaceDevicesAllow)
+    {
+        // Contract: REPLACE_DEVICES of a DDisk VDisk, or of a PDisk that holds
+        // only DDisk slots, is ALLOW.
+        TCmsTestEnv env(8);
+        AddFakeNoneErasureGroup(env, true, true);
+
+        const ui32 nodeId = env.GetNodeId(0);
+        const ui32 pdiskId = DDiskPermissionPDiskId(env, 0, true);
+        const auto vdiskRec = env.CheckPermissionRequest(
+            "user", false, false, false, true, TStatus::ALLOW,
+            MakeAction(TAction::REPLACE_DEVICES, nodeId, 60000000,
+                Sprintf("vdisk-%" PRIu32 "-1-0-0-0", DDiskPermissionGroupId)));
+        UNIT_ASSERT_VALUES_EQUAL(vdiskRec.PermissionsSize(), 1);
+
+        env.CheckDonePermission("user", vdiskRec.GetPermissions(0).GetId());
+
+        const auto pdiskRec = env.CheckPermissionRequest(
+            "user", false, false, false, true, TStatus::ALLOW,
+            MakeAction(TAction::REPLACE_DEVICES, nodeId, 60000000,
+                Sprintf("pdisk-%" PRIu32 "-%" PRIu32, nodeId, pdiskId)));
+        UNIT_ASSERT_VALUES_EQUAL(pdiskRec.PermissionsSize(), 1);
     }
 }
 

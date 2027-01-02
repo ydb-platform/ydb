@@ -73,9 +73,20 @@
 | AllocatedSize   | Uint64  |          | Число байт, которые VSlot занимает на PDisk                                             |
 | AvailableSize   | Uint64  |          | Число байт, доступных для выделения данному VSlot                                       |
 | Status          | String  |          | Состояние запущенного VDisk в данном VSlot (`INIT_PENDING`, `REPLICATING`, `READY`, `ERROR`)    |
+| Replicated      | Bool    |          | Признак завершения репликации VDisk. До получения метрики возвращает `NULL`. |
 | Kind            | String  |          | Предустановленная настройка режима работы VDisk (`Default`, `Log`, ...)                     |
 
 Стоит заметить, что кортеж `(NodeId, PDiskId)` формирует внешний ключ к представлению `ds_pdisks`, а `(GroupId)` — к представлению `ds_groups`.
+
+{% if feature_flags.report_phantoms_only_v_disks_as_ready == false %}
+{% note warning "Экспериментальная функциональность" %}
+
+Отображение VDisk, проверяющих только фантомные блобы, как готовых по умолчанию выключено флагом [`report_phantoms_only_vdisks_as_ready`](../../reference/configuration/feature_flags.md#configuration). Поведение может измениться без сохранения обратной совместимости. Используйте эту функциональность только в тестовом кластере. [Подробнее](../../reference/configuration/feature_flags.md#experimental).
+
+{% endnote %}
+{% endif %}
+
+Если на контроллере включён флаг `feature_flags.report_phantoms_only_vdisks_as_ready`, VDisk, который только проверяет фантомные блобы, может отображаться как `READY` при `Replicated` = `false`.
 
 ### ds_groups
 

@@ -407,6 +407,8 @@ The switchover is performed smoothly: roles go through `PRIMARY/PROMOTED` and en
 
 ### Planned pile disconnection (takedown) {#takedown}
 
+If the cluster has ordinary `mirror-3-dc` groups spanning multiple piles, [check ordinary storage](../../../reference/ydb-cli/commands/bridge/takedown.md#ordinary-storage) before taking another pile out after a rejoin. Defer the takedown if replication catch-up or the applicable quorum cannot be verified.
+
 If planned maintenance will make one of the pile unavailable, it must be taken out of the cluster before starting using the following command:
 
 ```bash

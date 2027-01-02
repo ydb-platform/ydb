@@ -73,9 +73,20 @@ Additionally, there is a separate view that shows statistics on the usage of gro
 | AllocatedSize   | Uint64   |         | Number of bytes that VSlot occupies on PDisk                                                   |
 | AvailableSize   | Uint64   |         | Number of bytes available for allocation to this VSlot                                         |
 | Status          | String   |         | State of the running VDisk in this VSlot (`INIT_PENDING`, `REPLICATING`, `READY`, `ERROR`)             |
+| Replicated      | Bool     |         | VDisk replication flag. Returns `NULL` until a metric is available. |
 | Kind            | String   |         | Preset VDisk operating mode setting (`Default`, `Log`, ...)                                        |
 
 Note that the tuple `(NodeId, PDiskId)` forms a foreign key to the `ds_pdisks` view, and `(GroupId)` to the `ds_groups` view.
+
+{% if feature_flags.report_phantoms_only_v_disks_as_ready == false %}
+{% note warning "Experimental feature" %}
+
+Reporting phantom-only VDisks as ready is disabled by default by the [`report_phantoms_only_vdisks_as_ready`](../../reference/configuration/feature_flags.md#configuration) flag. Its behavior may change without backward compatibility. Use this feature only in a test cluster. [Learn more](../../reference/configuration/feature_flags.md#experimental).
+
+{% endnote %}
+{% endif %}
+
+With the controller feature flag `feature_flags.report_phantoms_only_vdisks_as_ready` enabled, a VDisk that is only checking phantom blobs can appear as `READY` while `Replicated` is `false`.
 
 ### ds_groups
 

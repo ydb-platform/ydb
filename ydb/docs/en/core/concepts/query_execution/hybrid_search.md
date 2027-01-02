@@ -13,6 +13,8 @@ Fusing them yields results that are both lexically and semantically relevant. Th
 
 ## Hybrid search in {{ ydb-short-name }} {#hybrid-search-ydb}
 
+{% include [hybrid-search-flag](../../_includes/hybrid-search-flag.md) %}
+
 In {{ ydb-short-name }}, a hybrid query runs over a table that has **both**:
 
 * a [fulltext_relevance](../../dev/fulltext-indexes.md#relevance) index over the text column, and

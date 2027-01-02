@@ -1,5 +1,15 @@
 # JSON-индексы
 
+{% if feature_flags.enable_json_index == false %}
+{% note warning "Экспериментальная функциональность" %}
+
+Поддержка JSON-индексов находится в разработке и по умолчанию выключена флагом [`enable_json_index`](../reference/configuration/feature_flags.md).
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
+
 JSON-индексы — это разновидность вторичного индекса, реализованная поверх [инвертированного индекса](https://ru.wikipedia.org/wiki/Инвертированный_индекс), которая ускоряет фильтрацию строк таблицы по условиям, накладываемым на содержимое колонок типа `Json` и `JsonDocument`. Индекс задействуется, если в предикате `WHERE` используются функции [JSON_EXISTS](../yql/reference/builtins/json.md) и [JSON_VALUE](../yql/reference/builtins/json.md) с выражениями [JsonPath](../yql/reference/builtins/json.md#jsonpath). В отличие от традиционных вторичных индексов, оптимизированных для поиска по равенству или диапазону отдельных колонок таблицы, JSON-индекс работает с произвольными путями внутри JSON-документа.
 
 Общее описание поиска по JSON и устройства инвертированного индекса по путям JSON-документа см. в разделе [{#T}](../concepts/query_execution/json_search.md).
@@ -18,6 +28,16 @@ JSON-индекс является [глобальным синхронным](.
 
 - явно — через оператор `<имя_таблицы> VIEW <имя_индекса>`;
 - автоматически — [оптимизатором](../concepts/glossary.md#optimizer), если предикат подходит под формальные правила.
+
+{% if feature_flags.enable_json_index_auto_select == false %}
+{% note warning "Экспериментальная функциональность" %}
+
+Функция автоматического выбора JSON-индексов находится в разработке и по умолчанию выключена флагом [`enable_json_index_auto_select`](../reference/configuration/feature_flags.md).
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
 
 ## Синтаксис JSON-индексов {#syntax}
 
@@ -64,7 +84,7 @@ JSON-индексы автоматически поддерживаются пр
 Кроме того, для таблиц с JSON-индексами не поддерживается:
 
 * массовая загрузка данных через вызов `BulkUpsert` — запрошенная операция будет отклонена с соответствующим сообщением об ошибке;
-* автоматическое удаление строк по [TTL](../concepts/ttl.md) — будут возвращены ошибки при попытке создать таблицу одновременно с TTL-политикой и JSON-индексом, а также при попытке получить такое сочетание свойств через команды `ALTER TABLE`.
+* автоматическое удаление строк по [TTL](../concepts/ttl.md), если флаг [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md#experimental) выключен или отсутствует. В этом случае попытка совместить TTL и JSON-индекс в `CREATE TABLE` или `ALTER TABLE` завершится ошибкой. При включённом флаге удаление по TTL доступно экспериментально.
 
 ## Поддерживаемые предикаты {#predicates}
 
@@ -222,6 +242,8 @@ WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
 Предикаты с `ERROR ON EMPTY` или `ERROR ON ERROR` не используются для поиска по индексу: пропуск строк мог бы скрыть ошибки. См. [обработку ошибок](../yql/reference/syntax/select/json_index.md#error-handling).
 
 ## Ограничения {#limitations}
+
+{% include [fulltext-json-primary-key](../_includes/fulltext-json-primary-key.md) %}
 
 * JSON-индексы поддерживаются только для [строковых](../concepts/datamodel/table.md#row-oriented-tables) таблиц.
 * В одном JSON-индексе индексируется ровно одна колонка типа `Json` или `JsonDocument`.

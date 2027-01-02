@@ -4,6 +4,8 @@
 
 Общее описание гибридного поиска см. в разделе [Понятие гибридного поиска](../concepts/query_execution/hybrid_search.md).
 
+{% include [hybrid-search-flag](../_includes/hybrid-search-flag.md) %}
+
 Гибридный поиск — это не отдельный тип индекса. Он переиспользует два существующих индекса одной и той же таблицы:
 
 * [fulltext_relevance](fulltext-indexes.md#relevance) по текстовой колонке — даёт сигнал релевантности [BM25](https://en.wikipedia.org/wiki/Okapi_BM25);

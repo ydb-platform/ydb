@@ -155,13 +155,7 @@ LIMIT 20;
 
 ## Типы первичного ключа {#primary-key}
 
-{% if feature_flags.enable_fulltext_index_row_id == false %}
-{% note warning "Экспериментальная функциональность" %}
-
-Функциональность находится в разработке и по умолчанию выключена флагом [`enable_fulltext_index_row_id`](../reference/configuration/feature_flags.md). Её поведение может измениться без сохранения обратной совместимости, а сама функциональность может так и не стать общедоступной. Включение флага может привести к ошибкам, нестабильной работе кластера или невозможности сменить версию YDB. Не включайте флаг в production-кластерах. [Подробнее](../reference/configuration/feature_flags.md#experimental).
-
-{% endnote %}
-{% endif %}
+{% include [fulltext-json-primary-key](../_includes/fulltext-json-primary-key.md) %}
 
 Внутри инвертированного индекса каждый проиндексированный документ идентифицируется числовым идентификатором документа (`doc_id`). Способ получения `doc_id` зависит от [первичного ключа](../concepts/glossary.md#primary-key) основной таблицы:
 

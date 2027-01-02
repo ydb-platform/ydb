@@ -13,6 +13,8 @@
 
 ## Гибридный поиск в {{ ydb-short-name }} {#hybrid-search-ydb}
 
+{% include [hybrid-search-flag](../../_includes/hybrid-search-flag.md) %}
+
 В {{ ydb-short-name }} гибридный запрос выполняется по таблице, для которой созданы **оба** индекса:
 
 * [fulltext_relevance](../../dev/fulltext-indexes.md#relevance) по текстовой колонке;

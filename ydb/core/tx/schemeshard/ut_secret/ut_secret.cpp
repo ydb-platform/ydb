@@ -161,6 +161,43 @@ Y_UNIT_TEST_SUITE(TSchemeShardSecretTest) {
         UNIT_ASSERT_VALUES_EQUAL(updated.GetVersion(), 1);
     }
 
+    Y_UNIT_TEST_FLAG(AlterSecretChecksApplyIf, RecreateSecret) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        const TString create = R"(Name: "secret" Value: "initial" Mode: READ_ONLY)";
+        const TString unlock = R"(Name: "secret" Mode: NONE)";
+        TestCreateSecret(runtime, ++txId, "/MyRoot", create);
+        env.TestWaitNotification(runtime, txId);
+        const auto original = ExtractPathVersion(DescribePath(runtime, "/MyRoot/secret"));
+
+        if (RecreateSecret) {
+            TestDropSecret(runtime, ++txId, "/MyRoot", "secret");
+            env.TestWaitNotification(runtime, txId);
+            TestCreateSecret(runtime, ++txId, "/MyRoot", create);
+        } else {
+            // Changing the ACL advances the path version without changing the secret version.
+            NACLib::TDiffACL acl;
+            acl.AddAccess(NACLib::EAccessType::Allow, NACLib::DescribeSchema, "reader");
+            TestModifyACL(runtime, ++txId, "/MyRoot", "secret", acl.SerializeAsString(), "");
+        }
+        env.TestWaitNotification(runtime, txId);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", unlock,
+            {{EStatus::StatusPreconditionFailed, "ApplyIf"}}, {original});
+        const auto locked = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(locked, "secret", "initial", 0);
+        UNIT_ASSERT(locked.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+
+        TestAlterSecret(runtime, ++txId, "/MyRoot", unlock,
+            {{EStatus::StatusAccepted}}, {ExtractPathVersion(locked)});
+        env.TestWaitNotification(runtime, txId);
+        const auto unlocked = DescribePathWithSecretValue(runtime, "/MyRoot/secret");
+        ExpectEqualSecretDescription(unlocked, "secret", "initial", 1);
+        UNIT_ASSERT(unlocked.GetPathDescription().GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::NONE);
+    }
+
     Y_UNIT_TEST(AlterSecretModePreservesValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

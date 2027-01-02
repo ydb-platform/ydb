@@ -1,7 +1,9 @@
 #include "mkql_computation_node_ut.h"
 #include <yql/essentials/public/udf/udf_helpers.h>
-#include <yql/essentials/minikql/mkql_node_serialization.h>
+#include <yql/essentials/minikql/mkql_node_builder.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_node_serialization.h>
+#include <yql/essentials/minikql/mkql_terminator.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
 #include <yql/essentials/minikql/datetime/datetime64.h>
 #include <yql/essentials/minikql/comp_nodes/ut/mkql_program_builder_test_utils.h>
@@ -625,7 +627,7 @@ private:
     };
 };
 
-template <bool LoweredRuntimeVersion>
+template <bool LoweredRuntimeVersion, const char* RuntimeResourceName>
 class TTestDateTime2Convert: public NYql::NUdf::TBoxedValue {
 public:
     static const NYql::NUdf::TStringRef& Name() {
@@ -648,7 +650,7 @@ public:
             return true;
         }
 
-        builder.SimpleSignature<NYql::NUdf::TResource<TM64ResourceName>(NYql::NUdf::TAutoMap<NYql::NUdf::TResource<TMResourceName>>)>()
+        builder.SimpleSignature<NYql::NUdf::TResource<RuntimeResourceName>(NYql::NUdf::TAutoMap<NYql::NUdf::TResource<TMResourceName>>)>()
             .IsStrict();
 
         if (!typesOnly) {
@@ -729,16 +731,20 @@ private:
 SIMPLE_MODULE(TTestADateTime2Module, TTestDateTime2Format<EBuilds::A, true>,
               TTestDateTime2Split)
 SIMPLE_MODULE(TTestB1DateTime2Module, TTestDateTime2Format<EBuilds::B, true>,
-              TTestDateTime2Convert<true>,
+              TTestDateTime2Convert<true, TM64ResourceName>,
               TTestDateTime2Split)
 SIMPLE_MODULE(TTestB2DateTime2Module, TTestDateTime2Format<EBuilds::B, false>,
-              TTestDateTime2Convert<false>,
+              TTestDateTime2Convert<false, TM64ResourceName>,
               TTestDateTime2Split)
 SIMPLE_MODULE(TTestC1DateTime2Module, TTestDateTime2Format<EBuilds::C, true>,
-              TTestDateTime2Convert<true>,
+              TTestDateTime2Convert<true, TM64ResourceName>,
               TTestDateTime2Split)
 SIMPLE_MODULE(TTestC2DateTime2Module, TTestDateTime2Format<EBuilds::C, false>,
-              TTestDateTime2Convert<false>,
+              TTestDateTime2Convert<false, TM64ResourceName>,
+              TTestDateTime2Split)
+// The legacy Convert signature advertises TM but its implementation already produces TM64.
+SIMPLE_MODULE(TTestLegacyConvertModule, TTestDateTime2Format<EBuilds::C, false>,
+              TTestDateTime2Convert<true, TMResourceName>,
               TTestDateTime2Split)
 
 template <bool LLVM, class TCompileModule, class TRunModule>
@@ -792,7 +798,51 @@ void TestDateTimeFormat() {
     AssertUnboxedValueElementEqual(graph->GetValue(), TVector<TStringBuf>{"Canary is alive: 1/9/2009 15:37:19."});
 }
 
+template <bool LLVM, typename TResult>
+void TestInvalidDateTimeFormat(ui32 argumentCount) {
+    TOnlyThrowingBindTerminator terminator;
+    TVector<TUdfModuleInfo> modules;
+    modules.emplace_back(TUdfModuleInfo{.LibraryPath = "", .ModuleName = "DateTime2", .Module = new TTestC2DateTime2Module()});
+    TSetup<LLVM> setup(GetTestFactory(), std::move(modules));
+    auto& pb = *setup.PgmBuilder;
+    const auto format = NTest::ConvertValueToLiteralNode(pb, TStringBuf(""));
+    const auto userType = NTest::ConvertToMinikqlType<TSingularVoid>(pb);
+    TCallableTypeBuilder signature(*setup.Env, "", NTest::ConvertToMinikqlType<TResult>(pb));
+    for (ui32 i = 0; i < argumentCount; ++i) {
+        signature.Add(pb.NewResourceType(TMResourceName));
+    }
+    const auto formatter = pb.TypedUdf("DateTime2.Format", signature.Build(), format, userType);
+    UNIT_ASSERT_EXCEPTION_CONTAINS(setup.BuildGraph(formatter), TTerminateException, "'DateTime2.Format' type mismatch");
+}
+
 } // namespace
+
+Y_UNIT_TEST_SUITE(TMiniKQLDateTimeUdfSignatureTest) {
+Y_UNIT_TEST_LLVM(FormatMismatchedReturnType) {
+    TestInvalidDateTimeFormat<LLVM, ui64>(1);
+}
+Y_UNIT_TEST_LLVM(FormatMissingArgument) {
+    TestInvalidDateTimeFormat<LLVM, TStringBuf>(0);
+}
+Y_UNIT_TEST_LLVM(FormatExtraArgument) {
+    TestInvalidDateTimeFormat<LLVM, TStringBuf>(2);
+}
+Y_UNIT_TEST_LLVM(ConvertMismatchedArgumentType) {
+    TOnlyThrowingBindTerminator terminator;
+    TVector<TUdfModuleInfo> modules;
+    modules.emplace_back(TUdfModuleInfo{.LibraryPath = "", .ModuleName = "DateTime2", .Module = new TTestLegacyConvertModule()});
+    TSetup<LLVM> setup(GetTestFactory(), std::move(modules));
+    auto& pb = *setup.PgmBuilder;
+    const auto config = NTest::ConvertValueToLiteralNode(pb, TSingularVoid{});
+    TCallableTypeBuilder signature(*setup.Env, "", pb.NewResourceType(TM64ResourceName));
+    signature.Add(NTest::ConvertToMinikqlType<ui64>(pb));
+    const auto convert = pb.TypedUdf("DateTime2.Convert", signature.Build(), config, config.GetStaticType());
+    UNIT_ASSERT_EXCEPTION_CONTAINS(setup.BuildGraph(convert), TTerminateException, "'DateTime2.Convert' type mismatch");
+}
+Y_UNIT_TEST_LLVM(ConvertLegacyReturnType) {
+    TestDateTimeFormat<LLVM, TTestC2DateTime2Module, TTestLegacyConvertModule>();
+}
+} // Y_UNIT_TEST_SUITE(TMiniKQLDateTimeUdfSignatureTest)
 
 // The main idea for the test below: check whether all hacks,
 // introduced to the core components and DateTime UDF (that is

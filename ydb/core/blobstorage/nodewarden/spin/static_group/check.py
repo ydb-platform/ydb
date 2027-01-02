@@ -59,6 +59,22 @@ CASES = {
     "no_contact": ("return", "NO_CONTACT", "cycle"),
     "bridge": ("bridge", "", None),
     "bridge_child": ("bridge", "CHILD", None),
+    "bridge_progress": ("bridge", "PROGRESS", None),
+    "bridge_progress_turnover": ("bridge", "PROGRESS CRASHES=6", None),
+    "bridge_progress_early_trim": ("bridge", "PROGRESS EARLY_TRIM", "cycle"),
+    "bridge_progress_stale_guid": ("bridge", "PROGRESS STALE_GUID", "guid[disconnectState] disconnectTag"),
+    "bridge_progress_generation_only": ("bridge", "PROGRESS GENERATION_ONLY", "assert(!(acceptsFork))"),
+    "bridge_progress_skip_reverse": ("bridge", "PROGRESS SKIP_REVERSE", "assert(!(acceptsFork))"),
+    "bridge_progress_queue": ("bridge", "PROGRESS HOLD_QUEUE", "cycle"),
+    "bridge_progress_wait": ("bridge", "PROGRESS WAIT_OFFLINE", "cycle"),
+    "bridge_progress_forget": ("bridge", "PROGRESS FORGET_CHOICE", "cycle"),
+    "bridge_progress_stale": ("bridge", "PROGRESS STALE_WRITE", "previous&diskC"),
+    "bridge_progress_crashes": ("bridge", "PROGRESS WITNESS_RECOVERY", "cuts&1 cuts&16"),
+    "bridge_stale_roles": ("bridge", "STALE_ROLES", "p==primary q=="),
+    "bridge_raw_promoted": ("bridge", "RAW_PROMOTED", "p==primary q=="),
+    "bridge_trim_unpublished": ("bridge", "CHILD EARLY_TRIM", "oldest<=checkpointC"),
+    "bridge_stale_guid": ("bridge", "STALE_GUID", "generation==(base+1)"),
+    "bridge_legacy_confirmation": ("bridge", "LEGACY_CONFIRM", "assert(confirmed)"),
     "bridge_lost_reply": ("bridge", "LOST_REPLY", "first.votes!=live first.replies"),
     "bridge_ignore_accepted": ("bridge", "IGNORE_ACCEPTED", "oldVotes"),
     "bridge_late_replace": ("bridge", "LATE_REPLACE", "oldVotes"),
@@ -99,7 +115,7 @@ def check(directory, name, timeout):
     flags = ["-D" + option for option in options.split()]
     directory.mkdir()
     shutil.copyfile(Path(__file__).with_name(source), directory / source)
-    liveness = model == "return"
+    liveness = model == "return" or "PROGRESS" in options.split()
     commands = [
         ["spin", "-a", *flags, source],
         ["cc", "-O1", "-DMEMLIM=512", "-o", "pan", "pan.c"],
@@ -130,7 +146,7 @@ def check(directory, name, timeout):
                 for line in trace.splitlines()
             ):
                 status, reason = "EXPECTED_COUNTEREXAMPLE", expected
-                if name in ("resume_on_destination", "bridge_lost_reply"):
+                if name in ("resume_on_destination", "bridge_lost_reply", "bridge_progress_crashes"):
                     status = "WITNESS"
     return dict(result, status=status, reason=reason, metrics=metrics)
 

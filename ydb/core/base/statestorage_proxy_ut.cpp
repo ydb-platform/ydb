@@ -1422,6 +1422,51 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
         }
     }
 
+    Y_UNIT_TEST(ConflictingRegistrationKeepsOriginalFollower) {
+        TTestActorRuntimeBase runtime{1};
+        InitializeStateStorageRuntime(runtime);
+
+        constexpr ui64 tabletId = 72075186224037888ull;
+        const TActorId guardian = runtime.AllocateEdgeActor();
+        const TActorId follower = runtime.AllocateEdgeActor();
+        const TActorId followerTablet = runtime.AllocateEdgeActor();
+        const TActorId leader = runtime.AllocateEdgeActor();
+        auto info = MakeIntrusive<TStateStorageInfo>();
+        const TActorId replica = runtime.Register(CreateStateStorageReplica(info, 0));
+
+        runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
+            tabletId, 1, follower, followerTablet, false, 0, 0)));
+        runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
+
+        runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
+            tabletId, 2, runtime.AllocateEdgeActor(), TActorId(), true, 0, 0)));
+
+        // Install a leader to read the follower list before any valid retry can repair it.
+        runtime.SendAsync(new IEventHandle(replica, leader, new TEvStateStorage::TEvReplicaLookup(tabletId, 1, 0, 0)));
+        auto lookup = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaInfo>(leader);
+        auto update = MakeHolder<TEvStateStorage::TEvReplicaUpdate>(tabletId, 1, 1, 0, 0);
+        ActorIdToProto(leader, update->Record.MutableProposedLeader());
+        update->Record.SetSignature(lookup->Get()->Record.GetSignature());
+        runtime.SendAsync(new IEventHandle(replica, leader, update.Release()));
+        auto reply = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaInfo>(leader);
+        const auto& record = reply->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(record.FollowerInfoSize(), 1);
+        const auto& stored = record.GetFollowerInfo(0);
+        UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(stored.GetFollower()), follower);
+        UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(stored.GetFollowerTablet()), followerTablet);
+        UNIT_ASSERT_VALUES_EQUAL(stored.GetFollowerId(), 1);
+        UNIT_ASSERT(!stored.GetIsCandidate());
+        // The replica has processed the conflict before answering the lookup.
+        // The guardian only receives acknowledgements. Inspect its queue without dispatching events.
+        UNIT_ASSERT(runtime.CaptureMailboxEvents(guardian.Hint(), guardian.NodeId()).empty());
+
+        runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
+            tabletId, 1, follower, followerTablet, false, 0, 0)));
+        auto retry = runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Sender, replica);
+        UNIT_ASSERT(runtime.CaptureMailboxEvents(guardian.Hint(), guardian.NodeId()).empty());
+    }
+
     Y_UNIT_TEST(FollowerRecoveryClearsMissingReplica) {
         TTestActorRuntimeBase runtime{1};
         InitializeStateStorageRuntime(runtime);

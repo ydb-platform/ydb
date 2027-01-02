@@ -1,5 +1,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 
+#include <algorithm>
+
 namespace {
 
     TNodeLocation GetLocation(ui32 nodeId) {
@@ -291,4 +293,54 @@ Y_UNIT_TEST_SUITE(BridgeGet) {
         }
     }
 
+}
+
+Y_UNIT_TEST_SUITE(BridgePartRecovery) {
+    Y_UNIT_TEST(RefuseForcedWipeAndReassignmentOfLastReplica) {
+        TEnvironmentSetup env{{
+            .NodeCount = 16,
+            .Erasure = TBlobStorageGroupType::ErasureNone,
+            .LocationGenerator = GetLocation,
+            .SelfManagementConfig = true,
+            .NumPiles = 2,
+            .AutomaticBootstrap = true,
+        }};
+        env.CreatePool();
+        const auto groups = env.GetGroups();
+        UNIT_ASSERT(!groups.empty());
+        const ui32 partId = groups.front() + 2; // second pile, following the proxy and first part
+        const auto config = env.FetchBaseConfig();
+        const auto& slots = config.GetVSlot();
+        const auto it = std::find_if(slots.begin(), slots.end(), [partId](const auto& slot) {
+            return slot.GetGroupId() == partId;
+        });
+        UNIT_ASSERT(it != slots.end());
+        const auto& vslot = *it;
+
+        auto checkRefused = [&](const NKikimrBlobStorage::TConfigRequest& request) {
+            const auto response = env.Invoke(request);
+            UNIT_ASSERT(!response.GetSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(response.GetErrorDescription(), "unable to restore its data from its pile");
+        };
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreDegradedGroupsChecks(true);
+        request.SetIgnoreDisintegratedGroupsChecks(true);
+        request.SetIgnoreGroupFailModelChecks(true);
+
+        auto *wipe = request.AddCommand()->MutableWipeVDisk();
+        wipe->MutableVSlotId()->CopyFrom(vslot.GetVSlotId());
+        VDiskIDFromVDiskID(TVDiskID(TGroupId::FromValue(vslot.GetGroupId()), vslot.GetGroupGeneration(),
+            vslot.GetFailRealmIdx(), vslot.GetFailDomainIdx(), vslot.GetVDiskIdx()), wipe->MutableVDiskId());
+        checkRefused(request);
+
+        request.MutableCommand()->Clear();
+        auto *reassign = request.AddCommand()->MutableReassignGroupDisk();
+        reassign->SetGroupId(vslot.GetGroupId());
+        reassign->SetGroupGeneration(vslot.GetGroupGeneration());
+        reassign->SetFailRealmIdx(vslot.GetFailRealmIdx());
+        reassign->SetFailDomainIdx(vslot.GetFailDomainIdx());
+        reassign->SetVDiskIdx(vslot.GetVDiskIdx());
+        reassign->SetSuppressDonorMode(true);
+        checkRefused(request);
+    }
 }

@@ -352,6 +352,14 @@ namespace NKikimr {
                     }
                 }
 
+                if (!replacedSlots.empty() && groupInfo->BridgeProxyGroupId) {
+                    TBlobStorageGroupInfo::TGroupVDisks dataless(&topology);
+                    for (const auto& [pos, slotId] : replacedSlots) {
+                        dataless |= {&topology, pos};
+                    }
+                    State.CheckBridgedPartDataRestorable(*groupInfo, dataless);
+                }
+
                 if (sanitizingRequest) {
                     if (checker.OneStepFromDegradedOrWorse(failed)) {
                         throw TExFitGroupError() << "Sanitizing requst was blocked, group is one step from DEGRADED or worse";
@@ -414,6 +422,8 @@ namespace NKikimr {
                                         auto it = preservedSlots.find(vslot->GetVDiskId());
                                         Y_ABORT_UNLESS(it != preservedSlots.end());
                                         preservedSlots.erase(it);
+                                        // Layout repair selected a replacement after the initial check.
+                                        State.CheckBridgedPartDataRestorable(*groupInfo, {&topology, result.first});
                                         replacedSlots.emplace(result.first, vslot->VSlotId);
                                         break;
                                     }

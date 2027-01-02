@@ -878,6 +878,42 @@ namespace NKikimr::NBsController {
             return Self.NextConfigTxSeqNo++;
         }
 
+        void TBlobStorageController::TConfigState::CheckBridgedPartDataRestorable(const TGroupInfo& group,
+                TBlobStorageGroupInfo::TGroupVDisks dataless) const {
+            if (!group.BridgePileId || !group.BridgeProxyGroupId || !BridgeInfo) {
+                return;
+            }
+            const size_t target = group.BridgePileId.GetPileIndex();
+            const auto& piles = BridgeInfo->Piles;
+            if (target >= piles.size() || !NBridge::PileStateTraits(piles[target].State).RequiresDataQuorum) {
+                return; // a pile outside the data quorum will resync on rejoin
+            }
+
+            // A replacement may have an unreadable donor. Other unready disks may also lack data.
+            for (const TVSlotInfo *slot : group.VDisksInGroup) {
+                if (!slot->IsReady) {
+                    dataless |= {group.Topology.get(), slot->GetShortVDiskId()};
+                }
+            }
+            if (group.Topology->QuorumChecker->CheckFailModelForGroup(dataless)) {
+                return;
+            }
+
+            // Preserve the ordinary override rules if no other part can serve as a resync source.
+            const TGroupInfo *proxy = Groups.Find(*group.BridgeProxyGroupId);
+            if (!proxy || !proxy->BridgeGroupInfo) {
+                return;
+            }
+            const auto& state = proxy->BridgeGroupInfo->GetBridgeGroupState();
+            for (size_t i = 0; i < piles.size() && i < state.PileSize(); ++i) {
+                if (i != target && piles[i].State == NKikimrBridge::TClusterState::SYNCHRONIZED &&
+                        state.GetPile(i).GetStage() == NKikimrBridge::TGroupState::SYNCED) {
+                    throw TExError() << "GroupId# " << group.ID << " would be unable to restore its data from its pile '"
+                        << piles[target].Name << "'. Take the pile out and rejoin it to resync from another pile";
+                }
+            }
+        }
+
         void TBlobStorageController::TConfigState::DestroyVSlot(TVSlotId vslotId, const TVSlotInfo *ensureAcceptorSlot) {
             // obtain mutable slot pointer
             TVSlotInfo *mutableSlot = VSlots.FindForUpdate(vslotId);

@@ -277,6 +277,9 @@ namespace NKikimr {
 
             void CheckConsistency() const;
 
+            void CheckBridgedPartDataRestorable(const TGroupInfo& group,
+                TBlobStorageGroupInfo::TGroupVDisks dataless) const;
+
             ui64 ApplyConfigUpdates();
 
             std::optional<TPDiskId> FindStaticPDiskByLocation(ui32 nodeId, const TString& path) const {

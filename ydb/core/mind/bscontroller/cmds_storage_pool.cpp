@@ -780,6 +780,9 @@ namespace NKikimr::NBsController {
         vslot->IsReady = false;
         GroupFailureModelChanged.insert(group->ID);
         group->CalculateGroupStatus();
+        if (group->BridgeProxyGroupId) {
+            CheckBridgedPartDataRestorable(*group, {group->Topology.get(), vslot->GetShortVDiskId()});
+        }
     }
 
     void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TSanitizeGroup& cmd, NKikimrBlobStorage::TConfigResponse::TStatus& /*status*/) {

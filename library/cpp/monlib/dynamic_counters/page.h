@@ -2,6 +2,7 @@
 
 #include "counters.h"
 
+#include <library/cpp/monlib/encode/encoder.h>
 #include <library/cpp/monlib/encode/format.h>
 #include <library/cpp/monlib/service/pages/pre_mon_page.h>
 
@@ -54,5 +55,6 @@ namespace NMonitoring {
 
     protected:
         virtual THolder<ICountableConsumer> CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const;
+        virtual THolder<ICountableConsumer> WrapSpackEncoder(IMetricEncoderPtr encoder, TCountableBase::EVisibility visibility) const;
     };
 }

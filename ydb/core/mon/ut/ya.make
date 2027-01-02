@@ -28,3 +28,8 @@ SRCS(
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE_ROOT_RELATIVE(
+    library/cpp/monlib/dynamic_counters/ut
+    library/cpp/monlib/encode/spack/ut
+)

@@ -28,6 +28,8 @@ public:
 protected:
     THolder<ICountableConsumer> CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel,
         TCountableBase::EVisibility visibility) const override;
+    THolder<ICountableConsumer> WrapSpackEncoder(IMetricEncoderPtr encoder,
+        TCountableBase::EVisibility visibility) const override;
 };
 
 } // namespace NMonitoring::NMemOnlyShim

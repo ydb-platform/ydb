@@ -2,6 +2,7 @@
 #include "encode.h"
 
 #include <library/cpp/html/escape/escape.h>
+#include <library/cpp/monlib/encode/spack/spack_v1.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/string_utils/quote/quote.h>
 
@@ -30,6 +31,13 @@ TMaybe<EFormat> ParseFormat(TStringBuf str) {
 
 namespace {
 
+bool IsSpackV14(TStringBuf version) {
+    if (!version.SkipPrefix("SPACK_")) {
+        version.SkipPrefix("v");
+    }
+    return version == "1.4" || version == "1_4";
+}
+
 TStringBuf GetParams(NMonitoring::IMonHttpRequest& request) {
     TStringBuf uri = request.GetUri();
     TStringBuf params = uri.After('?');
@@ -53,6 +61,7 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
 
     TVector<TStringBuf> parts;
     TMaybe<EFormat> format;
+    TStringBuf spackVersion;
     TString set;
     TStringBuf params = GetParams(request);
 
@@ -73,11 +82,21 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
                 }
             } else if (name == "labels") {
                 StringSplitter(value).Split(',').SkipEmpty().AddTo(&parts);
+            } else if (!spackVersion.IsInited() && (name == "spackVersion" || name.Contains('%'))) {
+                // Use the CGI parser only for a potentially escaped version key or value.
+                spackVersion = part.Contains('%') ? TStringBuf(request.GetParams().Get("spackVersion")) : value;
             }
             return true;
         });
     }
+
+    const bool spack14 = IsSpackV14(spackVersion);
     if (!request.GetPathInfo().empty()) {
+        TVector<TStringBuf> queryLabels;
+        if (spack14) {
+            queryLabels.swap(parts);
+        }
+        const auto queryFormat = format;
         StringSplitter(request.GetPathInfo())
             .Split('/')
             .SkipEmpty()
@@ -100,6 +119,16 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         if (!parts.empty() && parts.back() == TStringBuf("private")) {
             visibility = TCountableBase::EVisibility::Private;
             parts.pop_back();
+        }
+
+        // Only 1.4 accepts a missing path format or subgroup from the query on stable.
+        if (spack14) {
+            if (!format && queryFormat == EFormat::SPACK) {
+                format = queryFormat;
+            }
+            if (format == EFormat::SPACK && parts.empty()) {
+                parts = std::move(queryLabels);
+            }
         }
     }
 
@@ -142,7 +171,15 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
         ythrow yexception() << "unsupported metric encoding format: " << *format;
     }
 
-    auto encoder = CreateEncoder(&out, *format, nameLabel, visibility);
+    THolder<ICountableConsumer> encoder;
+    if (*format == EFormat::SPACK && spack14) {
+        auto writer = EncoderSpackV14(&out, ETimePrecision::SECONDS, ECompression::ZSTD);
+        // Eager and restored counters have no known generation start.
+        writer->OnCommonStartTimeSeconds(0);
+        encoder = WrapSpackEncoder(std::move(writer), visibility);
+    } else {
+        encoder = CreateEncoder(&out, *format, nameLabel, visibility);
+    }
     if (FilterCallback) {
         encoder = FilterCallback(set, std::move(encoder));
     }
@@ -153,6 +190,10 @@ void TDynamicCountersPage::Output(NMonitoring::IMonHttpRequest& request) {
 
 THolder<ICountableConsumer> TDynamicCountersPage::CreateEncoder(IOutputStream* out, EFormat format, TStringBuf nameLabel, TCountableBase::EVisibility visibility) const {
     return ::CreateEncoder(out, format, nameLabel, visibility);
+}
+
+THolder<ICountableConsumer> TDynamicCountersPage::WrapSpackEncoder(IMetricEncoderPtr encoder, TCountableBase::EVisibility visibility) const {
+    return AsCountableConsumer(std::move(encoder), visibility);
 }
 
 void TDynamicCountersPage::HandleAbsentSubgroup(IMonHttpRequest& request) {

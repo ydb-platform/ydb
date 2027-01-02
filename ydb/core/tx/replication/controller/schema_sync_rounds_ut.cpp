@@ -583,6 +583,36 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }
     }
 
+    Y_UNIT_TEST(KeepSourceDisabledFeedOnPromotion) {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT1, AddFeed});
+        WaitForCdcMirror(env, "/Root/dst/t1");
+
+        const auto ss = env.Source.GetPathId("/Root").OwnerId;
+        const auto txId = ++env.NextTxId;
+        auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(txId, ss);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir("/Root/src");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+        auto& alter = *tx.MutableAlterCdcStream();
+        alter.SetTableName("t1");
+        alter.SetStreamName("feed");
+        alter.MutableDisable();
+        auto result = env.Source.Send<TEvSS::TEvModifySchemeTransactionResult>(ss, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        env.Source.Send<TEvSS::TEvNotifyTxCompletionResult>(ss, new TEvSS::TEvNotifyTxCompletion(txId));
+
+        // Seeing t2 proves a walk started after DISABLE.
+        env.Exec(env.Source, CreateDir);
+        env.WaitFor([&] { return TargetDstPaths(env.Describe()).contains("/Root/dst/d/t2"); }, "table joined");
+        env.RebootController();
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "promotion");
+
+        const auto feed = env.Destination.GetDescription("/Root/dst/t1/feed").GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(feed.GetCdcStreamDescription().GetState(), NKikimrSchemeOp::ECdcStreamStateDisabled);
+    }
+
     Y_UNIT_TEST(MissingChangefeedDoesNotStrandResume) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT1, AddFeed});
         WaitForCdcMirror(env, "/Root/dst/t1");

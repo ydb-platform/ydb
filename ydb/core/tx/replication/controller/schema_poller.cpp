@@ -359,7 +359,8 @@ class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
                     break;
                 }
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
-                if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
+                const bool known = Known.contains(std::make_pair(table.SrcPath, table.Identity));
+                if (table.Finished && (!known || Request.CdcTables.contains(src))) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep});
                 }

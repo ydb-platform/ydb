@@ -354,6 +354,31 @@ private:
             {"tid", target->GetId()}, {"srcPath", object.SrcPath});
     }
 
+    void FollowDisabledChangefeeds(NIceDb::TNiceDb& db, const TSchemaObject& object, const TSeenObject& seen) {
+        if (!seen.Targets || Replication->GetDesiredState() != TReplication::EState::Ready) {
+            return;
+        }
+
+        THashSet<TString> disabled;
+        for (const auto& feed : seen.Targets.front().CdcStreams) {
+            if (feed.GetState() == NYdb::NTable::EChangefeedState::Disabled) {
+                disabled.emplace(TStringBuilder() << object.SrcPath << '/' << feed.GetName());
+            }
+        }
+
+        // The destination stays disabled while mirroring. Only the decision at detach changes.
+        for (auto* child : Replication->GetCdcChildren(object.TargetId)) {
+            if (!child->ActivateOnDetach() || !disabled.contains(child->GetSrcPath())) {
+                continue;
+            }
+
+            auto& cdc = child->GetCdc();
+            cdc.SetActivateOnDetach(false);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), child->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc.SerializeAsString()));
+        }
+    }
+
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
@@ -592,6 +617,8 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
+                } else if (object.Kind == TReplication::ETargetKind::Table) {
+                    FollowDisabledChangefeeds(db, object, *seen);
                 } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
                     // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);

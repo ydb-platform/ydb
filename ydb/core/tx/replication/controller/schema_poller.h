@@ -72,6 +72,7 @@ struct TSchemaRoundRequest {
     TVector<TScanCheck> ScanChecks; // table and index targets whose initial scan is not confirmed yet
     ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
 
+    THashSet<TString> CdcTables;
     TPathId CdcOwner;
     ui64 DiscoveryRevision = 0;
     std::optional<bool> RegisterCdc;

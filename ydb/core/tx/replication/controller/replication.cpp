@@ -326,6 +326,10 @@ class TReplication::TImpl: public TLagProvider {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                const auto* children = CdcChildren.FindPtr(object.TargetId);
+                if (children && AnyOf(*children, [](const auto* child) { return child->ActivateOnDetach(); })) {
+                    request.CdcTables.insert(CanonizePath(object.SrcPath));
+                }
             }
         }
         for (const auto& [tid, target] : Targets) {

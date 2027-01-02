@@ -323,7 +323,7 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
 
     Y_UNIT_TEST(FlatRelevanceLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         DoCreateTextTable(runtime, env, txId);
@@ -1797,7 +1797,7 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
 
     Y_UNIT_TEST(RowIdOptIn_CompactQuotaRejectionIsAtomicAndRetryable) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         EnableCompactAutoProvisionFlags(runtime);
         ui64 txId = 100;
 

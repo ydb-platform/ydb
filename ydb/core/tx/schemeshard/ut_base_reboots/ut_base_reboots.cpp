@@ -1087,7 +1087,7 @@ Y_UNIT_TEST_SUITE(TTablesWithReboots) {
 
     Y_UNIT_TEST(IncrementalBackupConfigPersistsAfterReboot) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         // Create table and set up continuous backup

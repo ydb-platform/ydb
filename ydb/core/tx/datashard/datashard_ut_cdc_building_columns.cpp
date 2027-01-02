@@ -131,7 +131,6 @@ void CheckInitialScan(NKikimrSchemeOp::ECdcStreamMode mode, const TVector<TStrin
     TPortManager portManager;
     NKikimrPQ::TPQConfig pqConfig;
     pqConfig.SetEnabled(true);
-    pqConfig.SetEnableProtoSourceIdInfo(true);
     pqConfig.SetTopicsAreFirstClassCitizen(true);
     pqConfig.SetCheckACL(false);
     pqConfig.SetRequireCredentialsInNewProtocol(false);

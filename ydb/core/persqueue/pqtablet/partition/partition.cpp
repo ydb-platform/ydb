@@ -3756,7 +3756,7 @@ void TPartition::AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry)
     for (const auto& partition : entry.TabletConfig->GetPartitions()) {
         const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, *entry.TabletConfig, graph, partition.GetPartitionId());
 
-        TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
+        TSourceIdWriter sourceIdWriter;
         for (const auto& [id, mg] : *explicitMessageGroups) {
             sourceIdWriter.RegisterSourceId(id, mg.SeqNo, 0, ctx.Now(), std::move(mg.KeyRange), false);
         }

@@ -4146,7 +4146,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(GlobalLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -4197,7 +4197,7 @@ Y_UNIT_TEST_SUITE(VectorIndexBuildTest) {
 
     Y_UNIT_TEST(PrefixedLimit) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions());
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(

@@ -35,10 +35,8 @@ const TPartitionSourceManager::TSourceInfo TPartitionSourceManager::Get(const TS
 
 
 TPartitionSourceManager::TModificationBatch TPartitionSourceManager::CreateModificationBatch(const TActorContext& ctx) {
-    const auto format = AppData(ctx)->PQConfig.GetEnableProtoSourceIdInfo()
-        ? ESourceIdFormat::Proto
-        : ESourceIdFormat::Raw;
-    return TModificationBatch(*this, format);
+    Y_UNUSED(ctx);
+    return TModificationBatch(*this);
 }
 
 const TPartitionSourceManager::TPartitionNode* TPartitionSourceManager::GetPartitionNode() const {
@@ -59,10 +57,9 @@ bool TPartitionSourceManager::HasParents() const {
 // TPartitionSourceManager::TModificationBatch
 //
 
-TPartitionSourceManager::TModificationBatch::TModificationBatch(TPartitionSourceManager& manager, ESourceIdFormat format)
+TPartitionSourceManager::TModificationBatch::TModificationBatch(TPartitionSourceManager& manager)
     : Manager(manager)
     , Node(Manager.GetPartitionNode())
-    , SourceIdWriter(format)
     , HeartbeatEmitter(Manager.Partition.SourceIdStorage)
     , SchemaChangeEmitter(Manager.Partition.SourceIdStorage) {
 }

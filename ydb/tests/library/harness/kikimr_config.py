@@ -401,7 +401,6 @@ class KikimrConfigGenerator(object):
         if enable_alter_database_create_hive_first:
             self.yaml_config["feature_flags"]["enable_alter_database_create_hive_first"] = enable_alter_database_create_hive_first
         self.yaml_config['pqconfig']['enabled'] = enable_pq
-        self.yaml_config['pqconfig']['enable_proto_source_id_info'] = True
         self.yaml_config['pqconfig']['max_storage_node_port'] = 65535
         # NOTE(shmel1k@): KIKIMR-14221
         if use_legacy_pq:

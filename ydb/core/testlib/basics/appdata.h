@@ -95,7 +95,6 @@ namespace NKikimr {
         void SetRequestSequenceSize(ui64 value);
         void SetHiveStoragePoolFreshPeriod(ui64 value);
         void AddSystemBackupSID(const TString& sid);
-        void SetEnableProtoSourceIdInfo(std::optional<bool> value);
         void SetEnablePqBilling(std::optional<bool> value);
         void SetEnableDbCounters(bool value);
         void SetAwsRegion(const TString& value);

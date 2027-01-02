@@ -3030,7 +3030,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
 
     Y_UNIT_TEST(CdcStreamRotationDuringIncrementalBackups) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true).EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -3213,7 +3213,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
 
     Y_UNIT_TEST(IndexCdcStreamCountRotation) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true).EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -3331,7 +3331,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
 
     Y_UNIT_TEST(StreamRotationSafetyWithUserStreams) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true).EnableProtoSourceIdInfo(true));
+        TTestEnv env(runtime, TTestEnvOptions().EnableBackupService(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);

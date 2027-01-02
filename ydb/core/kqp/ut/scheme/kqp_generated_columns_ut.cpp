@@ -44,7 +44,6 @@ static NKikimrConfig::TAppConfig GeneratedColumnsPgAppConfig() {
 static NKikimrPQ::TPQConfig GeneratedColumnsPQConfig() {
     NKikimrPQ::TPQConfig pqConfig;
     pqConfig.SetEnabled(true);
-    pqConfig.SetEnableProtoSourceIdInfo(true);
     pqConfig.SetTopicsAreFirstClassCitizen(true);
     pqConfig.SetRequireCredentialsInNewProtocol(false);
     pqConfig.AddClientServiceType()->SetName("data-streams");

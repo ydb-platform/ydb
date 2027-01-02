@@ -1377,7 +1377,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     struct TCdcAttachmentFixture {
         TTestBasicRuntime Runtime;
-        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableProtoSourceIdInfo(true).EnableCdcKeyRangePartitioning(true)};
+        TTestEnv Env{Runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true)};
         const ui64 SchemeShard = TTestTxConfig::SchemeShard;
         ui64 TxId = 100;
         NKikimr::TPathId Owner;

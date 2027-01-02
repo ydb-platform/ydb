@@ -100,7 +100,7 @@ private:
 
 class TSourceIdWriter {
 public:
-    explicit TSourceIdWriter(ESourceIdFormat format);
+    TSourceIdWriter();
 
     const TSourceIdMap& GetSourceIdsToWrite() const {
         return Registrations;
@@ -124,10 +124,8 @@ public:
 private:
     static void FillRawData(const TSourceIdInfo& sourceIdInfo, TBuffer& data);
     static void FillProtoData(const TSourceIdInfo& sourceIdInfo, TBuffer& data);
-    static TKeyPrefix::EMark FormatToMark(ESourceIdFormat format);
 
 private:
-    const ESourceIdFormat Format;
     TSourceIdMap Registrations;
     THashSet<TString> Deregistrations;
 

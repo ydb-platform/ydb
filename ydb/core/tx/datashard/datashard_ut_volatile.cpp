@@ -4416,7 +4416,6 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
     Y_UNIT_TEST(VolatileTransactionWithTopicParticipant) {
         NKikimrPQ::TPQConfig pqConfig;
         pqConfig.SetEnabled(true);
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         pqConfig.SetCheckACL(false);
         pqConfig.SetRequireCredentialsInNewProtocol(false);

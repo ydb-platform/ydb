@@ -410,7 +410,6 @@ Y_UNIT_TEST_SUITE(EraseRowsTests) {
 
         NKikimrPQ::TPQConfig pqConfig;
         pqConfig.SetEnabled(true);
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         pqConfig.SetMaxReadCookies(10);
         pqConfig.AddClientServiceType()->SetName("data-streams");
@@ -2067,7 +2066,6 @@ tkey = 100, key = 4
 
         TPortManager pm;
         NKikimrPQ::TPQConfig pqConfig;
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         TServerSettings serverSettings(pm.GetPort(2134), {}, pqConfig);
         serverSettings
@@ -2156,7 +2154,6 @@ tkey = 100, key = 4
 
         TPortManager pm;
         NKikimrPQ::TPQConfig pqConfig;
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         TServerSettings settings(pm.GetPort(2134), {}, pqConfig);
         settings.SetDomainName("Root").SetUseRealThreads(false)
@@ -2238,7 +2235,6 @@ tkey = 100, key = 4
         TPortManager pm;
         NKikimrPQ::TPQConfig pqConfig;
         pqConfig.SetEnabled(true);
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         pqConfig.SetMaxReadCookies(10);
         pqConfig.SetCheckACL(false);
@@ -2354,7 +2350,6 @@ tkey = 100, key = 4
 
         TPortManager pm;
         NKikimrPQ::TPQConfig pqConfig;
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         TServerSettings settings(pm.GetPort(2134), {}, pqConfig);
         settings.SetDomainName("Root").SetUseRealThreads(false)

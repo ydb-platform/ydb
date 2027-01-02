@@ -1877,7 +1877,6 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         TPortManager portManager;
         NKikimrPQ::TPQConfig pqConfig;
         pqConfig.SetEnabled(true);
-        pqConfig.SetEnableProtoSourceIdInfo(true);
         pqConfig.SetTopicsAreFirstClassCitizen(true);
         pqConfig.SetMaxReadCookies(10);
         pqConfig.AddClientServiceType()->SetName("data-streams");

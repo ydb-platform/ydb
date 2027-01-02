@@ -1,6 +1,6 @@
 # JSON-индексы
 
-JSON-индексы — это разновидность вторичного индекса, реализованная поверх [инвертированного индекса](https://ru.wikipedia.org/wiki/Инвертированный_индекс), которая ускоряет фильтрацию строк таблицы по условиям, накладываемым на содержимое колонок типа `Json` и `JsonDocument`. Индекс задействуется, если в предикате `WHERE` используются функции [JSON_EXISTS](../yql/reference/builtins/json.md) и [JSON_VALUE](../yql/reference/builtins/json.md) с выражениями [JsonPath](../yql/reference/builtins/json.md#jsonpath). В отличие от традиционных вторичных индексов, оптимизированных для поиска по равенству или диапазону отдельных колонок таблицы, JSON-индекс работает с произвольными путями внутри JSON-документа.
+JSON-индекс представляет собой вторичный индекс на основе [инвертированного индекса](https://ru.wikipedia.org/wiki/Инвертированный_индекс). Он ускоряет поиск по содержимому колонок типа `Json` и `JsonDocument`. Запрос может использовать индекс, если в `WHERE` есть подходящий предикат с [JSON_EXISTS](../yql/reference/builtins/json.md) или [JSON_VALUE](../yql/reference/builtins/json.md) и выражением [JsonPath](../yql/reference/builtins/json.md#jsonpath).
 
 Общее описание поиска по JSON и устройства инвертированного индекса по путям JSON-документа см. в разделе [{#T}](../concepts/query_execution/json_search.md).
 
@@ -61,16 +61,15 @@ JSON-индексы автоматически поддерживаются пр
 
 Пакетные операции (`BATCH UPDATE` и `BATCH DELETE`) для таблиц с JSON-индексами не поддерживаются. При попытке выполнения такого запроса над таблицей, для которой создан JSON-индекс, этот запрос будет отклонен, в приложение будет возвращена соответствующая ошибка, а данные останутся в неизменном состоянии.
 
-Кроме того, для таблиц с JSON-индексами не поддерживается:
+Вызов `BulkUpsert` для таблицы с JSON-индексом завершается ошибкой.
 
-* массовая загрузка данных через вызов `BulkUpsert` — запрошенная операция будет отклонена с соответствующим сообщением об ошибке;
-* автоматическое удаление строк по [TTL](../concepts/ttl.md) — будут возвращены ошибки при попытке создать таблицу одновременно с TTL-политикой и JSON-индексом, а также при попытке получить такое сочетание свойств через команды `ALTER TABLE`.
+Для таблицы с JSON-индексом можно настроить [TTL](../concepts/ttl.md). Когда TTL удаляет строку, {{ ydb-short-name }} удаляет и соответствующие записи из JSON-индекса.
 
 ## Поддерживаемые предикаты {#predicates}
 
 Для выполнения через JSON-индексы поддерживаются только выражения на основе функций `JSON_EXISTS` и `JSON_VALUE` в блоке `WHERE`, объединённые операторами `AND` / `OR` по правилам ниже.
 
-В секции `PASSING` также поддерживаются параметры типа `Json`, в том числе массивы искомых значений. См. [пример запроса](../yql/reference/syntax/select/json_index.md#json-parameters).
+В условиях равенства внутри JsonPath можно использовать параметры типа `Json`, переданные через `PASSING`, в том числе массивы искомых значений. См. [пример запроса](../yql/reference/syntax/select/json_index.md#json-parameters).
 
 ### JSON_EXISTS {#json-exists}
 
@@ -79,9 +78,6 @@ JSON-индексы автоматически поддерживаются пр
 **Разрешено:**
 
 ```yql
--- Корень документа (значение не NULL)
-WHERE JSON_EXISTS(doc, '$')
-
 -- Цепочка ключей; индексы массивов «прозрачны»
 WHERE JSON_EXISTS(doc, '$.user.name')
 WHERE JSON_EXISTS(doc, '$.items[*].sku')
@@ -90,7 +86,7 @@ WHERE JSON_EXISTS(doc, '$.items[0 to last].active')
 -- Фильтр ? (...) — предикаты внутри фильтра допустимы
 WHERE JSON_EXISTS(doc, '$.items ? (@.price == 100)')
 WHERE JSON_EXISTS(doc, '$.items ? (@.qty >= 1 && @.qty <= 10)')
-WHERE JSON_EXISTS(doc, '$.items ? (@.tag == $t)' PASSING "sale" AS t)
+WHERE JSON_EXISTS(doc, '$.items ? (@.tag == $t)' PASSING "sale"u AS t)
 
 -- Методы JsonPath (путь индексируется до метода; точную проверку выполняет пост-фильтр)
 WHERE JSON_EXISTS(doc, '$.value.type()')
@@ -104,6 +100,9 @@ WHERE JSON_EXISTS(doc, '$.a') OR JSON_EXISTS(doc, '$.b')
 **Примеры предикатов, которые нельзя использовать для поиска по индексу:**
 
 ```yql
+-- Проверка только корня документа
+WHERE JSON_EXISTS(doc, '$')
+
 -- Предикаты сравнения на верхнем уровне пути (вне ? (...))
 WHERE JSON_EXISTS(doc, '$.key == 10')
 WHERE JSON_EXISTS(doc, 'exists($.key)')
@@ -130,9 +129,7 @@ WHERE JSON_EXISTS(doc, '1')
 
 ### JSON_VALUE {#json-value}
 
-Извлечение скалярного значения с обязательным `RETURNING <тип>`.
-
-Для сравнения значения через `JSON_VALUE` всегда нужно указывать `RETURNING` с нужным типом. По умолчанию `JSON_VALUE` возвращает тип `Utf8`, что во время выполнения запроса приводит к некорректному сравнению — значения разных типов сравниваются как строки:
+`JSON_VALUE` извлекает скалярное значение. Для использования вызова в поиске по JSON-индексу укажите тип результата в `RETURNING`. Без `RETURNING` функция возвращает `Utf8`, поэтому сравнение может дать одинаковый результат для исходных значений разных типов.
 
 ```yql
 $tmp = Json(@@["1", 1]@@);
@@ -150,8 +147,9 @@ WHERE JSON_VALUE(doc, '$.user.age' RETURNING Int32) = 25
 WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = true
 WHERE JSON_VALUE(doc, '$.name' RETURNING Utf8) = "Alice"u
 
--- Неявное сравнение с true для Bool
+-- Положительная проверка Bool
 WHERE JSON_VALUE(doc, '$.active' RETURNING Bool)
+WHERE JSON_VALUE(doc, '$.active' RETURNING Bool) != false
 
 -- Параметры
 WHERE JSON_VALUE(doc, '$.user.id' RETURNING Int64) = $id
@@ -170,12 +168,12 @@ WHERE JSON_VALUE(doc, '$.status' RETURNING Utf8) IN ("open"u, "pending"u)
 WHERE JSON_VALUE(doc, '$.status' RETURNING Utf8) IN $status_list
 
 -- PASSING для переменных JsonPath
-WHERE JSON_VALUE(doc, '$.x ? (@.y == $v)' RETURNING Int64 PASSING 42 AS v) = 10
+WHERE JSON_VALUE(doc, '$.x ? (@.y == $v).score' PASSING 42 AS v RETURNING Int64) = 10
 
 -- Предикаты JsonPath внутри пути.
 -- В отличие от JSON_EXISTS, разрешены предикаты на верхнем уровне.
-WHERE JSON_VALUE(doc, '$.user ? (@.role == "admin")' RETURNING Utf8) = "ok"u
-WHERE JSON_VALUE(doc, '$.code starts with "A"' RETURNING String) != ""
+WHERE JSON_VALUE(doc, '$.user ? (@.role == "admin").status' RETURNING Utf8) = "ok"u
+WHERE JSON_VALUE(doc, '$.code starts with "A"' RETURNING Bool)
 WHERE JSON_VALUE(doc, 'exists($.meta)' RETURNING Bool)
 
 -- Комбинации AND / OR на одной колонке
@@ -200,14 +198,14 @@ WHERE JSON_VALUE(doc, '$.k' RETURNING Utf8 ERROR ON ERROR) = "x"u
 -- Неподдерживаемый тип данных в RETURNING
 WHERE JSON_VALUE(doc, '$.ts' RETURNING Timestamp) = ...
 
--- RETURNING Bool с операторами сравнения
+-- Неподдерживаемые проверки с RETURNING Bool
 WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) >= true
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = false
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = $flag
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) IN (true, false)
 
 -- IS NULL / IS NOT NULL — семантически противоречат индексу «существования пути»
 WHERE JSON_VALUE(doc, '$.k' RETURNING Utf8) IS NULL
-
--- Сравнение двух JSON_VALUE с разных колонок
-WHERE JSON_VALUE(doc1, '$.k' RETURNING Utf8) = JSON_VALUE(doc2, '$.k' RETURNING Utf8)
 
 -- Вложенные JSON_* в аргументах
 WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
@@ -220,6 +218,8 @@ WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
 {% endnote %}
 
 Предикаты с `ERROR ON EMPTY` или `ERROR ON ERROR` не используются для поиска по индексу: пропуск строк мог бы скрыть ошибки. См. [обработку ошибок](../yql/reference/syntax/select/json_index.md#error-handling).
+
+При сравнении с другой колонкой или с `JSON_VALUE` другой колонки индекс может отобрать строки по пути на индексированной стороне. Само сравнение проверяется после поиска.
 
 ## Ограничения {#limitations}
 

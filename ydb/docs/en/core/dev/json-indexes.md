@@ -1,6 +1,6 @@
 # JSON indexes
 
-JSON indexes are a type of secondary index implemented on top of an [inverted index](https://en.wikipedia.org/wiki/Inverted_index) that speeds up filtering table rows by conditions imposed on the contents of columns of type `Json` and `JsonDocument`. The index is used if the `WHERE` predicate uses the functions [JSON_EXISTS](../yql/reference/builtins/json.md) and [JSON_VALUE](../yql/reference/builtins/json.md) with [JsonPath](../yql/reference/builtins/json.md#jsonpath) expressions. Unlike traditional secondary indexes optimized for equality or range searches on individual table columns, a JSON index works with arbitrary paths within a JSON document.
+A JSON index is a secondary index based on an [inverted index](https://en.wikipedia.org/wiki/Inverted_index). It speeds up searches over the contents of `Json` and `JsonDocument` columns. A query can use a JSON index if its `WHERE` clause contains a supported predicate with [JSON_EXISTS](../yql/reference/builtins/json.md) or [JSON_VALUE](../yql/reference/builtins/json.md) and a [JsonPath](../yql/reference/builtins/json.md#jsonpath) expression.
 
 For a general description of JSON search and the structure of an inverted index on JSON document paths, see the [{#T}](../concepts/query_execution/json_search.md) section.
 
@@ -61,10 +61,9 @@ JSON indexes are automatically maintained when data is modified and are updated 
 
 Batch operations (`BATCH UPDATE` and `BATCH DELETE`) are not supported for tables with JSON indexes. When attempting to execute such a query on a table for which a JSON index has been created, the query will be rejected, a corresponding error will be returned to the application, and the data will remain unchanged.
 
-Additionally, tables with JSON indexes do not support:
+A `BulkUpsert` call on a table with a JSON index fails.
 
-* bulk data loading via a `BulkUpsert` call — the requested operation will be rejected with a corresponding error message;
-* automatic deletion of rows by [TTL](../concepts/ttl.md) — errors are returned when attempting to create a table with both a TTL policy and a JSON index, as well as when trying to retrieve such a combination of properties using the `ALTER TABLE` commands.
+You can configure [TTL](../concepts/ttl.md) for a table with a JSON index. When TTL deletes a row, {{ ydb-short-name }} also removes the corresponding entries from the JSON index.
 
 ## Supported predicates {#predicates}
 
@@ -72,7 +71,7 @@ For execution via JSON indexes, only expressions based on the `JSON_EXISTS` and 
 
 Predicates with `ERROR ON ERROR` in `JSON_EXISTS`, as well as with `ERROR ON EMPTY` or `ERROR ON ERROR` in `JSON_VALUE`, are not used for searching via a JSON index, because when searching via the index some table rows are not read, and an error on such a row may go unnoticed. If another condition in `AND` allows the index to be used, the condition with the `ERROR` handler is checked by post-filter.
 
-The `PASSING` clause also supports parameters of type `Json`, including arrays of values to match. See the [query example](../yql/reference/syntax/select/json_index.md#json-parameters).
+Equality conditions inside JsonPath can use `Json` parameters passed through `PASSING`, including arrays of values to match. See the [query example](../yql/reference/syntax/select/json_index.md#json-parameters).
 
 ### JSON_EXISTS {#json-exists}
 
@@ -81,9 +80,6 @@ Checking the existence of a path or value inside a JsonPath filter.
 **Allowed:**
 
 ```yql
--- Document root (value not NULL)
-WHERE JSON_EXISTS(doc, '$')
-
 -- Key chain; array indexes are 'transparent'
 WHERE JSON_EXISTS(doc, '$.user.name')
 WHERE JSON_EXISTS(doc, '$.items[*].sku')
@@ -92,7 +88,7 @@ WHERE JSON_EXISTS(doc, '$.items[0 to last].active')
 -- Filter ? (...) — predicates inside the filter are allowed
 WHERE JSON_EXISTS(doc, '$.items ? (@.price == 100)')
 WHERE JSON_EXISTS(doc, '$.items ? (@.qty >= 1 && @.qty <= 10)')
-WHERE JSON_EXISTS(doc, '$.items ? (@.tag == $t)' PASSING "sale" AS t)
+WHERE JSON_EXISTS(doc, '$.items ? (@.tag == $t)' PASSING "sale"u AS t)
 
 -- JsonPath methods (path is indexed up to the method; exact check is performed by post-filter)
 WHERE JSON_EXISTS(doc, '$.value.type()')
@@ -107,6 +103,9 @@ WHERE JSON_EXISTS(doc, '$.a') OR JSON_EXISTS(doc, '$.b')
 **Examples of predicates that cannot be used for index lookup:**
 
 ```yql
+-- Document root check alone
+WHERE JSON_EXISTS(doc, '$')
+
 -- Comparison predicates at the top level of the path (outside ? (...))
 WHERE JSON_EXISTS(doc, '$.key == 10')
 WHERE JSON_EXISTS(doc, 'exists($.key)')
@@ -131,19 +130,9 @@ The `JSON_EXISTS` function returns `true` for any non-empty JsonPath result. The
 
 {% endnote %}
 
-A parameter of type `Json` from the `PASSING` section can be used in an equality condition:
-
-```yql
-WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == $values)' PASSING $values AS values)
-```
-
-When an array is passed in `$values`, the equality comparison `@ == $values` in `lax` mode (the default) looks for a match with any element of the array. For such a condition, the JSON index at runtime searches for rows by the individual values of the parameter and combines the results via `OR`. This allows a single query to search for an intersection with an array of any length. Duplicate values do not create duplicate rows, and an empty array returns an empty result. The original JsonPath condition is checked by post-filter.
-
 ### JSON_VALUE {#json-value}
 
-Extracting a scalar value with a required `RETURNING <type>`.
-
-To compare a value using `JSON_VALUE`, you must always specify `RETURNING` with the required type. By default, `JSON_VALUE` returns type `Utf8`, which leads to incorrect comparison during query execution — values of different types are compared as strings:
+`JSON_VALUE` extracts a scalar value. Specify the result type in `RETURNING` to use the call for JSON index lookup. Without `RETURNING`, the function returns `Utf8`, so a comparison can give the same result for source values of different types.
 
 ```yql
 $tmp = Json(@@["1", 1]@@);
@@ -161,8 +150,9 @@ WHERE JSON_VALUE(doc, '$.user.age' RETURNING Int32) = 25
 WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = true
 WHERE JSON_VALUE(doc, '$.name' RETURNING Utf8) = "Alice"u
 
--- Implicit comparison with true for Bool
+-- Positive Bool check
 WHERE JSON_VALUE(doc, '$.active' RETURNING Bool)
+WHERE JSON_VALUE(doc, '$.active' RETURNING Bool) != false
 
 -- Parameters
 WHERE JSON_VALUE(doc, '$.user.id' RETURNING Int64) = $id
@@ -181,12 +171,12 @@ WHERE JSON_VALUE(doc, '$.status' RETURNING Utf8) IN ("open"u, "pending"u)
 WHERE JSON_VALUE(doc, '$.status' RETURNING Utf8) IN $status_list
 
 -- PASSING for JsonPath variables
-WHERE JSON_VALUE(doc, '$.x ? (@.y == $v)' RETURNING Int64 PASSING 42 AS v) = 10
+WHERE JSON_VALUE(doc, '$.x ? (@.y == $v).score' PASSING 42 AS v RETURNING Int64) = 10
 
 -- JsonPath predicates inside the path.
 -- Unlike JSON_EXISTS, predicates at the top level are allowed.
-WHERE JSON_VALUE(doc, '$.user ? (@.role == "admin")' RETURNING Utf8) = "ok"u
-WHERE JSON_VALUE(doc, '$.code starts with "A"' RETURNING String) != ""
+WHERE JSON_VALUE(doc, '$.user ? (@.role == "admin").status' RETURNING Utf8) = "ok"u
+WHERE JSON_VALUE(doc, '$.code starts with "A"' RETURNING Bool)
 WHERE JSON_VALUE(doc, 'exists($.meta)' RETURNING Bool)
 
 -- AND / OR combinations on one column
@@ -211,14 +201,14 @@ WHERE JSON_VALUE(doc, '$.k' RETURNING Utf8 ERROR ON ERROR) = "x"u
 -- Unsupported data type in RETURNING
 WHERE JSON_VALUE(doc, '$.ts' RETURNING Timestamp) = ...
 
--- RETURNING Bool with comparison operators
+-- Unsupported checks with RETURNING Bool
 WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) >= true
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = false
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) = $flag
+WHERE JSON_VALUE(doc, '$.flag' RETURNING Bool) IN (true, false)
 
 -- IS NULL / IS NOT NULL — semantically contradict the 'path existence' index
 WHERE JSON_VALUE(doc, '$.k' RETURNING Utf8) IS NULL
-
--- Comparison of two JSON_VALUE from different columns
-WHERE JSON_VALUE(doc1, '$.k' RETURNING Utf8) = JSON_VALUE(doc2, '$.k' RETURNING Utf8)
 
 -- Nested JSON_* in arguments
 WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
@@ -229,6 +219,8 @@ WHERE JSON_VALUE(JSON_QUERY(doc, '$.a'), '$.b' RETURNING Utf8) = "x"
 To check 'value equals `false`' or 'value equals `null`', use a JsonPath filter inside `JSON_EXISTS`, for example `JSON_EXISTS(doc, '$.k ? (@ == false)')` or `JSON_EXISTS(doc, '$.k ? (@ == null)')`, not `JSON_VALUE(...) IS NULL`.
 
 {% endnote %}
+
+For a comparison with another column or with `JSON_VALUE` on another column, the index can find candidate rows using the path on the indexed side. The query checks the comparison after the lookup.
 
 ## Limitations {#limitations}
 

@@ -36,7 +36,7 @@ CREATE TABLE documents (
 )
 ```
 
-В этом примере создаётся таблица `documents` с JSON-индексом `json_idx` по колонке `payload`. Индекс будет использоваться запросами, в предикате `WHERE` которых содержатся вызовы `JSON_EXISTS` или `JSON_VALUE` по колонке `payload`.
+В примере создаётся таблица `documents` с JSON-индексом `json_idx` по колонке `payload`. Индекс может использоваться для [поддерживаемых предикатов](../../../../dev/json-indexes.md#predicates) с `JSON_EXISTS` или `JSON_VALUE` по колонке `payload`.
 
 ## Пример с колонкой фильтрации {#filtered}
 

@@ -515,13 +515,13 @@ private:
         modifyScheme->SetAllowAccessToPrivatePaths(overridePath.Defined());
         Ydb::StatusIds::StatusCode code;
         TString error;
-        if (!BuildAlterTableModifyScheme(overridePath.GetOrElse(TablePath), req, modifyScheme, Profiles, ResolvedPathId, code, error)) {
+        if (!BuildAlterTableForExpressionValidation(overridePath.GetOrElse(TablePath), req, modifyScheme, Profiles, ResolvedPathId, code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
         }
 
-        ctx.Send(MakeTxProxyID(), proposeRequest.release());
+        ProposeTransaction(std::move(proposeRequest), ctx);
     }
 
     ui64 TxId = 0;
@@ -536,6 +536,8 @@ private:
     NKikimrForcedCompaction::TForcedCompactionSettings ForcedCompactionSettings;
     NKikimrSetColumnConstraint::TSetColumnConstraintSettings SetColumnConstraintSettings;
 };
+
+static_assert(std::is_base_of_v<TRpcTableOperationRequestActor<TAlterTableRPC, TEvAlterTableRequest>, TAlterTableRPC>);
 
 void DoAlterTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TAlterTableRPC(p.release()));

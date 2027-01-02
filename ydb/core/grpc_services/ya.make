@@ -30,6 +30,7 @@ SRCS(
     rpc_copy_tables.cpp
     rpc_create_coordination_node.cpp
     rpc_create_table.cpp
+    rpc_table_expression_preparation.cpp
     rpc_describe_coordination_node.cpp
     rpc_describe_external_data_source.cpp
     rpc_describe_external_table.cpp
@@ -201,6 +202,7 @@ PEERDIR(
     ydb/core/fq/libs/audit
     ydb/core/fq/libs/control_plane_proxy/events
     ydb/core/fq/libs/events
+    ydb/core/grpc_services/alter_expression_validation
     ydb/core/grpc_services/base
     ydb/core/grpc_services/cancelation
     ydb/core/grpc_services/counters
@@ -209,10 +211,12 @@ PEERDIR(
     ydb/core/health_check
     ydb/core/io_formats/ydb_dump
     ydb/core/kesus/tablet
+    ydb/core/kqp/common/column_expression_validation
     ydb/core/kqp/common/events
     ydb/core/kqp/common/simple
     ydb/core/kqp/common/stats
     ydb/core/kqp/executer_actor/shards_resolver
+    ydb/core/kqp/gateway/utils
     ydb/core/kqp/query_plan
     ydb/core/kqp/script_executions/common
     ydb/core/local_indexes/bloom
@@ -277,6 +281,7 @@ ENDIF()
 END()
 
 RECURSE(
+    alter_expression_validation
     base
     counters
     local_grpc

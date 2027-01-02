@@ -9,6 +9,7 @@
 #include <ydb/core/kqp/gateway/actors/scheme.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <ydb/core/kqp/ut/common/kqp_simulated_tenant_ut.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -7837,47 +7838,6 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             UNIT_ASSERT_VALUES_EQUAL_C(setDatabase.GetStatus(), EStatus::SUCCESS, setDatabase.GetIssues().ToString());
             verifyOverride(true);
         }
-    }
-
-    // Tests::TTenants::CreateTenant blocks the test thread on futures that only the
-    // dispatching test thread itself can complete when the runtime is simulated, so the
-    // same steps are driven through the runtime here.
-    void CreateTenantInSimulatedRuntime(TTestActorRuntime& runtime, Tests::TTenants& tenants,
-        const TString& path, const TString& poolKind)
-    {
-        using TEvCreateDatabaseRequest = NGRpcService::TGrpcRequestOperationCall<
-            Ydb::Cms::CreateDatabaseRequest, Ydb::Cms::CreateDatabaseResponse>;
-
-        Ydb::Cms::CreateDatabaseRequest request;
-        request.set_path(path);
-        auto* storage = request.mutable_resources()->add_storage_units();
-        storage->set_unit_kind(poolKind);
-        storage->set_count(1);
-
-        auto response = runtime.WaitFuture(NRpcService::DoLocalRpc<TEvCreateDatabaseRequest>(
-            std::move(request), "", "", runtime.GetActorSystem(0)));
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.DebugString());
-
-        tenants.Run(path, 1);
-
-        const auto sender = runtime.AllocateEdgeActor();
-        Ydb::Cms::GetDatabaseStatusResult status;
-        for (ui32 attempt = 0; attempt < 300; ++attempt) {
-            auto statusRequest = std::make_unique<NConsole::TEvConsole::TEvGetTenantStatusRequest>();
-            statusRequest->Record.MutableRequest()->set_path(path);
-            runtime.SendToPipe(MakeConsoleID(), sender, statusRequest.release(), 0, GetPipeConfigWithRetries());
-
-            auto reply = runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvGetTenantStatusResponse>(sender, TDuration::Seconds(30));
-            UNIT_ASSERT_C(reply, "No status of the database " << path);
-            reply->Get()->Record.GetResponse().operation().result().UnpackTo(&status);
-            if (status.state() == Ydb::Cms::GetDatabaseStatusResult::RUNNING) {
-                return;
-            }
-
-            runtime.SimulateSleep(TDuration::MilliSeconds(100));
-        }
-
-        UNIT_FAIL("The database " << path << " is not running: " << status.DebugString());
     }
 
     using TDetailedCountersRegistrations = THashMap<std::pair<ui32, TString>, TIntrusivePtr<NSysView::IDbDetailedCounters>>;

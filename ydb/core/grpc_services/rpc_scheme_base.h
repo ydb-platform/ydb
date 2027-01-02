@@ -2,16 +2,30 @@
 #include "defs.h"
 
 #include "rpc_deferrable.h"
+#include "rpc_table_expression_preparation.h"
 
 #include <ydb/core/ydb_convert/tx_proxy_status.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
+#include <type_traits>
+
+namespace Ydb::Table {
+class CreateTableRequest;
+class AlterTableRequest;
+}
+
 namespace NKikimr::NGRpcService {
 
 template <typename TDerived, typename TRequest>
-class TRpcSchemeRequestActor : public TRpcOperationRequestActor<TDerived, TRequest> {
+using TRpcSchemeOperationActor = std::conditional_t<
+    std::is_same_v<typename TRequest::TRequest, Ydb::Table::CreateTableRequest> ||
+    std::is_same_v<typename TRequest::TRequest, Ydb::Table::AlterTableRequest>,
+    TRpcTableOperationRequestActor<TDerived, TRequest>, TRpcOperationRequestActor<TDerived, TRequest>>;
+
+template <typename TDerived, typename TRequest>
+class TRpcSchemeRequestActor : public TRpcSchemeOperationActor<TDerived, TRequest> {
 protected:
-    using TBase = TRpcOperationRequestActor<TDerived, TRequest>;
+    using TBase = TRpcSchemeOperationActor<TDerived, TRequest>;
 
 public:
     TRpcSchemeRequestActor(IRequestOpCtx* request)

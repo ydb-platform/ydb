@@ -26,16 +26,6 @@ using namespace NActors;
 
 static const ui32 MAX_DEFERRED_EVENTS_PER_DATABASE = 100;
 
-TString DatabaseFromDomain(const TAppData* appdata = AppData()) {
-    auto dinfo = appdata->DomainsInfo;
-    if (!dinfo)
-        ythrow yexception() << "Invalid DomainsInfo ptr";
-    if (!dinfo->Domain)
-        ythrow yexception() << "No Domain defined";
-
-    return TString("/") + dinfo->GetDomain()->Name;
-}
-
 struct TDatabaseInfo {
     THolder<TSchemeBoardEvents::TEvNotifyUpdate> SchemeBoardResult;
     TIntrusivePtr<TSecurityObject> SecurityObject;
@@ -401,7 +391,7 @@ void TGRpcRequestProxyImpl::Bootstrap(const TActorContext& ctx) {
     Counters = CreateGRpcProxyCounters(AppData()->Counters);
     InitializeGRpcProxyDbCountersRegistry(ctx.ActorSystem());
 
-    RootDatabase = DatabaseFromDomain();
+    RootDatabase = DatabaseFromDomain(AppData(ctx));
     Y_ABORT_UNLESS(!RootDatabase.empty());
     Databases.try_emplace(RootDatabase);
     DoStartUpdate(RootDatabase);

@@ -432,7 +432,7 @@ private:
 
         tableDesc->SetName(name);
 
-        if (!FillColumnDescription(*tableDesc, req->columns(), code, error)) {
+        if (!FillColumnsForExpressionValidation(*tableDesc, req->columns(), code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -515,12 +515,14 @@ private:
             );
         }
 
-        ctx.Send(MakeTxProxyID(), proposeRequest.release());
+        ProposeTransaction(std::move(proposeRequest), ctx);
     }
 
 private:
     TTableProfiles Profiles;
 };
+
+static_assert(std::is_base_of_v<TRpcTableOperationRequestActor<TCreateTableRPC, TEvCreateTableRequest>, TCreateTableRPC>);
 
 void DoCreateTableRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TCreateTableRPC(p.release()));

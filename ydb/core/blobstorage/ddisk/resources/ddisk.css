@@ -1,0 +1,459 @@
+/* Overview */
+.ddisk-status {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+    margin: 16px 0;
+}
+
+.ddisk-status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    white-space: nowrap;
+}
+
+.ddisk-status .ddisk-state,
+.ddisk-backend {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-weight: 600;
+}
+
+.ddisk-status .ddisk-state:before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    margin-right: 6px;
+}
+
+.ddisk-status .ddisk-state-ready {
+    background: #eaf5ee;
+    color: #23733c;
+}
+
+.ddisk-status .ddisk-state-broken {
+    background: #fce9e9;
+    color: #ac2929;
+}
+
+.ddisk-status .ddisk-state-pending {
+    background: #fff2d8;
+    color: #805400;
+}
+
+.ddisk-status .ddisk-state-unknown {
+    background: #eee;
+    color: #666;
+}
+
+.ddisk-backend {
+    background: #eef2f6;
+    color: #43566b;
+}
+
+.ddisk-uptime {
+    margin-left: auto;
+    color: #666;
+}
+
+.ddisk-uptime-value {
+    color: #333;
+    font-variant-numeric: tabular-nums;
+}
+
+.ddisk-operation-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.ddisk-operation-heading span {
+    color: #777;
+    font-size: 12px;
+}
+
+.ddisk-operation-rates td:not(:first-child),
+.ddisk-operation-rates th:not(:first-child) {
+    text-align: right;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Diagnostics */
+.ddisk-diagnostics {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 42px;
+}
+
+.ddisk-diagnostics .ddisk-state {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+}
+
+.ddisk-diagnostics .ddisk-state-ready {
+    background: #eaf5ee;
+    color: #23733c;
+}
+
+.ddisk-diagnostics .ddisk-state-broken {
+    background: #fbeaea;
+    color: #a33;
+}
+
+.ddisk-diagnostics .ddisk-state-pending {
+    background: #fff4dc;
+    color: #856017;
+}
+
+.ddisk-diagnostics .ddisk-state-unknown {
+    background: #eee;
+    color: #666;
+}
+
+.ddisk-diagnostics section {
+    margin-bottom: 30px;
+}
+
+.ddisk-diagnostics h3 {
+    margin-top: 0;
+}
+
+.ddisk-diagnostics h4 {
+    font-size: 13px;
+    color: #777;
+    margin-top: 18px;
+}
+
+.ddisk-diagnostics table {
+    table-layout: fixed;
+}
+
+.ddisk-diagnostics td {
+    overflow-wrap: anywhere;
+}
+
+.ddisk-diagnostics td:last-child {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    width: 35%;
+}
+
+.ddisk-diagnostics .ddisk-identity td:last-child {
+    width: 57%;
+}
+
+@media (max-width: 767px) {
+    .ddisk-diagnostics {
+        grid-template-columns: 1fr;
+        gap: 0;
+    }
+}
+
+/* Operations */
+.ddisk-operation-table td:not(:first-child),
+.ddisk-operation-table th:not(:first-child) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.ddisk-operation-swatch {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    margin-right: 7px;
+}
+
+.ddisk-waiting-requests td:last-child {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.ddisk-waiting-columns {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 30px;
+}
+
+@media (max-width: 700px) {
+    .ddisk-waiting-columns {
+        grid-template-columns: 1fr;
+        gap: 0;
+    }
+}
+
+/* Space and history */
+.ddisk-space-summary {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.ddisk-space-details {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 30px;
+    margin-top: 24px;
+}
+
+.ddisk-space-details > section {
+    min-width: 0;
+}
+
+.ddisk-space-details .ddisk-memory-history {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.ddisk-space-details h3 {
+    margin-top: 0;
+}
+
+.ddisk-space-title {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.ddisk-space-title > span,
+.ddisk-space-unit {
+    color: #777;
+    font-size: 12px;
+}
+
+.ddisk-space-details td:not(:first-child),
+.ddisk-space-details th:not(:first-child) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.ddisk-space-details td:not(:first-child) {
+    white-space: nowrap;
+}
+
+.ddisk-space-resource td:first-child:before {
+    content: '';
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    margin-right: 8px;
+}
+
+.ddisk-space-resource-data td:first-child:before {
+    background: #377bba;
+}
+
+.ddisk-space-resource-integrity td:first-child:before {
+    background: #9e79bd;
+}
+
+.ddisk-space-resource-pb td:first-child:before {
+    background: #5caaa5;
+}
+
+.ddisk-space-resource-reserve td:first-child:before {
+    background: #d4d7dc;
+}
+
+.ddisk-space-total {
+    font-weight: 600;
+}
+
+.ddisk-space-processes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 22px;
+    color: #777;
+    margin-top: 14px;
+}
+
+.ddisk-space-processes strong {
+    color: #333;
+    margin-left: 5px;
+}
+
+@media (max-width: 767px) {
+    .ddisk-space-details {
+        grid-template-columns: 1fr;
+    }
+}
+
+.ddisk-memory-history {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 30px;
+}
+
+.ddisk-memory-history > section {
+    min-width: 0;
+}
+
+.ddisk-memory-values {
+    display: flex;
+    justify-content: space-between;
+    color: #777;
+    font-size: 12px;
+}
+
+.ddisk-memory-values strong {
+    color: #333;
+}
+
+@media (max-width: 767px) {
+    .ddisk-memory-history {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Tablets */
+.ddisk-tablet-resources {
+    position: relative;
+    margin-top: 22px;
+}
+
+.ddisk-share-head {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin: 20px 0 10px;
+}
+
+.ddisk-share-head strong {
+    font-size: 16px;
+}
+
+.ddisk-share-total {
+    margin-left: auto;
+}
+
+.ddisk-tablet-resources .tablet-stats td:not(:first-child),
+.ddisk-tablet-resources .tablet-stats th:not(:first-child) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.ddisk-tablet-resources .tablet-stats {
+    margin-top: 18px;
+}
+
+.ddisk-share-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 7px;
+}
+
+.ddisk-tablet-resources tr.share-highlight {
+    background: #f1f4f8;
+}
+
+.ddisk-tablet-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 24px;
+}
+
+.ddisk-tablet-search input[type=text] {
+    max-width: 310px;
+    width: 100%;
+}
+
+.ddisk-tablet-pages {
+    display: flex;
+    gap: 20px;
+    justify-content: flex-end;
+}
+
+/* Tablet details */
+.ddisk-tablet h2 {
+    overflow-wrap: anywhere;
+}
+
+.ddisk-tablet-tabs {
+    display: flex;
+    border-bottom: 1px solid #ddd;
+    margin: 20px 0;
+}
+
+.ddisk-tablet-tabs a {
+    padding: 10px 16px;
+    border: 1px solid transparent;
+    border-radius: 4px 4px 0 0;
+    margin-bottom: -1px;
+}
+
+.ddisk-tablet-tabs a[aria-selected=true] {
+    color: #333;
+    background: #fff;
+    border-color: #ddd;
+    border-bottom-color: #fff;
+}
+
+.ddisk-tablet-panel[hidden] {
+    display: none;
+}
+
+.ddisk-tablet-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 24px;
+}
+
+.ddisk-tablet-summary {
+    padding-bottom: 18px;
+    border-bottom: 1px solid #ddd;
+}
+
+.ddisk-tablet-fields {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.ddisk-tablet-fields > div {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+    margin: 5px 0;
+}
+
+.ddisk-tablet-fields dt {
+    font-weight: normal;
+    color: #666;
+}
+
+.ddisk-tablet-fields dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.ddisk-connection-type {
+    display: inline-block;
+    background: #eef2f5;
+    border-radius: 3px;
+    padding: 2px 7px;
+    margin-right: 6px;
+}
+
+@media (max-width: 600px) {
+    .ddisk-tablet-grid {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+    }
+}

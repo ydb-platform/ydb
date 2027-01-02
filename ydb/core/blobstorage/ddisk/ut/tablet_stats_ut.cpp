@@ -1,3 +1,5 @@
+#include "mon_component_test.h"
+#include <ydb/core/blobstorage/ddisk/ddisk_mon.h>
 #include <ydb/core/blobstorage/ddisk/tablet_stats.h>
 #include <ydb/core/blobstorage/ddisk/tablet_stats_actor.h>
 #include <ydb/core/util/actorsys_test/testactorsys.h>
@@ -373,6 +375,223 @@ Y_UNIT_TEST_SUITE(TDDiskTabletStats) {
         UNIT_ASSERT(info.StatsIops == 0);
         UNIT_ASSERT(info.StatsBytesPerSecond == 0);
         runtime.Stop();
+    }
+
+    Y_UNIT_TEST(ActorSharesPaginationSearchAndOther) {
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        auto owner = runtime.AllocateEdgeActor(1);
+        auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
+        for (ui64 first = 1; first <= 201; first += 100) {
+            auto batch = NActors::MakeEventUnique<TEvTabletStatsBatch>();
+            for (ui64 id = first; id < first + 100; ++id) {
+                TTabletStatsSample sample;
+                sample.TabletId = id;
+                sample.Chunks = 301 - id;
+                sample.Current[0] = {id >= 121 && id <= 150 ? 1000 + id : id, id * 4096};
+                sample.Elapsed = TDuration::Seconds(2);
+                batch->Samples.push_back(sample);
+            }
+            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+            runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
+            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+            runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
+        }
+        auto pageSender = runtime.AllocateEdgeActor(1);
+        auto page = [&](TDDiskMonQuery query) {
+            auto request = NActors::MakeEventUnique<TEvGetTabletStatsSnapshot>();
+            request->Query.SearchTabletId = query.SearchTabletId;
+            request->Query.StatsSelectedTabletId = query.StatsSelectedTabletId;
+            request->Query.AfterTabletId = query.AfterTabletId;
+            request->Query.StatsOther = query.StatsOther;
+            runtime.Send(IEventHandle::Create(actor, pageSender, request.release(), 0, 71), 1);
+            auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStatsSnapshot>(pageSender, false);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 71);
+            TDDiskMonInfo info;
+            static_cast<TTabletStatsSnapshot&>(info) = std::move(reply->Get()->Info);
+            info.ChunkSize = 1ull << 20;
+            TPersistentBufferMonInfo pb;
+            pb.ChunkSize = info.ChunkSize;
+            pb.PDiskSpace.emplace();
+            pb.PDiskSpace->TotalChunks = pb.PDiskSpace->FreeChunks = 100000;
+            query.Tab = "tablets";
+            return RenderDDiskMonPage(info, &pb, query, {});
+        };
+        auto count = [](const TString& html, TStringBuf needle) {
+            size_t result = 0;
+            for (size_t pos = 0; (pos = html.find(needle, pos)) != TString::npos; pos += needle.size()) {
+                ++result;
+            }
+            return result;
+        };
+        auto row = [](ui64 id) { return "data-tablet-row=\"" + ToString(id) + "\""; };
+        auto first = page({});
+        UNIT_ASSERT_VALUES_EQUAL(TabletBar(first, "iops")["segments"].GetArraySafe().size() - 1, 90);
+        UNIT_ASSERT_VALUES_EQUAL(TabletBar(first, "space")["segments"].GetArraySafe().size() - 5, 90);
+        UNIT_ASSERT_VALUES_EQUAL(count(first, "data-tablet-row="), 100);
+        auto color = [](const TString& html, ui64 id, TStringBuf kind) {
+            auto segment = TabletSegment(html, kind, id);
+            UNIT_ASSERT(!segment.IsNull());
+            return segment["color"].GetString();
+        };
+        std::set<TString> colors;
+        for (ui64 id : {1u, 30u, 271u, 300u}) {
+            UNIT_ASSERT_VALUES_EQUAL(color(first, id, "iops"), color(first, id, "space"));
+        }
+        for (ui64 id = 1; id <= 300; ++id) {
+            if (id <= 30 || (id >= 121 && id <= 150) || id >= 271) {
+                colors.insert(color(first, id, "iops"));
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(colors.size(), 90);
+
+        // All 90 distinct chart leaders precede ordinary rows on the first page.
+        for (ui64 id = 271; id <= 300; ++id) {
+            UNIT_ASSERT(first.find(row(id)) < first.find(row(31)));
+        }
+        for (ui64 id = 1; id <= 30; ++id) {
+            UNIT_ASSERT(first.find(row(id)) < first.find(row(31)));
+        }
+        for (ui64 id = 121; id <= 150; ++id) {
+            UNIT_ASSERT(first.find(row(id)) < first.find(row(31)));
+        }
+        UNIT_ASSERT(first.Contains("afterTabletId=40"));
+        TDDiskMonQuery query;
+        query.AfterTabletId = 40;
+        auto second = page(query);
+        UNIT_ASSERT_VALUES_EQUAL(count(second, "data-tablet-row="), 100);
+        UNIT_ASSERT(second.Contains(row(41)));
+        UNIT_ASSERT(second.Contains(row(170)));
+        UNIT_ASSERT(!second.Contains(row(300)));
+        // Global charts and denominators do not change with pagination.
+        auto bars = [](const TString& html) {
+            auto begin = html.find("<section class=\"ddisk-tablet-resources\"");
+            return html.substr(begin, html.find("<form", begin) - begin);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(bars(first), bars(second));
+        query.AfterTabletId = 170;
+        auto third = page(query);
+        UNIT_ASSERT_VALUES_EQUAL(count(third, "data-tablet-row="), 100);
+        UNIT_ASSERT(third.Contains(row(171)) && third.Contains(row(270)));
+        UNIT_ASSERT(!third.Contains("Next tablets"));
+        query.SearchTabletId = 200;
+        auto found = page(query);
+        UNIT_ASSERT_VALUES_EQUAL(count(found, "data-tablet-row="), 1);
+        UNIT_ASSERT(found.Contains(row(200)));
+        UNIT_ASSERT_VALUES_EQUAL(TabletBar(found, "iops")["segments"].GetArraySafe().size() - 1, 88);
+        UNIT_ASSERT_VALUES_EQUAL(TabletBar(found, "space")["segments"].GetArraySafe().size() - 5, 88);
+        UNIT_ASSERT(!TabletSegment(found, "iops", 200).IsNull());
+        UNIT_ASSERT(found.Contains("highlightTabletId=200"));
+        UNIT_ASSERT_VALUES_EQUAL(color(first, 300, "iops"), color(found, 300, "iops"));
+        query.SearchTabletId = 9999999999999999ull;
+        auto missing = page(query);
+        UNIT_ASSERT(missing.Contains("No data for this tablet on this DDisk"));
+        UNIT_ASSERT_VALUES_EQUAL(count(missing, "data-tablet-row="), 0);
+        query = {};
+        query.StatsOther = "throughput";
+        auto other = page(query);
+        UNIT_ASSERT(!other.Contains(row(300)));
+        UNIT_ASSERT(!other.Contains(row(1)));
+        UNIT_ASSERT(other.Contains(row(31)) && other.Contains(row(160)));
+        UNIT_ASSERT(other.Contains("210 tablets / 100 per page"));
+        UNIT_ASSERT_VALUES_EQUAL(bars(first), bars(other));
+        query.StatsSelectedTabletId = 200;
+        auto selectedOther = page(query);
+        UNIT_ASSERT(!selectedOther.Contains(row(200)));
+        UNIT_ASSERT(selectedOther.Contains("highlightTabletId=200"));
+        auto batch = NActors::MakeEventUnique<TEvTabletStatsBatch>();
+        TTabletStatsSample retired;
+        retired.TabletId = 300;
+        retired.Retired = true;
+        batch->Samples.push_back(retired);
+        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+        runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
+        runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
+        runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+        runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
+        query = {};
+        query.SearchTabletId = 300;
+        UNIT_ASSERT(page(query).Contains("No data for this tablet on this DDisk"));
+        runtime.Stop();
+    }
+
+    Y_UNIT_TEST(ShareSelectionExceedsHalfAndHandlesIdle) {
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        auto owner = runtime.AllocateEdgeActor(1);
+        auto actor = runtime.Register(CreateTabletStatsActor(owner), 1);
+        auto publish = [&](bool idle) {
+            auto batch = NActors::MakeEventUnique<TEvTabletStatsBatch>();
+            for (ui64 id = 0; id < 4; ++id) {
+                TTabletStatsSample sample;
+                sample.TabletId = id;
+                sample.Chunks = id ? 1 : 7;
+                sample.Current[0] = {id ? 10u : 30u, 0};
+                sample.Previous = idle ? sample.Current : decltype(sample.Previous){};
+                sample.Elapsed = TDuration::Seconds(1);
+                batch->Samples.push_back(sample);
+            }
+            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvTabletStatsChanged>()), 1);
+            runtime.WaitForEdgeActorEvent<TEvCollectTabletStats>(owner, false);
+            runtime.Send(IEventHandle::Create(actor, owner, batch.release()), 1);
+            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStats>()), 1);
+            runtime.WaitForEdgeActorEvent<TEvTabletStats>(owner, false);
+        };
+        auto page = [&]() {
+            runtime.Send(IEventHandle::Create(actor, owner, NActors::NewEvent<TEvGetTabletStatsSnapshot>()), 1);
+            auto reply = runtime.WaitForEdgeActorEvent<TEvTabletStatsSnapshot>(owner, false);
+            TDDiskMonInfo info;
+            static_cast<TTabletStatsSnapshot&>(info) = std::move(reply->Get()->Info);
+            info.ChunkSize = 1ull << 20;
+            TPersistentBufferMonInfo pb;
+            pb.ChunkSize = info.ChunkSize;
+            pb.PDiskSpace.emplace();
+            pb.PDiskSpace->TotalChunks = pb.PDiskSpace->FreeChunks = 100000;
+            TDDiskMonQuery query;
+            query.Tab = "tablets";
+            return RenderDDiskMonPage(info, &pb, query, {});
+        };
+        publish(false);
+        auto html = page();
+        // Exactly 50% is not enough: the second largest is selected too.
+        UNIT_ASSERT(!TabletSegment(html, "iops", 0).IsNull());
+        UNIT_ASSERT(!TabletSegment(html, "iops", 3).IsNull());
+        UNIT_ASSERT(!!TabletSegment(html, "iops", 2).IsNull());
+        // Space selects one leader, but must also show the I/O leader separately.
+        UNIT_ASSERT(!TabletSegment(html, "space", 0).IsNull());
+        UNIT_ASSERT(!TabletSegment(html, "space", 3).IsNull());
+        publish(true);
+        auto idle = page();
+        UNIT_ASSERT(idle.Contains("No I/O activity"));
+        UNIT_ASSERT(TabletBar(idle, "iops")["segments"].GetArraySafe().empty());
+        UNIT_ASSERT(!TabletBar(idle, "space")["segments"].GetArraySafe().empty());
+        runtime.Stop();
+    }
+
+    Y_UNIT_TEST(AnalyticsRendersScopeRatesAndTabletLink) {
+        TDDiskMonInfo info;
+        info.StatsAvailable = true;
+        info.ChunkSize = 1 << 20;
+        info.StatsTablets = 1;
+        info.StatsChunks = 2;
+        info.StatsIops = 10;
+        info.StatsBytesPerSecond = 40960;
+        info.CollectedAt = TInstant::Seconds(12);
+        TDDiskMonTabletStats row;
+        row.TabletId = 42;
+        row.Chunks = 2;
+        row.Rates[0] = {10, 40960};
+        row.SampledAt = TInstant::Seconds(11);
+        info.TabletStats.push_back(row);
+        TDDiskMonQuery query;
+        query.Tab = "analytics";
+        auto html = RenderDDiskMonPage(info, nullptr, query, {});
+        UNIT_ASSERT(html.Contains("tabletId=42"));
+        UNIT_ASSERT(html.Contains("40.00 KiB/s"));
+        UNIT_ASSERT(html.Contains("2 (2.00 MiB)"));
+        UNIT_ASSERT(html.Contains("100.0%"));
+        UNIT_ASSERT(!html.Contains("PersistentBuffer unavailable"));
     }
 
     Y_UNIT_TEST(ResourceSnapshotIsBoundedAndSearchable) {

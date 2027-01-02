@@ -20,6 +20,7 @@ SRCS(
     ddisk_actor_checksum_ut.cpp
     ddisk_actor_pdisk_ut.cpp
     ddisk_sync_ut.cpp
+    ddisk_mon_ut.cpp
     integrity_manager_ut.cpp
     persistent_buffer_mon_ut.cpp
     persistent_buffer_restore_ut.cpp

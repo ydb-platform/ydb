@@ -130,24 +130,28 @@ namespace NKikimr::NStorage {
 
             Y_DEBUG_ABORT_UNLESS(config->HasClusterState());
             const auto& clusterState = config->GetClusterState();
+            const auto& prevClusterState = config->GetPrevConfig().GetClusterState();
 
-            // filter out unsynced piles from config (they become synced when they are the part of the quorum)
+            // A pile joining the quorum may restart before it stores the proposed state.
             int maxFullySyncedIndex = -1;
             for (int i = 0; i < history->size(); ++i) {
                 auto *unsyncedPiles = history->Mutable(i)->MutableUnsyncedPiles();
                 for (int j = 0; j < unsyncedPiles->size(); ++j) {
                     const auto unsyncedBridgePileId = TBridgePileId::FromProto(unsyncedPiles,
                         &std::decay_t<decltype(*unsyncedPiles)>::at, j);
-                    if (clusterState.PerPileStateSize() <= unsyncedBridgePileId.GetPileIndex()) {
+                    const auto index = unsyncedBridgePileId.GetPileIndex();
+                    if (clusterState.PerPileStateSize() <= index) {
                         Y_DEBUG_ABORT(); // incorrect per pile state
-                    } else if (NBridge::PileStateTraits(clusterState.GetPerPileState(
-                            unsyncedBridgePileId.GetPileIndex())).RequiresConfigQuorum) {
-                        // this pile is a part of quorum we expect to obtain, so it will be config-synced
+                    } else if (index < prevClusterState.PerPileStateSize() &&
+                            NBridge::PileStateTraits(prevClusterState.GetPerPileState(index)).RequiresConfigQuorum &&
+                            NBridge::PileStateTraits(clusterState.GetPerPileState(index)).RequiresConfigQuorum) {
                         unsyncedPiles->SwapElements(j--, unsyncedPiles->size() - 1);
                         unsyncedPiles->RemoveLast();
                     }
                 }
-                if (unsyncedPiles->empty()) {
+                // The proposed generation cannot yet replace the last committed one.
+                if (unsyncedPiles->empty() &&
+                        history->Get(i).GetClusterState().GetGeneration() <= prevClusterState.GetGeneration()) {
                     maxFullySyncedIndex = i;
                 }
             }

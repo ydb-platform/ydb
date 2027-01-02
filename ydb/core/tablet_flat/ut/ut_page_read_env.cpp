@@ -1178,6 +1178,8 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         UNIT_ASSERT(data);
         executing.CleanupLoan(f.Part->Label, 7);
         UNIT_ASSERT(env.HasChanges());
+        executing.DeferDropGcToTabletDeletion();
+        UNIT_ASSERT(env.DeferDropGc);
         executing.EnableReadMissingReferences();
         const auto missing = pages.Locate(f.Part.Get(), 0, NTable::ELargeObj::Outer);
         UNIT_ASSERT(!missing.Need && !missing.Page);
@@ -1186,6 +1188,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
 
         database.RollbackChanges();
         UNIT_ASSERT(!env.HasChanges());
+        UNIT_ASSERT(!env.DeferDropGc);
         UNIT_ASSERT(pages.TryGetPage(f.Part.Get(), location, {}) == data);
         UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().NewlyPinnedPages, 1);
         UNIT_ASSERT_VALUES_EQUAL(pages.GetStats().NewlyPinnedBytes, location.Size);

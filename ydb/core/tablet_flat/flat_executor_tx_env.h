@@ -369,6 +369,7 @@ namespace NTabletFlatExecutor {
             LoanTxStatus.clear();
             LoanConfirmation.clear();
             AttachedParts.clear();
+            DeferDropGc = false;
         }
 
     protected: /* IExecuting, tx stage func implementation */
@@ -432,10 +433,16 @@ namespace NTabletFlatExecutor {
             LoanConfirmation.insert(std::make_pair(bundle, TLoanConfirmation{borrow}));
         }
 
+        void DeferDropGcToTabletDeletion() override {
+            DeferDropGc = true;
+        }
+
     protected:
         NTable::TDatabase& DB;
 
     public:
+        bool DeferDropGc = false;
+
         /*_ Pending database snapshots      */
 
         TMap<ui32, TSnapshot> MakeSnap;

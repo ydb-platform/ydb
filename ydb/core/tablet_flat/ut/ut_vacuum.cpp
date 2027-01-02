@@ -138,13 +138,22 @@ private:
 };
 
 struct TTxDropTable : ITransaction {
+    explicit TTxDropTable(bool deferGc = false)
+        : DeferGc(deferGc)
+    {}
+
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         txc.DB.Alter().DropTable(101);
+        if (DeferGc) {
+            txc.Env.DeferDropGcToTabletDeletion();
+        }
         return true;
     }
     void Complete(const TActorContext& ctx) override {
         ctx.Send(ctx.SelfID, new NFake::TEvReturn);
     }
+
+    const bool DeferGc;
 };
 
 class TTxFullScan : public ITransaction {
@@ -1114,6 +1123,27 @@ Y_UNIT_TEST_SUITE(MoveData) {
         auto response = env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>();
         UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
         UNIT_ASSERT_EQUAL(MoveData(env, {4}), NKikimrTabletBase::TEvMoveDataResponse::Success);
+    }
+
+    Y_UNIT_TEST(ActiveVacuumCollectsDeferredTableDrop) {
+        TMyEnvBase env;
+        env.FireDummyTablet(TestTabletFlags);
+        const TString value(100_KB, 'a');
+        env.SendSync(new NFake::TEvExecute{new TTxInitSchema({101}, true)});
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(101, 42, value, ValueFamily2ColumnId)});
+        env.SendSync(new NFake::TEvCompact(101));
+        env.WaitFor<NFake::TEvCompacted>();
+        UNIT_ASSERT_VALUES_EQUAL(BlobStorageValueCount(env, value, 2), 1);
+
+        TBlockEvents<NResourceBroker::TEvResourceBroker::TEvResourceAllocated> compaction(*env);
+        env.SendAsync(new TEvTablet::TEvMoveData({4}));
+        env->WaitFor("pending vacuum compaction", [&] { return !compaction.empty(); });
+        env.SendSync(new NFake::TEvExecute{new TTxDropTable(true)});
+        compaction.Stop().Unblock();
+
+        auto response = env.GrabEdgeEvent<TEvTablet::TEvMoveDataResponse>();
+        UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        UNIT_ASSERT_VALUES_EQUAL(BlobStorageValueCount(env, value, 2), 0);
     }
 
     Y_UNIT_TEST(RepeatedGroupsShareVacuum) {

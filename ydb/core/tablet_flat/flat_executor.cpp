@@ -2890,8 +2890,18 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
         if (auto garbage = std::move(change->Garbage)) {
             commit->WaitFollowerGcAck = true; // as we could collect some page collections
 
+            // Shared parts need loan accounting and an active vacuum must observe the
+            // garbage it waits for. Also exclude transactions changing part ownership.
+            const bool deferGc = txEnv.DeferDropGc && !txEnv.HasChanges()
+                && !*Stats->HasSharedBlobs && VacuumLogic->IsIdle();
             for (auto &subset: garbage) {
-                UtilizeSubset(*subset, commit);
+                if (deferGc) {
+                    for (const auto& part : subset->Flatten) {
+                        DropPartStorePageCollections(*part);
+                    }
+                } else {
+                    UtilizeSubset(*subset, commit);
+                }
             }
         }
 

@@ -49,6 +49,7 @@ public:
     bool NeedsCompactionAfterMove(ui32 src, ui32 dst) const;
     void OnTableDropped(ui32 tableId);
     void OnCompactionPrepared(ui32 tableId, ui64 compactionId);
+    bool IsIdle() const { return State == EVacuumState::Idle; }
     bool NeedCompaction() const { return State == EVacuumState::PendingCompaction; }
     void WaitCompaction();
     void OnCompleteCompaction(ui32 tableId, const TFinishedCompactionInfo& finishedCompactionInfo);

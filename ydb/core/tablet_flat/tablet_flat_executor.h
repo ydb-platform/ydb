@@ -112,6 +112,9 @@ struct IExecuting {
     virtual void AttachPart(ui32 tableId, THolder<TDirectPartResult> result) = 0;
     virtual void CleanupLoan(const TLogoBlobID &bundleId, ui64 from) = 0; // mark loan completion (called on part source)
     virtual void ConfirmLoan(const TLogoBlobID &bundleId, const TLogoBlobID &borrowId) = 0; // confirm loan update delivery (called on part destination)
+    // Only for a transaction that permanently retires the tablet. The executor may
+    // leave private blobs of tables dropped in this transaction to the final hard barrier.
+    virtual void DeferDropGcToTabletDeletion() {}
     virtual void EnableReadMissingReferences() = 0;
     virtual void DisableReadMissingReferences() = 0;
     virtual ui64 MissingReferencesSize() const = 0;

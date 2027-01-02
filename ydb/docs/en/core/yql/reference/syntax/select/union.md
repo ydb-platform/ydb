@@ -1,5 +1,11 @@
 # Combining subquery results (UNION)
 
+{% if backend_name == "YDB" %}
+
+For `INTERSECT`, `EXCEPT`, and how they combine with `UNION`, see [Compound query](index.md#compound-select-overview).
+
+{% endif %}
+
 ## UNION {#union}
 
 Union of the results of the underlying queries, with duplicates removed.

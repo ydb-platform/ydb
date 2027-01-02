@@ -87,7 +87,9 @@ Here each `SELECT ...` is a part of the [single query schema](#single-select-ove
 | `EXCEPT` | Rows of the left select that are absent from the right one. |
 | `INTERSECT` | Rows that appear in both selects. |
 
-By default, these operations remove duplicates, which corresponds to `DISTINCT`. The `ALL` qualifier takes the number of occurrences into account: `UNION ALL` keeps all rows of both selects, `EXCEPT ALL` subtracts the number of occurrences on the right from the number of occurrences on the left, but not below zero, and `INTERSECT ALL` keeps the smaller of the two occurrence counts. `UNION DISTINCT`, `EXCEPT`, and `INTERSECT` are available starting from YQL language version `2025.03`.
+By default, these operations remove duplicates, which corresponds to `DISTINCT`. The `ALL` qualifier takes the number of occurrences into account: `UNION ALL` keeps all rows of both selects, `EXCEPT ALL` subtracts the number of occurrences on the right from the number of occurrences on the left, but not below zero, and `INTERSECT ALL` keeps the smaller of the two occurrence counts.
+
+By default, `UNION DISTINCT`, `EXCEPT`, and `INTERSECT` also work with YQL language versions earlier than `2025.03`. `PRAGMA DisableExceptIntersectBefore202503` enables the language version check for these operations, which are part of YQL `2025.03`.
 
 `INTERSECT` has higher precedence than `UNION` and `EXCEPT`; operations of the same precedence are grouped left to right. The rules for matching columns in `UNION` are described in the [Combining subquery results](union.md) section.
 
@@ -317,7 +319,11 @@ The result of the `SELECT` query is computed as follows:
 * expressions in `SELECT` are evaluated;
 * expressions in `SELECT` are assigned names defined by aliases;
 * a top-level [DISTINCT](distinct.md) is applied to the columns obtained in this way;
+{% if backend_name == "YDB" %}
+* in a [compound query](#compound-select-overview), each input is evaluated independently, then the results are combined using the set operations in the query;
+{% else %}
 * all subqueries in [UNION ALL](union.md#union-all) are computed in the same way and combined (see [PRAGMA AnsiOrderByLimitInUnionAll](../pragma.md#pragmas));
+{% endif %}
 * sorting is performed according to [ORDER BY](order_by.md);
 * [OFFSET and LIMIT](limit_offset.md) are applied to the result.
 
@@ -346,6 +352,12 @@ When `PRAGMA OrderedColumns;` is enabled, the order of columns is preserved in t
 
 ## Combination of queries {#combining-queries}
 
+{% if backend_name == "YDB" %}
+
+See [Compound query](#compound-select-overview) for the syntax, precedence, and use of parentheses with `UNION`, `INTERSECT`, and `EXCEPT`.
+
+{% else %}
+
 Results of multiple SELECT (or subqueries) can be combined using the keywords `UNION` and `UNION ALL`.
 
 ```yql
@@ -370,6 +382,8 @@ If `ORDER BY/LIMIT/DISCARD/INTO RESULT` is present in the combined subqueries, t
 * `DISCARD` is allowed only before the first subquery;
 * the specified operators act on the result `UNION [ALL]`, not on the subquery;
 * to apply an operator to a subquery, the subquery must be enclosed in parentheses.
+
+{% endif %}
 
 {% if backend_name != "YDB" %}
 
@@ -489,6 +503,9 @@ SELECT * FROM FILTER(
 * [DISTINCT](distinct.md)
 * [UNIQUE DISTINCT](unique_distinct_hints.md)
 * [UNION](union.md)
+{% if backend_name == "YDB" %}
+* [INTERSECT, EXCEPT](#compound-select-overview)
+{% endif %}
 * [WITH](with.md)
 * [WITHOUT](without.md)
 * [WHERE](where.md)

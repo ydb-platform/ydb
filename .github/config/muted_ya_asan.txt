@@ -33,6 +33,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PartiallyWrittenW
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PhantomWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk1
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk2
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_block4_2_disk8
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3of4
 ydb/core/blobstorage/ut_blobstorage/ut_replication ReplicationSpace.SmallBlobsWithDonor

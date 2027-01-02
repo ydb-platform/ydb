@@ -55,7 +55,7 @@
     ```sql
     CREATE TABLE series         -- series — имя таблицы.
     (                           -- Должно быть уникальным в пределах каталога.
-        series_id Uint64 NOT NULL, -- первичный ключ колоночной таблицы не может быть NULLABLE
+        series_id Uint64 NOT NULL, -- NOT NULL запрещает значение NULL в колонке первичного ключа
         title Utf8,
         series_info Utf8,
         release_date Uint64,

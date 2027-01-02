@@ -1,6 +1,6 @@
 #include "storage_transport_mock.h"
 
-#include "ddisk_helpers.h"
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/ddisk_helpers.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
 

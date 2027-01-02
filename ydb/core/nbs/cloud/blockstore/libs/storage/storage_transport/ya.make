@@ -11,7 +11,6 @@ SRCS(
     ic_storage_transport_events.cpp
     ic_storage_transport.cpp
     session_reply_router.cpp
-    storage_transport_mock.cpp
     storage_transport.cpp
     transport_chaos_injector.cpp
 )

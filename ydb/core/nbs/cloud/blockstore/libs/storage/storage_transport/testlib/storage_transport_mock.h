@@ -1,8 +1,7 @@
 #pragma once
 
-#include "storage_transport.h"
-
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
 
 #include <ydb/core/protos/blobstorage_ddisk.pb.h>
 
@@ -25,6 +24,14 @@ namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 //    reply status (OK by default).
 //  - ListPBufferEntries: uses the response for this PBuffer, or the default.
 //  - Everything else aborts until a test actually needs it.
+//
+// File:
+// ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/testlib/storage_transport_mock.h
+// Threads: tests call it from the test thread and from the DBG executor.
+// Concurrent calls on one mock are not promised; tests today do not share
+// one mock across threads without the executor.
+// Lifetime: the test owns the shared_ptr. Destroy after the DBG or injector
+// that holds it has stopped using it.
 class TStorageTransportMock: public IStorageTransport
 {
 public:

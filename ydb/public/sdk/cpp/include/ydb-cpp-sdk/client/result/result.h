@@ -4,6 +4,9 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
+#include <google/protobuf/arena.h>
+
+#include <memory>
 #include <string>
 
 namespace Ydb {
@@ -14,6 +17,7 @@ namespace NYdb::inline Dev {
 
 namespace NQuery {
     struct TExecuteQueryBuffer;
+    struct TValueResultBuffer;
 }
 
 class TProtoAccessor;
@@ -40,6 +44,7 @@ class TResultSet {
     friend class NYdb::TProtoAccessor;
     friend class NYdb::TArrowAccessor;
     friend struct NQuery::TExecuteQueryBuffer;
+    friend struct NQuery::TValueResultBuffer;
 
 public:
     enum class EFormat {
@@ -68,6 +73,8 @@ public:
     const std::vector<TColumn>& GetColumnsMeta() const;
 
 private:
+    TResultSet(Ydb::ResultSet& proto, std::shared_ptr<google::protobuf::Arena> arena);
+
     const Ydb::ResultSet& GetProto() const;
 
     //! Mutable proto is used to move bytes without copying

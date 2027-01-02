@@ -48,6 +48,26 @@ static void SetTxSettings(const TTxSettings& txSettings, Ydb::Query::Transaction
     }
 }
 
+// Buffered VALUE reads consume a part before starting the next read. Keep the
+// input message reusable and accumulate the rows separately on the same arena.
+struct TValueResultBuffer {
+    using TResponse = Ydb::Query::ExecuteQueryResponsePart;
+
+    std::shared_ptr<google::protobuf::Arena> Arena = std::make_shared<google::protobuf::Arena>();
+    TResponse* const Response = google::protobuf::Arena::CreateMessage<TResponse>(Arena.get());
+    Ydb::ResultSet* Result = nullptr;
+    size_t RepeatedSchemaBytes = 0;
+
+    static bool CanAppend(const Ydb::ResultSet& proto, uint64_t index) {
+        return index == 0 && (proto.format() == Ydb::ResultSet::FORMAT_VALUE ||
+                              proto.format() == Ydb::ResultSet::FORMAT_UNSPECIFIED);
+    }
+
+    TResultSet Wrap(Ydb::ResultSet& proto) const {
+        return TResultSet(proto, Arena);
+    }
+};
+
 class TExecuteQueryIterator::TReaderImpl {
 public:
     using TSelf = TExecuteQueryIterator::TReaderImpl;
@@ -68,6 +88,10 @@ public:
         StreamProcessor_->Cancel();
     }
 
+    void SetValueBuffer(std::shared_ptr<TValueResultBuffer> buffer) {
+        ValueBuffer_ = std::move(buffer);
+    }
+
     void Cancel() {
         StreamProcessor_->Cancel();
     }
@@ -78,49 +102,49 @@ public:
 
     TAsyncExecuteQueryPart DoReadNext(std::shared_ptr<TSelf> self) {
         auto promise = NThreading::NewPromise<TExecuteQueryPart>();
+        auto* response = ValueBuffer_ ? ValueBuffer_->Response : &Response_;
         // Capture self - guarantee no dtor call during the read
-        auto readCb = [self, promise](TGRpcStatus&& grpcStatus) mutable {
+        auto readCb = [self, promise, response](TGRpcStatus&& grpcStatus) mutable {
             if (!grpcStatus.Ok()) {
                 self->Finished_ = true;
                 promise.SetValue({TStatus(TPlainStatus(grpcStatus, self->Endpoint_)), {}, {}});
             } else {
                 NYdb::NIssue::TIssues issues;
-                NYdb::NIssue::IssuesFromMessage(self->Response_.issues(), issues);
-                EStatus clientStatus = static_cast<EStatus>(self->Response_.status());
+                NYdb::NIssue::IssuesFromMessage(response->issues(), issues);
+                EStatus clientStatus = static_cast<EStatus>(response->status());
                 TPlainStatus plainStatus{clientStatus, std::move(issues), self->Endpoint_, {}};
                 TStatus status{std::move(plainStatus)};
 
                 std::optional<TExecStats> stats;
                 std::optional<TTransaction> tx;
                 std::optional<NScheme::TVirtualTimestamp> commitTimestamp;
-                if (self->Response_.has_exec_stats()) {
-                    stats = TExecStats(std::move(*self->Response_.mutable_exec_stats()));
+                if (response->has_exec_stats()) {
+                    stats = TExecStats(std::move(*response->mutable_exec_stats()));
                 }
 
-                if (self->Response_.has_tx_meta() && !self->Response_.tx_meta().id().empty() && self->Session_.has_value()) {
-                    tx = TTransaction(self->Session_.value(), self->Response_.tx_meta().id());
+                if (response->has_tx_meta() && !response->tx_meta().id().empty() && self->Session_.has_value()) {
+                    tx = TTransaction(self->Session_.value(), response->tx_meta().id());
                 }
 
-                if (self->Response_.has_commit_timestamp()) {
-                    commitTimestamp = NScheme::TVirtualTimestamp(self->Response_.commit_timestamp());
+                if (response->has_commit_timestamp()) {
+                    commitTimestamp = NScheme::TVirtualTimestamp(response->commit_timestamp());
                 }
 
-                if (self->Response_.has_result_set()) {
-                    promise.SetValue({
-                        std::move(status),
-                        TResultSet(std::move(*self->Response_.mutable_result_set())),
-                        self->Response_.result_set_index(),
-                        std::move(stats),
-                        std::move(tx),
-                        std::move(commitTimestamp)
-                    });
+                if (response->has_result_set()) {
+                    const auto index = response->result_set_index();
+                    promise.SetValue({std::move(status),
+                                      self->ExtractResultSet(*response->mutable_result_set(), index),
+                                      index,
+                                      std::move(stats),
+                                      std::move(tx),
+                                      std::move(commitTimestamp)});
                 } else {
                     promise.SetValue({std::move(status), std::move(stats), std::move(tx), std::move(commitTimestamp)});
                 }
             }
         };
 
-        StreamProcessor_->Read(&Response_, readCb);
+        StreamProcessor_->Read(response, readCb);
         return promise.GetFuture();
     }
 
@@ -136,8 +160,31 @@ public:
     }
 
 private:
+    TResultSet ExtractResultSet(Ydb::ResultSet& proto, uint64_t index) {
+        if (ValueBuffer_ && TValueResultBuffer::CanAppend(proto, index)) {
+            auto part = ValueBuffer_->Wrap(proto);
+            if (ValueBuffer_->Result && !proto.columns().empty()) {
+                // Clear() can discard the nested result without freeing its schema on
+                // the arena. Once we reach the budget, decode future parts on the heap.
+                constexpr size_t RepeatedSchemaBudget = 1024 * 1024;
+                ValueBuffer_->RepeatedSchemaBytes += proto.columns().SpaceUsedExcludingSelfLong();
+                if (ValueBuffer_->RepeatedSchemaBytes >= RepeatedSchemaBudget) {
+                    ValueBuffer_.reset();
+                }
+            }
+            return part;
+        }
+
+        // A different result set needs an independent lifetime. Moving to a
+        // heap message copies this part once before we switch subsequent reads.
+        TResultSet part(std::move(proto));
+        ValueBuffer_.reset();
+        return part;
+    }
+
     TStreamProcessorPtr StreamProcessor_;
     TResponse Response_;
+    std::shared_ptr<TValueResultBuffer> ValueBuffer_;
     bool Finished_;
     std::string Endpoint_;
     std::optional<TSession> Session_;
@@ -174,6 +221,7 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
     TExecuteQueryIterator Iterator_;
     std::vector<NYdb::NIssue::TIssue> Issues_;
     std::vector<Ydb::ResultSet> ResultSets_;
+    std::shared_ptr<TValueResultBuffer> ValueBuffer_;
     std::optional<TExecStats> Stats_;
     std::optional<TTransaction> Tx_;
     std::optional<NScheme::TVirtualTimestamp> CommitTimestamp_;
@@ -215,6 +263,9 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
                     std::swap(self->BytesData_, bytesData);
 
                     std::vector<TResultSet> resultSets;
+                    if (self->ValueBuffer_ && self->ValueBuffer_->Result) {
+                        resultSets.push_back(self->ValueBuffer_->Wrap(*self->ValueBuffer_->Result));
+                    }
                     for (size_t i = 0; i < resultProtos.size(); ++i) {
                         auto proto = std::move(resultProtos[i]);
                         auto arrowSchema = arrowSchemas.size() > i ? std::move(arrowSchemas[i]) : std::string();
@@ -240,37 +291,7 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
             self->Issues_.insert(self->Issues_.end(), part.GetIssues().begin(), part.GetIssues().end());
 
             if (part.HasResultSet()) {
-                auto inRs = part.ExtractResultSet();
-                auto& inRsProto = inRs.MutableProto();
-
-                // TODO: Use result sets metadata
-                if (self->ResultSets_.size() <= part.GetResultSetIndex()) {
-                    self->ResultSets_.resize(part.GetResultSetIndex() + 1);
-                    self->ResultSetSeen_.resize(part.GetResultSetIndex() + 1);
-                }
-
-                auto& resultSet = self->ResultSets_[part.GetResultSetIndex()];
-                const auto resultSetIndex = part.GetResultSetIndex();
-
-                switch (inRsProto.format()) {
-                    case Ydb::ResultSet::FORMAT_UNSPECIFIED:
-                    case Ydb::ResultSet::FORMAT_VALUE: {
-                        if (!self->ResultSetSeen_[resultSetIndex]) {
-                            resultSet = std::move(inRsProto);
-                        } else {
-                            self->CollectYdbValues(resultSet, inRsProto);
-                        }
-                        break;
-                    }
-                    case Ydb::ResultSet::FORMAT_ARROW: {
-                        resultSet.set_format(inRsProto.format());
-                        self->CollectArrowBytes(resultSet, std::move(inRs), resultSetIndex);
-                        break;
-                    }
-                    default:
-                        break;
-                }
-                self->ResultSetSeen_[resultSetIndex] = true;
+                self->CollectResultSet(part.ExtractResultSet(), part.GetResultSetIndex());
             }
 
             if (const auto& tx = part.GetTransaction()) {
@@ -282,14 +303,66 @@ struct TExecuteQueryBuffer : public TThrRefBase, TNonCopyable {
     }
 
 private:
-    void CollectYdbValues(Ydb::ResultSet& resultSet, const Ydb::ResultSet& inRsProto) {
+    void CollectResultSet(TResultSet&& inRs, uint64_t resultSetIndex) {
+        auto& inRsProto = inRs.MutableProto();
+        if (ValueBuffer_) {
+            auto& result = ValueBuffer_->Result;
+            if (TValueResultBuffer::CanAppend(inRsProto, resultSetIndex)) {
+                if (!result) {
+                    result = google::protobuf::Arena::CreateMessage<Ydb::ResultSet>(ValueBuffer_->Arena.get());
+                    *result = std::move(inRsProto);
+                } else {
+                    // After the schema budget is exhausted only new rows cross arenas.
+                    CollectYdbValues(*result, inRsProto);
+                }
+                return;
+            }
+
+            // The first non-VALUE or interleaved part switched the reader to the heap.
+            if (result) {
+                ResultSets_.push_back(*result);
+                ResultSetSeen_.push_back(true);
+            }
+            ValueBuffer_.reset();
+        }
+
+        // TODO: Use result sets metadata
+        if (ResultSets_.size() <= resultSetIndex) {
+            ResultSets_.resize(resultSetIndex + 1);
+            ResultSetSeen_.resize(resultSetIndex + 1);
+        }
+
+        auto& resultSet = ResultSets_[resultSetIndex];
+
+        switch (inRsProto.format()) {
+            case Ydb::ResultSet::FORMAT_UNSPECIFIED:
+            case Ydb::ResultSet::FORMAT_VALUE: {
+                if (!ResultSetSeen_[resultSetIndex]) {
+                    resultSet = std::move(inRsProto);
+                } else {
+                    CollectYdbValues(resultSet, inRsProto);
+                }
+                break;
+            }
+            case Ydb::ResultSet::FORMAT_ARROW: {
+                resultSet.set_format(inRsProto.format());
+                CollectArrowBytes(resultSet, std::move(inRs), resultSetIndex);
+                break;
+            }
+            default:
+                break;
+        }
+        ResultSetSeen_[resultSetIndex] = true;
+    }
+
+    void CollectYdbValues(Ydb::ResultSet& resultSet, Ydb::ResultSet& inRsProto) {
         if (resultSet.columns().empty()) {
             resultSet.mutable_columns()->CopyFrom(inRsProto.columns());
         }
 
         resultSet.mutable_rows()->Reserve(resultSet.mutable_rows()->size() + inRsProto.rows_size());
-        for (const auto& row : inRsProto.rows()) {
-            *resultSet.mutable_rows()->Add() = row;
+        for (auto& row : *inRsProto.mutable_rows()) {
+            *resultSet.mutable_rows()->Add() = std::move(row);
         }
     }
 
@@ -455,15 +528,23 @@ TAsyncExecuteQueryResult TExecQueryImpl::ExecuteQuery(const std::shared_ptr<TGRp
     auto syncSettings = settings;
     syncSettings.ConcurrentResultSets(true);
 
+    // Do not retain query plans or periodic statistics with the rows.
+    const bool useArena = (settings.Format_ == TResultSet::EFormat::Unspecified || settings.Format_ == TResultSet::EFormat::Value) &&
+                          settings.StatsMode_ == EStatsMode::None && !settings.StatsCollectPeriod_ && !settings.CollectAffectedRows_;
     return StreamExecuteQuery(connections, driverState, query, txControl, params, syncSettings, session)
-        .Apply([](TAsyncExecuteQueryIterator itFuture){
+        .Apply([useArena](TAsyncExecuteQueryIterator itFuture) {
             auto it = itFuture.ExtractValue();
 
             if (!it.IsSuccess()) {
                 return MakeFuture<TExecuteQueryResult>(std::move(it));
             }
 
+            auto reader = it.ReaderImpl_;
             auto buffer = MakeIntrusive<TExecuteQueryBuffer>(std::move(it));
+            if (useArena && reader) {
+                buffer->ValueBuffer_ = std::make_shared<TValueResultBuffer>();
+                reader->SetValueBuffer(buffer->ValueBuffer_);
+            }
             buffer->Next();
 
             return buffer->Promise_.GetFuture();

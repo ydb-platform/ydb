@@ -150,8 +150,11 @@ class ConfigServicer(_Servicer, ydb_config_v1_pb2_grpc.ConfigServiceServicer):
 
     async def FetchConfig(self, request, context):
         async def call():
-            version = self.inst.state.revision + 1
-            entry = ydb_config_pb2.ConfigEntry(config=config_yaml.render(self.inst.topo, version, self.inst.state))
+            # The local storage policy changes the YAML independently of replicated state.
+            # Reserve two MainConfig identities per revision, shared by all responders.
+            version = 2 * self.inst.state.revision + 1 + int(self.inst.policies.enable_non_uniform_storage)
+            config = config_yaml.render(self.inst.topo, version, self.inst.state, policies=self.inst.policies)
+            entry = ydb_config_pb2.ConfigEntry(config=config)
             entry.identity.version = version
             entry.identity.cluster = self.inst.topo.cluster_name
             entry.identity.main.SetInParent()
@@ -289,6 +292,7 @@ class BridgeServicer(_Servicer, ydb_bridge_v1_pb2_grpc.BridgeServiceServicer):
             self.rt.track_update_reply(context)
             outcome = await self.inst.admin_lifecycle(
                 kind, getattr(request, "pile_name", ""),
+                skip_storage_pool_conversion=request.skip_storage_pool_conversion if kind == "convert" else False,
                 accepted=lambda: self._checkpoint(method, "after_acceptance", context),
                 committed=lambda: self._checkpoint(method, "after_commit", context))
             if outcome.error:

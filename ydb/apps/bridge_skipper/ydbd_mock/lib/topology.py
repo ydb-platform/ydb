@@ -72,6 +72,7 @@ class Policies:
     admin_certificate_cn: typing.List[str] = dataclasses.field(default_factory=list)
     issue_style: str = "minimal"  # minimal | realistic
     close_grpc_when_disconnected: bool = True  # run.cpp stops the gRPC servers of a pile without the config quorum trait
+    enable_non_uniform_storage: bool = False
 
     def update(self, values: dict) -> None:
         fields = {f.name: f for f in dataclasses.fields(self)}

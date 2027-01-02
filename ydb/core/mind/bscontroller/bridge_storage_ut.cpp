@@ -36,6 +36,35 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeStorageState) {
+    Y_UNIT_TEST(CopyRateAfterWaitingForSlot) {
+        const auto start = TMonotonic::Seconds(120);
+        TNodeCopyWindow window;
+        window.Include(start, TMonotonic::Seconds(80));
+        UNIT_ASSERT_VALUES_EQUAL(window.GetRate(start, 0, 3000), 0);
+        UNIT_ASSERT_VALUES_EQUAL(window.GetRate(start + TDuration::Seconds(10), 1000, 4000), 100);
+        UNIT_ASSERT_VALUES_EQUAL(window.GetRate(start + TDuration::Seconds(15), 1000, 4000), 66);
+
+        TNodeCopyWindow rolling;
+        rolling.Include(start, start + TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(rolling.GetRate(start + TDuration::Seconds(70), 6000, 5000), 83);
+        UNIT_ASSERT_VALUES_EQUAL(rolling.GetRate(start + TDuration::Seconds(70), 6000, 0), 0);
+    }
+
+    Y_UNIT_TEST(DisjointCopiesShareNodeWindow) {
+        TNodeCopyWindow window;
+        const auto now = TMonotonic::Seconds(45);
+        window.Include(TMonotonic::Max(), TMonotonic::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(window.GetRate(now, 0, 0), 0);
+        // The two syncers copied 1000 MiB each at 100 MiB/s, in seconds 10-20 and 30-40.
+        window.Include(TMonotonic::Seconds(10), TMonotonic::Seconds(5));
+        window.Include(TMonotonic::Seconds(30), TMonotonic::Seconds(25));
+        constexpr ui64 bytes = 1000ull << 20;
+        const ui64 first = window.GetRate(now, bytes, bytes + 100);
+        const ui64 second = window.GetRate(now, bytes, bytes + 200);
+        UNIT_ASSERT_VALUES_EQUAL(first + second, 2 * (bytes / 35));
+        UNIT_ASSERT_VALUES_EQUAL(window.GetRate(now, 0, bytes), 0);
+    }
+
     Y_UNIT_TEST(RejoiningCopyUsesPileSyncGenerationAndRealStage) {
         auto group = MakeGroup();
         NKikimrBridge::TClusterStateDetails::TPileSyncState sync;

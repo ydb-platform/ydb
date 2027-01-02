@@ -22,6 +22,18 @@ struct TBridgeGroupSyncStats {
     std::optional<ui64> BytesRemaining;
     bool BytesRemainingComplete = true;
     std::optional<ui64> BytesPerSecond = 0;
+    std::optional<ui64> EstimatedBytes = 0;
+
+    struct TNodeEstimate {
+        ui64 Bytes = 0;
+        ui64 Rate = 0;
+
+        void Add(const TNodeEstimate& other) {
+            Bytes += other.Bytes;
+            Rate += other.Rate;
+        }
+    };
+    using TNodeEstimates = THashMap<ui32, TNodeEstimate>;
 
     TBridgeGroupSyncStats() = default;
 
@@ -36,6 +48,15 @@ struct TBridgeGroupSyncStats {
         // A completed pile contributes no estimate for copies still awaiting their first scan in another pile.
         if (Required != Synced && row.has_remaining_bytes()) {
             BytesRemaining = row.remaining_bytes();
+        }
+        if (Required != Synced) {
+            if (row.has_copy_estimate()) {
+                EstimatedBytes = row.copy_estimate().remaining_bytes();
+            } else if (BytesRemainingComplete) {
+                EstimatedBytes = BytesRemaining;
+            } else {
+                EstimatedBytes.reset();
+            }
         }
         if (row.has_copy_bytes_per_second()) {
             BytesPerSecond = row.copy_bytes_per_second();
@@ -57,11 +78,33 @@ struct TBridgeGroupSyncStats {
             BytesRemaining = BytesRemaining.value_or(0) + *stats.BytesRemaining;
         }
         BytesRemainingComplete &= stats.BytesRemainingComplete;
+        if (EstimatedBytes && stats.EstimatedBytes) {
+            *EstimatedBytes += *stats.EstimatedBytes;
+        } else {
+            EstimatedBytes.reset();
+        }
         if (BytesPerSecond && stats.BytesPerSecond) {
             *BytesPerSecond += *stats.BytesPerSecond;
         } else {
             BytesPerSecond.reset();
         }
+    }
+
+    std::optional<ui64> GetSecondsLeft(const TNodeEstimates& nodes) const {
+        if (!Syncing || Unknown || !EstimatedBytes || !BytesPerSecond || !*BytesPerSecond ||
+                (!*EstimatedBytes && !BytesRemainingComplete)) {
+            return std::nullopt;
+        }
+        ui64 longest = 0;
+        ui64 activeRate = 0;
+        for (const auto& [_, node] : nodes) {
+            if (node.Rate) {
+                longest = Max(longest, node.Bytes / node.Rate);
+                activeRate += node.Rate;
+            }
+        }
+        // The total also includes queued and newly started copies with no individual rate yet.
+        return Max(longest, *EstimatedBytes / Max(activeRate, *BytesPerSecond));
     }
 
     NKikimrBridge::ESynchronizationStatus GetStatus() const {
@@ -72,6 +115,7 @@ struct TBridgeGroupSyncStats {
 struct TBridgeDatabaseStats {
     NKikimrBridge::EStorageMode Mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
     TBridgeGroupSyncStats Groups;
+    std::optional<ui64> SecondsLeft;
 
     NKikimrBridge::ESynchronizationStatus GetStatus() const {
         return Groups.GetStatus();
@@ -149,11 +193,13 @@ public:
 
 class TBridgeStorageSnapshot {
     using TPoolId = std::pair<ui64, ui64>;
+    using TNodeEstimates = TBridgeGroupSyncStats::TNodeEstimates;
 
     struct TPoolStats {
         TString Name;
         NKikimrBridge::EStorageMode Mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
         TBridgeGroupSyncStats Groups;
+        TNodeEstimates NodeEstimates;
         THashSet<TString> PileNames;
         bool HasUnplaced = false;
         bool Valid = true;
@@ -201,6 +247,13 @@ public:
                     target.HasUnplaced = true;
                 }
                 target.Groups.Add(TBridgeGroupSyncStats(row));
+                if (!target.Groups.EstimatedBytes) {
+                    target.NodeEstimates.clear();
+                } else if (row.groups().required() != row.groups().synced() && row.has_copy_estimate()) {
+                    for (const auto& [nodeId, node] : row.copy_estimate().nodes()) {
+                        target.NodeEstimates[nodeId].Add({node.remaining_bytes(), node.bytes_per_second()});
+                    }
+                }
             }
         }
     }
@@ -214,6 +267,7 @@ public:
             return std::nullopt;
         }
         TBridgeDatabaseStats result;
+        TNodeEstimates nodes;
         for (const auto& name : poolNames) {
             const auto named = PoolIdsByName.find(name);
             if (named == PoolIdsByName.end() || !named->second) {
@@ -226,7 +280,17 @@ public:
             result.Mode = result.Mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED ? pool.Mode
                 : result.Mode == pool.Mode ? pool.Mode : NKikimrBridge::MIXED;
             result.Groups.Add(pool.Groups);
+            if (poolNames.size() == 1) {
+                result.SecondsLeft = result.Groups.GetSecondsLeft(pool.NodeEstimates);
+                return result;
+            }
+            if (result.Groups.EstimatedBytes) {
+                for (const auto& [nodeId, node] : pool.NodeEstimates) {
+                    nodes[nodeId].Add(node);
+                }
+            }
         }
+        result.SecondsLeft = result.Groups.GetSecondsLeft(nodes);
         return result;
     }
 };

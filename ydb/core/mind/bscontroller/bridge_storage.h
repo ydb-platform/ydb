@@ -48,6 +48,14 @@ namespace NKikimr::NBsController::NBridgeStorage {
 
     TCopyObservation ObserveCopy(const TCopyContext& context);
 
+    // Syncers on the same node share a read quota. Their rates must cover the same interval across pools and piles.
+    struct TNodeCopyWindow {
+        TMonotonic Since = TMonotonic::Max();
+
+        void Include(TMonotonic firstCopy, TMonotonic oldestSample);
+        ui64 GetRate(TMonotonic now, ui64 bytesSinceFirstCopy, ui64 bytesSinceOldestSample) const;
+    };
+
     struct TCounts {
         ui64 Total = 0;
         ui64 Synced = 0;

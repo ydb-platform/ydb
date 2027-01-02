@@ -39,6 +39,17 @@ namespace NKikimr::NBsController::NBridgeStorage {
         return result;
     }
 
+    void TNodeCopyWindow::Include(TMonotonic firstCopy, TMonotonic oldestSample) {
+        Since = Min(Since, Max(firstCopy, oldestSample));
+    }
+
+    ui64 TNodeCopyWindow::GetRate(TMonotonic now, ui64 bytesSinceFirstCopy, ui64 bytesSinceOldestSample) const {
+        if (Since >= now || now - Since < TDuration::Seconds(1)) {
+            return 0;
+        }
+        return static_cast<ui64>(Min(bytesSinceFirstCopy, bytesSinceOldestSample) / (now - Since).SecondsFloat());
+    }
+
     void TCounts::Count(ECopyState state) {
         if (state == NKikimrBridge::NOT_REQUIRED) {
             return;
@@ -189,6 +200,7 @@ namespace NKikimr::NBsController {
             std::optional<ui64> RemainingBytes;
             bool RemainingBytesComplete = true;
             ui64 CopyBytesPerSecond = 0;
+            std::optional<NKikimrBridge::TDatabaseSynchronization::TCopyEstimate> Estimate{std::in_place};
 
             void Add(const NBridgeStorage::TCopyObservation& copy) {
                 Counts.Count(copy.State);
@@ -452,12 +464,14 @@ namespace NKikimr::NBsController {
         }
         std::map<TBridgePileId, NBridgeStorage::TCounts> databaseCounts;
         std::map<std::pair<TPathId, TBoxStoragePoolId>, TOwnerSummary> owners;
+        const auto now = TActivationContext::Monotonic();
         auto addSyncMetrics = [&](TCopySummary& summary, const NBridgeStorage::TCopyObservation& copy) {
             if (copy.State == NKikimrBridge::NOT_REQUIRED || copy.State == NKikimrBridge::SYNCED) {
                 return;
             }
             if (copy.State == NKikimrBridge::UNKNOWN || !copy.Part || !copy.CurrentGeneration) {
                 summary.RemainingBytesComplete = false;
+                summary.Estimate.reset();
                 return;
             }
             const auto id = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
@@ -466,8 +480,25 @@ namespace NKikimr::NBsController {
                 summary.RemainingBytes = summary.RemainingBytes.value_or(0) + remaining->Bytes;
             }
             summary.RemainingBytesComplete &= remaining && remaining->Complete;
-            if (const auto it = TargetGroupToSyncerState.find(id); it != TargetGroupToSyncerState.end()) {
+            const auto it = TargetGroupToSyncerState.find(id);
+            if (it != TargetGroupToSyncerState.end()) {
                 summary.CopyBytesPerSecond += it->second.CopyRate;
+            }
+            if (!summary.Estimate || !remaining || (!remaining->Complete && !remaining->EstimatedBytes)) {
+                summary.Estimate.reset();
+                return;
+            }
+            const ui64 bytes = remaining->EstimatedBytes.value_or(remaining->Bytes);
+            auto& estimate = *summary.Estimate;
+            estimate.set_remaining_bytes(estimate.remaining_bytes() + bytes);
+            if (it == TargetGroupToSyncerState.end() || it->second.NodeIds.size() != 1) {
+                return;
+            }
+            const auto& [nodeId, worker] = *it->second.NodeIds.begin();
+            auto& node = (*estimate.mutable_nodes())[nodeId];
+            node.set_remaining_bytes(node.remaining_bytes() + bytes);
+            if (worker.ProgressStage == copy.Part->GetStage() && worker.ProgressRound == copy.Part->GetBecameUnsyncedGeneration()) {
+                node.set_bytes_per_second(node.bytes_per_second() + worker.ProgressBaseline.EstimatedRate);
             }
         };
         auto resolveOrdinaryPlacement = [&](const TGroupInfo& group, const NBridgeStorage::TGroupContext& context,
@@ -768,7 +799,7 @@ namespace NKikimr::NBsController {
                 report.MutablePiles()->add_piles()->Swap(&row); // no pile name for unresolved placement
             }
         } else if (query.GetView() == TQuery::DATABASES) {
-            const bool syncersReported = TActivationContext::Monotonic() >= LoadedAt + SyncerReportingTime;
+            const bool syncersReported = now >= LoadedAt + SyncerReportingTime;
             for (auto& [key, owner] : owners) {
                 if (query.HasStorageMode() && query.GetStorageMode() != owner.Mode) {
                     continue; // match the selected owner or per-pool summary mode
@@ -776,7 +807,7 @@ namespace NKikimr::NBsController {
                 if (owner.Mode == NKikimrBridge::ORDINARY && owner.Copies.empty() && !query.HasPileName()) {
                     owner.Copies.try_emplace(TBridgePileId());
                 }
-                for (const auto& [pileId, copy] : owner.Copies) {
+                for (auto& [pileId, copy] : owner.Copies) {
                     if (!pileId && owner.Mode == NKikimrBridge::MIXED) {
                         continue; // ordinary placement uncertainty is not a bridge synchronization row
                     }
@@ -809,6 +840,9 @@ namespace NKikimr::NBsController {
                         row.set_remaining_bytes_complete(copy.RemainingBytesComplete);
                         if (!copy.Counts.Unknown && (copy.Counts.Total == copy.Counts.Synced || syncersReported)) {
                             row.set_copy_bytes_per_second(copy.CopyBytesPerSecond);
+                            if (copy.Counts.Total != copy.Counts.Synced && copy.Estimate) {
+                                row.mutable_copy_estimate()->Swap(&*copy.Estimate);
+                            }
                         }
                     }
                     if (copy.LastError.LastError && (!copy.LastError.LastError->empty() || copy.LastError.LastErrorTimestamp)) {

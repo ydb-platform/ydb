@@ -9234,6 +9234,23 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
     EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
 }
 
+bool TSchemeShard::IsSplitByLoadDefaultCandidate(TPathId tablePathId) const {
+    const ui64 sinceMs = ui64(SplitSettings.SplitByLoadDefaultSinceMs);
+    if (!sinceMs) {
+        return false;
+    }
+
+    const auto* pathElementPtr = PathsById.FindPtr(tablePathId);
+    if (!pathElementPtr || !pathElementPtr->Get()->StepCreated) {
+        // Unknown or not-yet-finished creation: classify as old (conservative)
+        return false;
+    }
+
+    // Plan steps are coordinator wall-clock milliseconds, so the persisted
+    // creation step is directly comparable to the unix-ms cutover
+    return ui64(pathElementPtr->Get()->StepCreated) >= sinceMs;
+}
+
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
     StatsBatchTimeout = TDuration::MilliSeconds(config.GetStatsBatchTimeoutMs());
     StatsMaxBatchSize = config.GetStatsMaxBatchSize();

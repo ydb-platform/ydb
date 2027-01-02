@@ -261,6 +261,13 @@ public:
 
     TSplitSettings SplitSettings;
 
+    // True when the table was created by schemeshard at a plan step at or
+    // after SplitSettings.SplitByLoadDefaultSinceMs, i.e. split-by-load is
+    // enabled for it by default and no explicit table flag is needed.
+    // Tables with an unknown/unfinished creation step never match
+    // (the conservative direction).
+    bool IsSplitByLoadDefaultCandidate(TPathId tablePathId) const;
+
     TBackupSettings BackupSettings;
 
     TIncrementalRestoreSettings IncrementalRestoreSettings;

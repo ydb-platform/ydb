@@ -3588,7 +3588,7 @@ bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
                                     THashSet<TTabletId>& partOwners, ui64& totalSize, float& totalLoad,
                                     float cpuUsageThreshold, const TTableInfo* mainTableForIndex,
                                     TInstant now,
-                                    TString& reason, bool& mergeByLoad) const
+                                    TString& reason, bool& mergeByLoad, bool splitByLoadDefaultForTable) const
 {
     if (ExpectedPartitionCount + 1 - shardsToMerge.size() <= GetMinPartitionsCount()) {
         return false;
@@ -3629,7 +3629,7 @@ bool TTableInfo::TryAddShardToMerge(const TSplitSettings& splitSettings,
 
     // Check if we can try merging by load
     TDuration minUptime = TDuration::Seconds(splitSettings.MergeByLoadMinUptimeSec);
-    bool canMergeByLoad = IsMergeByLoadEnabled(mainTableForIndex);
+    bool canMergeByLoad = IsMergeByLoadEnabled(mainTableForIndex, splitByLoadDefaultForTable);
     if (!canMerge && canMergeByLoad && stats->StartTime && stats->StartTime + minUptime < now) {
         reason = "merge by load";
         mergeByLoad = true;
@@ -3678,7 +3678,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
                                          TShardIdx shardIdx, const TTabletId& tabletId,
                                          TVector<TShardIdx>& shardsToMerge, const TTableInfo* mainTableForIndex,
                                          TInstant now,
-                                         TString& reason, bool& mergeByLoad) const
+                                         TString& reason, bool& mergeByLoad, bool splitByLoadDefaultForTable) const
 {
     // Don't split/merge backup tables
     if (IsBackup) {
@@ -3718,7 +3718,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
     bool shardMergeByLoad = false;
 
     // Make sure we can actually merge current shard first
-    if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, shardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+    if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, shardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad, splitByLoadDefaultForTable)) {
         return false;
     }
     // The threshold-cross reason of the whole merge wave follows its first shard.
@@ -3738,7 +3738,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad, splitByLoadDefaultForTable)) {
             break;
         }
     }
@@ -3750,7 +3750,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitSettings& splitSettings,
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad, splitByLoadDefaultForTable)) {
             break;
         }
     }
@@ -3773,7 +3773,8 @@ bool TTableInfo::CheckSplitByLoad(
     const TShardIdx& shardIdx,
     ui64 currentCpuUsage,
     const TTableInfo* mainTableForIndex,
-    TString& reason
+    TString& reason,
+    bool splitByLoadDefaultForTable
 ) const {
     // Don't split/merge backup tables
     if (IsBackup) {
@@ -3799,7 +3800,7 @@ bool TTableInfo::CheckSplitByLoad(
         return false;
     }
 
-    if (!IsSplitByLoadEnabled(mainTableForIndex)) {
+    if (!IsSplitByLoadEnabled(mainTableForIndex, splitByLoadDefaultForTable)) {
         reason = "SplitByLoadNotEnabledForTable";
         return false;
     }

@@ -1887,7 +1887,8 @@ namespace NKikimr::NDDisk {
         while (DataParts.size() > 1) {
             auto first = DataParts.begin();
             auto second = std::next(first);
-            first->second.Insert(first->second.Begin(), std::move(second->second));
+            // Part cookies increase in record sector order, regardless of I/O completion order.
+            first->second.Insert(first->second.End(), std::move(second->second));
             DataParts.erase(second);
         }
         PartsCount = 1;

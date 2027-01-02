@@ -12,6 +12,7 @@ import signal
 from ydb.tests.library.common.msgbus_types import EDriveStatus
 from ydb.tests.library.harness.daemon import DaemonError
 from ydb.tests.functional.nbs.lib.helpers import execute_dstool_grpc
+from ydb.tests.functional.nbs.lib.fixtures.chaos import ChaosPage
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +138,39 @@ class FaultScope:
         """``dstool pdisk restart`` and drop the matching undo."""
         self._pdisk_restart(node_id, pdisk_id)
         self._drop_undo_containing('pdisk restart node={}'.format(node_id))
+
+    def fail_ddisk_requests(
+        self, tablet_id, node_id, pdisk_id, slot_id, count, status='ERROR', **match
+    ):
+        """Arm a DDisk fault rule on the chaos page. Undo is clearfaults."""
+        chaos = ChaosPage(self._nbs_cluster)
+        chaos.arm(
+            tablet_id, node_id, pdisk_id, slot_id, 'ddisk', count, status, **match
+        )
+        self.push_undo(
+            lambda tid=tablet_id: ChaosPage(self._nbs_cluster).clear(tid),
+            'clear chaos faults tablet={}'.format(tablet_id),
+        )
+
+    def fail_pbuffer_requests(
+        self, tablet_id, node_id, pdisk_id, slot_id, count, status='ERROR', **match
+    ):
+        """Arm a PBuffer fault rule on the chaos page. Undo is clearfaults."""
+        chaos = ChaosPage(self._nbs_cluster)
+        chaos.arm(
+            tablet_id,
+            node_id,
+            pdisk_id,
+            slot_id,
+            'pbuffer',
+            count,
+            status,
+            **match
+        )
+        self.push_undo(
+            lambda tid=tablet_id: ChaosPage(self._nbs_cluster).clear(tid),
+            'clear chaos faults tablet={}'.format(tablet_id),
+        )
 
     def _first_slot(self):
         slots = list(self._cluster.slots.values())

@@ -99,7 +99,7 @@ TEST(StoragePoolPileOverrides, PartiallyOverlappingPileSelectors) {
     EXPECT_TRUE(ValidateStoragePoolPileOverrides(config));
 }
 
-TEST(StoragePoolPileOverrides, ProposedFiltersRejectUnknownProperties) {
+TEST(StoragePoolPileOverrides, ProposedFiltersRejectUnsupportedProperties) {
     NKikimrConfig::TBlobStorageConfig proposed;
     auto *rule = proposed.AddStoragePoolPileOverrides();
     rule->AddPileName("dc2");
@@ -125,6 +125,9 @@ TEST(StoragePoolPileOverrides, ProposedFiltersRejectUnknownProperties) {
     property->GetReflection()->MutableUnknownFields(property)->Clear();
     auto *future = filter->AddProperty(); // An alternative this binary does not know: no known case is set.
     future->GetReflection()->MutableUnknownFields(future)->AddVarint(100, 7);
+    check();
+    filter->MutableProperty()->RemoveLast();
+    filter->AddProperty()->SetKindName("qlc");
     check();
     filter->MutableProperty()->RemoveLast();
     auto *location = filter->AddProperty()->MutableLocation(); // A location field this binary does not know.

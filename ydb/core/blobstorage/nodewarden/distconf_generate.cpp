@@ -316,6 +316,9 @@ namespace NKikimr::NStorage {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
                             pMatch = p.GetKind() == kind;
                             break;
+                        case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKindName:
+                            pMatch = false;
+                            break;
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation: {
                             if (!IsValidPDiskFilterLocation(p.GetLocation())) {
                                 throw TExConfigError() << "Location requires current string fields";

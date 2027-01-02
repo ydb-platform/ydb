@@ -136,7 +136,7 @@ std::optional<TString> ValidateProposedStoragePoolPileOverrides(const NKikimrCon
         for (const auto& filter : rule.GetPDiskFilters().GetPDiskFilter()) {
             bool hasType = false;
             for (const auto& property : filter.GetProperty()) {
-                if (HasUnknownPDiskFilterFields(property)) {
+                if (property.HasKindName() || HasUnknownPDiskFilterFields(property)) {
                     return "unsupported property in storage pool pile override PDiskFilter";
                 }
                 hasType |= property.GetPropertyCase() == NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType;

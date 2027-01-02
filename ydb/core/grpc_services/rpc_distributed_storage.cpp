@@ -449,6 +449,7 @@ bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::Distr
                 }
                 CopyNodeLocation(to.mutable_location(), property.GetLocation());
                 break;
+            case TProperty::kKindName:
             case TProperty::PROPERTY_NOT_SET:
                 return false;
         }

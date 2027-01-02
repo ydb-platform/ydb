@@ -1886,6 +1886,10 @@ namespace NKikimr::NBsController {
                     PROPERTY(Kind)
 #undef PROPERTY
 
+                    case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKindName:
+                        filter.IsUnsupported = true;
+                        continue;
+
                     case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation:
                         if (std::exchange(hasLocation, true)) {
                             throw TExError() << "Location already set";

@@ -43,7 +43,7 @@ Do not enable experimental functionality in production clusters. Use a separate 
 When checking availability, consider the installed YDB version and the cluster configuration.
 
 1. Read the documentation and release notes for the relevant version. Check the functionality's limitations and any indication of its experimental status.
-2. [Generate the final configuration](../../devops/configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve) for the nodes that serve the target database and check the corresponding flag's value. Flag descriptions are provided in the [configuration reference](#functional-flags).
+2. Check the flag in the configuration used by each affected node. For V1, check the [static configuration](../../devops/configuration-management/configuration-v1/config-overview.md#static-config) on storage nodes and [resolve the selectors](../../devops/configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve) for nodes that use dynamic configuration. For V2, [fetch the cluster configuration](../../devops/configuration-management/configuration-v2/update-config.md). See the [flag reference](#functional-flags) for descriptions.
 
 The default flag value is determined by the code of the corresponding YDB version. The value in the cluster configuration may differ from the default. The flag reference therefore does not replace checking actual availability on your cluster.
 
@@ -107,3 +107,8 @@ feature_flags:
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |
 | `enable_alter_database_create_hive_first` | Creating a dedicated Hive for a database's system tablets when the database is created |
+| `enable_collect_by_complete_deletion_block` | Removal of obsolete metadata after [complete tablet deletion](../../devops/concepts/tablet-deletion.md) |
+| `enable_vdisk_fresh_space_projection` | [Fresh compaction space projection](../../devops/concepts/vdisk-fresh-space-projection.md) with advance disk-space reservation |
+| `enable_vdisk_planned_compaction` | [VDisk planned compaction](../../devops/concepts/vdisk-planned-compaction.md) with coordinated jobs under space pressure |
+| `enable_tight_pdisk_space_colors` | [Tight PDisk space colors](../../devops/concepts/tight-pdisk-space-colors.md) for increasing usable storage capacity |
+| `enable_vdisk_heap_allocator` | [VDisk heap allocator](../../devops/concepts/vdisk-heap-allocator.md) for denser data placement on selected VDisks |

@@ -40,12 +40,20 @@ items:
     items:
     - name: NodeWarden
       href: distributed-storage/node-warden.md
+    - name: Сборка мусора при удалении таблетки
+      href: distributed-storage/tablet-deletion.md
+    - name: Heap-аллокатор VDisk
+      href: distributed-storage/vdisk-heap-allocator.md
     - name: Группы прямого блочного доступа
       href: distributed-storage/direct-block-groups.md
     - name: DDisk
       href: distributed-storage/ddisk.md
     - name: PersistentBuffer
       href: distributed-storage/persistent-buffer.md
+    - name: Прогнозирование занимаемого места Fresh на VDisk
+      href: distributed-storage/vdisk-fresh-space-projection.md
+    - name: Плановый компакшн VDisk
+      href: distributed-storage/vdisk-planned-compaction.md
     - name: Отчёт об использовании места VDisk
       href: vdisk-space-report.md
   - name: Подсистемы распространения метаданных

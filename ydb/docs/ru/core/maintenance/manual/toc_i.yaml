@@ -15,6 +15,8 @@ items:
   href: failure_model.md
 - name: Балансировка нагрузки на диски
   href: balancing_load.md
+- name: Исчерпание места в хранилище базы данных
+  href: database_storage_exhaustion.md
 - name: Освобождение места на физических устройствах
   href: disk_end_space.md
 - name: BlobDepot

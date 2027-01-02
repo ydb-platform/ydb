@@ -40,12 +40,20 @@ items:
     items:
     - name: NodeWarden
       href: distributed-storage/node-warden.md
+    - name: Tablet Deletion Garbage Collection
+      href: distributed-storage/tablet-deletion.md
+    - name: VDisk heap allocator
+      href: distributed-storage/vdisk-heap-allocator.md
     - name: Direct Block Groups
       href: distributed-storage/direct-block-groups.md
     - name: DDisk
       href: distributed-storage/ddisk.md
     - name: PersistentBuffer
       href: distributed-storage/persistent-buffer.md
+    - name: VDisk Fresh space projection
+      href: distributed-storage/vdisk-fresh-space-projection.md
+    - name: VDisk planned compaction
+      href: distributed-storage/vdisk-planned-compaction.md
     - name: VDisk space usage report
       href: vdisk-space-report.md
   - name: Metadata Distribution Subsystems

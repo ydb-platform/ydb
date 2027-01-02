@@ -43,7 +43,7 @@
 При проверке доступности учитывайте установленную версию YDB и конфигурацию кластера.
 
 1. Прочитайте документацию нужной версии и release notes. Проверьте ограничения функциональности и указания на её экспериментальный статус.
-2. [Сгенерируйте конечную конфигурацию](../../devops/configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve) для узлов, которые обслуживают нужную базу данных, и проверьте значение соответствующего флага. Описание флагов приведено в [справочнике конфигурации](#functional-flags).
+2. Проверьте значение флага в конфигурации каждого узла, на котором он используется. Для V1 проверьте [статическую конфигурацию](../../devops/configuration-management/configuration-v1/config-overview.md#static-config) на узлах хранения. Для узлов с динамической конфигурацией [сгенерируйте конечную конфигурацию](../../devops/configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve). Для V2 [получите конфигурацию кластера](../../devops/configuration-management/configuration-v2/update-config.md). Описания флагов приведены в [справочнике](#functional-flags).
 
 Значение флага по умолчанию определяется кодом соответствующей версии YDB. В конфигурации кластера значение может отличаться от значения по умолчанию. Поэтому справочник флагов не заменяет проверку фактической доступности на вашем кластере.
 
@@ -107,3 +107,8 @@ feature_flags:
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |
 | `enable_alter_database_create_hive_first`                | Создание отдельного Hive для системных таблеток базы при создании базы данных |
+| `enable_collect_by_complete_deletion_block` | Удаление устаревших метаданных после [полного удаления таблетки](../../devops/concepts/tablet-deletion.md) |
+| `enable_vdisk_fresh_space_projection` | [Прогнозирование места для компакшна Fresh](../../devops/concepts/vdisk-fresh-space-projection.md) с упреждающим резервированием дискового пространства |
+| `enable_vdisk_planned_compaction` | [Плановый компакшн VDisk](../../devops/concepts/vdisk-planned-compaction.md) с координацией задач при нехватке места |
+| `enable_tight_pdisk_space_colors` | [Сниженные пороги цветовых состояний PDisk](../../devops/concepts/tight-pdisk-space-colors.md) для увеличения полезной ёмкости хранилища |
+| `enable_vdisk_heap_allocator` | [Heap-аллокатор VDisk](../../devops/concepts/vdisk-heap-allocator.md) для более плотного размещения данных на выбранных VDisk |

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 from types import SimpleNamespace
 import tarfile
 import tempfile
@@ -77,6 +78,8 @@ class BundleProvenanceTest(unittest.TestCase):
         self.node = self.root / "node-resource"
         self.node.mkdir()
         (self.node / "node").write_bytes(b"test-node")
+        (self.node / "node").chmod(0o755)
+        (self.bundle / BROWSER).chmod(0o755)
         self.write_manifest(trust=True)
 
     def write_manifest(self, trust=False):
@@ -94,9 +97,18 @@ class BundleProvenanceTest(unittest.TestCase):
         resources = {"NODEJS_24_22_1_RESOURCE_GLOBAL": str(self.node)}
         if registered:
             resources["SKIPPER_BROWSER_RESOURCE_GLOBAL"] = str(self.bundle)
+
+        # Synthetic binaries are never run. Model their permissions even on noexec mounts.
+        def fixture_access(path, mode):
+            if mode == os.X_OK and path in (self.node / "node", (self.bundle / BROWSER).resolve()):
+                return bool(path.stat().st_mode & stat.S_IXUSR)
+            return os.access(path, mode)
+
+        fixture_os = SimpleNamespace(environ=os.environ, X_OK=os.X_OK, access=fixture_access)
         # Default cases explicitly exercise the local override described by D3,
         # independently of the caller's real prepared-bundle environment.
         with mock.patch.dict(os.environ, {"SKIPPER_PREPARED_BROWSER_BUNDLE": str(self.bundle)}), \
+                mock.patch.object(self.browser_module, "os", fixture_os), \
                 mock.patch.object(self.browser_module.platform, "system", return_value="Darwin"), \
                 mock.patch.object(self.browser_module.platform, "machine", return_value="arm64"), \
                 mock.patch.object(self.browser_module.yatest.common, "source_path", return_value=str(self.registration)), \
@@ -118,6 +130,18 @@ class BundleProvenanceTest(unittest.TestCase):
         self.assertEqual(node, self.node / "node")
         self.assertEqual(bundle, self.bundle)
         self.assertEqual(browser, self.bundle / BROWSER)
+
+    def test_non_executable_node_is_rejected(self):
+        node = self.node / "node"
+        node.chmod(0o644)
+        with self.rejected(f"Node is not executable: {node}"):
+            self.resolve()
+
+    def test_non_executable_chromium_is_rejected(self):
+        browser = self.bundle / BROWSER
+        browser.chmod(0o644)
+        with self.rejected(f"Chromium is not executable: {browser.resolve()}"):
+            self.resolve(registered=True)
 
     def test_forged_self_consistent_manifest_cannot_replace_browser(self):
         (self.bundle / BROWSER).write_bytes(b"different-chromium-with-forged-version-label")

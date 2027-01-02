@@ -48,14 +48,8 @@ void ValidateViewQuery(const TString& query, const TString& dbPath, NYql::TIssue
     }
 }
 
-bool RewriteTablePathPrefix(
-        TString& query,
-        TStringBuf backupRoot,
-        TStringBuf restoreRoot,
-        bool restoreRootIsDatabase,
-        TString& backupPathPrefix,
-        TString& restorePathPrefix,
-        NYql::TIssues& issues)
+bool RewriteTablePathPrefix(TString& query, TStringBuf backupRoot, TStringBuf restoreRoot, const TString& backupDatabase,
+    const TString& restoreDatabase, TString& backupPathPrefix, TString& restorePathPrefix, NYql::TIssues& issues)
 {
     restorePathPrefix = restoreRoot;
 
@@ -64,7 +58,7 @@ bool RewriteTablePathPrefix(
     re2::RE2 pattern(R"(PRAGMA TablePathPrefix = '(\S+)';)", options);
 
     if (!re2::RE2::PartialMatch(query, pattern, &backupPathPrefix)) {
-        if (!restoreRootIsDatabase) {
+        if (restoreRoot != restoreDatabase) {
             // Initially, the view relied on the implicit table path prefix;
             // however, this approach is now incorrect because the requested restore root differs from the database root.
             // We need to explicitly set the TablePathPrefix pragma to ensure that the reference targets
@@ -83,7 +77,7 @@ bool RewriteTablePathPrefix(
         return true;
     }
 
-    restorePathPrefix = RewriteAbsolutePath(backupPathPrefix, backupRoot, restoreRoot);
+    restorePathPrefix = RewriteAbsolutePath(backupPathPrefix, backupRoot, restoreRoot, backupDatabase, restoreDatabase, &issues);
     if (backupRoot == restoreRoot) {
         return true;
     }
@@ -193,22 +187,24 @@ TString BuildCreateViewQuery(
     return formattedQuery;
 }
 
-bool RewriteCreateViewQuery(
-        TString& query,
-        const TString& restoreRoot,
-        bool restoreRootIsDatabase,
-        const TString& dbPath,
-        NYql::TIssues& issues)
+bool RewriteCreateViewQuery(TString& query, const TString& restoreRoot, bool restoreRootIsDatabase, const TString& dbPath, NYql::TIssues& issues)
+{
+    return RewriteCreateViewQueryWithDatabase(query, restoreRootIsDatabase ? restoreRoot : TString{}, restoreRoot, dbPath, issues);
+}
+
+bool RewriteCreateViewQueryWithDatabase(
+    TString& query, const TString& restoreDatabase, const TString& restoreRoot, const TString& dbPath, NYql::TIssues& issues)
 {
     const auto backupRoot = GetBackupRoot(query);
+    const auto backupDatabase = GetDatabase(query);
 
-    TString backupPathPrefix = GetDatabase(query);
+    TString backupPathPrefix = backupDatabase;
     TString restorePathPrefix;
-    if (!RewriteTablePathPrefix(query, backupRoot, restoreRoot, restoreRootIsDatabase, backupPathPrefix, restorePathPrefix, issues)) {
+    if (!RewriteTablePathPrefix(query, backupRoot, restoreRoot, backupDatabase, restoreDatabase, backupPathPrefix, restorePathPrefix, issues)) {
         return false;
     }
 
-    if (!RewriteTableRefs(query, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues)) {
+    if (!RewriteTableRefs(query, backupRoot, restoreRoot, backupPathPrefix, restorePathPrefix, issues, backupDatabase, restoreDatabase)) {
         return false;
     }
 

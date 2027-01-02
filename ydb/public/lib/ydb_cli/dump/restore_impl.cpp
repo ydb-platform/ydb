@@ -1463,9 +1463,19 @@ TRestoreResult TRestoreClient::RestoreView(
     TString query = ReadViewQuery(fsPath, Log.get());
 
     NYql::TIssues issues;
-    const bool isDb = IsDatabase(SchemeClient, dbRestoreRoot);
-    if (!RewriteCreateViewQuery(query, dbRestoreRoot, isDb, dbPath, issues)) {
+    TString restoreDatabase(DriverConfig.GetDatabase());
+    if (IsDatabase(SchemeClient, dbRestoreRoot)) {
+        restoreDatabase = dbRestoreRoot;
+    } else if (!restoreDatabase.StartsWith('/')) {
+        restoreDatabase.clear();
+    }
+
+    if (!RewriteCreateViewQueryWithDatabase(query, restoreDatabase, dbRestoreRoot, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
+
+    if (!issues.Empty()) {
+        LOG_W(issues.ToString());
     }
 
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {

@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import unittest
@@ -48,13 +49,94 @@ class GrafanaTest(unittest.TestCase):
             for expression in expressions:
                 if expression in ('', 'vector(1)'):
                     continue
-                self.assertIn('bench_attempt=~"${bench_attempt:regex}"', expression)
-                self.assertIn('bench_run=~"${bench_run:regex}"', expression)
+                self.assertIn('bench_attempt=~"$bench_attempt"', expression)
+                self.assertIn('bench_run=${bench_run:doublequote}', expression)
+                self.assertIn('bench_profile=~"$bench_profile"', expression)
                 self.assertNotIn('database="$database"', expression)
             variables = {v['name']: v for v in result['templating']['list']}
             self.assertEqual('prometheus', variables['ds']['current']['value'])
+            for key in grafana.SCOPE:
+                # The URL values All and $__all must stay distinct in Grafana 12.
+                self.assertFalse(variables[key]['includeAll'])
+                self.assertEqual(key != 'bench_run', variables[key]['multi'])
+                # Grafana 9 treats a run ID equal to allValue as the wildcard.
+                expected = {'bench_run': None, 'bench_profile': '.+'}.get(key, '.*')
+                self.assertEqual(expected, variables[key]['allValue'])
+            for variable in variables.values():
+                if variable['type'] == 'query':
+                    query = variable['definition']
+                    self.assertIn('bench_run=${bench_run:doublequote}', query)
+                    self.assertEqual(1, query.count('bench_run='), query)
+                    self.assertNotIn('bench_run!=', query)
+                    self.assertNotIn('bench_profile!=', query)
+                    self.assertIn('bench_profile=~"$bench_profile|.",bench_profile=~"$bench_profile|"', query)
             if 'database' in variables:
                 self.assertTrue(variables['database']['includeAll'])
+                if 'dsProxyPool' not in variables:
+                    self.assertEqual('.*', variables['database']['allValue'])
+
+    def test_profile_lookup_selects_only_the_requested_profile(self):
+        dashboard = grafana.dashboard('distributed-storage-latencies-leveled', 'prometheus')
+        variables = {v['name']: v for v in dashboard['templating']['list']}
+        query = variables['vdiskJob']['definition']
+        patterns = re.findall(r'bench_profile=~"([^"]*)"', query)
+        self.assertEqual(2, len(patterns))
+        profiles = ['read.v2', 'readXv2', 'x', '.', 'All', '']
+        for value, expected in [
+            (r'read\.v2', ['read.v2']),
+            ('x', ['x']),
+            ('All', ['All']),
+            (variables['bench_profile']['allValue'], profiles[:-1]),
+        ]:
+            filters = [pattern.replace('$bench_profile', value) for pattern in patterns]
+            self.assertEqual(expected, [p for p in profiles if all(re.fullmatch(f, p) for f in filters)])
+            # Grafana rechecks Prometheus results without anchoring or unescaping the patterns.
+            for profile in expected:
+                for pattern in filters:
+                    self.assertRegex(profile, pattern.replace('\\', '\\\\'))
+
+    def test_latency_dropdowns_follow_benchmark_scope(self):
+        dashboard = grafana.dashboard('distributed-storage-latencies-leveled', 'prometheus')
+        variables = {v['name']: v for v in dashboard['templating']['list']}
+        for name, label in [('vdiskJob', 'job'), ('storagePool', 'storagePool'), ('dsProxyPool', 'storagePool')]:
+            variable = variables[name]
+            query = variable['query']['query']
+            self.assertEqual(variable['definition'], query)
+            self.assertEqual(2, variable['refresh'])
+            self.assertTrue(query.endswith(f', {label})'), query)
+            self.assertFalse(variable['regex'])
+            for key in ('bench_host', 'bench_benchmark', 'bench_attempt'):
+                self.assertIn(f'{key}=~"${key}"', query)
+        for name in ('vdiskJob', 'storagePool'):
+            self.assertTrue(variables[name]['definition'].startswith('label_values(vdisks_VDiskCount{'))
+            self.assertNotIn('LatencyMs_bucket', variables[name]['definition'])
+        self.assertIn('job="$vdiskJob"', variables['storagePool']['definition'])
+        proxy = variables['dsProxyPool']['definition']
+        self.assertIn('__name__="dsproxynode_responseTimeMs_bucket"', proxy)
+        self.assertIn('database=~"$database|.",database=~"$database|"', proxy)
+        self.assertIn('le="+Inf"', proxy)
+        self.assertNotIn('$vdiskJob', proxy)
+        self.assertTrue(variables['database']['includeAll'])
+        # A pool can contain both named and unlabeled samples. All must match
+        # only named databases, as the DSProxy pool selector does.
+        self.assertEqual('.+', variables['database']['allValue'])
+
+        headings = [panel['options']['content'] for panel in dashboard['panels'] if panel['type'] == 'text']
+        self.assertIn('<h1>DSProxy · ${dsProxyPool:html}</h1>', headings)
+        self.assertIn('<h1>VDisks · ${storagePool:html}</h1>', headings)
+
+        for panel in dashboard['panels']:
+            for target in panel.get('targets', []):
+                # Grafana 12 expands pool-$vdiskJob a second time on unscoped queries.
+                self.assertEqual([{'name': 'ydb-storage', 'title': 'YDB storage'}], target.get('scopes'))
+                if 'dsproxynode_responseTimeMs_bucket' in target['expr']:
+                    self.assertIn('database=~"$database"', target['expr'])
+                    self.assertIn('storagePool=`${dsProxyPool:raw}`', target['expr'])
+                if 'vdisks_' in target['expr']:
+                    self.assertIn('storagePool=`${storagePool:raw}`', target['expr'])
+                if 'vdisks_(async|extended)_LatencyMs_bucket' in target['expr']:
+                    self.assertIn('job="$vdiskJob"', target['expr'])
+                    self.assertEqual(1, target['expr'].count('bench_host='))
 
     def test_quoted_braces_are_not_selectors(self):
         value = grafana.scoped_expression('sum(x{label=~"x{1,2}"})')
@@ -77,7 +159,11 @@ class GrafanaTest(unittest.TestCase):
             self.client,
             '_request',
             side_effect=[
-                [dict(uid='external', title='<Dashboard>'), dict(uid='ydb-bench-actors-v1', title='Actors')],
+                [
+                    dict(uid='external', title='<Dashboard>'),
+                    dict(uid='ydb-bench-actors-v1', title='YDB benchmark · Actors'),
+                    dict(uid=grafana.bundle_uid('cpu'), title='YDB benchmark · CPU (v2)'),
+                ],
                 [
                     dict(uid='p', name='Prometheus', type='prometheus', password='secret'),
                     dict(uid='l', name='Loki', type='loki'),
@@ -85,7 +171,15 @@ class GrafanaTest(unittest.TestCase):
             ],
         ):
             result = self.client.execute('catalog')
-        self.assertEqual(len(grafana.BUNDLES) + 1, len(result['dashboards']))
+        dashboards = {item['uid']: item for item in result['dashboards']}
+        self.assertEqual(len(grafana.BUNDLES) + 2, len(dashboards))
+        self.assertTrue(dashboards['ydb-bench-actors-v1']['installed'])
+        self.assertEqual('actors', dashboards['ydb-bench-actors-v1']['bundle'])
+        self.assertTrue(dashboards[grafana.bundle_uid('cpu')]['installed'])
+        actors = grafana.dashboard('actors', 'p')
+        self.assertNotEqual(dashboards['ydb-bench-actors-v1']['title'], actors['title'])
+        self.assertEqual(actors['title'], dashboards[actors['uid']]['title'])
+        self.assertFalse(dashboards[actors['uid']]['installed'])
         self.assertEqual([dict(uid='p', name='Prometheus')], result['datasources'])
         self.assertNotIn('secret', json.dumps(result))
 
@@ -188,18 +282,59 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
     @unittest.skipUnless(shutil.which('node'), 'node is required for dashboard link checks')
     def test_link_context_and_no_sample_count(self):
-        script = monitoring_settings_ui.JS.split('async function mountGrafana', 1)[0]
-        script = "const runDisplay=value=>value.split(':').pop();\n" + script + r'''
+        script = monitoring_settings_ui.JS
+        entries = [
+            dict(uid='ydb-bench-cpu-v1', title='Old CPU'),
+            dict(uid='ydb-bench-distributed-storag-3b2fa5cd-v1', title='Old storage'),
+            dict(uid=grafana.bundle_uid('cpu'), title='CPU'),
+            dict(uid='external', title='External'),
+        ]
+        with mock.patch.object(self.client, '_request', side_effect=[entries, []]):
+            installed = [item for item in self.client.execute('catalog')['dashboards'] if item['installed']]
+        script += '\nconst installed = ' + json.dumps(installed) + ';\n'
+        script += web._JS[web._JS.index('function splitRunRef(') : web._JS.index('function hostApiPath(')]
+        script += r'''
 const assert=require('assert');
-const url=new URL(grafanaLink('https://example/grafana','uid','host:run','host',
+const esc=String, jsonOptions=value=>value;
+const hostId='60834016-4866-405f-bdbc-63271c093b06', runRef=hostId+":eve's:run.v1";
+const window={addEventListener(){}}, links=[];
+let install, opened;
+class Element {
+  constructor(){this.isConnected=true;this.options=['p'];this.value='p'}
+  showModal(){} setAttribute(){} addEventListener(){} replaceWith(){}
+  querySelector(){return new Element()}
+  append(child){
+    if(child.href)links.push(new URL(child.href));
+    if(child.textContent==='Install and open')install=child;
+  }
+  click(){opened=new URL(this.href)}
+}
+const document={body:new Element(),querySelector(){},createElement:()=>new Element()};
+const api=async path=>path.endsWith('/catalog')?{
+  url:'https://example',revision:1,datasources:[{uid:'p',name:'p'}],
+  dashboards:[...installed,{uid:'ydb-bench-actors-v1',bundle:'actors',installed:false,title:'Actors'}]
+}:{url:'https://example',uid:'ydb-bench-actors-v2'};
+(async()=>{
+  await showGrafanaChooser(new Element(),runRef,{},1000,2000,'local');
+  assert.equal(links.length,installed.length);
+  installed.forEach((item,i)=>{
+    assert.equal(links[i].searchParams.get('var-database'),item.uid==='external'?null:'$__all',item.uid);
+    assert.equal(links[i].searchParams.get('var-bench_host'),hostId);
+    assert.equal(links[i].searchParams.get('var-bench_run'),"eve's:run.v1");
+    assert.equal(grafanaDashboardHint(item).includes('v2'),item.uid.endsWith('-v1'),item.uid);
+  });
+  // The settings owner upgraded after returning the catalog.
+  await install.onclick();
+  assert.equal(opened.pathname,'/d/ydb-bench-actors-v2');
+})().catch(error=>{console.error(error);process.exitCode=1});
+const url=new URL(grafanaLink('https://example/grafana','uid',runRef,hostId,
   {benchmark:'distributed-ydb',profile:'a/b & c',attempt:'verification'},1000.2,2000.2,'p',true));
 assert.equal(url.pathname,'/grafana/d/uid');
 assert.equal(url.searchParams.get('var-bench_profile'),'a/b & c');
-assert.equal(url.searchParams.get('var-bench_run'),'run');
 assert.equal(url.searchParams.get('var-bench_attempt'),'verification');
 assert.equal(url.searchParams.get('from'),'1000');
 assert.equal(url.searchParams.get('to'),'2001');
-const deployment=new URL(grafanaLink('https://example/grafana','uid','host:run','host',
+const deployment=new URL(grafanaLink('https://example/grafana','uid',runRef,hostId,
   {benchmark:'distributed-ydb',profile:'reservation',attempt:'deployment'},1000,61000,'p',true));
 assert.equal(deployment.searchParams.get('var-bench_attempt'),'deployment');
 assert.equal(deployment.searchParams.get('var-bench_profile'),'reservation');

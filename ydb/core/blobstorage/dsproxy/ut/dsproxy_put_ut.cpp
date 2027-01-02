@@ -10,6 +10,7 @@
 #include <ydb/core/testlib/actor_helpers.h>
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <library/cpp/cgiparam/cgiparam.h>
 
 namespace NKikimr {
 
@@ -856,6 +857,68 @@ Y_UNIT_TEST(WrittenBeyondBarrierBatchedAllReplyMasks) {
             TestBatchedWrittenBeyondBarrier(firstMask, secondMask);
         }
     }
+}
+
+Y_UNIT_TEST(MultiPutTimeStatsAfterPartialReply) {
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(1));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::ErasureMirror3dc, 0, 0);
+    TCgiParameters cgi;
+    cgi.InsertUnescaped("enabled", "1");
+    env.Mon->TimeStats.Submit(cgi);
+    TTestState testState(runtime, env.Info);
+
+    TVector<TBlobTestSet::TBlob> blobs;
+    TBlobStorageGroupInfo::TVDiskIds subgroup;
+    for (ui32 cookie = 0; blobs.size() != 2 && cookie != 10000; ++cookie) {
+        const TLogoBlobID id(72075186224047637, 1, 863, 1, 786, cookie);
+        TBlobStorageGroupInfo::TVDiskIds disks;
+        env.Info->PickSubgroup(id.Hash(), &disks, nullptr);
+        if (blobs.empty()) {
+            subgroup = disks;
+        }
+        if (disks == subgroup) {
+            blobs.emplace_back(id, AlphaData(id.BlobSize()));
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(blobs.size(), 2);
+    TBatchedVec<TEvBlobStorage::TEvPut::TPtr> requests;
+    testState.CreatePutRequests(blobs, std::back_inserter(requests),
+        TEvBlobStorage::TEvPut::TacticDefault, NKikimrBlobStorage::TabletLog);
+    runtime.Register(env.CreatePutRequestActor(requests, TEvBlobStorage::TEvPut::TacticDefault,
+        NKikimrBlobStorage::TabletLog).release(), 0, 0, TMailboxType::Simple, 0, env.FakeProxyActorId);
+    runtime.Register(CreateRequestReportingThrottler(1, 60000, 1));
+
+    size_t statsEvents = 0;
+    auto statsObserver = runtime.AddObserver<TEvTimeStats>([&](TEvTimeStats::TPtr&) {
+        ++statsEvents;
+    });
+    for (ui32 replyIndex = 0; replyIndex != 3; ++replyIndex) {
+        TEvBlobStorage::TEvVMultiPut::TPtr put = testState.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
+        const TVDiskID disk = VDiskIDFromVDiskID(put->Get()->Record.GetVDiskID());
+        const TVector<NKikimrProto::EReplyStatus> statuses = {
+            NKikimrProto::BLOCKED, NKikimrProto::OK};
+        TEvBlobStorage::TEvVMultiPutResult::TPtr response = testState.CreateEventResultPtr(
+            put, NKikimrProto::OK, statuses, disk);
+        NKikimrBlobStorage::TExecTimeStats* execTimeStats =
+            response->Get()->Record.MutableMsgQoS()->MutableExecTimeStats();
+        execTimeStats->SetSubmitTimestamp(TAppData::TimeProvider->Now().GetValue());
+        execTimeStats->SetTotal(10);
+        runtime.Send(response.Release());
+        if (replyIndex == 0) {
+            TEvBlobStorage::TEvPutResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, blobs[0].Id);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::BLOCKED);
+            UNIT_ASSERT_VALUES_EQUAL(statsEvents, 0);
+        }
+    }
+    TEvBlobStorage::TEvPutResult::TPtr result = testState.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, blobs[1].Id);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+    runtime.GrabEdgeEventRethrow<TEvTimeStats>(env.FakeProxyActorId);
+    UNIT_ASSERT_VALUES_EQUAL(statsEvents, 1);
 }
 
 Y_UNIT_TEST(TestMirror3dcPutStatusOkWith_0_0_0_VdiskErrors) {

@@ -1,4 +1,5 @@
 #include "dense_encoding/constructors.h"
+#include "direct_builder.h"
 #include "settings.h"
 #include "stats.h"
 
@@ -20,6 +21,9 @@ TDictStats TDictStats::SelectSeparatedColumns(const TSettings& settings, const u
     std::map<ui64, std::vector<TRTStats>> bySize;
     ui64 sumSize = 0;
     for (ui32 i = 0; i < GetColumnsCount(); ++i) {
+        if (TDataBuilder::IsEmptyObjectMarkerKey(GetColumnName(i))) {
+            continue;
+        }
         bySize[GetColumnSize(i)].emplace_back(GetRTStats(i));
         sumSize += GetColumnSize(i);
     }

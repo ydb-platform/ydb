@@ -139,6 +139,8 @@ public:
     const NJson::TJsonValue& GetResult() const;
 
     void SetValueByPath(const NSubColumns::TSplittedJsonPath& path, const NJson::TJsonValue& jsonValue);
+
+    void SetEmptyObject();
 };
 
 }   // namespace NKikimr::NArrow::NAccessor

@@ -9,6 +9,7 @@ PEERDIR(
     ydb/core/formats/arrow/accessor/composite
     ydb/core/formats/arrow/accessor/plain
     ydb/core/formats/arrow/accessor/sub_columns
+    ydb/core/formats/arrow/accessor/sub_columns/ut_common
     yql/essentials/sql/pg_dummy
     yql/essentials/udfs/common/json2
 )

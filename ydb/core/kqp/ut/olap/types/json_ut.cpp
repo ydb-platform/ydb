@@ -1711,7 +1711,6 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
     }
 
     Y_UNIT_TEST(DenseEncoding) {
-        // An empty object has no stored values for that row and is read back as an absent document.
         const TString script = R"(
         STOP_COMPACTION
         ------
@@ -1739,7 +1738,62 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         ALTER TABLE `/Root/ColumnTable` COMPACT
         ------
         READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
-        EXPECTED: [[1u;["{\"a\":\"one\"}"]];[2u;#];[3u;["{\"a\":\"two\"}"]];[4u;["{\"a\":\"one\"}"]]]
+        EXPECTED: [[1u;["{\"a\":\"one\"}"]];[2u;["{}"]];[3u;["{\"a\":\"two\"}"]];[4u;["{\"a\":\"one\"}"]]]
+        )";
+        Variator::ToExecutor(Variator::SingleScript(script)).Execute();
+    }
+
+    Y_UNIT_TEST(EmptyRootObject) {
+        const TString script = R"(
+        STOP_COMPACTION
+        ------
+        SCHEMA:
+        CREATE TABLE `/Root/ColumnTable` (
+            Col1 Uint64 NOT NULL,
+            Col2 JsonDocument,
+            PRIMARY KEY (Col1)
+        )
+        PARTITION BY HASH(Col1)
+        WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        ------
+        SCHEMA:
+        ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2,
+                    `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0`)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES
+            (1u, JsonDocument('{}')), (2u, NULL)
+        ------
+        DATA:
+        REPLACE INTO `/Root/ColumnTable` (Col1, Col2) VALUES
+            (3u, JsonDocument('{"a":{}}')), (4u, JsonDocument('{"a":null}')),
+            (5u, JsonDocument('{"$":1}')), (6u, JsonDocument('{"$":{}}'))
+        ------
+        READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["{}"]];[2u;#];[3u;["{\"a\":{}}"]];[4u;["{\"a\":null}"]];[5u;["{\"$\":1}"]];[6u;["{\"$\":{}}"]]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.\"$\"") = "1" ORDER BY Col1;
+        EXPECTED: [[5u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE Col2 IS NOT NULL ORDER BY Col1;
+        EXPECTED: [[1u];[3u];[4u];[5u];[6u]]
+        ------
+        READ: SELECT COUNT(*) FROM `/Root/ColumnTable/.sys/primary_index_stats` WHERE EntityName = "Col2" AND JSON_VALUE(CAST(ChunkDetails AS JsonDocument), "$.others.key_names[0]") = "$";
+        EXPECTED: [[1u]]
+        ------
+        ONE_COMPACTION
+        ------
+        READ: SELECT * FROM `/Root/ColumnTable` ORDER BY Col1;
+        EXPECTED: [[1u;["{}"]];[2u;#];[3u;["{\"a\":{}}"]];[4u;["{\"a\":null}"]];[5u;["{\"$\":1}"]];[6u;["{\"$\":{}}"]]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE JSON_VALUE(Col2, "$.\"$\"") = "1" ORDER BY Col1;
+        EXPECTED: [[5u]]
+        ------
+        READ: SELECT Col1 FROM `/Root/ColumnTable` WHERE Col2 IS NOT NULL ORDER BY Col1;
+        EXPECTED: [[1u];[3u];[4u];[5u];[6u]]
+        ------
+        READ: SELECT COUNT(*) FROM `/Root/ColumnTable/.sys/primary_index_stats` WHERE EntityName = "Col2" AND JSON_VALUE(CAST(ChunkDetails AS JsonDocument), "$.others.key_names[0]") = "$";
+        EXPECTED: [[1u]]
         )";
         Variator::ToExecutor(Variator::SingleScript(script)).Execute();
     }

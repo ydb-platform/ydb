@@ -494,6 +494,72 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(expected, restorer.GetResult());
     }
 
+    Y_UNIT_TEST(EmptyRootObject) {
+        for (ui32 colsCount : {0u, 1u, 1024u}) {
+            NSubColumns::TSettings settings(4, colsCount, 0, 0, NSubColumns::TDataAdapterContainer::GetDefault());
+
+            const std::vector<TString> jsons = {
+                R"({})",
+                "null",
+                R"({"a":{}})",
+                R"({"a":null})",
+                R"({"a":"one"})",
+                R"({"$":1})",
+                R"({"$":{}})",
+                R"({"a":{"$":{}}})",
+                R"({})",
+            };
+
+            TTrivialArray::TPlainBuilder<arrow::BinaryType> arrBuilder;
+            ui32 idx = 0;
+            for (auto&& i : jsons) {
+                if (i != "null") {
+                    auto v = NBinaryJson::SerializeToBinaryJson(i);
+                    NBinaryJson::TBinaryJson* bJson = std::get_if<NBinaryJson::TBinaryJson>(&v);
+                    UNIT_ASSERT(bJson);
+                    arrBuilder.AddRecord(idx, std::string_view(bJson->data(), bJson->size()));
+                }
+                ++idx;
+            }
+            auto bJsonArr = arrBuilder.Finish(jsons.size());
+            auto arrData = TSubColumnsArray::Make(bJsonArr, settings, bJsonArr->GetDataType()).DetachResult();
+            const TString expected = R"([[{},null,{"a":{}},{"a":null},{"a":"one"},{"$":1},{"$":{}},{"a":{"$":{}}},{}]])";
+            UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(arrData->GetChunkedArray()), expected);
+
+            auto slice = arrData->ISlice(0, 2);
+            UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(slice->GetChunkedArray()), R"([[{},null]])");
+
+            auto serializer = NSerialization::TSerializerContainer::GetDefaultSerializer();
+            TChunkConstructionData cData(arrData->GetRecordsCount(), nullptr, arrow::binary(), serializer);
+            const TString blob = arrData->SerializeToString(cData);
+            NSubColumns::TConstructor constructor(settings);
+            auto restored = constructor.DeserializeFromString(blob, cData).DetachResult();
+            UNIT_ASSERT_VALUES_EQUAL(PrintBinaryJsons(restored->GetChunkedArray()), expected);
+        }
+    }
+
+    Y_UNIT_TEST(UnquotedDollarKey) {
+        const auto readSingleColumn = [](const TStringBuf value) {
+            auto stats = BuildStats({ { "$", NSubColumns::EValueType::BinaryJson } });
+            auto records = std::make_shared<TGeneralContainer>(1);
+            records->AddField(stats.GetField(0), CreateTrivialArrayAccessor(value)).Validate();
+            const TSubColumnsArray array(NSubColumns::TColumnsData(std::move(stats), records), NSubColumns::TOthersData::BuildEmpty(),
+                arrow::binary(), 1, NSubColumns::TSettings());
+            return PrintBinaryJsons(array.GetChunkedArray());
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readSingleColumn("{}"), "[[{}]]");
+        UNIT_ASSERT_VALUES_EQUAL(readSingleColumn("5"), R"([[{"$":5}]])");
+        UNIT_ASSERT_VALUES_EQUAL(readSingleColumn("null"), R"([[{"$":null}]])");
+        UNIT_ASSERT_VALUES_EQUAL(readSingleColumn("[]"), R"([[{"$":[]}]])");
+
+        const auto readWithOther = [](const TStringBuf name, const TStringBuf value, const TStringBuf otherName, const TStringBuf otherValue) {
+            return PrintBinaryJsons(BuildArrayWithStoredPaths({ { name, value } }, otherName, otherValue)->GetChunkedArray());
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readWithOther("a", "1", "$", "5"), R"([[{"$":5,"a":1}]])");
+        UNIT_ASSERT_VALUES_EQUAL(readWithOther("a", "1", "$", "{}"), R"([[{"$":{},"a":1}]])");
+        UNIT_ASSERT_VALUES_EQUAL(readWithOther("$", "{}", "a", "1"), R"([[{"$":{},"a":1}]])");
+    }
+
     Y_UNIT_TEST(ValidateSubcolumnPath) {
         UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."type")"));
         UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."deployment.environment")"));

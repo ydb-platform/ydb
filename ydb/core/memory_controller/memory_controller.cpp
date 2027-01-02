@@ -1,6 +1,7 @@
 #include "memory_controller.h"
 #include "memory_controller_config.h"
 #include "consumer_collection.h"
+#include "limit_budget.h"
 #include "memtable_collection.h"
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -72,7 +73,7 @@ struct TConsumerState {
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
     ui64 ResidentLimitBytes = Max<ui64>();
-    bool CanZeroLimit = false;
+    bool ReduceForSoftPressure = false;
     ui64 RequestedGrowth = 0;
     std::optional<TConsumerCollection::TReport> CollectionReport;
 
@@ -161,14 +162,15 @@ enum class ELimitDelivery {
 
 struct TConsumerTraits {
     EMemoryConsumerKind Kind;
-    bool ElasticLimit; // false: the limit is not flexible, only the consumption is accounted
-    bool CanZeroLimit;
+    bool ElasticLimit; // false: reserve the fixed limit as well as observed usage
+    bool ReduceForSoftPressure; // soft pressure may cut below Min; Hard always bounds every grant
     TLimitBytesGetter GetMinBytes;
     TLimitBytesGetter GetMaxBytes;
     ELimitDelivery LimitDelivery;
     TStatsWriter WriteStats;
     bool StatsSummed; // several kinds add up into the same fields
     bool StatsWithLimit; // the kind writes the limit field
+    ui64 LimitMultiplier = 1;
 };
 
 // One row per EMemoryConsumerKind, in the enum order
@@ -176,7 +178,7 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::SharedCache,
         .ElasticLimit = true,
-        .CanZeroLimit = true,
+        .ReduceForSoftPressure = true,
         .GetMinBytes = &GetSharedCacheMinBytes,
         .GetMaxBytes = &GetSharedCacheMaxBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
@@ -187,7 +189,7 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::MemTable,
         .ElasticLimit = true,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetMemTableMinBytes,
         .GetMaxBytes = &GetMemTableMaxBytes,
         .LimitDelivery = ELimitDelivery::MemTableCompaction,
@@ -198,29 +200,31 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::ColumnTablesScanGroupedMemory,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesScanGroupedMemoryLimitBytes,
         .GetMaxBytes = &GetColumnTablesScanGroupedMemoryLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
         .WriteStats = &WriteQueryExecutionStats,
         .StatsSummed = true,
         .StatsWithLimit = false,
+        .LimitMultiplier = NOlap::TGlobalLimits::ScanGroupedMemoryHardLimitMultiplier,
     },
     {
         .Kind = EMemoryConsumerKind::ColumnTablesCompGroupedMemory,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesCompGroupedMemoryLimitBytes,
         .GetMaxBytes = &GetColumnTablesCompGroupedMemoryLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
         .WriteStats = &WriteCompactionStats,
         .StatsSummed = false,
         .StatsWithLimit = true,
+        .LimitMultiplier = NOlap::TGlobalLimits::CompGroupedMemoryHardLimitMultiplier,
     },
     {
         .Kind = EMemoryConsumerKind::ColumnTablesBlobCache,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesBlobCacheLimitBytes,
         .GetMaxBytes = &GetColumnTablesBlobCacheLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
@@ -231,7 +235,7 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::ColumnTablesDataAccessorCache,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesDataAccessorCacheLimitBytes,
         .GetMaxBytes = &GetColumnTablesDataAccessorCacheLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
@@ -242,7 +246,7 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::ColumnTablesColumnDataCache,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesColumnDataCacheLimitBytes,
         .GetMaxBytes = &GetColumnTablesColumnDataCacheLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
@@ -253,18 +257,19 @@ constexpr TConsumerTraits ConsumerTraits[] = {
     {
         .Kind = EMemoryConsumerKind::ColumnTablesDeduplicationGroupedMemory,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetColumnTablesDeduplicationGroupedMemoryLimitBytes,
         .GetMaxBytes = &GetColumnTablesDeduplicationGroupedMemoryLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
         .WriteStats = &WriteQueryExecutionStats,
         .StatsSummed = true,
         .StatsWithLimit = false,
+        .LimitMultiplier = NOlap::TGlobalLimits::DeduplicationGroupedMemoryHardLimitMultiplier,
     },
     {
         .Kind = EMemoryConsumerKind::ColumnTablesPortionsMetaDataCache,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetPortionsMetaDataCacheLimitBytes,
         .GetMaxBytes = &GetPortionsMetaDataCacheLimitBytes,
         .LimitDelivery = ELimitDelivery::PortionsCacheSetter,
@@ -276,7 +281,7 @@ constexpr TConsumerTraits ConsumerTraits[] = {
         // The compute scheduler: reports the memory of the queries and limits it by the given limit
         .Kind = EMemoryConsumerKind::QueryExecution,
         .ElasticLimit = false,
-        .CanZeroLimit = false,
+        .ReduceForSoftPressure = false,
         .GetMinBytes = &GetQueryExecutionLimitBytes,
         .GetMaxBytes = &GetQueryExecutionLimitBytes,
         .LimitDelivery = ELimitDelivery::LimitShares,
@@ -304,7 +309,17 @@ const TConsumerTraits& GetConsumerTraits(EMemoryConsumerKind kind) {
     return ConsumerTraits[index];
 }
 
+ui64 GetLimitMultiplier(EMemoryConsumerKind kind) {
+    return GetConsumerTraits(kind).LimitMultiplier;
+}
+
+ui64 GetLimitReservation(EMemoryConsumerKind kind, ui64 limitBytes) {
+    return SaturatingMultiply(limitBytes, GetLimitMultiplier(kind));
+}
+
 class TMemoryController : public TActorBootstrapped<TMemoryController> {
+    using ETargetSource = TMemoryGrantLedger::ETargetSource;
+
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
         return NKikimrServices::TActivity::MEMORY_CONTROLLER;
@@ -324,7 +339,11 @@ public:
         , Config(config)
         , ResourceBrokerSelfConfig(resourceBrokerConfig)
         , Counters(counters)
-    {}
+    {
+        for (auto kind : {EMemoryConsumerKind::MemTable, EMemoryConsumerKind::ColumnTablesPortionsMetaDataCache}) {
+            GrantLedger.Register({kind, {}}, Max<ui64>(), GetLimitMultiplier(kind));
+        }
+    }
 
     void Bootstrap(const TActorContext& ctx) {
         Become(&TThis::StateWork);
@@ -358,6 +377,8 @@ private:
             HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
             CFunc(TEvents::TEvWakeup::EventType, HandleWakeup);
 
+            HFunc(TEvConsumerDemand, Handle);
+            HFunc(TEvents::TEvActorDead, Handle);
             HFunc(TEvConsumerRegister, Handle);
             HFunc(TEvConsumerUnregister, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
@@ -378,7 +399,9 @@ private:
 
     void CollectRetiredConsumers() {
         for (auto it = Collections.begin(); it != Collections.end();) {
-            it->second.CollectRetired();
+            for (const auto& registrant : it->second.CollectRetired()) {
+                GrantLedger.Forget({it->first, registrant});
+            }
             if (it->second.IsEmpty()) {
                 ResetConsumerCounters(it->first);
                 Collections.erase(it++);
@@ -394,8 +417,8 @@ private:
         ui64 consumersConsumption = 0;
         ui64 intentBytes = 0;
         const auto addConsumer = [&](TConsumerState consumer) {
-            consumersConsumption += consumer.Consumption;
-            intentBytes += consumer.IntentBytes;
+            consumersConsumption = SaturatingAdd(consumersConsumption, consumer.Consumption);
+            intentBytes = SaturatingAdd(intentBytes, consumer.IntentBytes);
             consumers.push_back(std::move(consumer));
         };
         const auto memTableIndex = consumers.size();
@@ -450,6 +473,8 @@ private:
                 memTable.Consumption + residentBudget.MemTableGrowthHeadroom;
         }
         const ui64 memTableMinimumGrowth = SafeDiff(memTable.GetLimit(0.0), memTable.Consumption);
+        const ui64 available = SafeDiff(SafeDiff(hardLimitBytes, otherConsumption), residentBudget.ExternalConsumption);
+        auto planned = PlanConsumerDemands(consumers, available);
         const bool reclaim = consumersConsumption > targetConsumersConsumption
             || memTableMinimumGrowth > targetGrowthHeadroom;
         // The reclaim forecast accounts for retained usage. Charge the minimum growth separately.
@@ -457,17 +482,18 @@ private:
             consumers,
             reclaim ? SafeDiff(targetConsumersConsumption, memTableMinimumGrowth)
                     : targetConsumersConsumption,
+            available,
             reclaim ? EBudgetMode::Reclaim : EBudgetMode::Growth);
         const bool retainUsed = !reclaim && budgetCoefficient.has_value();
         if (!budgetCoefficient) {
             // Use nominal limits when the usage-based search cannot meet the budget.
             budgetCoefficient = BinarySearchCoefficient(
-                consumers, targetConsumersConsumption, EBudgetMode::Proportional);
+                consumers, targetConsumersConsumption, available, EBudgetMode::Proportional);
         }
         const double coefficient = budgetCoefficient.value_or(0.0);
         const std::optional<double> proportionalCoefficient = retainUsed
             ? std::optional{ BinarySearchCoefficient(
-                                 consumers, targetConsumersConsumption, EBudgetMode::Proportional)
+                                 consumers, targetConsumersConsumption, available, EBudgetMode::Proportional)
                                  .value_or(0.0) }
             : std::nullopt;
 
@@ -534,10 +560,12 @@ private:
             softLimitBytes);
         ui64 consumersLimitBytes = 0;
         ui64 resultingConsumersConsumption = consumersConsumption;
+        ui64 requiredBudget = 0;
+        TVector<TMemoryGrantLedger::TRequest> requests;
         ui64 growthRemainder = 0;
         for (const auto& consumer : consumers) {
             const ui64 limitBytes = consumer.GetLimit(coefficient);
-            ui64 limitReduction = consumer.CanZeroLimit ? softLimitExcess : 0;
+            ui64 limitReduction = consumer.ReduceForSoftPressure ? softLimitExcess : 0;
             if (limitReduction && memTableGrowthOverTarget) {
                 // Credit only reclaim that funds MemTable growth above the target
                 const ui64 plannedReclaim =
@@ -560,14 +588,27 @@ private:
             limitReduction += Min(growthReduction, Max<ui64>() - limitReduction);
             const auto plan =
                 PlanConsumerLimits(consumer, limitBytes, proportionalCoefficient, limitReduction);
-            consumersLimitBytes += Min(plan.LimitBytes, ui64(Max<i64>()) - consumersLimitBytes);
-            if (GetConsumerTraits(consumer.Kind).ElasticLimit) {
-                resultingConsumersConsumption += plan.ReservationBytes;
-            }
-
-            ReportConsumer(ctx, consumer, plan, memoryStats);
-            ApplyLimit(consumer, plan);
+            AppendGrantRequests(consumer, plan, planned, requests);
         }
+
+        for (const auto& request : requests) {
+            const ui64 target = request.Source == ETargetSource::ConsumerRequest
+                ? planned.at(request.Key) : request.TargetLimit;
+            requiredBudget = SaturatingAdd(requiredBudget,
+                Max(request.Used, SaturatingMultiply(target, request.Multiplier)));
+        }
+        const auto granted = ApplyConsumerLimits(std::move(requests), available, planned);
+        for (const auto& consumer : consumers) {
+            TConsumerLimitPlan effective;
+            effective.LimitBytes = granted.Value(consumer.Kind, 0);
+            effective.ReservationBytes = GrantLedger.GetUnusedReservation(consumer.Kind);
+            consumersLimitBytes = SaturatingAdd(consumersLimitBytes, effective.LimitBytes);
+            if (GetConsumerTraits(consumer.Kind).ElasticLimit) {
+                resultingConsumersConsumption = SaturatingAdd(resultingConsumersConsumption, effective.ReservationBytes);
+            }
+            ReportConsumer(ctx, consumer, effective, memoryStats);
+        }
+        Counters->GetCounter("Stats/RequiredConsumersBudget")->Set(Min<ui64>(requiredBudget, Max<i64>()));
 
         Counters->GetCounter("Stats/ConsumersLimit")->Set(consumersLimitBytes);
         Counters->GetCounter("Stats/ResultingConsumersConsumption")
@@ -606,6 +647,8 @@ private:
                 && msg->Kind != EMemoryConsumerKind::ColumnTablesPortionsMetaDataCache,
             "Consumer kind is owned by the memory controller");
         TIntrusivePtr<IMemoryConsumer> consumer = Collections[msg->Kind].Register(ev->Sender, msg->DemandOnly);
+        consumer->SetLimitCeiling(msg->LimitCeiling);
+        GrantLedger.Register({msg->Kind, ev->Sender}, msg->InitialLimitBytes, GetLimitMultiplier(msg->Kind));
         YDB_LOG_INFO_CTX(ctx, "Consumer registered",
             {"msgKind", msg->Kind},
             {"sender", ev->Sender});
@@ -621,6 +664,9 @@ private:
                 {"sender", ev->Sender});
             return;
         }
+        if (!it->second.IsRetiring(ev->Sender)) {
+            GrantLedger.Forget({msg->Kind, ev->Sender});
+        }
         if (it->second.IsEmpty()) {
             Collections.erase(it);
             // Nothing updates the gauges of a removed kind any more, so zero them instead of leaving the last values
@@ -629,6 +675,20 @@ private:
         YDB_LOG_INFO_CTX(ctx, "Consumer unregistered",
             {"msgKind", msg->Kind},
             {"sender", ev->Sender});
+    }
+
+    void Handle(TEvConsumerDemand::TPtr& ev, const TActorContext& ctx) {
+        const auto* msg = ev->Get();
+        auto* collection = Collections.FindPtr(msg->Kind);
+        if (!collection || !collection->SetDesired(ev->Sender, msg->Desired, ++RequestOrder)) {
+            YDB_LOG_WARN_CTX(ctx, "Consumer demand ignored for an unknown registration",
+                {"msgKind", msg->Kind}, {"sender", ev->Sender});
+            return;
+        }
+        // The next periodic allocation uses this target. Do not grant from
+        // stale usage here or start another periodic wakeup chain.
+        YDB_LOG_INFO_CTX(ctx, "Consumer requested a limit",
+            {"msgKind", msg->Kind}, {"sender", ev->Sender}, {"desired", msg->Desired});
     }
 
     void ResetConsumerCounters(EMemoryConsumerKind kind) {
@@ -643,15 +703,25 @@ private:
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &ev, const TActorContext& ctx) {
-        // Only limit sends are tracked, so an undelivered one marks a dead registrant
         if (ev->Get()->SourceType != EvConsumerLimit) {
             return;
         }
+        ForgetDeadRegistrant(ev->Sender, ctx);
+    }
+
+    void Handle(TEvents::TEvActorDead::TPtr& ev, const TActorContext& ctx) {
+        ForgetDeadRegistrant(ev->Sender, ctx);
+    }
+
+    void ForgetDeadRegistrant(TActorId registrant, const TActorContext& ctx) {
         for (auto it = Collections.begin(); it != Collections.end();) {
-            if (it->second.Unregister(ev->Sender)) {
+            if (it->second.Unregister(registrant)) {
+                if (!it->second.IsRetiring(registrant)) {
+                    GrantLedger.Forget({it->first, registrant});
+                }
                 YDB_LOG_INFO_CTX(ctx, "Consumer registrant died",
                     {"msgKind", it->first},
-                    {"registrant", ev->Sender});
+                    {"registrant", registrant});
                 Counters->GetCounter("Stats/ConsumerRegistrantDeaths", true)->Inc();
                 if (it->second.IsEmpty()) {
                     ResetConsumerCounters(it->first);
@@ -699,18 +769,32 @@ private:
     std::optional<double> BinarySearchCoefficient(
         const TVector<TConsumerState>& consumers,
         ui64 availableMemory,
+        ui64 hardBudget,
         EBudgetMode budgetMode)
     {
         static const ui32 BinarySearchIterations = 20;
 
         const auto fits = [&](double coefficient) {
             ui64 remaining = availableMemory;
+            ui64 hardRemaining = hardBudget;
             for (const auto& consumer : consumers) {
                 const auto usage = GetBudgetedConsumption(consumer, coefficient, budgetMode);
                 if (!usage || *usage > remaining) {
                     return false;
                 }
                 remaining -= *usage;
+                // Reclaim planning removes unused growth before grants reach the hard-budget ledger.
+                if (budgetMode == EBudgetMode::Reclaim) {
+                    continue;
+                }
+                const ui64 limit = consumer.GetLimit(coefficient);
+                const ui64 permission = consumer.CollectionReport
+                    ? consumer.CollectionReport->GetCappedLimit(limit) : limit;
+                const auto charge = GetLimitReservation(consumer.Kind, permission);
+                if (charge > hardRemaining) {
+                    return false;
+                }
+                hardRemaining -= charge;
             }
             return true;
         };
@@ -797,26 +881,102 @@ private:
                  .ReservationBytes = SafeDiff(limitBytes, consumer.Consumption) };
     }
 
-    void ApplyLimit(const TConsumerState& consumer, const TConsumerLimitPlan& plan) const {
-        switch (GetConsumerTraits(consumer.Kind).LimitDelivery) {
-            case ELimitDelivery::MemTableCompaction:
-                ApplyMemTableLimit(plan.LimitBytes);
-                break;
-            case ELimitDelivery::LimitShares:
-                SendLimitShares(plan.Shares);
-                break;
-            case ELimitDelivery::PortionsCacheSetter:
-                NKikimr::NOlap::NStorageOptimizer::IOptimizerPlanner::SetPortionsCacheLimit(
-                    plan.LimitBytes);
-                break;
+    TMemoryGrantLedger::TExplicitPlan PlanConsumerDemands(TVector<TConsumerState>& consumers, ui64 available) {
+        TVector<TMemoryGrantLedger::TRequest> requests;
+        ui64 automaticMinimum = 0;
+        for (const auto& consumer : consumers) {
+            if (!consumer.CollectionReport) {
+                automaticMinimum = SaturatingAdd(automaticMinimum, GetLimitReservation(consumer.Kind, consumer.MinBytes));
+                continue;
+            }
+            auto minimum = consumer.CollectionReport->PlanLimits(consumer.MinBytes);
+            size_t index = 0;
+            for (const auto& entry : consumer.CollectionReport->Entries) {
+                if (entry.Retiring) {
+                    continue;
+                }
+                const auto share = minimum.Shares[index++].Bytes;
+                if (entry.Desired) {
+                    requests.push_back({.Key = {consumer.Kind, entry.Registrant}, .Used = entry.Report.Used,
+                        .TargetLimit = *entry.Desired, .Multiplier = GetLimitMultiplier(consumer.Kind),
+                        .Source = ETargetSource::ConsumerRequest, .RequestOrder = entry.RequestOrder});
+                } else {
+                    automaticMinimum = SaturatingAdd(automaticMinimum, GetLimitReservation(consumer.Kind, share));
+                }
+            }
+        }
+        auto planned = GrantLedger.PlanExplicitLimits(requests, available, automaticMinimum);
+        for (auto& consumer : consumers) {
+            if (consumer.CollectionReport) {
+                for (auto& entry : consumer.CollectionReport->Entries) {
+                    if (entry.Desired) {
+                        entry.PlannedLimit = planned.at(TMemoryGrantLedger::TKey{consumer.Kind, entry.Registrant});
+                    }
+                }
+            }
+        }
+        return planned;
+    }
+
+    void AppendGrantRequests(const TConsumerState& consumer, const TConsumerLimitPlan& plan,
+        TMemoryGrantLedger::TExplicitPlan& planned, TVector<TMemoryGrantLedger::TRequest>& requests) const
+    {
+        const auto multiplier = GetLimitMultiplier(consumer.Kind);
+        if (!consumer.CollectionReport) {
+            requests.push_back({.Key = {consumer.Kind, {}}, .Used = consumer.Consumption,
+                .TargetLimit = plan.LimitBytes, .Multiplier = multiplier});
+            return;
+        }
+        size_t index = 0;
+        for (const auto& entry : consumer.CollectionReport->Entries) {
+            const ui64 share = entry.Retiring ? 0 : plan.Shares[index++].Bytes;
+            if (entry.Desired) {
+                planned.at(TMemoryGrantLedger::TKey{consumer.Kind, entry.Registrant}) = share;
+            }
+            requests.push_back({.Key = {consumer.Kind, entry.Registrant}, .Used = entry.Report.Used,
+                .TargetLimit = entry.Desired.value_or(share), .Multiplier = multiplier,
+                .Source = entry.Desired ? ETargetSource::ConsumerRequest : ETargetSource::MemoryController,
+                .RequestOrder = entry.RequestOrder});
         }
     }
 
-    void SendLimitShares(const TVector<TConsumerShare>& shares) const {
-        for (const auto& share : shares) {
-            // Delivery tracking turns a send to a dead registrant into TEvUndelivered, which drops its entry
-            Send(share.Registrant, new TEvConsumerLimit(share.Bytes), IEventHandle::FlagTrackDelivery);
+    THashMap<EMemoryConsumerKind, ui64> ApplyConsumerLimits(TVector<TMemoryGrantLedger::TRequest> requests,
+        ui64 available, const TMemoryGrantLedger::TExplicitPlan& planned)
+    {
+        const auto grants = GrantLedger.Allocate(std::move(requests), available, planned);
+        THashMap<EMemoryConsumerKind, ui64> limits;
+        for (const auto& grant : grants) {
+            const auto& [kind, registrant] = grant.Key;
+            limits[kind] = SaturatingAdd(limits[kind], grant.Bytes);
+            if (const auto* collection = Collections.FindPtr(kind); collection && collection->IsRetiring(registrant)) {
+                continue;
+            }
+            // MC-owned controls keep enforcing the retained cap while growth waits.
+            if (!grant.ShouldSend && GetConsumerTraits(kind).LimitDelivery == ELimitDelivery::LimitShares) {
+                if (registrant != TActorId{}) {
+                    // Waiting must not hide a dead registrant. The runtime
+                    // handles this probe without invoking the consumer.
+                    SendActorLivenessCheck(registrant);
+                }
+                continue;
+            }
+            switch (GetConsumerTraits(kind).LimitDelivery) {
+                case ELimitDelivery::LimitShares:
+                    Send(registrant, new TEvConsumerLimit(grant.Bytes), IEventHandle::FlagTrackDelivery);
+                    break;
+                case ELimitDelivery::MemTableCompaction:
+                    ApplyMemTableLimit(grant.Bytes);
+                    break;
+                case ELimitDelivery::PortionsCacheSetter:
+                    NKikimr::NOlap::NStorageOptimizer::IOptimizerPlanner::SetPortionsCacheLimit(grant.Bytes);
+                    break;
+            }
         }
+        const auto committed = GrantLedger.GetCommitted();
+        Counters->GetCounter("Stats/ConsumersCommitted")->Set(committed);
+        Counters->GetCounter("Stats/ConsumersBudgetDeficit")->Set(SafeDiff(committed, available));
+
+        return limits;
     }
 
     void ApplyMemTableLimit(ui64 limitBytes) const {
@@ -938,7 +1098,7 @@ private:
         const auto& traits = GetConsumerTraits(result.Kind);
         result.MinBytes = traits.GetMinBytes(Config, hardLimitBytes);
         result.MaxBytes = traits.GetMaxBytes(Config, hardLimitBytes);
-        result.CanZeroLimit = traits.CanZeroLimit;
+        result.ReduceForSoftPressure = traits.ReduceForSoftPressure;
 
         if (result.MinBytes > result.MaxBytes) {
             result.MinBytes = result.MaxBytes;
@@ -949,6 +1109,8 @@ private:
     const TDuration Interval;
     // Kinds fed by event-registered actors; each holds one entry per registrant, keyed by its TActorId
     TMap<EMemoryConsumerKind, TConsumerCollection> Collections;
+    TMemoryGrantLedger GrantLedger;
+    ui64 RequestOrder = 0;
     std::shared_ptr<TMemTableMemoryConsumersCollection> MemTables;
     const TIntrusiveConstPtr<IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
     const bool HasAllocatorRetentionStats;

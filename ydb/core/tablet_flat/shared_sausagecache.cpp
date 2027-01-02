@@ -245,11 +245,12 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache>, private IC
     // Regular-tier size requested by the latest allocation update, consumed by DoGC.
     ui64 PendingRegularBytesToKeep = Max<ui64>();
 
+    ui64 GetLimitCeiling() const {
+        return Config.HasMemoryLimit() ? Config.GetMemoryLimit() : std::numeric_limits<ui64>::max();
+    }
+
     ui64 GetTargetCacheLimitBytes() const {
-        if (Config.HasMemoryLimit()) {
-            return Min(MemLimitBytes, Config.GetMemoryLimit());
-        }
-        return MemLimitBytes;
+        return Min(MemLimitBytes, GetLimitCeiling());
     }
 
     ui64 GetInMemoryLimitBytes() {
@@ -2329,7 +2330,7 @@ public:
             : 128_MB; // soon will be updated by MemoryController
         ActualizeCacheSizeLimit();
         
-        Send(NMemory::MakeMemoryControllerId(), new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache));
+        Send(NMemory::MakeMemoryControllerId(), new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache, Cache.GetLimit(), GetLimitCeiling()));
 
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
             new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest({
@@ -2377,6 +2378,7 @@ public:
         const ui64 usedBytes = GetStatAllBytes();
         Counters.UsedBytes->Set(usedBytes);
         if (MemoryConsumer) {
+            MemoryConsumer->SetLimitCeiling(GetLimitCeiling());
             MemoryConsumer->SetReport(
                 {
                     .Used = usedBytes,

@@ -307,7 +307,7 @@ private:
         return reply;
     }
 
-    std::map<std::string, TTableStats> ExtractTableStats(const NJson::TJsonValue& rhs) {
+    std::map<std::string, TTableStats> ExtractTableStats(const NJson::TJsonValue& rhs, bool ignorePushedLimits = false) {
         std::map<std::string, TTableStats> result;
 
         if (rhs.Has("tables")) {
@@ -335,7 +335,8 @@ private:
 
                         const auto &type = read["type"].GetStringSafe();
                         i32 limit = -1;
-                        if (read.Has("limit") && read["limit"].IsInteger()) {
+                        // TEMP Query Replay tooling bug for GenA: limits of the new plan are dropped. Do not merge.
+                        if (!ignorePushedLimits && read.Has("limit") && read["limit"].IsInteger()) {
                             limit = read["limit"].GetIntegerSafe();
                         }
 
@@ -454,7 +455,7 @@ private:
     {
         NJson::TJsonValue oldEnginePlan = ExtractQueryPlan(ReplayDetails["query_plan"].GetStringSafe());
         const auto oldEngineStats = ExtractTableStats(oldEnginePlan);
-        ev->EngineTableStats = ExtractTableStats(newEnginePlan);
+        ev->EngineTableStats = ExtractTableStats(newEnginePlan, /* ignorePushedLimits */ true);
 
         for (const auto& [table, stats] : oldEngineStats) {
             auto it = ev->EngineTableStats.find(table);

@@ -135,6 +135,10 @@ void TestFilter(bool columnTables) {
         )",
         R"(
             PRAGMA YqlSelect = 'force';
+            SELECT id FROM `/Root/foo` WHERE true AND (b IN [1, 2] AND true) AND id > 1 ORDER BY id;
+        )",
+        R"(
+            PRAGMA YqlSelect = 'force';
             SELECT * FROM `/Root/foo` WHERE name = '3_name' order by id;
         )",
         R"(
@@ -149,6 +153,7 @@ void TestFilter(bool columnTables) {
         R"([[3;["3_name"]]])",
         R"([[0;[0]];[3;[3]];[4;[4]];[5;[5]];[6;[6]];[7;[7]];[8;[8]];[9;[9]]])",
         R"([[1;[1]];[2;[2]]])",
+        R"([[2]])",
         // Plain star uses canonical field order; OrderedColumns uses schema order.
         R"([[[3];3;["3_name"]]])",
         R"([[3;["3_name"];[3]]])",

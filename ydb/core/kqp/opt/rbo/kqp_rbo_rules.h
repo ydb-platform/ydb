@@ -427,6 +427,15 @@ class TPushTopSortThroughUnionAllRule : public ISimplifiedRule {
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
+class TEliminateTrueConjunctsRule final : public IRule {
+public:
+    TEliminateTrueConjunctsRule()
+        : IRule("Eliminate true conjuncts", 0) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+};
+
 /**
  * Extract common conjuncts from OR branches to expose top-level filters.
  */

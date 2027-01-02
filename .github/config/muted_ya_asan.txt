@@ -37,7 +37,6 @@ ydb/core/external_sources/s3/ut unittest.sole chunk
 ydb/core/fq/libs/wasm_services/ut TFqWasmModuleTest.ProfileJsonStackHandlesLongStringsWithinResponseLimit
 ydb/core/health_check/ut THealthCheckTest.BridgeConvertedGroupWithDisconnectedPile
 ydb/core/health_check/ut unittest.[*/*] chunk
-ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery07
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery08
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery09
 ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery19
@@ -46,8 +45,6 @@ ydb/core/kqp/executer_actor/ut TKqpTasksGraphBuild.TpchQuery21
 ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut py3test.sole chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.test_api_handles_are_isolated
-ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_BulkUpsert_Row+UseStreamIndex-UseChannelsV2
-ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_SchemaInclusionMode_FirstOnly_Multistatement-UseStreamIndex+UseChannelsV2
 ydb/core/kqp/ut/arrow unittest.[*/*] chunk
 ydb/core/kqp/ut/federated_query/datastreams KqpFederatedQueryDatastreams.RestoreScriptPhysicalGraphOnRetryWithCheckpoints-UsesPg
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesDdl.BackPressureOnWritingIntoTopics
@@ -91,12 +88,9 @@ ydb/core/kqp/ut/opt unittest.[*/*] chunk
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceBulkUpsertFail
 ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query unittest.[*/*] chunk
-ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFold-ColumnStore
-ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTime+ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeFromColumn-ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer+ColumnStore
 ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeLegacyOptimizer-ColumnStore
-ydb/core/kqp/ut/rbo/basic KqpRboYql.UdfConstantFoldDateTimeWithRandom-ColumnStore
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsAlterDependencySetAndDrop+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsAlterDependencySetAndDrop-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsNonKeyVirtualSerialDependency+NewRbo
@@ -137,12 +131,10 @@ ydb/core/kqp/ut/tx KqpTxCommitTimestampCdc.SingleShardWrite
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.MissingTableMatchesDelete+UseQueryService
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.SystemViewRejected+UseQueryService+RealSystemViewPaths
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.UpdateAfterUnsafeTruncateInTransaction+UseQueryService-UseBatch
-ydb/core/kqp/ut/tx KqpUnsafeTruncate.WithUniqueIndexInsideTransaction+UseQueryService
 ydb/core/kqp/ut/tx unittest.[*/*] chunk
 ydb/core/kqp/ut/view TCreateAndDropViewTest.CallDropViewOnTable
 ydb/core/kqp/ut/view TCreateAndDropViewTest.DropViewIfExists
 ydb/core/kqp/ut/view TSelectFromViewTest.LeftJoinViewsWithNoMatch
-ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests
 ydb/core/mon/ut unittest.sole chunk
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/ut TWriteRequestWithPBufferReplicationTest.ShouldForwardChecksumsOnIndirectWrite
@@ -178,13 +170,11 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSync.AddedUniqueIndexKee
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneIgnoresRemovalBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DoneRetriesFailedDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.DropCascadeAfterFailedDstDrop
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedDstDropBacksOff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedStreamDropBacksOff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.LateSiblingStreamDropFailureAdvancesBackoffOnce
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.RemovalErasesBarrierBeforeDstDrop
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.TableDropDuringIndexRetryKeepsBackoff
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.BootstrapImportPreservesForeignTopicOnCascade
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.Concurrent
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinAfterImport
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinBeforeTransfer
@@ -247,13 +237,11 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeld
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetAcrossReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetDuringBarrier
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic+RebootBeforeDone
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsNotFollowedTopic-RebootBeforeDone
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneKeepsTopicAtPathOfKeptTable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsBlockedJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTableWithUnconfirmedScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneBeforeJoinAddsNoTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneRequestedNoPartitionAlter
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAfterUnseenReplacementWithoutDirectoryAccess
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPartitionAlterFailsOnlyTheTopic
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPartitionAlterFailsReplicationUnderStrictPolicy
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPauseDetachIsNotPaused
@@ -266,7 +254,6 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.SplitTopicBef
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaReplicationKeepsSplitTopicFollowed
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaReplicationOwnsPartitionIncrease
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaReplicationWithoutSplitReplayReportsTopicIssue
-ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.UndescribedTopicKeepsItsIssue
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-0-0-0-1
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-1-1-1-0
 ydb/core/tx/schemeshard/ut_generated_columns unittest.sole chunk
@@ -324,7 +311,6 @@ ydb/tests/compatibility/federated_queries test_external_data_source.py.TestExter
 ydb/tests/compatibility/federated_queries test_external_data_source_secret.py.TestExternalDataSourceSecretCompatibilityMixedCluster.test_external_data_source_secret_object_schema_compatibility[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_exact_feature_config[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fulltext_index[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId.test_compact_json_row_id_across_rolls[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
@@ -718,7 +704,6 @@ ydb/tests/olap/s3_import test_simple_table.py.TestSimpleTable.test_rename_table_
 ydb/tests/olap/s3_import test_tpch_import.py.TestS3TpchImport.test_import_and_export
 ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/olap_workload/tests test_workload.py.TestYdbWorkload.test
-ydb/tests/stress/oltp_workload/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_scheme_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_state_storage_workload.py] chunk

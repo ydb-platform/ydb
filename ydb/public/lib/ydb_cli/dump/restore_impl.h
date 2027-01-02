@@ -164,7 +164,6 @@ class TDelayedRestoreManager {
     TRestoreClient* Client = nullptr;
 
     TRestoreResult Restore(const TDelayedRestoreCall& call);
-    static bool ShouldRetry(const TRestoreResult& result, NScheme::ESchemeEntryType type);
     TRestoreResult RestoreWithRetries(TVector<TDelayedRestoreCall>&& calls);
 
 public:

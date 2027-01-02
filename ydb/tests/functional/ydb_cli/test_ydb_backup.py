@@ -2448,10 +2448,14 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
             ])
             assert sorted(os.listdir(partial)) == ["alice_orders", "orders"]
             result = self.execute_ydb_cli_command([
-                "tools", "restore", "--path", destination, "--input", partial,
+                "--verbose", "--verbose", "tools", "restore", "--path", destination, "--input", partial,
             ], check_exit_code=False)
             assert result.exit_code != 0
             assert f"{destination}/order_details" in result.stderr, result.stderr
+            retries = result.stderr.count("Retrying restore of ")
+            assert retries > 0, result.stderr
+            assert result.stderr.count(f'Failed to create "{destination}/alice_orders"') == retries + 1, result.stderr
+            assert "Will retry" not in result.stderr, result.stderr
             assert self.scheme_listdir("/Root") == ["workspace"]
 
             backup_dir = output_path(self.test_name, "backup_files_dir")

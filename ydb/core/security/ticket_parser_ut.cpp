@@ -29,6 +29,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <algorithm>
 #include <chrono>
 
 namespace NKikimr {
@@ -2716,6 +2717,187 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
     Y_UNIT_TEST(NebiusAuthorization) {
         Authorization<NKikimr::TNebiusAccessServiceMock>();
+    }
+
+    struct TSetup : NUnitTest::TBaseFixture {
+        using TBatch = TEvTicketParser::TEvBulkAuthorizeTicket;
+        using TResult = TEvTicketParser::TEvBulkAuthorizeTicketResult;
+        using TPermissions = TVector<TEvAuthorizeTicket::TPermission>;
+
+        TPortManager Ports;
+        NKikimr::TAccessServiceMock AccessService;
+        std::unique_ptr<grpc::Server> AccessServer;
+        Tests::TServer::TPtr Server;
+
+        const TVector<std::pair<TString, TString>> Folder1 = {{"database_id", "db"}, {"folder_id", "folder-1"}};
+        const TVector<std::pair<TString, TString>> Folder2 = {{"database_id", "db"}, {"folder_id", "folder-2"}};
+        const TEvAuthorizeTicket::TPermission Read = TEvAuthorizeTicket::Optional("something.read");
+        const TEvAuthorizeTicket::TPermission RequiredRead = TEvAuthorizeTicket::Required("something.read");
+        const TEvAuthorizeTicket::TPermission View = TEvAuthorizeTicket::Optional("monitoring.view");
+
+        void SetUp(NUnitTest::TTestContext&) override {
+            const TString endpoint = "localhost:" + ToString(Ports.GetPort(4284));
+            grpc::ServerBuilder builder;
+            builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials()).RegisterService(&AccessService);
+            AccessServer = builder.BuildAndStart();
+            UNIT_ASSERT(AccessServer);
+
+            NKikimrProto::TAuthConfig authConfig;
+            SetUseAccessService<NKikimr::TAccessServiceMock>(authConfig);
+            authConfig.SetUseAccessServiceTLS(false);
+            authConfig.SetAccessServiceEndpoint(endpoint);
+            Tests::TServerSettings settings(Ports.GetPort(2134), authConfig);
+            settings.SetDomainName("Root");
+            settings.CreateTicketParser = NKikimr::CreateTicketParser;
+            Server = MakeIntrusive<Tests::TServer>(settings);
+        }
+
+        TAutoPtr<TResult> Authorize(const TString& ticket, std::vector<TBatch::TEntry> entries) {
+            auto* runtime = Server->GetRuntime();
+            const auto sender = runtime->AllocateEdgeActor();
+            auto request = MakeHolder<TBatch>(ticket, TEvAuthorizeTicket::TTraceContext{PEER_NAME, REQUEST_ID});
+            request->Entries = std::move(entries);
+            runtime->Send(new IEventHandle(MakeTicketParserID(), sender, request.Release(), 0, 42));
+            auto response = runtime->GrabEdgeEvent<TResult>(sender);
+            UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 42);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Ticket, ticket);
+            return response->Release();
+        }
+
+        static bool SameEntry(const TBatch::TEntry& lhs, const TBatch::TEntry& rhs) {
+            const auto samePermission = [](const auto& a, const auto& b) {
+                return a.Permission == b.Permission && a.Required == b.Required;
+            };
+            return std::ranges::is_permutation(lhs.Attributes, rhs.Attributes)
+                && std::ranges::is_permutation(lhs.Permissions, rhs.Permissions, samePermission);
+        }
+    };
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketFiltersPermissions, TSetup) {
+        AccessService.AllowedResourceIds = {"folder-2"};
+        AccessService.ReverseBulkAuthorizeResults = true;
+
+        const auto write = TEvAuthorizeTicket::Optional("something.write");
+        auto result = Authorize("user1", {
+            {{Read}, {{"database_id", "db"}}},
+            {{Read}, Folder1},
+            {{Read}, Folder2},
+            {{write}, Folder2},
+            {{Read}, Folder1},
+            {TPermissions{Read, write, View}, Folder2},
+            {TPermissions{RequiredRead, write}, Folder2},
+            {TPermissions{Read, TEvAuthorizeTicket::Required("something.write")}, Folder2},
+            {{Read}, Folder2},
+        });
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        const std::vector<TBatch::TEntry> expected = {
+            {{Read}, Folder2},
+            {TPermissions{Read, View}, Folder2},
+            {{RequiredRead}, Folder2},
+            {{Read}, Folder2},
+        };
+        UNIT_ASSERT(std::ranges::is_permutation(result->GrantedEntries, expected, SameEntry));
+        UNIT_ASSERT_VALUES_EQUAL(AccessService.AuthorizeCount.load(), 1);
+        with_lock (AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(AccessService.CapturedXUserIP, PEER_NAME);
+            UNIT_ASSERT_VALUES_EQUAL(AccessService.CapturedRequestId, REQUEST_ID);
+        }
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketAllPermissionsGranted, TSetup) {
+        AccessService.BulkAuthorizeData["anonymous"].Response.mutable_subject()->mutable_anonymous_account();
+
+        const std::vector<TBatch::TEntry> entries = {{TPermissions{RequiredRead, View}, Folder2}};
+        for (const auto* ticket : {"user1", "anonymous"}) {
+            auto result = Authorize(ticket, entries);
+            UNIT_ASSERT_C(!result->HasError(), result->Error);
+            UNIT_ASSERT_C(std::ranges::is_permutation(result->GrantedEntries, entries, SameEntry), ticket);
+        }
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketAllPermissionsDenied, TSetup) {
+        auto result = Authorize("denied", {{{Read}, Folder1}, {{Read}, Folder2}});
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketAccessServiceErrors, TSetup) {
+        AccessService.UnavailableUserPermissions = {"unavailable-something.read"};
+        auto& responses = AccessService.BulkAuthorizeData;
+        responses["timeout"].Status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Timeout");
+        responses["expired"].Response.mutable_unauthenticated_error()->set_message("Expired token");
+        responses["empty-response"] = {};
+        responses["empty-user"].Response.mutable_subject()->mutable_user_account();
+        responses["empty-service"].Response.mutable_subject()->mutable_service_account();
+
+        auto& wrongFolder = responses["wrong-folder"].Response;
+        wrongFolder.mutable_subject()->mutable_user_account()->set_id("user1");
+        auto* denied = wrongFolder.mutable_results()->add_items();
+        denied->set_permission(Read.Permission);
+        auto* database = denied->add_resource_path();
+        database->set_type("ydb.database");
+        database->set_id("db");
+        auto* folder = denied->add_resource_path();
+        folder->set_type("resource-manager.folder");
+        folder->set_id("other-folder");
+        denied->mutable_permission_denied_error()->set_message("Denied");
+
+        const std::pair<TString, bool> cases[] = {
+            {"unavailable", true},
+            {"timeout", true},
+            {"expired", false},
+            {"empty-response", false},
+            {"empty-user", false},
+            {"empty-service", false},
+            {"wrong-folder", false},
+        };
+        for (const auto& [ticket, retryable] : cases) {
+            auto result = Authorize(ticket, {{{Read}, Folder2}});
+            UNIT_ASSERT_C(result->HasError(), ticket);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Error.Retryable, retryable, ticket);
+            UNIT_ASSERT_C(result->GrantedEntries.empty(), ticket);
+        }
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketRejectsEmptyPermissions, TSetup) {
+        auto result = Authorize("user1", {});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+
+        result = Authorize("user1", {{{Read}, Folder2}, {TPermissions{}, Folder1}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+
+        result = Authorize("user1", {{TPermissions{Read, TEvAuthorizeTicket::Optional("")}, Folder2}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+        UNIT_ASSERT_VALUES_EQUAL(AccessService.AuthorizeCount.load(), 0);
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketAcceptsMaxPermissions, TSetup) {
+        const TPermissions permissions(TBatch::MaxPermissions, Read);
+        auto result = Authorize("user1", {{permissions, Folder2}});
+        UNIT_ASSERT_C(!result->HasError(), result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->GrantedEntries.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result->GrantedEntries.front().Permissions.size(), TBatch::MaxPermissions);
+        UNIT_ASSERT_VALUES_EQUAL(AccessService.AuthorizeCount.load(), 1);
+    }
+
+    Y_UNIT_TEST_F(BulkAuthorizeTicketRejectsTooManyPermissions, TSetup) {
+        auto result = Authorize("user1", {{TPermissions(TBatch::MaxPermissions + 1, Read), Folder2}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+
+        const TPermissions permissions(TBatch::MaxPermissions - 1, Read);
+        result = Authorize("user1", {{permissions, Folder1}, {TPermissions{Read, View}, Folder2}});
+        UNIT_ASSERT(result->HasError());
+        UNIT_ASSERT(!result->Error.Retryable);
+        UNIT_ASSERT(result->GrantedEntries.empty());
+        UNIT_ASSERT_VALUES_EQUAL(AccessService.AuthorizeCount.load(), 0);
     }
 
     template <typename TAccessServiceMock>

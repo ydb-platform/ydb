@@ -392,7 +392,7 @@ public:
                     {"/viewer/commit_offset", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/hotkeys", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/put_record", {EViewerEndpointAccessType::Database, true}},
-                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, true}},
+                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     {"/viewer/whoami", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/query", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/acl", {EViewerEndpointAccessType::Database, true}},
@@ -486,6 +486,7 @@ public:
     void FillTraceId(TStringBuilder& stream, const TRequestState& request);
     TString GetHTTPOK(const TRequestState& request, TString type, TString response, TInstant lastModified) override;
     TString GetChunkedHTTPOK(const TRequestState& request, TString contentType = {}) override;
+    TString GetHTTPBADGATEWAY(const TRequestState& request, TString type, TString response) override;
     TString GetHTTPGATEWAYTIMEOUT(const TRequestState& request, TString type, TString response) override;
     TString GetHTTPBADREQUEST(const TRequestState& request, TString type, TString response) override;
     TString GETHTTPACCESSDENIED(const TRequestState& request, TString type, TString response) override;
@@ -1359,7 +1360,7 @@ TString TViewer::GetHTTPBADREQUEST(const TRequestState& request, TString content
 
 namespace {
 
-TString BuildHttpAuthErrorResponse(TViewer* viewer, const TRequestState& request, TStringBuf statusLine, TString contentType, TString response) {
+TString BuildHttpErrorResponse(TViewer* viewer, const TRequestState& request, TStringBuf statusLine, TString contentType, TString response) {
     TStringBuilder res;
     res << "HTTP/1.1 " << statusLine << "\r\n"
         << "Connection: Close\r\n";
@@ -1382,9 +1383,12 @@ TString BuildHttpAuthErrorResponse(TViewer* viewer, const TRequestState& request
 
 TString TViewer::GETHTTPACCESSDENIED(const TRequestState& request, TString contentType, TString response) {
     TStringBuf statusLine = request.GetUserTokenObject().empty() ? "401 Unauthorized" : "403 Forbidden";
-    return BuildHttpAuthErrorResponse(this, request, statusLine, std::move(contentType), std::move(response));
+    return BuildHttpErrorResponse(this, request, statusLine, std::move(contentType), std::move(response));
 }
 
+TString TViewer::GetHTTPBADGATEWAY(const TRequestState& request, TString contentType, TString response) {
+    return BuildHttpErrorResponse(this, request, "502 Bad Gateway", std::move(contentType), std::move(response));
+}
 
 TString TViewer::GetHTTPNOTFOUND(const TRequestState& request) {
     TStringBuilder res;

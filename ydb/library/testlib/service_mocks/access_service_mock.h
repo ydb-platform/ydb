@@ -2,11 +2,13 @@
 
 #include "ydb/library/testlib/service_mocks/common.h"
 
+#include <util/generic/vector.h>
 #include <util/system/mutex.h>
 #include <ydb/public/api/client/yc_private/accessservice/access_service.grpc.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
 #include <iterator>
 
 namespace {
@@ -174,9 +176,15 @@ public:
     THashSet<TString> AllowedResourceIds = {};
     THashSet<TString> UnavailableUserPermissions;
 
+    // Override BulkAuthorize responses by IAM token.
+    THashMap<TString, TAccessServiceMock::TResponse<yandex::cloud::priv::accessservice::v2::BulkAuthorizeResponse>> BulkAuthorizeData;
+    bool ReverseBulkAuthorizeResults = false;
+    TString CaptureBulkAuthorizePermission;
+
     TMutex MetadataMutex;
     TString CapturedXUserIP;
     TString CapturedRequestId;
+    TVector<yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest> Batches;
 
     bool isUserAuthenticated = true;
     TString UnauthenticatedErrorMessage = "User is unauthenticated";
@@ -296,6 +304,12 @@ public:
         with_lock (MetadataMutex) {
             CapturedXUserIP = NTestUtils::CaptureXUserIP(ctx);
             CapturedRequestId = NTestUtils::CaptureRequestId(ctx);
+            const auto matchesPermission = [&](const auto& action) {
+                return action.permission() == CaptureBulkAuthorizePermission;
+            };
+            if (!CaptureBulkAuthorizePermission.empty() && std::ranges::any_of(request->actions().items(), matchesPermission)) {
+                Batches.push_back(*request);
+            }
         }
 
         if (!IsServiceAuthenticated(AllowedServiceAuthTokens, ctx)) {
@@ -303,6 +317,13 @@ public:
         }
 
         ++AuthorizeCount;
+
+        if (request->has_iam_token()) {
+            if (auto it = BulkAuthorizeData.find(request->iam_token()); it != BulkAuthorizeData.end()) {
+                response->CopyFrom(it->second.Response);
+                return it->second.Status;
+            }
+        }
 
         if (request->has_signature()) {
             if (ShouldGenerateRetryableError) {
@@ -358,6 +379,10 @@ public:
                     } else {
                         SetAccessDenied(response->mutable_results(), action);
                     }
+                }
+                if (ReverseBulkAuthorizeResults && response->results().items_size() > 1) {
+                    auto* items = response->mutable_results()->mutable_items();
+                    std::reverse(items->begin(), items->end());
                 }
             }
             return grpc::Status(grpc::StatusCode::OK, "OK");

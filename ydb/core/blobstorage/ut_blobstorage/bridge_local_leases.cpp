@@ -16,10 +16,9 @@ using TGetBlockResult = TEvBlobStorage::TEvGetBlockResult;
 using TInvokeResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
 constexpr ui64 TabletId = 100500;
 
-// three piles of 8 nodes each: nodes 1-8, 9-16 and 17-24
-TEnvironmentSetup::TSettings MakeSettings(bool enabled = true) {
+TEnvironmentSetup::TSettings MakeSettings(bool enabled = true, ui32 piles = 3) {
     return {
-        .NodeCount = 24,
+        .NodeCount = piles * 8,
         .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
         .PrepareRuntime = [enabled](TTestActorSystem& runtime) {
             runtime.GetAppDataBridgeConfig().SetEnableLocalLeaseConfirmation(enabled);
@@ -27,7 +26,7 @@ TEnvironmentSetup::TSettings MakeSettings(bool enabled = true) {
         },
         .LocationGenerator = GetBridgedLocation,
         .SelfManagementConfig = true,
-        .NumPiles = 3,
+        .NumPiles = piles,
         .AutomaticBootstrap = true,
     };
 }
@@ -63,6 +62,73 @@ ui32 GetEpoch(const NKikimrBlobStorage::TStorageConfig& config, ui32 pileIndex) 
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
+    Y_UNIT_TEST(VotingFailoverAndRejoin) {
+        TEnvironmentSetup env(MakeSettings(true, 2));
+        const ui32 group = CreatePoolAndGetGroup(env);
+        const auto parts = GetPileGroups(env, group);
+        const auto response = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["self_management_config"]["enable_distconf_commit_barrier"] = true;
+        });
+        UNIT_ASSERT_EQUAL_C(response.GetStatus(), TInvokeResult::OK, response.DebugString());
+        const auto initial = QueryStorageConfig(env);
+        UNIT_ASSERT(NStorage::IsVotingConfig(initial));
+        UNIT_ASSERT(GetEpoch(initial, 1));
+        Block(env, group, 1, 10);
+        for (ui32 node = 9; node <= 16; ++node) {
+            env.StopNode(node);
+        }
+        env.Sim(TDuration::Seconds(10));
+        SwitchBridgePileState(env, 1, TState::DISCONNECTED);
+        auto invoke = [&](ui32 pile, auto fill) {
+            TInvokeResult result;
+            WaitUntil(env, [&] {
+                result = InvokeDistconf(env, fill, NodeOfPile(pile));
+                return result.GetStatus() != TInvokeResult::RACE && result.GetStatus() != TInvokeResult::NO_QUORUM;
+            }, "root in surviving pile", TDuration::MilliSeconds(100), 300, [&] { return result.DebugString(); });
+            UNIT_ASSERT_EQUAL_C(result.GetStatus(), TInvokeResult::OK, result.DebugString());
+            return result;
+        };
+        auto checkSurvivor = [&](ui32 pile) {
+            const auto result = invoke(pile, [](auto& record) { record.MutableQueryConfig()->SetRequireFresh(true); });
+            UNIT_ASSERT(result.HasScepter() && result.GetQueryConfig().GetFresh());
+            const auto& config = result.GetQueryConfig().GetConfig();
+            const auto& state = config.GetClusterState();
+            UNIT_ASSERT_VALUES_EQUAL(TBridgePileId::FromProto(&state, &TState::GetPrimaryPile).GetPileIndex(), pile);
+            UNIT_ASSERT_EQUAL(state.GetPerPileState(1 - pile), TState::DISCONNECTED);
+            UNIT_ASSERT(!GetEpoch(config, 1 - pile));
+            UNIT_ASSERT(GetEpoch(config, pile));
+        };
+        checkSurvivor(0);
+        Block(env, group, 1, 11);
+        for (ui32 node = 9; node <= 16; ++node) {
+            env.StartNode(node);
+        }
+        SwitchBridgePileState(env, 1, TState::NOT_SYNCHRONIZED_1);
+        WaitForPileState(env, 1, TState::SYNCHRONIZED);
+        const auto rejoined = QueryStorageConfig(env);
+        UNIT_ASSERT(NStorage::IsVotingConfig(rejoined));
+        UNIT_ASSERT(GetEpoch(rejoined, 1) > GetEpoch(initial, 1));
+        TFilterChain chain(env);
+        TBlockReads reads(chain, TabletId);
+        WaitUntil(env, [&] {
+            reads.Clear();
+            const auto response = ReadBlock(env, group, NodeOfPile(1), NBridge::MaxLocalLease);
+            return response->Status == NKikimrProto::OK && response->BlockedGeneration == 11
+                && reads.Tablet == TSet<ui32>{parts[1]} && reads.GroupFence == TSet<ui32>{parts[1]};
+        }, "local confirmation after voting rejoin", TDuration::Seconds(1), 60);
+
+        for (ui32 node = 1; node <= 8; ++node) {
+            env.StopNode(node);
+        }
+        auto next = rejoined.GetClusterState();
+        next.SetGeneration(next.GetGeneration() + 1);
+        next.SetPerPileState(0, TState::DISCONNECTED);
+        TBridgePileId::FromPileIndex(1).CopyToProto(&next, &TState::SetPrimaryPile);
+        next.SetPromotedPile(next.GetPrimaryPile());
+        invoke(1, [&](auto& record) { *record.MutableSwitchBridgeClusterState()->MutableNewClusterState() = next; });
+        checkSurvivor(1);
+    }
+
     // the lease of the leader is confirmed by the block in the local part of the group and its fence while the node holds
     // the lease of its pile; requests without a short enough lease go to every pile
     Y_UNIT_TEST(ConfirmsLeaseInLocalPile) {

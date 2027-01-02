@@ -40,20 +40,22 @@ namespace NKikimr::NStorage {
         if (!std::exchange(QuorumValid, true)) {
             // recalculate global and local pile quorums
             Y_ABORT_UNLESS(StorageConfig);
-            if (UsesConfigBallot(*StorageConfig)) {
-                GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
-                ConnectedUnsyncedPiles.clear();
-                return;
-            }
-            auto connected = GetConnectedNodes();
-            GlobalQuorum = HasNodeQuorum(*StorageConfig, connected, TBridgePileId(), *Cfg, nullptr, true);
+            GlobalQuorum = HasConnectedNodeQuorum(*StorageConfig);
+            ConnectedUnsyncedPiles.clear();
 
             // recalculate unsynced piles' quorum too
             if (BridgeInfo) {
-                ConnectedUnsyncedPiles.clear();
+                const bool voting = UsesConfigBallot(*StorageConfig);
+                std::vector<TNodeIdentifier> connected;
                 for (const auto& pile : BridgeInfo->Piles) {
-                    if (pile.State == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1 && HasNodeQuorum(*StorageConfig,
-                            connected, pile.BridgePileId, *Cfg, nullptr, true)) {
+                    if (pile.State != NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1) {
+                        continue;
+                    }
+                    if (connected.empty()) {
+                        connected = GetConnectedNodes();
+                    }
+                    if (HasNodeQuorum(*StorageConfig, connected, pile.BridgePileId, *Cfg, nullptr, !voting)
+                            && (!voting || HasNodeQuorum(*StorageConfig, connected, {}, *Cfg, nullptr))) {
                         ConnectedUnsyncedPiles.insert(pile.BridgePileId);
                     }
                 }
@@ -193,7 +195,7 @@ namespace NKikimr::NStorage {
         for (const auto& [nodeId, node] : AllBoundNodes) {
             RememberAppliedConfig(node.Configs.back());
         }
-        ConfigRecoveryRequired = !IsBridged() && (StorageConfig->GetGeneration() || KnownAppliedConfig);
+        ConfigRecoveryRequired = (!IsBridged() || UsesConfigBallot(*StorageConfig)) && (StorageConfig->GetGeneration() || KnownAppliedConfig);
         ++ConfigRecoveryGeneration;
 
         // start config collection
@@ -322,22 +324,34 @@ namespace NKikimr::NStorage {
 
     bool TDistributedConfigKeeper::HasConnectedNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config,
             TBridgePileId pileId) const {
-        if (UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
-            const size_t connectedVoters = std::ranges::count_if(VotingLayout.GetDisks(), [&](const auto& disk) {
-                return AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()));
-            });
-            const bool majority = connectedVoters * 2 > VotingLayout.DisksSize();
-            if (majority || VotingLayout.GetGeneration() == config.GetGeneration()) {
+        if (!pileId && UsesConfigBallot(config) && VotingLayout.GetGeneration() >= config.GetGeneration()) {
+            THashSet<ui32> connectedVoters;
+            for (const auto& disk : VotingLayout.GetDisks()) {
+                if (AllBoundNodes.contains(TNodeIdentifier(disk.GetNodeId()))) {
+                    connectedVoters.insert(disk.GetNodeId().GetNodeId());
+                }
+            }
+            const bool majority = HasVoterMajority(VotingLayout, connectedVoters);
+            if (VotingLayout.GetGeneration() == config.GetGeneration()) {
                 return majority;
+            }
+            // A pending move may replace voters but cannot authorize dropping a pile.
+            if (majority && (!config.HasClusterState() || std::ranges::all_of(BridgeInfo->Piles, [&](const auto& pile) {
+                    return !NBridge::PileStateTraits(pile.State).RequiresConfigQuorum
+                        || std::ranges::any_of(VotingLayout.GetDisks(), [&](const auto& disk) {
+                            return disk.GetNodeId().GetLocation().GetBridgePileName() == pile.Name;
+                        });
+                }))) {
+                return true;
             }
             // A transfer may still need the old voters to finish.
         }
         auto connected = GetConnectedNodes();
-        return HasNodeQuorum(config, connected, pileId, *Cfg, nullptr, true);
+        return HasNodeQuorum(config, connected, pileId, *Cfg, nullptr, !pileId || !UsesConfigBallot(config));
     }
 
     bool TDistributedConfigKeeper::RememberAppliedConfig(const TStorageConfigMeta& meta) {
-        if (!Scepter || IsBridged() || !meta.GetGeneration()) {
+        if (!Scepter || (IsBridged() && !UsesConfigBallot(*StorageConfig)) || !meta.GetGeneration()) {
             return false;
         }
         MaxObservedConfigGeneration = Max(MaxObservedConfigGeneration, meta.GetGeneration());
@@ -352,7 +366,7 @@ namespace NKikimr::NStorage {
     }
 
     void TDistributedConfigKeeper::RequestConfigRecovery(bool invalidateInFlight) {
-        if (!Scepter || IsBridged() || (!StorageConfig->GetGeneration() && !KnownAppliedConfig)) {
+        if (!Scepter || (IsBridged() && !UsesConfigBallot(*StorageConfig)) || (!StorageConfig->GetGeneration() && !KnownAppliedConfig)) {
             return;
         }
         if (invalidateInFlight) {
@@ -972,7 +986,7 @@ namespace NKikimr::NStorage {
     }
 
     bool TDistributedConfigKeeper::UsesConfigBallot(const NKikimrBlobStorage::TStorageConfig& base) const {
-        return !IsBridged() && IsVotingConfig(base);
+        return IsVotingConfig(base) && (!IsBridged() || base.HasClusterState());
     }
 
     bool TDistributedConfigKeeper::HasPreparedBallot() const {
@@ -1025,7 +1039,8 @@ namespace NKikimr::NStorage {
         request->SetSupportsDataCenterQuorum(true);
         if (proposition.Ballot) {
             *request->MutableBallot() = *proposition.Ballot;
-            *task.MutableVotingLayout() = GetConfigVoters(proposition.Committing ? proposition.StorageConfig : *proposition.Base);
+            *task.MutableVotingLayout() = GetConfigVoters(proposition.Committing || proposition.BridgeFailover
+                ? proposition.StorageConfig : *proposition.Base);
         }
         IssueScatterTask(TScatterTaskOriginFsm{}, std::move(task), targets);
     }
@@ -1056,8 +1071,8 @@ namespace NKikimr::NStorage {
         const bool advancesConflict = IsConflictingGenerationAdvance(proposition);
         NKikimrBlobStorage::TConfigVoters source, target;
         if (proposition.Ballot) {
-            source = GetConfigVoters(*proposition.Base);
             target = GetConfigVoters(proposition.StorageConfig);
+            source = proposition.BridgeFailover ? target : GetConfigVoters(*proposition.Base);
         }
         const bool sameVoters = proposition.Ballot && SameConfigVoters(source, target);
         const bool publishOnAccept = !proposition.Committing && sameVoters
@@ -1076,20 +1091,21 @@ namespace NKikimr::NStorage {
                 ? HasCommitQuorum(proposition.StorageConfig, target, successfulDisks, *Cfg, &err)
                 : HasVoterMajority(source, successfulDisks, &err);
         };
-        if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
+        if (!IsPropositionCurrent(proposition) || (proposition.Ballot && ((!Scepter && !proposition.BridgeFailover) || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
             finishWithError("Configuration changed while proposing; configuration recovery is required");
             ScheduleConfigRecovery();
         } else if (startCommit && ShouldYieldToBridgeFailover(proposition.ActorId)) {
             finishWithError("Configuration change interrupted by queued failover");
         } else if (TStringStream err; hasQuorum(err)
-                && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err))) {
+                && (proposition.Committing || HasPileLeaseQuorum(proposition.Base.get(), successfulDisks, &err,
+                    proposition.Ballot.has_value()))) {
             // the config is applied, or gets its commit started, once the leases of the grants it retires have run out;
             // a failover queued meanwhile waits too, as it would have to recover the proposition having the quorum anyway
             const TMonotonic now = TActivationContext::Monotonic();
             const TMonotonic gate = (proposition.Committing || afterLeaseGate)
                 ? TMonotonic()
-                : GetPileLeaseGate(proposition, *res);
+                : GetPileLeaseGate(proposition.StorageConfig, proposition.Base.get(), *res);
             if (now < gate) {
                 YDB_LOG_INFO("Proposition waits for pile leases of the grants it retires to run out",
                     {"marker", "NWDC93"},
@@ -1111,13 +1127,15 @@ namespace NKikimr::NStorage {
                 return IssuePropositionScatter(targets);
             }
             // apply configuration and spread it
-            if (advancesConflict || proposition.Mode != EPropositionMode::Normal) {
+            if (advancesConflict || proposition.Mode != EPropositionMode::Normal || proposition.BridgeFailover) {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (sameVoters && proposition.Mode == EPropositionMode::Normal && UsesConfigBallot(proposition.StorageConfig)
+            if (sameVoters && !proposition.BridgeFailover && proposition.Mode == EPropositionMode::Normal && UsesConfigBallot(proposition.StorageConfig)
                     && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
-                PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
+                // Accept durably advances the voters to the proposal's parent, even before publication.
+                PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig),
+                    proposition.Base->GetClusterState().GetGeneration()});
             }
 
             // this proposition came from actor -- we notify that actor and finish operation
@@ -1670,7 +1688,7 @@ namespace NKikimr::NStorage {
             }
         };
 
-        add(SelfId().NodeId(), static_cast<bool>(Cfg->BridgeConfig), BridgeFeatureLevelCombined);
+        add(SelfId().NodeId(), static_cast<bool>(Cfg->BridgeConfig), BridgeFeatureLevel);
         for (const ui32 nodeId : ConnectedDynamicNodes) {
             const auto it = DynamicNodeFeatureLevels.find(nodeId);
             add(nodeId, BridgeCapableDynamicNodes.contains(nodeId), it != DynamicNodeFeatureLevels.end() ? it->second : 0);
@@ -1808,6 +1826,9 @@ namespace NKikimr::NStorage {
         if (!Scepter && IsBridged()) {
             BridgeConfigCheckPending = true;
         } else if (Scepter && SelfManagementEnabled && CommittedStorageConfig) {
+            if (IsBridged() && UsesConfigBallot(*StorageConfig)) {
+                QuorumValid = false;
+            }
             if (ConfigRecoveryRequired) {
                 ScheduleConfigRecovery();
             } else {
@@ -1882,8 +1903,8 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::PrepareProposition(NKikimrBlobStorage::TStorageConfig& config,
-            const NKikimrBlobStorage::TStorageConfig& parent) {
-        if (std::optional<TString> error = TransformConfigBeforeCommit(&config, parent)) {
+            const NKikimrBlobStorage::TStorageConfig& parent, ui64 durableClusterState) {
+        if (std::optional<TString> error = TransformConfigBeforeCommit(&config, parent, durableClusterState)) {
             return error;
         }
         SetStorageConfigParent(config, parent);
@@ -1893,7 +1914,7 @@ namespace NKikimr::NStorage {
 
     std::optional<TString> TDistributedConfigKeeper::StartProposition(NKikimrBlobStorage::TStorageConfig *configToPropose,
             TStorageConfigPtr propositionBase, TActorId actorId, bool mindPrev,
-            bool advancesConflictingGeneration, EPropositionMode mode) {
+            bool advancesConflictingGeneration, EPropositionMode mode, const NKikimrBlobStorage::TConfigBallot *failoverBallot) {
         // ensure we are not proposing any other config right now
         Y_ABORT_UNLESS(!CurrentProposition);
 
@@ -1904,7 +1925,10 @@ namespace NKikimr::NStorage {
                     && configToPropose->GetPrevConfig().GetGeneration() && RequiresCommitBarrier(*configToPropose)))) {
             return "The voting configuration must be recovered before proposing";
         }
-        if (voting && (!Scepter || !PreparedBallot || (!recoveryProposition && !HasPreparedBallot()) || !propositionBase
+        if (failoverBallot && (!voting || !IsBridged() || (!propositionBase && !recoveryProposition) || Binding)) {
+            return "Bridge failover lost its voting configuration";
+        }
+        if (voting && !failoverBallot && (!Scepter || !PreparedBallot || (!recoveryProposition && !HasPreparedBallot()) || !propositionBase
                 || TStorageConfigMeta(*propositionBase) != PreparedBallot->Base)) {
             return "A prepared ballot for the current configuration is required";
         }
@@ -1934,7 +1958,8 @@ namespace NKikimr::NStorage {
                 configToPropose->SetGeneration(Max(configToPropose->GetGeneration(), observedGeneration + 1));
             }
 
-            if (std::optional<TString> error = PrepareProposition(*configToPropose, *propositionBase)) {
+            const ui64 durableClusterState = voting && !failoverBallot ? PreparedBallot->DurableClusterState : 0;
+            if (std::optional<TString> error = PrepareProposition(*configToPropose, *propositionBase, durableClusterState)) {
                 return error;
             }
         }
@@ -1983,7 +2008,10 @@ namespace NKikimr::NStorage {
             .AdvancesConflictingGeneration = advancesConflictingGeneration,
             .Mode = mode,
         });
-        if (voting) {
+        if (failoverBallot) {
+            CurrentProposition->BridgeFailover = true;
+            CurrentProposition->Ballot = *failoverBallot;
+        } else if (voting) {
             CurrentProposition->Ballot = std::move(PreparedBallot->Ballot);
             PreparedBallot.reset();
         }

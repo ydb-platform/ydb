@@ -71,7 +71,8 @@ namespace NKikimr::NStorage {
         if (!LocalCommittedStorageConfig || !UsesConfigBallot(*LocalCommittedStorageConfig) || !MetadataByPath.contains(path)) {
             return;
         }
-        const auto voters = GetConfigVoters(*LocalCommittedStorageConfig);
+        const auto voters = GetConfigVoters(*LocalCommittedStorageConfig,
+            BridgeInfo ? BridgeInfo->SelfNodePile->BridgePileId : TBridgePileId());
         for (const auto& disk : voters.GetDisks()) {
             if (disk.GetNodeId().GetNodeId() == SelfId().NodeId() && disk.GetPath() == path) {
                 PersistConfig({}, {path});
@@ -85,6 +86,8 @@ namespace NKikimr::NStorage {
             CheckVoterAfterRestart(ev->Get()->VotePath);
         }
         if (const auto& result = *ev->Get(); result.Outcome == NPDisk::EPDiskMetadataOutcome::OK && result.Record) {
+            // Even a late vote must prevent acknowledgements of older beats.
+            ObserveLeaseMetadata(result.VotePath, *result.Record);
             ObservePendingCommit(*result.Record);
         }
         const auto it = ScatterTasks.find(ev->Cookie);

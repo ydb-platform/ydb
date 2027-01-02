@@ -359,8 +359,8 @@ namespace NKikimr::NStorage {
 
     bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
             const NKikimrBlobStorage::TStorageConfig& config) {
-        if (!config.GetGeneration() || !config.GetSelfManagementConfig().GetEnabled() || config.HasClusterState()
-                || IsVotingConfig(config) || !TDistributedConfigKeeper::CheckFingerprint(config)) {
+        if (!config.GetGeneration() || !config.GetSelfManagementConfig().GetEnabled()
+                || !SupportsConfigVoting(config) || IsVotingConfig(config) || !TDistributedConfigKeeper::CheckFingerprint(config)) {
             return false;
         }
         const auto& base = record.GetCommittedStorageConfig();
@@ -560,6 +560,9 @@ namespace NKikimr::NStorage {
             Y_ABORT_UNLESS(!queue.empty() && queue.front().Cookie == ev->Cookie);
             passed = Max(passed, TDuration::Seconds(queue.front().Timer.Passed()));
             const auto& metadata = *queue.front().Metadata;
+            if (result.Ok && IsVotingConfig(metadata.GetCommittedStorageConfig())) {
+                ObserveLeaseMetadata(path, result.Checkpoint ? *result.Checkpoint : metadata);
+            }
             const bool confirmsVote = queue.front().Retrying || queue.front().MayConfirmAccept || (metadata.HasAcceptedBallot() &&
                 MatchesConfigOrParent(metadata.GetCommittedStorageConfig(), metadata.GetProposedStorageConfig()));
             if (!ev->Cookie && !result.Ok && !result.Rejected && (result.CheckpointRetry == ECheckpointRetry::RetryAccepted ||
@@ -680,10 +683,8 @@ namespace NKikimr::NStorage {
 
         // the node refuses the beats of the roots of the configs older than the ones found before it reports them, and
         // even when the records of the drives get dropped at start (see distconf_lease.cpp)
-        for (const auto& item : msg.MetadataPerPath) {
-            const auto& m = std::get<1>(item);
-            LoadedConfigGeneration = Max(LoadedConfigGeneration, m.GetCommittedStorageConfig().GetGeneration(),
-                m.GetProposedStorageConfig().GetGeneration());
+        for (const auto& [path, record, guid] : msg.MetadataPerPath) {
+            ObserveLeaseMetadata(path, record);
         }
 
         if (ev->Cookie) {

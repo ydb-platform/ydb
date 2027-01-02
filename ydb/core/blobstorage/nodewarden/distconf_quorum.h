@@ -8,11 +8,19 @@ namespace NKikimr::NStorage {
     using TConfigVoter = NKikimrBlobStorage::TEvNodeConfigGather::TCollectConfigs::TDiskIdentifier;
     bool SameConfigVoter(const TConfigVoter& lhs, const TConfigVoter& rhs);
     bool SameConfigVoters(const NKikimrBlobStorage::TConfigVoters& lhs, const NKikimrBlobStorage::TConfigVoters& rhs);
-    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config);
+    // An explicit pile includes its voters even when disconnected.
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
+        TBridgePileId singleBridgePileId = {});
+    NKikimrBlobStorage::TConfigVoters GetConfigVoters(const NKikimrBlobStorage::TStorageConfig& config,
+        const THashSet<TBridgePileId>& excluded);
+    NKikimrBlobStorage::TConfigVoters GetVotersInRetainedPiles(const NKikimrBlobStorage::TStorageConfig& config,
+        const NKikimrBlobStorage::TStorageConfig& other);
     bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, std::span<const TSuccessfulDisk> disks,
         IOutputStream *out = nullptr);
+    bool HasVoterMajority(const NKikimrBlobStorage::TConfigVoters& voters, const THashSet<ui32>& successfulNodes);
     bool HasCommitQuorum(const NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TConfigVoters& voters,
-        std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out = nullptr);
+        std::span<TSuccessfulDisk> disks, const TNodeWardenConfig& nwConfig, IOutputStream *out = nullptr,
+        TBridgePileId singleBridgePileId = {});
 
     bool HasNodeQuorum(const NKikimrBlobStorage::TStorageConfig& config, std::span<TNodeIdentifier> successful,
         TBridgePileId singleBridgePileId, const TNodeWardenConfig& nwConfig, TStringStream *out,

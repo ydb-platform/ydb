@@ -348,9 +348,6 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
-        if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
-            throw TExRace() << "Configuration changed while confirming the repeated Replace";
-        }
 
         IsDryRun = request.GetDryRun();
 
@@ -364,14 +361,7 @@ namespace NKikimr::NStorage {
         if (NewYaml == Self->MainConfigYaml) {
             if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
-                if (Self->UsesConfigBallot(*Self->StorageConfig)) {
-                    if (CommitQuorumConfirmed) {
-                        return FinishConfigChange(*Self->StorageConfig);
-                    }
-                    ConfigAwaitingCommit = Self->StorageConfig;
-                    return PrepareConfigBallot();
-                }
-                return StartCommitConfirmation();
+                return ConfirmRepeatedConfigChange();
             } else { // finish this request prematurely: no configs are actually changed
                 return Finish(TResult::OK, std::nullopt);
             }
@@ -431,6 +421,10 @@ namespace NKikimr::NStorage {
                 if (auto error = UpdatePileRegistry(appConfig.GetBridgeConfig(), &config, Self->Cfg->BridgeConfig.get(),
                         Self->MainConfigYaml ? &previous.GetBridgeConfig() : nullptr, &pileListChanged, &levelBeforeLocalLeases)) {
                     throw TExError() << *error;
+                }
+                if (config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()
+                        && !Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
+                    config.MutableClusterStateDetails()->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelVoting);
                 }
             }
         } catch (const TExError& ex) {
@@ -495,8 +489,6 @@ namespace NKikimr::NStorage {
                 std::move(requiredNodeIds), std::move(ignoredNodeIds),
                 std::move(proceed));
         } else if (requiredFeatureLevel > currentFeatureLevel) {
-            // Only local leases raised the required level. As in ConvertToBridge, check all connected nodes.
-            // Returning nodes catch up through config exchange or are refused until upgraded.
             RequireBridgeCapability(requiredFeatureLevel, {}, {}, std::move(proceed));
         } else {
             proceed();
@@ -552,6 +544,17 @@ namespace NKikimr::NStorage {
 
         return StartProposition(&ProposedStorageConfig, /*mindPrev=*/ true, /*propositionBase=*/ nullptr,
             /*fromBootstrap=*/ EnablingDistconf);
+    }
+
+    void TInvokeRequestHandlerActor::ConfirmRepeatedConfigChange() {
+        if (!Self->UsesConfigBallot(*Self->StorageConfig)) {
+            return StartCommitConfirmation();
+        }
+        if (CommitQuorumConfirmed) {
+            return FinishConfigChange(*Self->StorageConfig);
+        }
+        ConfigAwaitingCommit = Self->StorageConfig;
+        PrepareConfigBallot();
     }
 
     void TInvokeRequestHandlerActor::StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected) {

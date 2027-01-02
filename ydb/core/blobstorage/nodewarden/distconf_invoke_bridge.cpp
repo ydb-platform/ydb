@@ -1,4 +1,5 @@
 #include "distconf_invoke.h"
+#include "distconf_quorum.h"
 
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 
@@ -346,11 +347,148 @@ namespace NKikimr::NStorage {
         RunCommonChecks(/*requireScepter=*/ false);
         if (BridgeFailover && !cmd.HasExpectedGeneration() &&
                 IsBridgeSwitchApplied(cmd.GetNewClusterState(), Self->StorageConfig->GetClusterState())) {
-            return StartCommitConfirmation(Self->StorageConfig.get());
+            return ConfirmRepeatedConfigChange();
         }
         BridgeFailover = ValidateBridgeSwitch(cmd);
+        if (BridgeFailover && Self->UsesConfigBallot(*Self->StorageConfig)) {
+            const auto& state = cmd.GetNewClusterState();
+            const auto& current = Self->StorageConfig->GetClusterState();
+            for (ui32 i = 0; i < state.PerPileStateSize(); ++i) {
+                if (state.GetPerPileState(i) != current.GetPerPileState(i)) {
+                    DisconnectingPiles.insert(TBridgePileId::FromPileIndex(i));
+                }
+            }
+            return PrepareConfigBallot();
+        }
+        ProposeBridgeSwitch(cmd, *Self->StorageConfig);
+    }
+
+    void TInvokeRequestHandlerActor::PrepareBridgeFailover(const NKikimrBlobStorage::TConfigBallot& ballot,
+            const TPrepareConfigResult& prepared) {
+        const auto& cmd = std::get<TInvokeExternalOperation>(Query).Command.GetSwitchBridgeClusterState();
+        const auto& value = prepared.Accepted ? prepared.Accepted : prepared.Checkpoint;
+        if (!IsVotingConfig(*value) || !value->HasClusterState()) {
+            throw TExNoQuorum() << "Cannot fail over during a change of voting mode";
+        }
+        FailoverBallot = ballot;
+        const auto& state = value->GetClusterState();
+        auto request = cmd;
+        auto& target = *request.MutableNewClusterState();
+        const auto& details = value->GetClusterStateDetails();
+        using TState = NKikimrBridge::TClusterState;
+        const auto samePile = [&](TBridgePileId id) {
+            if (NBridge::GetPileState(state, id) == TState::INACTIVE || id == NBridge::GetPendingPileOperationPileId(details)) {
+                return false;
+            }
+            const auto& original = Self->BridgeInfo->Piles[id.GetPileIndex()];
+            const auto& recovered = details.GetPileRegistry().GetPiles(id.GetPileIndex());
+            return original.Name == recovered.GetName() && original.AddedGeneration == recovered.GetAddedGeneration();
+        };
+        if (details.GetPileRegistry().PilesSize() != state.PerPileStateSize() || NBridge::IsRollbackPending(details)
+                || !std::ranges::all_of(DisconnectingPiles, samePile)
+                || !samePile(TBridgePileId::FromProto(&target, &TState::GetPrimaryPile))
+                || !samePile(TBridgePileId::FromProto(&target, &TState::GetPromotedPile))
+                || (cmd.HasExpectedGeneration() && state.PerPileStateSize() != target.PerPileStateSize())) {
+            throw TExRace() << "Bridge membership changed while preparing failover";
+        }
+        if (!cmd.HasExpectedGeneration()) {
+            *target.MutablePerPileState() = state.GetPerPileState();
+            for (const auto id : DisconnectingPiles) {
+                target.SetPerPileState(id.GetPileIndex(), TState::DISCONNECTED);
+            }
+            const auto promotedAfterDisconnect = [&](const TState& cs) {
+                return DisconnectingPiles.contains(TBridgePileId::FromProto(&cs, &TState::GetPromotedPile))
+                    ? cs.GetPrimaryPile() : cs.GetPromotedPile();
+            };
+            const auto& original = Self->StorageConfig->GetClusterState();
+            if (target.GetPrimaryPile() == original.GetPrimaryPile() && target.GetPromotedPile() == promotedAfterDisconnect(original)
+                    && !DisconnectingPiles.contains(TBridgePileId::FromProto(&state, &TState::GetPrimaryPile))) {
+                target.SetPrimaryPile(state.GetPrimaryPile());
+                target.SetPromotedPile(promotedAfterDisconnect(state));
+            }
+            target.SetGeneration(state.GetGeneration());
+            target.SetGuid(state.GetGuid());
+        }
+        const auto source = GetConfigVoters(*prepared.Checkpoint, DisconnectingPiles);
+        const bool transfer = prepared.Accepted && !SameConfigVoters(source, GetConfigVoters(*value, DisconnectingPiles));
+        const bool applied = cmd.HasExpectedGeneration() ? IsBridgeSwitchApplied(target, state) : NBridge::IsSameClusterState(target, state);
+        if (!transfer && applied) {
+            PropositionMode = EPropositionMode::Recovery;
+            auto replay = *value;
+            const auto *parent = prepared.Accepted ? prepared.Checkpoint.get() : Self->StorageConfig.get();
+            if (TStorageConfigMeta(*parent) != TStorageConfigMeta(value->GetPrevConfig())) {
+                parent = nullptr;
+            }
+            return StartPropositionImpl(&replay, false, parent, false);
+        }
+        if (cmd.HasExpectedGeneration() && cmd.GetExpectedGeneration() != state.GetGeneration()) {
+            throw TExRace() << "Bridge state changed while preparing failover";
+        }
+        target.SetGeneration(state.GetGeneration() + 1);
+        if (const auto error = ValidateBridgeClusterState(target)) {
+            throw TExRace() << "Recovered state does not allow this failover: " << *error;
+        }
+        auto proceed = [this, value, base = Self->StorageConfig, transfer, request = std::move(request)] {
+            if (Self->Binding || Self->StorageConfig != base) {
+                throw TExRace() << "Configuration changed while preparing failover";
+            }
+            if (transfer) {
+                return TransferFailoverParent(value);
+            }
+            ProposeBridgeSwitch(request, *value);
+        };
+        if (!prepared.Accepted && prepared.CheckpointPublished) {
+            return proceed();
+        }
+
+        TEvScatter task;
+        *task.MutableVotingLayout() = source;
+        auto* accept = task.MutableProposeStorageConfig();
+        *accept->MutableBallot() = ballot;
+        *accept->MutableConfig() = *value;
+        IssueScatterTask(std::move(task), [this, value, parent = prepared.Checkpoint, proceed = std::move(proceed)](TEvGather* res) {
+            const auto& response = res->GetProposeStorageConfig();
+            if (!res->HasProposeStorageConfig() || !Self->CheckProposalResponse(response, *value, &*FailoverBallot)) {
+                throw TExRace() << "Configuration changed while recovering the failover parent";
+            }
+            auto acks = Self->GetProposalAcks(response, *value, false);
+            if (!HasVoterMajority(GetConfigVoters(*parent, DisconnectingPiles), acks)) {
+                throw TExNoQuorum() << "No majority for the failover parent";
+            }
+            const auto until = Self->GetPileLeaseGate(*value, parent.get(), response);
+            if (TActivationContext::Monotonic() < until) {
+                return WaitOutPileLeases(until, proceed);
+            }
+            proceed();
+        });
+    }
+
+    void TInvokeRequestHandlerActor::TransferFailoverParent(TStorageConfigPtr config) {
+        TEvScatter task;
+        *task.MutableVotingLayout() = GetConfigVoters(*config, DisconnectingPiles);
+        auto* commit = task.MutableProposeStorageConfig();
+        *commit->MutableBallot() = *FailoverBallot;
+        *commit->MutableConfig() = *config;
+        commit->SetCommit(true);
+        IssueScatterTask(std::move(task), [this, config, base = Self->StorageConfig](TEvGather* res) {
+            const auto& response = res->GetProposeStorageConfig();
+            if (Self->Binding || Self->StorageConfig != base || !res->HasProposeStorageConfig()
+                    || !Self->CheckProposalResponse(response, *config, &*FailoverBallot)) {
+                throw TExRace() << "Configuration changed during voter transfer";
+            }
+            if (!HasVoterMajority(GetConfigVoters(*config, DisconnectingPiles), Self->GetProposalAcks(response, *config, true))) {
+                throw TExNoQuorum() << "No majority for voter transfer on the surviving piles";
+            }
+            // The new voters may already have accepted a child invisible to the old majority.
+            InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*config));
+            PrepareConfigBallot();
+        });
+    }
+
+    void TInvokeRequestHandlerActor::ProposeBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd,
+            const NKikimrBlobStorage::TStorageConfig& base) {
         const auto& newClusterState = cmd.GetNewClusterState();
-        NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
+        NKikimrBlobStorage::TStorageConfig config = base;
         auto *clusterState = config.MutableClusterState();
         auto *details = config.MutableClusterStateDetails();
         std::vector<std::pair<size_t, NKikimrBridge::TClusterState::EPileState>> changedPiles;
@@ -467,7 +605,7 @@ namespace NKikimr::NStorage {
                     StartProposition(&config, /*mindPrev=*/ false);
                 });
         } else {
-            StartProposition(&config, /*mindPrev=*/ false);
+            StartProposition(&config, /*mindPrev=*/ false, FailoverBallot ? &base : nullptr);
         }
     }
 
@@ -491,7 +629,7 @@ namespace NKikimr::NStorage {
                         throw TExError() << "Incorrect request";
                     }
                     if (!state.GetUnsyncedBSC()) {
-                        return StartCommitConfirmation();
+                        return ConfirmRepeatedConfigChange();
                     }
                     state.SetUnsyncedBSC(false);
                 }
@@ -628,7 +766,7 @@ namespace NKikimr::NStorage {
         if (!Self->SelfManagementEnabled) {
             throw TExError() << "Self-management must be enabled to roll the bridged cluster back";
         } else if (NBridge::IsRollbackPending(details)) {
-            return StartCommitConfirmation();
+            return ConfirmRepeatedConfigChange();
         } else if (details.HasPendingPileOperation()) {
             throw TExError() << "Operation on pile is in progress";
         } else if (details.PileSyncStateSize()) {
@@ -792,7 +930,7 @@ namespace NKikimr::NStorage {
             const auto& previous = current.GetPrevConfig().GetClusterStateDetails();
             if (current.GetGeneration() && current.HasClusterState() && !NBridge::IsRollbackPending(details)
                     && (!previous.GetBscConversionPending() || previous.GetBscConversionId() == cmd.GetBscConversionId())) {
-                return StartCommitConfirmation();
+                return ConfirmRepeatedConfigChange();
             }
             return Finish(TResult::OK, std::nullopt); // already cleared
         } else if (cmd.GetBscConversionId() != details.GetBscConversionId()) {
@@ -894,7 +1032,7 @@ namespace NKikimr::NStorage {
             // the notification may come late, when the operation it refers to has already been finished
             throw TExError() << "Pending pile operation is another one";
         } else if (cmd.HasErrorReason() && op.HasErrorReason() && op.GetErrorReason() == cmd.GetErrorReason()) {
-            return StartCommitConfirmation();
+            return ConfirmRepeatedConfigChange();
         }
 
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;

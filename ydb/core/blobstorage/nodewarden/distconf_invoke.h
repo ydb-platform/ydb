@@ -45,6 +45,8 @@ namespace NKikimr::NStorage {
         EPropositionMode PropositionMode = EPropositionMode::Normal;
         bool CommitQuorumConfirmed = false;
         bool BridgeFailover = false;
+        THashSet<TBridgePileId> DisconnectingPiles;
+        std::optional<NKikimrBlobStorage::TConfigBallot> FailoverBallot;
         std::vector<ui64> RetiringGrants; // the root doesn't extend their pile leases while this operation runs
         std::function<void()> OnLeasesRetired; // restarts the proposition then
 
@@ -98,7 +100,7 @@ namespace NKikimr::NStorage {
         bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
         void RecoverVotingExit(std::function<void()> retry = {});
-        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
+        void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);
         void IssueScatterTask(TEvScatter&& task, TGatherCallback callback, TMonotonic gatherDeadline = TMonotonic::Max());
@@ -212,6 +214,7 @@ namespace NKikimr::NStorage {
         void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);
         void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
         void ReplaceStorageConfigExecute();
+        void ConfirmRepeatedConfigChange();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
         static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,
             const TStorageConfigMeta& expected, bool includeOlder = false);
@@ -302,6 +305,9 @@ namespace NKikimr::NStorage {
         void CollectConfig(std::function<void(TProcessCollectConfigsResult&&)> callback, bool allowConflictingGenerationAdvance = false);
         void StartRecoveryProposition(TProcessCollectConfigsResult& result);
         void ResumeAfterBridgeRecovery();
+        void PrepareBridgeFailover(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
+        void TransferFailoverParent(TStorageConfigPtr config);
+        void ProposeBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd, const NKikimrBlobStorage::TStorageConfig& base);
         void CollectBridgeConfig(const NKikimrBlobStorage::TStorageConfig& config, std::function<void()> callback);
         void StartProposition(NKikimrBlobStorage::TStorageConfig *config, bool mindPrev = true,
             const NKikimrBlobStorage::TStorageConfig *propositionBase = nullptr, bool fromBootstrap = false);

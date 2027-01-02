@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one static group, its bootstrap, reconfiguration and returning nodes."""
+"""Check static group voting, configuration changes and Bridge failover."""
 
 import argparse
 from collections import Counter
@@ -57,6 +57,55 @@ CASES = {
     "return": ("return", "", None),
     "stop_at_old_root": ("return", "LEGACY_GATE", "cycle"),
     "no_contact": ("return", "NO_CONTACT", "cycle"),
+    "bridge": ("bridge", "", None),
+    "bridge_child": ("bridge", "CHILD", None),
+    "bridge_progress": ("bridge", "PROGRESS", None),
+    "bridge_progress_turnover": ("bridge", "PROGRESS CRASHES=6", None),
+    "bridge_progress_early_trim": ("bridge", "PROGRESS EARLY_TRIM", "cycle"),
+    "bridge_progress_stale_guid": ("bridge", "PROGRESS STALE_GUID", "guid[disconnectState] disconnectTag"),
+    "bridge_progress_generation_only": ("bridge", "PROGRESS GENERATION_ONLY", "assert(!(acceptsFork))"),
+    "bridge_progress_skip_reverse": ("bridge", "PROGRESS SKIP_REVERSE", "assert(!(acceptsFork))"),
+    "bridge_progress_queue": ("bridge", "PROGRESS HOLD_QUEUE", "cycle"),
+    "bridge_progress_wait": ("bridge", "PROGRESS WAIT_OFFLINE", "cycle"),
+    "bridge_progress_forget": ("bridge", "PROGRESS FORGET_CHOICE", "cycle"),
+    "bridge_progress_stale": ("bridge", "PROGRESS STALE_WRITE", "previous&diskC"),
+    "bridge_progress_crashes": ("bridge", "PROGRESS WITNESS_RECOVERY", "cuts&1 cuts&16"),
+    "bridge_stale_roles": ("bridge", "STALE_ROLES", "p==primary q=="),
+    "bridge_raw_promoted": ("bridge", "RAW_PROMOTED", "p==primary q=="),
+    "bridge_trim_unpublished": ("bridge", "CHILD EARLY_TRIM", "oldest<=checkpointC"),
+    "bridge_stale_guid": ("bridge", "STALE_GUID", "generation==(base+1)"),
+    "bridge_legacy_confirmation": ("bridge", "LEGACY_CONFIRM", "assert(confirmed)"),
+    "bridge_lost_reply": ("bridge", "LOST_REPLY", "first.votes!=live first.replies"),
+    "bridge_ignore_accepted": ("bridge", "IGNORE_ACCEPTED", "oldVotes"),
+    "bridge_late_replace": ("bridge", "LATE_REPLACE", "oldVotes"),
+    "bridge_forget_disconnect": ("bridge", "DROP_OFF", "decision adopted"),
+    "bridge_wait_both": ("bridge", "WAIT_BOTH", "retry.phase"),
+    "bridge_lower_ballot": ("bridge", "LOWEST", "decision adopted"),
+    "bridge_without_parent": ("bridge", "NO_PARENT", "retry.phase"),
+    "bridge_quorums": ("bridge_quorums", "", None),
+    "bridge_pooled_votes": ("bridge_quorums", "POOLED", "votes&prepare"),
+    "bridge_opposite_failovers": ("bridge_quorums", "OPPOSITE", "votes&prepare"),
+    "bridge_primary_only": ("bridge_quorums", "PRIMARY_ONLY", "surviving"),
+    "bridge_early_rejoin": ("bridge_quorums", "EARLY_REJOIN", "rejoined"),
+    "bridge_allocated_voter": ("bridge_quorums", "VOTE_WHEN_ALLOCATED", "removed added"),
+    "bridge_skip_rejoin_commit": ("bridge_quorums", "SKIP_REJOIN_COMMIT", "recovered"),
+    "bridge_reuse_pile_slot": ("bridge_quorums", "REUSE_SLOT", "recovered"),
+    "bridge_move": ("bridge_move", "", None),
+    "bridge_move_target_only": ("bridge_move", "TARGET_ONLY", "chosen moved"),
+    "bridge_move_skip_transfer": ("bridge_move", "SKIP_TRANSFER", "newRead&pending"),
+    "bridge_move_stale_prepare": ("bridge_move", "TRUST_OLD_PREPARE", "child inherited"),
+    "bridge_move_skip_prepare": ("bridge_move", "SKIP_NEW_PREPARE", "child inherited"),
+    "bridge_lease_move": ("bridge_lease_move", "", None),
+    "bridge_lease_move_unproven": ("bridge_lease_move", "UNPROVEN_PARENT", "applied elapsed sentAt"),
+    "bridge_lease_move_early": ("bridge_lease_move", "START_AT_PARENT", "applied elapsed sentAt"),
+    "bridge_lease_move_reports_only": ("bridge_lease_move", "REPORTS_ONLY", "applied elapsed sentAt"),
+    "bridge_lease_move_no_margin": ("bridge_lease_move", "NO_MARGIN", "applied elapsed sentAt"),
+    "bridge_lease_move_require_old": ("bridge_lease_move", "REQUIRE_OLD", "assert(applied)"),
+    "bridge_lease": ("bridge_lease", "", None),
+    "bridge_lease_transition": ("bridge_lease", "OLD_BEATS JOINT", None),
+    "bridge_old_beats": ("bridge_lease", "OLD_BEATS", "applied acks"),
+    "bridge_early_apply": ("bridge_lease", "SKIP_GATE", "applied acks"),
+    "bridge_stale_ack": ("bridge_lease", "STALE_ACK", "applied acks"),
 }
 
 
@@ -66,7 +115,7 @@ def check(directory, name, timeout):
     flags = ["-D" + option for option in options.split()]
     directory.mkdir()
     shutil.copyfile(Path(__file__).with_name(source), directory / source)
-    liveness = model == "return"
+    liveness = model == "return" or "PROGRESS" in options.split()
     commands = [
         ["spin", "-a", *flags, source],
         ["cc", "-O1", "-DMEMLIM=512", "-o", "pan", "pan.c"],
@@ -97,7 +146,7 @@ def check(directory, name, timeout):
                 for line in trace.splitlines()
             ):
                 status, reason = "EXPECTED_COUNTEREXAMPLE", expected
-                if name == "resume_on_destination":
+                if name in ("resume_on_destination", "bridge_lost_reply", "bridge_progress_crashes"):
                     status = "WITNESS"
     return dict(result, status=status, reason=reason, metrics=metrics)
 

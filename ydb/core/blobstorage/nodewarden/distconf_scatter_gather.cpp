@@ -41,7 +41,7 @@ namespace NKikimr::NStorage {
         }
         const auto& proposal = task.Request.GetProposeStorageConfig();
         if ((task.Request.HasPrepareStorageConfig() || proposal.HasBallot()) &&
-                (task.Request.GetTargeted() || IsBridged() || proposal.GetConfig().HasClusterState())) {
+                (task.Request.GetTargeted() || (proposal.HasBallot() && IsBridged() != proposal.GetConfig().HasClusterState()))) {
             CheckCompleteScatterTask(it);
             return;
         }

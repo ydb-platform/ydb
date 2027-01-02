@@ -347,12 +347,12 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::TransformConfigBeforeCommit(NKikimrBlobStorage::TStorageConfig *config,
-            const NKikimrBlobStorage::TStorageConfig& prev) {
+            const NKikimrBlobStorage::TStorageConfig& prev, ui64 durableClusterState) {
         if (auto error = CheckSynchronizedPiles(config)) { // can change cluster state
             return error;
         } else if (auto error = UpdateClusterStateGeneration(config, prev)) { // transforms cluster state change into unsynced history
             return error;
-        } else if (auto error = TrimHistoryEntries(config, prev)) { // trims unsynced history entries
+        } else if (auto error = TrimHistoryEntries(config, prev, durableClusterState)) {
             return error;
         } else if (auto error = UpdateBridgeGroupStateGenerations(config, prev)) { // needs final cluster state generation
             return error;
@@ -449,7 +449,7 @@ namespace NKikimr::NStorage {
     }
 
     std::optional<TString> TDistributedConfigKeeper::TrimHistoryEntries(NKikimrBlobStorage::TStorageConfig *config,
-            const NKikimrBlobStorage::TStorageConfig& prev) {
+            const NKikimrBlobStorage::TStorageConfig& prev, ui64 durableClusterState) {
         if (config->HasClusterStateDetails()) {
             auto *details = config->MutableClusterStateDetails();
             auto *history = details->MutableUnsyncedHistory();
@@ -457,9 +457,12 @@ namespace NKikimr::NStorage {
             Y_DEBUG_ABORT_UNLESS(config->HasClusterState());
             const auto& clusterState = config->GetClusterState();
             const auto& prevClusterState = prev.GetClusterState();
+            const bool voting = IsVotingConfig(prev) || IsVotingConfig(*config);
 
             int maxFullySyncedIndex = -1;
             for (int i = 0; i < history->size(); ++i) {
+                const auto generation = history->Get(i).GetClusterState().GetGeneration();
+                const bool canConfirm = !voting || generation <= durableClusterState;
                 auto *unsyncedPiles = history->Mutable(i)->MutableUnsyncedPiles();
                 for (int j = 0; j < unsyncedPiles->size(); ++j) {
                     const auto unsyncedBridgePileId = TBridgePileId::FromProto(unsyncedPiles,
@@ -467,14 +470,13 @@ namespace NKikimr::NStorage {
                     const auto state = NBridge::GetPileState(clusterState, unsyncedBridgePileId);
                     const auto prevState = NBridge::GetPileState(prevClusterState, unsyncedBridgePileId);
                     if (state == NKikimrBridge::TClusterState::INACTIVE ||
-                            (NBridge::PileStateTraits(state).RequiresConfigQuorum &&
+                            (canConfirm && NBridge::PileStateTraits(state).RequiresConfigQuorum &&
                                 NBridge::PileStateTraits(prevState).RequiresConfigQuorum)) {
                         unsyncedPiles->SwapElements(j--, unsyncedPiles->size() - 1);
                         unsyncedPiles->RemoveLast();
                     }
                 }
-                if (unsyncedPiles->empty() && history->Get(i).GetClusterState().GetGeneration()
-                        <= prevClusterState.GetGeneration()) {
+                if (unsyncedPiles->empty() && generation <= prevClusterState.GetGeneration()) {
                     maxFullySyncedIndex = i;
                 }
             }

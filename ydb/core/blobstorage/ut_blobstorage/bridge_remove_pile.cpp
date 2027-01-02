@@ -1,6 +1,6 @@
 #include "bridge_pile_ops.h"
 
-#include <ydb/core/blobstorage/nodewarden/distconf.h>
+#include <ydb/core/blobstorage/nodewarden/distconf_quorum.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 
 using namespace NBridgeTest;
@@ -573,6 +573,125 @@ Y_UNIT_TEST_SUITE(BridgeRemovePile) {
             UNIT_ASSERT_LT_C(pdisk.GetNodeId(), FirstThirdPileNodeId, pdisk.DebugString());
         }
         checker.Write(groupId);
+        checker.CheckAll();
+    }
+
+    Y_UNIT_TEST(VotingAddRemoveCycle) {
+        TEnvironmentSetup env(MakeExpandableSettings());
+        const auto group = CreatePoolAndGetGroup(env);
+        TDataChecker checker(env);
+        checker.Write(group);
+        auto res = ReplaceMainConfig(env, [](YAML::Node& config) {
+            config["self_management_config"]["enable_distconf_commit_barrier"] = true;
+        });
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
+        UNIT_ASSERT(NStorage::IsVotingConfig(QueryStorageConfig(env)));
+
+        auto advanceAndCheckVotes = [&](size_t numVoters) {
+            const auto config = QueryStorageConfig(env);
+            UNIT_ASSERT(NStorage::IsVotingConfig(config));
+            const auto voters = NStorage::GetConfigVoters(config);
+            UNIT_ASSERT_VALUES_EQUAL(voters.DisksSize(), numVoters);
+
+            THashSet<ui32> accepted;
+            env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+                using TWriteResult = NStorage::TEvNodeWardenWriteMetadataResult;
+                if (ev->GetTypeRewrite() == TWriteResult::EventType) {
+                    const auto& reply = *ev->Get<TWriteResult>();
+                    if (!reply.Rejected && reply.Outcome == NPDisk::EPDiskMetadataOutcome::OK && reply.Record
+                            && reply.Record->HasAcceptedBallot() && reply.Record->GetCommitPendingFingerprint().empty()
+                            && reply.Record->GetProposedStorageConfig().GetGeneration() == config.GetGeneration() + 1) {
+                        accepted.insert(nodeId);
+                    }
+                }
+                return true;
+            };
+            const auto advance = InvokeDistconf(env, [](auto& record) { record.MutableAdvanceGeneration(); });
+            env.Runtime->FilterFunction = {};
+            UNIT_ASSERT_EQUAL_C(advance.GetStatus(), TResult::OK, advance.DebugString());
+            UNIT_ASSERT(NStorage::HasVoterMajority(voters, accepted));
+        };
+
+        res = AddThirdPileToConfig(env);
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
+        env.Sim(TDuration::Seconds(10));
+        StartPileNodes(env, "pile_3", FirstThirdPileNodeId, LastThirdPileNodeId);
+        AddPileAndWait(env, "pile_3");
+        advanceAndCheckVotes(16);
+
+        using TState = NKikimrBridge::TClusterState;
+        THashSet<ui32> stale;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            using TRead = NStorage::TEvNodeWardenReadMetadataResult;
+            using TWrite = NStorage::TEvNodeWardenWriteMetadata;
+            if (ev->GetTypeRewrite() == TRead::EventType && nodeId >= FirstThirdPileNodeId && nodeId < FirstThirdPileNodeId + 3) {
+                auto& reply = *ev->Get<TRead>();
+                const auto& state = reply.Record.GetCommittedStorageConfig().GetClusterState();
+                if (state.PerPileStateSize() == 3 && state.GetPerPileState(2) == TState::NOT_SYNCHRONIZED_1) {
+                    reply.Guid = 0;
+                    stale.insert(nodeId);
+                }
+            } else if (ev->GetTypeRewrite() == TWrite::EventType) {
+                const auto& vote = ev->Get<TWrite>()->Vote;
+                if (vote && vote->Config) {
+                    UNIT_ASSERT_UNEQUAL(vote->Config->GetClusterState().GetPerPileState(2), TState::NOT_SYNCHRONIZED_2);
+                }
+            }
+            return true;
+        };
+        SwitchPileState(env, 2, TState::NOT_SYNCHRONIZED_1);
+        WaitUntil(env, [&] { return stale.size() == 3; }, "joining pile metadata check");
+        env.Sim(TDuration::Seconds(2));
+        const auto fresh = [](auto& record) { record.MutableQueryConfig()->SetRequireFresh(true); };
+        const auto waiting = InvokeDistconf(env, fresh);
+        UNIT_ASSERT_C(waiting.GetQueryConfig().GetFresh(), waiting.DebugString());
+        UNIT_ASSERT_EQUAL(waiting.GetQueryConfig().GetConfig().GetClusterState().GetPerPileState(2), TState::NOT_SYNCHRONIZED_1);
+        env.Runtime->FilterFunction = {};
+        WaitForPileState(env, 2, TState::SYNCHRONIZED);
+        advanceAndCheckVotes(24);
+        checker.Write(group, FirstThirdPileNodeId);
+
+        SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
+        NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot notification;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (const auto* record = GetBridgePileOperationNotification(*ev)) {
+                notification = *record;
+                return false;
+            }
+            return true;
+        };
+        res = RemovePile(env, "pile_3");
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
+        WaitUntil(env, [&] { return notification.HasNotifyBridgePileOperation(); }, "BSC completed removal");
+        const auto pending = InvokeDistconf(env, fresh);
+        UNIT_ASSERT_C(pending.HasScepter() && pending.GetQueryConfig().GetFresh(), pending.DebugString());
+        UNIT_ASSERT(pending.GetQueryConfig().GetConfig().GetClusterStateDetails().HasPendingPileOperation());
+        const ui32 root = pending.GetScepter().GetNodeId();
+        env.StopNode(root);
+        const ui32 live = root == 1 ? 2 : 1;
+        WaitUntil(env, [&] {
+            const auto response = InvokeDistconf(env, fresh, live);
+            return response.HasScepter() && response.GetScepter().GetNodeId() != root && response.GetQueryConfig().GetFresh();
+        }, "new root with the pending removal");
+        env.Runtime->FilterFunction = {};
+        res = InvokeDistconf(env, [&](auto& record) { record = notification; }, live);
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
+        env.StartNode(root);
+        WaitPileOperationFinished(env, live);
+        env.Sim(TDuration::Seconds(10));
+        CheckPileGone(env, 2, FirstThirdPileNodeId, LastThirdPileNodeId);
+        for (ui32 nodeId = FirstThirdPileNodeId; nodeId <= LastThirdPileNodeId; ++nodeId) {
+            env.StopNode(nodeId);
+        }
+        WaitUntil(env, [&] {
+            const auto response = InvokeDistconf(env, fresh);
+            return response.HasScepter() && response.GetQueryConfig().GetFresh();
+        }, "root after stopping the removed pile");
+        res = DropPileFromConfig(env, "pile_3");
+        UNIT_ASSERT_EQUAL_C(res.GetStatus(), TResult::OK, res.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(GetPileStates(QueryStorageConfig(env)), "pile_1:SYNCHRONIZED pile_2:SYNCHRONIZED");
+        advanceAndCheckVotes(16);
         checker.CheckAll();
     }
 

@@ -51,6 +51,9 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         Legacy,
         TinySyncLog,
         RequesterWithoutReadAfter,
+        RequesterDisabled,
+        ProviderDisabled,
+        BothDisabled,
     };
 
     struct TFullSyncRequests {
@@ -89,12 +92,15 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
     };
 
     void TestFullSyncKeepsInitialSnapshot(EFullSyncMode mode) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(mode == EFullSyncMode::ReadAfter);
         TEnvironmentSetup env{{
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
             .VDiskConfigPreprocessor = [](TVDiskConfig& config) {
                 config.MaxResponseSize = 1_KB;
             },
+            .FeatureFlags = flags,
             .EnablePhantomFlagStorage = true,
         }};
         env.CreateBoxAndPool(1, 1);
@@ -813,10 +819,13 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
     Y_UNIT_TEST(FullSyncReadAfterPreservesHistoricalPhantomFlags) {
         const TBlobStorageGroupType erasure = TBlobStorageGroupType::ErasureMirror3dc;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskFullSyncReadAfter(true);
         TTestCtx t({
             .NodeCount = 9,
             .Erasure = erasure,
             .ControllerNodeId = 2,
+            .FeatureFlags = flags,
             .PDiskChunkSize = 32_MB,
             .TinySyncLog = true,
         }, 12, 1000, GetStatesOneDead(erasure, 10_MB), false);
@@ -1240,6 +1249,10 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             const auto disk = info->GetVDiskId(0);
             Service = info->GetActorId(0);
             const ui32 requesterNode = info->GetActorId(6).NodeId();
+            const bool requesterEnabled = mode != EFullSyncMode::RequesterDisabled && mode != EFullSyncMode::BothDisabled;
+            const bool providerEnabled = mode != EFullSyncMode::ProviderDisabled && mode != EFullSyncMode::BothDisabled;
+            Env.Runtime->GetNode(requesterNode)->AppData->FeatureFlags.SetEnableVDiskFullSyncReadAfter(requesterEnabled);
+            Env.Runtime->GetNode(Service.NodeId())->AppData->FeatureFlags.SetEnableVDiskFullSyncReadAfter(providerEnabled);
             auto sync = TakeIncremental(requesterNode);
             Job = sync->Sender;
             InitialSyncState = SyncStateFromSyncState(sync->Get<TEvBlobStorage::TEvVSync>()->Record.GetSyncState());
@@ -1263,6 +1276,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetCookie(), 0);
             UNIT_ASSERT(record.GetSessionAction() == NKikimrBlobStorage::FullSyncOpen);
             UNIT_ASSERT(record.GetSessionAttempt());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSupportsReadAfter(), requesterEnabled);
             OpeningRequest = record;
             if (mode == EFullSyncMode::RequesterWithoutReadAfter) {
                 record.ClearSupportsReadAfter();
@@ -1522,7 +1536,9 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         auto& record = offer->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
         UNIT_ASSERT_VALUES_EQUAL(record.GetSupportsReadAfter(), mode == EFullSyncMode::Negotiated);
         // An older provider can offer a paged session without advertising speculative reads.
-        record.ClearSupportsReadAfter();
+        if (mode == EFullSyncMode::Negotiated) {
+            record.ClearSupportsReadAfter();
+        }
         t.Env.Runtime->Send(std::move(offer), t.Job.NodeId());
         bool paged = false, done = false;
         t.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
@@ -1548,6 +1564,12 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.Env.Sim(TDuration::Seconds(2));
         t.Env.Runtime->FilterFunction = {};
         UNIT_ASSERT(paged && done);
+    }
+
+    Y_UNIT_TEST(FullSyncSerialUnlessBothEndpointsEnableReadAfter) {
+        TestFullSyncWithoutReadAfter(EFullSyncMode::BothDisabled);
+        TestFullSyncWithoutReadAfter(EFullSyncMode::RequesterDisabled);
+        TestFullSyncWithoutReadAfter(EFullSyncMode::ProviderDisabled);
     }
 
     Y_UNIT_TEST(FullSyncSerialWithOlderRequester) {

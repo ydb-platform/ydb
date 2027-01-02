@@ -1,6 +1,7 @@
 #include "blobstorage_syncfullhandler.h"
 #include "blobstorage_db.h"
 #include "blobstorage_syncfull.h"
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
 #include <ydb/core/blobstorage/vdisk/hullop/blobstorage_hull.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
@@ -300,7 +301,7 @@ namespace NKikimr {
 
         void OpenSession(const TEventInfo& evInfo) {
             auto& session = AddSession(evInfo, ESessionState::Offered);
-            session.ReadAfter = evInfo.Record.GetSupportsReadAfter();
+            session.ReadAfter = evInfo.Record.GetSupportsReadAfter() && AppData()->FeatureFlags.GetEnableVDiskFullSyncReadAfter();
             auto* offer = MakeResult(evInfo, NKikimrProto::OK);
             offer->Record.SetSessionOffer(session.Attempt);
             if (session.ReadAfter) {

@@ -1070,6 +1070,8 @@ message TEvVStatusResult {
     // Includes repeated Osiris and replication for the current durability target D.
     optional bool DurabilityReplicated = 14 [default = false];
     optional fixed64 RecoveryEpoch = 15; // see TVDiskContext::GetRecoveryEpoch
+    // A NORMAL mirror-3-dc recipient without generation sync can retire its donors without voting on DC changes.
+    optional bool ReadyToDropDonors = 16;
     optional fixed64 IncarnationGuid = 30;
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
 }

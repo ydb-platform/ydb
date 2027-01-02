@@ -21,9 +21,7 @@ namespace NKikimr {
         TEvBlobStorage::TEvVStatus::TPtr Ev;
         const TActorId NotifyId;
         const TInstant Now;
-        const bool ReplDone;
-        const bool DurabilityReplDone;
-        const bool IsReadOnly;
+        const TVDiskReplStatus Status;
         unsigned Counter;
         std::unique_ptr<TEvBlobStorage::TEvVStatusResult> Result;
 
@@ -43,8 +41,14 @@ namespace NKikimr {
             }
 
             Result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(
-                NKikimrProto::OK, SelfVDiskId, true, ReplDone, IsReadOnly, IncarnationGuid);
-            Result->Record.SetDurabilityReplicated(DurabilityReplDone);
+                NKikimrProto::OK, SelfVDiskId, true, Status.Replicated, Status.ReadOnly, IncarnationGuid);
+            // Older controllers also treat DurabilityReplicated as a vote for a DC transition.
+            // When generation sync is disabled, only report readiness for ordinary donor cleanup.
+            if (GroupInfo->Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc || Status.GenerationSyncEnabled) {
+                Result->Record.SetDurabilityReplicated(Status.DurabilityReplicated);
+            } else if (GroupInfo->IsInNormalState() && !Status.ReadOnly && Status.Replicated && Status.DurabilityReplicated) {
+                Result->Record.SetReadyToDropDonors(true);
+            }
 
             const auto& oos = VCtx->GetOutOfSpaceState();
             // The controller checks the returning disk's own space before promoting its realm.
@@ -107,9 +111,7 @@ namespace NKikimr {
                 TEvBlobStorage::TEvVStatus::TPtr &ev,
                 const TActorId &notifyId,
                 const TInstant &now,
-                bool replDone,
-                bool durabilityReplDone,
-                bool isReadOnly)
+                TVDiskReplStatus status)
             : TActorBootstrapped<TStatusRequestHandler>()
             , VCtx(vctx)
             , SkeletonId(skeletonId)
@@ -122,9 +124,7 @@ namespace NKikimr {
             , Ev(ev)
             , NotifyId(notifyId)
             , Now(now)
-            , ReplDone(replDone)
-            , DurabilityReplDone(durabilityReplDone)
-            , IsReadOnly(isReadOnly)
+            , Status(status)
             , Counter(0)
         {}
     };
@@ -141,11 +141,9 @@ namespace NKikimr {
             TEvBlobStorage::TEvVStatus::TPtr &ev,
             const TActorId &notifyId,
             const TInstant &now,
-            bool replDone,
-            bool durabilityReplDone,
-            bool isReadOnly) {
+            TVDiskReplStatus status) {
         return new TStatusRequestHandler(vctx, skeletonId, syncerId, syncLogId, ifaceMonGroup, selfVDiskId,
-            incarnationGuid, groupInfo, ev, notifyId, now, replDone, durabilityReplDone, isReadOnly);
+            incarnationGuid, groupInfo, ev, notifyId, now, status);
     }
 
 } // NKikimr

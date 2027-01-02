@@ -1781,7 +1781,12 @@ namespace NKikimr {
                 {"marker", "BSVS20"});
             const TActorId aid = ctx.Register(CreateStatusRequestHandler(VCtx, Db->SkeletonID, Db->SyncerID, Db->SyncLogID,
                 IFaceMonGroup, SelfVDiskId, Db->GetVDiskIncarnationGuid(), GInfo, ev, ctx.SelfID, now,
-                ReplDone, IsDurabilityReplicated(), Config->BaseInfo.ReadOnly));
+                TVDiskReplStatus{
+                    .Replicated = ReplDone,
+                    .DurabilityReplicated = IsDurabilityReplicated(),
+                    .GenerationSyncEnabled = PersistGroupConfig && HullCtx->WaitForMetadataOnStartup,
+                    .ReadOnly = Config->BaseInfo.ReadOnly,
+                }));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 

@@ -455,8 +455,9 @@ namespace NKikimr::NStorage {
             if (!PendingVDiskIds.erase(vdiskId) || Self->StorageConfig != DropAllDonorsBase) {
                 throw TExRace() << "Donor recipient changed while checking its status";
             }
-            if (record.GetStatus() != NKikimrProto::OK || record.GetIsReadOnly()
-                    || !record.GetJoinedGroup() || !record.GetDurabilityReplicated()) {
+            const bool ready = record.HasDurabilityReplicated() ? record.GetDurabilityReplicated()
+                : record.GetReplicated() && record.GetReadyToDropDonors();
+            if (record.GetStatus() != NKikimrProto::OK || record.GetIsReadOnly() || !record.GetJoinedGroup() || !ready) {
                 throw TExRace() << "The donor recipient has not confirmed durable replication";
             }
             return StartProposition(&ProposedStorageConfig);

@@ -7781,7 +7781,7 @@ selector_config: []
 
     enum class EStaticVDiskCleanup { Slain, DropDonor, DropAllDonors };
 
-    void CheckRepeatedStaticVDiskCleanup(EStaticVDiskCleanup cleanup) {
+    void CheckRepeatedStaticVDiskCleanup(EStaticVDiskCleanup cleanup, bool donorOnly = false) {
         const bool dropDonor = cleanup != EStaticVDiskCleanup::Slain;
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         TCommitConfirmationFixture fixture;
@@ -7807,7 +7807,12 @@ selector_config: []
                 }
                 auto result = std::make_unique<TEvBlobStorage::TEvVStatusResult>(
                     moved ? NKikimrProto::RACE : NKikimrProto::OK, id, !moved, !moved, readOnly, 1);
-                result->Record.SetDurabilityReplicated(readOnly || recipientStatus == ERecipientStatus::Ready);
+                const bool ready = readOnly || recipientStatus == ERecipientStatus::Ready;
+                if (donorOnly) {
+                    result->Record.SetReadyToDropDonors(ready);
+                } else {
+                    result->Record.SetDurabilityReplicated(ready);
+                }
                 runtime.Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(), result.release()), nodeId);
                 ++statusQueries;
                 return false;
@@ -7907,8 +7912,8 @@ selector_config: []
         CheckRepeatedStaticVDiskCleanup(EStaticVDiskCleanup::DropDonor);
     }
 
-    Y_UNIT_TEST(RepeatedStaticDropAllDonorsConfirmsCommit) {
-        CheckRepeatedStaticVDiskCleanup(EStaticVDiskCleanup::DropAllDonors);
+    Y_UNIT_TEST_TWIN(RepeatedStaticDropAllDonorsConfirmsCommit, donorOnly) {
+        CheckRepeatedStaticVDiskCleanup(EStaticVDiskCleanup::DropAllDonors, donorOnly);
     }
 
     Y_UNIT_TEST(DropAllDonorsRetriesAfterRootRecoversMovedVDisk) {

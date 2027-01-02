@@ -6,6 +6,7 @@
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_data.h>
 #include <ydb/core/blobstorage/vdisk/syncer/blobstorage_syncer_localwriter.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
+#include <ydb/library/testlib/helpers.h>
 #include <util/generic/scope.h>
 #include <util/system/condvar.h>
 #include <util/system/info.h>
@@ -373,9 +374,8 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
     const bool delayBoundary = legacy || scenario == EMirror3dcDisconnectionScenario::DelayedGenerationBoundary
         || scenario == EMirror3dcDisconnectionScenario::RestartBeforeGenerationBoundary;
     TFeatureFlags flags;
-    flags.SetEnableVDiskGroupConfigPersistence(delayBoundary
-        || scenario == EMirror3dcDisconnectionScenario::FailoverDuringPending
-        || scenario == EMirror3dcDisconnectionScenario::DelayedConfigCommit);
+    const bool persist = scenario != EMirror3dcDisconnectionScenario::RestartWithoutPersistence;
+    flags.SetEnableVDiskGroupConfigPersistence(persist);
     TEnvironmentSetup env(TEnvironmentSetup::TSettings{
         .NodeCount = 9,
         .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
@@ -484,7 +484,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVStatusResult>> response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
                 const NKikimrBlobStorage::TEvVStatusResult& record = response->Get()->Record;
                 replicated &= record.GetStatus() == NKikimrProto::OK && record.GetReplicated()
-                    && record.GetDurabilityReplicated();
+                    && (persist ? record.GetDurabilityReplicated() : !record.HasDurabilityReplicated());
             }
             if (!replicated) {
                 env.Sim(TDuration::Seconds(1));
@@ -1056,9 +1056,12 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
     Y_UNIT_TEST(Mirror3dcControllerPromotesReplicatedRealms) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         });
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
@@ -1150,10 +1153,13 @@ Y_UNIT_TEST_SUITE(Osiris) {
         UNIT_ASSERT(copies[0] >= 2 && copies[1] >= 2);
     }
 
-    Y_UNIT_TEST(Mirror3dcIntactRestartWithLegacyPeers) {
+    Y_UNIT_TEST_TWIN(Mirror3dcIntactRestartWithLegacyPeers, persist) {
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(persist);
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         });
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Minutes(1));
@@ -1167,7 +1173,8 @@ Y_UNIT_TEST_SUITE(Osiris) {
             auto reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
             auto& record = reply->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
-            return record.GetReplicated() && record.GetDurabilityReplicated();
+            UNIT_ASSERT_VALUES_EQUAL(record.HasDurabilityReplicated(), persist);
+            return record.GetReplicated() && (!persist || record.GetDurabilityReplicated());
         };
         UNIT_ASSERT(replicated());
         // The first upgraded VDisk only receives replies from peers without the new field.
@@ -1193,7 +1200,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.StartNode(node);
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT_GT(legacyReplies, 0u);
-        UNIT_ASSERT_GT(osiris, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(osiris, persist ? 1u : 0u);
         UNIT_ASSERT_GT(finished, 0u);
         UNIT_ASSERT(replicated());
     }
@@ -1473,7 +1480,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
     Y_UNIT_TEST(Mirror3dcReturningRealmRetriesFullSync) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
-        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags});
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
         const ui32 groupId = env.GetGroups().front();
@@ -1590,7 +1600,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
     }
 
     void CheckMirror3dcRetriesOsirisAfterPeerRed(bool wipe) {
-        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(true);
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags});
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
         TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());

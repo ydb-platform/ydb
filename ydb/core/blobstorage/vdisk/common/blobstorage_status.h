@@ -17,6 +17,13 @@ namespace NKikimr {
     };
 
 
+    struct TVDiskReplStatus {
+        bool Replicated;
+        bool DurabilityReplicated;
+        bool GenerationSyncEnabled;
+        bool ReadOnly;
+    };
+
     IActor *CreateStatusRequestHandler(
             const TIntrusivePtr<TVDiskContext> &vctx,
             const TActorId &skeletonId,
@@ -29,8 +36,6 @@ namespace NKikimr {
             TEvBlobStorage::TEvVStatus::TPtr &ev,
             const TActorId &notifyId,
             const TInstant &now,
-            bool replDone,
-            bool durabilityReplDone,
-            bool isReadOnly);
+            TVDiskReplStatus status);
 
 } // NKikimr

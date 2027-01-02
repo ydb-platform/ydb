@@ -509,7 +509,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
     Y_UNIT_TEST_TWIN(PoolRenameKeepsHealthyDiskReadyDuringSync, persist) {
         TSoloRecoveryEnv env(nullptr, persist);
         const auto node = env.Initial->GetActorId(0).NodeId();
-        UNIT_ASSERT(ReadDiskStatus(env, 0).GetDurabilityReplicated());
+        UNIT_ASSERT_VALUES_EQUAL(ReadDiskStatus(env, 0).GetDurabilityReplicated(), persist);
         bool blocked = false;
         bool ready = false;
         Y_DEFER { env.Runtime->FilterFunction = {}; };
@@ -527,10 +527,25 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         };
         env.RenamePool();
         env.Sim(TDuration::Seconds(30));
-        UNIT_ASSERT(ready && blocked);
+        UNIT_ASSERT(!persist || ready);
+        UNIT_ASSERT_VALUES_EQUAL(blocked, persist);
         const auto status = ReadDiskStatus(env, 0);
         UNIT_ASSERT(status.GetReplicated());
+        UNIT_ASSERT_VALUES_EQUAL(status.HasDurabilityReplicated(), persist);
         UNIT_ASSERT(!status.GetDurabilityReplicated());
+        UNIT_ASSERT_VALUES_EQUAL(status.GetReadyToDropDonors(), !persist);
+    }
+
+    Y_UNIT_TEST(DonorCleanupReadinessDoesNotAllowDataCenterTransitions) {
+        TSoloRecoveryEnv env(nullptr, false);
+        const auto status = ReadDiskStatus(env, 0);
+        UNIT_ASSERT(status.GetReplicated() && status.GetReadyToDropDonors());
+        UNIT_ASSERT(!status.HasDurabilityReplicated());
+        env.SetPolicy({env.Survivor, env.Other});
+        env.Sim(TDuration::Minutes(1));
+        const auto group = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(group->GroupGeneration, env.Initial->GroupGeneration);
+        UNIT_ASSERT(group->IsInNormalState());
     }
 
     Y_UNIT_TEST(StaleCacheWaitsForStoredGenerationWithoutAnotherRestart) {
@@ -607,7 +622,9 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(changed);
         UNIT_ASSERT_VALUES_EQUAL(error, persist);
         if (!persist) {
-            UNIT_ASSERT(ReadDiskStatus(env, order).GetDurabilityReplicated());
+            const auto status = ReadDiskStatus(env, order);
+            UNIT_ASSERT(status.GetReplicated());
+            UNIT_ASSERT(!status.HasDurabilityReplicated());
         }
     }
 
@@ -1677,13 +1694,16 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         Donor,
     };
 
-    void CheckSoftBarrierDuringSync(EBarrierRecovery recovery) {
+    void CheckSoftBarrierDuringSync(EBarrierRecovery recovery, bool persist = true) {
         using TEv = TEvBlobStorage;
         const bool donor = recovery == EBarrierRecovery::Donor;
+        TFeatureFlags flags;
+        flags.SetEnableVDiskGroupConfigPersistence(persist);
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = donor ? 12u : 9u,
             .VDiskReplPausedAtStart = donor,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+            .FeatureFlags = flags,
         });
         auto& runtime = env.Runtime;
         if (donor) {
@@ -1725,7 +1745,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         Y_DEFER { runtime->FilterFunction = {}; };
         env.StartNode(service.NodeId());
         env.Sim(TDuration::Seconds(30));
-        UNIT_ASSERT(!delayed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(!delayed.empty(), persist);
         auto collect = [&](const TLogoBlobID& id, bool isHard) {
             const auto client = runtime->AllocateEdgeActor(1);
             runtime->WrapInActorContext(client, [&] {
@@ -1743,6 +1763,10 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             env.CompactVDisk(service);
         }
         env.CheckBlob(service, disk, part(hard), data, NKikimrProto::NODATA);
+        if (!persist) {
+            env.CheckBlob(service, disk, part(soft), data, NKikimrProto::NODATA);
+            return;
+        }
         env.CheckBlob(service, disk, part(soft), data);
 
         runtime->FilterFunction = {};
@@ -1811,6 +1835,10 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.Sim(TDuration::Seconds(30));
         env.CompactVDisk(service);
         env.CheckBlob(service, disk, part(soft), data, NKikimrProto::NODATA);
+    }
+
+    Y_UNIT_TEST(SoftBarrierAppliesWithoutGenerationSync) {
+        CheckSoftBarrierDuringSync(EBarrierRecovery::ResumeSync, false);
     }
 
     Y_UNIT_TEST(SoftBarrierWaitsForGenerationMetadata) {

@@ -50,6 +50,7 @@ class Mirror3dcTestBase(unittest.TestCase):
         config = KikimrConfigGenerator(
             erasure=Erasure.MIRROR_3_DC,
             nodes=9,
+            extra_feature_flags=["enable_vdisk_group_config_persistence"],
             additional_log_configs=self.ADDITIONAL_LOG_CONFIGS,
             use_in_memory_pdisks=self.USE_IN_MEMORY_PDISKS,
             dynamic_storage_pools=[dict(

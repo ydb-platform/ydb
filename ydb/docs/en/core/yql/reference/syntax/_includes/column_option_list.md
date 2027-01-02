@@ -10,18 +10,21 @@ Specifies the belonging of this column to the specified group of columns. For mo
 
 ### DEFAULT <default_value>
 
+{% include [column_table_default_note](column_table_default_note.md) %}
+
 {% note warning %}
 
-The `DEFAULT` option is supported:
-
-* Only for [row-oriented](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
-* With literals and constant expressions that can be evaluated when the table is created or altered.
+The `DEFAULT` option is supported with literals and constant expressions that can be evaluated when the table is created or altered.
 
 {% endnote %}
 
 Allows you to set a default value for the column. If no value is specified for this column when inserting a row, the specified default value will be used. The default value must match the data type of the column.
 
 For example, `DEFAULT` can contain `2 + 2` or `CAST(2 + 2 AS Uint32)`. The evaluated value is stored in the table schema; the expression is not evaluated again when a row is inserted.
+
+`DEFAULT NULL` does not provide a value to substitute on write. For a nullable column, it is equivalent to omitting `DEFAULT`. Combining `NOT NULL` with `DEFAULT NULL` does not fill omitted values: `ADD COLUMN ... NOT NULL DEFAULT NULL` is rejected, and a write that omits the column fails.
+
+[`BulkUpsert`](../../../../recipes/ydb-sdk/bulk-upsert.md) does not apply `DEFAULT`. If a column has a default, include that column in the `BulkUpsert` request.
 
 The `DEFAULT false NOT NULL` construct is not allowed due to ambiguity of interpretation. In this case, use `(DEFAULT false, NOT NULL)` or `NOT NULL DEFAULT false`.
 

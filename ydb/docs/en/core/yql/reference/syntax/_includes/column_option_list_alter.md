@@ -10,18 +10,23 @@ Specifies that this column belongs to the specified column group. For more infor
 
 ### DEFAULT <default_value>
 
+{% include [column_table_default_note](column_table_default_note.md) %}
+
 {% note warning %}
 
-The `DEFAULT` option is supported:
-
-* Only for [row](../../../../concepts/datamodel/table.md#row-oriented-tables) tables.
-* With literals and constant expressions that can be evaluated when the table is created or altered.
+The `DEFAULT` option is supported with literals and constant expressions that can be evaluated when the table is created or altered.
 
 {% endnote %}
 
 Sets a default value for the column. If no value is specified for this column when inserting a row, the specified default value is used. The default value must match the column's data type.
 
 For example, `DEFAULT` can contain `2 + 2` or `CAST(2 + 2 AS Uint32)`. The evaluated value is stored in the table schema; the expression is not evaluated again when a row is inserted.
+
+`SET DEFAULT` and `DROP DEFAULT` do not change values already stored in the table. The new default applies only to subsequent writes that omit the column.
+
+`SET DEFAULT NULL` clears the default, the same way as `DROP DEFAULT`.
+
+[`BulkUpsert`](../../../../recipes/ydb-sdk/bulk-upsert.md) does not apply `DEFAULT`. If a column has a default, include that column in the `BulkUpsert` request.
 
 ### NOT NULL
 

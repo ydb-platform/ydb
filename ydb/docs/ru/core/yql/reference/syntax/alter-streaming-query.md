@@ -56,6 +56,7 @@ ALTER STREAMING QUERY [IF EXISTS] <query_name> SET (<key> = <value>)
 
 * `RUN = (TRUE|FALSE)` — запустить или остановить запрос.
 * `RESOURCE_POOL = <resource_pool_name>` — имя [пула ресурсов](../../../concepts/glossary.md#resource-pool), в котором будет выполняться запрос.
+* `CHECKPOINT_INTERVAL = "<interval>"` — [интервал сохранения чекпоинтов](../../../dev/streaming-query/checkpoints.md#checkpoint-interval). Указывается неотрицательный интервал в формате ISO 8601.
 {% if alter_streaming_query == true %}
 * `FORCE = (TRUE|FALSE)` — разрешить изменение текста запроса со сбросом состояния агрегаций. Обязателен при [изменении текста запроса](#text-changing-examples).
 {% endif %}
@@ -129,6 +130,16 @@ ALTER STREAMING QUERY my_streaming_query SET (
     RESOURCE_POOL = my_resource_pool
 )
 ```
+
+Изменение интервала сохранения чекпоинтов для запроса `my_streaming_query` на 10 секунд. Работающий запрос будет перезапущен с восстановлением из последнего чекпоинта.
+
+```yql
+ALTER STREAMING QUERY my_streaming_query SET (
+    CHECKPOINT_INTERVAL = "PT10S"
+)
+```
+
+Если в блоке `SET` не указан параметр `CHECKPOINT_INTERVAL`, интервал сохранения чекпоинтов не изменяется.
 
 {% if alter_streaming_query == true %}
 

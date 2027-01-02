@@ -163,7 +163,7 @@ replication-scope preserves the original section address and is linked from the 
 
   * [User topics](datamodel/topic.md) under the following conditions:
 
-    * The [consistency level](#consistency-levels) is `ROW`.
+    * The [consistency level](#consistency-levels) is `ROW` or `GLOBAL` with [`ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE`](#topic-consistency).
     * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.
 
   * [Directories](datamodel/dir.md). Replication includes all row-oriented tables in the specified directories and their subdirectories at the time the replication instance is created.
@@ -203,7 +203,7 @@ Data written to replica objects in this mode becomes available for reading immed
 
 When [transactions](transactions.md) are performed at the source, several rows in a table or even rows in different table partitions may be atomically modified. Global data consistency at the target implies preserving atomicity: changes "appear" (become available for reading) in a consistent manner.
 
-To ensure global data consistency, changefeeds must be created with [barriers](cdc.md#barriers) enabled. Data is buffered directly in the partitions of replica objects between barriers. When the next set of barriers from all topics is received, the changes are committed and become available for reading. As a result, the data at the target is consistent as of the timestamp specified in the barrier. If we assume that barriers are created every 10 seconds at the source (the default value), then under normal conditions the target also commits and publishes the set of changes from the source every 10 seconds.
+To ensure global data consistency, changefeeds must be created with [barriers](cdc.md#barriers) enabled. Data is buffered directly in the partitions of replica objects between barriers. When the next set of barriers from all table changefeeds is received, the changes are committed and become available for reading. As a result, the data at the target is consistent as of the timestamp specified in the barrier. If we assume that barriers are created every 10 seconds at the source (the default value), then under normal conditions the target also commits and publishes the set of changes from the source every 10 seconds.
 
 #### Change Commit Interval {#commit-interval}
 
@@ -214,6 +214,12 @@ By default changes are committed no more than once every 10 seconds. You can ove
 The change commit interval directly affects the barrier emission interval in the changefeed — the parameter values are synchronized. Thus, changes are usually committed at the same frequency as barriers appear in the changefeeds. However, in some cases, for example, if there is an uneven load across tables, barriers in changefeeds may appear at significantly different times, which can increase the change commit interval. You can find information about the lag in the [description](../reference/ydb-cli/commands/scheme-describe.md) of the asynchronous replication instance.
 
 {% endnote %}
+
+### Consistency across tables and topics {#topic-consistency}
+
+To replicate user topics alongside tables in `GLOBAL` mode, set [`ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE`](../yql/reference/syntax/create-async-replication.md#params) when creating the replication. Global consistency applies only to tables. Topic messages and [consumer offsets](datamodel/topic.md#consumer-offset) replicate independently of table commits.
+
+For example, an application processes a message, updates a table, and commits the consumer offset in one transaction. If you switch to the replica while the offset is behind the table update, the application may read the message again. If the offset is ahead, the application may skip a message whose effect is still missing from the table.
 
 ## Asynchronous Replication Completion {#done}
 

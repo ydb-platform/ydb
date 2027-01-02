@@ -13,8 +13,8 @@ WITH (option = value [, ...])
 ### Parameters {#params}
 
 * `name` — a name of the asynchronous replication instance.
-* `remote_path` — a relative or absolute path to a table or directory in the source database.
-* `local_path` — a relative or absolute path to a target table or directory in the local database.
+* `remote_path` specifies a relative or absolute path to a table, topic, or directory in the source database.
+* `local_path` specifies a relative or absolute path to a target table, topic, or directory in the local database.
 * `WITH (option = value [, ...])` — asynchronous replication parameters:
 
 
@@ -50,6 +50,11 @@ WITH (option = value [, ...])
   * `ROW` — [row-level data consistency](../../../concepts/async-replication.md#consistency-level-row). Default mode.
   * `GLOBAL` — [global data consistency](../../../concepts/async-replication.md#consistency-level-global). Additionally can be specified:
     * `COMMIT_INTERVAL` — [change commit interval](../../../concepts/async-replication.md#commit-interval) in [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) format. The default value is 10 seconds.
+* `ALLOW_ROW_CONSISTENCY_FOR_TOPICS` allows you to [replicate user topics alongside tables](../../../concepts/async-replication.md#topic-consistency) with `CONSISTENCY_LEVEL = 'GLOBAL'`. This optional `Bool` parameter defaults to `FALSE`.
+  * `FALSE` prevents you from including topics in a replication with `GLOBAL` consistency.
+  * `TRUE` keeps `GLOBAL` consistency for tables and applies `ROW` consistency to all topics.
+
+  With `CONSISTENCY_LEVEL = 'ROW'`, the parameter has no effect on replication. You can set it only when creating the replication. `DescribeReplication` returns the configured value in the `allow_row_consistency_for_topics` field regardless of the consistency level.
 
 ## Examples {#examples}
 
@@ -139,6 +144,21 @@ WITH (
     TOKEN_SECRET_PATH = 'my_secret',
     CONSISTENCY_LEVEL = 'GLOBAL',
     COMMIT_INTERVAL = Interval('PT1M')
+);
+```
+
+Suppose a single transaction updates the `orders` and `payments` tables and writes a message to the `order_events` topic. With the following settings, the changes to both tables become visible together at the destination. The message may appear before or after those changes.
+
+```yql
+CREATE ASYNC REPLICATION orders_replication
+FOR orders AS orders_replica,
+    payments AS payments_replica,
+    order_events AS order_events_replica
+WITH (
+    CONNECTION_STRING = 'grpcs://example.com:2135/?database=/Root/another_database',
+    TOKEN_SECRET_PATH = 'my_secret',
+    CONSISTENCY_LEVEL = 'GLOBAL',
+    ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE
 );
 ```
 

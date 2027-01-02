@@ -13,8 +13,8 @@ WITH (option = value [, ...])
 где:
 
 * `name` — имя экземпляра асинхронной репликации.
-* `remote_path` — относительный или абсолютный путь до исходной таблицы или директории в базе-источнике.
-* `local_path` — относительный или абсолютный путь до целевой таблицы или директории в текущей базе.
+* `remote_path` задаёт относительный или абсолютный путь до исходной таблицы, топика или директории в базе-источнике.
+* `local_path` задаёт относительный или абсолютный путь до целевой таблицы, топика или директории в текущей базе.
 * `WITH (option = value [, ...])` — [параметры](#params) асинхронной репликации.
 
 ### Параметры {#params}
@@ -38,6 +38,11 @@ WITH (option = value [, ...])
   * `ROW` — [согласованность данных уровня строки](../../../concepts/async-replication.md#consistency-level-row). Режим по умолчанию.
   * `GLOBAL` — [глобальная согласованность данных](../../../concepts/async-replication.md#consistency-level-global). Дополнительно можно указать:
     * `COMMIT_INTERVAL` — [периодичность фиксации изменений](../../../concepts/async-replication.md#commit-interval) в формате [ISO 8601](https://ru.wikipedia.org/wiki/ISO_8601). Значение по умолчанию — 10 секунд.
+* `ALLOW_ROW_CONSISTENCY_FOR_TOPICS` разрешает [реплицировать пользовательские топики вместе с таблицами](../../../concepts/async-replication.md#topic-consistency) при `CONSISTENCY_LEVEL = 'GLOBAL'`. Необязательный параметр типа `Bool`. По умолчанию `FALSE`.
+  * `FALSE` запрещает включать топики в репликацию с уровнем `GLOBAL`.
+  * `TRUE` сохраняет уровень `GLOBAL` для таблиц и применяет `ROW` ко всем топикам.
+
+  При `CONSISTENCY_LEVEL = 'ROW'` параметр не влияет на репликацию. Его можно задать только при создании репликации. Метод `DescribeReplication` возвращает значение параметра в поле `allow_row_consistency_for_topics` независимо от уровня согласованности.
 
 ## Примеры {#examples}
 
@@ -123,6 +128,21 @@ WITH (
     TOKEN_SECRET_PATH = 'my_secret',
     CONSISTENCY_LEVEL = 'GLOBAL',
     COMMIT_INTERVAL = Interval('PT1M')
+);
+```
+
+Если одна транзакция обновляет таблицы `orders` и `payments` и записывает сообщение в топик `order_events`, изменения обеих таблиц становятся видны в приёмнике одновременно. Сообщение может появиться раньше или позже этих изменений.
+
+```yql
+CREATE ASYNC REPLICATION orders_replication
+FOR orders AS orders_replica,
+    payments AS payments_replica,
+    order_events AS order_events_replica
+WITH (
+    CONNECTION_STRING = 'grpcs://example.com:2135/?database=/Root/another_database',
+    TOKEN_SECRET_PATH = 'my_secret',
+    CONSISTENCY_LEVEL = 'GLOBAL',
+    ALLOW_ROW_CONSISTENCY_FOR_TOPICS = TRUE
 );
 ```
 

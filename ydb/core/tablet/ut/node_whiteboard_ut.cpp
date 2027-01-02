@@ -4,6 +4,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+
 namespace NKikimr::NNodeWhiteboard {
 namespace {
 
@@ -86,6 +88,45 @@ void AssertNoCapacity(const TDDiskState& slot) {
 }
 
 } // anonymous namespace
+
+Y_UNIT_TEST_SUITE(TNodeWhiteboardEndpoints) {
+    Y_UNIT_TEST(RepeatedGrpcRestart) {
+        TTestEnv env;
+        auto send = [&](auto* event) {
+            env.Runtime.Send(IEventHandle::Create(env.Board, env.Client, event));
+        };
+        auto check = [&](bool running) {
+            send(NActors::NewEvent<TEvWhiteboard::TEvSystemStateRequest>());
+            auto response = env.Runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvSystemStateResponse>(env.Client);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.SystemStateInfoSize(), 1);
+            const auto& state = record.GetSystemStateInfo(0);
+            UNIT_ASSERT_VALUES_EQUAL(state.EndpointsSize(), running ? 3 : 2);
+            auto count = [&](const TString& name, const TString& address) {
+                const auto& endpoints = state.GetEndpoints();
+                return std::count_if(endpoints.begin(), endpoints.end(), [&](const auto& ep) {
+                    return ep.GetName() == name && ep.GetAddress() == address;
+                });
+            };
+            UNIT_ASSERT_VALUES_EQUAL(count("grpc", ":2135"), running ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(count("grpc", "localhost:2135"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(count("ic", ":2135"), 1);
+        };
+
+        using TAdd = TEvWhiteboard::TEvSystemStateAddEndpoint;
+        using TRemove = TEvWhiteboard::TEvSystemStateRemoveEndpoint;
+        send(NActors::NewEvent<TAdd>("ic", ":2135"));
+        send(NActors::NewEvent<TAdd>("grpc", "localhost:2135"));
+        for (int i = 0; i < 3; ++i) {
+            send(NActors::NewEvent<TAdd>("grpc", ":2135"));
+            send(NActors::NewEvent<TAdd>("grpc", ":2135"));
+            check(true);
+            send(NActors::NewEvent<TRemove>("grpc", ":2135"));
+            send(NActors::NewEvent<TRemove>("grpc", ":2135"));
+            check(false);
+        }
+    }
+}
 
 Y_UNIT_TEST_SUITE(TNodeWhiteboardDDiskTest) {
     Y_UNIT_TEST(HealthOnlyMatchesChangedSince) {

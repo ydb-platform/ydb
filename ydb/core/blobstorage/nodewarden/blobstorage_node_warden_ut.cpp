@@ -5088,13 +5088,31 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT(setup.IsActorAlive(setup.LookupDDiskActor()));
     }
 
+    Y_UNIT_TEST(TestDDiskWipeUpgradedToDestroyWaitsForGone) {
+        TDDiskLifecycleTestSetup setup;
+        const auto oldActor = setup.LookupDDiskActor();
+        using TWarden = NStorage::TNodeWarden;
+        const TWarden::TVSlotId slot(setup.NodeId, setup.PDiskId, setup.VDiskSlotId);
+        UNIT_ASSERT(setup.Runtime.WrapInActorContext(setup.NodeWardenId, [&](IActor* actor) {
+            auto& warden = *static_cast<TWarden*>(actor);
+            auto& record = warden.LocalVDisks.at(slot);
+            warden.Slay(record, TWarden::ESlayAction::WIPE);
+            UNIT_ASSERT(warden.DDiskActors.contains(oldActor));
+            UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at(slot).Round, 0);
+            warden.Slay(record, TWarden::ESlayAction::DESTROY);
+            UNIT_ASSERT(warden.SlayInFlight.at(slot).Action == TWarden::ESlayAction::DESTROY);
+            UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at(slot).Round, 0);
+        }));
+    }
+
     Y_UNIT_TEST(TestDeletedDDiskIncarnationFencesRecreationUntilGone) {
         TDDiskLifecycleTestSetup setup;
         const auto oldActor = setup.LookupDDiskActor();
         std::unique_ptr<IEventHandle> gone;
+        bool holdGone = true;
         std::unique_ptr<IEventHandle> slay;
         setup.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvents::TEvGone::EventType && ev->Sender == oldActor) {
+            if (holdGone && ev->GetTypeRewrite() == TEvents::TEvGone::EventType && ev->Sender == oldActor) {
                 gone = std::move(ev);
                 return false;
             }
@@ -5106,18 +5124,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         };
         setup.DeleteDDisk();
         setup.DispatchUntil([&] { return bool(gone); }, "The real DDisk must publish Gone");
-        setup.DispatchUntil([&] { return bool(slay); }, "Slot deletion must request PDisk slay");
-        const auto* request = slay->Get<NPDisk::TEvSlay>();
-        setup.Runtime.Send(IEventHandle::New(setup.NodeWardenId, slay->Recipient,
-            NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::OK, 0, request->VDiskId,
-                request->SlayOwnerRound, setup.PDiskId, setup.VDiskSlotId, TString{})), setup.NodeId);
-        setup.DispatchUntil([&] {
-            bool complete = false;
-            setup.Runtime.WrapInActorContext(setup.NodeWardenId, [&](IActor* actor) {
-                complete = static_cast<NStorage::TNodeWarden*>(actor)->SlayInFlight.empty();
-            });
-            return complete;
-        }, "Slay must complete before recreating the slot");
+        UNIT_ASSERT(!slay);
         setup.Runtime.WrapInActorContext(setup.NodeWardenId, [&](IActor* actor) {
             auto& warden = *static_cast<NStorage::TNodeWarden*>(actor);
             NKikimrBlobStorage::TNodeWardenServiceSet incoming;
@@ -5126,13 +5133,21 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             const auto& record = warden.LocalVDisks.at({setup.NodeId, setup.PDiskId, setup.VDiskSlotId});
             UNIT_ASSERT(!record.RuntimeData);
             UNIT_ASSERT(warden.DDiskActors.contains(oldActor));
+            UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at({setup.NodeId, setup.PDiskId, setup.VDiskSlotId}).Round, 0);
         });
-        setup.Runtime.FilterFunction = {};
+        holdGone = false;
         setup.Runtime.Send(std::move(gone), setup.NodeId);
+        setup.DispatchUntil([&] { return bool(slay); }, "Slot deletion must request PDisk slay after Gone");
+        setup.Runtime.FilterFunction = {};
+        UNIT_ASSERT(!setup.LookupDDiskActor() || setup.LookupDDiskActor() == oldActor);
+        const auto* request = slay->Get<NPDisk::TEvSlay>();
+        setup.Runtime.Send(IEventHandle::New(setup.NodeWardenId, slay->Recipient,
+            NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::OK, 0, request->VDiskId,
+                request->SlayOwnerRound, setup.PDiskId, setup.VDiskSlotId, TString{})), setup.NodeId);
         setup.DispatchUntil([&] {
             const auto current = setup.LookupDDiskActor();
             return current && current != oldActor && setup.IsActorAlive(current);
-        }, "Replacement starts only after old incarnation Gone");
+        }, "Replacement starts only after Gone and successful slay");
     }
 
     struct TStaticGroupProxyTestSetup {

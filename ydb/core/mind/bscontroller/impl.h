@@ -34,6 +34,7 @@
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/blobstorage/syncer/group_state.h>
+#include <ydb/core/mind/node_broker.h>
 #include <ydb/core/mind/table_adapter.h>
 #include <ydb/core/tablet/tablet_responsiveness_pinger.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -2564,15 +2565,15 @@ private:
         TMonotonic StandbyNotBefore;
         TBackoffTimer StandbyRetryBackoff{100, 30000};
 
-        // The writers BSC can't learn the misses of: the nodes lost since the part entered standby (that haven't
-        // registered again), and the ones of the time before BSC started, unless the part has been reset since.
-        THashSet<TNodeId> StandbyLostWriters;
+        // Writers from before BSC started may be unknown unless the part has been reset since.
         bool StandbyWritersUnknown = true;
+        THashSet<TNodeId> StandbyRetiredNodes; // disconnected static hosts already absent on entry to standby
 
         // When the pile goes NOT_SYNCHRONIZED_2 right from HOT_STANDBY, the part has to have missed nothing written before
         // its fence to be taken for synced: every node reports when its bridge proxies have resolved their background
         // writes to it and the client writes they copy, and every miss with them. Every reconciliation pass of the part
         // is followed by a seal, and the part is synced when a seal finds nothing missed since the last pass started.
+        ui64 StandbyLeaseCutoff = 0; // only retirements already observed on entry can be used
         ui64 StandbySealId = 0; // zero when the next step of the promotion starts a seal
         ui32 StandbySealGeneration = 0; // the generation of the bridge proxy group sealed
         bool StandbySealDone = false;
@@ -2749,6 +2750,15 @@ private:
     // node may be gone for good, with no event to tell either.
     static constexpr TDuration StandbySealTimeout = TDuration::Seconds(30);
     ui64 NextStandbySealId = 0;
+    TActorId StandbyBrokerPipe;
+    ui64 StandbySubscription = 0;
+    ui64 StandbyLeaseSerial = 0;
+    THashMap<TNodeId, ui64> RetiredDynamicWriters;
+    bool StandbyLeaseSyncNeeded = false;
+    void WatchStandbyLeases();
+    void ForgetStandbyLeases();
+    void Handle(NNodeBroker::TEvNodeBroker::TEvUpdateNodes::TPtr& ev);
+    void Handle(NNodeBroker::TEvNodeBroker::TEvSyncNodesResponse::TPtr& ev);
     THashSet<TGroupId> StandbySealingTargets; // the parts with seals in progress, some may have gone
 
     void StartStandbySeal(TSyncerState& syncerState, const TGroupInfo& proxyGroup, TMonotonic now,
@@ -3084,6 +3094,7 @@ public:
             }
         }
         Loaded = true;
+        WatchStandbyLeases();
         LoadedAt = TActivationContext::Monotonic();
         ScheduleSyncers();
         UpdateBackupPileConfigs();

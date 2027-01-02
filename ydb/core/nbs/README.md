@@ -643,3 +643,46 @@ sudo cmp "$IO_TEST_DIR/write.bin" "$IO_TEST_DIR/read.bin" \
     && echo "PASS: data equal"
 ##### FIO tests
 sudo fio --name=randwrite --ioengine=libaio --iodepth=32 --rw=randwrite --bs=4k --direct=1 --numjobs=1 --group_reporting --filename=/dev/nbd0 --runtime=120 --time_based=1
+
+## ICv2 cross-shard transport
+
+NBS2 can receive block I/O from `nbsd` over ICv2. Describe, mount, unmount and
+ping stay on the classic gRPC frontend. ICv2 is off unless it is enabled in the
+NBS config.
+
+```yaml
+nbs_config:
+  enabled: true
+  nbs_frontend_config:
+    enabled: true
+    icv2_config:
+      enabled: true
+      listen_address: "::"
+      port: 29766
+      enable_xdc: true
+```
+
+On the `nbsd` side, point a cell at the NBS2 host the same way as at an NBS1
+cell:
+
+```
+IcV2 { Enabled: true ListenAddress: "::" Port: <nbsd port> EnableXdc: true }
+Cells {
+  CellId: "nbs2-shard"
+  GrpcPort: <NBS2 gRPC port>
+  IcV2Port: 29766
+  Transport: CELL_DATA_TRANSPORT_ICV2
+  GrpcDataFallbackEnabled: true
+  Hosts { Fqdn: "..." }
+}
+```
+
+The cell `Fqdn` is used for both gRPC and ICv2. ICv2 resolves it with
+`getaddrinfo`, so use a hostname or an unbracketed address such as `::1`.
+A bracketed literal such as `[::1]` still works for gRPC, but ICv2 DNS
+rejects it and the cell stays on gRPC fallback.
+
+If ICv2 is enabled and the listener cannot start, NBS2 fails startup. Two NBS
+slots on one host need different ICv2 ports. `ZeroBlocks` over ICv2 returns
+`E_NOT_IMPLEMENTED` and does not reach the device handler. Classic gRPC also
+serves `DescribeVolume`, because `nbsd` cells look up a disk before mount.

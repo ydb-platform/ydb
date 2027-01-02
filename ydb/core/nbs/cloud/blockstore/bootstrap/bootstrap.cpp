@@ -4,14 +4,19 @@
 
 #include <ydb/core/nbs/cloud/blockstore/config/config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/vhost_stats_simple.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/icv2/service/config.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/icv2/service/service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/nbs_frontend/blockstore_facade.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/device_handler.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/vhost/server.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/vhost/vhost.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/scheduler.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/timer.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/diagnostics/logging.h>
+
+#include <util/generic/yexception.h>
 
 namespace NYdb::NBS::NBlockStore {
 
@@ -34,13 +39,16 @@ NVhost::TServerConfig CreateVhostServerConfig(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TNbsService::TNbsService(const NKikimrConfig::TNbsConfig& config)
+TNbsService::TNbsService(
+    const NKikimrConfig::TNbsConfig& config,
+    ::NMonitoring::TDynamicCounterPtr counters)
     : Config(config)
     , StorageConfig(
           std::make_shared<TStorageConfig>(Config.GetNbsStorageConfig()))
     , ExecutorPool(StorageConfig->GetThreadPoolSize())
     , Timer(CreateWallClockTimer())
     , Scheduler(CreateScheduler(Timer))
+    , Counters(std::move(counters))
 {
     TLogSettings logSettings;
     logSettings.FiltrationLevel =
@@ -71,6 +79,26 @@ TNbsService::TNbsService(const NKikimrConfig::TNbsConfig& config)
         BlockStoreFacade =
             CreateNbsBlockStoreFacade(Logging->CreateLog("NBS2_FRONTEND"));
     }
+
+    const auto& icv2 = Config.GetNbsFrontendConfig().GetIcv2Config();
+    if (icv2.GetEnabled()) {
+        if (!BlockStoreFacade) {
+            ythrow yexception()
+                << "IC V2 requires the NBS2 frontend to be enabled";
+        }
+        auto [service, error] = NIcV2::CreateService(
+            NIcV2::TNbsIcv2Config(icv2),
+            BlockStoreFacade,
+            Timer,
+            Scheduler,
+            Logging,
+            Counters);
+        if (HasError(error)) {
+            ythrow yexception()
+                << "IC V2 failed to start: " << FormatError(error);
+        }
+        Icv2Service = std::move(service);
+    }
 }
 
 TNbsService::~TNbsService() = default;
@@ -83,11 +111,22 @@ void TNbsService::Start()
     if (BlockStoreFacade) {
         BlockStoreFacade->Start();
     }
+    if (Icv2Service) {
+        Icv2Service->Start();
+        if (HasError(Icv2Service->GetError())) {
+            ythrow yexception() << "IC V2 listener failed: "
+                                << FormatError(Icv2Service -> GetError());
+        }
+    }
 }
 
 void TNbsService::Stop()
 {
     STORAGE_INFO("TNbsService stop");
+    if (Icv2Service) {
+        Icv2Service->Stop();
+        Icv2Service.reset();
+    }
     if (BlockStoreFacade) {
         BlockStoreFacade->Stop();
     }
@@ -102,12 +141,14 @@ const NKikimrConfig::TNbsConfig& TNbsService::GetConfig() const
 
 ////////////////////////////////////////////////////////////////////////////////
 
-void CreateNbsService(const NKikimrConfig::TNbsConfig& config)
+void CreateNbsService(
+    const NKikimrConfig::TNbsConfig& config,
+    ::NMonitoring::TDynamicCounterPtr counters)
 {
     // Ensure existing NbsService (if any) is destroyed BEFORE a new one
     // is constructed to prevent global vhost queue contention.
     NbsService = nullptr;
-    NbsService = std::make_shared<TNbsService>(config);
+    NbsService = std::make_shared<TNbsService>(config, std::move(counters));
 }
 
 void StartNbsService()

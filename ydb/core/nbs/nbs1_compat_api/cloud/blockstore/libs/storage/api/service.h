@@ -71,6 +71,27 @@ struct TEvService
 
     using TEvZeroBlocksResponse = NYdb::NBS::NBlockStore::
         TProtoResponseEvent<NProto::TZeroBlocksResponse, EvZeroBlocksResponse>;
+
+    struct TReadBlocksMethod
+    {
+        static constexpr const char* Name = "ReadBlocks";
+        using TRequest = TEvReadBlocksRequest;
+        using TResponse = TEvReadBlocksResponse;
+    };
+
+    struct TWriteBlocksMethod
+    {
+        static constexpr const char* Name = "WriteBlocks";
+        using TRequest = TEvWriteBlocksRequest;
+        using TResponse = TEvWriteBlocksResponse;
+    };
+
+    struct TZeroBlocksMethod
+    {
+        static constexpr const char* Name = "ZeroBlocks";
+        using TRequest = TEvZeroBlocksRequest;
+        using TResponse = TEvZeroBlocksResponse;
+    };
 };
 
 }   // namespace NYdb::NBS::NNbs1CompatApi::NBlockStore

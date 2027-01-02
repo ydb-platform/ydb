@@ -21,9 +21,13 @@ SRCS(
     sglist_test.cpp
     sglist.cpp
     startable.cpp
+    task_queue.cpp
     thread.cpp
+    thread_park.cpp
+    thread_pool.cpp
     timer_test.cpp
     timer.cpp
+    zeroes.cpp
 )
 
 PEERDIR(

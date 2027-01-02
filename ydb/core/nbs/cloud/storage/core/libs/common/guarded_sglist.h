@@ -80,6 +80,7 @@ private:
         virtual bool Acquire() = 0;
         virtual void Release() = 0;
 
+        virtual bool TryClose() = 0;
         virtual void Close() = 0;
     };
 
@@ -137,6 +138,10 @@ public:
     // Always check whether access has been obtained.
     // This is non-blocking call.
     [[nodiscard]] TGuard Acquire() const;
+
+    // Returns true if access is now closed, including an earlier close.
+    // Returns false without waiting if a guard is still held.
+    [[nodiscard]] bool TryClose();
 
     // Terminates memory access of all associated TGuardedSgList on other
     // threads.

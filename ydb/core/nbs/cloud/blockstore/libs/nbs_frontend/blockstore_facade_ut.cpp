@@ -4,9 +4,12 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/service/storage_test.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/guarded_sglist.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/sglist.h>
 #include <ydb/core/nbs/cloud/storage/core/protos/media.pb.h>
 
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/request.h>
+#include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/request_helpers.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/service.h>
 #include <ydb/core/protos/blockstore_config.pb.h>
 
@@ -234,6 +237,16 @@ Y_UNIT_TEST_SUITE(TNbsBlockStoreFacadeTest)
                     .GetValueSync()));
             UNIT_ASSERT_VALUES_EQUAL(
                 blockStore
+                    ->DescribeVolume(
+                        MakeIntrusive<TCallContext>(),
+                        std::make_shared<
+                            NCompatProto::TDescribeVolumeRequest>())
+                    .GetValueSync()
+                    .GetError()
+                    .GetCode(),
+                E_NOT_FOUND);
+            UNIT_ASSERT_VALUES_EQUAL(
+                blockStore
                     ->MountVolume(
                         MakeIntrusive<TCallContext>(),
                         std::make_shared<NCompatProto::TMountVolumeRequest>())
@@ -285,6 +298,23 @@ Y_UNIT_TEST_SUITE(TNbsBlockStoreFacadeTest)
         UNIT_ASSERT(!blockStore->AllocateBuffer(DefaultBlockSize));
     }
 
+    Y_UNIT_TEST(ShouldDescribeRegisteredVolume)
+    {
+        TIoTestEnv env;
+        auto request = std::make_shared<NCompatProto::TDescribeVolumeRequest>();
+        request->SetDiskId(TestDiskId);
+        const auto response =
+            env.BlockStore->DescribeVolume(env.Context, request).GetValueSync();
+        UNIT_ASSERT(!HasError(response));
+        UNIT_ASSERT_VALUES_EQUAL(response.GetVolume().GetDiskId(), TestDiskId);
+        UNIT_ASSERT_VALUES_EQUAL(
+            response.GetVolume().GetBlockSize(),
+            DefaultBlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(
+            response.GetVolume().GetBlocksCount(),
+            TestBlocksCount);
+    }
+
     Y_UNIT_TEST(ShouldRejectBothIoMethodsAfterUnmount)
     {
         TIoTestEnv env;
@@ -303,6 +333,80 @@ Y_UNIT_TEST_SUITE(TNbsBlockStoreFacadeTest)
             E_BS_INVALID_SESSION);
         UNIT_ASSERT(env.Headers.empty());
         UNIT_ASSERT(env.Blocks.empty());
+    }
+
+    Y_UNIT_TEST(ShouldReadAndWriteLocalBuffers)
+    {
+        TIoTestEnv env;
+        TString written(DefaultBlockSize, 'y');
+        auto write = std::make_shared<NCompatProto::TWriteBlocksLocalRequest>();
+        write->SetDiskId(TestDiskId);
+        write->SetSessionId(env.SessionId);
+        write->SetStartIndex(1);
+        write->SetBlockSize(DefaultBlockSize);
+        write->BlocksCount = 1;
+        write->MutableHeaders()->SetClientId(TestClientId);
+        write->Sglist = TGuardedSgList(CreateSgList(written));
+        UNIT_ASSERT(
+            !HasError(env.BlockStore->WriteBlocksLocal(env.Context, write)
+                          .GetValueSync()));
+        UNIT_ASSERT(!write->Sglist.Acquire());
+
+        TString read(DefaultBlockSize, '\0');
+        auto request =
+            std::make_shared<NCompatProto::TReadBlocksLocalRequest>();
+        request->SetDiskId(TestDiskId);
+        request->SetSessionId(env.SessionId);
+        request->SetStartIndex(1);
+        request->SetBlocksCount(1);
+        request->SetBlockSize(DefaultBlockSize);
+        request->MutableHeaders()->SetClientId(TestClientId);
+        request->Sglist = TGuardedSgList(CreateSgList(read));
+        UNIT_ASSERT(
+            !HasError(env.BlockStore->ReadBlocksLocal(env.Context, request)
+                          .GetValueSync()));
+        UNIT_ASSERT_VALUES_EQUAL(written, read);
+        UNIT_ASSERT(!request->Sglist.Acquire());
+        UNIT_ASSERT_VALUES_EQUAL(env.Headers.size(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldRejectZeroBlocksWithoutCallingTheBackend)
+    {
+        TIoTestEnv env;
+        auto request = std::make_shared<NCompatProto::TZeroBlocksRequest>();
+        request->SetDiskId(TestDiskId);
+        request->SetSessionId(env.SessionId);
+        request->SetStartIndex(0);
+        request->SetBlocksCount(1);
+        request->MutableHeaders()->SetClientId(TestClientId);
+        const auto response =
+            env.BlockStore->ZeroBlocks(env.Context, request).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(
+            response.GetError().GetCode(),
+            E_NOT_IMPLEMENTED);
+        UNIT_ASSERT(env.Headers.empty());
+        UNIT_ASSERT(env.Blocks.empty());
+    }
+
+    Y_UNIT_TEST(ShouldRejectLocalIoForTheWrongSession)
+    {
+        TIoTestEnv env;
+        TString buffer(DefaultBlockSize, 'z');
+        auto write = std::make_shared<NCompatProto::TWriteBlocksLocalRequest>();
+        write->SetDiskId(TestDiskId);
+        write->SetSessionId("wrong-session");
+        write->SetStartIndex(0);
+        write->SetBlockSize(DefaultBlockSize);
+        write->BlocksCount = 1;
+        write->MutableHeaders()->SetClientId(TestClientId);
+        write->Sglist = TGuardedSgList(CreateSgList(buffer));
+        UNIT_ASSERT_VALUES_EQUAL(
+            env.BlockStore->WriteBlocksLocal(env.Context, write)
+                .GetValueSync()
+                .GetError()
+                .GetCode(),
+            E_BS_INVALID_SESSION);
+        UNIT_ASSERT(env.Headers.empty());
     }
 
     Y_UNIT_TEST(ShouldReadWriteNativeBlockSizes)

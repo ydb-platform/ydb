@@ -2,6 +2,7 @@ RECURSE(
     common
     diagnostics
     kikimr
+    icv2
     nbs_frontend
     service
     storage

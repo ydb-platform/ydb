@@ -10,8 +10,10 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/session/partition_session.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/session/partition_session_control.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/sglist.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/diagnostics/logging.h>
 
+#include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/request_helpers.h>
 #include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/service/service_method.h>
 
 #include <util/string/builder.h>
@@ -113,6 +115,8 @@ public:
         std::shared_ptr<typename TMethod::TRequest> request);
 
 private:
+    NThreading::TFuture<NCompatProto::TDescribeVolumeResponse>
+    ExecuteDescribeVolume(const TPartitionRegistration& registration);
     NThreading::TFuture<NCompatProto::TMountVolumeResponse> ExecuteMountVolume(
         const NCompatProto::TMountVolumeRequest& request,
         const TPartitionRegistration& registration);
@@ -127,6 +131,16 @@ private:
     NThreading::TFuture<NCompatProto::TWriteBlocksResponse> ExecuteWriteBlocks(
         TCallContextPtr callContext,
         std::shared_ptr<NCompatProto::TWriteBlocksRequest> request,
+        TPartitionIoBackend backend);
+    NThreading::TFuture<NCompatProto::TReadBlocksLocalResponse>
+    ExecuteReadBlocksLocal(
+        TCallContextPtr callContext,
+        std::shared_ptr<NCompatProto::TReadBlocksLocalRequest> request,
+        TPartitionIoBackend backend);
+    NThreading::TFuture<NCompatProto::TWriteBlocksLocalResponse>
+    ExecuteWriteBlocksLocal(
+        TCallContextPtr callContext,
+        std::shared_ptr<NCompatProto::TWriteBlocksLocalRequest> request,
         TPartitionIoBackend backend);
 
     std::atomic_bool AcceptingRequests = false;
@@ -210,7 +224,12 @@ NThreading::TFuture<typename TMethod::TResponse> TNbsBlockStoreFacade::Execute(
             return ErrorResponse<TResponse>(error);
         }
 
-        if constexpr (std::is_same_v<TMethod, TBlockStoreMountVolumeMethod>) {
+        if constexpr (std::is_same_v<TMethod, TBlockStoreDescribeVolumeMethod>)
+        {
+            return ExecuteDescribeVolume(*partition);
+        } else if constexpr (
+            std::is_same_v<TMethod, TBlockStoreMountVolumeMethod>)
+        {
             return ExecuteMountVolume(*request, *partition);
         } else if constexpr (
             std::is_same_v<TMethod, TBlockStoreUnmountVolumeMethod>)
@@ -219,32 +238,68 @@ NThreading::TFuture<typename TMethod::TResponse> TNbsBlockStoreFacade::Execute(
         } else {
             static_assert(
                 std::is_same_v<TMethod, TBlockStoreReadBlocksMethod> ||
-                    std::is_same_v<TMethod, TBlockStoreWriteBlocksMethod>,
+                    std::is_same_v<TMethod, TBlockStoreWriteBlocksMethod> ||
+                    std::is_same_v<TMethod, TBlockStoreReadBlocksLocalMethod> ||
+                    std::
+                        is_same_v<TMethod, TBlockStoreWriteBlocksLocalMethod> ||
+                    std::is_same_v<TMethod, TBlockStoreZeroBlocksMethod>,
                 "Unsupported classic NBS method");
 
-            auto backend = partition->Session->AcquireIoBackend(
-                request->GetHeaders().GetClientId(),
-                request->GetSessionId());
-            if (HasError(backend)) {
-                LogRequestError<TMethod>(Log, *request, backend.GetError());
-                return ErrorResponse<TResponse>(backend.GetError());
-            }
-            if constexpr (std::is_same_v<TMethod, TBlockStoreReadBlocksMethod>)
+            if constexpr (std::is_same_v<TMethod, TBlockStoreZeroBlocksMethod>)
             {
-                return ExecuteReadBlocks(
-                    std::move(callContext),
-                    std::move(request),
-                    backend.ExtractResult());
-            } else if constexpr (
-                std::is_same_v<TMethod, TBlockStoreWriteBlocksMethod>)
-            {
-                return ExecuteWriteBlocks(
-                    std::move(callContext),
-                    std::move(request),
-                    backend.ExtractResult());
+                const auto error = MakeError(
+                    E_NOT_IMPLEMENTED,
+                    "NBS2 ZeroBlocks is not implemented");
+                LogRequestError<TMethod>(Log, *request, error);
+                return ErrorResponse<TResponse>(error);
+            } else {
+                auto backend = partition->Session->AcquireIoBackend(
+                    request->GetHeaders().GetClientId(),
+                    request->GetSessionId());
+                if (HasError(backend)) {
+                    LogRequestError<TMethod>(Log, *request, backend.GetError());
+                    return ErrorResponse<TResponse>(backend.GetError());
+                }
+                if constexpr (
+                    std::is_same_v<TMethod, TBlockStoreReadBlocksMethod>)
+                {
+                    return ExecuteReadBlocks(
+                        std::move(callContext),
+                        std::move(request),
+                        backend.ExtractResult());
+                } else if constexpr (
+                    std::is_same_v<TMethod, TBlockStoreWriteBlocksMethod>)
+                {
+                    return ExecuteWriteBlocks(
+                        std::move(callContext),
+                        std::move(request),
+                        backend.ExtractResult());
+                } else if constexpr (
+                    std::is_same_v<TMethod, TBlockStoreReadBlocksLocalMethod>)
+                {
+                    return ExecuteReadBlocksLocal(
+                        std::move(callContext),
+                        std::move(request),
+                        backend.ExtractResult());
+                } else {
+                    return ExecuteWriteBlocksLocal(
+                        std::move(callContext),
+                        std::move(request),
+                        backend.ExtractResult());
+                }
             }
         }
     }
+}
+
+NThreading::TFuture<NCompatProto::TDescribeVolumeResponse>
+TNbsBlockStoreFacade::ExecuteDescribeVolume(
+    const TPartitionRegistration& registration)
+{
+    NCompatProto::TDescribeVolumeResponse response;
+    *response.MutableVolume() =
+        MakeClassicVolume(registration.Session->GetVolumeMetadata());
+    return NThreading::MakeFuture(std::move(response));
 }
 
 NThreading::TFuture<NCompatProto::TMountVolumeResponse>
@@ -465,6 +520,157 @@ TNbsBlockStoreFacade::ExecuteWriteBlocks(
                 const auto& result = future.GetValue();
                 if (HasError(result.Error)) {
                     LogRequestError<TMethod>(Log, *owner.Get(), result.Error);
+                }
+                TResponse response;
+                *response.MutableError() = result.Error;
+                return response;
+            });
+}
+
+NThreading::TFuture<NCompatProto::TReadBlocksLocalResponse>
+TNbsBlockStoreFacade::ExecuteReadBlocksLocal(
+    TCallContextPtr callContext,
+    std::shared_ptr<NCompatProto::TReadBlocksLocalRequest> request,
+    TPartitionIoBackend backend)
+{
+    using TMethod =
+        NNbs1CompatApi::NBlockStore::TBlockStoreReadBlocksLocalMethod;
+    using TResponse = TMethod::TResponse;
+    using NNbs1CompatApi::NBlockStore::GetBlocksCount;
+    if (const auto error =
+            ValidateIoMode(request->GetFlags(), request->GetHeaders());
+        HasError(error))
+    {
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+    if (!request->GetCheckpointId().empty()) {
+        const auto error = MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 checkpoints are not implemented");
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+    const auto& config = *backend.IoGeometry;
+    const ui32 blocksCount = GetBlocksCount(*request);
+    if (const auto error = ValidateIoRange(
+            config,
+            request->GetBlockSize(),
+            request->GetStartIndex(),
+            blocksCount);
+        HasError(error))
+    {
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+
+    const ui64 length = ui64(blocksCount) * config.BlockSize;
+    {
+        auto guard = request->Sglist.Acquire();
+        if (!guard) {
+            const auto error =
+                MakeError(E_CANCELLED, "ReadBlocksLocal sglist is closed");
+            LogRequestError<TMethod>(Log, *request, error);
+            return ErrorResponse<TResponse>(error);
+        }
+        if (SgListGetSize(guard.Get()) != length) {
+            const auto error =
+                MakeError(E_ARGUMENT, "ReadBlocksLocal sglist size mismatch");
+            LogRequestError<TMethod>(Log, *request, error);
+            return ErrorResponse<TResponse>(error);
+        }
+    }
+
+    const ui64 from = request->GetStartIndex() * config.BlockSize;
+    auto sglist = request->Sglist;
+    return backend.Handler
+        ->Read(std::move(callContext), from, length, sglist, {})
+        .Apply(
+            [request = std::move(request),
+             sglist,
+             handler = backend.Handler,
+             Log = Log](const auto& future) mutable
+            {
+                Y_UNUSED(handler);
+                sglist.Close();
+                const auto& result = future.GetValue();
+                TResponse response;
+                *response.MutableError() = result.Error;
+                if (HasError(result.Error)) {
+                    LogRequestError<TMethod>(Log, *request, result.Error);
+                }
+                return response;
+            });
+}
+
+NThreading::TFuture<NCompatProto::TWriteBlocksLocalResponse>
+TNbsBlockStoreFacade::ExecuteWriteBlocksLocal(
+    TCallContextPtr callContext,
+    std::shared_ptr<NCompatProto::TWriteBlocksLocalRequest> request,
+    TPartitionIoBackend backend)
+{
+    using TMethod =
+        NNbs1CompatApi::NBlockStore::TBlockStoreWriteBlocksLocalMethod;
+    using TResponse = TMethod::TResponse;
+    using NNbs1CompatApi::NBlockStore::GetBlocksCount;
+    if (const auto error =
+            ValidateIoMode(request->GetFlags(), request->GetHeaders());
+        HasError(error))
+    {
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+    if (request->ChecksumsSize()) {
+        const auto error = MakeError(
+            E_NOT_IMPLEMENTED,
+            "NBS2 write checksums are not implemented");
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+    const auto& config = *backend.IoGeometry;
+    const ui32 blocksCount = GetBlocksCount(*request);
+    if (const auto error = ValidateIoRange(
+            config,
+            request->GetBlockSize(),
+            request->GetStartIndex(),
+            blocksCount);
+        HasError(error))
+    {
+        LogRequestError<TMethod>(Log, *request, error);
+        return ErrorResponse<TResponse>(error);
+    }
+
+    const ui64 length = ui64(blocksCount) * config.BlockSize;
+    {
+        auto guard = request->Sglist.Acquire();
+        if (!guard) {
+            const auto error =
+                MakeError(E_CANCELLED, "WriteBlocksLocal sglist is closed");
+            LogRequestError<TMethod>(Log, *request, error);
+            return ErrorResponse<TResponse>(error);
+        }
+        if (SgListGetSize(guard.Get()) != length) {
+            const auto error =
+                MakeError(E_ARGUMENT, "WriteBlocksLocal sglist size mismatch");
+            LogRequestError<TMethod>(Log, *request, error);
+            return ErrorResponse<TResponse>(error);
+        }
+    }
+
+    const ui64 from = request->GetStartIndex() * config.BlockSize;
+    auto sglist = request->Sglist;
+    return backend.Handler->Write(std::move(callContext), from, length, sglist)
+        .Apply(
+            [request = std::move(request),
+             sglist,
+             handler = backend.Handler,
+             Log = Log](const auto& future) mutable
+            {
+                Y_UNUSED(handler);
+                sglist.Close();
+                const auto& result = future.GetValue();
+                if (HasError(result.Error)) {
+                    LogRequestError<TMethod>(Log, *request, result.Error);
                 }
                 TResponse response;
                 *response.MutableError() = result.Error;

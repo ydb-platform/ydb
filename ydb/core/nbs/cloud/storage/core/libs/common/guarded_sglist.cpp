@@ -40,25 +40,18 @@ public:
         AtomicSub(Refs, 1);
     }
 
+    bool TryClose() override
+    {
+        const auto refs = AtomicGet(Refs);
+        return refs == 0 || (refs == 1 && AtomicCas(&Refs, 0, 1));
+    }
+
     // Close() waits until the Refs counter is equal to 1 and transfer it to 0
     // to prohibit further successful Acquire. This call may be blocked until
     // other threads call Release().
     void Close() override
     {
-        while (true) {
-            const intptr_t curValue = AtomicGet(Refs);
-
-            if (!curValue) {
-                return;
-            }
-
-            if (curValue != 1) {
-                continue;
-            }
-
-            if (AtomicCas(&Refs, 0, 1)) {
-                return;
-            }
+        while (!TryClose()) {
         }
     }
 };
@@ -93,6 +86,11 @@ public:
     {
         Dependee->Release();
         GuardedObject.Release();
+    }
+
+    bool TryClose() override
+    {
+        return GuardedObject.TryClose();
     }
 
     void Close() override
@@ -133,6 +131,11 @@ public:
             guardedSgList.GuardedObject->Release();
         }
         GuardedObject.Release();
+    }
+
+    bool TryClose() override
+    {
+        return GuardedObject.TryClose();
     }
 
     void Close() override
@@ -272,6 +275,12 @@ TGuardedSgList::TGuard TGuardedSgList::Acquire() const
 {
     Y_ABORT_UNLESS(GuardedObject);
     return TGuard(GuardedObject, Sglist);
+}
+
+bool TGuardedSgList::TryClose()
+{
+    Y_ABORT_UNLESS(GuardedObject);
+    return GuardedObject->TryClose();
 }
 
 void TGuardedSgList::Close()

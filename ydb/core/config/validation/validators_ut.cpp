@@ -1330,6 +1330,133 @@ Y_UNIT_TEST_SUITE(NbsFrontendConfigValidation) {
     }
 }
 
+Y_UNIT_TEST_SUITE(NbsIcv2ConfigValidation) {
+    auto MakeEnabledFrontend = [] {
+        NKikimrConfig::TAppConfig config;
+        config.MutableNbsConfig()->SetEnabled(true);
+        config.MutableNbsConfig()->MutableNbsFrontendConfig()->SetEnabled(true);
+        config.MutableGRpcConfig()->SetStartGRpcProxy(true);
+        config.MutableGRpcConfig()->SetPort(2135);
+        return config;
+    };
+
+    Y_UNIT_TEST(ShouldAcceptDisabledAndEnabledIcv2) {
+        {
+            auto config = MakeEnabledFrontend();
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Ok);
+            UNIT_ASSERT(errors.empty());
+        }
+
+        {
+            auto config = MakeEnabledFrontend();
+            auto* icv2 = config.MutableNbsConfig()
+                             ->MutableNbsFrontendConfig()
+                             ->MutableIcv2Config();
+            icv2->SetEnabled(false);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Ok);
+            UNIT_ASSERT(errors.empty());
+        }
+
+        {
+            auto config = MakeEnabledFrontend();
+            auto* icv2 = config.MutableNbsConfig()
+                             ->MutableNbsFrontendConfig()
+                             ->MutableIcv2Config();
+            icv2->SetEnabled(true);
+            icv2->SetPort(29766);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Ok);
+            UNIT_ASSERT(errors.empty());
+        }
+    }
+
+    Y_UNIT_TEST(ShouldRejectInvalidEnabledIcv2) {
+        {
+            auto config = MakeEnabledFrontend();
+            config.MutableNbsConfig()
+                ->MutableNbsFrontendConfig()
+                ->SetEnabled(false);
+            auto* icv2 = config.MutableNbsConfig()
+                             ->MutableNbsFrontendConfig()
+                             ->MutableIcv2Config();
+            icv2->SetEnabled(true);
+            icv2->SetPort(29766);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                errors.front(),
+                "NbsConfig.NbsFrontendConfig.Enabled: expected true when "
+                "NbsConfig.NbsFrontendConfig.Icv2Config.Enabled=true, got "
+                "false");
+        }
+
+        {
+            auto config = MakeEnabledFrontend();
+            config.MutableNbsConfig()
+                ->MutableNbsFrontendConfig()
+                ->MutableIcv2Config()
+                ->SetEnabled(true);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                errors.front(),
+                "NbsConfig.NbsFrontendConfig.Icv2Config.Port: expected "
+                "1..65535 when Icv2Config.Enabled=true, got missing");
+        }
+
+        {
+            auto config = MakeEnabledFrontend();
+            auto* icv2 = config.MutableNbsConfig()
+                             ->MutableNbsFrontendConfig()
+                             ->MutableIcv2Config();
+            icv2->SetEnabled(true);
+            icv2->SetPort(0);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                errors.front(),
+                "NbsConfig.NbsFrontendConfig.Icv2Config.Port: expected "
+                "1..65535 when Icv2Config.Enabled=true, got 0");
+        }
+
+        {
+            auto config = MakeEnabledFrontend();
+            auto* icv2 = config.MutableNbsConfig()
+                             ->MutableNbsFrontendConfig()
+                             ->MutableIcv2Config();
+            icv2->SetEnabled(true);
+            icv2->SetPort(29766);
+            icv2->SetMaxIncomingConnections(0);
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(
+                ValidateConfig(config, errors),
+                EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(
+                errors.front(),
+                "NbsConfig.NbsFrontendConfig.Icv2Config."
+                "MaxIncomingConnections: expected nonzero, got 0");
+        }
+    }
+}
+
 Y_UNIT_TEST_SUITE(MonitoringConfigValidation) {
     Y_UNIT_TEST(RequireCountersAuthentication) {
         { // Without security config

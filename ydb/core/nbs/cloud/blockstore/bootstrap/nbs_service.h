@@ -2,6 +2,7 @@
 
 #include <ydb/core/nbs/cloud/blockstore/config/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/public.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/icv2/service/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/nbs_frontend/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/vhost/public.h>
 
@@ -13,6 +14,7 @@
 #include <ydb/core/protos/config.pb.h>
 
 #include <library/cpp/logger/log.h>
+#include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <memory>
 
@@ -37,8 +39,12 @@ struct TNbsService: public IStartable
     // Single scheduler thread for the whole NBS service and all partitions.
     const ISchedulerPtr Scheduler;
     INbsBlockStoreFacadePtr BlockStoreFacade;
+    NIcV2::IServicePtr Icv2Service;
+    ::NMonitoring::TDynamicCounterPtr Counters;
 
-    explicit TNbsService(const NKikimrConfig::TNbsConfig& config);
+    TNbsService(
+        const NKikimrConfig::TNbsConfig& config,
+        ::NMonitoring::TDynamicCounterPtr counters);
     ~TNbsService() override;
 
     void Start() override;

@@ -68,7 +68,7 @@
 
 - Файл `scheme.pb`, содержащий информацию о структуре таблицы и её параметрах в формате [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format)
 - Файл `permissions.pb`, содержащий информацию об ACL таблицы и её владельце в формате [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format)
-- Один или несколько файлов `data_XX.csv`, содержащих данные таблицы в формате `csv`, где `XX` - порядковый номер файла. Выгрузка начинается с файла `data_00.csv`, каждый следующий файл создается при превышении размера текущего файла в 100MB
+- Один или несколько файлов `data_XX.csv` с данными таблицы в формате CSV. При локальной выгрузке команда `{{ ydb-cli }} tools dump` начинает с файла `data_00.csv` и переходит к следующему по порядку файлу после того, как размер текущего файла превысит 128 МиБ. При серверном экспорте в S3 `XX` обозначает номер шарда.
 - Файл `table_checksum.json`, если серверный экспорт содержит [контрольную сумму таблицы](#backup-table-checksums)
 - Директории для описания [потоков изменений](https://ydb.tech/docs/ru/concepts/cdc). Имя директории соответствует названию потока изменений. В директории находятся:
   - Файл `changefeed_description.pb`, содержащий информацию о потоке изменений в формате [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format)

@@ -253,7 +253,7 @@ WHERE key NOT BETWEEN SYMMETRIC 20 AND 10;
 
 {% if feature_mapreduce %}
 
-Так как в YQL есть лимит на размер запроса в байтах (порядка 1Мб), для больших списков значений нужно прикладывать их к запросу через URL и использовать функцию [ParseFile](../builtins/basic.md#parsefile).
+Параметр `QueryLimitBytes` позволяет ограничить размер текста SQL-запроса в байтах. Чтобы сократить текст запроса, прикладывайте большие списки значений через URL и используйте функцию [ParseFile](../builtins/basic.md#parsefile).
 
 {% endif %}
 

@@ -1,5 +1,7 @@
 # Getting information about schema objects
 
+In the following sample output from an earlier CLI version, `Mb` denotes MiB and `Kb` denotes KiB.
+
 Get information about a [schema object](../../../../concepts/glossary.md#scheme-object):
 
 ```bash

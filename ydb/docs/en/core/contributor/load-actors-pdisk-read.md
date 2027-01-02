@@ -25,7 +25,7 @@ You can generate two types of load:
 
 ## Examples {#examples}
 
-The following actor reads data blocks of 32 MB during 120 seconds with 64 in-flight requests (continuous load):
+The following actor divides the usable space in each chunk into 4096 slots and rounds the slot size down to a multiple of the PDisk append block size. With a configured chunk size of 128 MiB, each request typically reads about 32 KiB (one slot). The load runs for 120 seconds with up to 64 requests in flight:
 
 ```proto
 PDiskReadLoad: {

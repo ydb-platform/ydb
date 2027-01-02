@@ -1422,9 +1422,9 @@ Currently, only connections with matching [source and message group](../../conce
 
 - JavaScript
 
-  All messages are written to an internal buffer. There are 3 mechanisms for sending to the server: two automatic and one manual. The manual one is calling the `writer.flush` method, which returns the last seqno written on the server. Automatic sending occurs under the following conditions:
+  Messages are written to an internal buffer. Call `writer.flush` to send them manually and get the last sequence number written on the server. The writer can also send buffered messages automatically:
 
-  - Exceeding the internal buffer size `maxBufferBytes` (default value = 256MiB).
+  - Passing `maxBufferBytes` to `createTopicWriter` sets an additional flush threshold in bytes. Messages can be sent before the buffer reaches this threshold.
   - By the tick of the periodic send interval `flushIntervalMs` (default value = 10ms).
 
 

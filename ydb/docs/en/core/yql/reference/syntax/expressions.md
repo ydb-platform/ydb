@@ -245,7 +245,7 @@ Using the `COMPACT` modifier forces the in-memory execution strategy: a hash tab
 The `COMPACT` modifier must be used with care. Since the hash table is built in-memory, the query may fail if the right part of `IN` contains many large or different elements.
 
 {% if feature_mapreduce %}
-Since YQL imposes a limit on the query size in bytes (it's about 1Mb), add large lists of values to your query by URLs and use the [ParseFile](../builtins/basic.md#parsefile) function.
+The `QueryLimitBytes` setting can limit the size of SQL query text in bytes. To keep the query text short, add large lists of values to your query by URLs and use the [ParseFile](../builtins/basic.md#parsefile) function.
 {% endif %}
 
 ### Comparisons with NULL {#in-null}

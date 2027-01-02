@@ -68,7 +68,7 @@ For each table in the database, there's a same-name directory in the file struct
 
 - The `scheme.pb` file describing the table structure and parameters in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
 - The `permissions.pb` file describes the table ACL and owner in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format
-- One or more `data_XX.csv` files with the table data in `csv` format, where `XX` is the file's sequence number. The export starts with the `data_00.csv` file, with a next file created whenever the current file exceeds 100 MB
+- One or more `data_XX.csv` files containing the table data in CSV format. For a local dump, `{{ ydb-cli }} tools dump` starts with `data_00.csv` and switches to the next numbered file after the current file exceeds 128 MiB. For a server-side export to S3, `XX` identifies the shard.
 - The `table_checksum.json` file when server-side export includes a [backup table checksum](#backup-table-checksums)
 - Directories describing the [changefeeds](https://ydb.tech/docs/en/concepts/cdc). Directory names match the names of the changefeeds. Each directory contains the following files:
   - The `changefeed_description.pb` file describing the changefeed in the [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format) format

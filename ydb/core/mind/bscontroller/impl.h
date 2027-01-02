@@ -2047,7 +2047,7 @@ private:
         const TGroupId BridgeProxyGroupId;
         const TGroupId TargetGroupId;
         THashMap<TNodeId, TPerNodeInfo> NodeIds;
-        bool InCommit = false;
+        ui64 CommitId = 0;
 
         TSyncerState(TGroupId bridgeProxyGroupId, TGroupId targetGroupId)
             : BridgeProxyGroupId(bridgeProxyGroupId)
@@ -2055,6 +2055,7 @@ private:
         {}
     };
 
+    ui64 NextSyncerCommitId = 1;
     THashMap<TGroupId, TSyncerState> TargetGroupToSyncerState;
     std::set<std::tuple<TNodeId, TSyncerState*>> NodeToSyncerState;
     TIntrusiveList<TSyncerState, TSyncersRequiringAction> SyncersRequiringAction;
@@ -2070,7 +2071,7 @@ private:
         TSet<TGroupId>& groupIdsToRead, bool comprehensive);
 
     void UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, ui32 generation, NKikimrBlobStorage::TGroupInfo bridgeGroupInfo,
-        TGroupId targetGroupId);
+        TGroupId targetGroupId, ui64 commitId);
 
     void CheckSyncerDisconnectedNodes();
 

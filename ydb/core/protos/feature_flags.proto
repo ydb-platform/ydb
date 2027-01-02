@@ -338,7 +338,7 @@ message TFeatureFlags {
     optional bool EnableForcedColumnCompactions = 290 [default = true];
     optional bool EnableExportFiltering = 291 [default = false];
     optional bool EnableNodeBrokerLongLease = 292 [default = true];
-    optional bool EnableExportInParquet = 293 [default = false];
+    optional bool EnableExportInParquet = 293 [default = true];
     optional bool EnableCutHistory = 294 [default = false];
     optional bool DisableOldSecretCreation = 295 [default = true];
     optional bool EnableColumnshardInterval = 296 [default = true];
@@ -375,7 +375,7 @@ message TFeatureFlags {
     optional bool EnablePeriodicTableStatsParseOffload = 317 [default = false];
     optional bool EnableTruncateColumnTable = 318 [default = true];
     optional bool EnableSuperLemmer = 319 [default = true];
-    optional bool EnableImportInParquet = 320 [default = false];
+    optional bool EnableImportInParquet = 320 [default = true];
     optional bool EnableS3Scheduling = 321 [default = false];
     optional bool EnableInsecureMirrorFactory = 322 [default = false];
     optional bool EnableDataShardUncommittedWriteSeqNum = 323 [default = false];

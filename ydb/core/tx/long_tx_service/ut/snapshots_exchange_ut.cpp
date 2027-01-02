@@ -74,6 +74,11 @@ public:
                 ++PrefillRequests;
                 return true;
             }
+            if (ev->Sender == Exchanger && ev->Recipient == Exchanger &&
+                ev->GetTypeRewrite() == TEvLongTxService::TEvCollectSnapshots::EventType) {
+                const auto& tree = ev->template Get<TEvLongTxService::TEvCollectSnapshots>()->Record.GetTree();
+                CollectionSizes.push_back(tree.GetChildrenActorIds().size());
+            }
             if (ev->Recipient == Peer && ev->GetTypeRewrite() == TEvLongTxService::TEvCollectSnapshots::EventType) {
                 ++CollectRequests;
             }
@@ -145,6 +150,18 @@ public:
         return publisher;
     }
 
+    void RestoreBoardWithoutPeer() {
+        Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(true);
+        const auto publisher = PublishPeer();
+        Start();
+        Runtime.WaitFor("prefill request", [&] { return PrefillRequests == 1; }, TDuration::Seconds(1));
+        StopReplicas({1, 2});
+        WaitForFailure(1);
+        Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
+        CheckCooldown();
+        RestoreReplicas({1, 2});
+    }
+
     void FinishPrefill() {
         auto* reply = new TEvLongTxService::TEvRemoteSnapshotsPrefillResult();
         auto* snapshots = reply->Record.MutableSnapshots();
@@ -197,6 +214,7 @@ public:
     size_t LocalPublishRequests = 0;
     size_t PrefillRequests = 0;
     size_t CollectRequests = 0;
+    TVector<size_t> CollectionSizes;
     TLocalSnapshotsStoragePtr LocalStorage;
     TRemoteSnapshotsStoragePtr RemoteStorage;
     static inline const TString BoardPath = "snapshotexch+/snapshot-subscription-test";
@@ -356,6 +374,30 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         test.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(!test.Runtime.FindActor(test.Exchanger));
         UNIT_ASSERT_VALUES_EQUAL(test.Subscribers.size(), attempts);
+    }
+
+    Y_UNIT_TEST(RecoveryForgetsPeerRemovedDuringSubscriptionGap) {
+        TSnapshotSubscriptionTest test;
+        test.RestoreBoardWithoutPeer();
+        test.WaitForSuccess(2);
+
+        // Complete the in-flight prefill and inspect the first collection tree built after recovery.
+        test.FinishPrefill();
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectionSizes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectionSizes.front(), 0);
+    }
+
+    Y_UNIT_TEST(RecoveryReplacesPublisherAndIgnoresStaleFullReply) {
+        TSnapshotSubscriptionTest test;
+        test.RestoreBoardWithoutPeer();
+        test.PublishPeer();
+        test.WaitForSuccess(2);
+        test.SendBoardInfo(test.LastFailedSubscriber, EBoardStatus::Ok);
+
+        test.FinishPrefill();
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectionSizes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectionSizes.front(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 1);
     }
 
     Y_UNIT_TEST(HealthyBoardUpdatesContinueAfterRecovery) {

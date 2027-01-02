@@ -12,8 +12,10 @@ ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_Block42
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_Mirror3dc
 ydb/core/blobstorage/ut_blobstorage CountingEvents.Get_None
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedRemoveOriginalPile
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.AdmittedReadCompletesAfterRollback
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.LostNodeGivesSlotsUp
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.NoSyncersStartWhileNodesReport
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.PileGoingOutAndBackDuringSync
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerPlacement.SyncersSpreadOverNodes
 ydb/core/blobstorage/ut_blobstorage/ut_bridge unittest.[*/*] chunk
@@ -59,6 +61,7 @@ ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommi
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics+ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints+LocalTopics-ModernChannels
 ydb/core/kqp/ut/federated_query/datastreams KqpStreamingQueriesWithDeferredCommits.StreamingQueryWithFiniteResultAndCheckpoints-LocalTopics+ModernChannels
+ydb/core/kqp/ut/indexes KqpStreamIndexes.UpdateKeyNotExists2-overlap
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.AccountDefaultPool+SchedulerMemory
 ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex+SimilarityOrder
@@ -133,6 +136,7 @@ ydb/core/kqp/ut/tx KqpUnsafeTruncate.SystemViewRejected+UseQueryService+RealSyst
 ydb/core/kqp/ut/tx KqpUnsafeTruncate.UpdateAfterUnsafeTruncateInTransaction+UseQueryService-UseBatch
 ydb/core/kqp/ut/tx unittest.[*/*] chunk
 ydb/core/kqp/ut/view TCreateAndDropViewTest.CallDropViewOnTable
+ydb/core/kqp/ut/view TCreateAndDropViewTest.DropNonexistingView
 ydb/core/kqp/ut/view TCreateAndDropViewTest.DropViewIfExists
 ydb/core/kqp/ut/view TSelectFromViewTest.LeftJoinViewsWithNoMatch
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests

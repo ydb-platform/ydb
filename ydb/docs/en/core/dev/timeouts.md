@@ -23,6 +23,60 @@ The ``cancel_after`` value shows the time after which the server will start canc
 
 The client must set a transport timeout for each query. This value lets you determine the amount of time that the client is ready to wait for a response from the server. If the server doesn't respond during this time, the client will get a transport error with the ``DeadlineExceeded`` code. Be sure to set such a client timeout value that won't trigger transport timeouts under the normal operation of the application and network.
 
+## Detecting a broken connection with gRPC keepalive {#grpc-keepalive}
+
+Always set a [query deadline](#transport). The SDK also uses gRPC keepalive to detect broken connections. The default settings work for most applications.
+
+Consider changing them if the detection time doesn't meet your needs or your proxy limits how often clients can send PINGs.
+
+The client sends an HTTP/2 PING frame and waits for an acknowledgment. The peer can acknowledge a PING even if the query has stalled.
+
+The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
+
+Suppose the network stops delivering packets just after the Go SDK receives the first batch of query results.
+
+| Time left before the deadline | PING interval | PING timeout | What happens first |
+|---|---|---|---|
+| 5 s | 10 s | 10 s | The deadline expires after 5 s |
+| 60 s | 10 s | 10 s | Keepalive detects the failure after about 20 s |
+| 60 s | 60 s | 10 s | The deadline expires after 60 s |
+
+To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
+
+If keepalive detects the failure before the deadline, reading the next batch may fail with `Unavailable`. On retry, the `db.Query().Do` callback may [process the same rows more than once](../recipes/ydb-sdk/retry.md#go-streaming-retries).
+
+Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
+
+| SDK | How to set the PING interval and timeout | Default interval and timeout | PINGs without active calls by default |
+|---|---|---|---|
+| Go | `Time` and `Timeout` in `keepalive.ClientParameters`. The minimum interval in grpc-go is 10 seconds | 10 seconds each | Yes |
+| Python | `DriverConfig.grpc_keep_alive_timeout` sets both values in milliseconds | 10 seconds each | No |
+{% if oss == true %}
+| C++ | `TDriverConfig::SetGRpcKeepAliveTimeout` sets both values for connections to nodes found through discovery. For discovery itself, both values are fixed at 10 seconds | 10 seconds each | Yes |
+{% endif %}
+
+If the first query after an idle period fails, check whether a proxy closes idle connections and whether it counts PING frames as activity. If the logs show a `GOAWAY` frame with `too_many_pings`, identify the peer that sent it. Check how often it allows clients to send PINGs and whether it allows them without active calls.
+
+If the proxy terminates the client's HTTP/2 connection, a PING acknowledgment confirms only that the client can reach the proxy. The connection between the proxy and {{ ydb-short-name }} may still be broken.
+
+{% cut "How to comply with a proxy's keepalive policy in the Go SDK" %}
+
+Suppose your proxy allows keepalive PINGs at most once a minute and only during active gRPC calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
+
+```go
+ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParameters{
+    Time:                time.Minute,
+    Timeout:             10 * time.Second,
+    PermitWithoutStream: false,
+})))
+```
+
+With `PermitWithoutStream: false`, gRPC sends keepalive PINGs only during active calls. An open `AttachSession` stream for a pooled session counts as an active call even between SQL queries.
+
+If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. If the connection was idle before the query started, keepalive may detect the failure before the one-minute deadline expires.
+
+{% endcut %}
+
 ## Using timeouts {#usage}
 
 We recommend that you always set an operation timeout and transport timeout. The value of the transport timeout should be 50-100 milliseconds more than that of the operation timeout, that way there is some time left for the client to get a server error with the ``Timeout`` code.

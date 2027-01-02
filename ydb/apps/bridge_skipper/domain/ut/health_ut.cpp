@@ -728,7 +728,28 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         UNIT_ASSERT(ClassifySelfCheck(raw).Parts.at("b") == EPart::RedPart);
     }
 
-    Y_UNIT_TEST(TruncationBlocksHealthAndReplicationButNotFailureAndYellowOnlyWarns) {
+    Y_UNIT_TEST(TruncationPreservesReplicationWhenAnotherPileLosesReasons) {
+        auto raw = Fixture("blue_only");
+        const auto truncated = Fixture("truncated");
+        // Keep both BLUE reasons for b, but omit the VDisk referenced by group 2 in c.
+        *raw.add_issue_log() = truncated.issue_log(2);
+        *raw.add_issue_log() = truncated.issue_log(3);
+        *raw.add_issue_log() = truncated.issue_log(5);
+
+        TScenario s;
+        s.Cluster.Piles["c"] = EPileState::Synchronized;
+        auto& classification = s.Replies.SelfChecks.front().Classification;
+        classification = ClassifySelfCheck(raw);
+        UNIT_ASSERT(classification.Truncated);
+        UNIT_ASSERT(classification.Parts.at("b") == EPart::ReplicatingPart);
+        UNIT_ASSERT(classification.Parts.at("c") == EPart::Incomplete);
+        const auto evaluation = s.Evaluate();
+        AssertVerdict(evaluation, "a", EPileVerdict::Unknown);
+        AssertVerdict(evaluation, "b", EPileVerdict::Replicating);
+        AssertVerdict(evaluation, "c", EPileVerdict::Unknown);
+    }
+
+    Y_UNIT_TEST(TruncationBlocksHealthButNotFailureAndYellowOnlyWarns) {
         auto raw = Fixture("truncated");
         TScenario s;
         s.Cluster.Piles["c"] = EPileState::Synchronized;

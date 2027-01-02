@@ -3,7 +3,7 @@
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/expr_nodes/kqp_expr_nodes.h>
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
-#include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
+#include <ydb/core/kqp/opt/legacy_stats/kqp_stats_store.h>
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 
 #include <yql/essentials/utils/yql_panic.h>
@@ -52,7 +52,6 @@ struct TKqpOptimizeContext : public TSimpleRefCount<TKqpOptimizeContext> {
     int EquiJoinsCount{};
     std::shared_ptr<NJson::TJsonValue> OverrideStatistics{};
     std::shared_ptr<NKikimr::NKqp::TOptimizerHints> Hints{};
-    NKikimr::NKqp::TShufflingOrderingsByJoinLabels ShufflingOrderingsByJoinLabels;
     NKikimr::NKqp::TKqpStatsStore KqpStats;
     NKikimr::NKqp::TCBOOptimizerStats CBOStats;
     NKikimr::NKqp::TOptimizerInput OptimizerInput;

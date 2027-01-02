@@ -16,7 +16,6 @@ PEERDIR(
     library/cpp/iterator
     library/cpp/json
     library/cpp/string_utils/base64
-    yql/essentials/ast
     yql/essentials/core/minsketch
     yql/essentials/core/histogram
     yql/essentials/utils/log

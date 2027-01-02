@@ -1,16 +1,12 @@
 #pragma once
 
-#include "kqp_opt_constant_expr.h"
-#include "kqp_opt_predicate_selectivity.h"
-
-#include <ydb/library/yql/dq/opt/dq_opt.h>
+#include "kqp_stats_store.h"
 
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
-#include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
+#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 
 namespace NKikimr::NKqp {
 
-using namespace NYql::NNodes;
 using NYql::TExprNode;
 
 void InferStatisticsForFlatMap(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
@@ -21,11 +17,10 @@ void InferStatisticsForAggregateBase(const TExprNode::TPtr& input, TKqpStatsStor
 void InferStatisticsForAggregateMergeFinalize(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForCombiner(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void PropagateStatisticsToLambdaArgument(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
-void PropagateStatisticsToStageArguments(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForStage(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForDqSource(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForDqMerge(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
-void InferStatisticsForGraceJoin(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats, const IProviderContext& ctx, TOptimizerHints hints = {}, TShufflingOrderingsByJoinLabels* shufflingOrderingsByJoinLabels = nullptr);
+void InferStatisticsForGraceJoin(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats, const IProviderContext& ctx, TOptimizerHints hints = {});
 void InferStatisticsForBlockHashJoin(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats, const IProviderContext& ctx, TOptimizerHints hints = {});
 void InferStatisticsForMapJoin(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats, const IProviderContext& ctx, TOptimizerHints hints = {});
 void InferStatisticsForDqJoinBase(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats, const IProviderContext& ctx, TOptimizerHints hints = {});
@@ -35,13 +30,11 @@ void InferStatisticsForAsStruct(const TExprNode::TPtr& input, TKqpStatsStore* kq
 void InferStatisticsForTopBase(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForSortBase(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 bool InferStatisticsForListParam(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
-void InferStatisticsForEquiJoin(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 void InferStatisticsForUnionAll(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 
 template <typename TAggregationCallable>
 void InferStatisticsForAggregationCallable(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
-extern template void InferStatisticsForAggregationCallable<TCoShuffleByKeys>(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
-
+extern template void InferStatisticsForAggregationCallable<NYql::NNodes::TCoShuffleByKeys>(const TExprNode::TPtr& input, TKqpStatsStore* kqpStats);
 
 std::shared_ptr<TOptimizerStatistics> RemoveSorting(const std::shared_ptr<TOptimizerStatistics>& stats);
 std::shared_ptr<TOptimizerStatistics> RemoveSorting(const std::shared_ptr<TOptimizerStatistics>& stats, const TExprNode::TPtr& input);
@@ -56,15 +49,9 @@ struct TOrderingInfo {
     TVector<TJoinColumn> Ordering{};
 };
 
-TOrderingInfo GetTopBaseSortingOrderingInfo(const TCoTopBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& sortingsFSM, TTableAliasMap*);
-TOrderingInfo GetSortBaseSortingOrderingInfo(const TCoSortBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& sortingsFSM, TTableAliasMap*);
-TOrderingInfo GetAggregationBaseShuffleOrderingInfo(const TCoAggregateBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& shufflingsFSM, TTableAliasMap*);
-TVector<TJoinColumn> GetKeySelectorOrdering(const TCoLambda& keySelector);
-
-bool NeedCalc(TExprBase node);
-// Returns true if the expression is already a fully-evaluated literal
-// (TCoDataCtor, TCoNothing, or TCoJust wrapping a literal) and
-// does not need further evaluation via EvaluateExpr.
-bool IsLiteralDataExpr(TExprBase node);
+TOrderingInfo GetTopBaseSortingOrderingInfo(const NYql::NNodes::TCoTopBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& sortingsFSM, TTableAliasMap*);
+TOrderingInfo GetSortBaseSortingOrderingInfo(const NYql::NNodes::TCoSortBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& sortingsFSM, TTableAliasMap*);
+TOrderingInfo GetAggregationBaseShuffleOrderingInfo(const NYql::NNodes::TCoAggregateBase&, const TSimpleSharedPtr<TOrderingsStateMachine>& shufflingsFSM, TTableAliasMap*);
+TVector<TJoinColumn> GetKeySelectorOrdering(const NYql::NNodes::TCoLambda& keySelector);
 
 } // namespace NKikimr::NKqp

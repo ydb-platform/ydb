@@ -1,7 +1,6 @@
 #include "kqp_expression.h"
 #include "kqp_rbo_utils.h"
 
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>

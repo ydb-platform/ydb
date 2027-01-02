@@ -1,5 +1,5 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
-#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_stat.h>
+#include <ydb/core/kqp/opt/cbo/solver/kqp_opt_constant_expr.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 

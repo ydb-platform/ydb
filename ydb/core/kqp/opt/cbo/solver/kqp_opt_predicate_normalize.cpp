@@ -1,5 +1,4 @@
 #include "kqp_opt_predicate_normalize.h"
-#include "kqp_opt_stat.h"
 
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>

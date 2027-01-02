@@ -1,4 +1,5 @@
 #include "query_replay.h"
+#include "index_schema_race.h"
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
@@ -552,7 +553,7 @@ private:
     // must not be classified as product compile errors. Product failures arrive as a
     // result status via TEvContinueProcess, never as an exception.
     void ReplyInternalError(const TString& message) {
-        auto ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>(false);
+        auto ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>();
         ev->Status = TQueryReplayEvents::QrInternalError;
         ev->Message = message;
         Cerr << "Query replay internal error: " << ev->Message << Endl;
@@ -562,10 +563,10 @@ private:
     }
 
     void Reply(const Ydb::StatusIds::StatusCode& status, const TIssues& issues, const std::optional<TString>& queryPlan = std::nullopt) {
-        std::unique_ptr<TQueryReplayEvents::TEvCompileResponse> ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>(true);
-        Y_UNUSED(queryPlan);
-        if (status != Ydb::StatusIds::SUCCESS) {
-            ev->Success = false;
+        auto ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>();
+        if (NQueryReplay::IsIndexSchemaRace(status, issues)) {
+            ev->Status = TQueryReplayEvents::SkippedIndexSchemaRace;
+        } else if (status != Ydb::StatusIds::SUCCESS) {
             ev->Status = status == Ydb::StatusIds::TIMEOUT ? TQueryReplayEvents::CompileTimeout : TQueryReplayEvents::CompileError;
             ev->Message = issues.ToString();
             Cerr << "Failed to compile query: " << ev->Message << Endl;

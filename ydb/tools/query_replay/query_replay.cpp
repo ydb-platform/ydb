@@ -19,6 +19,21 @@
 using namespace NYdb;
 using namespace NActors;
 
+static void RecordQueryResult(TQueryReplayStats& stats, TQueryReplayEvents::TCheckQueryPlanStatus status) {
+    switch (status) {
+        case TQueryReplayEvents::SkippedIndexSchemaRace:
+            ++stats.SkippedIndexSchemaRaces;
+            break;
+        case TQueryReplayEvents::CompileError:
+        case TQueryReplayEvents::CompileTimeout:
+        case TQueryReplayEvents::QrInternalError:
+            ++stats.CompilationErrors;
+            break;
+        default:
+            // Plan mismatches are still successful compilations.
+            ++stats.CompilationSuccess;
+    }
+}
 
 class TQueryReplayActorRunnerSimple: public TActorBootstrapped<TQueryReplayActorRunnerSimple> {
 private:
@@ -63,11 +78,7 @@ public:
     }
 
     void Handle(TQueryReplayEvents::TEvCompileResponse::TPtr& ev) {
-        if (ev->Get()->Success) {
-            Stats->OnSuccess();
-        } else {
-            Stats->OnFailure();
-        }
+        RecordQueryResult(*Stats, ev->Get()->Status);
         Stats->AddNew(1);
 
         auto it = PendingResults.find(ev->Sender);
@@ -217,11 +228,7 @@ public:
     }
 
     void Handle(TQueryReplayEvents::TEvQueryProcessorResult::TPtr& ev) {
-        if (ev->Get()->Success) {
-            Stats->OnSuccess();
-        } else {
-            Stats->OnFailure();
-        }
+        RecordQueryResult(*Stats, ev->Get()->Status);
 
         InFlightQueries.erase(ev->Sender);
         ProcessQueriesQueue();

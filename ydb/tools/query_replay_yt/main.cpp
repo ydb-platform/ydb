@@ -11,6 +11,7 @@
 #include <yt/cpp/mapreduce/interface/operation.h>
 #include <yt/cpp/mapreduce/interface/client.h>
 #include <yt/cpp/mapreduce/interface/config.h>
+#include <yt/cpp/mapreduce/interface/job_statistics.h>
 
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
 #include <library/cpp/json/json_reader.h>
@@ -116,6 +117,8 @@ public:
                 return "uncategorized_plan_mismatch";
             case TQueryReplayEvents::MissingTableMetadata:
                 return "missing_table_metadata";
+            case TQueryReplayEvents::SkippedIndexSchemaRace:
+                return "skipped_index_schema_race";
             case TQueryReplayEvents::UncategorizedFailure:
                 return "uncategorized_failure";
             case TQueryReplayEvents::QrInternalError:
@@ -236,6 +239,10 @@ public:
                 continue;
 
             auto status = response.Get()->Status;
+            if (status == TQueryReplayEvents::SkippedIndexSchemaRace) {
+                NYT::WriteCustomStatistics("query_replay/skipped_index_schema_race", 1);
+                continue;
+            }
 
             TString failReason = GetFailReason(status);
 

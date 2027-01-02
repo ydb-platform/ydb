@@ -1,5 +1,7 @@
 #include "query_replay.h"
 
+#include <ydb/tools/query_replay/index_schema_race.h>
+
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -547,12 +549,16 @@ private:
                 ev->Status = TQueryReplayEvents::MissingTableMetadata;
             } else if (status == Ydb::StatusIds::TIMEOUT) {
                 ev->Status = TQueryReplayEvents::CompileTimeout;
+            } else if (NQueryReplay::IsIndexSchemaRace(status, issues)) {
+                ev->Status = TQueryReplayEvents::SkippedIndexSchemaRace;
             } else {
                 ev->Status = TQueryReplayEvents::CompileError;
             }
             ev->Message = issues.ToString();
-            Cerr << "Failed to compile query: " << ev->Message << Endl;
-            WriteJsonData("-repro.txt", ReplayDetails);
+            if (ev->Status != TQueryReplayEvents::SkippedIndexSchemaRace) {
+                Cerr << "Failed to compile query: " << ev->Message << Endl;
+                WriteJsonData("-repro.txt", ReplayDetails);
+            }
         } else {
             Y_ENSURE(queryPlan);
             ev->Plan = *queryPlan;

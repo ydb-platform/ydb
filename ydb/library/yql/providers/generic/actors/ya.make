@@ -8,6 +8,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/library/actors/async
     ydb/library/yql/dq/actors/compute
     yql/essentials/minikql/computation
     yql/essentials/providers/common/structured_token

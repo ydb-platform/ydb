@@ -1,23 +1,24 @@
-#include "yql_generic_base_actor.h"
 #include "yql_generic_credentials_provider.h"
 #include "yql_generic_lookup_actor.h"
 
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 
+#include <ydb/library/actors/async/async.h>
+#include <ydb/library/actors/async/sleep.h>
+#include <ydb/library/actors/async/wait_for_event.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/actorsystem.h>
-#include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/yql/dq/runtime/dq_arrow_helpers.h>
-#include <ydb/library/yql/providers/generic/actors/yql_generic_helpers.h>
 #include <ydb/library/yql/providers/generic/connector/libcpp/error.h>
 #include <ydb/library/yql/providers/generic/connector/libcpp/utils.h>
 #include <ydb/library/yql/providers/generic/proto/source.pb.h>
 
 #include <library/cpp/retry/retry_policy.h>
+#include <util/generic/scope.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
@@ -25,6 +26,8 @@
 #include <yql/essentials/public/udf/arrow/util.h>
 #include <yql/essentials/utils/log/log.h>
 #include <yql/essentials/utils/yql_panic.h>
+
+#include <variant>
 
 namespace NYql::NDq {
 
@@ -49,33 +52,17 @@ const NKikimr::NMiniKQL::TStructType* MergeStructTypes(
 }
 
 using ILookupRetryPolicy = IRetryPolicy<const NYdbGrpc::TGrpcStatus&>;
-using ILookupRetryState = ILookupRetryPolicy::IRetryState;
 
-struct TLookupState {
-    using TPtr = std::shared_ptr<TLookupState>;
-    std::weak_ptr<NYql::NDq::IDqAsyncLookupSource::TUnboxedValueMap> Request;
-    // ^^^ must not be lock()ed without bound mkql allocator (e.g. in future
-    // handlers)
-    NConnector::IReadSplitsStreamIterator::TPtr ReadSplitsIterator;
-    // ^^^ TODO: consider possible (temporal) circular ownership via Future and lambda capture
-    ILookupRetryState::TPtr RetryState;
-    TInstant SentTime;
-    size_t FullscanLimit = 0;
-    size_t ResultRows = 0;
-};
 }   // namespace
 
-class TGenericLookupActor: public NYql::NDq::IDqAsyncLookupSource, public TGenericBaseActor<TGenericLookupActor, TLookupState::TPtr> {
-    using TBase = TGenericBaseActor<TGenericLookupActor, TLookupState::TPtr>;
-
-    struct TEvLookupRetry: NActors::TEventLocal<TEvLookupRetry, EvRetry> {
-        explicit TEvLookupRetry(TLookupState::TPtr state)
-            : State(std::move(state))
-        {
-        }
-
-        TLookupState::TPtr State;
+class TGenericLookupActor: public IDqAsyncLookupSource, public TActorWithExceptionHandler<TActorBootstrapped<TGenericLookupActor>> {
+    struct TLookupAttempt {
+        std::weak_ptr<TUnboxedValueMap> Request;
+        size_t FullscanLimit;
+        size_t ResultRows = 0;
     };
+
+    using TAttemptResult = std::variant<size_t, NYdbGrpc::TGrpcStatus, NConnector::NApi::TError>;
 
 public:
     TGenericLookupActor(NConnector::IClient::TPtr connectorClient, TGenericCredentialsProvider::TPtr credentialsFactory,
@@ -115,20 +102,11 @@ public:
     }
 
     ~TGenericLookupActor() {
-        Free();
-    }
-
-private:
-    void Free() {
         auto guard = Guard(*Alloc);
-        if (InFlight) {
-            // If request fails on (unrecoverable) error or cancelled, we may end up with non-zero InFlight
-            InFlight->Sub(LocalInFlight);
-        }
-        LocalInFlight = 0;
         KeyTypeHelper.reset();
     }
 
+private:
     void InitMonCounters(const ::NMonitoring::TDynamicCounterPtr& taskCounters) {
         if (!taskCounters) {
             return;
@@ -167,252 +145,184 @@ private:   // IDqAsyncLookupSource
         return MaxSupportedFullscanRequest;
     }
 
-    void AsyncLookup(std::weak_ptr<IDqAsyncLookupSource::TUnboxedValueMap> request) override {
-        auto guard = Guard(*Alloc);
-        CreateRequest(request.lock());
+    void AsyncLookup(std::weak_ptr<TUnboxedValueMap> request) override {
+        Lookup(std::move(request), 0);
     }
 
-    void PassAway() override {
-        Free();
-        TBase::PassAway();
+private:
+    STRICT_STFUNC(StateFunc,
+        hFunc(TEvLookupRequest, Handle)
+        sFunc(TEvents::TEvPoison, PassAway)
+        IgnoreFunc(TEvents::TEvWakeup)
+    )
+
+    void Handle(TEvLookupRequest::TPtr ev) {
+        Lookup(std::move(ev->Get()->Request), ev->Get()->FullscanLimit);
     }
 
-private:   // events
-    STRICT_STFUNC_EXC(StateFunc,
-            hFunc(TEvLookupRequest, Handle)
-            hFunc(TEvGotCredentials, Handle)
-            hFunc(TEvListSplitsIterator, Handle)
-            hFunc(TEvListSplitsPart, Handle)
-            hFunc(TEvReadSplitsIterator, Handle)
-            hFunc(TEvReadSplitsPart, Handle)
-            hFunc(TEvReadSplitsFinished, Handle)
-            hFunc(TEvError, Handle)
-            hFunc(TEvLookupRetry, Handle)
-            hFunc(NActors::TEvents::TEvPoison, Handle)
-            , ExceptionFunc(std::exception, HandleException)
-        )
-
-    void Handle(TEvListSplitsIterator::TPtr ev) {
-        auto& iterator = ev->Get()->Iterator;
-        iterator->ReadNext().Subscribe([actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(), state = std::move(ev->Get()->State)](
-                                           const NConnector::TAsyncResult<NConnector::NApi::TListSplitsResponse>& asyncResult) {
-            YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << selfId << " Got TListSplitsResponse from Connector";
-            auto result = ExtractFromConstFuture(asyncResult);
-            if (result.Status.Ok()) {
-                Y_ABORT_UNLESS(result.Response);
-                auto ev = NActors::NewEvent<TEvListSplitsPart>(std::move(*result.Response));
-                ev->State = std::move(state);
-                actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
-            } else {
-                SendRetryOrError(actorSystem, selfId, result.Status, std::move(state));
-            }
-        });
+    bool OnUnhandledException(const std::exception& e) override {
+        NConnector::NApi::TError error;
+        error.set_status(Ydb::StatusIds::INTERNAL_ERROR);
+        error.set_message(TStringBuilder() << "Internal error. Got unexpected exception: " << e.what());
+        SendError(error);
+        return true;
     }
 
-    void Handle(TEvListSplitsPart::TPtr ev) {
-        auto response = std::move(ev->Get()->Response);
-        Y_ENSURE(response.splits_size() == 1, response.splits_size() << " == " << 1);
-        auto& split = response.splits(0);
-        NConnector::NApi::TReadSplitsRequest readRequest;
-
-        *readRequest.mutable_data_source_instance() = LookupSource.data_source_instance();
-        *readRequest.add_splits() = std::move(split);
-        readRequest.Setformat(NConnector::NApi::TReadSplitsRequest_EFormat::TReadSplitsRequest_EFormat_ARROW_IPC_STREAMING);
-        readRequest.set_filtering(ev->Get()->State->FullscanLimit > 0 ? NConnector::NApi::TReadSplitsRequest::FILTERING_OPTIONAL
-                                                                      : NConnector::NApi::TReadSplitsRequest::FILTERING_MANDATORY);
-        CredentialsProvider->AsyncCredentials()
-            .Apply([connector = Connector, readRequest = std::move(readRequest), requestTimeout = RequestTimeout](
-                       const NThreading::TFuture<TGenericCredentials>& future) mutable {
-                *readRequest.mutable_data_source_instance()->mutable_credentials() = ExtractFromConstFuture(future);
-                return connector->ReadSplits(readRequest, requestTimeout);
-            })
-            .Subscribe([actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(), state = std::move(ev->Get()->State)](
-                           const NConnector::TReadSplitsStreamIteratorAsyncResult& asyncResult) {
-                try {
-                    YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << selfId << " Got ReadSplitsStreamIterator from Connector";
-                    auto result = ExtractFromConstFuture(asyncResult);
-                    if (result.Status.Ok()) {
-                        auto ev = NActors::NewEvent<TEvReadSplitsIterator>(std::move(result.Iterator));
-                        ev->State = std::move(state);
-                        actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
-                    } else {
-                        SendRetryOrError(actorSystem, selfId, result.Status, state);
-                    }
-                } catch (std::exception& ex) {
-                    SendRetryOrError(actorSystem, selfId, NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, ex.what()), std::move(state));
-                }
-            });
-    }
-
-    void Handle(TEvReadSplitsIterator::TPtr ev) {
-        ev->Get()->State->ReadSplitsIterator = std::move(ev->Get()->Iterator);
-        ReadNextData(std::move(ev->Get()->State));
-    }
-
-    void Handle(TEvReadSplitsPart::TPtr ev) {
-        auto state = std::move(ev->Get()->State);
-        Y_DEBUG_ABORT_UNLESS(state->ReadSplitsIterator);
-        ProcessReceivedData(ev->Get()->Response, state);
-        if (state->FullscanLimit > 0 && state->ResultRows == state->FullscanLimit) {
-            FinalizeRequest(std::move(state));
-            return;
-        }
-        ReadNextData(std::move(state));
-    }
-
-    void Handle(TEvReadSplitsFinished::TPtr ev) {
-        FinalizeRequest(std::move(ev->Get()->State));
-    }
-
-    void Handle(TEvError::TPtr ev) {
-        const auto& error = ev->Get()->Error;
+    void SendError(const NConnector::NApi::TError& error) {
+        YQL_CLOG(ERROR, ProviderGeneric) << "ActorId=" << SelfId() << " Got error from Connector: " << error.Getmessage();
         Send(ParentId, NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
                            /*inputId=*/-1, /* will be filled by LookupTransform actor */
                            NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
     }
 
-    void Handle(TEvLookupRetry::TPtr ev) {
-        if (LocalInFlight == 0) {   // already passed away
-            YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " Retry after PassAway";
-            return;
-        }
-        auto guard = Guard(*Alloc);
-        auto state = std::move(ev->Get()->State);
-        if (state->FullscanLimit > 0) {
-            if (auto request = state->Request.lock()) {
-                request->erase(request->begin(), request->end());
-            } else {
-                YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " Retry: parent MIA";
-            }
-        } else if (IsMultiMatches) {
-            if (auto request = state->Request.lock()) {
-                for (auto& [_, value] : *request) {
-                    value = NUdf::TUnboxedValue();
-                }
-            } else {
-                YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " Retry: parent MIA";
-            }
-        }
-        state->ResultRows = 0;
-        SendRequest(std::move(state));
-    }
-
-    void Handle(NActors::TEvents::TEvPoison::TPtr) {
-        PassAway();
-    }
-
-    void Handle(TEvLookupRequest::TPtr ev) {
-        auto guard = Guard(*Alloc);
-        CreateRequest(ev->Get()->Request.lock(), ev->Get()->FullscanLimit);
-    }
-
-    void HandleException(const std::exception& e) {
-        YQL_CLOG(ERROR, ProviderGeneric) << "ActorId=" << SelfId() << " Got unexpected exception: " << e.what();
-        SendError(TActivationContext::ActorSystem(), SelfId(), TStringBuilder() << "Internal error. Got unexpected exception: " << e.what());
-    }
-
-private:
     static TDuration GetCpuTimeDelta(ui64 startCycleCount) {
         return TDuration::Seconds(NHPTimer::GetSeconds(GetCycleCountFast() - startCycleCount));
     }
 
-    void CreateRequest(std::shared_ptr<IDqAsyncLookupSource::TUnboxedValueMap> request, size_t fullscanLimit = 0) {
-        if (!request) {
-            YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " CreateRequest: parent MIA";
-            return;
-        }
-        Y_DEBUG_ABORT_UNLESS(request->empty() == (fullscanLimit > 0));
-        YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " Got LookupRequest for " << request->size() << " keys";
-        Y_ABORT_IF((request->empty() == (fullscanLimit == 0)) || request->size() > MaxKeysInRequest);
-        if (Count) {
-            Count->Inc();
-            InFlight->Inc();
-            Keys->Add(request->size());
-            if (fullscanLimit > 0) {
-                Fullscans->Inc();
-            }
-        }
-        ++LocalInFlight;
-
-        auto state = std::make_shared<TLookupState>(TLookupState{
-            .Request = request, .RetryState = RetryPolicy->CreateRetryState(), .SentTime = TInstant::Now(), .FullscanLimit = fullscanLimit });
-        SendRequest(state);
-    }
-
-    void SendRequest(TLookupState::TPtr state) {
-        CredentialsProvider->AsyncCredentials().Subscribe(
-            [actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(), state = std::move(state)](
-                const NThreading::TFuture<TGenericCredentials>& future) mutable {
-                try {
-                    actorSystem->Send(selfId, NActors::NewEvent<TEvGotCredentials>(ExtractFromConstFuture(future), std::move(state)));
-                } catch (std::exception& ex) {
-                    SendRetryOrError(actorSystem, selfId, NYdbGrpc::TGrpcStatus(grpc::StatusCode::UNAVAILABLE, ex.what()), std::move(state));
-                }
-            });
-    }
-
-    void Handle(TEvGotCredentials::TPtr ev) {
-        auto startCycleCount = GetCycleCountFast();
-        auto state = std::move(ev->Get()->State);
-        NConnector::NApi::TListSplitsRequest splitRequest;
-
-        auto error = FillSelect(*splitRequest.add_selects(), state, std::move(ev->Get()->Credentials));
-        if (error) {
-            SendError(TActivationContext::ActorSystem(), SelfId(), std::move(error));
-            return;
-        }
-
-        splitRequest.Setmax_split_count(1);
-        Connector->ListSplits(splitRequest, RequestTimeout)
-            .Subscribe([actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(), state = std::move(state)](
-                           const NConnector::TListSplitsStreamIteratorAsyncResult& asyncResult) {
-                auto result = ExtractFromConstFuture(asyncResult);
-                if (result.Status.Ok()) {
-                    YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << selfId << " Got TListSplitsStreamIterator";
-                    Y_ABORT_UNLESS(result.Iterator, "Uninitialized iterator");
-                    auto ev = NActors::NewEvent<TEvListSplitsIterator>(std::move(result.Iterator));
-                    ev->State = std::move(state);
-                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
-                } else {
-                    SendRetryOrError(actorSystem, selfId, result.Status, std::move(state));
-                }
-            });
-        if (CpuTime) {
-            CpuTime->Add(GetCpuTimeDelta(startCycleCount).MicroSeconds());
-        }
-    }
-
-    void ReadNextData(TLookupState::TPtr state) {
-        if (LocalInFlight == 0) {   // PassAway was called
-            return;
-        }
-        state->ReadSplitsIterator->ReadNext().Subscribe([actorSystem = TActivationContext::ActorSystem(), selfId = SelfId(), state = state](
-                                                            const NConnector::TAsyncResult<NConnector::NApi::TReadSplitsResponse>& asyncResult) {
-            auto result = ExtractFromConstFuture(asyncResult);
-            if (result.Status.Ok()) {
-                YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << selfId << " Got DataChunk";
-                Y_ABORT_UNLESS(result.Response);
-                auto& response = *result.Response;
-                // TODO: retry on some YDB errors
-                if (NConnector::IsSuccess(response)) {
-                    auto ev = NActors::NewEvent<TEvReadSplitsPart>(std::move(response));
-                    ev->State = std::move(state);
-                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
-                } else {
-                    SendError(actorSystem, selfId, response.Geterror());
-                }
-            } else if (NConnector::GrpcStatusEndOfStream(result.Status)) {
-                YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << selfId << " Got EOF";
-                auto ev = NActors::NewEvent<TEvReadSplitsFinished>(std::move(result.Status));
-                ev->State = std::move(state);
-                actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
-            } else {
-                SendRetryOrError(actorSystem, selfId, result.Status, std::move(state));
-            }
+    // Wait on a mailbox event so PassAway can cancel the wait even if the connector is still busy.
+    template <class T>
+    NActors::async<T> AwaitResult(NThreading::TFuture<T> future) {
+        const auto cookie = AllocateWaitCookie();
+        future.Subscribe([system = TActivationContext::ActorSystem(), self = SelfId(), cookie](const auto&) {
+            system->Send(self, NActors::NewEvent<TEvents::TEvWakeup>(), 0, cookie);
         });
+        co_await ActorWaitForEvent<TEvents::TEvWakeup>(cookie);
+        co_return future.ExtractValue();
     }
 
-    void ProcessReceivedData(const NConnector::NApi::TReadSplitsResponse& resp, TLookupState::TPtr state) {
+    void Lookup(std::weak_ptr<TUnboxedValueMap> weakRequest, size_t fullscanLimit) {
+        {
+            auto guard = Guard(*Alloc);
+            auto request = weakRequest.lock();
+            if (!request) {
+                co_return;
+            }
+            Y_ABORT_IF((request->empty() == (fullscanLimit == 0)) || request->size() > MaxKeysInRequest);
+            if (Count) {
+                Count->Inc();
+                InFlight->Inc();
+                Keys->Add(request->size());
+                if (fullscanLimit > 0) {
+                    Fullscans->Inc();
+                }
+            }
+        }
+        Y_DEFER {
+            if (InFlight) {
+                InFlight->Dec();
+            }
+        };
+
+        const auto sentTime = TInstant::Now();
+        auto retryState = RetryPolicy->CreateRetryState();
+        while (!weakRequest.expired()) {
+            auto result = co_await RunAttempt({weakRequest, fullscanLimit});
+            if (weakRequest.expired()) {
+                co_return;
+            }
+            if (auto* rows = std::get_if<size_t>(&result)) {
+                if (AnswerTime) {
+                    AnswerTime->Add((TInstant::Now() - sentTime).MilliSeconds());
+                }
+                Send(ParentId, NActors::NewEvent<TEvLookupResult>(std::move(weakRequest), *rows, fullscanLimit));
+                co_return;
+            }
+            if (auto* error = std::get_if<NConnector::NApi::TError>(&result)) {
+                SendError(*error);
+                co_return;
+            }
+
+            const auto& status = std::get<NYdbGrpc::TGrpcStatus>(result);
+            const auto delay = retryState->GetNextRetryDelay(status);
+            if (!delay) {
+                SendError(NConnector::ErrorFromGRPCStatus(status));
+                co_return;
+            }
+            YQL_CLOG(WARN, ProviderGeneric) << "ActorId=" << SelfId() << " Got retryable GRPC error from Connector: "
+                                            << status.ToDebugString() << ", retry scheduled in " << *delay;
+            {
+                auto guard = Guard(*Alloc);
+                auto request = weakRequest.lock();
+                if (!request) {
+                    co_return;
+                }
+                // A keyed retry requests every key again. A key missing on retry must have no payload.
+                if (fullscanLimit > 0) {
+                    request->erase(request->begin(), request->end());
+                } else {
+                    for (auto& [_, value] : *request) {
+                        value = NUdf::TUnboxedValue();
+                    }
+                }
+            }
+            co_await AsyncSleepFor(*delay);
+        }
+    }
+
+    NActors::async<TAttemptResult> RunAttempt(TLookupAttempt state) {
+        NConnector::NApi::TReadSplitsRequest readRequest;
+        {
+            TGenericCredentials credentials;
+            try {
+                credentials = co_await AwaitResult(CredentialsProvider->AsyncCredentials());
+            } catch (const std::exception& e) {
+                co_return NYdbGrpc::TGrpcStatus(grpc::UNAVAILABLE, e.what());
+            }
+
+            const auto startCycleCount = GetCycleCountFast();
+            NConnector::NApi::TListSplitsRequest splitRequest;
+            FillSelect(*splitRequest.add_selects(), state, std::move(credentials));
+            splitRequest.Setmax_split_count(1);
+            auto listFuture = Connector->ListSplits(splitRequest, RequestTimeout);
+            if (CpuTime) {
+                CpuTime->Add(GetCpuTimeDelta(startCycleCount).MicroSeconds());
+            }
+            auto list = co_await AwaitResult(std::move(listFuture));
+            if (!list.Status.Ok()) {
+                co_return std::move(list.Status);
+            }
+            Y_ENSURE(list.Iterator);
+            auto split = co_await AwaitResult(list.Iterator->ReadNext());
+            if (!split.Status.Ok()) {
+                co_return std::move(split.Status);
+            }
+            Y_ENSURE(split.Response && split.Response->splits_size() == 1, "Expected one split");
+            *readRequest.add_splits() = std::move(*split.Response->mutable_splits(0));
+        }
+
+        *readRequest.mutable_data_source_instance() = LookupSource.data_source_instance();
+        readRequest.Setformat(NConnector::NApi::TReadSplitsRequest::ARROW_IPC_STREAMING);
+        readRequest.set_filtering(state.FullscanLimit > 0 ? NConnector::NApi::TReadSplitsRequest::FILTERING_OPTIONAL
+                                                        : NConnector::NApi::TReadSplitsRequest::FILTERING_MANDATORY);
+        NConnector::TIteratorResult<NConnector::IReadSplitsStreamIterator> stream;
+        try {
+            *readRequest.mutable_data_source_instance()->mutable_credentials() = co_await AwaitResult(CredentialsProvider->AsyncCredentials());
+            stream = co_await AwaitResult(Connector->ReadSplits(readRequest, RequestTimeout));
+        } catch (const std::exception& e) {
+            co_return NYdbGrpc::TGrpcStatus(grpc::UNAVAILABLE, e.what());
+        }
+        if (!stream.Status.Ok()) {
+            co_return std::move(stream.Status);
+        }
+        Y_ENSURE(stream.Iterator);
+        while (!state.Request.expired() && (state.FullscanLimit == 0 || state.ResultRows < state.FullscanLimit)) {
+            auto chunk = co_await AwaitResult(stream.Iterator->ReadNext());
+            if (!chunk.Status.Ok()) {
+                if (NConnector::GrpcStatusEndOfStream(chunk.Status)) {
+                    break;
+                }
+                co_return std::move(chunk.Status);
+            }
+            Y_ENSURE(chunk.Response);
+            if (!NConnector::IsSuccess(*chunk.Response)) {
+                co_return chunk.Response->Geterror();
+            }
+            ProcessReceivedData(*chunk.Response, state);
+        }
+        co_return state.ResultRows;
+    }
+
+    void ProcessReceivedData(const NConnector::NApi::TReadSplitsResponse& resp, TLookupAttempt& state) {
         auto startCycleCount = GetCycleCountFast();
         Y_ENSURE(resp.payload_case() == NConnector::NApi::TReadSplitsResponse::PayloadCase::kArrowIpcStreaming);
         if (ResultChunks) {
@@ -423,7 +333,7 @@ private:
             }
         }
         auto guard = Guard(*Alloc);
-        auto request = state->Request.lock();
+        auto request = state.Request.lock();
         if (!request) {
             YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " ProcessReceivedData: parent MIA";
             return;
@@ -445,13 +355,13 @@ private:
         }
 
         auto height = columns[0].size();
-        Y_DEBUG_ABORT_UNLESS(state->FullscanLimit == 0 || state->FullscanLimit > state->ResultRows);
-        if (state->FullscanLimit > 0 && height > state->FullscanLimit - state->ResultRows) {
+        Y_DEBUG_ABORT_UNLESS(state.FullscanLimit == 0 || state.FullscanLimit > state.ResultRows);
+        if (state.FullscanLimit > 0 && height > state.FullscanLimit - state.ResultRows) {
             YQL_CLOG(WARN, ProviderGeneric) << "ActorId=" << SelfId() << " YQ-5124 Workaround for unimplemented LIMIT invoked " << height
-                                            << " > " << state->FullscanLimit << " - " << state->ResultRows;
-            height = state->FullscanLimit - state->ResultRows;
+                                            << " > " << state.FullscanLimit << " - " << state.ResultRows;
+            height = state.FullscanLimit - state.ResultRows;
         }
-        state->ResultRows += height;
+        state.ResultRows += height;
         for (size_t i = 0; i != height; ++i) {
             NUdf::TUnboxedValue* keyItems;
             NUdf::TUnboxedValue key = HolderFactory.CreateDirectArrayHolder(KeyType->GetMembersCount(), keyItems);
@@ -462,7 +372,7 @@ private:
             }
 
             NUdf::TUnboxedValue* v;
-            if (state->FullscanLimit > 0) {
+            if (state.FullscanLimit > 0) {
                 auto [it, _] = request->emplace(key, NUdf::TUnboxedValue{});
                 v = &(it->second);
             } else if (auto it = request->find(key); it != request->end()) {
@@ -481,48 +391,6 @@ private:
         if (CpuTime) {
             CpuTime->Add(GetCpuTimeDelta(startCycleCount).MicroSeconds());
         }
-    }
-
-    void FinalizeRequest(TLookupState::TPtr state) {
-        state->ReadSplitsIterator.reset();
-        if (LocalInFlight == 0) {   // PassAway was called
-            return;
-        }
-        --LocalInFlight;
-        auto guard = Guard(*Alloc);
-        YQL_CLOG(DEBUG, ProviderGeneric) << "Sending lookup results with " << state->ResultRows << " rows";
-        if (AnswerTime) {
-            AnswerTime->Add((TInstant::Now() - state->SentTime).MilliSeconds());
-            InFlight->Dec();
-        }
-        auto* ev = NActors::NewEvent<IDqAsyncLookupSource::TEvLookupResult>(std::move(state->Request), state->ResultRows, state->FullscanLimit);
-        state.reset();
-        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
-    }
-
-    static void SendError(NActors::TActorSystem* actorSystem, const NActors::TActorId& selfId, const NConnector::NApi::TError& error) {
-        YQL_CLOG(ERROR, ProviderGeneric) << "ActorId=" << selfId << " Got GrpcError from Connector: " << error.Getmessage();
-        actorSystem->Send(selfId, new TEvError(std::move(error)));
-    }
-
-    static void SendRetryOrError(
-        NActors::TActorSystem* actorSystem, const NActors::TActorId& selfId, const NYdbGrpc::TGrpcStatus& status, TLookupState::TPtr state) {
-        state->ReadSplitsIterator.reset();
-        auto nextRetry = state->RetryState->GetNextRetryDelay(status);
-        if (nextRetry) {
-            YQL_CLOG(WARN, ProviderGeneric) << "ActorId=" << selfId << " Got retrievable GRPC Error from Connector: " << status.ToDebugString()
-                                            << ", retry scheduled in " << *nextRetry;
-            actorSystem->Schedule(*nextRetry, IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvLookupRetry>(std::move(state))));
-            return;
-        }
-        SendError(actorSystem, selfId, NConnector::ErrorFromGRPCStatus(status));
-    }
-
-    static void SendError(NActors::TActorSystem* actorSystem, const NActors::TActorId& selfId, TString error) {
-        NConnector::NApi::TError dst;
-        *dst.mutable_message() = error;
-        dst.set_status(Ydb::StatusIds::INTERNAL_ERROR);
-        SendError(actorSystem, selfId, std::move(dst));
     }
 
 private:
@@ -566,7 +434,11 @@ private:
         }
     }
 
-    TString FillSelect(NConnector::NApi::TSelect& select, TLookupState::TPtr state, TGenericCredentials&& credentials) {
+    void FillSelect(NConnector::NApi::TSelect& select, const TLookupAttempt& state, TGenericCredentials&& credentials) {
+        auto guard = Guard(*Alloc);
+        auto request = state.Request.lock();
+        Y_ENSURE(request, "Actor destroyed");
+
         auto dsi = LookupSource.data_source_instance();
         *dsi.mutable_credentials() = std::move(credentials);
         *select.mutable_data_source_instance() = std::move(dsi);
@@ -579,23 +451,15 @@ private:
 
         select.mutable_from()->Settable(LookupSource.table());
 
-        if (state->FullscanLimit > 0) {
+        if (state.FullscanLimit > 0) {
             auto& limit = *select.mutable_limit();
-            limit.set_limit(state->FullscanLimit);
+            limit.set_limit(state.FullscanLimit);
             limit.set_offset(0);
-            return {};
+            return;
         }
 
         NConnector::NApi::TPredicate::TDisjunction disjunction;
-        auto guard = Guard(*Alloc);
-        auto request = state->Request.lock();
-        if (!request) {
-            YQL_CLOG(DEBUG, ProviderGeneric) << "ActorId=" << SelfId() << " FillSelect: parent MIA";
-            return "Actor destroyed";
-        }
         for (const auto& [keys, _] : *request) {
-            // TODO consider skipping already retrieved keys
-            // ... but careful, can we end up with zero? TODO
             AddClause(disjunction, KeyType->GetMembersCount(), keys);
         }
         auto& keys = request->begin()->first;   // request is never empty
@@ -604,7 +468,6 @@ private:
             AddClause(disjunction, KeyType->GetMembersCount(), keys);
         }
         *select.mutable_where()->mutable_filter_typed()->mutable_disjunction() = disjunction;
-        return {};
     }
 
 private:
@@ -621,7 +484,6 @@ private:
     const std::vector<std::pair<EColumnDestination, size_t>> ColumnDestinations;
     const size_t MaxKeysInRequest;
     const bool IsMultiMatches;
-    ui32 LocalInFlight = 0;
     ILookupRetryPolicy::TPtr RetryPolicy;
     ::NMonitoring::TDynamicCounters::TCounterPtr Count;
     ::NMonitoring::TDynamicCounters::TCounterPtr Fullscans;

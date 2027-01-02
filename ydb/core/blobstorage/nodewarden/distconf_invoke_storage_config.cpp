@@ -935,6 +935,9 @@ namespace NKikimr::NStorage {
 
             case EControllerOp::DISABLE_DISTCONF:
             case EControllerOp::OTHER: {
+                if (ControllerOp == EControllerOp::OTHER) {
+                    NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId);
+                }
                 const ui64 expectedMainYamlVersion = Self->MainConfigYamlVersion
                     ? *Self->MainConfigYamlVersion + 1
                     : 0;

@@ -69,6 +69,9 @@ struct TSchemaSyncState {
     TInstant LastRoundTime;
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
+    // Reconcile with SchemeShard after restart before admitting new CDC targets.
+    std::optional<bool> RegisteredCdc;
+    bool CdcJoinPending = false;
     TString RoundIssue;
     TString SourceDatabaseIdentity; // the source database the objects were seen in; empty: unknown
     TMap<TString, TString> SourceRootIdentities; // the scope roots with a plan step

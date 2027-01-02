@@ -78,9 +78,10 @@ class TReplication::TImpl: public TLagProvider {
 
     // A stream create in flight may belong to a removal that waits for its result.
     bool HasSchemaSyncStreamWork() const {
-        return IsSchemaSync(Config) && AnyOf(Targets, [](const auto& item) {
+        return IsSchemaSync(Config) && AnyOf(Targets, [this](const auto& item) {
             const auto state = item.second->GetStreamState();
-            return state == EStreamState::Removing || state == EStreamState::Creating;
+            // DROP can remove streams directly, but a pending creator still needs a verified source.
+            return state == EStreamState::Creating || (State != EState::Removing && state == EStreamState::Removing);
         });
     }
 
@@ -199,10 +200,12 @@ class TReplication::TImpl: public TLagProvider {
             if (!IsFailedTargetRemoval(*target.Ptr)) {
                 continue;
             }
-            if (target->GetKind() != ETargetKind::IndexTable) {
-                tables.insert(id);
-            } else {
+            if (const auto* cdc = TTargetCdcTopic::Cast(target.Ptr.Get())) {
+                tables.insert(cdc->GetCdc().GetParentTargetId());
+            } else if (target->GetKind() == ETargetKind::IndexTable) {
                 failedIndexes.push_back(target.Ptr.Get());
+            } else {
+                tables.insert(id);
             }
         }
         if (failedIndexes.empty()) {
@@ -252,19 +255,44 @@ class TReplication::TImpl: public TLagProvider {
         return false;
     }
 
+    void StartSchemaPoller(const TActorContext& ctx, TSchemaRoundRequest request) {
+        SchemaRoundRequested = false;
+        SchemaPollerRevision = CredentialsRevision;
+        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
+    }
+
     void ProgressSchemaSync(const TActorContext& ctx) {
-        if (SchemaPoller || !YdbProxy) {
+        if (SchemaPoller) {
             return;
         }
+
+        TSchemaRoundRequest request;
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
+        const bool remoteSource = !Config.GetSrcConnectionParams().GetEndpoint().empty();
+        if (Config.GetReplicateChangefeeds() && request.RowConsistency && remoteSource) {
+            request.CdcOwner = PathId;
+        }
+
+        const bool paused = SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused);
+        const bool removing = State == EState::Removing;
+        const bool done = !removing && DesiredState == EState::Done;
+        if (paused || State == EState::Error) {
+            SchemaSync.CdcJoinPending = false;
+        }
+
+        const bool needsCdc = !CdcChildren.empty() || SchemaSync.CdcJoinPending;
+        const bool registerCdc = !removing
+            && !done
+            && request.CdcOwner
+            && SchemaSync.RegisteredCdc != needsCdc;
+        if (!registerCdc && (!YdbProxy || State == EState::Error)) {
+            return;
+        }
+
         bool verifyOnly = false;
-        const bool done = DesiredState == EState::Done;
-        if (done || (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused))) {
-            // PAUSED and DONE run no walks, but a stream create or drop still needs its source checked.
-            const bool streamWaits = AnyOf(Targets, [](const auto& target) {
-                const auto state = target.second->GetStreamState();
-                return state == EStreamState::Creating || state == EStreamState::Removing;
-            });
-            if (SourceVerifiedRevision == CredentialsRevision || !streamWaits
+        if (!registerCdc && (done || paused || removing)) {
+            if (SourceVerifiedRevision == CredentialsRevision || !HasSchemaSyncStreamWork()
                 || (done && SourceCheckFailedRevision == CredentialsRevision))
             {
                 return;
@@ -281,9 +309,15 @@ class TReplication::TImpl: public TLagProvider {
             return;
         }
 
-        const auto now = ctx.Now();
+        if (registerCdc) {
+            // Releasing the last feed only needs the destination SchemeShard, even while paused.
+            request.DiscoveryRevision = ++DiscoveryRevision;
+            request.RegisterCdc = needsCdc;
+            SchemaSync.RegisteredCdc.reset();
+            return StartSchemaPoller(ctx, std::move(request));
+        }
 
-        TSchemaRoundRequest request;
+        const auto now = ctx.Now();
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
@@ -292,10 +326,14 @@ class TReplication::TImpl: public TLagProvider {
             linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                const auto* children = CdcChildren.FindPtr(object.TargetId);
+                if (children && AnyOf(*children, [](const auto* child) { return child->ActivateOnDetach(); })) {
+                    request.CdcTables.insert(CanonizePath(object.SrcPath));
+                }
             }
         }
         for (const auto& [tid, target] : Targets) {
-            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
+            if (linked.contains(tid) || EqualToOneOf(target->GetKind(), ETargetKind::IndexTable, ETargetKind::CdcTopic)) {
                 continue;
             }
             if (target->GetKind() == ETargetKind::Table) {
@@ -328,17 +366,13 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.ScanCheckAfter = ScanCheckCursor;
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
-        if (request.FollowTopics) {
+        if (request.FollowTopics || request.CdcOwner) {
             request.ConsumerName = Config.GetConsumerName();
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
         }
 
-        SchemaRoundRequested = false;
-        SchemaPollerRevision = CredentialsRevision;
-        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
+        StartSchemaPoller(ctx, std::move(request));
     }
 
     void ProgressTargets(const TActorContext& ctx) {
@@ -414,6 +448,9 @@ public:
             if (parent->second.empty()) {
                 CdcChildren.erase(parent);
                 CheckChangefeedRegistration = CdcChildren.empty();
+                if (CheckChangefeedRegistration && IsSchemaSync(Config)) {
+                    SchemaRoundRequested = true;
+                }
             }
         }
 
@@ -475,6 +512,15 @@ public:
                 ProgressSchemaSync(ctx); // a check-only round for a pending stream create or drop
             }
             return ProgressTargets(ctx);
+        }
+
+        if (State == EState::Error && IsSchemaSync(Config)) {
+            return ProgressSchemaSync(ctx);
+        }
+
+        // An outstanding registration must be cleared even if source credentials cannot be resolved.
+        if (!YdbProxy && IsSchemaSync(Config) && EqualToOneOf(State, EState::Ready, EState::Paused)) {
+            ProgressSchemaSync(ctx);
         }
 
         if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {
@@ -545,9 +591,11 @@ public:
         case EState::Removing:
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
-            } else {
-                return ProgressTargets(ctx);
             }
+            if (IsSchemaSync(Config)) {
+                ProgressSchemaSync(ctx);
+            }
+            return ProgressTargets(ctx);
         case EState::Done:
         case EState::Error:
             return;

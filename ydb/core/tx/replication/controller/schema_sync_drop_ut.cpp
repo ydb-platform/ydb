@@ -131,6 +131,17 @@ void KeepFailingDstDropUntilPaused(TSchemaSyncEnv& env, ui64 rid, ui64 tid, TDur
     }
 }
 
+void PauseWithFailedDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    FailDstDrop(env, rid, tid);
+
+    NKikimrSchemeOp::TReplicationDescription pause;
+    pause.MutableState()->MutablePaused();
+    UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
+    const auto interval = env.Destination.GetRuntime().GetAppData().ReplicationConfig.GetSchemaSyncPollIntervalSeconds();
+    KeepFailingDstDropUntilPaused(env, rid, tid, TDuration::Seconds(interval));
+    env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+}
+
 bool TargetExists(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     return env.LocalQuery(Sprintf(R"((
         (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
@@ -517,19 +528,106 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
     }
 
+    Y_UNIT_TEST(DropDuringCdcConsumerCreationSurvivesReboot) {
+        class THoldStreamResult: public TDecorator {
+        public:
+            THoldStreamResult(THolder<IActor> actor, ui64 targetId)
+                : TDecorator(std::move(actor))
+                , TargetId(targetId)
+            {
+            }
+
+            bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext&) override {
+                using TResult = TEvPrivate::TEvCreateStreamResult;
+                return ev->GetTypeRewrite() != TResult::EventType || ev->Get<TResult>()->TargetId != TargetId;
+            }
+
+        private:
+            const ui64 TargetId;
+        };
+
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags());
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, CreateT);
+        env.Exec(env.Source, "ALTER TABLE `/Root/src/t` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
+
+        env.SetCreateStreamLimit(0);
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        env.WaitFor([&] { return env.Describe().TargetsSize() == 2; }, "table and feed");
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t/feed");
+        InstallControllerGate(env, [tid](THolder<IActor> controller) -> IActor* {
+            return new THoldStreamResult(std::move(controller), tid);
+        });
+        env.SetCreateStreamLimit(2);
+        env.PokeCreateStreamQueue();
+
+        const auto topic = [&] {
+            return env.Source.GetDescription("/Root/src/t/feed/streamImpl").GetPathDescription();
+        };
+        env.WaitFor([&] {
+            return topic().GetPersQueueGroup().GetPQTabletConfig().ConsumersSize() == 1;
+        }, "consumer committed before callback");
+
+        // Keep the tablet alive until the test observes the reboot.
+        env.SetDropStreamLimit(0);
+        const auto rid = env.GetReplicationId();
+        NYdb::NTable::TTableClient client(env.Destination.GetDriver());
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        auto drop = session.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;");
+        env.WaitFor([&] {
+            const auto row = env.LocalQuery(Sprintf(R"((
+                (let key '('('Id (Uint64 '%lu))))
+                (return (AsList (SetResult 'R (SelectRow 'Replications key '('State)))))
+            ))", rid)).GetValue().GetStruct(0).GetOptional();
+            return row.HasOptional() && row.GetOptional().GetStruct(0).GetOptional().GetUint32() == static_cast<ui32>(TReplication::EState::Removing);
+        }, "DROP persisted before reboot");
+
+        UNIT_ASSERT_VALUES_EQUAL(TargetStreamState(env, rid, tid), static_cast<ui32>(TReplication::EStreamState::Creating));
+        env.RebootController();
+        env.WaitFor([&] {
+            return TargetStreamState(env, rid, tid) == static_cast<ui32>(TReplication::EStreamState::Removing);
+        }, "creator finished after reboot");
+
+        env.SetDropStreamLimit(2);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return drop.HasValue(); }, "DROP completed");
+        const auto result = drop.GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto source = topic();
+        UNIT_ASSERT(source.HasPersQueueGroup());
+        UNIT_ASSERT_VALUES_EQUAL(source.GetPersQueueGroup().GetPQTabletConfig().ConsumersSize(), 0);
+    }
+
+    Y_UNIT_TEST(DropStopsCdcAfterFailedTableRemoval) {
+        const TString feed = "ALTER TABLE `/Root/src/t` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT, feed});
+        const auto topic = [&] {
+            return env.Destination.GetDescription("/Root/dst/t/feed/streamImpl").GetPathDescription();
+        };
+        env.WaitFor([&] {
+            return topic().GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "CDC mirror started");
+
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        PauseWithFailedDstDrop(env, rid, tid);
+        env.HoldAllocateTxId(false);
+
+        env.Exec(env.Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto retained = topic();
+        UNIT_ASSERT(retained.HasPersQueueGroup());
+        UNIT_ASSERT(!retained.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+    }
+
     // From PAUSED no round timer is left: the DONE that restarts the removal must start its remover itself.
     Y_UNIT_TEST(DoneFromPausedRetriesFailedDstDrop) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        FailDstDrop(env, rid, tid);
-
-        NKikimrSchemeOp::TReplicationDescription pause;
-        pause.MutableState()->MutablePaused();
-        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
-        KeepFailingDstDropUntilPaused(env, rid, tid, TDuration::Seconds(3));
-        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        PauseWithFailedDstDrop(env, rid, tid);
         UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
         // Let the last scheduled round fire: nothing else wakes the replication up.
         Sleep(TDuration::Seconds(4));

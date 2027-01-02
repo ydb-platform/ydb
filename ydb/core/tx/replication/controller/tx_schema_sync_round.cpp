@@ -1,6 +1,9 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
+#include "target_cdc.h"
 #include "util.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -60,6 +63,12 @@ public:
             Replication->SetSourceCheckFailed();
         }
 
+        if (result.Success && result.RegisteredCdc) {
+            Replication->GetSchemaSync().RegisteredCdc = result.RegisteredCdc;
+            Replication->RequestSchemaRound();
+            return true;
+        }
+
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
@@ -87,6 +96,7 @@ public:
                 return true;
             }
             Self->TabletCounters->Cumulative()[COUNTER_SCHEMA_SYNC_ROUND_FAILURES] += 1;
+            state.CdcJoinPending = false;
             state.RoundIssue = result.Error;
             PersistSchemaSyncState(db, rid, state);
             return true;
@@ -105,6 +115,7 @@ public:
         }
 
         if (result.Walked) {
+            state.CdcJoinPending = false;
             if (!state.SourceDatabaseIdentity) {
                 state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
             }
@@ -126,7 +137,9 @@ public:
         if (result.Version && !WalkAgain) {
             state.Version = result.Version;
         }
-        if (!result.Error) {
+        if (state.CdcJoinPending) {
+            Replication->RequestSchemaRound();
+        } else if (!result.Error) {
             // A partial first walk is not the discovery: PAUSE must not stop the rounds yet.
             state.InitialRoundDone = true;
         }
@@ -341,6 +354,31 @@ private:
             {"tid", target->GetId()}, {"srcPath", object.SrcPath});
     }
 
+    void FollowDisabledChangefeeds(NIceDb::TNiceDb& db, const TSchemaObject& object, const TSeenObject& seen) {
+        if (!seen.Targets || Replication->GetDesiredState() != TReplication::EState::Ready) {
+            return;
+        }
+
+        THashSet<TString> disabled;
+        for (const auto& feed : seen.Targets.front().CdcStreams) {
+            if (feed.GetState() == NYdb::NTable::EChangefeedState::Disabled) {
+                disabled.emplace(TStringBuilder() << object.SrcPath << '/' << feed.GetName());
+            }
+        }
+
+        // The destination stays disabled while mirroring. Only the decision at detach changes.
+        for (auto* child : Replication->GetCdcChildren(object.TargetId)) {
+            if (!child->ActivateOnDetach() || !disabled.contains(child->GetSrcPath())) {
+                continue;
+            }
+
+            auto& cdc = child->GetCdc();
+            cdc.SetActivateOnDetach(false);
+            db.Table<Schema::Targets>().Key(Replication->GetId(), child->GetId()).Update(
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc.SerializeAsString()));
+        }
+    }
+
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
@@ -486,7 +524,7 @@ private:
         return true;
     }
 
-    void TryJoin(NIceDb::TNiceDb& db, const TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
+    void TryJoin(NIceDb::TNiceDb& db, TSchemaSyncState& state, TSchemaObject& row, const TSeenObject& seen,
             const TActorContext& ctx)
     {
         if (TryAdopt(row, seen, ctx)) {
@@ -507,6 +545,11 @@ private:
         } else if (seen.Issue && (!seen.Targets || row.Kind == TReplication::ETargetKind::Topic)) {
             row.Issue = seen.Issue; // a topic described only for adoption must not join
         } else if (CanJoin(state) && seen.Targets) {
+            // Only admitted tables can require registration. Recheck the source after the ALTER.
+            if (!seen.Targets.front().CdcStreams.empty() && state.RegisteredCdc != true) {
+                state.CdcJoinPending = true;
+                return;
+            }
             Join(db, row, seen, ctx);
         }
     }
@@ -574,6 +617,8 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
+                } else if (object.Kind == TReplication::ETargetKind::Table) {
+                    FollowDisabledChangefeeds(db, object, *seen);
                 } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
                     // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
@@ -652,14 +697,19 @@ private:
 
 }; // TTxSchemaSyncRoundResult
 
+const TReplication::ITarget* TController::FindSchemaParent(const TReplication& replication, const TReplication::ITarget& target) {
+    if (const auto* cdc = TTargetCdcTopic::Cast(&target)) {
+        return replication.FindTarget(cdc->GetCdc().GetParentTargetId());
+    }
+    return replication.FindBaseTableTarget(target);
+}
+
 TSchemaObject* TController::FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const {
     if (!IsSchemaSync(replication.GetConfig())) {
         return nullptr;
     }
-    const auto* table = target.GetKind() == TReplication::ETargetKind::IndexTable
-        ? replication.FindBaseTableTarget(target)
-        : &target;
-    return table ? replication.GetSchemaSync().FindByTargetId(table->GetId()) : nullptr;
+    const auto* parent = FindSchemaParent(replication, target);
+    return replication.GetSchemaSync().FindByTargetId(parent ? parent->GetId() : target.GetId());
 }
 
 bool TController::AwaitsAdoption(TReplication& replication, const TReplication::ITarget& target) const {
@@ -680,9 +730,7 @@ TVector<ui64> TController::CollectSchemaObjectTargets(TReplication& replication,
         return targets;
     }
     for (auto* target : replication.GetTargets()) {
-        if (target == table || (target->GetKind() == TReplication::ETargetKind::IndexTable
-            && replication.FindBaseTableTarget(*target) == table))
-        {
+        if (target == table || FindSchemaParent(replication, *target) == table) {
             targets.push_back(target->GetId());
         }
     }
@@ -717,7 +765,13 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
 
         const auto stream = target->GetStreamState();
         const auto dst = target->GetDstState();
-        if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
+        if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
+            // The parent DROP removes the destination feed. Only clean up its source consumer.
+            if (stream == TReplication::EStreamState::Creating || stream == TReplication::EStreamState::Removing) {
+                continue;
+            }
+            target->SetDstState(TReplication::EDstState::Done);
+        } else if (target->GetKind() == TReplication::ETargetKind::IndexTable && stream != TReplication::EStreamState::Creating
             && !target->GetDstPathId() && (dst == TReplication::EDstState::Creating || dst == TReplication::EDstState::Alter))
         {
             // An index creator never creates anything, it only waits for the table: stop it.
@@ -730,7 +784,7 @@ void TController::RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& r
         }
 
         const bool hasStream = target->GetStreamName() && stream != TReplication::EStreamState::Removed;
-        if (target->GetDstPathId()) {
+        if (target->GetDstPathId() && target->GetKind() != TReplication::ETargetKind::CdcTopic) {
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(hasStream ? TReplication::EStreamState::Removing : TReplication::EStreamState::Removed);
         } else if (hasStream) {
@@ -792,7 +846,10 @@ void TController::StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& re
     }
 }
 
-bool TController::HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table) {
+bool TController::HasSchemaChildren(const TReplication& replication, const TReplication::ITarget& table) {
+    if (!replication.GetCdcChildren(table.GetId()).empty()) {
+        return true;
+    }
     return AnyOf(replication.GetTargets(), [&](const auto* target) {
         return replication.FindBaseTableTarget(*target) == &table;
     });

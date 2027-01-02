@@ -1,3 +1,4 @@
+#include "changefeed_discovery.h"
 #include "logging.h"
 #include "private_events.h"
 #include "replication.h"
@@ -27,7 +28,9 @@
 
 namespace NKikimr::NReplication::NController {
 
-class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
+class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
+    friend class TDstSchemeTxActor<TSchemaPoller>;
+    friend class TChangefeedDiscovery<TSchemaPoller>;
     using TResult = TEvPrivate::TEvSchemaRoundResult;
 
     enum class EKind {
@@ -356,7 +359,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                     break;
                 }
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
-                if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
+                const bool known = Known.contains(std::make_pair(table.SrcPath, table.Identity));
+                if (table.Finished && (!known || Request.CdcTables.contains(src))) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
                         .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep});
                 }
@@ -463,6 +467,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         for (const auto& index : description.GetIndexDescriptions()) {
             table.Indexes.emplace_back(index.GetIndexName());
+        }
+        if (CdcOwner && !Request.TopicMirrorError && !CollectChangefeeds(table.Targets.front(), description)) {
+            // Leave this table pending for the next walk without holding up other tables.
+            table.Targets.clear();
         }
         MaybeDone();
     }
@@ -1133,8 +1141,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             {"objects", Result->Objects.size()},
             {"listedDirs", Result->ListedDirs.size()},
             {"absent", Result->Absent.size()});
+        Reply();
+    }
+
+    void Reply() {
         Send(Parent, Result.Release());
         PassAway();
+    }
+
+    void RegistrationFailed(const TString& reason) {
+        Fail(reason);
     }
 
     // The round ends once no call it sent is live, so the next round never overlaps its requests.
@@ -1170,7 +1186,8 @@ public:
 
     explicit TSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,
             TSchemaRoundRequest request)
-        : Parent(parent)
+        : TChangefeedDiscovery(request.CdcOwner, request.DiscoveryRevision)
+        , Parent(parent)
         , ReplicationId(rid)
         , RoundId(roundId)
         , YdbProxy(proxy)
@@ -1192,6 +1209,12 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (Request.RegisterCdc) {
+            Result->RegisteredCdc = Request.RegisterCdc;
+            Result->Walked = false;
+            return RegisterChangefeeds(*Request.RegisterCdc);
+        }
+
         Become(&TThis::StateWork);
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");

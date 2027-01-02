@@ -18,6 +18,7 @@ private:
     static std::atomic<bool> CompactionOverloaded;
 
     static void ReleaseResourcesAndNotify(ui64 writesCount, ui64 writesSize, bool forceNotification);
+    static EResourcesStatus AcquireResources(ui64 writesCount, ui64 writesSize, bool rejectIfOverloaded);
 
 public:
     static NActors::TActorId MakeServiceId();
@@ -43,6 +44,8 @@ public:
     static void SyncNodeOverloadPublication();
 
     static EResourcesStatus RequestResources(ui64 writesCount, ui64 writesSize);
+    // For memory that is already held: counted even when the node is overloaded, so it must be released with ReleaseResources.
+    static void AddResources(ui64 writesCount, ui64 writesSize);
     static void ReleaseResources(ui64 writesCount, ui64 writesSize);
 
     // Edge-triggered from ColumnShard write queue: tablet entered/left compaction wait.

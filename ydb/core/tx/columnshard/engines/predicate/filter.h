@@ -7,6 +7,8 @@
 #include <ydb/library/formats/arrow/size_calcer.h>
 
 #include <deque>
+#include <functional>
+#include <utility>
 
 namespace NKikimr::NOlap {
 
@@ -24,15 +26,33 @@ class TPKRangesFilter {
             TotalFiltersMemorySize += mem;
         }
 
+        TMemoryTrackingGuard(TMemoryTrackingGuard&& other)
+            : Bytes(std::exchange(other.Bytes, 0))
+        {
+        }
+
         ~TMemoryTrackingGuard() {
             TotalFiltersMemorySize.Sub(Bytes);
+        }
+
+        void Reset(const ui64 mem) {
+            if (mem > Bytes) {
+                TotalFiltersMemorySize += mem - Bytes;
+            } else {
+                TotalFiltersMemorySize.Sub(Bytes - mem);
+            }
+            Bytes = mem;
         }
     };
 
 private:
     bool FakeRanges = true;
     std::deque<TPKRangeFilter> SortedRanges;
+    ui64 RangesMemorySize = 0;
     std::shared_ptr<arrow::RecordBatch> Data;
+    ui64 DataMemorySize = 0;
+    // Set instead of SortedRanges when the filter selects exact rows: Data then holds full primary keys, sorted and unique, one per row.
+    std::shared_ptr<NArrow::NMerger::TSortableScanData> Points;
     TMemoryTrackingGuard MemoryGuard;
 
     [[nodiscard]] TConclusionStatus Add(std::optional<NOlap::TPredicate> f, std::optional<NOlap::TPredicate> t);
@@ -46,16 +66,34 @@ private:
 
     static inline TPositiveControlInteger TotalFiltersMemorySize;
 
+    ui64 GetPointsCount() const {
+        return Points ? Data->num_rows() : 0;
+    }
+
+    // First point not less than key, searched in [from, GetPointsCount()).
+    ui64 LowerBoundPoint(const NArrow::NMerger::TSortableBatchPosition& key, const ui64 from) const;
+    TPKRangeFilter BuildPointRange(const ui64 pointIdx) const;
+    [[nodiscard]] TConclusion<NArrow::TColumnFilter> BuildPointsFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
+
 public:
     TPKRangesFilter(TPKRangesFilter&& other)
         : FakeRanges(other.FakeRanges)
         , SortedRanges(std::move(other.SortedRanges))
+        , RangesMemorySize(other.RangesMemorySize)
         , Data(other.Data)
-        , MemoryGuard(other.MemoryGuard.GetBytes())
+        , DataMemorySize(other.DataMemorySize)
+        , Points(other.Points)
+        , MemoryGuard(std::move(other.MemoryGuard))
     {
     }
 
     std::optional<ui32> GetFilteredCountLimit(const std::shared_ptr<arrow::Schema>& pkSchema) {
+        if (Points) {
+            if (!Points->IsSameSchema(*pkSchema)) {
+                return std::nullopt;
+            }
+            return (ui32)GetPointsCount();
+        }
         if (SortedRanges.empty()) {
             return std::nullopt;
         }
@@ -74,20 +112,29 @@ public:
     TString SerializeToString(const std::shared_ptr<arrow::Schema>& pkSchema) const;
 
     bool IsEmpty() const {
+        if (Points) {
+            return false;
+        }
         return SortedRanges.empty() || FakeRanges;
     }
 
     size_t Size() const {
-        return SortedRanges.size();
+        return Points ? GetPointsCount() : SortedRanges.size();
     }
 
-    std::deque<TPKRangeFilter>::const_iterator begin() const {
-        return SortedRanges.begin();
+    bool HasPoints() const {
+        return !!Points;
     }
 
-    std::deque<TPKRangeFilter>::const_iterator end() const {
-        return SortedRanges.end();
+    // Full primary keys, sorted and unique, when HasPoints(); each of them is a [key, key] range.
+    const std::shared_ptr<arrow::RecordBatch>& GetPointsVerified() const {
+        AFL_VERIFY(Points);
+        return Data;
     }
+
+    // Stops when the callback returns false; the result is false then. A filter with points builds every range on the fly,
+    // so callers on hot paths handle HasPoints() themselves.
+    bool ForEachRange(const std::function<bool(const TPKRangeFilter&)>& callback) const;
 
     bool IsUsed(const TPortionInfo& info) const {
         return IsUsed(info.IndexKeyStart().BuildSortablePosition(), info.IndexKeyEnd().BuildSortablePosition());
@@ -101,10 +148,16 @@ public:
         const NArrow::NMerger::TSortableBatchPosition& start, const NArrow::NMerger::TSortableBatchPosition& end) const;
     bool CheckPoint(const NArrow::NMerger::TSortableBatchPosition& point) const;
 
-    NArrow::TColumnFilter BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
+    [[nodiscard]] TConclusion<NArrow::TColumnFilter> BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const;
 
     std::set<std::string> GetColumnNames() const {
         std::set<std::string> result;
+        if (Points) {
+            for (auto&& f : Points->GetFields()) {
+                result.emplace(f->name());
+            }
+            return result;
+        }
         for (auto&& i : SortedRanges) {
             for (auto&& c : i.GetColumnNames()) {
                 result.emplace(c);
@@ -130,9 +183,7 @@ public:
     static TConclusion<TPKRangesFilter> BuildFromProto(
         const NKikimrTxDataShard::TEvKqpScan& proto, const std::vector<TNameTypeInfo>& ydbPk, const std::shared_ptr<arrow::Schema>& arrPk);
 
-    size_t GetMemorySize() const {
-        return NArrow::GetBatchMemorySize(Data);
-    }
+    size_t GetMemorySize() const;
 
     static size_t GetFiltersTotalMemorySize() {
         return TotalFiltersMemorySize.Val();

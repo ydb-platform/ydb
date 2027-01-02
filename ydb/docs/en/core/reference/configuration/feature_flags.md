@@ -73,6 +73,8 @@ feature_flags:
 | `enable_local_bloom_filter_index` | [Local Bloom index](../../dev/bloom-skip-indexes.md#types) of type `bloom_filter` |
 | `enable_local_bloom_ngram_filter_index` | [Local Bloom index](../../dev/bloom-skip-indexes.md#types) of type `bloom_ngram_filter` |
 | `enable_local_min_max_index` | [Local min_max index](../../dev/min_max-skip-index.md) |
+| `enable_local_dbbtree_index` | Existing flag, enabled by default. Controls whether LocalDB writes the V1 B-tree index to new SSTs. |
+| `enable_local_dbbtree_index_v2` | Writes V2 B-tree indexes to new SSTs and uses V2 for reads when both index versions are present. |
 | `enable_topic_autopartitioning_for_cdc` | [Auto-partitioning of topics](../../concepts/cdc.md#topic-partitions) in CDC for row tables |
 | `enable_online_add_unique_index` | [Building a unique secondary index](../../concepts/query_execution/secondary_indexes.md#index-add) on an existing table without blocking writes during the build |
 | `enable_access_to_index_impl_tables` | Ability to [specify the number of replicas](../../yql/reference/syntax/alter_table/indexes.md) for a secondary index |
